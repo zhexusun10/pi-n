@@ -51,9 +51,9 @@ const empty = {
   base: '',
   feedbackCounts: {},
 };
-// Anchor both languages at local noon so a midnight capture cannot move a
-// conversation between Today and Yesterday or change the running graph timers.
-const captureTime = new Date().setHours(12, 0, 0, 0);
+// Fix local noon so quota resets, conversation dates and graph timers stay reproducible.
+const captureTime = new Date('2026-12-14T12:00:00').getTime();
+const quotaWindow = (remaining, hours) => ({ remaining, resetsAt: captureTime / 1000 + hours * 3600 });
 const updatedAtByRun = {
   'demo-graph': captureTime,
   'demo-minimal': captureTime - 3_600_000,
@@ -1279,6 +1279,7 @@ try {
       localStorage.setItem('pi_n_accent_color_v1', 'blue');
       localStorage.setItem('pi_n_landing_background_v1', 'grid');
       localStorage.setItem('pi_n_collapse_cards_v1', '0');
+      localStorage.setItem('pi_n_execution_overview_v1', '0'); // Keep the full graph visible in the Compile shot.
       localStorage.setItem('pi_n_projects', JSON.stringify([
         {
           id: repository,
@@ -1306,7 +1307,8 @@ try {
       setScoped('pi_n_run_labels', runLabels);
       setScoped('pi_n_config', config);
       localStorage.setItem('pi_n_workbench_split_ratio', '0.5');
-      localStorage.setItem('pi_n_changes_split_ratio', '0.54');
+      localStorage.setItem('pi_n_changes_split_ratio', '0.6');
+      localStorage.setItem('pi_n_claude_usage_v1', '0');
     }, {
       repository,
       secondaryRepository,
@@ -1318,6 +1320,7 @@ try {
     });
 
     const errors = [];
+    let codexUsage = { plan: null, weekly: quotaWindow(80, 72), fiveHour: quotaWindow(62, 2.5) };
     await context.route('**/api/*', async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON() || {};
@@ -1477,9 +1480,9 @@ try {
           result = { skills: [{ name: 'deploy-preview', description: zh ? '运行预发环境部署与冒烟验证' : 'Deploy preview build and run smoke tests' }] };
           break;
         case 'provider_auth':
-          result = body.operation === 'model_visibility'
-            ? { hiddenModels: [] }
-            : providerCatalog;
+          if (body.operation === 'codex_usage') result = codexUsage;
+          else if (body.operation === 'claude_usage') result = { weekly: quotaWindow(67, 120), fiveHour: quotaWindow(45, 1.5) };
+          else result = body.operation === 'model_visibility' ? { hiddenModels: [] } : providerCatalog;
           break;
         case 'pi_extensions':
           if (body.operation === 'mcp_catalog') {
@@ -1515,9 +1518,14 @@ try {
     page.setDefaultNavigationTimeout(90_000);
     page.on('pageerror', error => errors.push(String(error)));
 
-    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}`, { waitUntil: 'domcontentloaded' });
-    const captureFrame = await createDesktopCapture(page, platform);
-    await page.locator('.sidebar-bottom-btn').waitFor();
+    const openHome = async () => {
+      await page.goto(`http://127.0.0.1:${server.httpServer.address().port}`, { waitUntil: 'domcontentloaded' });
+      await page.locator('.sidebar-bottom-btn').waitFor();
+      await page.locator('.landing-page-grid').waitFor();
+      await page.waitForFunction(() => getComputedStyle(document.querySelector('.landing-background')).opacity === '1');
+      return createDesktopCapture(page, platform);
+    };
+    let captureFrame = await openHome();
     const themes = await page.locator('.sidebar-theme-btn').count() ? ['light', 'dark'] : ['light'];
     if (themes.length === 1) console.warn('No theme switch on this revision. Only refreshing light images.');
     const capture = async (name, { highlight, ...options } = {}) => {
@@ -1552,11 +1560,27 @@ try {
       await capture(name, options);
     };
 
+    // Only the hover close-up demonstrates both five-hour and weekly quotas.
+    const codexRing = page.getByRole('img', { name: /Codex/ });
+    await codexRing.hover();
+    const usageCard = page.locator('.provider-usage-card');
+    await usageCard.locator('.provider-usage-row small').nth(1).waitFor();
+    const usageTop = Math.floor((await usageCard.boundingBox()).y) - 16;
+    await capture('codex-usage', {
+      highlight: codexRing,
+      clip: { x: 0, y: usageTop, width: 368, height: viewportSize.height - usageTop },
+    });
+    await page.mouse.move(10, 10);
+    await usageCard.waitFor({ state: 'hidden' });
+
     // -------------------------------------------------------------------------
     // Shot 1: Home / Landing screen (Tri-color notebook grid, Direct & Compile)
     // -------------------------------------------------------------------------
-    await page.locator('.landing-screen').waitFor();
-    await page.locator('.landing-page-grid').waitFor();
+    // Start fresh so the close-up's cached quota cannot replace the Pro diamond.
+    codexUsage = { plan: 'Pro', weekly: quotaWindow(80, 72), fiveHour: null };
+    captureFrame = await openHome();
+    await codexRing.locator('svg rect').waitFor();
+    assert.equal(await page.locator('.sidebar-usage-ring').count(), 1);
     await page.locator('.landing-screen .composer-tools-trigger').waitFor();
     await page.getByRole('heading', { name: 'Ambient Hook', exact: true }).waitFor();
     await page.locator('[data-run-id="demo-hook"]').waitFor();
@@ -1565,11 +1589,12 @@ try {
     await page.locator('.landing-screen [data-testid="composer-model-selector"]').filter({ hasText: demoModel.name }).waitFor();
     await page.locator('.landing-screen textarea').fill(landingGoal);
     await page.locator('.landing-screen textarea').blur();
-    await page.waitForFunction(() => getComputedStyle(document.querySelector('.landing-background')).opacity === '1');
     assert.ok(await page.locator('.runs-label .sidebar-section-title').evaluate(el => el.scrollWidth <= el.clientWidth + 1),
       'show the full Conversation heading');
     assert.deepEqual(await page.locator('.landing-screen .prompt-box-mode-btn').allTextContents(), ['Direct', 'Compile']);
+
     await captureComposer('home');
+
     // Show the expanded tools in the close-up and the default + in the full window.
     const promptBox = page.locator('.landing-screen .prompt-box-container');
     assert.ok(await promptBox.locator('textarea').evaluate(el => el.scrollHeight <= el.clientHeight + 1));
@@ -1684,13 +1709,19 @@ try {
     // Stage a Direct-only layout without changing any of the workbench shots.
     await page.getByRole('button', { name: 'UI', exact: true }).click();
     const controls = page.locator('[aria-labelledby="ui-settings-title"] .settings-group-surface');
-    await controls.getByRole('checkbox', { name: zh ? '隐藏 Compile 模式' : 'Hide Compile mode' }).check();
+    await controls.getByRole('checkbox', { name: zh ? '打开 Compile 模式' : 'Enable Compile mode' }).uncheck();
     assert.equal(await controls.getByRole('button', { name: 'Ambient Hook' }).getAttribute('aria-pressed'), 'true');
     await page.mouse.move(10, 10);
     assert.ok(await controls.getByRole('checkbox', { name: zh ? '显示执行拓扑概览' : 'Show execution graph overview' }).isDisabled());
     const deliveryMode = controls.getByRole('combobox', { name: zh ? '运行时发送消息' : 'Messages while running' });
     assert.equal(await deliveryMode.evaluate(el => el.value), 'steer');
-    await capture('composer', { target: controls });
+    // Stop at Composer buttons, before the separate subscription settings.
+    const composerClip = await controls.evaluate(el => {
+      const { x, y, width } = el.getBoundingClientRect();
+      const { bottom } = el.querySelector('.settings-composer-row').getBoundingClientRect();
+      return { x, y, width, height: bottom - y };
+    });
+    await capture('composer', { clip: composerClip });
     await page.locator('.settings-modal-content .settings-sections').evaluate(el => {
       const accentTitle = el.querySelector('.settings-ui-group-title');
       if (!accentTitle) return;

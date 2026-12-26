@@ -152,8 +152,29 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`workspace card Lo
       headings.map(button => button.querySelector("svg").getBoundingClientRect().left - button.getBoundingClientRect().left));
     assert.ok(insets.length === 2 && insets[0] === insets[1] && insets[1] < 12, JSON.stringify(insets));
     assert.ok(!calls.some(c => c.command === "get_file_changes" || c.command === "get_local_file_diff"));
+    const gripStyle = (el, pseudo) => {
+      const style = getComputedStyle(el, pseudo);
+      return [style.width, style.height, style.borderRadius, style.backgroundColor, style.transitionDuration];
+    };
+    const sidebarGrip = await page.locator(".sidebar-resizer").evaluate(gripStyle, "::before");
+    const expectSidebarGrip = async divider => {
+      const grip = divider.locator(".resizer-handle");
+      await expect(grip).toHaveCSS("opacity", "0");
+      await divider.hover();
+      await expect(grip).toHaveCSS("opacity", "1");
+      assert.deepEqual(await grip.evaluate(gripStyle), sidebarGrip);
+      await expect(divider).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    };
     const divider = page.getByRole("separator", { name: "Resize file changes panel" });
     await expect(pane).toHaveCSS("width", "320px");
+    await expectSidebarGrip(divider);
+    // Drag past the minimum so the pointer leaves the grip without closing the pane.
+    const { x, y, height } = await divider.boundingBox();
+    await page.mouse.down();
+    await page.mouse.move(x + 30, y + height / 2);
+    await expect(divider.locator(".resizer-handle")).toHaveCSS("opacity", "1");
+    await page.mouse.up();
+    await expect(divider.locator(".resizer-handle")).toHaveCSS("opacity", "0");
     await divider.press("ArrowLeft");
     await expect(pane).toHaveCSS("width", "344px");
     const input = await draft.boundingBox();
@@ -211,7 +232,10 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`workspace card Lo
       if (mode === "graph") await page.getByTestId("right-pane-tab-graph").click();
       else await close.click();
       await expect(pane).toHaveCount(0);
-      if (mode === "graph") await expect(page.locator(".graph-view-layer")).toBeVisible();
+      if (mode === "graph") {
+        await expect(page.locator(".graph-view-layer")).toBeVisible();
+        await expectSidebarGrip(page.getByRole("separator", { name: "Resize execution graph" }));
+      }
     }
     await open("Alpha");
     await card("Beta").click();

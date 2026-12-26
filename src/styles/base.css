@@ -3,6 +3,7 @@
   --surface-card-shadow: 0 4px 16px rgb(var(--shadow-rgb) / 0.04);
   --shell-card-shadow: 0 0 4px rgb(var(--shadow-rgb) / 0.04);
   --floating-card-shadow: 0 0 8px rgb(var(--shadow-rgb) / 0.04);
+  --sidebar-divider-shadow: 0 0 5px rgb(var(--shadow-rgb) / 0.03);
   --composer-bottom-inset: 14px;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
   color: var(--text-primary);
@@ -11,6 +12,10 @@
   font-weight: var(--font-weight-regular);
   font-size: 13px;
   -webkit-font-smoothing: antialiased;
+}
+
+:root.dark {
+  --sidebar-divider-shadow: 0 0 5px rgb(var(--shadow-rgb) / 0.15);
 }
 
 * {
@@ -167,12 +172,37 @@ body {
   }
 }
 
-/* Keep outline icons the same weight at every size. The solid composer glyphs,
-   brand mark and decorative SVG artwork retain their own styling. */
-svg.lucide[fill="none"]:not(.prompt-box-stop-icon) > *,
+/* Scale the drawing about the shared viewBox center, not the SVG slot.
+   This preserves per-icon optical sizing, alignment and rotations. */
+svg.lucide[fill="none"],
+.code-copy-btn > svg {
+  overflow: visible;
+
+  & > * {
+    transform-box: view-box;
+    transform-origin: center;
+    scale: var(--outline-icon-scale, 1.0625);
+    vector-effect: non-scaling-stroke;
+    stroke-width: var(--outline-icon-stroke, 1.4px);
+  }
+}
+
+/* Keep Send and Stop at their original scale with the standard icon stroke. */
+.prompt-box-send-btn,
+.prompt-box-stop-icon,
+.ambient-hook-edit button,
+.markdown-status-icon {
+  --outline-icon-scale: none;
+}
+
+.prompt-box-send-btn .prompt-box-spin,
+.ambient-hook-edit button .spin,
+.markdown-status-icon {
+  --outline-icon-stroke: 1.3px;
+}
+
 .desktop-window-control > svg > *,
-.terminal-traffic-btn > svg > [stroke],
-.code-copy-btn > svg > * {
+.terminal-traffic-btn > svg > [stroke] {
   vector-effect: non-scaling-stroke;
   stroke-width: 1.3px;
 }
@@ -269,7 +299,7 @@ h3 {
     width: var(--window-radius);
     border: var(--sidebar-divider-width) solid var(--border-default);
     border-right: 0;
-    box-shadow: 0 0 5px rgb(var(--shadow-rgb) / 0.03);
+    box-shadow: var(--sidebar-divider-shadow);
     clip-path: inset(0 0 0 -8px);
     pointer-events: none;
     z-index: 0;
@@ -283,7 +313,7 @@ h3 {
   }
 
   .app-shell > .sidebar:not(.is-collapsed) ~ .main {
-    box-shadow: 0 0 0 var(--sidebar-divider-width) var(--border-default), 0 0 5px rgb(var(--shadow-rgb) / 0.03);
+    box-shadow: 0 0 0 var(--sidebar-divider-width) var(--border-default), var(--sidebar-divider-shadow);
   }
 }
 

@@ -90,7 +90,7 @@ export const COMMAND_POLICIES = {
   "pick_repository": {"":{"read":false,"bounded":false,"mutatesSnapshot":false}},
   "plan_goal": {"":{"read":false,"bounded":false,"mutatesSnapshot":true}},
   "plan_goal_stream": {"":{"read":false,"bounded":false,"mutatesSnapshot":true}},
-  "provider_auth": {"":{"read":false,"bounded":true,"mutatesSnapshot":false},"a2a_settings":{"read":true,"bounded":true,"mutatesSnapshot":false},"acp_settings":{"read":true,"bounded":true,"mutatesSnapshot":false},"catalog":{"read":true,"bounded":true,"mutatesSnapshot":false},"model_visibility":{"read":true,"bounded":true,"mutatesSnapshot":false},"poll":{"read":true,"bounded":true,"mutatesSnapshot":false}},
+  "provider_auth": {"":{"read":false,"bounded":true,"mutatesSnapshot":false},"a2a_settings":{"read":true,"bounded":true,"mutatesSnapshot":false},"acp_settings":{"read":true,"bounded":true,"mutatesSnapshot":false},"catalog":{"read":true,"bounded":true,"mutatesSnapshot":false},"claude_usage":{"read":true,"bounded":true,"mutatesSnapshot":false},"codex_usage":{"read":true,"bounded":true,"mutatesSnapshot":false},"model_visibility":{"read":true,"bounded":true,"mutatesSnapshot":false},"poll":{"read":true,"bounded":true,"mutatesSnapshot":false}},
   "release_resident_processes": {"":{"read":false,"bounded":true,"mutatesSnapshot":false}},
   "repository_status": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
   "reset_workspace": {"":{"read":false,"bounded":false,"mutatesSnapshot":true}},

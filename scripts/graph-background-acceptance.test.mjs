@@ -14,13 +14,14 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { cargoTestEnv } from './cargo.mjs';
+import { graphColdStartMs, waitForGraphTools } from './fixtures/graph-launch.mjs';
 import { removeSandboxMasks } from './fixtures/sandbox-masks.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const windows = process.platform === 'win32';
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
 
-test('a Graph node stays running until its background Bash job finishes', { timeout: 180_000 }, async t => {
+test('a Graph node stays running until its background Bash job finishes', { timeout: 180_000 + graphColdStartMs }, async t => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'pin-graph-bg-')));
   const source = join(directory, 'source');
   const data = join(directory, 'data');
@@ -153,11 +154,8 @@ test('a Graph node stays running until its background Bash job finishes', { time
 
     // Wait until the foreground turn has settled (the model answered the launch
     // receipt), which means the background job is now pending.
-    await until(async () => {
-      const failed = (await snapshot()).executions.find(value => value.status === 'failed');
-      assert.ok(!failed, `Graph launch failed: ${JSON.stringify(failed)}`);
-      return workerCalls >= 2;
-    }, 'Background Bash job was not launched');
+    await waitForGraphTools({ t, until, snapshot, started: () => workerCalls > 0 },
+      () => workerCalls >= 2, 'Background Bash job was not launched');
     const pending = await execution();
     assert.equal(pending?.status, 'running', 'the node must stay running while its background job is pending');
 

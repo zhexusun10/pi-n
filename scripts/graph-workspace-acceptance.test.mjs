@@ -12,6 +12,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { cargoTestEnv } from './cargo.mjs';
+import { graphColdStartMs, waitForGraphTools } from './fixtures/graph-launch.mjs';
 import { removeSandboxMasks } from './fixtures/sandbox-masks.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -21,7 +22,7 @@ const toolText = result => (typeof result.content === 'string' ? result.content
   : result.content.map(part => part.text).join('\n')).trim();
 const tool = (name, args, expect) => ({ name, args, expect });
 
-test('private Graph paths stay separate from the source Planner across recovery', { timeout: 300_000 }, async t => {
+test('private Graph paths stay separate from the source Planner across recovery', { timeout: 300_000 + graphColdStartMs }, async t => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'pin-paths-')));
   const source = join(directory, '源 project # %');
   const data = join(directory, 'data');
@@ -231,12 +232,9 @@ test('private Graph paths stay separate from the source Planner across recovery'
     const snapshot = () => api('snapshot', { runId, detail: 'metadata' });
     const control = action => api('control', { runId, action });
     await control('approve');
-    const active = await until(async () => {
-      const state = await snapshot();
-      const failed = state.executions.find(execution => execution.status === 'failed');
-      assert.ok(!failed, `Graph launch failed: ${JSON.stringify(failed)}`);
-      return held === 'initial' && state.executions.filter(execution => execution.status === 'completed').length === ids.length - 1 && state;
-    }, 'Private Graph tools did not finish', 120_000);
+    const active = await waitForGraphTools({ t, until, snapshot, started: () => calls > 0 },
+      state => held === 'initial' && state.executions.filter(execution => execution.status === 'completed').length === ids.length - 1 && state,
+      'Private Graph tools did not finish', 120_000);
     assert.deepEqual(active.privateBatch, [], 'Explicit workspace choices must not reserve a legacy batch');
     const slots = Object.fromEntries(active.executions.map(execution => [execution.node, execution]));
     const physical = await Promise.all(ids.map(id => realpath(slots[id].worktree)));

@@ -272,7 +272,7 @@
 }
 
 .prompt-box-icon-btn:hover:not(:disabled) {
-  background: var(--composer-hover-bg);
+  background-color: var(--composer-hover-bg);
   color: var(--text-primary);
   /* The global hover filter re-rasterizes these round targets and nudges their
      icons; the painted surface already gives the pointer feedback. */
@@ -738,6 +738,7 @@
   align-items: center;
   justify-content: center;
   padding: max(20px, calc(var(--desktop-titlebar-inset, 0px) + 16px)) 24px 24px;
+  touch-action: none;
 }
 
 .image-preview-dialog {
@@ -747,14 +748,16 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  max-width: 86vw;
-  max-height: min(84vh, calc(100vh - var(--desktop-titlebar-inset, 0px) - 88px));
+  width: 86vw;
+  height: min(84vh, calc(100vh - var(--desktop-titlebar-inset, 0px) - 88px));
+  overflow: clip;
   outline: none;
 }
 
 .image-preview-full-img {
-  max-width: 86vw;
-  max-height: min(84vh, calc(100vh - var(--desktop-titlebar-inset, 0px) - 88px));
+  max-width: 100%;
+  max-height: 100%;
+  cursor: zoom-in;
   width: auto;
   height: auto;
   object-fit: contain;
@@ -762,6 +765,14 @@
   box-shadow: none;
   background: transparent;
   user-select: none;
+}
+
+.image-preview-full-img[data-zoomed] {
+  cursor: grab;
+}
+
+.image-preview-full-img[data-zoomed]:active {
+  cursor: grabbing;
 }
 
 .image-preview-close-btn {
@@ -877,6 +888,11 @@
   position: absolute;
   inset: 0;
   color: var(--text-primary);
+}
+/* Match the 30px Send circle without shrinking the 32px hit target. */
+.prompt-box-container.landing .composer-tools-trigger {
+  padding: 1px;
+  background-clip: content-box;
 }
 .composer-tools-pill[data-expanded] .composer-tools-trigger { opacity: 0; pointer-events: none; }
 .prompt-box-left-actions[data-terminal-pinned] .composer-tools-pill { width: calc(2 * var(--tool-size) + var(--action-gap)); }

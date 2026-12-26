@@ -30,7 +30,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-home-dark.webp">
-    <img src="assets/macos/readme-home.webp" width="100%" alt="Pi^n home on macOS with the main branch, pinned conversations and the Ambient group in the sidebar. The composer shows an OAuth task in Direct mode. A solid lightning bolt to the left of the model name indicates Fast is on.">
+    <img src="assets/macos/readme-home.webp" width="100%" alt="Pi^n Home on macOS with a diamond inside the Codex Pro quota ring at the bottom of the sidebar. The composer shows an OAuth task in Direct mode with Fast enabled.">
   </picture>
   <br><sub>Native desktop workbench for macOS &amp; Windows (plus browser build for Linux). Start in <strong>Direct</strong> mode with one upgraded Pi agent, or switch to <strong>Compile</strong> to orchestrate parallel execution graphs. <a href="assets/windows/README.md">View Windows screenshots →</a></sub>
 </p>
@@ -152,6 +152,17 @@ Start with one diagnosis of an OAuth refresh race. Implement in-process `single-
 - **Session forks** — From a completed Direct reply or the sidebar, choose **Branch** to stay in Direct or **Switch to Compile** to continue with the Planner. Both open an independent session with the message and tool history up to that point. Each conversation keeps its own text draft.
 - **Workspace organization** — Move conversations into named sections in bulk, collapse groups, drag to reorder, and pin threads with colored dots. Search across conversations with `⌘G` / `Ctrl+G`. Drag the sidebar edge to resize or collapse it. [Branches and sections →](docs/user-guide.md#branch-and-organize-conversations)
 
+### Live Codex and Claude Plan Quotas
+
+The sidebar shows your remaining quota in real time. A single ring with a diamond shows your weekly quota. With two rings, the outer ring shows your weekly quota and the inner ring shows your five-hour quota. Hover or tap a ring to see percentages and reset times. In **Settings → UI**, you can turn the Codex and Claude rings on or off independently.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-codex-usage-dark.webp">
+    <img src="assets/macos/readme-codex-usage.webp" width="380" alt="Codex has 62% of the five-hour quota and 80% of the weekly quota left, with a reset time for each.">
+  </picture>
+</p>
+
 ### Docked Native Terminal & Instant Slash Commands (`/`)
 
 <p align="center">
@@ -169,12 +180,12 @@ Start with one diagnosis of an OAuth refresh race. Implement in-process `single-
 <details>
 <summary><strong>Customize the composer</strong></summary>
 
-In **Settings → UI**, turn on **Hide Compile mode** to start new conversations in Direct without prewarming Compile. Under **Composer buttons**, choose whether to show Attachments, Terminal, and Ambient Hook. You can still use `/ambienthook` if you hide the button.
+In **Settings → UI**, turn off **Enable Compile mode** to use Direct only for new conversations without prewarming Compile. Its **Show execution graph overview** suboption is on by default. Under **Composer buttons**, choose whether to show Attachments, Terminal, and Ambient Hook. You can still use `/ambienthook` if you hide the button.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-composer-dark.webp">
-    <img src="assets/macos/readme-composer.webp" width="650" alt="UI settings with Compile hidden, the graph overview disabled, and the attachment, terminal, and Ambient Hook buttons selected.">
+    <img src="assets/macos/readme-composer.webp" width="650" alt="UI settings with Compile mode turned off, the graph overview disabled, and the attachment, terminal, and Ambient Hook buttons selected.">
   </picture>
 </p>
 </details>

@@ -58,17 +58,11 @@
 }
 
 .workbench-resizer {
-  width: 8px;
-  margin: 0 -4px;
+  margin: 0 calc(-1 * var(--resizer-right)) 0 calc(-1 * var(--resizer-left));
   z-index: 15;
-  cursor: col-resize;
   display: flex;
-  align-items: center;
-  justify-content: center;
   position: relative;
-  transition: background 0.15s;
   flex-shrink: 0;
-  touch-action: none;
 }
 
 /* Paint the divider at the split without taking width from just the right
@@ -76,14 +70,20 @@
 .workbench-resizer::before {
   content: "";
   position: absolute;
-  inset: 0 50% 0 auto;
+  inset: 0 var(--resizer-right) 0 auto;
   border-right: var(--border-width) solid var(--border-default);
+  box-shadow: var(--sidebar-divider-shadow);
   pointer-events: none;
 }
 
 /* Fade the line from the toolbar's bottom edge to the window top. Keep the
    resize target below the macOS drag region. */
 @container workspace-stage (width > 720px) {
+  .has-desktop-titlebar .is-tauri-macos .workbench-resizer {
+    /* Center the grip against the full height, including the drag strip. */
+    --resizer-center: calc(50% - var(--workbench-titlebar-inset) / 2);
+  }
+
   .has-desktop-titlebar .is-tauri-macos .workbench-resizer::before {
     --divider-fade: linear-gradient(
       to bottom, transparent, black calc(var(--workbench-titlebar-inset) + var(--workbench-header-height))
@@ -95,32 +95,13 @@
 }
 
 .workbench-resizer:focus-visible {
+  outline: none;
+}
+
+.workbench-resizer:focus-visible .resizer-handle {
   outline: 2px solid var(--brand-default);
-  outline-offset: -2px;
+  outline-offset: 2px;
 }
-
-.workbench-resizer:hover,
-.workbench-resizer:focus-visible,
-.workbench-resizer.active {
-  background: var(--brand-subtle);
-}
-
-.resizer-handle {
-  width: 2px;
-  height: 36px;
-  border-radius: 2px;
-  background: var(--border-default);
-  transition: background 0.15s, height 0.15s;
-}
-
-.workbench-resizer:hover .resizer-handle,
-.workbench-resizer:focus-visible .resizer-handle,
-.workbench-resizer.active .resizer-handle {
-  background: var(--brand-default);
-  height: 52px;
-}
-
-
 
 .conversation-heading {
   height: var(--workbench-header-height, 52px);

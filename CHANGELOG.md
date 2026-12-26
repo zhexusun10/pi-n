@@ -9,10 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Claude and Codex quota rings are on by default. Both switches are always visible directly below **Composer buttons** in **Settings → UI**. Only signed-in subscription providers show rings. Failed refreshes leave the ring and card unchanged, without adding an update timestamp. Hover, focus or tap a ring for remaining weekly and five-hour limits, reset times, and available credits or extra usage costs. Each ring and its remaining percentage turn red below 10%. The rings highlight on hover like the theme switch. Only **Manage usage** in the card opens the provider’s usage page. Press Tab from the ring to reach it. Hovering refreshes readings at least 15 seconds old. Windows share a login-bound cache, refresh active providers every 30 seconds and check again after turns and quota resets. Failed reads back off and honor `Retry-After`.
+- Pinch or use the mouse wheel to zoom in full-size image previews. Drag to pan, or double-click to toggle between 2× and fit.
 - Bidirectional A2A 1.0: Direct, Planner and graph nodes can delegate to configured agents. An opt-in, bearer-protected JSON-RPC listener serves Direct or Compile with discovery, streaming, task lookup and cancellation. Starting the server grants tool execution to bearer holders. The public Direct Agent Card refreshes its “with available tools:” list at startup and after each turn, showing `codemode`, `bash`, `read`, `edit`, `write` and `web_search` first when available. The Compile Agent Card describes Piⁿ as a multi-agent system. Settings → Integrations has independent, animated ACP and A2A switches. A2A is off by default; its tool requires a configured agent and is deferred when Code Mode is active. See [docs/a2a.md](docs/a2a.md).
 
 ### Fixed
 
+- Conversations no longer flicker under the sidebar’s bottom fade when switching between light and dark modes.
+- **Model configuration** and **Manage visible models** now show newer versions first within each model family, even when names include suffixes like “Astra” or “(Global)”.
+- The API credential removal confirmation now covers the full window. Clicking outside Settings dismisses only the confirmation.
+- Windows Graph acceptance tests now time cold startup separately so preparing the private runtime no longer consumes the background Bash and workspace tool deadlines.
 - ACP and A2A acceptance tests now clean up Linux sandbox masks after private Compile runs without weakening isolation during execution.
 - Desktop packaging tests now use production staging and verify that the private Graph runtime can load A2A. Direct startup tests check that Web Search activates alongside Bash.
 - Double-clicking the sidebar divider to restore its default width now tolerates slight pointer movement. The center grip is also easier to hit.
@@ -37,13 +43,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Stacked images in Markdown now show only the previous, next and expand icons, without circular backgrounds.
+- Outline icons are slightly larger and bolder without changing button sizes or spacing. Send arrows and sidebar quota rings match the 1.4px stroke without scaling up. The Workspace and Conversation headings are now one pixel smaller than the sidebar entries at standard widths.
+- The standard composer now uses an 11px Stop icon with the same 1.4px stroke as Send. The plus button’s 30px hover background matches the Send button.
+- **Settings → UI** now uses **Enable Compile mode** instead of **Hide Compile mode**. Its **Show execution graph overview** suboption defaults to on and preserves saved choices.
+- Provider searches such as `open` list OpenAI Codex before OpenAI. The sidebar quota setting now explains which sign-in it requires.
+- File changes and the execution graph now use the same resize grip as the sidebar, with a subtle handle on hover or drag instead of a full-height highlight.
+- Increased the sidebar divider shadow opacity from 3% to 15% in dark mode, leaving light mode unchanged.
 - Code Mode cards now say “Contains errors” when a script succeeds despite failed tool calls.
 - Bash and Code Mode now share session-owned background job admission and cleanup without relying on the timeout plugin's job controller. Bash keeps its native execution settings, and moving a command to the background no longer relies on parsing log notices from its output.
 - Web Search now enables Keenable’s free public endpoint by default when no dedicated retrieval key is available. Existing opt-outs are preserved. Queries and URLs sent there may be public; turn it off in **Settings → Extensions → pi-better-web-search → Configure → Keenable**.
 - Reduced the default sidebar width by 5% at all window sizes.
-- Refreshed the macOS and Windows screenshots in the English and Chinese READMEs and galleries for both light and dark themes.
+- Refreshed the English and Chinese README galleries for macOS and Windows in light and dark themes. Workbench screenshots show the Codex Pro weekly quota ring with its diamond and a narrower File changes pane. Only the Codex hover close-up shows both five-hour and weekly quotas.
 - Model settings group Node and Planner together, show provider names and the model inherited by Planner, and report the visible model count next to the visibility controls.
-- Settings shows a compact, searchable Provider list and a brief confirmation after sign-in or re-authorization. Open Provider sections collapse after three seconds unless you start another action.
+- Settings shows a compact, searchable Provider list and a brief confirmation after sign-in or re-authorization. Open Provider sections collapse after 2 seconds unless you start another action.
 - Hovering over a workspace card refreshes its Git branch and commit immediately and checks the upstream without pulling. While fetching, only the ahead/behind counts are replaced with a skeleton; branch details stay visible. Previews and workspace switches share a five-minute fetch window per branch and upstream, even after the local changes page is evicted.
 - Clarified the Planner prompt's workspace handoff wording: isolated workspace dependencies merge completed upstream workspaces rather than passing node ids, tasks or conversations, and the harness integrates isolated workspaces back into the source workspace while resolving cross-node conflicts, and the Pi extension contract now asserts this bundled prompt wording (backend/resources/prompts/planner.md, scripts/check-pi-extension.ts).
 

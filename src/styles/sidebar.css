@@ -177,27 +177,44 @@
   outline: none;
 }
 
-.sidebar-resizer {
-  inset: 0 -6px 0 auto;
-  width: 8px;
+/* Both dividers leave most of the hit area to the right of the split,
+   away from the scrollbar on the left. */
+.sidebar-resizer,
+.workbench-resizer {
+  --resizer-left: 2px;
+  --resizer-right: 6px;
+  --resizer-center: 50%;
+  width: calc(var(--resizer-left) + var(--resizer-right));
   cursor: col-resize;
   touch-action: none;
 }
 
+.sidebar-resizer {
+  inset: 0 calc(-1 * var(--resizer-right)) 0 auto;
+}
+
 /* Widen only the center grip, stopping short of the scrollbar track. */
 @media (pointer: fine) {
-  .sidebar-resizer::after {
+  .sidebar-resizer::after,
+  .workbench-resizer::after {
     content: "";
     position: absolute;
-    inset: calc(50% - 32px) -6px calc(50% - 32px) -2px;
+    inset: var(--resizer-center) -6px auto -2px;
+    height: 64px;
+    transform: translateY(-50%);
   }
 }
 
 .sidebar-resizer::before {
   content: "";
+}
+
+.sidebar-resizer::before,
+.resizer-handle {
   position: absolute;
-  top: 50%;
-  left: 1px;
+  top: var(--resizer-center);
+  left: calc(var(--resizer-left) - 1px);
+  pointer-events: none;
   width: 3px;
   height: 44px;
   border-radius: 999px;
@@ -208,7 +225,8 @@
 }
 
 .sidebar-resizer:hover::before,
-.sidebar.is-resizing .sidebar-resizer::before {
+.sidebar.is-resizing .sidebar-resizer::before,
+.workbench-resizer:is(:hover, :focus-visible, .active) .resizer-handle {
   opacity: 1;
 }
 
@@ -257,8 +275,12 @@
 }
 
 @media (pointer: coarse) {
-  .sidebar-resizer { width: 16px; right: -12px; }
-  .sidebar-resizer::before { left: 3px; }
+  .sidebar-resizer,
+  .workbench-resizer {
+    --resizer-left: 4px;
+    --resizer-right: 12px;
+  }
+
   .sidebar-expand { width: 36px; }
 }
 
@@ -266,6 +288,7 @@
 
   .sidebar,
   .sidebar-edge::before,
+  .resizer-handle,
   .sidebar .nav-section,
   .sidebar .section-actions,
   .sidebar .sidebar-archive-btn,
@@ -338,7 +361,7 @@
 .sidebar-section-title {
   overflow: hidden;
   text-overflow: ellipsis;
-  font-size: 14px;
+  font-size: 13px;
   line-height: 16px;
   padding-inline-end: 4px;
 }
@@ -418,17 +441,13 @@
   container-type: size;
 }
 
-/* Match the workbench's bottom fade against the sidebar canvas. */
+/* Use one gradient so theme snapshots don't need to capture a live backdrop blur. */
 .runs-list-slot::after {
   content: "";
   position: absolute;
   inset: auto 0 0;
   height: var(--runs-fade-height);
   background: linear-gradient(to top, var(--bg-canvas), transparent);
-  -webkit-backdrop-filter: blur(4px);
-  backdrop-filter: blur(4px);
-  -webkit-mask-image: linear-gradient(to top, black, transparent);
-  mask-image: linear-gradient(to top, black, transparent);
   pointer-events: none;
   opacity: 0;
 }

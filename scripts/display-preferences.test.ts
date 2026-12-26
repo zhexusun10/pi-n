@@ -52,15 +52,15 @@ import {
   detectCustomCodeLanguage,
 } from "../src/services/customBackground.ts";
 
-test("Execution graph overview is hidden by default and explicit opt-ins enable it", () => {
-  for (const value of [null, "0", "false", "unknown", ""]) {
+test("Execution graph overview defaults on unless explicitly disabled", () => {
+  for (const value of ["0", "false"]) {
     assert.equal(readExecutionOverview({ getItem: key => key === EXECUTION_OVERVIEW_KEY ? value : null }), false);
   }
-  for (const value of ["1", "true"]) {
+  for (const value of [null, "1", "true", "unknown", ""]) {
     assert.equal(readExecutionOverview({ getItem: key => key === EXECUTION_OVERVIEW_KEY ? value : null }), true);
   }
-  assert.equal(readExecutionOverview(), false, "unavailable storage uses the default");
-  assert.equal(readExecutionOverview({ getItem: () => { throw new Error("blocked"); } }), false);
+  assert.equal(readExecutionOverview(), true, "unavailable storage uses the default");
+  assert.equal(readExecutionOverview({ getItem: () => { throw new Error("blocked"); } }), true);
 });
 
 test("Execution graph overview persists locally and remains usable when storage writes fail", () => {

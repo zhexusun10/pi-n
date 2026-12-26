@@ -442,6 +442,8 @@ static COMMANDS: &[Command] = &[
         ("a2a_settings", READ),
         ("acp_settings", READ),
         ("catalog", READ),
+        ("codex_usage", READ),
+        ("claude_usage", READ),
         ("poll", READ),
         ("model_visibility", READ),
     ]),

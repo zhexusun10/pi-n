@@ -1,6 +1,7 @@
 import { t, localizeError } from "../i18n";
 import { openExternalUrl, resolveExternalHttpUrl, copyTextToClipboard } from "../services/externalLink";
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { motion, AnimatePresence, useIsPresent, useReducedMotion } from "motion/react";
 import {
   Key,
@@ -30,7 +31,7 @@ import {
   type ProviderInfo,
 } from "../services/providerAuth";
 
-const AUTH_SUCCESS_MS = 3000;
+const AUTH_SUCCESS_MS = 2000;
 type LoginAnchor = "providers" | "credentials";
 
 // Only the supported-provider list remembers its expansion for this page.
@@ -413,6 +414,16 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
       p.name.toLowerCase().includes(query) ||
       p.id.toLowerCase().includes(query)
   );
+
+  // Prefer the Codex sign-in when both OpenAI entries match a search.
+  if (query) {
+    const openai = filteredProviders.findIndex(p => p.id === "openai");
+    const codex = filteredProviders.findIndex(p => p.id === "openai-codex");
+    if (openai >= 0 && codex > openai) {
+      const [provider] = filteredProviders.splice(codex, 1);
+      filteredProviders.splice(openai, 0, provider);
+    }
+  }
 
   const configuredProviders = providers.filter(
     (p) => p.configured && p.authEnvVar !== "configured API key"
@@ -878,8 +889,8 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
         </div>
       )}
 
-      {/* Custom In-App Deletion Confirmation Modal */}
-      <AnimatePresence>
+      {/* The transformed Settings panel would otherwise contain the fixed backdrop. */}
+      {typeof document !== "undefined" && createPortal(<AnimatePresence>
         {confirmDeleteProvider && (
           <motion.div
             key="confirm-delete-backdrop"
@@ -978,7 +989,7 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
             </motion.div>
           </motion.div>
         )}
-      </AnimatePresence>
+      </AnimatePresence>, document.body)}
     </div>
   );
 }

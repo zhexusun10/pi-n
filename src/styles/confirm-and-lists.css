@@ -230,6 +230,7 @@
 }
 
 .sidebar-add-btn,
+.sidebar-usage-ring,
 .sidebar-theme-btn,
 .sidebar-archive-btn,
 .run-group-more,
@@ -257,7 +258,12 @@
     transform 0.15s var(--sidebar-anim-ease);
 }
 
+.sidebar-usage-ring {
+  cursor: default;
+}
+
 .sidebar-add-btn:hover,
+.sidebar-usage-ring:hover,
 .sidebar-theme-btn:hover,
 .sidebar-archive-btn:hover,
 .nav-section .icon-tiny-btn:hover {
@@ -278,6 +284,7 @@
 }
 
 .sidebar-add-btn:focus-visible,
+.sidebar-usage-ring:focus-visible,
 .sidebar-theme-btn:focus-visible,
 .sidebar-archive-btn:focus-visible,
 .nav-section .icon-tiny-btn:focus-visible {

@@ -1,0 +1,83 @@
+.provider-usage {
+  display: flex;
+  flex: none;
+}
+
+.provider-usage[data-provider="anthropic"] .sidebar-usage-ring {
+  color: #bd603e;
+}
+
+.dark .provider-usage[data-provider="anthropic"] .sidebar-usage-ring {
+  color: #e49371;
+}
+
+.sidebar-usage-ring .provider-usage-low {
+  color: var(--status-danger);
+}
+
+/* Keep an empty or nearly empty ring visible even without a progress arc. */
+.provider-usage-low > circle:first-child {
+  opacity: .45;
+}
+
+.provider-usage-row .provider-usage-low {
+  color: var(--status-danger-strong);
+}
+
+/* Bridge the gap to the portalled panel so the pointer can reach Manage usage. */
+.provider-usage-flyout {
+  position: fixed;
+  z-index: 9400;
+  padding-bottom: 6px;
+}
+
+.provider-usage-card {
+  max-height: calc(100dvh - 64px);
+  overflow: auto;
+  border: var(--border-width) solid var(--border-default);
+  border-radius: 14px;
+  background: var(--bg-surface);
+  box-shadow: 0 6px 24px rgb(var(--shadow-rgb) / 0.12);
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  padding: 0 11px;
+}
+
+.provider-usage-plan,
+.provider-usage-card > button {
+  padding: 11px 0;
+}
+
+.provider-usage-plan {
+  color: var(--text-secondary);
+  border-bottom: var(--border-width) solid var(--border-default);
+}
+
+.provider-usage-row {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  margin: 7px 0;
+}
+
+.provider-usage-row small {
+  flex-basis: 100%;
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--text-secondary);
+}
+
+.provider-usage-card > button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border-top: var(--border-width) solid var(--border-default);
+}
+
+.provider-usage-card > button:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}

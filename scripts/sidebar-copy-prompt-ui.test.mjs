@@ -1601,6 +1601,9 @@ test("sidebar cards have 11px corners and sent bubbles match the conversation in
     await expect(other.locator(".run-title-text")).toHaveCSS("color", "rgb(64, 64, 64)");
     await other.hover();
     await expect(page.locator(".sidebar .nav-section.projects-label")).toHaveCSS("font-weight", "500");
+    for (const heading of [".projects-label", ".runs-label"]) {
+      await expect(page.locator(`${heading} .sidebar-section-title`)).toHaveCSS("font-size", "13px");
+    }
     const headingGaps = await page.locator(".sidebar").evaluate(sidebar => {
       const rect = selector => sidebar.querySelector(selector).getBoundingClientRect();
       return [rect(".project-workspace-item").top - rect(".projects-label .sidebar-section-title").bottom,
@@ -1608,6 +1611,16 @@ test("sidebar cards have 11px corners and sent bubbles match the conversation in
     });
     assert.deepEqual(headingGaps, [8, 8], "Workspace and Conversation have the same gap below their labels");
     await expect(page.locator(".sidebar-add-btn svg[width='16'][height='16']")).toHaveCount(2);
+    const iconMetrics = svg => {
+      const stroke = parseFloat(getComputedStyle(svg.firstElementChild).strokeWidth);
+      // getBBox includes the drawing's scale but excludes its round caps.
+      const width = svg.getBBox().width * svg.clientWidth / svg.viewBox.baseVal.width + stroke;
+      return { width: Number(width.toFixed(1)), stroke };
+    };
+    assert.deepEqual(await page.locator(".projects-label .sidebar-add-btn svg").evaluate(iconMetrics),
+      { width: 11.3, stroke: 1.4 }, "the slightly larger plus fits the same 16px slot");
+    assert.deepEqual(await composer.locator(".prompt-box-send-btn .lucide-arrow-up").evaluate(iconMetrics),
+      { width: 11.9, stroke: 1.4 }, "the send arrow matches the plus stroke without scaling up");
     const add = await page.locator(".projects-label .sidebar-add-btn").boundingBox();
     const workspace = await page.locator(".project-workspace-item").first().boundingBox();
     assert.ok(add.y + add.height <= workspace.y, "Add does not overlap the first workspace");
@@ -1851,20 +1864,27 @@ test("theme motion crossfades the canvas and lets the latest toggle win", async 
   const errors = [];
   page.on("pageerror", error => errors.push(String(error)));
   try {
+    // Put the second conversation title under the fade before capturing the old theme.
+    await page.setViewportSize({ width: 1280, height: 282 });
+    await page.waitForFunction(() => getComputedStyle(document.querySelector(".runs-list-slot"), "::after").opacity === "1");
     const toggle = page.locator(".sidebar-theme-btn");
-    const started = await toggle.evaluate(async button => {
+    const { layers, fade } = await toggle.evaluate(async button => {
       const start = document.startViewTransition.bind(document);
       let transition;
       document.startViewTransition = update => transition = start(update);
       button.click();
       await transition.ready;
       const layers = document.getAnimations().map(animation => animation.effect.pseudoElement);
+      const edge = getComputedStyle(document.querySelector(".runs-list-slot"), "::after");
+      const canvas = getComputedStyle(button.closest(".sidebar")).backgroundColor;
+      const fade = [edge.opacity, edge.backdropFilter, edge.backgroundImage.includes(canvas)];
       button.click();
       await transition.finished;
-      return layers;
+      return { layers, fade };
     });
-    assert.ok(started.includes("::view-transition-new(root)"));
-    assert.ok(started.includes("::view-transition-new(theme-icon)"));
+    assert.ok(layers.includes("::view-transition-new(root)"));
+    assert.ok(layers.includes("::view-transition-new(theme-icon)"));
+    assert.deepEqual(fade, ["1", "none", true], "the new theme paints the fade without sampling the backdrop");
     await expect(toggle).toHaveAccessibleName("Switch to dark mode");
     await expect(page.locator("html")).not.toHaveClass(/theme-transition|dark/);
     await page.emulateMedia({ reducedMotion: "reduce" });
@@ -1892,9 +1912,9 @@ test("sidebar fades conversations above Settings only while more remain below", 
     await expect.poll(fade).toEqual(["1", "none"]);
     const edge = await page.locator(".runs-list-slot").evaluate(el => {
       const style = getComputedStyle(el, "::after");
-      return [style.height, style.backdropFilter, style.maskImage.includes("to top")];
+      return [style.height, style.backgroundImage.includes("to top"), style.maskImage, style.backdropFilter];
     });
-    assert.deepEqual(edge, ["20px", "blur(4px)", true], "match the bottom fade in the workbench");
+    assert.deepEqual(edge, ["20px", true, "none", "none"], "a single gradient fades the bottom 20px");
     const { x, y, width } = await list.locator(".run-item").first().boundingBox();
     await page.mouse.move(x + width / 2, y + 12);
     await page.mouse.down();

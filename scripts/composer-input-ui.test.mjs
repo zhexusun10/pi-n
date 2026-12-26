@@ -21,6 +21,11 @@ test("hovering Send and Stop keeps the icon steady without dimming it", { timeou
       if (state === "Send") await page.locator("textarea").fill("Steer");
       const button = page.locator(`.prompt-box-send-btn${state === "Stop" ? ".working" : ".active:not(.working)"}`);
       const before = await snapshot(button);
+      const stroke = await button.locator("svg > :first-child").evaluate(shape => {
+        const { strokeWidth, vectorEffect } = getComputedStyle(shape);
+        return [strokeWidth, vectorEffect];
+      });
+      assert.deepEqual(stroke, ["1.4px", "non-scaling-stroke"], `${state} uses the same rendered stroke`);
       await button.hover();
       const after = await snapshot(button);
       assert.deepEqual(after.bounds, before.bounds, `${state} icon must not move or resize`);

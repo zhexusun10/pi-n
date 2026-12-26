@@ -323,6 +323,8 @@ impl Transport {
             || !matches!(
                 operation,
                 "catalog"
+                    | "codex_usage"
+                    | "claude_usage"
                     | "a2a_settings"
                     | "configure_a2a"
                     | "acp_settings"

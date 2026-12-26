@@ -696,6 +696,93 @@ test("Markdown retries a failed workspace image after its reference is removed a
   } finally { await context.close(); }
 });
 
+async function openImagePreview(page) {
+  await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 640;
+    canvas.height = 360;
+    const url = canvas.toDataURL();
+    window.audit.setMarkdown(`![First](${url})\n\n![Second](${url})`);
+  });
+  await page.locator('.markdown-content img[alt="First"]').click();
+  const image = page.locator(".image-preview-full-img");
+  await image.evaluate(img => img.decode());
+  return image;
+}
+
+test("image preview zoom follows the cursor, pans and resets on navigation or reopening", async () => {
+  const { context, page, errors } = await fixture("markdownCopy");
+  try {
+    const image = await openImagePreview(page);
+    const fit = await image.boundingBox();
+    const clientX = fit.x + fit.width * 0.75, clientY = fit.y + fit.height / 2;
+    const wheel = (deltaY, ctrlKey) => image.evaluate((img, init) => !img.dispatchEvent(
+      new WheelEvent("wheel", { ...init, bubbles: true, cancelable: true })
+    ), { clientX, clientY, deltaY, ctrlKey });
+    assert.ok(await wheel(-60, true));
+    const enlarged = await image.boundingBox();
+    assert.ok(enlarged.width > fit.width);
+    assert.ok(Math.abs(enlarged.x + enlarged.width * 0.75 - clientX) < 1);
+    await page.mouse.move(clientX, clientY);
+    await page.mouse.down();
+    await page.mouse.move(clientX + 50, clientY + 20);
+    await page.mouse.up();
+    const panned = await image.boundingBox();
+    assert.ok(Math.abs(panned.x - enlarged.x - 50) < 1 && Math.abs(panned.y - enlarged.y - 20) < 1);
+    assert.ok(await wheel(1000, false));
+    assert.deepEqual(await image.boundingBox(), fit);
+    await image.dblclick();
+    assert.equal((await image.boundingBox()).width, fit.width * 2);
+    await page.locator(".image-preview-nav-btn.next").click();
+    assert.equal(await image.getAttribute("alt"), "Second");
+    assert.deepEqual(await image.boundingBox(), fit);
+    await wheel(-100, false);
+    assert.ok((await image.boundingBox()).width > fit.width);
+    await image.click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Download" }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.locator(".image-preview-close-btn").click();
+    await page.locator('.markdown-content img[alt="Second"]').click();
+    assert.deepEqual(await image.boundingBox(), fit);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("image preview handles cumulative WebKit gestures and two-finger touchscreen pinches", async () => {
+  const { context, page, errors } = await fixture("markdownCopy");
+  try {
+    const image = await openImagePreview(page);
+    const fit = await image.boundingBox();
+    const x = fit.x + fit.width / 2, y = fit.y + fit.height / 2;
+    const canceled = await image.evaluate(img => {
+      const gesture = (type, scale) => !img.dispatchEvent(Object.assign(
+        new Event(type, { bubbles: true, cancelable: true }), { scale }));
+      return [gesture("gesturestart", 1), gesture("gesturechange", 1.5),
+        gesture("gesturechange", 2), gesture("gestureend", 2)];
+    });
+    assert.ok(canceled.every(Boolean));
+    assert.equal((await image.boundingBox()).width, fit.width * 2);
+    await image.dblclick();
+    assert.deepEqual(await image.boundingBox(), fit);
+
+    const cdp = await context.newCDPSession(page);
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
+    const pinch = (type, radius, center = x) => cdp.send("Input.dispatchTouchEvent", {
+      type, touchPoints: radius ? [{ x: center - radius, y, id: 1 }, { x: center + radius, y, id: 2 }] : [],
+    });
+    await pinch("touchStart", 50);
+    await pinch("touchMove", 100, x + 30);
+    const enlarged = await image.boundingBox();
+    assert.ok(Math.abs(enlarged.width - fit.width * 2) < 1);
+    assert.ok(Math.abs(enlarged.x + enlarged.width / 2 - (x + 30)) < 1);
+    await pinch("touchMove", 40);
+    await pinch("touchEnd");
+    assert.deepEqual(await image.boundingBox(), fit);
+    assert.equal(await page.evaluate(() => visualViewport.scale), 1);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("Markdown image stack cards keep their individual aspect ratios when flipped and resized", async () => {
   const { context, page, errors } = await fixture("markdownCopy");
   try {

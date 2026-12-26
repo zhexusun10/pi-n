@@ -3,6 +3,9 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { readModelVisibility, saveModelVisibility } from './model-visibility.mjs';
 import { modelContextWindow } from './model-context.mjs';
+import { readCodexUsage } from './codex-usage.mjs';
+import { readClaudeUsage } from './claude-usage.mjs';
+import { ProviderUsageCache } from './provider-usage-cache.mjs';
 import { KNOWN_PROVIDER_ENV_VARS, resolveAgentDir } from './agent-dir.mjs';
 import { renameWithRetry } from './atomic-file.mjs';
 
@@ -62,6 +65,7 @@ export class ProviderAuthAdapter {
     this.jobs = new Map();
     this.shutdown = new AbortController();
     this.operations = new Set();
+    this.usageCache = new ProviderUsageCache();
   }
 
   // Each request creates its own runtime. Retire it before reporting a
@@ -72,7 +76,7 @@ export class ProviderAuthAdapter {
     const operation = this.createRuntime({ ...options, signal }).then(async runtime => {
       try {
         signal.throwIfAborted();
-        return await use(runtime);
+        return await use(runtime, signal);
       } finally {
         await runtime.dispose();
       }
@@ -179,6 +183,7 @@ export class ProviderAuthAdapter {
             getDeviceId: () => deviceId,
           });
         });
+        this.usageCache.clear(provider);
         job.status = "complete";
       } catch (error) {
         job.status = job.controller.signal.aborted ? "cancelled" : "failed";
@@ -266,6 +271,7 @@ export class ProviderAuthAdapter {
     });
     const disabled = loadDisabledProviders();
     disabled.add(provider);
+    this.usageCache.clear(provider);
     saveDisabledProviders(disabled);
     purgeEnvVarsForProvider(provider);
     return { loggedOut: true };
@@ -277,6 +283,17 @@ export class ProviderAuthAdapter {
     }
     switch (request.operation) {
       case "catalog": return this.catalog(request.refresh === true);
+      case "codex_usage":
+      case "claude_usage": {
+        const claude = request.operation === "claude_usage";
+        const provider = claude ? "anthropic" : "openai-codex";
+        if (loadDisabledProviders().has(provider)) return null;
+        const read = claude ? readClaudeUsage : readCodexUsage;
+        // These reads share the provider host with interactive sign-in. Bound
+        // the operation and skip catalog discovery for unrelated providers.
+        return this.withRuntime({ refreshOnCreate: false, signal: AbortSignal.timeout(5000) },
+          (runtime, signal) => read(runtime, signal, (token, load) => this.usageCache.read(provider, token, request, load)));
+      }
       case "model_visibility": return readModelVisibility();
       case "set_model_visibility": return saveModelVisibility(request.changes, request.reset ?? false, undefined, request.cacheChanges);
       case "login": return this.start(request.provider, request.method);

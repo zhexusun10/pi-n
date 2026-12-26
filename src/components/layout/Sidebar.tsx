@@ -8,6 +8,7 @@ import { DEFAULT_PIN_DOT_COLOR, PIN_DOT_COLORS, type PinDotColor, type PlanMode,
 import { readStorageString, STORAGE_KEYS, storedPinColor, writeStorageString } from "../../services/appStorage";
 import { toggleDarkMode, useCompileModeHidden, useDarkMode, useThemePreference } from "../../services/displayPreferences";
 import { SidebarFrame, type SidebarCollapse } from "./SidebarFrame";
+import { ProviderUsageRings } from "./ProviderUsageRings";
 import type { RunIndicator } from "../../services/runIndicators";
 import { groupSidebarRuns } from "../../features/conversation/sidebarGroups";
 import { useSidebarCardDrag } from "../../hooks/useSidebarCardDrag";
@@ -1456,6 +1457,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             <i className="sidebar-update-dot" aria-hidden="true" title={t("发现新版本")} />
           )}
         </button>
+        {!isCollapsed && <ProviderUsageRings runIndicators={runIndicators} />}
         <ThemeButton />
       </div>
 

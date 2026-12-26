@@ -5,6 +5,8 @@ import type { StreamingBehavior } from "./apiContract.generated";
 /** Browser-local UI preferences: never part of the Run snapshot or backend config. */
 export const AUTO_EXPAND_COT_KEY = "pi_n_auto_expand_cot_v1";
 export const EXECUTION_OVERVIEW_KEY = "pi_n_execution_overview_v1";
+const CODEX_USAGE_KEY = "pi_n_codex_usage_v1";
+const CLAUDE_USAGE_KEY = "pi_n_claude_usage_v1";
 const COMPOSER_BUTTONS_KEY = "pi_n_composer_buttons_v1";
 const STREAMING_BEHAVIOR_KEY = "pi_n_streaming_behavior_v1";
 export const LANDING_BACKGROUND_KEY = "pi_n_landing_background_v1";
@@ -203,6 +205,47 @@ export function useAutoExpandCot(): boolean {
   return useSyncExternalStore(subscribe, autoExpandCotEnabled, autoExpandCotEnabled);
 }
 
+type UsageVisibility = Readonly<{ codex: boolean; claude: boolean }>;
+function readUsageVisible(key: string): boolean {
+  try {
+    const value = readableStorage()?.getItem(key);
+    return value !== "0" && value !== "false";
+  } catch {
+    return true;
+  }
+}
+
+let usageVisibility: UsageVisibility = {
+  codex: readUsageVisible(CODEX_USAGE_KEY),
+  claude: readUsageVisible(CLAUDE_USAGE_KEY),
+};
+
+const usageListeners = new Set<() => void>();
+export function currentUsageVisibility(): UsageVisibility {
+  return usageVisibility;
+}
+
+export function setUsageVisibility(visible: UsageVisibility): void {
+  const previous = usageVisibility;
+  if (previous.codex === visible.codex && previous.claude === visible.claude) return;
+  usageVisibility = visible;
+  try {
+    const store = writableStorage();
+    if (previous.codex !== visible.codex) store?.setItem(CODEX_USAGE_KEY, visible.codex ? "1" : "0");
+    if (previous.claude !== visible.claude) store?.setItem(CLAUDE_USAGE_KEY, visible.claude ? "1" : "0");
+  } catch { }
+  for (const listener of usageListeners) listener();
+}
+
+function subscribeToUsage(listener: () => void) {
+  usageListeners.add(listener);
+  return () => { usageListeners.delete(listener); };
+}
+
+export function useUsageVisibility(): UsageVisibility {
+  return useSyncExternalStore(subscribeToUsage, currentUsageVisibility, currentUsageVisibility);
+}
+
 type ComposerButtons = Readonly<{ attachment: boolean; terminal: boolean; ambientHook: boolean }>;
 
 function readComposerButtons(): ComposerButtons {
@@ -287,13 +330,13 @@ export function useCompileModeHidden(): boolean {
   return useSyncExternalStore(subscribeToCompilePreferences, compileModeHidden, compileModeHidden);
 }
 
-/** Execution graph overview is hidden by default; an explicit opt-in enables it in Settings. */
+/** Show the overview by default, but preserve an explicit opt-out. */
 export function readExecutionOverview(storage?: ReadableStorage): boolean {
   try {
     const value = readableStorage(storage)?.getItem(EXECUTION_OVERVIEW_KEY);
-    return value === "1" || value === "true";
+    return value !== "0" && value !== "false";
   } catch {
-    return false;
+    return true;
   }
 }
 

@@ -3,7 +3,38 @@ import { plannerRunning, runHasActiveExecutions, runHasLiveWork, summaryHasWrite
 import { snapshotEventSequence } from "./snapshotOrdering";
 import { runCompletionEvidence, type RunCompletionEvidence } from "./runCompletion";
 
-export interface RunIndicator { unread: boolean; phase: string; working: boolean; waitingForBash?: boolean; completion?: string }
+export interface RunIndicator {
+  unread: boolean;
+  phase: string;
+  working: boolean;
+  waitingForBash?: boolean;
+  completion?: string;
+  usageProviders?: readonly string[];
+}
+
+// Prefer the actual running models over future role settings. Retain the
+// providers at settlement, when completed executions no longer look active.
+function usageProviders(snapshot: Snapshot, previous?: readonly string[], completed?: RunCompletionEvidence["source"]) {
+  const config = snapshot.modelConfig ?? snapshot.config;
+  const providers = new Set<string>();
+  const add = (model?: string) => {
+    if (model?.includes("/")) providers.add(model.split("/", 1)[0]);
+  };
+  if (plannerRunning(snapshot) || snapshot.phase === "planning" || completed?.kind === "planning") {
+    add(snapshot.planning?.roles?.planner?.model || config?.roleModels?.planner?.model || config?.model);
+  }
+  const worker = config?.roleModels?.nodeAgent?.model || config?.model;
+  const completedId = completed?.kind === "execution" ? completed.executionId : undefined;
+  for (const e of snapshot.executions ?? []) {
+    if (e.status === "running" || e.id === completedId) add(e.metrics?.model || snapshot.nodes?.[e.node]?.modelConfig?.model || worker);
+  }
+  for (const e of snapshot.mergers ?? []) {
+    if (e.status === "running" || e.id === completedId) add(e.metrics?.model || worker);
+  }
+  if (!providers.size) add(worker);
+  if (!providers.size || (previous?.length === providers.size && previous.every(id => providers.has(id)))) return previous;
+  return [...providers];
+}
 
 // Activity can change after a snapshot falls out of the LRU. Retain only the
 // identity of a sole writer whose wait may pause the sidebar, never polling.
@@ -117,11 +148,14 @@ export class RunIndicators {
       : evidence && evidence.sequence > prev.observedSequence);
     const completion = advanced && (prev?.durableWorking || priorCompletion || fastLocalTurn)
       ? evidence.key : prev?.completion;
-    if (prev?.phase === snapshot.phase && prev.working === working && prev.durableWorking === durableWorking &&
+    const completed = completion !== prev?.completion ? evidence?.source : undefined;
+    const providers = durableWorking || completed || (!prev?.usageProviders && (working || completion))
+      ? usageProviders(snapshot, prev?.usageProviders, completed) : prev?.usageProviders;
+    if (prev?.usageProviders === providers && prev?.phase === snapshot.phase && prev.working === working && prev.durableWorking === durableWorking &&
       prev.bashOwner === bashOwner && !!prev.waitingForBash === waitingForBash &&
       prev.unread === unread && prev.observedSequence === observedSequence &&
       prev.latestCompletion === latestCompletion && prev.completion === completion) return;
-    this.set({ ...this.entries, [id]: { phase: snapshot.phase, unread, durableWorking, working, bashOwner, waitingForBash, latestCompletion, completion, observedSequence } });
+    this.set({ ...this.entries, [id]: { phase: snapshot.phase, unread, durableWorking, working, bashOwner, waitingForBash, latestCompletion, completion, observedSequence, usageProviders: providers } });
   }
   clearRunUnread = (id: string) => {
     if (this.entries[id]?.unread) this.set({ ...this.entries, [id]: { ...this.entries[id], unread: false } });

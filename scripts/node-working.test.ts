@@ -5,7 +5,7 @@ import { resolveGraphPhase } from "../src/lib/graphPhase.ts";
 import { graphWorkState, runHasActiveExecutions, runHasLiveWork } from "../src/lib/runPhase.ts";
 import { mergeSummaryIndicators } from "../src/services/runIndicators.ts";
 import { RunSnapshotStore } from "../src/services/runSnapshotStore.ts";
-import { emptySnapshot, type NodeState } from "../src/types.ts";
+import { emptySnapshot, type ExecutionMetrics, type NodeState } from "../src/types.ts";
 import { executionFixture } from "./fixtures/execution.ts";
 
 const nodeState = (status: NodeState["status"]): NodeState =>
@@ -99,6 +99,24 @@ test("sidebar and snapshot agree on a Planner revision without a graph phase cha
     store.commit({ ...emptySnapshot, runId, phase, activityFacts: { ...facts, plannerRunning: false } });
     assert.equal(store.indicators.get()[runId].working, false);
   }
+});
+
+test("quota activity follows actual planner and concurrent worker models through settlement", () => {
+  const store = new RunSnapshotStore(emptySnapshot);
+  const runId = "quota";
+  const config = { model: "openai/gpt", roleModels: { planner: { model: "anthropic/claude" } } };
+  const base = { ...emptySnapshot, runId, modelConfig: { ...config, thinkingLevel: "low" as const } };
+  const providers = () => store.indicators.get()[runId].usageProviders;
+  store.commit({ ...base, phase: "planning" });
+  assert.deepEqual(providers(), ["anthropic"]);
+  const running = { ...base, phase: "running", executions: [
+    executionFixture({ status: "running", node: "a", metrics: { model: "openai-codex/gpt" } as ExecutionMetrics }),
+    executionFixture({ status: "running", node: "b", id: "other" }),
+  ], nodes: { b: { ...nodeState("running"), modelConfig: { model: "anthropic/claude" } } } };
+  store.commit(running);
+  assert.deepEqual(providers(), ["openai-codex", "anthropic"]);
+  store.commit({ ...base, phase: "completed" });
+  assert.deepEqual(providers(), ["openai-codex", "anthropic"]);
 });
 
 test("bootstrap indicators preserve unread and local work across a batch of summaries", () => {

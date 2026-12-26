@@ -4,6 +4,13 @@
 
 These screenshots use a sample project called `pulse-cloud`. The conversations, benchmarks and test results are illustrative.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="readme-home-dark.webp">
+    <img src="readme-home.webp" width="100%" alt="Home with two workspaces, pinned conversations, a branch and a diamond inside the Codex Pro weekly quota ring at the bottom of the sidebar.">
+  </picture>
+</p>
+
 ## Direct · Review a fix alongside its tests
 
 Ten requests hit an expired token in the same session. How many times should it refresh? The test on the left checks for one refresh. The diff in `session.ts` shows how the requests share it.
@@ -59,13 +66,6 @@ Collapse the cards to compare benchmark results with the SQL index and TypeScrip
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="readme-home-dark.webp">
-    <img src="readme-home.webp" width="100%" alt="The default tri-color grid alongside two workspaces, pinned conversations, a branch and an Ambient group.">
-  </picture>
-</p>
-
-<p align="center">
-  <picture>
     <source media="(prefers-color-scheme: dark)" srcset="readme-prompt-dark.webp">
     <img src="readme-prompt.webp" width="700" alt="A /goal prompt specifies two OAuth regression tests in Direct mode with Fast enabled.">
   </picture>
@@ -77,6 +77,17 @@ Collapse the cards to compare benchmark results with the SQL index and TypeScrip
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="readme-branches-dark.webp">
     <img src="readme-branches.webp" width="520" alt="The Auth &amp; sessions section shows a Direct conversation and its numbered branch. The menu highlights Switch to Compile below Create branch.">
+  </picture>
+</p>
+
+### Live Codex and Claude Plan Quotas
+
+Hover or tap a ring at the bottom of the sidebar to see your remaining five-hour and weekly quotas and when each resets.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="readme-codex-usage-dark.webp">
+    <img src="readme-codex-usage.webp" width="380" alt="Codex has 62% of the five-hour quota and 80% of the weekly quota left, with a reset time for each.">
   </picture>
 </p>
 
@@ -106,7 +117,7 @@ Collapse the cards to compare benchmark results with the SQL index and TypeScrip
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="readme-composer-dark.webp">
-    <img src="readme-composer.webp" width="650" alt="Compile hidden with attachment, terminal and Ambient Hook buttons enabled.">
+    <img src="readme-composer.webp" width="650" alt="Compile mode turned off with attachment, terminal and Ambient Hook buttons enabled.">
   </picture>
 </p>
 <p align="center">

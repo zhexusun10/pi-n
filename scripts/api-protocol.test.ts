@@ -257,6 +257,8 @@ test('read policy distinguishes stateful commands and provider/extension operati
   assert.equal(isReadRequest('ambient_hook_artifacts'), true);
   assert.equal(isReadRequest('ambient_hook_draft'), false);
   assert.equal(isReadRequest('provider_auth', { operation: 'catalog' }), true);
+  assert.equal(isReadRequest('provider_auth', { operation: 'codex_usage' }), true);
+  assert.equal(isReadRequest('provider_auth', { operation: 'claude_usage' }), true);
   assert.equal(isReadRequest('provider_auth', { operation: 'logout' }), false);
   assert.equal(isReadRequest('provider_auth', { operation: 'set_model_visibility' }), false);
   assert.equal(isReadRequest('composer_command', { operation: 'poll' }), true);

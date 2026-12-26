@@ -13,6 +13,7 @@ import { imageApi } from "../../services/backend/images";
 import { ImageContextMenu } from "../ui/ImageContextMenu";
 import type { ContextMenuAnchor } from "../ui/context-menu";
 import { dialogVeilMotion } from "./dialogMotion";
+import { useImagePreviewZoom } from "./useImagePreviewZoom";
 
 export interface PreviewImageItem {
   src: string;
@@ -90,6 +91,7 @@ export function ImagePreviewModal({
     onClose,
     initialFocus: ".image-preview-close-btn",
   });
+  const imageRef = useImagePreviewZoom(dialogRef, index, targetKey);
 
   useEffect(() => {
     if (!canNavigate || index === null || !onChangeIndex || contextMenu) return;
@@ -122,7 +124,9 @@ export function ImagePreviewModal({
         aria-label={t("图片预览")}
         tabIndex={-1}
         className="image-preview-dialog"
-        onClick={(event) => event.stopPropagation()}
+        onClick={(event) => {
+          if (event.target !== event.currentTarget) event.stopPropagation();
+        }}
       >
         <button
           type="button"
@@ -155,6 +159,8 @@ export function ImagePreviewModal({
         )}
 
         <motion.img
+          ref={imageRef}
+          draggable={false}
           src={displayedSrc}
           alt={current.alt || current.name || t("图片预览")}
           className="image-preview-full-img"

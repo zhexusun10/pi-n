@@ -224,19 +224,20 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 9999px;
-  border: var(--border-width) solid rgba(255, 255, 255, 0.2);
-  background: rgba(28, 28, 30, 0.74);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  padding: 0;
   color: #FFFFFF;
   cursor: pointer;
   opacity: 0;
   pointer-events: none;
   transition:
     opacity 180ms ease,
-    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    background-color 150ms ease;
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Keep the glyph legible on light images without covering the photo. */
+.markdown-image-stack-nav > svg,
+.markdown-image-stack-expand > svg {
+  filter: drop-shadow(0 0 1px rgb(0 0 0 / 85%)) drop-shadow(0 1px 2px rgb(0 0 0 / 45%));
 }
 
 .markdown-image-stack-nav {
@@ -274,16 +275,11 @@
   transform: scale(1);
 }
 
-.markdown-image-stack-nav:hover,
-.markdown-image-stack-expand:hover {
-  background: rgba(28, 28, 30, 0.94);
-}
-
-.markdown-image-stack-nav:hover {
+.markdown-image-stack.is-browse .markdown-image-stack-nav:hover {
   transform: translateY(-50%) scale(1.06);
 }
 
-.markdown-image-stack-expand:hover {
+.markdown-image-stack.is-browse .markdown-image-stack-expand:hover {
   transform: scale(1.06);
 }
 

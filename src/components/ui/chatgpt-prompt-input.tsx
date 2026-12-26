@@ -1082,7 +1082,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
               }
             >
               {showWorkingStop ? (
-                <Square size={compact ? 8 : 10} className="prompt-box-stop-icon" />
+                <Square size={compact ? 8 : 11} className="prompt-box-stop-icon" />
               ) : isPreparing || isSubmitting || isVerifyingModel || recall.pending ? (
                 <LoaderCircle size={compact ? 14 : 16} className="prompt-box-spin" />
               ) : showContinue ? (

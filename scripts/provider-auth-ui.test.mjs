@@ -151,7 +151,7 @@ test("supported providers title toggles the list and exposes its expanded state"
 });
 
 for (const status of ["complete", "failed", "cancelled"]) {
-  test(`supported providers collapse after three seconds only for ${status} authentication`, { timeout: 30_000 }, async () => {
+  test(`supported providers collapse after 2 seconds only for ${status} authentication`, { timeout: 30_000 }, async () => {
     const provider = { id: "test", name: "Test", configured: false, methods: [{ id: "api_key", name: "API Key" }] };
     let current = { id: "delayed-collapse", provider: "test", status: "pending", events: [], error: null,
       prompt: { id: "key", type: "secret", message: "Enter API key" } };
@@ -177,7 +177,7 @@ for (const status of ["complete", "failed", "cancelled"]) {
         await page.locator(".active-login-panel .login-status-alert.success").waitFor();
         await page.waitForFunction(() => !document.querySelector(".save-config-btn")?.disabled);
       }
-      await page.clock.runFor(2999);
+      await page.clock.runFor(1999);
       assert.equal(await list.getAttribute("aria-expanded"), "true", "the confirmation remains visible for the full delay");
       await page.clock.runFor(1);
       if (status === "complete") {
@@ -227,7 +227,7 @@ test("OAuth re-authorization shows success during refresh, then closes both grou
     await page.clock.runFor(1000);
     refresh.resolve();
     await page.waitForFunction(() => !document.querySelector(".save-config-btn")?.disabled);
-    await page.clock.runFor(1999);
+    await page.clock.runFor(999);
     assert.equal(await success.isVisible(), true);
     await page.clock.runFor(1);
     await page.locator(".active-login-panel").waitFor({ state: "detached" });
@@ -239,6 +239,32 @@ test("OAuth re-authorization shows success during refresh, then closes both grou
     assert.equal(await page.locator(".active-login-panel, .configured-row.selected").count(), 0);
     assert.deepEqual(errors, []);
   } finally { refresh.resolve(); await context.close(); }
+});
+
+test("provider search puts Codex before OpenAI for partial matches without changing the catalog", async () => {
+  const providers = [
+    { id: "openai", name: "OpenAI" }, { id: "opencode", name: "OpenCode" },
+    { id: "openai-codex", name: "OpenAI Codex" }, { id: "other", name: "Other" },
+  ].map(provider => ({ ...provider, configured: false, methods: [{ id: "oauth", name: "OAuth" }] }));
+  const { context, page, errors } = await fixture("settings", async (route, command, body) => {
+    if (command !== "provider_auth" || body.operation !== "catalog") return false;
+    await route.fulfill({ json: { result: { ...catalog, providers } } });
+    return true;
+  });
+  try {
+    const search = page.locator(".provider-search-box input");
+    const ids = page.locator(".providers-card-grid .provider-id");
+    await search.fill("open");
+    await ids.first().waitFor();
+    assert.deepEqual(await ids.allTextContents(), ["openai-codex", "openai", "opencode"]);
+    await search.fill(" OpenAI ");
+    assert.deepEqual(await ids.allTextContents(), ["openai-codex", "openai"]);
+    await search.fill("codex");
+    assert.deepEqual(await ids.allTextContents(), ["openai-codex"]);
+    await search.clear();
+    assert.deepEqual(await ids.allTextContents(), providers.map(provider => provider.id));
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
 });
 
 test("searching again during the success notice keeps the new results open", { timeout: 30_000 }, async () => {
@@ -415,6 +441,23 @@ test("catalog refresh errors remain visible after successful login collapses the
     await page.locator(".providers-card-grid").waitFor({ state: "detached" });
     assert.equal(await page.getByText("Error: Catalog refresh unavailable", { exact: true }).isVisible(), true,
       "automatic collapse must not hide an actionable refresh failure");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("credential removal covers the viewport and a click outside Settings dismisses only the confirmation", async () => {
+  const { context, page, errors } = await fixture("settings");
+  try {
+    await page.locator(".configured-card-header").click();
+    const remove = page.locator(".configured-row .logout-btn");
+    await remove.click();
+    const backdrop = page.locator(".confirm-delete-backdrop");
+    await backdrop.waitFor();
+    assert.deepEqual(await backdrop.boundingBox(), { x: 0, y: 0, ...page.viewportSize() });
+
+    await page.mouse.click(8, 8);
+    await backdrop.waitFor({ state: "detached" });
+    assert.equal(await remove.evaluate(button => document.activeElement === button), true);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

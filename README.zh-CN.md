@@ -30,7 +30,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-home-zh-dark.webp">
-    <img src="assets/macos/readme-home-zh.webp" width="100%" alt="Pi^n macOS 首页：侧栏显示 main 分支、置顶对话和 Ambient 分组。输入框中是修复 OAuth 刷新竞态的任务，当前选中 Direct，模型名左侧的实心闪电表示 Fast 已开启。">
+    <img src="assets/macos/readme-home-zh.webp" width="100%" alt="Pi^n macOS 首页：侧栏底部的 Codex Pro 额度环中央有一枚菱形。输入框中是修复 OAuth 刷新竞态的任务，已选择 Direct 并开启 Fast。">
   </picture>
   <br><sub>支持 macOS、Windows 原生桌面端（以及 Linux 浏览器发布包）。默认在 <strong>Direct</strong> 模式下使用增强版单 Pi Agent，或一键切换 <strong>Compile</strong> 驱动并行执行图。<a href="assets/windows/README.zh-CN.md">查看 Windows 图集 →</a></sub>
 </p>
@@ -152,6 +152,17 @@ Pi 默认不支持在后台运行 Code Mode 脚本，Pi<sup>n</sup> 增加了这
 - **会话级 Fork** — 在 Direct 对话中，悬停在任意已完成的回复上，点击「分支」继续使用 Direct，或点击右侧的「转到 Compile」让 Planner 接手。也可以从侧栏右键菜单操作。新对话继承截至该回复的消息与工具记录，原对话不变。每条对话单独保留文字草稿。
 - **工作区级组织** — 批量将对话移入自定义分区，按组折叠、组内拖拽排序、彩色圆点置顶。`⌘G` / `Ctrl+G` 跨对话检索，拖动侧栏边缘即可调整宽度或收起。[分支与分区 →](docs/user-guide.md#branch-and-organize-conversations)
 
+### Codex 和 Claude 的实时套餐额度
+
+侧栏底部实时显示套餐剩余额度。带菱形的单环表示每周额度；双环的外环表示每周额度，内环表示 5 小时额度。悬停或轻点圆环即可查看剩余百分比和重置时间。可在 **设置 → UI** 中分别开关 Codex 和 Claude 的额度环。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-codex-usage-zh-dark.webp">
+    <img src="assets/macos/readme-codex-usage-zh.webp" width="380" alt="Codex 额度卡片：5 小时额度剩余 62%，每周额度剩余 80%，下方分别列出重置时间。">
+  </picture>
+</p>
+
 ### 停靠式原生终端与 Pi 斜杠指令（`/`）
 
 <p align="center">
@@ -169,12 +180,12 @@ Pi 默认不支持在后台运行 Code Mode 脚本，Pi<sup>n</sup> 增加了这
 <details>
 <summary><strong>自定义输入框</strong></summary>
 
-在 **Settings → UI** 中开启**隐藏 Compile 模式**，新对话就只用 Direct，也不再预热 Compile。在**输入框按钮**中，可以分别选择是否显示附件、终端和 Ambient Hook。即使隐藏 Ambient Hook 按钮，仍可用 `/ambienthook` 创建 Hook。
+在 **Settings → UI** 中关闭「打开 Compile 模式」，新对话就只用 Direct，也不再预热 Compile。其子选项「显示执行拓扑概览」默认开启。在**输入框按钮**中，可以分别选择是否显示附件、终端和 Ambient Hook。即使隐藏 Ambient Hook 按钮，仍可用 `/ambienthook` 创建 Hook。
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-composer-zh-dark.webp">
-    <img src="assets/macos/readme-composer-zh.webp" width="650" alt="UI 设置中已隐藏 Compile 模式，执行拓扑概览不可用，输入框保留附件、终端和 Ambient Hook 按钮。">
+    <img src="assets/macos/readme-composer-zh.webp" width="650" alt="UI 设置中的 Compile 模式开关已关闭，执行拓扑概览不可用，输入框保留附件、终端和 Ambient Hook 按钮。">
   </picture>
 </p>
 </details>

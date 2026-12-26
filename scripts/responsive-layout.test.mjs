@@ -345,7 +345,7 @@ test(`desktop workbench adapts to available width and short windows (${reducedMo
       "React Flow's inline node visibility cannot expose the hidden graph");
     await expect.poll(() => page.locator(".sidebar").evaluate(
       element => Math.round(element.getBoundingClientRect().width),
-    ), { message: "expanded sidebar keeps its 280px minimum width at 900px" }).toBe(280);
+    ), { message: "expanded sidebar keeps its default width at 900px" }).toBe(266);
     assert.ok((await page.locator(".conversation-pane").boundingBox()).width > 580);
     assert.ok((await page.locator(".pane-bottom-chat .prompt-box-container").boundingBox()).width < 680,
       "composer narrows to fit the 900px single-pane conversation");
@@ -490,7 +490,7 @@ test(`desktop workbench adapts to available width and short windows (${reducedMo
     await expect.poll(() => page.evaluate(() => {
       const sidebar = document.querySelector(".sidebar").getBoundingClientRect();
       return { width: Math.round(sidebar.width), insets: [sidebar.top, innerHeight - sidebar.bottom, sidebar.left] };
-    }), { message: "the narrow drawer also meets the window edges" }).toEqual({ width: 280, insets: [0, 0, 0] });
+    }), { message: "the narrow drawer also meets the window edges" }).toEqual({ width: 266, insets: [0, 0, 0] });
     const overlayMain = await page.locator(".main").evaluate(element => element.getBoundingClientRect().width);
     assert.equal(mainWidth, 640, "no space is reserved for a rail");
     assert.equal(overlayMain, mainWidth, "opening the overlay must not squeeze the workspace");

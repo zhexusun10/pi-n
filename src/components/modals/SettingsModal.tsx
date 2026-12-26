@@ -44,6 +44,7 @@ import { UpdateSettings } from "../UpdateSettings";
 import { StorageSettings } from "../StorageSettings";
 import {
   autoExpandCotEnabled, setAutoExpandCot, useCompileModeHidden, executionOverviewPreference, setExecutionOverview,
+  currentUsageVisibility, setUsageVisibility,
   currentComposerButtons, setComposerButtons, currentStreamingBehavior, setStreamingBehavior,
   currentLandingBackground, setLandingBackground,
   currentCustomLandingBackground, setCustomLandingBackground,
@@ -273,6 +274,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
   const [hideCompileDraft, setHideCompileDraft] = useState<boolean>();
   const hideCompileMode = hideCompileDraft ?? savedHideCompileMode;
   const [executionOverview, setExecutionOverviewDraft] = useState(executionOverviewPreference);
+  const [usageVisibility, setUsageDraft] = useState(currentUsageVisibility);
   const [composerButtons, setComposerButtonsDraft] = useState(currentComposerButtons);
   const [streamingBehavior, setStreamingBehaviorDraft] = useState(currentStreamingBehavior);
   const [landingBackground, setLandingBackgroundDraft] = useState(() => currentLandingBackground());
@@ -383,6 +385,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
       // cancelling or failing the save leaves the stored preference untouched.
       setAutoExpandCot(autoExpandCot);
       setExecutionOverview(executionOverview);
+      setUsageVisibility(usageVisibility);
       setComposerButtons(composerButtons);
       setStreamingBehavior(streamingBehavior);
       setCustomLandingBackground(customBackground);
@@ -419,6 +422,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
     };
   }, [isOpen]);
   const [catalogBusy, setCatalogBusy] = useState(() => !providerAuth.getCachedCatalog());
+  const usageOptions = [
+    ["codex", t("显示 Codex 剩余额度"), t("登录 OpenAI Codex 后，在侧栏底部显示额度环。仅支持Codex登陆，OpenAI登陆不支持。")],
+    ["claude", t("显示 Claude 剩余额度"), t("使用 Anthropic 订阅登录后，在侧栏底部显示 Claude 套餐额度。")],
+  ] as const;
   const [pendingLanguage, setPendingLanguage] = useState<LanguagePreference | null>(null);
   const [languageError, setLanguageError] = useState("");
   const sectionsRef = useRef<HTMLDivElement>(null);
@@ -455,6 +462,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
       setAutoExpandCotDraft(autoExpandCotEnabled());
       setHideCompileDraft(undefined);
       setExecutionOverviewDraft(executionOverviewPreference());
+      setUsageDraft(currentUsageVisibility());
       setComposerButtonsDraft(currentComposerButtons());
       setStreamingBehaviorDraft(currentStreamingBehavior());
       const savedCustomBg = currentCustomLandingBackground();
@@ -823,18 +831,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
               </label>
               <label className="settings-toggle-row">
                 <span>
-                  <strong>{t("隐藏 Compile 模式")}</strong>
-                  <small>{t("新对话仅使用 Direct，隐藏模式切换按钮，并关闭 Compile 预热和执行拓扑概览。")}</small>
+                  <strong>{t("打开 Compile 模式")}</strong>
+                  <small>{t("在新对话中显示 Direct / Compile 切换按钮，并启用 Compile 预热。")}</small>
                 </span>
                 <input
                   type="checkbox"
-                  checked={hideCompileMode}
+                  checked={!hideCompileMode}
                   disabled={saving}
-                  onChange={(event) => setHideCompileDraft(event.target.checked)}
-                  aria-label={t("隐藏 Compile 模式")}
+                  onChange={(event) => setHideCompileDraft(!event.target.checked)}
+                  aria-label={t("打开 Compile 模式")}
                 />
               </label>
-              <label className={`settings-toggle-row${hideCompileMode ? " is-disabled" : ""}`}>
+              <label className={`settings-toggle-row is-suboption${hideCompileMode ? " is-disabled" : ""}`}>
                 <span>
                   <strong>{t("显示执行拓扑概览")}</strong>
                   <small>{t("在规划对话底部展示执行拓扑概览与结果写回状态。")}</small>
@@ -944,6 +952,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
                   ))}
                 </div>
               </div>
+              {usageOptions.map(([key, label, description]) => (
+                <label key={key} className="settings-toggle-row">
+                  <span>
+                    <strong>{label}</strong>
+                    <small>{description}</small>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={usageVisibility[key]}
+                    disabled={saving}
+                    onChange={event => setUsageDraft({ ...usageVisibility, [key]: event.target.checked })}
+                    aria-label={label}
+                  />
+                </label>
+              ))}
               </div>
               <h5 className="settings-ui-group-title">{t("重点色")}</h5>
               <p className="section-desc">{t("选择消息气泡、输入框控件与运行呼吸灯的重点色风格。")}</p>

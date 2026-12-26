@@ -110,7 +110,8 @@ jobs:
         timeout-minutes: 10
         run: npm run test:acp-compile
       - name: Verify private Graph path mapping through Planner switching and recovery
-        timeout-minutes: 10
+        # Two serial tests, each with a fresh native runtime (6 + 8 minutes on Windows).
+        timeout-minutes: ${{ runner.os == 'Windows' && 15 || 10 }}
         run: npm run test:graph-workspace
       - name: Verify Linux sandbox boundary unit tests
         if: runner.os == 'Linux'

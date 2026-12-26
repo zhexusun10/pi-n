@@ -90,6 +90,334 @@ async function assertSloganAligned(page, selector) {
   assert.ok(Math.abs(delta) < 0.5, `welcome text is centered over ${selector}, offset: ${delta}px`);
 }
 
+test("Codex quota defaults on, follows the login, and shows weekly or dual rings with hover details", { timeout: 60_000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce", hasTouch: true });
+  const errors = [];
+  const codex = { id: "openai-codex", name: "OpenAI Codex", methods: [], configured: true, authType: "oauth" };
+  let provider = codex, reads = 0;
+  const now = Math.floor(Date.now() / 1000);
+  let usage = { plan: "Pro", weekly: { remaining: 80, resetsAt: now + 604800 }, fiveHour: null, credits: 0 };
+  await context.addInitScript(repository => {
+    localStorage.setItem("pi_n_language_v1", "en");
+    localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Usage", lastOpened: 1 }]));
+  }, repository);
+  await context.route("**/api/*", async route => {
+    const command = new URL(route.request().url()).pathname.slice(5);
+    const body = route.request().postDataJSON();
+    if (command === "provider_auth" && body.operation === "codex_usage") {
+      reads++;
+      return route.fulfill({ json: { result: usage } });
+    }
+    const defaults = {
+      bootstrap, save_config: { ...bootstrap, config: body?.config }, history: conversation, snapshot: conversation, load_run: conversation,
+      get_file_changes: fixtureFileChanges(body), extension_command: { instance: "standalone", commands: [] },
+      snapshot_if_changed: { version: "fixed", snapshot: null }, repository_status: { repository, valid: true, error: null },
+      list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
+      provider_auth: { ...catalog, providers: [...catalog.providers, provider] },
+      pi_extensions: { globalDirectory: "mock", extensions: [] },
+    };
+    return route.fulfill({ json: { result: defaults[command] ?? null } });
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(10_000);
+  page.on("pageerror", error => errors.push(String(error)));
+  await page.clock.install();
+  const toggle = page.getByRole("checkbox", { name: "Show remaining Codex quota" });
+  const ring = page.getByRole("img", { name: "Remaining Codex quota" });
+  const panel = page.locator(".provider-usage-card");
+  async function checkIconAlignment() {
+    const icons = await page.locator(".sidebar-bottom svg").evaluateAll(icons => icons.map(icon => {
+      const { width, top, height } = icon.getBoundingClientRect();
+      return { width, center: top + height / 2 };
+    }));
+    assert.deepEqual(icons.map(icon => icon.width), [15, 18, 15]);
+    assert.ok(icons.every(icon => Math.abs(icon.center - icons[0].center) < 0.5), JSON.stringify(icons));
+  }
+  try {
+    await page.goto(origin, { waitUntil: "domcontentloaded" });
+    await ring.locator('circle[stroke-dasharray="80 100"]').waitFor();
+    assert.equal(await ring.locator("rect").count(), 1);
+    assert.equal(await page.locator(".provider-usage + .sidebar-theme-btn").count(), 1);
+    await checkIconAlignment();
+    assert.equal(await panel.count(), 0);
+    await ring.hover();
+    await panel.getByText("Usage from your Pro plan").waitFor();
+    assert.equal(await ring.evaluate(el => el.matches("button, a, [title]")), false);
+    assert.match(await panel.innerText(), /80% left/);
+    assert.match(await panel.innerText(), /Resets/);
+    assert.equal(await panel.getByText("5-hour limit").count(), 0);
+    assert.equal(await panel.getByText("0", { exact: true }).count(), 1);
+    await page.evaluate(() => { window.open = url => { window.lastUsageUrl = url; }; });
+    await panel.getByRole("button", { name: "Manage usage" }).click();
+    assert.equal(await page.evaluate(() => window.lastUsageUrl), "https://chatgpt.com/settings/usage?tab=overview");
+    await page.locator(".sidebar-theme-btn").hover();
+    await panel.waitFor({ state: "detached" });
+    await page.evaluate(() => { delete window.lastUsageUrl; });
+    await page.locator(".sidebar-bottom-btn").focus();
+    await page.keyboard.press("Tab");
+    const manage = panel.getByRole("button", { name: "Manage usage" });
+    await manage.waitFor();
+    await page.keyboard.press("Tab");
+    assert.ok(await manage.evaluate(el => el === document.activeElement));
+    await page.keyboard.press("Enter");
+    assert.equal(await page.evaluate(() => window.lastUsageUrl), "https://chatgpt.com/settings/usage?tab=overview");
+    await page.keyboard.press("Escape");
+    await panel.waitFor({ state: "detached" });
+    assert.ok(await ring.evaluate(el => el === document.activeElement));
+    await page.keyboard.press("Tab");
+    assert.ok(await page.locator(".sidebar-theme-btn").evaluate(el => el === document.activeElement));
+    await page.evaluate(() => { delete window.lastUsageUrl; });
+    await ring.tap();
+    await manage.waitFor();
+    assert.equal(await page.evaluate(() => window.lastUsageUrl), undefined);
+    await manage.tap();
+    assert.equal(await page.evaluate(() => window.lastUsageUrl), "https://chatgpt.com/settings/usage?tab=overview");
+    await page.touchscreen.tap(600, 200);
+    await panel.waitFor({ state: "detached" });
+    assert.equal(reads, 1, "hover, focus and tap reuse the initial snapshot");
+    usage = { ...usage, plan: "Business", fiveHour: { remaining: 9, resetsAt: now + 18000 }, credits: null };
+    await page.locator(".sidebar-theme-btn").click();
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await ring.locator('circle[stroke-dasharray="9 100"]').waitFor();
+    assert.equal(await ring.locator("g.provider-usage-low").count(), 1);
+    assert.equal(await ring.locator("g.provider-usage-low circle").last().evaluate(el => getComputedStyle(el).stroke), "rgb(255, 145, 145)");
+    assert.equal(await ring.locator("rect").count(), 0);
+    assert.equal(await ring.locator("g").count(), 2);
+    await checkIconAlignment();
+    await ring.hover();
+    await panel.getByText("5-hour limit").waitFor();
+    assert.equal(await panel.locator(".provider-usage-low").innerText(), "9% left");
+    assert.match(await panel.innerText(), /80% left/);
+    assert.equal(await panel.getByText("Credits").count(), 0);
+    await page.keyboard.press("Escape");
+    await panel.waitFor({ state: "detached" });
+    await openSettings(page);
+    assert.equal(await toggle.isChecked(), true);
+    assert.equal(await page.getByRole("checkbox", { name: "Show remaining Claude quota" }).isChecked(), true);
+    await toggle.uncheck();
+    assert.equal(await ring.count(), 1, "the live ring stays until Save");
+    await page.locator(".save-config-btn").click();
+    await ring.waitFor({ state: "detached" });
+    await page.clock.fastForward(310_000);
+    assert.equal(reads, 2, "turning the setting off stops refreshes");
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await openSettings(page);
+    assert.equal(await toggle.isChecked(), false, "an explicit opt-out persists");
+    assert.equal(await ring.count(), 0);
+    assert.equal(reads, 2);
+    await toggle.check();
+    await page.locator(".save-config-btn").click();
+    await ring.waitFor();
+    provider = { ...codex, id: "openai" };
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await openSettings(page);
+    assert.equal(await toggle.isChecked(), true);
+    assert.equal(await ring.count(), 0);
+    assert.equal(reads, 3, "no usage request for a non-Codex login");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("Claude quota is independent of Codex and only appears for an Anthropic OAuth login", { timeout: 45_000 }, async () => {
+  const context = await browser.newContext({ locale: "en-US", reducedMotion: "reduce" });
+  const errors = [];
+  let reads = 0, authType = "oauth";
+  await context.addInitScript(repository => {
+    localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Usage", lastOpened: 1 }]));
+    window.open = url => { window.lastUsageUrl = url; };
+  }, repository);
+  await context.route("**/api/*", async route => {
+    const command = new URL(route.request().url()).pathname.slice(5);
+    const body = route.request().postDataJSON();
+    if (command === "provider_auth" && body.operation === "claude_usage") {
+      reads++;
+      return route.fulfill({ json: { result: {
+        fiveHour: { remaining: 10, resetsAt: Math.floor(Date.now() / 1000) + 18000 }, weekly: { remaining: 0, resetsAt: null },
+        sonnet: { remaining: 72, resetsAt: null }, extra: { used: 1.25, limit: 10, currency: "USD" },
+      } } });
+    }
+    if (command === "provider_auth" && body.operation === "codex_usage") {
+      return route.fulfill({ json: { result: { weekly: { remaining: 65 }, plan: "Pro" } } });
+    }
+    const providers = [
+      { id: "anthropic", name: "Anthropic", configured: true, authType, methods: [] },
+      { id: "openai-codex", name: "Codex", configured: true, authType: "oauth", methods: [] },
+    ];
+    const result = {
+      bootstrap, save_config: { ...bootstrap, config: body.config }, provider_auth: { ...catalog, providers },
+      snapshot_if_changed: { version: "fixed", snapshot: null }, repository_status: { repository, valid: true, error: null },
+      extension_command: { instance: "standalone", commands: [] }, list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
+      pi_extensions: { globalDirectory: "mock", extensions: [] },
+    }[command];
+    await route.fulfill({ json: { result: result ?? null } });
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(8_000);
+  page.on("pageerror", error => errors.push(String(error)));
+  const claude = page.getByRole("img", { name: "Remaining Claude quota" });
+  const codex = page.getByRole("img", { name: "Remaining Codex quota" });
+  const hoverStyle = async target => {
+    await target.hover();
+    return target.evaluate(async el => {
+      const style = getComputedStyle(el);
+      const radius = style.borderRadius;
+      await Promise.all(el.getAnimations().map(animation => animation.finished));
+      return { background: style.backgroundColor, radius };
+    });
+  };
+  const panel = page.locator(".provider-usage-card");
+  try {
+    await page.goto(origin, { waitUntil: "domcontentloaded" });
+    await codex.waitFor();
+    await openSettings(page);
+    const toggle = page.getByRole("checkbox", { name: "Show remaining Claude quota" });
+    const group = page.locator('[aria-labelledby="ui-settings-title"] .settings-composer-row ~ .settings-toggle-row');
+    assert.deepEqual(await group.getByRole("checkbox").evaluateAll(inputs => inputs.map(input => [input.ariaLabel, input.checked])),
+      [["Show remaining Codex quota", true], ["Show remaining Claude quota", true]]);
+    await page.locator(".save-config-btn").click();
+    await page.locator(".settings-modal").waitFor({ state: "detached" });
+    await claude.locator('circle[stroke-dasharray="10 100"]').waitFor();
+    assert.equal(await claude.locator("g.provider-usage-low").count(), 1);
+    assert.equal(await claude.locator("g.provider-usage-low circle").evaluate(el => getComputedStyle(el).stroke), "rgb(239, 68, 68)");
+    assert.equal(await claude.locator("svg").getAttribute("width"), "18");
+    assert.notEqual(await claude.evaluate(el => getComputedStyle(el).color), await codex.evaluate(el => getComputedStyle(el).color));
+    const themeHover = await hoverStyle(page.locator(".sidebar-theme-btn"));
+    assert.notEqual(themeHover.background, "rgba(0, 0, 0, 0)");
+    assert.deepEqual(await hoverStyle(claude), themeHover);
+    await claude.click();
+    assert.equal(await page.evaluate(() => window.lastUsageUrl), undefined);
+    await panel.getByText("Sonnet weekly limit").waitFor();
+    assert.match(await panel.innerText(), /10% left[\s\S]*0% left[\s\S]*72% left[\s\S]*\$1\.25 \/ \$10\.00/);
+    assert.equal(await panel.locator(".provider-usage-low").innerText(), "0% left");
+    await panel.getByRole("button", { name: "Manage usage" }).click();
+    assert.equal(await page.evaluate(() => window.lastUsageUrl), "https://claude.ai/settings/usage");
+    assert.deepEqual(await hoverStyle(codex), themeHover);
+    assert.equal(await codex.evaluate(el => getComputedStyle(el).cursor), "default");
+    await codex.click();
+    assert.equal(await page.evaluate(() => window.lastUsageUrl), "https://claude.ai/settings/usage");
+    await panel.getByText("65% left").waitFor();
+    assert.doesNotMatch(await panel.innerText(), /Sonnet|Extra usage/);
+    authType = "api_key";
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await codex.waitFor();
+    assert.equal(await claude.count(), 0);
+    await openSettings(page);
+    assert.equal(await toggle.isChecked(), true, "the setting remains available without a subscription login");
+    assert.equal(await group.getByRole("checkbox").count(), 2);
+    assert.equal(reads, 1);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("Codex quota refreshes on the active and idle clocks, on completion and on stale hover", { timeout: 45_000 }, async () => {
+  const context = await browser.newContext({ locale: "en-US", reducedMotion: "reduce" });
+  const errors = [];
+  const running = new Set(["first", "second"]);
+  const poll = Promise.withResolvers();
+  const snapshot = runId => {
+    const active = running.has(runId);
+    return { ...conversation, runId, config: { ...config, model: "openai-codex/test" }, phase: active ? "running" : "completed",
+      events: active ? [] : [{ type: "finished", sequence: 2, timestamp: 100 }] };
+  };
+  let reads = 0, claudeReads = 0;
+  await context.addInitScript(repository => {
+    localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Usage", lastOpened: 1 }]));
+    localStorage.setItem("pi_n_codex_usage_v1", "1");
+  }, repository);
+  await context.route("**/api/*", async route => {
+    const command = new URL(route.request().url()).pathname.slice(5);
+    const body = route.request().postDataJSON();
+    if (command === "provider_auth" && body.operation === "codex_usage") {
+      const remaining = 100 - ++reads;
+      if (reads === 2) await poll.promise;
+      if (reads === 8) return route.fulfill({ status: 503, json: { error: "Simulated outage" } });
+      if (reads === 9) return route.fulfill({ json: { result: { retryAfterSeconds: 120 } } });
+      return route.fulfill({ json: { result: { plan: "Pro", weekly: { remaining }, credits: null } } });
+    }
+    if (command === "provider_auth" && body.operation === "claude_usage") {
+      return route.fulfill({ json: { result: { weekly: { remaining: 90 - ++claudeReads } } } });
+    }
+    const runs = ["first", "second"];
+    const result = {
+      bootstrap: { ...bootstrap, runs, conversations: fixtureSummaries(runs.map(snapshot)) },
+      provider_auth: { ...catalog, providers: ["openai-codex", "anthropic"].map(id =>
+        ({ id, name: id, configured: true, authType: "oauth", methods: [] })) },
+      snapshot_if_changed: { version: String(running.size), snapshot: snapshot(body.runId), activity: [] },
+      extension_command: { instance: "standalone", commands: [] },
+      repository_status: { repository, valid: true, error: null }, list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
+      pi_extensions: { globalDirectory: "mock", extensions: [] },
+    }[command];
+    await route.fulfill({ json: { result: result ?? null } });
+  });
+  const page = await context.newPage();
+  page.on("pageerror", error => errors.push(String(error)));
+  page.setDefaultTimeout(5_000);
+  await page.clock.install();
+  const ring = page.getByRole("img", { name: "Remaining Codex quota" });
+  const expectRead = n => ring.locator(`circle[stroke-dasharray="${100 - n} 100"]`).waitFor();
+  try {
+    await page.goto(origin, { waitUntil: "domcontentloaded", timeout: 20_000 });
+    await expectRead(1);
+    await page.locator('[data-run-id="first"] .running-pulse').waitFor();
+    await page.clock.fastForward(25_000);
+    assert.equal(reads, 1);
+    const polling = page.waitForRequest(request => request.url().endsWith("/api/provider_auth") &&
+      request.postDataJSON()?.operation === "codex_usage");
+    await page.clock.fastForward(6_000);
+    await polling;
+    running.delete("first");
+    await page.locator('[data-run-id="first"] .running-pulse').waitFor({ state: "detached" });
+    assert.equal(reads, 2, "the completion waits for the active poll");
+    poll.resolve();
+    await expectRead(2);
+    await page.clock.fastForward(10_500);
+    await expectRead(3); // The queued completion refresh runs even though the other turn is active.
+    await page.clock.fastForward(31_000);
+    await expectRead(4);
+    assert.equal(claudeReads, 1, "an unrelated provider does not poll every 30s or follow Codex completions");
+    running.delete("second");
+    await page.locator('[data-run-id="second"] .running-pulse').waitFor({ state: "detached" });
+    await page.clock.fastForward(10_500);
+    await expectRead(5); // A completion bypasses the normal clock after the burst window.
+    await page.clock.fastForward(40_000);
+    assert.equal(reads, 5, "no more 30s polls");
+    await page.clock.fastForward(21_000);
+    await expectRead(6);
+    await page.clock.fastForward(12_000);
+    await ring.hover();
+    await page.locator(".provider-usage-card").waitFor();
+    assert.equal(reads, 6);
+    await page.clock.fastForward(4_000);
+    await page.locator(".sidebar-theme-btn").hover();
+    assert.equal(reads, 6, "leaving the ring does not refresh");
+    await ring.hover();
+    await expectRead(7);
+    const card = page.locator(".provider-usage-card");
+    const confirmed = await card.innerText();
+    assert.match(confirmed, /93% left/);
+    assert.doesNotMatch(confirmed, /Last updated:/);
+    for (const expectedStatus of [503, 200]) {
+      const next = page.waitForResponse(res => res.url().endsWith("/api/provider_auth") &&
+        res.request().postDataJSON()?.operation === "codex_usage");
+      await page.clock.fastForward(expectedStatus === 503 ? 61_000 : 5_500);
+      const response = await next;
+      assert.equal(response.status(), expectedStatus);
+      await response.finished();
+      await page.evaluate(() => new Promise(requestAnimationFrame));
+      await expectRead(7);
+      assert.equal(await card.innerText(), confirmed, "failed refreshes leave the card unchanged");
+    }
+    await page.clock.fastForward(65_000);
+    assert.equal(reads, 9, "rate limiting keeps the last reading without a retry storm");
+    assert.equal(await card.innerText(), confirmed);
+    await expectRead(7);
+    await page.clock.fastForward(60_000);
+    await expectRead(10);
+    assert.match(await card.innerText(), /90% left/);
+    assert.deepEqual(errors, []);
+  } finally { poll.resolve(); await context.close(); }
+});
+
 test("Harness defaults keep Feedback opt-in and saved choices survive reload", { timeout: 90_000 }, async () => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
   let savedConfig = { ...config, maxParallel: 0, maxFeedback: 0, isolateParallelNodes: false, strictWorkspaceIsolation: true };
@@ -249,17 +577,24 @@ test("home always starts in Direct and Settings groups execution and UI cards cl
       "Mount Planner write and edit tools", "Enable Feedback",
     ], "planning, approval and Planner file-tool options share one card");
     assert.deepEqual(await uiCard.getByRole("checkbox").evaluateAll(inputs => inputs.map(input => input.getAttribute("aria-label"))), [
-      "Auto-expand chain of thought while running", "Hide Compile mode", "Show execution graph overview", "Completion notifications", "Notification sound",
-    ], "UI settings omits the removed Hide Auto mode toggle");
+      "Auto-expand chain of thought while running", "Enable Compile mode", "Show execution graph overview",
+      "Completion notifications", "Notification sound", "Show remaining Codex quota", "Show remaining Claude quota",
+    ], "quota controls remain visible even without a matching login");
+    const quotaRows = uiCard.locator(".settings-composer-row ~ .settings-toggle-row strong");
+    assert.deepEqual(await quotaRows.allTextContents(), ["Show remaining Codex quota", "Show remaining Claude quota"]);
+    assert.equal(await page.locator(".sidebar-usage-ring").count(), 0);
     assert.equal(await planningCard.locator(".role-model-settings").count(), 0, "execution settings remain separate from model settings");
     assert.equal(await page.locator(".role-model-group").count(), 2);
-    const hide = uiCard.getByRole("checkbox", { name: "Hide Compile mode" });
+    const enableCompile = uiCard.getByRole("checkbox", { name: "Enable Compile mode" });
     const overview = uiCard.getByRole("checkbox", { name: "Show execution graph overview" });
     const buttons = uiCard.locator(".settings-group-surface").getByRole("group", { name: "Composer buttons" }).getByRole("button");
     const actions = page.locator(".landing-screen .prompt-box-left-actions").getByRole("button");
     assert.deepEqual(await buttons.evaluateAll(items => items.map(item => item.ariaLabel)), ["Attachments", "Terminal", "Ambient Hook"]);
     assert.equal(await buttons.evaluateAll(items => items.every(item => item.ariaPressed === "true")), true);
-    await hide.check();
+    assert.equal(await enableCompile.isChecked(), true);
+    assert.equal(await overview.isChecked(), true);
+    assert.ok(await overview.evaluate(input => input.closest("label").classList.contains("is-suboption")));
+    await enableCompile.uncheck();
     await buttons.first().click();
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
@@ -276,9 +611,8 @@ test("home always starts in Direct and Settings groups execution and UI cards cl
     const firstLine = page.locator(".landing-title").first();
     const titleBefore = await firstLine.boundingBox();
     await openSettings(page);
-    assert.equal(await hide.isChecked(), false);
-    await overview.check();
-    await hide.check();
+    assert.equal(await enableCompile.isChecked(), true);
+    await enableCompile.uncheck();
     assert.equal(await overview.isDisabled(), true);
     assert.equal(await overview.isChecked(), false);
     await buttons.first().click();
@@ -305,12 +639,12 @@ test("home always starts in Direct and Settings groups execution and UI cards cl
     await page.emulateMedia({ reducedMotion: "no-preference" });
     await page.reload({ waitUntil: "domcontentloaded" });
     await openSettings(page);
-    assert.equal(await hide.isChecked(), true);
+    assert.equal(await enableCompile.isChecked(), false);
     assert.equal(await overview.isDisabled(), true);
     assert.deepEqual(await buttons.evaluateAll(items => items.map(item => item.ariaPressed)), ["false", "true", "false"]);
-    await hide.uncheck();
+    await enableCompile.check();
     assert.equal(await overview.isEnabled(), true);
-    assert.equal(await overview.isChecked(), true, "hiding Compile must not erase the overview opt-in");
+    assert.equal(await overview.isChecked(), true, "disabling Compile must not erase the overview preference");
     for (const button of await buttons.all()) await button.click();
     await saveWithTitleTransition(page, false);
     await actions.first().click();
@@ -321,7 +655,7 @@ test("home always starts in Direct and Settings groups execution and UI cards cl
     await compile.click();
     await assertSloganAligned(page, ".landing-composer .prompt-box-mode-selector");
     await openSettings(page);
-    await hide.check();
+    await enableCompile.uncheck();
     await buttons.first().click();
     await buttons.last().click();
     await saveWithTitleTransition(page, true);
@@ -338,7 +672,7 @@ test("home always starts in Direct and Settings groups execution and UI cards cl
     assert.equal(await direct.getAttribute("aria-pressed"), "true");
     await compile.click();
     await openSettings(page);
-    await hide.check();
+    await enableCompile.uncheck();
     await page.locator(".save-config-btn").click();
     await compile.waitFor({ state: "detached" });
     const request = page.waitForRequest("**/api/plan_goal_stream");
@@ -729,7 +1063,7 @@ test("Graph status labels and sidebar logo keep their colors when display prefer
   }
 });
 
-test("execution graph overview defaults off, sits between UI sections, and commits only on save", { timeout: 90_000 }, async () => {
+test("execution graph overview defaults on, sits under Compile, and commits only on save", { timeout: 90_000 }, async () => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
   const graphSnapshot = {
     ...conversation,
@@ -783,14 +1117,14 @@ test("execution graph overview defaults off, sits between UI sections, and commi
     await page.goto(origin, { waitUntil: "domcontentloaded" });
     await page.locator(`[data-run-id="${graphSnapshot.runId}"]`).click();
     await page.locator(".react-flow__node").first().waitFor();
-    assert.equal(await page.locator(".plan-summary-card").count(), 0, "execution graph overview is hidden by default");
+    await page.locator(".plan-summary-card").getByText("Execution time: 7s", { exact: true }).waitFor();
 
     await openSettings(page);
     const uiCard = page.getByRole("region", { name: "UI settings", exact: true });
     const cotToggle = uiCard.getByRole("checkbox", { name: "Auto-expand chain of thought while running", exact: true });
     const overviewToggle = uiCard.getByRole("checkbox", { name: "Show execution graph overview", exact: true });
     const backgroundGroup = uiCard.getByRole("group", { name: "Home background", exact: true });
-    assert.equal(await overviewToggle.isChecked(), false, "the overview toggle defaults off");
+    assert.equal(await overviewToggle.isChecked(), true, "the overview toggle defaults on");
     const [cotBox, overviewBox, backgroundBox] = await Promise.all([
       cotToggle.boundingBox(),
       overviewToggle.boundingBox(),
@@ -800,38 +1134,39 @@ test("execution graph overview defaults off, sits between UI sections, and commi
     assert.ok(cotBox.y < overviewBox.y && overviewBox.y < backgroundBox.y,
       "the overview toggle sits between reasoning auto-expand and home background");
 
-    await overviewToggle.check();
-    assert.equal(await page.locator(".plan-summary-card").count(), 0, "staging the toggle does not show the overview before save");
+    await overviewToggle.uncheck();
+    assert.equal(await page.locator(".plan-summary-card").count(), 1, "staging the toggle does not hide the overview before save");
     assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_execution_overview_v1")), null);
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
     await openSettings(page);
-    assert.equal(await overviewToggle.isChecked(), false, "Cancel discards the overview draft");
+    assert.equal(await overviewToggle.isChecked(), true, "Cancel discards the overview draft");
 
-    await overviewToggle.check();
+    await overviewToggle.uncheck();
     await page.locator(".save-config-btn").click();
     await page.getByRole("alert").filter({ hasText: "Mock save failed" }).waitFor();
-    assert.equal(await overviewToggle.isChecked(), true, "a failed save keeps the draft for retry");
-    assert.equal(await page.locator(".plan-summary-card").count(), 0);
+    assert.equal(await overviewToggle.isChecked(), false, "a failed save keeps the draft for retry");
+    assert.equal(await page.locator(".plan-summary-card").count(), 1);
     assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_execution_overview_v1")), null);
 
     failSave = false;
     await page.locator(".save-config-btn").click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
-    await page.locator(".plan-summary-card").getByText("Execution time: 7s", { exact: true }).waitFor();
-    assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_execution_overview_v1")), "1");
+    await page.locator(".plan-summary-card").waitFor({ state: "detached" });
+    assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_execution_overview_v1")), "0");
     assert.ok(saves.every(saved => !("executionOverview" in saved)), "display preferences stay out of backend configuration");
 
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.locator(`[data-run-id="${graphSnapshot.runId}"]`).click();
-    await page.locator(".plan-summary-card").waitFor();
+    await page.locator(".react-flow__node").first().waitFor();
+    assert.equal(await page.locator(".plan-summary-card").count(), 0);
     await openSettings(page);
-    assert.equal(await overviewToggle.isChecked(), true, "the enabled preference survives reload");
-    await overviewToggle.uncheck();
+    assert.equal(await overviewToggle.isChecked(), false, "the opt-out survives reload");
+    await overviewToggle.check();
     await page.locator(".save-config-btn").click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
-    await page.locator(".plan-summary-card").waitFor({ state: "detached" });
-    assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_execution_overview_v1")), "0");
+    await page.locator(".plan-summary-card").getByText("Execution time: 7s", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_execution_overview_v1")), "1");
     assert.deepEqual(errors, []);
   } finally {
     await context.close();

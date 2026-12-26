@@ -4,7 +4,10 @@ import type { ProviderCatalog } from "./services/providerAuth";
 
 // Shared by Settings and /model: no result cap, and newer numeric versions
 // precede older ones within alphabetically ordered model families.
-const modelNameParts = /\d+|\D+/g;
+// Keep each version together so "6 Astra" and "6.3 Astra" compare by
+// version before any suffix, rather than by the space versus the dot.
+const modelNameParts = /\d+(?:[._-]\d+)*|\D+/g;
+const modelVersionCollator = new Intl.Collator("en", { numeric: true });
 const modelTextCollator = new Intl.Collator(undefined, { sensitivity: "base" });
 
 function compareModelNames(left: string, right: string): number {
@@ -13,20 +16,12 @@ function compareModelNames(left: string, right: string): number {
   for (let i = 0; i < Math.min(leftParts.length, rightParts.length); i++) {
     const a = leftParts[i];
     const b = rightParts[i];
-    const numeric = /^\d+$/.test(a) && /^\d+$/.test(b);
-    const normalizedA = numeric ? a.replace(/^0+/, "") || "0" : a;
-    const normalizedB = numeric ? b.replace(/^0+/, "") || "0" : b;
-    const comparison = numeric
-      ? normalizedB.length - normalizedA.length || modelTextCollator.compare(normalizedB, normalizedA)
+    const comparison = /^\d/.test(a) && /^\d/.test(b)
+      ? modelVersionCollator.compare(b.replace(/[_-]/g, "."), a.replace(/[_-]/g, "."))
       : modelTextCollator.compare(a, b);
     if (comparison) return comparison;
   }
-  // 6.1 precedes 6; ordinary name suffixes keep alphabetical order.
-  const rest = leftParts.length > rightParts.length
-    ? leftParts.slice(rightParts.length)
-    : rightParts.slice(leftParts.length);
-  const versionSuffix = rest.length >= 2 && /^[.\-_]$/.test(rest[0]) && /^\d+$/.test(rest[1]);
-  return versionSuffix ? rightParts.length - leftParts.length : leftParts.length - rightParts.length;
+  return leftParts.length - rightParts.length;
 }
 
 export function availableCatalogModels(catalog: ProviderCatalog | null | undefined, includeHidden = false) {

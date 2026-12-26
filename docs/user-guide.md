@@ -81,13 +81,22 @@ After editing `~/.pi/agent/models.json`, open **Settings → Model configuration
 
 For OpenAI Codex OAuth, choose **Browser login (default)** in the sign-in panel below its Provider card, then click **Continue sign-in**. If your browser blocks the authorization page from opening, use the authorization link in that panel. Device-code login is also available. After successful authentication, the supported-provider list automatically collapses after a short confirmation period. Bound credentials start collapsed each time you reopen Settings.
 
+Both quota switches are always available directly below **Composer buttons** in **Settings → UI**. They default to on. Each sidebar ring appears only after you sign in to its subscription provider. Neither uses an API key or makes a model call:
+
+- **Show remaining Codex quota** uses your **OpenAI Codex** sign-in, not the separate OpenAI sign-in. Select **Manage usage** in the hover card to open the [ChatGPT usage overview](https://chatgpt.com/settings/usage?tab=overview).
+- **Show remaining Claude quota** uses your **Anthropic** subscription sign-in. The orange ring shows Claude plan usage, not a guarantee of included usage in Piⁿ. Third-party requests may be billed separately. Hover for model-specific limits and extra usage costs when available, or select **Manage usage** to open [Claude usage](https://claude.ai/settings/usage).
+
+A diamond in a single ring means a weekly limit. With two rings, the outer one shows weekly quota and the inner one shows five-hour quota. Each ring and its percentage turn red when less than 10% remains in that window. Hover, focus or tap a ring for remaining percentages and reset times. From the ring, press Tab to reach **Manage usage** or Escape to dismiss the card. Hovering, focusing or tapping refreshes readings at least **15 seconds** old. Visible rings check once a minute when idle. While conversations run, providers in use refresh every 30 seconds and other providers every five minutes. Turn completions trigger a check after two seconds, with a ten-second minimum between completion-driven requests. Quota windows are checked again three seconds after reset.
+
+Windows on the same backend share reads. On startup a signed local snapshot (up to 24 hours old, bound to the same subscription login) can display while fresh data loads. Only quota values, the measurement time and a verification tag are stored in the Pi agent directory, not credentials. Signing out clears that provider’s snapshot. Failed reads retry after 5, 15, 30, 60 and then 120 seconds, respecting provider cooldowns. The last successful values stay visible until their windows reset.
+
 If Pi^n also has its own `models.json`, local Pi definitions win for the same provider, model type and ID. Pi^n-only models remain. Chat (the default), image and classifier models can share an ID without replacing each other. The original Pi^n file is retained and backed up as `models.json.pi-n-backup`. To remove an old model that only exists in that file, remove it there as well. These files may contain credentials; keep them private. Merged snapshots are normally removed on exit, but a forced termination or crash may leave a `pi-n-models-*` directory in the system temporary directory; check it before sharing or cleaning temporary files.
 
 ## Customize the home screen
 
 In **Settings → UI**, choose **Tri-color grid** (the default), **Animated paths** or **+** to upload a custom background. You can import an image or use self-contained HTML, CSS, SVG or GLSL. Only the browser version runs background scripts, including JavaScript Canvas. Use code you trust.
 
-Under **Accent color**, choose **Blue** (the default), **Neutral** or **Custom**. Neutral uses dark controls in light mode and light controls in dark mode. For Custom, enter a hex color and either use the suggested message bubble tint or choose a second color, then save. Dark mode lightens dim accents for readability and keeps your saved hex values. Sidebar selection and hover backgrounds stay neutral gray with every accent. In the same card you can also configure **Auto-expand chain of thought while running**, **Show execution graph overview** (off by default), **Completion notifications** (system alerts when a background task finishes, with a desktop OS permission button when needed), and **Notification sound**. These preferences are stored in the current browser and do not change a conversation or backend settings.
+Under **Accent color**, choose **Blue** (the default), **Neutral** or **Custom**. Neutral uses dark controls in light mode and light controls in dark mode. For Custom, enter a hex color and either use the suggested message bubble tint or choose a second color, then save. Dark mode lightens dim accents for readability and keeps your saved hex values. Sidebar selection and hover backgrounds stay neutral gray with every accent. In the same card you can also configure **Auto-expand chain of thought while running**, **Enable Compile mode → Show execution graph overview** (on by default), **Completion notifications** (system alerts when a background task finishes, with a desktop OS permission button when needed), and **Notification sound**. These preferences are stored in the current browser and do not change a conversation or backend settings.
 
 ## Choose node workspace isolation
 
@@ -117,8 +126,8 @@ last explicit choice does not restore batch scheduling. A follow-up on a node
 that still has undelivered private work continues privately until that work is
 written back.
 
-Turn on **Settings → UI settings → Show execution graph overview** to see the dependency
-layers (off by default). Nodes do not wait for an entire layer to finish.
+Compile shows dependency layers by default. To hide them, turn off **Show execution graph overview**
+under **Settings → UI → Enable Compile mode**. Nodes do not wait for an entire layer to finish.
 
 If A and B both use private workspaces, B depends only on A and A has no other
 consumer, B can take over A's workspace without writing to the source directory first.

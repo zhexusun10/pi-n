@@ -4,6 +4,13 @@
 
 以下截图使用示例项目 `pulse-cloud`。对话、压测数据和测试结果均为演示内容。
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="readme-home-zh-dark.webp">
+    <img src="readme-home-zh.webp" width="100%" alt="首页侧栏列出两个工作区、置顶对话和分支，底部带菱形的 Codex Pro 额度环显示每周剩余额度。">
+  </picture>
+</p>
+
 ## Direct · 对照测试和代码改动
 
 同一会话的 10 个请求同时遇到令牌过期，应该刷新几次？左侧的回归测试验证只刷新一次，右侧的 `session.ts` 展示如何按会话合并请求。
@@ -59,13 +66,6 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="readme-home-zh-dark.webp">
-    <img src="readme-home-zh.webp" width="100%" alt="默认三色格子首页，侧栏中有两个工作区、置顶对话、分支和 Ambient 分组。">
-  </picture>
-</p>
-
-<p align="center">
-  <picture>
     <source media="(prefers-color-scheme: dark)" srcset="readme-prompt-zh-dark.webp">
     <img src="readme-prompt-zh.webp" width="700" alt="输入框中用 /goal 定义 OAuth 刷新的两条回归测试，已选择 Direct 并开启 Fast。">
   </picture>
@@ -77,6 +77,17 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="readme-branches-zh-dark.webp">
     <img src="readme-branches-zh.webp" width="500" alt="「登录与会话」分区中的 Direct 原对话与编号分支。右键菜单中，「创建分支」下方的「转到 Compile」已高亮。">
+  </picture>
+</p>
+
+### Codex 和 Claude 的实时套餐额度
+
+悬停或轻点侧栏底部的额度环，查看 5 小时和每周的剩余额度及重置时间。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="readme-codex-usage-zh-dark.webp">
+    <img src="readme-codex-usage-zh.webp" width="380" alt="Codex 额度卡片：5 小时额度剩余 62%，每周额度剩余 80%，下方分别列出重置时间。">
   </picture>
 </p>
 
@@ -106,7 +117,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="readme-composer-zh-dark.webp">
-    <img src="readme-composer-zh.webp" width="650" alt="隐藏 Compile 模式，保留附件、终端和 Ambient Hook 按钮。">
+    <img src="readme-composer-zh.webp" width="650" alt="关闭 Compile 模式，保留附件、终端和 Ambient Hook 按钮。">
   </picture>
 </p>
 <p align="center">

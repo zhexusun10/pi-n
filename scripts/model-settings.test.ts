@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { defaultConfig, normalizeMaxFeedback, normalizeMaxParallel, type Config, type ThinkingLevel } from "../src/types.ts";
 import { applyModelConfig, availableCatalogModels, defaultRoleThinkingLevel, normalizeModelThinkingLevels, planningModelRoles, providerIdForModel, resolveExecutionModelAndThinking, resolveRetryModelAndThinking, roleModelConfig, updateRoleModelConfig } from "../src/modelConfig.ts";
 import { RoleModelSettings, roleModelFields } from "../src/components/RoleModelSettings.tsx";
-import { providerAuth, hasUnsupportedCredentialCharacters, loadStorageCatalog, type ProviderCatalog } from "../src/services/providerAuth.ts";
+import { providerAuth, usageDue, hasUnsupportedCredentialCharacters, loadStorageCatalog, type ProviderCatalog } from "../src/services/providerAuth.ts";
 import { t } from "../src/i18n/index.ts";
 import { executionFixture } from "./fixtures/execution.ts";
 
@@ -115,6 +115,27 @@ test("model selectors order version numbers descending within alphabetical famil
     assert.deepEqual(values, ["Claude 10", "Claude 3", "GPT-10", "GPT-6.1", "GPT-6", "GPT-5.10", "GPT-5.3", "GPT-5.2", "GPT-5.1", "GPT-4"]);
   }
   assert.deepEqual(versions.models.map(model => model.name), names, "sorting must not mutate the catalog");
+});
+
+test("role selectors and visibility manager compare full versions before model suffixes", () => {
+  const names = [
+    "GPT-6 Astra", "GPT-6.2 Sol", "GPT-6.3 Astra", "GPT-6", "GPT-6 Luna", "GPT-6.10 Terra",
+    "Claude Opus 5 (Global)", "Claude Opus 5", "Claude Opus 5.5",
+  ];
+  const versions: ProviderCatalog = {
+    ...catalog,
+    models: names.map(name => ({ ...catalog.models[0], id: name, name })),
+    hiddenModels: ["example/GPT-6.10 Terra"],
+  };
+  const expected = [
+    "Claude Opus 5.5", "Claude Opus 5", "Claude Opus 5 (Global)",
+    "GPT-6.10 Terra", "GPT-6.3 Astra", "GPT-6.2 Sol", "GPT-6", "GPT-6 Astra", "GPT-6 Luna",
+  ];
+  assert.deepEqual(availableCatalogModels(versions, true).map(model => model.name), expected);
+  for (const { model } of roleModelFields(defaultConfig, versions).fields) {
+    assert.deepEqual(model.options.filter(option => option.value).map(option => option.label),
+      expected.filter(name => name !== "GPT-6.10 Terra"));
+  }
 });
 
 test("role selectors show the provider and preview only a visible inherited Node model", () => {
@@ -539,22 +560,23 @@ test('Harness settings preserve defaults and explicit selections, with feedback 
     const overviewToggle = uiCard.match(/<input\b[^>]*>/g)
       ?.find(input => input.includes(`aria-label="${t('显示执行拓扑概览')}"`));
     assert.ok(overviewToggle, 'execution graph overview checkbox is inside UI settings');
-    assert.doesNotMatch(overviewToggle ?? '', /checked=""/, 'execution graph overview is off by default');
-    const uiOrder = [t('执行时自动展开思维链'), t('显示执行拓扑概览'), t('首页背景')]
+    assert.match(overviewToggle, /checked=""/, 'execution graph overview is on by default');
+    const uiOrder = [t('执行时自动展开思维链'), t('打开 Compile 模式'), t('显示执行拓扑概览'), t('首页背景')]
       .map(label => uiCard.indexOf(label));
     assert.ok(uiOrder.every(index => index >= 0), 'all UI settings items are present');
     assert.deepEqual([...uiOrder].sort((a, b) => a - b), uiOrder,
       'execution graph overview sits between reasoning auto-expand and home background');
     try {
-      prefs.setExecutionOverview(true);
-      const enabled = renderToStaticMarkup(React.createElement(SettingsModal, {
+      prefs.setExecutionOverview(false);
+      const optedOut = renderToStaticMarkup(React.createElement(SettingsModal, {
         isOpen: true, onClose() {}, config: defaultConfig, dataPath: '', onSaveConfig() {},
       }));
-      const enabledToggle = enabled.match(/<input\b[^>]*>/g)
+      const optedOutToggle = optedOut.match(/<input\b[^>]*>/g)
         ?.find(input => input.includes(`aria-label="${t('显示执行拓扑概览')}"`));
-      assert.match(enabledToggle ?? '', /checked=""/, 'the overview toggle reflects the stored preference on open');
+      assert.ok(optedOutToggle);
+      assert.doesNotMatch(optedOutToggle, /checked=""/, 'the overview toggle reflects the stored preference on open');
     } finally {
-      prefs.setExecutionOverview(false);
+      prefs.setExecutionOverview(true);
     }
   } finally { await vite.close(); }
 });
@@ -843,6 +865,134 @@ test("provider catalog subscribers observe replacement and invalidation, but not
     unsubscribe();
     providerAuth.setCachedCatalog(original);
   }
+});
+
+test("Codex quota deduplicates reads but never reuses a snapshot across logins", async t => {
+  const original = providerAuth.getCachedCatalog();
+  t.after(() => providerAuth.setCachedCatalog(original));
+  const signedIn = { ...catalog, providers: [{ ...catalog.providers[0], id: "openai-codex", authType: "oauth" }] };
+  let reads = 0;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const { operation } = JSON.parse(String(init.body));
+    if (operation === "logout") return Response.json({ result: { loggedOut: true } });
+    assert.equal(operation, "codex_usage");
+    return Response.json({ result: { plan: "Pro", credits: ++reads, weekly: null, fiveHour: null } });
+  });
+  providerAuth.setCachedCatalog(signedIn);
+  const active = providerAuth.usageSession("openai-codex");
+  const first = providerAuth.usageRead("openai-codex");
+  assert.equal(first, providerAuth.usageRead("openai-codex"));
+  assert.equal((await first?.result)?.credits, 1);
+  assert.equal(providerAuth.lastUsage("openai-codex")?.credits, 1);
+  await providerAuth.logout("openai-codex");
+  assert.equal(providerAuth.lastUsage("openai-codex"), undefined);
+  assert.equal(providerAuth.usageSession("openai-codex"), null);
+  assert.equal(providerAuth.usageRead("openai-codex"), null);
+  providerAuth.setCachedCatalog(signedIn);
+  assert.notEqual(providerAuth.usageSession("openai-codex"), active);
+  assert.equal((await providerAuth.usageRead("openai-codex")?.result)?.credits, 2);
+});
+
+test("Codex quota refreshes a warm start, coalesces turns and retires an expired limit during backoff", async t => {
+  const original = providerAuth.getCachedCatalog();
+  t.after(() => providerAuth.setCachedCatalog(original));
+  const provider = "openai-codex";
+  providerAuth.setCachedCatalog({ ...catalog, providers: [{ ...catalog.providers[0], id: provider, authType: "oauth" }] });
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  let requests = 0;
+  const data = { weekly: { remaining: 61 }, fiveHour: { remaining: 9, resetsAt: now / 1000 + 25 } };
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const { cacheFirst } = JSON.parse(String(init.body));
+    assert.equal(cacheFirst, ++requests === 1);
+    if (requests === 1) return Response.json({ result: { cached: data, ageMs: 90_000 } });
+    if (requests === 4) return Response.json({ result: { retryAfterSeconds: 120 } });
+    return Response.json({ result: data });
+  });
+  const read = () => providerAuth.usageRead(provider, 60_000)!;
+  assert.deepEqual(await read().result, data);
+  const live = read();
+  await live.result;
+  assert.equal(requests, 2);
+  assert.equal(usageDue(live, 60_000), now + 28_000);
+  now += 12_000;
+  providerAuth.invalidateUsage(provider);
+  now += 1_000;
+  providerAuth.invalidateUsage(provider);
+  assert.equal(read(), live);
+  now += 1_000;
+  await read().result;
+  assert.equal(requests, 3, "completions wait two seconds and coalesce");
+  now += 8_000;
+  providerAuth.invalidateUsage(provider);
+  now += 2_000;
+  const blocked = read();
+  await assert.rejects(blocked.result, /rate limited/);
+  now += 4_000;
+  assert.equal(read(), blocked);
+  assert.equal(blocked.lastSuccess?.fiveHour, null, "a failed reset never displays the old five-hour reading");
+  assert.equal(blocked.lastSuccess?.weekly?.remaining, 61);
+  assert.equal(usageDue(blocked, 60_000), blocked.retryAt);
+  assert.equal(requests, 4);
+});
+
+test("Codex quota backs off failed requests and resets the delay after a good response", async t => {
+  const original = providerAuth.getCachedCatalog();
+  t.after(() => providerAuth.setCachedCatalog(original));
+  const provider = "openai-codex";
+  providerAuth.setCachedCatalog({ ...catalog, providers: [{ ...catalog.providers[0], id: provider, authType: "oauth" }] });
+  let now = Date.now(), offline = true;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "fetch", async () => offline
+    ? Response.json({ error: "offline" }, { status: 503 })
+    : Response.json({ result: { weekly: { remaining: 80 } } }));
+  const read = () => providerAuth.usageRead(provider)!;
+  for (const delay of [5, 15, 30, 60, 120, 120]) {
+    const failed = read();
+    await assert.rejects(failed.result);
+    assert.equal(usageDue(failed, 60_000), now + delay * 1000);
+    now += delay * 1000 - 1;
+    assert.equal(read(), failed);
+    now++;
+  }
+  offline = false;
+  const live = read();
+  await live.result;
+  now += 14_999;
+  assert.equal(read(), live);
+  now++;
+  offline = true;
+  const hover = read();
+  await assert.rejects(hover.result);
+  assert.equal(hover.retryAt, now + 5_000);
+  assert.equal(hover.lastSuccess?.weekly?.remaining, 80);
+});
+
+test("Claude quota respects Retry-After even on completion and does not block Codex", async t => {
+  const original = providerAuth.getCachedCatalog();
+  t.after(() => providerAuth.setCachedCatalog(original));
+  providerAuth.setCachedCatalog({ ...catalog, providers: ["anthropic", "openai-codex"].map(id =>
+    ({ ...catalog.providers[0], id, authType: "oauth" })) });
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let reads = 0;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const { operation } = JSON.parse(String(init.body));
+    if (operation === "claude_usage" && ++reads === 1) return Response.json({ result: { retryAfterSeconds: 120 } });
+    return Response.json({ result: { weekly: { remaining: 75 }, fiveHour: null } });
+  });
+  const first = providerAuth.usageRead("anthropic");
+  assert.ok(first);
+  providerAuth.invalidateUsage("anthropic");
+  assert.equal(providerAuth.usageRead("anthropic"), first, "a turn finishing during a poll must wait for its Retry-After");
+  await assert.rejects(first.result, /rate limited/);
+  now += 65_000;
+  providerAuth.invalidateUsage("anthropic");
+  assert.equal(providerAuth.usageRead("anthropic"), first);
+  assert.equal((await providerAuth.usageRead("openai-codex")?.result)?.weekly?.remaining, 75);
+  now += 56_000;
+  assert.equal((await providerAuth.usageRead("anthropic")?.result)?.weekly?.remaining, 75);
+  assert.equal(reads, 2);
 });
 
 test("providerAuth catalog cache stores and returns synchronously without redundant fetches", async () => {

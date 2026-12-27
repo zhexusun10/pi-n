@@ -84,10 +84,25 @@ fn create_private(runtime: &mut Runtime, mut graph: Graph, mut config: Config) {
         .unwrap();
 }
 
-fn runtime(root: &Path) -> Runtime {
+fn private_runtime(root: &Path) -> Runtime {
     let mut runtime = Runtime::open(root).unwrap();
     create_private(&mut runtime, graph(), config());
     runtime
+}
+
+// These scheduling tests use synthetic commit IDs. Drive the publication
+// acknowledgement explicitly, as the real writer does after installing files.
+fn finish_private_publication(runtime: &mut Runtime) {
+    assert!(runtime.jobs().unwrap().is_empty());
+    assert_eq!(runtime.state.phase, RunPhase::Publishing);
+    assert!(!runtime.state.publication.as_ref().unwrap().heads.is_empty());
+    runtime
+        .emit(EventKind::PublicationCompleted {
+            head: "published-head".into(),
+        })
+        .unwrap();
+    assert!(runtime.jobs().unwrap().is_empty());
+    assert_eq!(runtime.state.phase, RunPhase::Completed);
 }
 
 fn finish_wave(runtime: &mut Runtime, feedback_output: &str) {
@@ -115,7 +130,7 @@ fn finish_wave(runtime: &mut Runtime, feedback_output: &str) {
 #[test]
 fn settings_do_not_change_approved_run_or_future_jobs() {
     let temp = TempDir::new().unwrap();
-    let mut rt = runtime(temp.path());
+    let mut rt = private_runtime(temp.path());
     rt.approve().unwrap();
     let original = serde_json::to_value(&rt.state).unwrap();
     let version = rt.snapshot_version();
@@ -145,7 +160,7 @@ fn settings_do_not_change_approved_run_or_future_jobs() {
 #[test]
 fn workspace_selection_survives_restart_and_missing_load_preserves_state() {
     let temp = TempDir::new().unwrap();
-    let mut rt = runtime(temp.path());
+    let mut rt = private_runtime(temp.path());
     let first = rt.state.run_id.clone();
     rt.create(graph(), config()).unwrap();
     let second = rt.state.run_id.clone();
@@ -497,7 +512,7 @@ fn compiler_describes_feedback_invalidation_without_following_feedback_edges() {
     // Compare diagnostics with the actual invalidation event.
     let temp = TempDir::new().unwrap();
     let mut runtime = Runtime::open(temp.path()).unwrap();
-    runtime.create(candidate, config()).unwrap();
+    create_private(&mut runtime, candidate, config());
     runtime
         .emit(EventKind::Approved {
             base: "base".into(),
@@ -710,7 +725,7 @@ fn invalidation_follows_dependency_edges_only() {
 #[test]
 fn approval_is_mandatory_and_rejected_graph_does_not_execute() {
     let temp = TempDir::new().unwrap();
-    let mut runtime = runtime(temp.path());
+    let mut runtime = private_runtime(temp.path());
     assert!(runtime.jobs().unwrap().is_empty());
     assert!(!temp.path().join("worktrees").exists());
     assert!(runtime.pause(false).is_err());
@@ -722,13 +737,14 @@ fn approval_is_mandatory_and_rejected_graph_does_not_execute() {
 #[test]
 fn invalid_replacement_leaves_current_graph_unchanged() {
     let temp = TempDir::new().unwrap();
-    let mut runtime = runtime(temp.path());
+    let mut runtime = private_runtime(temp.path());
     let original = runtime.state.run_id.clone();
+    let original_graph = runtime.state.graph.clone();
     let mut invalid = graph();
     invalid.nodes[0].task.clear();
     assert!(runtime.create(invalid, config()).is_err());
     assert_eq!(runtime.state.run_id, original);
-    assert_eq!(runtime.state.graph, graph());
+    assert_eq!(runtime.state.graph, original_graph);
 }
 
 #[test]
@@ -749,9 +765,9 @@ fn feedback_has_exact_final_line_protocol() {
 }
 
 #[test]
-fn feedback_reexecutes_only_affected_branch_in_place() {
+fn feedback_reexecutes_only_the_affected_branch_in_fresh_private_workspaces() {
     let temp = TempDir::new().unwrap();
-    let mut runtime = runtime(temp.path());
+    let mut runtime = private_runtime(temp.path());
     runtime
         .emit(EventKind::Approved {
             base: "base".into(),
@@ -765,8 +781,7 @@ fn feedback_reexecutes_only_affected_branch_in_place() {
     assert_eq!(runtime.state.nodes["backend"].status, "completed");
     finish_wave(&mut runtime, "<ACCEPT>");
     finish_wave(&mut runtime, "<ACCEPT>");
-    assert!(runtime.jobs().unwrap().is_empty());
-    assert_eq!(runtime.state.phase, RunPhase::Completed);
+    finish_private_publication(&mut runtime);
     let frontend: Vec<_> = runtime
         .state
         .executions
@@ -782,7 +797,8 @@ fn feedback_reexecutes_only_affected_branch_in_place() {
         .unwrap();
     assert_ne!(frontend[0].session_id, review.session_id);
     assert_ne!(frontend[1].session_id, review.session_id);
-    assert_eq!(frontend[1].worktree, frontend[0].worktree);
+    assert_ne!(frontend[1].session_id, frontend[0].session_id);
+    assert_ne!(frontend[1].worktree, frontend[0].worktree);
     assert_eq!(
         runtime
             .state
@@ -936,8 +952,7 @@ fn exhausted_feedback_continues_downstream_without_rework_or_text_injection() {
                 .count(),
             limit + 1
         );
-        assert!(runtime.jobs().unwrap().is_empty());
-        assert_eq!(runtime.state.phase, RunPhase::Completed);
+        finish_private_publication(&mut runtime);
     }
 }
 
@@ -1022,7 +1037,7 @@ fn exhausted_budget_does_not_mask_execution_or_protocol_failures() {
         });
         let mut config = config();
         config.max_feedback = 0;
-        runtime.create(graph, config).unwrap();
+        create_private(&mut runtime, graph, config);
         runtime
             .emit(EventKind::Approved {
                 base: "base".into(),
@@ -1051,7 +1066,7 @@ fn acceptance_at_exhausted_budget_is_not_a_skipped_feedback_warning() {
     let mut runtime = Runtime::open(temp.path()).unwrap();
     let mut config = config();
     config.max_feedback = 0;
-    runtime.create(graph(), config).unwrap();
+    create_private(&mut runtime, graph(), config);
     runtime
         .emit(EventKind::Approved {
             base: "base".into(),
@@ -1077,7 +1092,7 @@ fn acceptance_at_exhausted_budget_is_not_a_skipped_feedback_warning() {
 #[test]
 fn failure_propagates_but_independent_work_remains_ready() {
     let temp = TempDir::new().unwrap();
-    let mut runtime = runtime(temp.path());
+    let mut runtime = private_runtime(temp.path());
     runtime
         .emit(EventKind::Approved {
             base: "base".into(),
@@ -1102,7 +1117,7 @@ fn failure_propagates_but_independent_work_remains_ready() {
 #[test]
 fn pause_drains_and_intervention_preserves_history() {
     let temp = TempDir::new().unwrap();
-    let mut runtime = runtime(temp.path());
+    let mut runtime = private_runtime(temp.path());
     runtime
         .emit(EventKind::Approved {
             base: "base".into(),
@@ -1149,12 +1164,13 @@ fn pause_drains_and_intervention_preserves_history() {
             < follow_up.task.find("Switch to React").unwrap()
     );
     assert!(runtime.state.nodes["spec"].pending_messages.is_empty());
-    assert_eq!(follow_up.execution.session_id, job.execution.session_id);
-    assert_eq!(follow_up.execution.worktree, job.execution.worktree);
-    assert_eq!(
-        follow_up.resume_execution_id.as_deref(),
-        Some(job.execution.id.as_str())
-    );
+    // The new private workspace forks the original conversation.
+    assert_ne!(follow_up.execution.session_id, job.execution.session_id);
+    assert_ne!(follow_up.execution.worktree, job.execution.worktree);
+    assert!(follow_up.resume_execution_id.is_none());
+    let source = follow_up.session_fork.as_ref().unwrap();
+    assert_eq!(source.id, job.execution.id);
+    assert_eq!(source.session_id, job.execution.session_id);
     assert_eq!(runtime.state.nodes["frontend"].pending_messages.len(), 1);
     assert!(
         runtime.jobs().unwrap().is_empty(),
@@ -1182,7 +1198,7 @@ fn pause_drains_and_intervention_preserves_history() {
 #[test]
 fn steer_does_not_invalidate_and_unrelated_running_node_does_not_block_follow_up() {
     let temp = TempDir::new().unwrap();
-    let mut runtime = runtime(temp.path());
+    let mut runtime = private_runtime(temp.path());
     runtime
         .emit(EventKind::Approved {
             base: "base".into(),
@@ -1233,7 +1249,7 @@ fn steer_does_not_invalidate_and_unrelated_running_node_does_not_block_follow_up
 #[test]
 fn steer_attachments_survive_replay_and_request_identity_is_required() {
     let temp = TempDir::new().unwrap();
-    let mut runtime = runtime(temp.path());
+    let mut runtime = private_runtime(temp.path());
     let instruction = "<file name=\"notes.txt\">\nunique token\n</file>\nclarify";
     let image = ImageAttachment {
         r#type: "image".into(),
@@ -1267,7 +1283,7 @@ fn steer_attachments_survive_replay_and_request_identity_is_required() {
 #[test]
 fn sqlite_replay_restores_state_and_crash_marks_running_attempt_failed() {
     let temp = TempDir::new().unwrap();
-    let mut runtime = runtime(temp.path());
+    let mut runtime = private_runtime(temp.path());
     runtime
         .emit(EventKind::Approved {
             base: "base".into(),
@@ -1289,7 +1305,7 @@ fn sqlite_replay_restores_state_and_crash_marks_running_attempt_failed() {
 #[test]
 fn load_run_switches_active_state_and_allows_continuation() {
     let temp = TempDir::new().unwrap();
-    let mut rt = runtime(temp.path());
+    let mut rt = private_runtime(temp.path());
     let run1 = rt.state.run_id.clone();
     rt.approve().unwrap();
 
@@ -1312,7 +1328,8 @@ fn load_run_switches_active_state_and_allows_continuation() {
 #[test]
 fn actual_shared_source_parallel_and_feedback_fixture_complete() {
     let temp = TempDir::new().unwrap();
-    let mut runtime = runtime(temp.path());
+    let mut runtime = Runtime::open(temp.path()).unwrap();
+    runtime.create(graph(), config()).unwrap();
     runtime.approve().unwrap();
     loop {
         let jobs = runtime.jobs().unwrap();
@@ -1347,20 +1364,23 @@ fn actual_shared_source_parallel_and_feedback_fixture_complete() {
         runtime.state.nodes
     );
     assert_eq!(runtime.state.executions.len(), 6);
-    let final_workspace = Path::new(&runtime.state.executions.last().unwrap().worktree);
-    for file in ["spec.md", "frontend.md", "backend.md"] {
-        assert!(final_workspace.join(file).exists());
+    let source = temp
+        .path()
+        .join(pi_n::fixture::REPOSITORY)
+        .canonicalize()
+        .unwrap();
+    for execution in &runtime.state.executions {
+        assert_eq!(fs::canonicalize(&execution.worktree).unwrap(), source);
     }
-    assert!(fs::read_to_string(final_workspace.join("frontend.md"))
+    for file in ["spec.md", "frontend.md", "backend.md"] {
+        assert!(source.join(file).exists());
+    }
+    assert!(fs::read_to_string(source.join("frontend.md"))
         .unwrap()
         .contains("Attempt 2"));
-    assert!(!workspace::git(
-        &temp.path().join("fixture-repository"),
-        &["status", "--porcelain"]
-    )
-    .unwrap()
-    .is_empty());
-    assert!(temp.path().join("fixture-repository/frontend.md").exists());
+    assert!(!workspace::git(&source, &["status", "--porcelain"])
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -1577,12 +1597,8 @@ fn human_resolved_workspace_is_imported_before_fresh_execution() {
     let resolved_head = workspace::git(workspace_path, &["rev-parse", "HEAD"]).unwrap();
     assert!(workspace::git(&repository, &["cat-file", "-e", &resolved_head]).is_err());
 
-    runtime
-        .emit(EventKind::Blocked {
-            node: "worker".into(),
-            error: ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition blocked"),
-        })
-        .unwrap();
+    // finish records the block together with the failed attempt.
+    assert_eq!(runtime.state.nodes["worker"].status, "blocked");
     runtime.pause(true).unwrap();
     runtime.resolved("worker").unwrap();
     assert_eq!(

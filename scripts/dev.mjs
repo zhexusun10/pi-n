@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { lstatSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -50,17 +50,31 @@ function devBuildContext(installationRoot, env) {
   }
 }
 
-function executableIdentity(path) {
+function fileIdentity(path) {
   const stat = lstatSync(path, { bigint: true });
   if (!stat.isFile() || stat.size === 0n) return null;
   return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
 }
 
-function backendBuildUpToDate(root, binary, stampPath, context) {
+// Cargo's binary dep-info includes include_str! / include_bytes! inputs from
+// outside the Rust crates. Only accept a single rule for this executable.
+// Cargo escapes spaces with a backslash, including in the target path.
+function cargoInputsFresh(binary, depInfo, isFresh) {
+  const rule = readFileSync(depInfo, 'utf8').trimEnd();
+  const prefix = binary.replaceAll(' ', '\\ ') + ': ';
+  if (!rule.startsWith(prefix) || /[\r\n]/.test(rule)) return false;
+  return rule.slice(prefix.length).split(/(?<!\\) /).every(token => {
+    const path = token.replaceAll('\\ ', ' ');
+    return isAbsolute(path) && isFresh(path);
+  });
+}
+
+function backendBuildUpToDate(root, binary, depInfo, stampPath, context) {
   try {
     const stamp = JSON.parse(readFileSync(stampPath, 'utf8'));
     if (stamp?.version !== DEV_BUILD_STAMP_VERSION || stamp.context !== context || !stamp.identity ||
-        stamp.identity !== executableIdentity(binary) || !Number.isFinite(stamp.startedAt)) return false;
+        stamp.identity !== fileIdentity(binary) || !Number.isFinite(stamp.startedAt) ||
+        !stamp.depIdentity || stamp.depIdentity !== fileIdentity(depInfo)) return false;
 
     // Compare inputs to when Cargo checked them, not to the executable's mtime:
     // a no-op Cargo build can validate newer inputs without relinking.
@@ -78,7 +92,8 @@ function backendBuildUpToDate(root, binary, stampPath, context) {
     const host = join(root, 'crates', 'host');
     return ['Cargo.toml', 'Cargo.lock', 'build.rs'].every(file => isFresh(join(root, 'backend', file))) &&
       ['src', 'resources'].every(dir => treeFresh(join(root, 'backend', dir))) &&
-      isFresh(join(host, 'Cargo.toml')) && treeFresh(join(host, 'src'));
+      isFresh(join(host, 'Cargo.toml')) && treeFresh(join(host, 'src')) &&
+      cargoInputsFresh(binary, depInfo, isFresh);
   } catch {
     return false;
   }
@@ -93,8 +108,9 @@ export async function prepareDevBackend(installationRoot, env, start, onBuild = 
   const debugDir = join(targetBase, 'debug');
   const expected = join(debugDir, process.platform === 'win32' ? 'pi-n.exe' : 'pi-n');
   const stampPath = join(debugDir, DEV_BUILD_STAMP);
+  const depInfo = join(debugDir, 'pi-n.d');
   const context = devBuildContext(installationRoot, env);
-  if (context && env.PI_N_FORCE_BUILD !== '1' && backendBuildUpToDate(installationRoot, expected, stampPath, context)) {
+  if (context && env.PI_N_FORCE_BUILD !== '1' && backendBuildUpToDate(installationRoot, expected, depInfo, stampPath, context)) {
     return { binary: expected, built: false, cleanAfterBuild: false };
   }
   // Retire the old stamp even if a configured build uses another output path.
@@ -118,12 +134,13 @@ export async function prepareDevBackend(installationRoot, env, start, onBuild = 
   if (code !== 0) throw new Error(`Cargo backend build failed (${signal ?? code}).`);
   if (artifacts.size !== 1) throw new Error('Cargo must report exactly one pi-n backend executable for dev.');
   const [[binary, fresh]] = artifacts;
-  const identity = executableIdentity(binary);
+  const identity = fileIdentity(binary);
   if (!identity) throw new Error(`Cargo did not produce a usable backend executable: ${binary}`);
   const defaultLayout = context !== null && binary === expected;
   if (defaultLayout) {
     try {
-      writeFileSync(stampPath, `${JSON.stringify({ version: DEV_BUILD_STAMP_VERSION, context, startedAt, identity })}\n`);
+      const depIdentity = fileIdentity(depInfo);
+      writeFileSync(stampPath, `${JSON.stringify({ version: DEV_BUILD_STAMP_VERSION, context, startedAt, identity, depIdentity })}\n`);
     } catch {}
   }
   // Cleanup assumes the default layout and can itself replace the top-level

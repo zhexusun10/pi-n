@@ -696,7 +696,9 @@ test('desktop exports preserve other targets and retire stale updater files', t 
 
 test('Tauri bundle directory matches host vs cross-target before the bundle exists', t => {
   const dir = tempDir(t);
-  const hostTarget = resolveDesktopTarget(null);
+  // Exercise native path selection even on Linux, which has no Tauri installer.
+  const hostTarget = Object.values(DESKTOP_TARGETS).find(target => hostTargetMatches(target)) ??
+    { platform: process.platform, arch: process.arch, rustTriple: 'test-host' };
   assert.equal(tauriTargetBundleDir(hostTarget, { CARGO_TARGET_DIR: dir }), join(dir, 'release', 'bundle'));
   assert.equal(tauriTargetBundleDir(hostTarget, { CARGO_TARGET_DIR: dir, CARGO_BUILD_TARGET: hostTarget.rustTriple }),
     join(dir, hostTarget.rustTriple, 'release', 'bundle'));

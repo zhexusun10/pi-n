@@ -2,18 +2,18 @@
 // a local overlay). Imports the pinned Pi implementation so the produced bytes
 // are exactly what upstream validation expects.
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import {
-  createModelDataManifest,
-  MODEL_DATA_MANIFEST_FILE,
-  readModelDataStructure,
-} from '../pi/packages/ai/scripts/model-data.ts';
 
 // Same fixed stamp as upstream catalog hydration: identical merged input yields
 // identical bytes, so rebuilds stay reproducible.
 const HYDRATION_STAMP = '1970-01-01T00:00:00.000Z';
 
 export function regenerateModelDataManifest(packageRoot) {
+  // Only overlay generation needs upstream code. Release verifiers also
+  // import the baseline helpers in checkouts without the Pi submodule.
+  const { createModelDataManifest, MODEL_DATA_MANIFEST_FILE, readModelDataStructure } =
+    createRequire(import.meta.url)('../pi/packages/ai/scripts/model-data.ts');
   const dataDir = join(packageRoot, 'src', 'providers', 'data');
   const structure = readModelDataStructure(packageRoot);
   const files = Object.fromEntries(readdirSync(dataDir)

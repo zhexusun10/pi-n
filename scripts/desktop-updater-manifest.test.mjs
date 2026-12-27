@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { root } from './ensure-deps.mjs';
 import {
@@ -720,6 +720,30 @@ test('release preflight checks the tag before Pi checkout or npm installation', 
   const drift = check(`v${version}`);
   assert.equal(drift.status, 1);
   assert.match(drift.stderr, /Desktop version mismatch/);
+});
+
+test('release artifact checks start without a Pi checkout or npm installation', t => {
+  // verify-arm64 checks downloaded packages in a fresh source checkout.
+  const dir = tempDir(t);
+  const scripts = readdirSync(join(root, 'scripts'))
+    .filter(name => name.endsWith('.mjs') && !name.endsWith('.test.mjs'));
+  for (const path of [
+    ...scripts.map(name => join('scripts', name)),
+    'package.json', 'src-tauri/tauri.conf.json', 'src/services/apiContract.generated.ts',
+    'engine/pi-lock.json', 'engine/extension-manifest.mjs', 'engine/contracts/bundled-extensions.json',
+  ]) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    copyFileSync(join(root, path), join(dir, path));
+  }
+  // Both CLIs must reach their own argument validation before reading an artifact.
+  for (const [script, diagnostic] of [
+    ['verify-desktop-package.mjs', /Usage: node scripts\/verify-desktop-package/],
+    ['smoke-release.mjs', /Release smoke requires a matching platform and architecture/],
+  ]) {
+    const result = spawnSync(process.execPath, [join('scripts', script)], { cwd: dir, encoding: 'utf8' });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, diagnostic);
+  }
 });
 
 test('release workflow enforces least-privilege permissions, desktop + archive builds, safe secret handling, and published-release protection', () => {

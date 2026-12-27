@@ -310,6 +310,32 @@ test('dev rebuilds for host source and manifest changes but ignores host build o
   await launch(root, false);
 });
 
+test('dev rebuilds when Cargo inputs outside the Rust crates change without a new commit', async t => {
+  const { root, launch } = cargoFixture(t);
+  const inputs = [
+    'api-contract.lock', 'execution-contract.lock', 'engine/contracts/bundled-extensions.json',
+    'engine/session-environment.json', 'package.json', 'future input # 1.txt',
+  ];
+  for (const file of inputs) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), 'a');
+  }
+  const includes = inputs.map(file => `include_str!("../../${file}")`);
+  writeFileSync(join(root, 'backend/src/main.rs'),
+    `fn main() { println!("{}", [${includes.join(', ')}].concat()); }`);
+  assert.equal((await launch(root, true)).output, 'a'.repeat(inputs.length));
+  for (const [index, file] of inputs.entries()) {
+    await launch(root, false);
+    writeFileSync(join(root, file), 'b');
+    assert.equal((await launch(root, true)).output, 'b'.repeat(index + 1) + 'a'.repeat(inputs.length - index - 1), file);
+  }
+  await launch(root, false);
+  // A missing dependency list cannot authorize reuse of the last binary.
+  rmSync(join(root, 'backend/target/debug/pi-n.d'));
+  await launch(root, true);
+  await launch(root, false);
+});
+
 test('dev refreshes the embedded commit on ordinary and packed worktree branch advances', async t => {
   const { dir, root, run, commit, launch, head } = cargoFixture(t);
   await launch(root, true);

@@ -43,6 +43,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Browser and desktop development builds now recheck files embedded by Cargo, including protocol locks and extension declarations, even when the Git commit stays the same.
+- Release checks can verify downloaded archives and desktop packages from a checkout without the Pi submodule. Only local model catalog generation needs the upstream manifest tools.
 - Background Bash and Code Mode notifications preserve literal `<`, `>` and `&` characters and the same output preview as the foreground. Tags and log links no longer displace output.
 - A malformed cleanup request cannot broaden its target to all history or all resident processes. Database owners, including private Compile, refuse partial SQLite restores and incomplete per-Run indexes without repairing or replacing the originals.
 - After a desktop reconnect, startup restores the active conversation and a recovered graph save opens the new Run without resending the write or taking over another conversation.

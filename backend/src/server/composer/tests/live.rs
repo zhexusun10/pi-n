@@ -443,6 +443,9 @@ if fault != 'LostRpc': sys.stdin.read()
             assert_eq!(dispatch(&foreign, "control", body).unwrap_err().code, ErrorCode::Conflict);
         }
         changed["operation"] = json!("catalog");
+        for field in ["requestId", "queuedMessageId"] {
+            changed.as_object_mut().unwrap().remove(field);
+        }
         rejected(&foreign, changed, 409);
         let rt = foreign.runtime.lock().unwrap();
         assert_eq!(rt.state.event_cursor(), before);

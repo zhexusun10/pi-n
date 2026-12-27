@@ -688,7 +688,8 @@ mod live_input {
         fs::write(&script, r#"import json, os, pathlib, sys, threading
 threading.Timer(15, lambda: os._exit(99)).start()
 def emit(**args): print(json.dumps(args), flush=True)
-json.loads(sys.stdin.readline())
+opening = json.loads(sys.stdin.readline())
+emit(type='response', id=opening['id'], command='prompt', success=True, data={'disposition':'started'})
 emit(type='tool_execution_start', toolCallId='ready')
 rejecting = True
 for line in sys.stdin:
@@ -699,7 +700,8 @@ for line in sys.stdin:
         continue
     rejecting = False
     if cmd['type'] == 'abort': emit(type='tool_execution_start', toolCallId='aborting')
-    emit(type='response', id=cmd['id'], command=cmd['type'], success=True)
+    data = {'disposition':'queued'} if cmd['type'] == 'prompt' else {}
+    emit(type='response', id=cmd['id'], command=cmd['type'], success=True, data=data)
     if cmd['type'] == 'prompt' and json.loads(cmd['message'].removeprefix('\0pi-n-v1:'))['text'] == 'finish':
         emit(type='message_end', message=dict(role='assistant',content=[dict(type='text',text='done')]))
         emit(type='agent_settled')

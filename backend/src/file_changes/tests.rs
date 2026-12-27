@@ -15,7 +15,8 @@ fn direct_baselines_require_explicit_volume_and_dirty_evidence() {
         let baseline: DirectBaseline = serde_json::from_value(
             serde_json::json!({"head":head,"dirty":[dirty],"fold":fold})
         ).unwrap();
-        assert_eq!(baseline.can_verify("readme.md"), !fold);
+        let alias = crate::path_identity::fold_relative_path("readme.md", fold);
+        assert_eq!(baseline.can_verify("readme.md"), alias != dirty);
         assert!(!baseline.can_verify("README.md"));
         assert!(baseline.can_verify("clean.txt"));
     }

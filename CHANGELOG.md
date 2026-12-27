@@ -69,6 +69,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Ambient Hook messages that start with `/` now reach Direct and Compile as text rather than Pi commands. Creating a Hook from Compile with `/ambient hook` clears the submitted command when the new Direct opens, just like `/ambienthook`.
 - Pausing an Ambient Hook no longer loses a queued turn that was about to be claimed. The sidebar refreshes when a manifest becomes invalid or is removed, including while Piⁿ is closed. Explicitly null destinations are rejected instead of starting a new Direct.
 - One-time Ambient Hook listeners no longer restart while a slow final event is still being handed off.
+- A private node can continue in a fixed environment after taking over its parent's checkout. Unpublished parent snapshots no longer force the current writer into another directory.
+- The local API accepts an optional `executionId` on `intervene` so a message bound to an earlier attempt cannot reach its replacement.
+- Updated CI fixtures for per-node workspaces, independent write-back, Pi session hooks and the current browser API. The macOS checks no longer depend on the runner's locale or temporary-directory alias.
 - The Ambient Hook benchmark now omits the source Run ID for unbound drafts and verifies the current authoring template and check command.
 - Session details now use consistent spacing below the heading and no longer insert blank lines between fields when copied.
 - Added English editions of the benchmark and native acceptance guides and separated English and Chinese documentation for A2A, T3 Code and model-facing text.

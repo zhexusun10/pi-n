@@ -377,7 +377,7 @@ controls! {
     InterruptSteer => (node, executionId, requestId, instruction; images, literalSlash, streamingBehavior),
     InterruptSteerPlanner => (planningId, requestId, instruction; images, literalSlash, streamingBehavior),
     MessageNode => (node, instruction; images),
-    Intervene => (node, requestId, instruction; images, literalSlash, streamingBehavior, commandInstance),
+    Intervene => (node, requestId, instruction; executionId, images, literalSlash, streamingBehavior, commandInstance),
     ContinueMerger => (node, executionId, requestId, instruction; images, literalSlash, streamingBehavior),
 }
 

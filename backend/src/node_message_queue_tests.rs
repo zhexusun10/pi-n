@@ -917,7 +917,7 @@ fn node_message_queue_survives_checkpoint_restart_and_claims_exactly_once() {
 }
 
 #[test]
-fn node_message_queue_legacy_checkpoint_rebuilds_pending_turns_without_rewriting_events() {
+fn node_message_queue_rejects_incomplete_checkpoint_without_rewriting_events() {
     let (_temp, _source, mut runtime) = setup(true, single());
     complete_first(&mut runtime);
     runtime.pause(true).unwrap();
@@ -942,9 +942,14 @@ fn node_message_queue_legacy_checkpoint_rebuilds_pending_turns_without_rewriting
         ],
     )
     .unwrap();
-    let replayed = runtime.store.load(&runtime.state.run_id).unwrap();
-    assert_eq!(replayed.nodes["task"].pending_messages.len(), 2);
-    assert_eq!(replayed.events.len(), runtime.state.events.len());
+    let error = runtime.store.load(&runtime.state.run_id).unwrap_err();
+    assert!(error.contains("Unsupported checkpoint layout"), "{error}");
+    let stored: String = db.query_row("SELECT payload FROM checkpoints WHERE run_id=?1",
+        [&runtime.state.run_id], |row| row.get(0)).unwrap();
+    assert_eq!(stored, projection.to_string());
+    let count: usize = db.query_row("SELECT count(*) FROM events WHERE run_id=?1",
+        [&runtime.state.run_id], |row| row.get(0)).unwrap();
+    assert_eq!(count, runtime.state.events.len());
 }
 
 #[test]
@@ -997,13 +1002,7 @@ fn node_message_queue_waits_for_capacity_without_cross_node_claims() {
 
 #[test]
 fn node_message_queue_post_publication_keeps_source_direct_mode_across_restart() {
-    let (_temp, source, mut runtime) = setup(true, single());
-    complete_first(&mut runtime);
-    runtime
-        .emit(EventKind::PublicationCompleted {
-            head: runtime.state.base.clone(),
-        })
-        .unwrap();
+    let (_temp, source, mut runtime) = post_publication::published_shared_task(true);
     runtime.intervene("task", "source first").unwrap();
     runtime.intervene("task", "source second").unwrap();
     let root = runtime.root.clone();

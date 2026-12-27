@@ -477,7 +477,7 @@ fn failed_planner_revision_keeps_graph_and_refreshes_source_for_later_nodes() {
         };
         let graph = Graph {
             nodes: vec![Node {
-                isolated_workspace: None,
+                isolated_workspace: Some(true),
                 id: "worker".into(),
                 task: "original task".into(),
             }],

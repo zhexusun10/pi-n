@@ -570,7 +570,7 @@ test(`an image edit cannot resume a later pause observed during conversion (init
     edits.push(edit);
     current.originalGoal = current.graph.nodes[0].task = edit.instruction;
     event("conversation_edited", { target: "task", nodes: ["task"], first_turn: true,
-      instruction: edit.instruction, from_execution_id: first.id, images: edit.images });
+      instruction: edit.instruction, from_execution_id: first.id, retained_steer_sequences: [], images: edit.images });
     await route.fulfill({ json: { result: fixtureSnapshot(current) } });
   });
   await open();

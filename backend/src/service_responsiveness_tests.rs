@@ -329,10 +329,6 @@ fn cold_dag_followup_recovers_between_workers_without_replaying_finished_turns()
         let body = json!({"runId":rt.state.run_id, "detail":"metadata", "withVersion":true});
         drop(rt);
         let read = run_queries::cold_snapshot(&service, false, &body).unwrap().unwrap();
-        if isolated_workspace.is_none() {
-            assert!(read["version"].is_string(), "legacy follow-ups can remain settled");
-            continue;
-        }
         assert_eq!(read["phase"], "followup");
         assert!(read["version"].is_null(), "navigation must leave recovery to the poll");
         assert!(run_queries::cold_snapshot(&service, true, &body).unwrap().is_none());
@@ -786,7 +782,8 @@ fn run_lookup_scoped_snapshots_fence_a_switch_after_routing() {
     assert_eq!(poll["version"], "A:previous");
     assert!(poll["snapshot"].is_null() && poll["delta"].is_null());
     assert_eq!(dispatch(&routed, "snapshot", serde_json::json!({"runId":"A"})).unwrap_err().code, ErrorCode::RunLookupBusy);
-    assert_eq!(dispatch(&routed, "snapshot", body).unwrap()["runId"], "A");
+    let snapshot = serde_json::json!({"runId":"A", "detail":"metadata", "withVersion":true});
+    assert_eq!(dispatch(&routed, "snapshot", snapshot).unwrap()["runId"], "A");
     assert_eq!(dispatch(&primary, "snapshot", serde_json::json!({})).unwrap()["runId"], "B");
 }
 

@@ -3,7 +3,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AgentSession } from './pi-compat.ts';
 import { continuationMessage, type openingAdmission } from './execution-host.ts';
-import { sessionOpening, isExtensionCommand } from './command-opening.ts';
+import { sessionOpening, isExtensionCommand, startPreparedTurn } from './command-opening.ts';
 import { decodeMailboxFrame, type MailboxAction, type MailboxInput } from './rpc-prompt.ts';
 import { editorRequest, editorSubmitted } from './session-editor.ts';
 import { bindQueueAccess, type PiQueue, type QueueIdentity, type UserMessage } from './queue-access.ts';
@@ -110,6 +110,7 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
   const { agent } = session;
   const { admission } = policy;
   const queue = bindQueueAccess(session, pi, {
+    start: (trigger, run) => startPreparedTurn(session, trigger, run),
     admission, enabled: () => !!policy.transport(), isRpc: policy.isRpc,
     posted(message) {
       const input = queueInput.getStore();

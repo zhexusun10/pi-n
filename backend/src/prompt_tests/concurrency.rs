@@ -442,10 +442,10 @@ fn feedback_drains_its_component_then_exhaustion_releases_consumers() {
     }
 
     let script = root.join("worker.sh");
-    fs::write(&script, format!(r#"task=$(cat)
+    fs::write(&script, crate::fixture::read_shell_task() + &format!(r#"
 case "$task" in
   slow) echo started > '{slow_started}'; while [ ! -f '{release}' ]; do sleep 0.02; done; echo completed > slow.txt ;;
-  # Feedback continuations append a delivery marker after the task label.
+  # Match the task label before any feedback instructions.
   related*) echo started > '{related_started}'; while [ ! -f '{release_related}' ]; do sleep 0.02; done; echo completed > related.txt ;;
   review*) while [ ! -f '{related_started}' ]; do sleep 0.02; done; printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Fix owner.\n<FEEDBACK>"}}]}}}}'; exit 0 ;;
   consumer) printf '%s\n' "$task" > consumer-input.txt; echo completed > consumer.txt ;;
@@ -527,38 +527,9 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
     assert!(!release.is_file());
     assert!(!release_related.is_file());
     assert_eq!(before_release.nodes["slow"].status, "running");
-    // Stop the affected worker immediately, but keep the verdict queued
-    // until the unrelated private writer finishes and delivery can proceed.
-    let observed = wait_for_state(
-        &service,
-        "in-scope worker stopped while the unrelated sibling is running",
-        |state| state.nodes["related"].status == "failed",
-    );
-    assert!(
-        !release_related.is_file(),
-        "the stopped worker must not need its gate released"
-    );
-    assert!(!release.is_file());
-    assert_eq!(observed.nodes["slow"].status, "running");
-    assert!(observed
-        .pending_feedback
-        .iter()
-        .any(|item| item.from == "review" && item.to == "owner" && !item.accepted));
-    assert_eq!(observed.feedback_counts.get("review->owner"), None);
-    assert!(
-        !observed.executions.iter().any(|e| e.node == "consumer"),
-        "feedback must not expose stale consumers"
-    );
-    assert!(
-        !observed
-            .executions
-            .iter()
-            .any(|e| e.node == "owner" && e.attempt > 1),
-        "private repair must wait for all batch writers before delivery"
-    );
-    fs::write(&release, "release").unwrap();
-    // The stopped sibling recomputes after delivery and repair; release its
-    // gate only after its new attempt starts.
+    // The first related attempt is stopped, but its replacement may already
+    // be running by the next poll. Check the attempt history, not a transient
+    // node status. The unrelated private writer must not block the repair.
     let repaired = wait_for_state(
         &service,
         "related re-dispatched after the repair",
@@ -572,7 +543,10 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
                 && state.nodes["related"].status == "running"
         },
     );
-    assert_eq!(repaired.nodes["slow"].status, "completed");
+    assert_eq!(repaired.nodes["slow"].status, "running");
+    let first = repaired.executions.iter().find(|e| e.node == "related").unwrap();
+    assert_eq!(first.status, "failed");
+    fs::write(&release, "release").unwrap();
     assert_eq!(repaired.feedback_counts.get("review->owner"), Some(&1));
     fs::write(&release_related, "release").unwrap();
     wait_for_state(

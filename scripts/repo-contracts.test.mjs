@@ -274,10 +274,10 @@ test('upstream Pi SDK/CLI imports stay isolated inside the engine Pi compatibili
   const violations = [];
   for (const [name, imports] of allModules()) {
     for (const { specifier, target } of imports) {
-      // Node scripts and the browser share one pure boundary. Its only
-      // dependency is the generated literal data, itself a leaf.
-      if (name.startsWith('engine/contracts/') && !(name === 'engine/contracts/run-decision.ts' &&
-          target === 'engine/contracts/run-vocabulary.generated.ts')) {
+      // Shared contracts may only read their own literal data leaves.
+      const data = name === 'engine/contracts/run-decision.ts' && target === 'engine/contracts/run-vocabulary.generated.ts' ||
+        name === 'engine/contracts/command-actions.ts' && target === 'engine/contracts/bundled-extensions.json';
+      if (name.startsWith('engine/contracts/') && !data) {
         violations.push(name + ': shared contracts must be dependency-free (' + specifier + ')');
       }
       if (name.startsWith('src/') && target.startsWith('engine/') && !target.startsWith('engine/contracts/')) {
@@ -310,7 +310,7 @@ function assertPiLoads(files) {
   // import for another. The provider must not load the coding-agent barrel.
   const codingAgent = {
     'engine/pi-compat.ts': ['index', 'core/extensions/jiti-loader', 'core/extensions/virtual-modules',
-      'core/mcp-servers', 'core/nested-tool-calls', 'core/output-guard', 'extensions/mcp/config',
+      'core/keybindings', 'core/mcp-servers', 'core/nested-tool-calls', 'core/output-guard', 'extensions/mcp/config',
       'extensions/mcp/index'],
     'engine/pi-provider-compat.ts': ['core/settings-manager', 'core/model-config', 'core/model-resolver',
       'core/model-runtime', 'core/prompt-templates', 'core/skills'],
@@ -322,7 +322,7 @@ function assertPiLoads(files) {
   for (const { name, target, typeOnly } of piReferences(files)) {
     if (typeOnly) continue;
     if (name === 'engine/pi-compat.ts' &&
-        /^pi\/packages\/(?:(?:schema|ai|mcp)\/src\/index|ai\/src\/api\/[^/]+|codemode\/src\/source)\.ts$/.test(target)) continue;
+        /^pi\/packages\/(?:(?:schema|ai|mcp|tui)\/src\/index|ai\/src\/api\/[^/]+|codemode\/src\/source)\.ts$/.test(target)) continue;
     if (name === 'engine/pi-session-compat.ts' && target === 'pi/packages/agent/src/index.ts') continue;
     if (name === 'engine/pi-provider-compat.ts' && target === 'pi/packages/ai/src/index.ts') continue;
     assert.ok(codingAgent[name]?.some(path => target === 'pi/packages/coding-agent/src/' + path + '.ts'),
@@ -463,7 +463,7 @@ test('tool observers and extension adapters cannot load the host tool pipeline',
     ['tool-file-evidence', [...observations, 'engine/contracts/execution.generated.ts']],
     ['nested-execution', [...observations, 'engine/tool-usage.ts']],
     ['tool-context', [...observations, 'engine/codemode-usage.ts', 'engine/tool-usage.ts']],
-    ['steer-tools', ['engine/queue-access.ts']],
+    ['steer-tools', ['engine/queue-access.ts', 'engine/contracts/execution.generated.ts']],
   ]) {
     for (const file of closure(name)) assert.ok(allowed.includes(file), name + ' reaches ' + file);
   }

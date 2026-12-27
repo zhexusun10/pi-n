@@ -55,6 +55,7 @@ export function someUnreadSteer(agent: Agent, matches: (message: object) => bool
 export type PiQueue = { bindPiQueue: typeof bindPiQueue; contentText: typeof contentText };
 
 export function bindQueueAccess(session: AgentSession, pi: PiQueue, policy: {
+  start: Parameters<typeof bindPiQueue>[1]['start'];
   admission: Pick<Parameters<typeof bindPiQueue>[1], 'allowed' | 'commit'>;
   enabled(): boolean;
   isRpc(): boolean;
@@ -82,7 +83,7 @@ export function bindQueueAccess(session: AgentSession, pi: PiQueue, policy: {
   const delivery = new Map<UserMessage, { identity?: QueueIdentity; view?: readonly string[] }>();
   let interrupt: Promise<void> | undefined;
   const native = pi.bindPiQueue(session, {
-    commit: policy.admission.commit, allowed: policy.admission.allowed, post, drain, receipt, publish,
+    start: policy.start, commit: policy.admission.commit, allowed: policy.admission.allowed, post, drain, receipt, publish,
     prepared: deliver, ended: () => delivery.clear(),
     isRpc: policy.isRpc, skipInitialSteer: policy.skipInitialSteer, replacing: () => !!interrupt,
   });

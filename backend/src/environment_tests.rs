@@ -924,12 +924,9 @@ fn shared_batch_cannot_launch_an_older_private_result() {
     let mut policy = state_policy();
     policy.best_effort = true;
     policy.discovery = true;
-    let (_temp, source, mut runtime) = setup(graph(&["A", "B", "C", "D"], &[]), policy, "");
-    // The fixture seeds frozen native E/L; exercise batch scheduling on that
-    // real evidence rather than manufacturing a launchable descriptor.
-    runtime
-        .emit(EventKind::WorkspaceIsolationSelected { isolated: false })
-        .unwrap();
+    let mut plan = graph(&["A", "B", "C", "D"], &[]);
+    plan.nodes[0].isolated_workspace = Some(false);
+    let (_temp, source, mut runtime) = setup(plan, policy, "");
     for job in runtime.jobs().unwrap() {
         run(&mut runtime, &job);
     }
@@ -979,11 +976,11 @@ fn shared_batch_cannot_launch_an_older_private_result() {
         .contains("latest batch"));
     // Selecting private work again does not make the old descriptor current:
     // only a new ResultPublished can prove the new batch's code/E/L together.
-    for node in ["A", "B", "C", "D"] {
+    for node in ["B", "C", "D"] {
         runtime.intervene(node, "new work").unwrap();
     }
     let next = runtime.jobs().unwrap();
-    assert_eq!(next.len(), 4);
+    assert_eq!(next.len(), 3);
     assert!(next.iter().all(|job| !job.source_direct));
     assert!(runtime
         .result_descriptor()
@@ -1915,7 +1912,7 @@ fn opaque_versions_are_immutable_and_corruption_fails_before_materialization() {
 
 #[cfg(feature = "fixture")]
 #[test]
-fn native_chain_and_ancestor_followup_advance_current_el_not_history() {
+fn native_chain_and_terminal_followup_advance_current_el_not_history() {
     let (_temp, source, mut runtime) = setup(
         graph(&["A", "B", "C"], &[("A", "B", false), ("B", "C", false)]),
         state_policy(),
@@ -1926,7 +1923,7 @@ if(name==='A' && !previous) fs.writeFileSync(env,'1');
 else if(name==='B'){ if(previous!=='1') throw Error('wrong B environment'); fs.writeFileSync(env,'2'); }
 else if(name==='C'){ if(previous!=='2') throw Error('wrong C environment'); fs.writeFileSync(env,'3'); fs.mkdirSync('ordinary',{recursive:true}); fs.writeFileSync('ordinary/result','C artifact'); }
 else if(task.includes('repeat current view')) { if(previous!=='4') throw Error('repeated followup restored historical environment'); }
-else { if(previous!=='3') throw Error('ancestor restored old environment'); fs.writeFileSync(env,'4'); }
+else { if(previous!=='3') throw Error('terminal follow-up restored old environment'); fs.writeFileSync(env,'4'); }
 fs.writeFileSync(process.env.GTEST_STATE+'/.cache/runtime','cache should not fork E');
 "#,
     );
@@ -1945,11 +1942,8 @@ fs.writeFileSync(process.env.GTEST_STATE+'/.cache/runtime','cache should not for
         .iter()
         .map(|e| e.result.clone().unwrap())
         .collect::<Vec<_>>();
-    for name in ["A", "B", "C"] {
-        assert_eq!(
-            runtime.state.nodes[name].result.as_ref().unwrap(),
-            &histories[2]
-        );
+    for (name, result) in ["A", "B", "C"].iter().zip(&histories) {
+        assert_eq!(runtime.state.nodes[*name].result.as_ref(), Some(result));
     }
     assert_ne!(a0.environment_ref, histories[2].environment_ref);
     assert_ne!(
@@ -1957,44 +1951,41 @@ fs.writeFileSync(process.env.GTEST_STATE+'/.cache/runtime','cache should not for
         "ordinary node outputs are recorded in Git"
     );
     runtime
-        .intervene("A", "continue A in current view")
+        .intervene("C", "continue C in current view")
         .unwrap();
-    let a1 = runtime.jobs().unwrap().remove(0);
-    assert_eq!(a.execution.worktree, a1.execution.worktree);
+    let c1 = runtime.jobs().unwrap().remove(0);
+    assert_eq!(a.execution.worktree, c1.execution.worktree);
     assert_eq!(
-        a1.environment_input.as_ref().unwrap().environment_ref,
+        c1.environment_input.as_ref().unwrap().environment_ref,
         histories[2].environment_ref
     );
-    assert_eq!(a1.execution.session_id, a.execution.session_id);
-    run(&mut runtime, &a1);
+    assert_eq!(c1.execution.session_id, c.execution.session_id);
+    run(&mut runtime, &c1);
     assert_eq!(
-        fs::read_to_string(Path::new(&a1.execution.worktree).join("ordinary/result")).unwrap(),
+        fs::read_to_string(Path::new(&c1.execution.worktree).join("ordinary/result")).unwrap(),
         "C artifact"
     );
-    for name in ["A", "B", "C"] {
-        assert_eq!(runtime.state.nodes[name].status, "completed");
-        assert_eq!(
-            runtime.state.nodes[name].result,
-            runtime.state.executions.last().unwrap().result
-        );
+    for (name, result) in ["A", "B"].iter().zip(&histories) {
+        assert_eq!(runtime.state.nodes[*name].result.as_ref(), Some(result));
     }
-    runtime.intervene("A", "repeat current view").unwrap();
-    let a2 = runtime.jobs().unwrap().remove(0);
-    assert_eq!(a2.execution.worktree, a1.execution.worktree);
+    assert_eq!(runtime.state.nodes["C"].result, runtime.state.executions.last().unwrap().result);
+    runtime.intervene("C", "repeat current view").unwrap();
+    let c2 = runtime.jobs().unwrap().remove(0);
+    assert_eq!(c2.execution.worktree, c1.execution.worktree);
     assert_eq!(
-        a2.environment_input.as_ref().unwrap().environment_ref,
+        c2.environment_input.as_ref().unwrap().environment_ref,
         runtime
             .state
             .executions
             .iter()
-            .find(|e| e.id == a1.execution.id)
+            .find(|e| e.id == c1.execution.id)
             .unwrap()
             .result
             .as_ref()
             .unwrap()
             .environment_ref
     );
-    run(&mut runtime, &a2);
+    run(&mut runtime, &c2);
     for (index, expected) in histories.iter().enumerate() {
         assert_eq!(
             runtime.state.executions[index].result.as_ref().unwrap(),
@@ -2428,17 +2419,26 @@ else if(process.env.CURRENT_L!=='explicit') throw Error('downstream launch not b
 
 #[cfg(feature = "fixture")]
 #[test]
-fn private_feedback_delivers_code_keeps_el_private_and_forks_only_owners_history() {
+fn private_feedback_delivers_code_keeps_el_private_and_preserves_each_history() {
+    let mut plan = graph(&["A", "B"], &[("A", "B", false), ("B", "A", true)]);
+    plan.nodes[0].isolated_workspace = Some(false);
     let (_temp, source, mut runtime) = setup(
-        graph(&["A", "B"], &[("A", "B", false), ("B", "A", true)]),
+        plan,
         state_policy(),
         r#"
-if(!process.env.GTEST_STATE) {
-  if(name==='A') { if(!task.startsWith('Feedback:'))throw Error('repair lost instruction'); fs.writeFileSync('repaired.txt','source repair'); }
-  else { if(fs.readFileSync('repaired.txt','utf8')!=='source repair')throw Error('recheck lost source input'); response='<ACCEPT>'; }
+if (!process.env.GTEST_STATE) {
+  if (task !== 'A') {
+    if (!fs.existsSync('review.txt')) throw Error('repair lost review evidence');
+    fs.writeFileSync('repaired.txt','source repair');
+  }
+} else if (fs.existsSync('repaired.txt')) {
+  if (fs.readFileSync('repaired.txt','utf8') !== 'source repair') throw Error('recheck lost source input');
+  response='<ACCEPT>';
+} else {
+  fs.writeFileSync('review.txt', 'evidence');
+  fs.writeFileSync(process.env.GTEST_STATE+'/.env/version', '2');
+  response='Review proof.\n<FEEDBACK>';
 }
-else if(name==='A') { const repair=fs.existsSync(process.env.GTEST_STATE+'/.env/version'); if(repair && fs.readFileSync(process.env.GTEST_STATE+'/.env/version','utf8')!=='2')throw Error('feedback lost E2'); fs.writeFileSync(process.env.GTEST_STATE+'/.env/version',repair?'3':'1'); }
-else { const version=fs.readFileSync(process.env.GTEST_STATE+'/.env/version','utf8'); if(version==='1'){fs.writeFileSync(process.env.GTEST_STATE+'/.env/version','2');response='Review proof.\n<FEEDBACK>';} else {if(version!=='3')throw Error('repair environment not inherited');response='<ACCEPT>';}}
 "#,
     );
     let history = |runtime: &Runtime, job: &Job, text: &str| {
@@ -2477,14 +2477,9 @@ else { const version=fs.readFileSync(process.env.GTEST_STATE+'/.env/version','ut
     assert_eq!(Path::new(&repair.execution.worktree), source);
     assert_eq!(repair.task, "Feedback:\nReview proof.");
     run(&mut runtime, &repair);
-    let text = fs::read_to_string(
-        runtime
-            .root
-            .join("sessions")
-            .join(&repair.execution.id)
-            .join(format!("pi_n_{}.jsonl", repair.execution.session_id)),
-    )
-    .unwrap();
+    assert_eq!(repair.resume_execution_id.as_ref(), Some(&a.execution.id));
+    let text = fs::read_to_string(runtime.root.join("sessions").join(&a.execution.id)
+        .join(format!("test_{}.jsonl", repair.execution.session_id))).unwrap();
     assert!(text.contains("OWNER PRIVATE HISTORY"));
     assert!(!text.contains("REVIEW PRIVATE HISTORY"));
     assert_eq!(runtime.state.executions[1].result.as_ref().unwrap(), &b0);
@@ -2496,8 +2491,8 @@ else { const version=fs.readFileSync(process.env.GTEST_STATE+'/.env/version','ut
     .unwrap();
     let verify = runtime.jobs().unwrap().remove(0);
     assert_eq!(verify.session_fork.as_ref().unwrap().id, b.execution.id);
-    assert!(verify.source_direct && verify.config.environment.is_none());
-    assert!(verify.environment_input.is_none());
+    assert!(!verify.source_direct && verify.config.environment.is_some());
+    assert!(verify.environment_input.is_some());
     let private_state =
         crate::workspace_state::process_root(Path::new(&b.execution.worktree)).unwrap();
     assert_eq!(

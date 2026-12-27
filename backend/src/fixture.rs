@@ -14,6 +14,18 @@ use std::{
 pub const ENGINE: &str = "fixture";
 pub const REPOSITORY: &str = "fixture-repository";
 
+/// Read the non-RPC launcher input before the shell drops its NUL prefix.
+/// Feedback is a control frame; ordinary tasks are plain text.
+#[cfg(test)]
+pub(crate) fn read_shell_task() -> String {
+    let prefix = serde_json::to_string(crate::execution_contract::CONTROL_PREFIX).unwrap();
+    format!(r#"task=$(python3 -c 'import json,sys
+value=sys.stdin.read()
+prefix={prefix}
+print(json.loads(value[len(prefix):])["text"] if value.startswith(prefix) else value)')
+"#)
+}
+
 /// Isolated Git repository used as the source of worktrees for fixture runs.
 pub fn repository(root: &Path) -> Result<PathBuf, String> {
     let path = root.join(REPOSITORY);

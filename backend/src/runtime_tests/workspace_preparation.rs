@@ -202,10 +202,8 @@ fn moved_binding_blocks_scheduling_and_publication() {
     runtime.pause(true).unwrap();
     assert!(runtime.pause(false).unwrap_err().contains("项目绑定已失效"));
     assert!(runtime.state.paused);
-    assert!(runtime
-        .resolved("task")
-        .unwrap_err()
-        .contains("项目绑定已失效"));
+    // Resolution first requires a blocked writer; this node was never admitted.
+    assert_eq!(runtime.resolved("task").unwrap_err(), "Pause first and select a blocked node");
     runtime
         .emit(EventKind::PublicationStarted {
             repository: source.to_string_lossy().into(),

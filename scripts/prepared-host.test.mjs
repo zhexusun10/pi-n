@@ -5,7 +5,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { createServer } from 'node:http';
-import { chmod, mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, writeFile, readFile, readdir, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -111,7 +111,8 @@ test('runtime cache priming creates no session and a new private temp can consum
 
 test('relocated extension manifest: cold and prepared /probe use only the pinned package and live opt-in', { timeout: 180000 }, async t => {
   const { stageDesktopEngine, stageLeanPiRuntime } = await import('./desktop-stage.mjs');
-  const base = await mkdtemp(join(tmpdir(), 'pi-n-probe-'));
+  // The extension host resolves its installation through Node's real module path.
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'pi-n-probe-')));
   t.after(() => rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
   const installation = join(base, '离线 # %');
   const cwd = join(base, 'project');

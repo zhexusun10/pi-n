@@ -2328,6 +2328,7 @@ export default async function () {
                     },
                 )
                 .env("PI_N_EXECUTION_KIND", "graph")
+                .env("PI_N_ISOLATED_WORKSPACES_ENABLED", "true")
                 .env("PI_N_ORIGINAL_ROOT", &source)
                 .env("PI_N_SOURCE_ALIAS", &source)
                 .env("PI_N_TEST_RUNTIME", &engine)

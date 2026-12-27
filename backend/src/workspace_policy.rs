@@ -76,6 +76,15 @@ impl Runtime {
                         node.status != "completed" || execution.status == "completed"
                     })
                     && Self::same_workspace_path(Path::new(&execution.worktree), path)
+                    // A sealed producer blocks recycling, not the last writer
+                    // resuming its own checkout after a physical handoff. Moving
+                    // that writer would break a fixed environment.
+                    && !(unpublished_active && owner.is_some_and(|node| {
+                        self.state.workspace_owner(execution).is_some_and(|current| {
+                            current.node == node && current.status == "completed"
+                                && !self.state.superseded_execution_ids.contains(&current.id)
+                        })
+                    }))
             }))
             || self.workspace_reserved(path, owner)
     }

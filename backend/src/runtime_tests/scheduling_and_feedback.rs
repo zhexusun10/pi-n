@@ -424,7 +424,7 @@ fn queued_feedback_keeps_scope_blocked_until_related_workers_drain() {
 }
 
 #[test]
-fn resolved_feedback_barrier_reactivates_when_review_is_rerun() {
+fn rerun_verdict_waits_for_affected_worker_without_blocking_the_reviewer() {
     let graph = Graph {
         nodes: ["owner", "review", "related", "after_related"]
             .into_iter()
@@ -477,19 +477,21 @@ fn resolved_feedback_barrier_reactivates_when_review_is_rerun() {
         .intervene("review", "review the owner again")
         .unwrap();
     assert_eq!(runtime.state.nodes["review"].status, "dirty");
-    assert!(
-        runtime.jobs().unwrap().is_empty(),
-        "a new verdict must wait for the affected worker"
-    );
-    runtime
-        .finish(
-            &related.execution,
-            Ok((runtime.state.base.clone(), "completed".into())),
-        )
-        .unwrap();
     let review = runtime.jobs().unwrap().remove(0);
     assert_eq!(review.execution.node, "review");
     assert!(review.feedback_source);
+    runtime.finish(&review.execution, Ok((runtime.state.base.clone(), "fix\n<FEEDBACK>".into()))).unwrap();
+    assert_eq!(runtime.state.pending_feedback.len(), 1);
+    assert!(runtime.jobs().unwrap().is_empty());
+    runtime
+        .finish(
+            &related.execution,
+            Err("stopped for feedback".into()),
+        )
+        .unwrap();
+    runtime.drain_feedback().unwrap();
+    assert!(runtime.state.pending_feedback.is_empty());
+    assert_eq!(runtime.state.feedback_counts["review->owner"], 1);
 }
 
 #[test]

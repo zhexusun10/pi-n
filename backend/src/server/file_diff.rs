@@ -1681,7 +1681,16 @@ mod tests {
         fs::write(&log, "{\"type\":\"message_end\"}\n").unwrap();
 
         let history = ChangeHistory::for_run(&Snapshot {
-            planning_id: Some("plan-1".into()),
+            events: vec![crate::model::Event {
+                sequence: 1,
+                timestamp: 1,
+                kind: crate::model::EventKind::PlannerWorkspaceSelected {
+                    planning: crate::model::PlanningSummary {
+                        planning_id: "plan-1".into(),
+                        ..Default::default()
+                    },
+                },
+            }],
             ..Default::default()
         });
         let read = || history.planner[0].read(dir.path(), MAX_TRANSCRIPT_DIFF_LOG_BYTES);

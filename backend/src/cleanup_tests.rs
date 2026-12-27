@@ -1185,7 +1185,7 @@ fn intermediate_publication_retires_idle_slots_for_4_to_1_and_keeps_hot_slots_fo
         nodes: ["a", "b", "c", "d", "sink"]
             .into_iter()
             .map(|id| Node {
-                isolated_workspace: None,
+                isolated_workspace: Some(id != "sink"),
                 id: id.into(),
                 task: id.into(),
             })
@@ -1279,7 +1279,7 @@ fn intermediate_publication_retires_idle_slots_for_4_to_1_and_keeps_hot_slots_fo
         .iter()
         .chain(&children)
         .map(|id| Node {
-            isolated_workspace: None,
+            isolated_workspace: Some(true),
             id: id.clone(),
             task: id.clone(),
         })
@@ -1794,7 +1794,7 @@ fn manual_graph_revision_shrinks_excess_idle_slots() {
         nodes: ["p1", "p2", "p3", "p4", "c1", "c2", "c3", "c4"]
             .into_iter()
             .map(|id| Node {
-                isolated_workspace: None,
+                isolated_workspace: Some(true),
                 id: id.into(),
                 task: id.into(),
             })
@@ -1871,7 +1871,7 @@ fn manual_graph_revision_shrinks_excess_idle_slots() {
         nodes: ["p1", "p2", "p3", "p4", "c1"]
             .into_iter()
             .map(|id| Node {
-                isolated_workspace: None,
+                isolated_workspace: Some(id != "c1"),
                 id: id.into(),
                 task: id.into(),
             })

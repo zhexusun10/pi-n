@@ -72,6 +72,12 @@ fn planner_tool_snapshots_use_current_run_state_at_each_tool_start() {
         let mut runtime = primary.runtime.lock().unwrap();
         runtime.state.nodes.get_mut("running").unwrap().head = Some("private".into());
         runtime.state.nodes.get_mut("completed").unwrap().head = Some(String::new());
+        // Delivery follows the producer's attempt, not its checkout's current head.
+        runtime.state.executions.push(serde_json::from_value(serde_json::json!({
+            "id":"writer", "node":"running", "revision":1, "attempt":1, "sessionId":"session",
+            "worktree":"private", "before":"base", "after":"private", "status":"completed",
+            "output":"", "outputBytes":0, "startedAt":1, "completedAt":2
+        })).unwrap());
     }
     candidate.nodes[0].task = "Updated task".into();
     fs::write(&graph_path, serde_json::to_vec(&candidate).unwrap()).unwrap();
@@ -1302,7 +1308,7 @@ fn attempt(
     }
     fs::write(directory.join("planner.jsonl"), concat!(
         "{\"type\":\"pi_n_process_started\",\"timestamp\":1000}\n",
-        "{\"type\":\"tool_execution_start\",\"piNReceivedAt\":2000}\n",
+        "{\"type\":\"tool_execution_start\",\"toolName\":\"read\",\"piNReceivedAt\":2000}\n",
         "{\"type\":\"message_end\",\"piNReceivedAt\":3000,\"message\":{\"role\":\"assistant\",\"usage\":{\"totalTokens\":100}}}\n",
         "{\"type\":\"message_update\",\"piNReceivedAt\":6000}\n",
     )).unwrap();

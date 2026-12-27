@@ -634,7 +634,7 @@ fn missing_session_after_a_completed_turn_is_not_silently_restarted() {
     assert!(retry.task.is_empty());
 }
 
-fn check_unstarted_source_direct_followup(fork_created: bool) {
+fn check_unstarted_private_followup(fork_created: bool) {
     let (_temp, source, mut runtime) = setup(true, single());
     runtime.approve().unwrap();
     let first = runtime.jobs().unwrap().remove(0);
@@ -652,7 +652,7 @@ fn check_unstarted_source_direct_followup(fork_created: bool) {
         .unwrap();
     runtime.intervene("task", "the original follow-up").unwrap();
     let failed = runtime.jobs().unwrap().remove(0);
-    assert!(failed.source_direct);
+    assert!(!failed.source_direct);
     let first_anchor = failed.session_fork.as_ref().unwrap();
     let root = runtime.root.clone();
     if fork_created {
@@ -675,11 +675,12 @@ fn check_unstarted_source_direct_followup(fork_created: bool) {
     let mut runtime = Runtime::open(&root).unwrap();
     runtime.pause(false).unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
-    assert!(retry.source_direct);
+    assert!(!retry.source_direct);
     assert!(!retry.initial_recovery);
     assert!(!retry.continuation);
     assert_eq!(retry.task, "the original follow-up");
-    assert_eq!(Path::new(&retry.execution.worktree), source.as_path());
+    assert_eq!(retry.execution.worktree, failed.execution.worktree);
+    assert_ne!(Path::new(&retry.execution.worktree), source.as_path());
     let fork = if fork_created {
         assert!(retry.session_fork.is_none());
         assert_eq!(
@@ -711,9 +712,9 @@ fn check_unstarted_source_direct_followup(fork_created: bool) {
 }
 
 #[test]
-fn unstarted_source_direct_followup_preserves_session_and_instruction() {
+fn unstarted_private_followup_preserves_session_and_instruction() {
     for fork_created in [false, true] {
-        check_unstarted_source_direct_followup(fork_created);
+        check_unstarted_private_followup(fork_created);
     }
 }
 
@@ -801,6 +802,8 @@ fn missing_feedback_fork_uses_the_target_session_and_original_instruction() {
             Ok((runtime.state.base.clone(), "review done".into())),
         )
         .unwrap();
+    // A reclaimed checkout cannot resume the old writer in place.
+    fs::remove_dir_all(&owner.worktree).unwrap();
     runtime
         .emit(EventKind::Invalidated {
             nodes: vec!["owner".into()],

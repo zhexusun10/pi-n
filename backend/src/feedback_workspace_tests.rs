@@ -35,11 +35,13 @@ impl Runtime {
 }
 
 fn graph(names: &[&str]) -> Graph {
+    // A shared owner consumes the private reviewers' delivered evidence.
+    let feedback = names.iter().any(|id| id.starts_with("review"));
     Graph {
         nodes: names
             .iter()
             .map(|name| Node {
-                isolated_workspace: None,
+                isolated_workspace: Some(!feedback || *name != "owner"),
                 id: (*name).into(),
                 task: (*name).into(),
             })
@@ -71,7 +73,8 @@ fn configured(names: &[&str], limit: usize) -> (TempDir, PathBuf, Runtime) {
 }
 
 fn configured_graph(plan: Graph, limit: usize) -> (TempDir, PathBuf, Runtime) {
-    let (temp, source, mut runtime) = setup(true, plan.clone());
+    let (temp, source, mut runtime) = setup(true, plan);
+    let plan = runtime.state.graph.clone();
     if plan.nodes.iter().any(|n| n.isolated_workspace == Some(true)) {
         runtime.emit(EventKind::EnvironmentPolicyRequested).unwrap();
     }
@@ -79,7 +82,7 @@ fn configured_graph(plan: Graph, limit: usize) -> (TempDir, PathBuf, Runtime) {
     fs::create_dir(source.join(".cache")).unwrap();
     fs::write(source.join(".cache/source"), "source cache").unwrap();
     let script = temp.path().join("agent.sh");
-    fs::write(&script, r#"task=$(cat)
+    fs::write(&script, crate::fixture::read_shell_task() + r#"
 mkdir -p .cache
 case "$task" in
   review_accept*) name=review_accept ;;
@@ -198,14 +201,10 @@ fn feedback_workspace_round_trip_preserves_evidence_cache_and_owner_history() {
     assert_eq!(repair.execution.node, "owner");
     assert!(repair.source_direct);
     assert_eq!(Path::new(&repair.execution.worktree), source.as_path());
-    assert!(repair.session_fork.is_some());
+    assert_eq!(repair.resume_execution_id.as_ref(), Some(&owner.execution.id));
     assert_eq!(repair.task, "Feedback:\nRead reports/audit.json.");
     execute(&mut runtime, &repair);
-    let directory = runtime.root.join("sessions").join(&repair.execution.id);
-    let text = fs::read_to_string(
-        directory.join(format!("pi_n_{}.jsonl", repair.execution.session_id)),
-    )
-    .unwrap();
+    let text = fs::read_to_string(history_file(&runtime, &repair.execution)).unwrap();
     assert!(text.contains("OWNER PRIVATE HISTORY"));
     assert!(!text.contains("REVIEW PRIVATE HISTORY"));
     let header: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
@@ -222,8 +221,8 @@ fn feedback_workspace_round_trip_preserves_evidence_cache_and_owner_history() {
     let next = runtime.jobs().unwrap();
     assert_eq!(next.len(), 2);
     for job in &next {
-        assert!(job.source_direct);
-        assert_eq!(job.execution.worktree, repair.execution.worktree);
+        assert!(!job.source_direct);
+        assert_ne!(job.execution.worktree, repair.execution.worktree);
         let previous = if job.execution.node == "related" {
             related
         } else {
@@ -345,7 +344,7 @@ fn feedback_redispatch_uses_the_latest_conversation_model() {
 
             let repair = runtime.jobs().unwrap().remove(0);
             assert_eq!(repair.execution.node, "owner");
-            assert_eq!(repair.session_fork.as_ref().unwrap().id, owner.execution.id);
+            assert_eq!(repair.resume_execution_id.as_ref(), Some(&owner.execution.id));
             assert_eq!(
                 repair.config.node_agent_settings(),
                 latest.node_agent_settings(),
@@ -384,14 +383,7 @@ fn feedback_redispatch_uses_the_latest_conversation_model() {
             assert!(args
                 .windows(2)
                 .any(|pair| pair == ["--thinking", thinking.as_str()]));
-            let history = fs::read_to_string(
-                runtime
-                    .root
-                    .join("sessions")
-                    .join(&repair.execution.id)
-                    .join(format!("pi_n_{}.jsonl", repair.execution.session_id)),
-            )
-            .unwrap();
+            let history = fs::read_to_string(history_file(&runtime, &repair.execution)).unwrap();
             assert!(history.contains("OWNER PRIVATE HISTORY"));
             assert_eq!(
                 runtime.state.executions[0].metrics, original_metrics,
@@ -458,7 +450,7 @@ fn feedback_after_another_node_fails_uses_the_model_saved_for_recovery() {
         repair.config.node_agent_settings(),
         latest.node_agent_settings()
     );
-    assert_eq!(repair.session_fork.as_ref().unwrap().id, owner.execution.id);
+    assert_eq!(repair.resume_execution_id.as_ref(), Some(&owner.execution.id));
     execute(&mut runtime, &repair);
     let reruns = runtime.jobs().unwrap();
     for name in ["review", "fault"] {
@@ -528,7 +520,7 @@ fn pending_feedback_survives_restart_and_replays_its_exact_output_range() {
 
 #[cfg(feature = "fixture")]
 #[test]
-fn parallel_feedback_delivers_batch_code_and_forks_only_owner_history() {
+fn parallel_feedback_delivers_batch_code_and_resumes_only_owner_history() {
     let (_temp, _source, mut runtime) =
         configured(&["owner", "review_one", "review_two", "review_accept"], 3);
     let owner = runtime.jobs().unwrap().remove(0);
@@ -578,7 +570,7 @@ fn parallel_feedback_delivers_batch_code_and_forks_only_owner_history() {
     let path = Path::new(&repair.execution.worktree);
     assert!(path.join("reports/review_one.txt").is_file());
     assert!(path.join("reports/review_two.txt").is_file());
-    assert!(path.join("reports/review_accept.txt").is_file());
+    assert!(!path.join("reports/review_accept.txt").is_file());
     for review in &reviews {
         let head = runtime
             .state
@@ -589,20 +581,13 @@ fn parallel_feedback_delivers_batch_code_and_forks_only_owner_history() {
             .after
             .as_ref()
             .unwrap();
-        assert!(runtime.state.published_heads.contains(head));
+        assert_eq!(runtime.state.published_heads.contains(head), review.execution.node != "review_accept");
         assert!(
             workspace::git(path, &["cat-file", "-e", head]).is_err(),
             "private ancestry stays outside source Git"
         );
     }
-    let session = fs::read_to_string(
-        runtime
-            .root
-            .join("sessions")
-            .join(&repair.execution.id)
-            .join(format!("pi_n_{}.jsonl", repair.execution.session_id)),
-    )
-    .unwrap();
+    let session = fs::read_to_string(history_file(&runtime, &repair.execution)).unwrap();
     assert!(session.contains("OWNER PRIVATE HISTORY"));
     assert!(!session.contains("REVIEW PRIVATE HISTORY"));
 }
@@ -617,10 +602,8 @@ fn exhausted_feedback_does_not_transfer_a_workspace() {
     execute(&mut runtime, &review);
     runtime.drain_feedback().unwrap();
     assert_eq!(runtime.state.nodes["owner"].status, "completed");
-    assert_eq!(
-        runtime.state.nodes["owner"].head,
-        runtime.state.nodes["review"].head
-    );
+    assert_eq!(runtime.state.nodes["owner"].head.as_deref(), Some(""));
+    assert!(!runtime.state.nodes["review"].head.as_deref().unwrap().is_empty());
     assert!(runtime.state.nodes["owner"].feedback_workspace.is_none());
     assert!(runtime.state.feedback_counts.is_empty());
     assert!(runtime
@@ -631,7 +614,7 @@ fn exhausted_feedback_does_not_transfer_a_workspace() {
 }
 
 #[test]
-fn shared_terminal_workspace_project_file_followup_keeps_descendants_completed() {
+fn unpublished_project_file_followup_invalidates_descendants() {
     let (temp, _source, mut runtime) = configured(&["owner", "related"], 0);
     let owner = runtime.jobs().unwrap().remove(0);
     execute(&mut runtime, &owner);
@@ -649,10 +632,7 @@ fn shared_terminal_workspace_project_file_followup_keeps_descendants_completed()
         runtime.state.nodes["owner"].head, old_head,
         "ordinary output changes the Git result"
     );
-    assert_eq!(
-        runtime.state.nodes["related"].status, "completed",
-        "a shared terminal workspace is updated in place"
-    );
+    assert_eq!(runtime.state.nodes["related"].status, "dirty");
     assert_eq!(
         fs::read_to_string(Path::new(&update.execution.worktree).join(".cache/owner"))
             .unwrap()
@@ -745,19 +725,18 @@ fn publication_writes_ordinary_files_back_to_source_through_git() {
 
 #[test]
 fn post_publication_direct_edit_runs_in_source_and_failed_retry_uses_graph_worktree() {
-    let (temp, source, mut runtime) = configured(&["owner", "related"], 0);
+    let mut plan = graph(&["owner", "related"]);
+    plan.nodes[0].isolated_workspace = Some(false);
+    let (temp, source, mut runtime) = configured_graph(plan, 0);
     let script = temp.path().join("agent.sh");
     fs::write(&script, "task=$(cat)\necho first > .cache/$task\nprintf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Completed\"}]}}'\n").unwrap();
     let owner = runtime.jobs().unwrap().remove(0);
     execute(&mut runtime, &owner);
     let related = runtime.jobs().unwrap().remove(0);
     execute(&mut runtime, &related);
-    let head = runtime.state.nodes["owner"].head.clone().unwrap();
-    let heads = vec![runtime.state.nodes["related"].head.clone().unwrap()];
-    crate::graph_merge::merge_graph(&source, &heads, || Err("unexpected merge".into())).unwrap();
-    runtime
-        .emit(EventKind::PublicationCompleted { head: head.clone() })
-        .unwrap();
+    assert!(runtime.jobs().unwrap().is_empty());
+    assert_eq!(runtime.state.phase, "completed");
+    assert!(runtime.state.published_head.is_some());
     runtime.cleanup_worktrees().unwrap();
     // A completed conversation edits the source directory directly.
     runtime
@@ -813,7 +792,7 @@ fn fan_in_tracked_file_conflict_invokes_git_merger() {
         nodes: ["left", "right", "join"]
             .iter()
             .map(|name| Node {
-                isolated_workspace: None,
+                isolated_workspace: Some(true),
                 id: (*name).into(),
                 task: (*name).into(),
             })
@@ -852,7 +831,7 @@ fn fan_in_tracked_file_conflict_invokes_git_merger() {
 }
 
 #[test]
-fn terminal_node_followup_uses_the_shared_workspace_and_preserves_its_conversation_history() {
+fn terminal_node_followup_keeps_private_placement_and_preserves_its_conversation_history() {
     let (_temp, _source, mut runtime) = configured(&["owner", "review"], 1);
     let owner = runtime.jobs().unwrap().remove(0);
     execute(&mut runtime, &owner);
@@ -866,7 +845,7 @@ fn terminal_node_followup_uses_the_shared_workspace_and_preserves_its_conversati
         .intervene("review", "review additional inspection")
         .unwrap();
     let next = runtime.jobs().unwrap().remove(0);
-    assert_eq!(next.execution.worktree, repair.execution.worktree);
+    assert_ne!(next.execution.worktree, repair.execution.worktree);
     assert_eq!(next.session_fork.as_ref().unwrap().id, review.execution.id);
     assert!(next.task.contains("fixture: feedback returned"));
     assert!(next.task.contains("review additional inspection"));
@@ -881,12 +860,12 @@ fn terminal_node_followup_uses_the_shared_workspace_and_preserves_its_conversati
     .unwrap();
     assert!(text.contains("REVIEW HISTORY"));
     assert!(!text.contains("OWNER HISTORY"));
-    assert!(next.source_direct);
-    assert_eq!(runtime.state.nodes["review"].head.as_deref(), Some(""));
+    assert!(!next.source_direct);
+    assert!(!runtime.state.nodes["review"].head.as_deref().unwrap().is_empty());
 }
 
 #[test]
-fn failed_source_preparation_before_session_fork_retries_without_resetting_files() {
+fn failed_source_preparation_before_session_resume_retries_without_resetting_files() {
     let (_temp, _source, mut runtime) = configured(&["owner", "review"], 1);
     let owner = runtime.jobs().unwrap().remove(0);
     execute(&mut runtime, &owner);
@@ -909,7 +888,7 @@ fn failed_source_preparation_before_session_fork_retries_without_resetting_files
     let retry = runtime.jobs().unwrap().remove(0);
     assert!(retry.source_direct);
     assert_eq!(retry.execution.worktree, repair.execution.worktree);
-    assert_eq!(retry.session_fork.as_ref().unwrap().id, owner.execution.id);
+    assert_eq!(retry.resume_execution_id.as_ref(), Some(&owner.execution.id));
     assert_eq!(
         fs::read_to_string(Path::new(&retry.execution.worktree).join("owner.txt"))
             .unwrap()
@@ -917,12 +896,8 @@ fn failed_source_preparation_before_session_fork_retries_without_resetting_files
         "initial"
     );
     execute(&mut runtime, &retry);
-    let fork = runtime
-        .root
-        .join("sessions")
-        .join(&retry.execution.id)
-        .join(format!("pi_n_{}.jsonl", retry.execution.session_id));
-    assert!(fs::read_to_string(fork).unwrap().contains("OWNER HISTORY"));
+    let file = history_file(&runtime, &retry.execution);
+    assert!(fs::read_to_string(file).unwrap().contains("OWNER HISTORY"));
     assert_eq!(
         fs::read_to_string(Path::new(&retry.execution.worktree).join("owner.txt"))
             .unwrap()
@@ -988,26 +963,26 @@ fn historical_edit_does_not_restore_project_files_from_the_original_execution() 
 
 #[test]
 fn feedback_owner_edit_reopens_only_the_repair_writer() {
-    for workspace in [None, Some(false)] {
-        edit_after_feedback(workspace, "owner");
+    for private_review in [false, true] {
+        edit_after_feedback(false, private_review, "owner");
     }
 }
 
 #[test]
 fn feedback_reviewer_edit_reopens_only_the_recheck_writer() {
-    for workspace in [None, Some(false), Some(true)] {
-        edit_after_feedback(workspace, "review");
+    for private in [false, true] {
+        edit_after_feedback(private, private, "review");
     }
 }
 
-fn edit_after_feedback(workspace: Option<bool>, target: &str) {
+fn edit_after_feedback(private_owner: bool, private_review: bool, target: &str) {
     let mut plan = graph(&["owner", "review"]);
-    for node in &mut plan.nodes {
-        node.isolated_workspace = workspace;
-    }
+    plan.nodes[0].isolated_workspace = Some(private_owner);
+    plan.nodes[1].isolated_workspace = Some(private_review);
+    let private_edit = if target == "owner" { private_owner } else { private_review };
     let (temp, source, mut rt) = configured_graph(plan, 1);
     let owner = rt.jobs().unwrap().remove(0);
-    assert_eq!(owner.source_direct, workspace == Some(false));
+    assert_eq!(owner.source_direct, !private_owner);
     execute(&mut rt, &owner);
     let review = rt.jobs().unwrap().remove(0);
     execute(&mut rt, &review);
@@ -1027,14 +1002,14 @@ fn edit_after_feedback(workspace: Option<bool>, target: &str) {
         execute(&mut rt, &recheck);
         assert!(rt.jobs().unwrap().is_empty());
         assert_eq!(rt.state.phase, "completed");
-        if workspace == Some(true) {
+        if private_edit {
             rt.cleanup_worktrees().unwrap();
             rt.reclaim_shadow(&source).unwrap();
             assert!(!Path::new(&recheck.execution.worktree).exists());
         }
         (&review.execution, recheck)
     };
-    let transferred = target == "review" || workspace.is_none();
+    let transferred = target == "review";
     let file = if transferred {
         assert_eq!(writer.session_fork.as_ref().unwrap().id, selected.id);
         rt.node_session_directory(&writer.execution).unwrap()
@@ -1075,7 +1050,7 @@ fn edit_after_feedback(workspace: Option<bool>, target: &str) {
     assert_eq!(edit.task, replacement);
     assert!(edit.history_edit && !edit.initial_recovery);
     assert_eq!(edit.execution.node, target);
-    if workspace == Some(true) {
+    if private_edit {
         assert!(!edit.source_direct && !edit.inherit_workspace);
         assert!(edit.config.environment.is_some());
         assert_eq!(edit.environment_input, rt.state.environment_baseline);
@@ -1092,7 +1067,7 @@ fn edit_after_feedback(workspace: Option<bool>, target: &str) {
         assert!(edit.session_fork.is_none());
     }
     let script = temp.path().join("agent.sh");
-    let edit = if workspace == Some(true) {
+    let edit = if private_edit {
         retry_private_edit(&mut rt, &edit, &file, &script)
     } else {
         edit
@@ -1104,7 +1079,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
 "#).unwrap();
     execute(&mut rt, &edit);
     assert_eq!(rt.state.nodes[target].status, "completed");
-    if workspace == Some(true) {
+    if private_edit {
         assert!(!source.join("observed.txt").exists());
         let fork = rt.node_session_directory(&edit.execution).unwrap()
             .join(format!("pi_n_{}.jsonl", edit.execution.session_id));
@@ -1379,7 +1354,7 @@ fn failed_source_feedback_retry_preserves_committed_progress() {
     let retry = runtime.jobs().unwrap().remove(0);
     assert_eq!(
         retry.resume_execution_id.as_deref(),
-        Some(repair.execution.id.as_str())
+        Some(owner.execution.id.as_str())
     );
     assert_eq!(retry.execution.session_id, repair.execution.session_id);
     execute(&mut runtime, &retry);
@@ -1413,7 +1388,7 @@ fn failed_source_feedback_retry_preserves_committed_progress() {
 
 #[cfg(feature = "fixture")]
 #[test]
-fn continue_recovers_feedback_that_failed_before_its_session_fork() {
+fn continue_recovers_feedback_that_failed_before_its_session_resume() {
     let (_temp, _source, mut runtime) = configured(&["owner", "review"], 1);
     let owner = runtime.jobs().unwrap().remove(0);
     execute(&mut runtime, &owner);
@@ -1421,8 +1396,8 @@ fn continue_recovers_feedback_that_failed_before_its_session_fork() {
     let review = runtime.jobs().unwrap().remove(0);
     execute(&mut runtime, &review);
     let failed = runtime.jobs().unwrap().remove(0);
-    assert!(failed.session_fork.is_some());
-    // Workspace preparation failed before the fork was written or Pi started.
+    assert_eq!(failed.resume_execution_id.as_ref(), Some(&owner.execution.id));
+    // Preparation failed before the feedback reached the retained owner.
     runtime
         .finish(
             &failed.execution,
@@ -1442,7 +1417,7 @@ fn continue_recovers_feedback_that_failed_before_its_session_fork() {
         retry.task, failed.task,
         "the original feedback is delivered exactly once"
     );
-    assert_eq!(retry.session_fork.as_ref().unwrap().id, owner.execution.id);
+    assert_eq!(retry.resume_execution_id.as_ref(), Some(&owner.execution.id));
     assert!(retry.source_direct);
     assert!(retry.feedback_workspace.is_none());
     assert!(Path::new(&retry.execution.worktree)
@@ -1456,13 +1431,8 @@ fn continue_recovers_feedback_that_failed_before_its_session_fork() {
             .trim(),
         "fixed"
     );
-    let fork = root
-        .join("sessions")
-        .join(&retry.execution.id)
-        .join(format!("pi_n_{}.jsonl", retry.execution.session_id));
-    assert!(fs::read_to_string(fork)
-        .unwrap()
-        .contains("OWNER HISTORY MUST SURVIVE"));
+    let file = history_file(&runtime, &retry.execution);
+    assert!(fs::read_to_string(file).unwrap().contains("OWNER HISTORY MUST SURVIVE"));
 }
 
 #[cfg(feature = "fixture")]
@@ -1499,15 +1469,10 @@ fn source_feedback_retry_without_a_session_preserves_progress_and_owner_history(
     );
     assert!(result.is_err());
     runtime.finish(&repair.execution, result).unwrap();
-    // Simulate losing the failed attempt's Pi file while retaining source work.
-    for entry in fs::read_dir(root.join("sessions").join(&repair.execution.id))
-        .unwrap()
-        .flatten()
-    {
-        if entry.path().extension().is_some_and(|ext| ext == "jsonl") {
-            fs::remove_file(entry.path()).unwrap();
-        }
-    }
+    // Failure before Pi starts leaves no new session, only the owner's history.
+    assert!(!root.join("sessions").join(&repair.execution.id).exists());
+    let session_path = history_file(&runtime, &owner.execution);
+    let before = fs::read(&session_path).unwrap();
     let worktree = Path::new(&repair.execution.worktree);
     let residue_head = workspace::git(worktree, &["rev-parse", "HEAD"]).unwrap();
     fs::write(&script, original).unwrap();
@@ -1515,12 +1480,9 @@ fn source_feedback_retry_without_a_session_preserves_progress_and_owner_history(
         .intervene("owner", "Continue the failed repair")
         .unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
-    // The resume fallback points at the original completed target session...
-    assert!(retry
-        .session_fork
-        .as_ref()
-        .is_some_and(|previous| previous.status == "completed"));
-    // The source commit and bytes remain in place through the history fork.
+    assert_eq!(retry.resume_execution_id.as_ref(), Some(&owner.execution.id));
+    assert_eq!(fs::read(&session_path).unwrap(), before);
+    // The source commit and bytes remain in place through session reuse.
     execute(&mut runtime, &retry);
     assert_eq!(runtime.state.nodes["owner"].status, "completed");
     let retry_execution = runtime
@@ -1616,8 +1578,8 @@ fn feedback_recheck_retry_retains_prepared_files_when_its_session_fork_failed() 
     let mut runtime = Runtime::open(&root).unwrap();
     runtime.pause(false).unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
-    assert!(retry.source_direct);
-    assert!(retry.preserved_workspace.is_none());
+    assert!(!retry.source_direct);
+    assert_eq!(retry.execution.worktree, recheck.execution.worktree);
     assert_eq!(retry.session_fork.as_ref().unwrap().id, review.execution.id);
     assert_eq!(retry.task, recheck.task);
     assert!(!retry.continuation && !retry.initial_recovery);

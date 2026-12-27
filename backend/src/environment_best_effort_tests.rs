@@ -596,7 +596,7 @@ fn best_effort_bound_fanout_is_parallel_and_custom_prefixes_never_enter_git() {
     let (_temp, source, mut runtime) = setup(
         graph(&["A", "B", "C", "D"], &[("A", "B", false), ("A", "C", false),
             ("B", "D", false), ("C", "D", false)]), automatic(),
-        "const state=process.env.GTEST_STATE; if(name==='C') { if(fs.existsSync(state+'/business-env')) throw Error('fixed environment was copied'); }\nif(name==='B') fs.writeFileSync(state+'/business-env/marker','B');\nif(name==='D' && fs.readFileSync(state+'/business-env/marker','utf8')!=='B') throw Error('local input was not inherited');\nfs.mkdirSync('reports',{recursive:true});fs.writeFileSync('reports/'+name+'.txt',name);",
+        "const state=process.env.GTEST_STATE; if(name==='C') { if(fs.existsSync(state+'/business-env')) throw Error('fixed environment was copied'); }\nif(name==='B') fs.writeFileSync(state+'/business-env/marker','B');\nif(name==='D' && fs.existsSync(state+'/business-env')) throw Error('join copied a fixed layout');\nfs.mkdirSync('reports',{recursive:true});fs.writeFileSync('reports/'+name+'.txt',name);",
     );
     let a = runtime.jobs().unwrap().remove(0);
     run_created(&mut runtime, &a, "business-env");
@@ -633,7 +633,8 @@ fn best_effort_bound_fanout_is_parallel_and_custom_prefixes_never_enter_git() {
     run_created(&mut runtime, &branches[0], "business-env");
     run(&mut runtime, &branches[1]);
     let d = runtime.jobs().unwrap().remove(0);
-    assert_eq!(d.execution.worktree, branches[0].execution.worktree);
+    assert!(branches.iter().all(|job| d.execution.worktree != job.execution.worktree),
+        "a join must not overwrite a producer's private checkout");
     assert_eq!(
         d.environment_input.as_ref().unwrap().selected_from,
         vec!["B", "C"]
@@ -667,10 +668,10 @@ fn best_effort_bound_fanout_is_parallel_and_custom_prefixes_never_enter_git() {
     );
     runtime.intervene("A", "A").unwrap();
     let followup = runtime.jobs().unwrap().remove(0);
-    assert!(followup.source_direct && followup.config.environment.is_none());
-    assert_eq!(Path::new(&followup.execution.worktree), source);
+    assert!(!followup.source_direct && followup.config.environment.is_some());
+    assert_ne!(Path::new(&followup.execution.worktree), source);
     run(&mut runtime, &followup);
-    assert!(runtime.jobs().unwrap().is_empty());
+    publish(&mut runtime, &source);
     assert_eq!(runtime.state.phase, "completed");
     assert_eq!(
         runtime.state.executions[0].result.as_ref(),
@@ -1448,10 +1449,11 @@ fn best_effort_ignored_input_corruption_fails_before_a_writer_or_reset() {
         |_| panic!("view must not prepare"),
     );
     assert!(result.unwrap_err().as_str().contains("Damaged workspace file blob"));
-    assert_eq!(
-        fs::read_to_string(state_of(&runtime, &c.execution.worktree).join(".venv/marker")).unwrap(),
-        "A"
-    );
+    assert!(!Path::new(&c.execution.worktree).exists(), "the join must not prepare a checkout");
+    for parent in ["A", "B"] {
+        let writer = runtime.state.executions.iter().find(|e| e.node == parent).unwrap();
+        assert_eq!(fs::read_to_string(state_of(&runtime, &writer.worktree).join(".venv/marker")).unwrap(), parent);
+    }
 }
 
 #[test]

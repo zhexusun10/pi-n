@@ -752,10 +752,7 @@ fn graph_planner_images_persist_under_run_attachments_and_support_session_branch
     let cwd = temp.path().join("repo");
     fs::create_dir_all(&cwd).unwrap();
     let session_file = session_dir.join(format!("pi_n_{session_id}.jsonl"));
-    let followup_prompt = format!(
-        "You are now at nodeA's workspace.\nCurrent graph node status:\n- nodeA: completed\n{}",
-        attachment_inputs::prepend_mentions(&stored, "Refine spacing")
-    );
+    let followup_prompt = attachment_inputs::prepend_mentions(&stored, "Refine spacing");
     let lines = [
         serde_json::json!({
             "type": "session",
@@ -781,7 +778,8 @@ fn graph_planner_images_persist_under_run_attachments_and_support_session_branch
             "type": "message",
             "id": "u2",
             "parentId": "a1",
-            "message": { "role": "user", "content": followup_prompt },
+            "message": { "role": "user", "content": followup_prompt,
+                "piNPlannerContext": { "kind": "rework", "note": "Current graph node status: nodeA completed" } },
         }),
     ];
     fs::write(
@@ -795,7 +793,7 @@ fn graph_planner_images_persist_under_run_attachments_and_support_session_branch
     )
     .unwrap();
 
-    // Follow-up turn with context header + injected `@<image_path>` matches clean user text.
+    // Follow-up turn with separate Planner context + injected `@<image_path>` matches clean user text.
     let followup_branch = crate::session_branch::prepare_planner_user_branch(
         &session_dir,
         &session_id,

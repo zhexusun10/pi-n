@@ -1,7 +1,6 @@
 // Only the host composition root imports this binding at runtime. Keep all
 // hooks on the admitted session, never on the SDK's shared prototypes.
 import { overrideMethods, restoreSlot } from './contracts/instance-methods.ts';
-import { startPreparedTurn } from './command-opening.ts';
 import { runToolCall, type AgentToolCallOutcome } from '../pi/packages/agent/src/index.ts';
 import type {
   ToolExecutionStartEvent, ToolExecutionUpdateEvent, ToolExecutionEndEvent,
@@ -101,6 +100,7 @@ export type QueueUpdate = Extract<AgentSessionEvent, { type: 'queue_update' }>;
 // Public preflight runs *after* Pi chooses a lane (possibly after awaiting
 // auth) and publishes it. Guard all three commit points on this session only.
 export function bindPiQueue(session: AgentSession, hooks: {
+  start(trigger: Parameters<AgentSession['_startRun']>[0], run: (accepted?: () => void) => Promise<void>): Promise<void>;
   commit(work: () => Promise<void>): Promise<void>;
   allowed(): boolean;
   post(lane: 'steering' | 'followUp', work: () => Promise<void>): Promise<void>;
@@ -125,7 +125,7 @@ export function bindPiQueue(session: AgentSession, hooks: {
     throw new Error('Unsupported Pi session input boundary');
   }
   // An attempt may be cancelled while before_agent_start is awaiting.
-  const startRun: typeof start = (trigger, started) => startPreparedTurn(session, trigger, accepted =>
+  const startRun: typeof start = (trigger, started) => hooks.start(trigger, accepted =>
     hooks.commit(() => start.call(session, trigger, () => {
       if (hooks.allowed()) { started?.(); accepted?.(); }
     })));

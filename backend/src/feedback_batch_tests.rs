@@ -224,10 +224,8 @@ fn exhausted_sender_does_not_forward_instructions_or_consume_another_budget() {
     execute(&mut runtime, &repair);
     let path = Path::new(&repair.execution.worktree);
     assert!(path.join("reports/review_one.txt").exists());
-    assert!(
-        path.join("reports/review_two.txt").exists(),
-        "successful private code is delivered independently of feedback budgets"
-    );
+    assert!(!path.join("reports/review_two.txt").exists(),
+        "an exhausted sender is not an input to this repair");
     assert!(runtime
         .state
         .events
@@ -302,7 +300,7 @@ fn parallel_acceptances_do_not_start_repair_or_consume_feedback_budget() {
     assert!(runtime.state.pending_feedback.is_empty());
     assert!(runtime.state.feedback_counts.is_empty());
     assert!(runtime.state.nodes["owner"].feedback_workspace.is_none());
-    assert_eq!(runtime.state.publication.as_ref().unwrap().heads.len(), 3);
+    assert_eq!(runtime.state.publication.as_ref().unwrap().heads.len(), 2);
 }
 
 #[test]

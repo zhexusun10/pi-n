@@ -247,8 +247,9 @@ cat >/dev/null
         .unwrap()
         .as_millis();
     let receipts = receipt_owner(&primary).unwrap();
+    let request_id = Uuid::new_v4();
     let token = format!("{}:{time}:{}", receipts.epoch(), Uuid::new_v4());
-    write!(socket, "POST /api/plan_goal_stream HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nX-Pi-N-Operation: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    write!(socket, "POST /api/plan_goal_stream HTTP/1.1\r\nHost: {address}\r\nContent-Type: {}\r\nX-Pi-N-Request-Id: {request_id}\r\nX-Pi-N-Operation: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", crate::api_contract::browser_api_media_type(), body.len()).unwrap();
     let mut reader = BufReader::new(socket);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut headers = String::new();

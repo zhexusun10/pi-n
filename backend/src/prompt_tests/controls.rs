@@ -511,7 +511,11 @@ fn topology_pause_and_node_stop_recover_unlaunched_workers_without_a_phantom_ses
                         .unwrap();
                 }
             }
-            let view = snapshot_metadata(&runtime.state).unwrap();
+            if !global {
+            // A stopped writer alone does not settle the DAG; the driver does.
+            assert!(runtime.jobs().unwrap().is_empty());
+        }
+        let view = snapshot_metadata(&runtime.state).unwrap();
             assert_eq!(view["nodes"]["left"]["status"], "paused");
             assert_eq!(
                 view["nodes"]["right"]["status"],
@@ -1535,7 +1539,7 @@ fn stale_conversation_cannot_stop_active_run() {
 #[test]
 fn user_stopped_node_is_recognized_as_interrupted_and_recoverable() {
     let mut snapshot = Snapshot {
-        lifecycle: crate::model::RunState::fixture("running", true),
+        lifecycle: crate::model::RunState::fixture("needs_attention", true),
         original_goal: "test goal".into(),
         graph: Graph {
             nodes: vec![Node {

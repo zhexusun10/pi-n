@@ -238,6 +238,10 @@ test("graph background menu creates nodes with explicit completed-result confirm
         case "list_files": result = { files: [] }; break;
         case "list_skills": result = { skills: [] }; break;
         case "provider_auth": result = { providers: [], models: [], warning: null }; break;
+        case "extension_command":
+          assert.equal(body.operation, "catalog");
+          result = { instance: "standalone", commands: [] };
+          break;
         case "update_unstarted_node_task": {
           taskEdits.push(body);
           if (taskEdits.length === 2) {

@@ -192,7 +192,7 @@ fn post_publication_revision_rebuilds_from_published_head_and_merges_new_termina
         nodes: ["root", "child"]
             .into_iter()
             .map(|name| Node {
-                isolated_workspace: None,
+                isolated_workspace: Some(true),
                 id: name.into(),
                 task: name.into(),
             })

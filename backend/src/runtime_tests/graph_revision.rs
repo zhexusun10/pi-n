@@ -56,7 +56,7 @@ fn planner_revision_keeps_held_inputs_and_running_workspaces_stable() {
             nodes: ["parent", "running", "child"]
                 .into_iter()
                 .map(|name| Node {
-                    isolated_workspace: None,
+                    isolated_workspace: Some(true),
                     id: name.into(),
                     task: name.into(),
                 })
@@ -108,7 +108,7 @@ fn planner_revision_keeps_held_inputs_and_running_workspaces_stable() {
         fs::remove_file(source.join("deleted.txt")).unwrap();
         let mut revised = graph;
         revised.nodes.push(Node {
-            isolated_workspace: None,
+            isolated_workspace: Some(true),
             id: "added".into(),
             task: "new task".into(),
         });
@@ -142,17 +142,18 @@ fn planner_revision_keeps_held_inputs_and_running_workspaces_stable() {
         assert_eq!(runtime.latest_source_head(), source_head);
         let jobs = runtime.jobs().unwrap();
         assert_eq!(jobs.len(), 2);
+        // Dispatch captures the revised source once for the newly admitted
+        // workers. Neither one may change the already-running checkout.
+        let captured = jobs[0].expected_source_head.clone();
+        assert!(!captured.is_empty());
         for mut job in jobs {
-            assert_eq!(job.execution.before, source_head);
-            assert_eq!(job.expected_source_head, source_head);
+            assert_eq!(job.expected_source_head, captured);
+            assert_eq!(job.execution.before, captured);
             prepare_edit_job(&mut runtime, &mut job);
             let path = Path::new(&job.execution.worktree);
-            assert_eq!(
-                fs::read_to_string(path.join("tracked.txt")).unwrap(),
-                "original"
-            );
-            assert!(!path.join("planner.txt").exists());
-            assert!(path.join("deleted.txt").exists());
+            assert_eq!(fs::read_to_string(path.join("tracked.txt")).unwrap(), "latest planner content");
+            assert!(path.join("planner.txt").exists());
+            assert!(!path.join("deleted.txt").exists());
             if job.execution.node == "child" {
                 assert_eq!(
                     fs::read_to_string(path.join("parent.txt")).unwrap(),
@@ -174,7 +175,7 @@ fn planner_revision_keeps_held_inputs_and_running_workspaces_stable() {
 
 #[cfg(feature = "fixture")]
 #[test]
-fn retained_private_followup_keeps_its_input_and_leaves_planner_source_writes_for_delivery() {
+fn retained_private_followup_combines_its_input_with_new_planner_source_writes() {
     for standard_git in [true, false] {
         let (temp, source, mut runtime) = setup(standard_git, single());
         runtime.approve().unwrap();
@@ -196,7 +197,7 @@ fn retained_private_followup_keeps_its_input_and_leaves_planner_source_writes_fo
         fs::write(source.join("planner.txt"), "latest source").unwrap();
         runtime
             .revise_graph(
-                single(),
+                runtime.state.graph.clone(),
                 PlanningSummary {
                     planning_id: "revision".into(),
                     ..Default::default()
@@ -217,7 +218,7 @@ fn retained_private_followup_keeps_its_input_and_leaves_planner_source_writes_fo
             fs::read_to_string(path.join("node.txt")).unwrap(),
             "retained node result"
         );
-        assert!(!path.join("planner.txt").exists());
+        assert_eq!(fs::read_to_string(path.join("planner.txt")).unwrap(), "latest source");
         assert_eq!(
             fs::read_to_string(source.join("planner.txt")).unwrap(),
             "latest source"
@@ -234,7 +235,7 @@ fn planner_revision_keeps_approval_and_unaffected_node_results() {
         nodes: ["keep", "change", "child"]
             .into_iter()
             .map(|name| Node {
-                isolated_workspace: None,
+                isolated_workspace: Some(true),
                 id: name.into(),
                 task: name.into(),
             })
@@ -307,7 +308,7 @@ fn reworked_node_discards_its_previous_session_while_unaffected_nodes_keep_their
         nodes: ["keep", "change", "child"]
             .into_iter()
             .map(|name| Node {
-                isolated_workspace: None,
+                isolated_workspace: Some(true),
                 id: name.into(),
                 task: name.into(),
             })
@@ -424,7 +425,7 @@ fn live_revision_keeps_unaffected_running_and_resets_only_changed_failed_or_wait
         nodes: ["running", "failed", "waiting"]
             .into_iter()
             .map(|name| Node {
-                isolated_workspace: None,
+                isolated_workspace: Some(true),
                 id: name.into(),
                 task: name.into(),
             })
@@ -512,7 +513,7 @@ fn planner_revision_warning_matches_runtime_invalidation() {
         nodes: ["build", "review", "consumer", "unrelated"]
             .into_iter()
             .map(|name| Node {
-                isolated_workspace: None,
+                isolated_workspace: Some(true),
                 id: name.into(),
                 task: name.into(),
             })
@@ -646,8 +647,8 @@ fn planner_revision_warning_matches_runtime_invalidation() {
 fn removed_node_executions_stay_superseded_and_published_nodes_stay_unremovable_after_rework() {
     let graph = Graph {
         nodes: vec![
-            Node { isolated_workspace: None, id: "alpha".into(), task: "initial".into() },
-            Node { isolated_workspace: None, id: "beta".into(), task: "keep".into() },
+            Node { isolated_workspace: Some(true), id: "alpha".into(), task: "initial".into() },
+            Node { isolated_workspace: Some(true), id: "beta".into(), task: "keep".into() },
         ],
         edges: vec![],
     };
@@ -671,15 +672,15 @@ fn removed_node_executions_stay_superseded_and_published_nodes_stay_unremovable_
     // Removing a node supersedes its history so a later node with the same ID
     // never inherits the deleted node's conversation.
     let without_alpha = Graph {
-        nodes: vec![Node { isolated_workspace: None, id: "beta".into(), task: "keep".into() }],
+        nodes: vec![Node { isolated_workspace: Some(true), id: "beta".into(), task: "keep".into() }],
         edges: vec![],
     };
     runtime.revise_graph(without_alpha, PlanningSummary::default()).unwrap();
     assert!(runtime.state.superseded_execution_ids.contains(&alpha_exec.id));
     let readded = Graph {
         nodes: vec![
-            Node { isolated_workspace: None, id: "alpha".into(), task: "brand new".into() },
-            Node { isolated_workspace: None, id: "beta".into(), task: "keep".into() },
+            Node { isolated_workspace: Some(true), id: "alpha".into(), task: "brand new".into() },
+            Node { isolated_workspace: Some(true), id: "beta".into(), task: "keep".into() },
         ],
         edges: vec![],
     };
@@ -699,7 +700,7 @@ fn removed_node_executions_stay_superseded_and_published_nodes_stay_unremovable_
     assert_eq!(runtime.state.nodes["beta"].status, "dirty");
     assert!(runtime.published_node_ids().contains(&"beta".to_string()));
     let drop_beta = Graph {
-        nodes: vec![Node { isolated_workspace: None, id: "alpha".into(), task: "brand new".into() }],
+        nodes: vec![Node { isolated_workspace: Some(true), id: "alpha".into(), task: "brand new".into() }],
         edges: vec![],
     };
     assert!(runtime.revise_graph(drop_beta, PlanningSummary::default()).unwrap_err().contains("published"));
@@ -711,7 +712,7 @@ fn graph_revision_invalidates_only_nodes_with_new_inputs() {
         nodes: ["source", "other", "consumer"]
             .into_iter()
             .map(|name| Node {
-                isolated_workspace: None,
+                isolated_workspace: Some(true),
                 id: name.into(),
                 task: name.into(),
             })

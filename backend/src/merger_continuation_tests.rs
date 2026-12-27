@@ -661,6 +661,9 @@ if (input.trim() === "Resolve merge conflicts") {
         .unwrap();
     runtime.set_route("graph").unwrap();
     runtime
+        .emit(EventKind::SourceBranchBound { branch: crate::workspace::source_branch(&source).unwrap() })
+        .unwrap();
+    runtime
         .emit(EventKind::Approved {
             base: base_snapshot.clone(),
         })
@@ -1844,6 +1847,7 @@ if (input.trim() === "Resolve merge conflicts") {
     .unwrap();
     runtime.emit(EventKind::Created { goal: "3-way fan-in with node merger repair".into(), graph, config, planning_id: None, planning: None }).unwrap();
     runtime.set_route("graph").unwrap();
+    runtime.emit(EventKind::SourceBranchBound { branch: crate::workspace::source_branch(&source).unwrap() }).unwrap();
     runtime.emit(EventKind::Approved { base: base_snapshot.clone() }).unwrap();
     runtime.emit(EventKind::ExecutionBatchStarted {
         nodes: vec!["left".into(), "right".into(), "extra".into()],

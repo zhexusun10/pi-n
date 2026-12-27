@@ -2,7 +2,7 @@ use super::*;
 
 #[cfg(feature = "fixture")]
 #[test]
-fn dependency_chain_hands_off_one_workspace_and_earlier_node_messages_use_the_terminal_tree() {
+fn dependency_chain_hands_off_one_workspace_and_earlier_node_messages_fork_the_producer() {
     let graph = Graph {
         nodes: ["a", "b", "c"]
             .into_iter()
@@ -60,6 +60,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
             },
         );
         let head = result.as_ref().unwrap().0.clone();
+        feedback_workspace::history(&runtime, &job, name);
         runtime.finish(&job.execution, result).unwrap();
         shared_path = Some(job.execution.worktree.clone());
         terminal_head = Some(head);
@@ -92,10 +93,11 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     runtime.intervene("a", "add a final adjustment").unwrap();
     let reply = runtime.jobs().unwrap().remove(0);
     assert_eq!(reply.execution.node, "a");
-    assert_eq!(reply.execution.worktree, path.to_string_lossy());
-    assert_eq!(reply.execution.before, terminal_head.unwrap());
-    assert_eq!(reply.execution.session_id, old_session);
-    assert!(reply.inherit_workspace);
+    assert_ne!(reply.execution.worktree, path.to_string_lossy());
+    assert_ne!(Some(reply.execution.before.clone()), terminal_head);
+    assert_ne!(reply.execution.session_id, old_session);
+    assert_eq!(reply.session_fork.as_ref().unwrap().session_id, old_session);
+    assert!(!reply.inherit_workspace);
     let root_dir = runtime.root.clone();
     let result = perform(
         &reply,
@@ -111,18 +113,11 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     );
     let new_head = result.as_ref().unwrap().0.clone();
     runtime.finish(&reply.execution, result).unwrap();
-    for name in ["a", "b", "c"] {
-        assert_eq!(runtime.state.nodes[name].status, "completed");
-        assert_eq!(
-            runtime.state.nodes[name].head.as_deref(),
-            Some(new_head.as_str())
-        );
-    }
-    assert!(
-        runtime.jobs().unwrap().is_empty(),
-        "editing a node in the terminal workspace must not rerun descendants"
-    );
-    assert!(path.join("from-a-followup.txt").exists());
+    assert_eq!(runtime.state.nodes["a"].head.as_ref(), Some(&new_head));
+    assert_eq!(runtime.state.nodes["b"].status, "dirty");
+    assert!(Path::new(&reply.execution.worktree).join("from-a-followup.txt").exists());
+    assert!(!path.join("from-a-followup.txt").exists());
+    assert_eq!(runtime.jobs().unwrap()[0].execution.node, "b");
 }
 
 #[test]
@@ -230,10 +225,7 @@ fn fanout_allocates_one_workspace_per_parallel_branch_and_fanin_reclaims_extras(
             .find(|e| e.id == branch.execution.id)
             .unwrap();
         assert!(Path::new(&branch.execution.worktree).is_dir());
-        assert_eq!(
-            runtime.state.nodes[&branch.execution.node].head,
-            runtime.state.nodes["join"].head
-        );
+        assert_eq!(runtime.state.nodes[&branch.execution.node].head, historical.after);
         assert_ne!(
             historical.after, runtime.state.nodes["join"].head,
             "historical attempts retain their original result"
@@ -243,7 +235,7 @@ fn fanout_allocates_one_workspace_per_parallel_branch_and_fanin_reclaims_extras(
 }
 
 #[test]
-fn graph_followup_on_terminal_workspace_updates_without_rerunning_descendants() {
+fn graph_followup_forks_the_producer_and_invalidates_only_its_descendants() {
     let graph = Graph {
         nodes: ["parent", "child", "independent"]
             .into_iter()
@@ -292,31 +284,24 @@ fn graph_followup_on_terminal_workspace_updates_without_rerunning_descendants() 
     let mut next = runtime.jobs().unwrap().remove(0);
     assert_eq!(next.execution.node, "parent");
     assert_eq!(next.task, "continue parent");
-    assert!(next.resume_execution_id.is_some());
-    assert_eq!(next.resume_execution_id.as_ref(), Some(&parent.id));
-    assert_eq!(next.execution.session_id, parent.session_id);
-    assert!(next.session_fork.is_none());
-    assert_eq!(next.execution.worktree, child.execution.worktree);
-    assert!(next.inherit_workspace);
-    assert_eq!(next.execution.before, child_head);
+    assert!(next.resume_execution_id.is_none());
+    assert_ne!(next.execution.session_id, parent.session_id);
+    assert_eq!(next.session_fork.as_ref().unwrap().id, parent.id);
+    assert_ne!(next.execution.worktree, child.execution.worktree);
+    assert!(!next.inherit_workspace);
+    assert_eq!(Some(&next.execution.before), parent.after.as_ref());
     prepare_edit_job(&mut runtime, &mut next);
-    let changed_parent = finish_retained_turn(&mut runtime, &next);
+    let changed_parent = finish_prepared_turn(&mut runtime, &next, "updated");
     assert_ne!(changed_parent, child_head);
-    let terminal_file = Path::new(&next.execution.worktree).join("child.txt");
-    assert_eq!(fs::read_to_string(terminal_file).unwrap(), child.task);
+    assert!(!Path::new(&next.execution.worktree).join("child.txt").exists());
     assert!(!source.join("child.txt").exists());
     assert_eq!(runtime.state.nodes["parent"].status, "completed");
-    assert_eq!(runtime.state.nodes["child"].status, "completed");
-    assert_eq!(
-        runtime.state.nodes["child"].head.as_deref(),
-        Some(changed_parent.as_str())
-    );
+    assert_eq!(runtime.state.nodes["child"].status, "dirty");
     assert_eq!(runtime.state.nodes["independent"].status, "completed");
     assert_eq!(runtime.state.nodes["independent"].head, independent.after);
-    assert!(
-        runtime.jobs().unwrap().is_empty(),
-        "the terminal descendant is not rerun after a shared-workspace reply"
-    );
+    let reruns = runtime.jobs().unwrap();
+    assert_eq!(reruns.len(), 1);
+    assert_eq!(reruns[0].execution.node, "child");
 }
 
 #[test]
@@ -544,12 +529,12 @@ fn shadow_source_edits_do_not_block_downstream_handoff() {
 
 #[cfg(feature = "fixture")]
 #[test]
-fn feedback_delivers_review_bytes_to_source_and_forks_only_owner_history() {
+fn feedback_delivers_review_bytes_to_source_and_resumes_only_owner_history() {
     let graph = Graph {
         nodes: ["owner", "review"]
             .into_iter()
             .map(|name| Node {
-                isolated_workspace: None,
+                isolated_workspace: Some(name == "review"),
                 id: name.into(),
                 task: name.into(),
             })
@@ -570,12 +555,9 @@ fn feedback_delivers_review_bytes_to_source_and_forks_only_owner_history() {
     feedback_workspace::history(&runtime, &owner, "owner");
     let owner_session = owner.execution.session_id.clone();
     let owner_id = owner.execution.id.clone();
-    let owner_path = Path::new(&owner.execution.worktree);
-    workspace::prepare(&source, owner_path, &owner.execution.before, &[]).unwrap();
-    fs::write(owner_path.join("tracked.txt"), "owner result").unwrap();
-    let owner_head =
-        workspace::snapshot_node_for_run(owner_path, &source, "owner", Some(&runtime.state.run_id))
-            .unwrap();
+    assert_eq!(Path::new(&owner.execution.worktree), source);
+    fs::write(source.join("tracked.txt"), "owner result").unwrap();
+    let owner_head = String::new();
     runtime
         .finish(&owner.execution, Ok((owner_head, "completed".into())))
         .unwrap();
@@ -621,9 +603,9 @@ fn feedback_delivers_review_bytes_to_source_and_forks_only_owner_history() {
         .iter()
         .find(|job| job.execution.node == "owner")
         .unwrap();
-    assert_ne!(rework.execution.session_id, owner_session);
-    assert!(rework.resume_execution_id.is_none());
-    assert_eq!(rework.session_fork.as_ref().unwrap().id, owner_id);
+    assert_eq!(rework.execution.session_id, owner_session);
+    assert_eq!(rework.resume_execution_id.as_ref(), Some(&owner_id));
+    assert!(rework.session_fork.is_none());
     assert!(rework.source_direct);
     assert_eq!(Path::new(&rework.execution.worktree), source.as_path());
     assert_eq!(rework.task, "Feedback:\nplease adjust");

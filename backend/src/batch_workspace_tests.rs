@@ -795,7 +795,7 @@ fn assert_dag_handoff_while_private_node_runs(fail_once: bool) {
 
 #[test]
 fn driver_dispatches_ready_child_before_unrelated_shared_worker_finishes() {
-    let (temp, repo, service) = setup(false, true, false);
+    let (temp, repo, service) = setup(false, false, false);
     fs::write(temp.path().join("hold-b"), "hold").unwrap();
     {
         let mut runtime = service.runtime.lock().unwrap();
@@ -1040,12 +1040,12 @@ fn driver_resumes_paused_private_node_without_recovery_publication() {
 }
 
 #[test]
-fn driver_resumes_stopped_private_node_before_siblings_publish() {
+fn driver_resumes_stopped_private_node_after_siblings_publish() {
     assert_driver_resumes_private_node(false, false);
 }
 
 #[test]
-fn driver_follows_up_stopped_private_node_without_recovery_publication() {
+fn driver_follows_up_stopped_private_node_after_siblings_publish() {
     for pause_run in [false, true] {
         assert_driver_resumes_private_node(pause_run, true);
     }
@@ -1091,11 +1091,9 @@ fn assert_driver_resumes_private_node(pause_run: bool, followup: bool) {
             assert_eq!(paused.phase, "needs_attention");
             assert!(paused.can_resume_node("a"));
         }
-        for name in ["b.txt", "c.txt"] {
-            assert!(
-                !repo.join(name).exists(),
-                "a node stop must not trigger sibling publication"
-            );
+        for name in ["b", "c", "d"] {
+            assert_eq!(repo.join(format!("{name}.txt")).exists(), !pause_run,
+                "only a Run-wide pause holds independent results");
         }
         assert!(!repo.join("partial-a.txt").exists());
         fs::write(repo.join("external.txt"), "edited while paused").unwrap();
@@ -1165,8 +1163,8 @@ fn assert_driver_resumes_private_node(pause_run: bool, followup: bool) {
                 .iter()
                 .filter(|event| matches!(event.kind, EventKind::PublicationCompleted { .. }))
                 .count(),
-            1,
-            "publish the batch only after the stopped task finishes"
+            if pause_run { 1 } else { 2 },
+            "a node stop permits independent delivery before recovery"
         );
     }
 }
@@ -1334,31 +1332,10 @@ fn assert_private_followup_during_publication(fail_publication: bool) {
         let mut runtime = service.runtime.lock().unwrap();
         stop_node_executions(&mut runtime, Some("a")).unwrap();
     }
-    let paused = wait_for_idle(&service);
+    // Stopping only A lets the driver publish its successful siblings. The
+    // Merger deliberately waits for A, so waiting for idle here deadlocks.
+    let paused = service.runtime.lock().unwrap().state.clone();
     let original = paused.executions.iter().find(|e| e.node == "a").unwrap();
-    {
-        let mut runtime = service.runtime.lock().unwrap();
-        // Existing Runs may already have entered this handoff before the fix.
-        let heads = runtime
-            .state
-            .executions
-            .iter()
-            .filter_map(|e| e.after.clone())
-            .collect();
-        runtime
-            .emit_outputs(vec![
-                EventKind::BatchHandoffRequested {
-                    recovery_execution_ids: vec![],
-                    consumers: vec![],
-                },
-                EventKind::PublicationStarted {
-                    repository: repo.to_string_lossy().into(),
-                    heads,
-                },
-            ])
-            .unwrap();
-    }
-    drive(service.clone());
     let deadline = Instant::now() + Duration::from_secs(120);
     while !temp.path().join("active-merger").exists() {
         assert!(
@@ -1694,7 +1671,7 @@ fn driver_private_pipeline_finishes_independent_child_before_unrelated_retry() {
     {
         let mut runtime = service.runtime.lock().unwrap();
         let mut graph = runtime.state.graph.clone();
-        graph.nodes.push(Node { isolated_workspace: None, id: "child".into(), task: "child".into() });
+        graph.nodes.push(Node { isolated_workspace: Some(true), id: "child".into(), task: "child".into() });
         graph.edges.push(crate::model::Edge {
             from: "a".into(),
             to: "child".into(),
@@ -1720,7 +1697,8 @@ fn driver_private_pipeline_finishes_independent_child_before_unrelated_retry() {
     assert_eq!(held.nodes["a"].status, "completed");
     assert_eq!(held.nodes["child"].status, "completed");
     assert!(root.join("audit-child.json").exists());
-    assert!(held.publication.is_none() && !repo.join("child.txt").exists());
+    assert_eq!(fs::read_to_string(repo.join("child.txt")).unwrap(), "child");
+    assert!(!repo.join("partial-b.txt").exists());
     fs::remove_file(root.join("fail-b")).unwrap();
     fs::write(root.join("recover-b"), "retry").unwrap();
     service.runtime.lock().unwrap().resume_node("b").unwrap();
@@ -1744,7 +1722,7 @@ fn driver_private_pipeline_starts_child_before_slow_peer_and_publishes_once() {
             nodes: ["a", "b", "c", "d", "e", "child"]
                 .into_iter()
                 .map(|name| Node {
-                    isolated_workspace: None,
+                    isolated_workspace: Some(true),
                     id: name.into(),
                     task: name.into(),
                 })
@@ -1800,7 +1778,7 @@ fn driver_private_pipeline_starts_child_before_slow_peer_and_publishes_once() {
 }
 
 #[test]
-fn driver_recovers_source_prerequisite_without_publishing_or_relocating_the_held_private_batch() {
+fn driver_recovers_source_prerequisite_after_independent_private_delivery() {
     for managed in [false, true] {
         let (temp, repo, service) = setup(managed, true, true);
         fs::remove_file(temp.path().join("fail-a")).unwrap();
@@ -1817,7 +1795,7 @@ fn driver_recovers_source_prerequisite_without_publishing_or_relocating_the_held
                         nodes: ["a", "b", "a1", "a2", "a3", "a4", "b1"]
                             .into_iter()
                             .map(|name| Node {
-                                isolated_workspace: None,
+                                isolated_workspace: Some(!matches!(name, "a" | "b")),
                                 id: name.into(),
                                 task: name.into(),
                             })
@@ -1861,7 +1839,8 @@ fn driver_recovers_source_prerequisite_without_publishing_or_relocating_the_held
         assert_eq!(held.phase, "needs_attention", "{:?}", held.nodes);
         assert_eq!(held.nodes["a1"].status, "completed");
         assert_eq!(held.nodes["b1"].status, "blocked");
-        assert!(held.publication.is_none() && !repo.join("a1.txt").exists());
+        assert_eq!(fs::read_to_string(repo.join("a1.txt")).unwrap(), "a1");
+        assert!(!repo.join("b1.txt").exists());
         let original = held.executions.iter().find(|e| e.node == "b").unwrap();
         fs::remove_file(temp.path().join("fail-b")).unwrap();
         fs::write(temp.path().join("recover-b"), "b").unwrap();
@@ -1896,7 +1875,7 @@ fn driver_recovers_source_prerequisite_without_publishing_or_relocating_the_held
                 .iter()
                 .filter(|e| matches!(e.kind, EventKind::PublicationCompleted { .. }))
                 .count(),
-            1
+            2
         );
         let audit: serde_json::Value =
             serde_json::from_slice(&fs::read(temp.path().join("audit-b.json")).unwrap()).unwrap();
@@ -1916,7 +1895,7 @@ fn driver_recovers_source_prerequisite_without_publishing_or_relocating_the_held
 }
 
 #[test]
-fn driver_retries_private_failure_in_place_and_delivers_the_complete_batch() {
+fn driver_retries_private_failure_in_place_after_delivering_successful_siblings() {
     for managed in [false, true] {
         let (temp, repo, service) = setup(managed, true, true);
         drive(service.clone());
@@ -1928,11 +1907,9 @@ fn driver_retries_private_failure_in_place_and_delivers_the_complete_batch() {
             .find(|execution| execution.node == "a")
             .unwrap();
         assert!(failed.publication.is_none() && failed.batch_handoff.is_none());
-        for file in ["partial-a.txt", "b.txt", "c.txt"] {
-            assert!(
-                !repo.join(file).exists(),
-                "failed batch must not deliver even its successful siblings"
-            );
+        assert!(!repo.join("partial-a.txt").exists());
+        for name in ["b", "c", "d"] {
+            assert_eq!(fs::read_to_string(repo.join(format!("{name}.txt"))).unwrap(), name);
         }
         assert!(Path::new(&original.worktree)
             .join("partial-a.txt")
@@ -1966,7 +1943,7 @@ fn driver_retries_private_failure_in_place_and_delivers_the_complete_batch() {
                 .iter()
                 .filter(|event| matches!(event.kind, EventKind::PublicationCompleted { .. }))
                 .count(),
-            1
+            2
         );
         assert_eq!(completed.executions[0].status, "failed");
         let audit: serde_json::Value =

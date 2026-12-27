@@ -147,6 +147,7 @@ fn interrupted_resume_preserves_dirty_files_index_and_agent_commits_after_restar
     for standard_git in [true, false] {
         for agent_commit in [false, true] {
             let (temp, _source, mut runtime, worker) = prepared_worker(standard_git);
+            record_pi_turn(&mut runtime, &worker, "working");
             let path = PathBuf::from(&worker.execution.worktree);
             if agent_commit {
                 fs::write(path.join("agent-commit.txt"), "committed progress").unwrap();
@@ -220,39 +221,14 @@ fn interrupted_resume_preserves_dirty_files_index_and_agent_commits_after_restar
 }
 
 fn check_unknown_failure_in_source_direct_followup(standard_git: bool) {
-    let (temp, source, mut runtime) = setup(standard_git, single());
-    runtime.approve().unwrap();
-    let first = runtime.jobs().unwrap().remove(0);
-    runtime
-        .finish(
-            &first.execution,
-            Ok((runtime.state.base.clone(), "done".into())),
-        )
-        .unwrap();
-    runtime
-        .emit(EventKind::PublicationCompleted {
-            head: runtime.state.base.clone(),
-        })
-        .unwrap();
+    let (temp, source, mut runtime) = post_publication::published_shared_task(standard_git);
     runtime.intervene("task", "follow up").unwrap();
     let failed = runtime.jobs().unwrap().remove(0);
     assert!(failed.source_direct);
     assert_eq!(Path::new(&failed.execution.worktree), source.as_path());
     let partial = source.join("direct-partial.txt");
     fs::write(&partial, "keep source work").unwrap();
-    runtime
-        .emit(EventKind::Prepared {
-            execution_id: failed.execution.id.clone(),
-            head: String::new(),
-        })
-        .unwrap();
-    let session = runtime.root.join("sessions").join(&failed.execution.id);
-    fs::create_dir_all(&session).unwrap();
-    fs::write(
-        session.join(format!("test_{}.jsonl", failed.execution.session_id)),
-        "{}\n",
-    )
-    .unwrap();
+    record_pi_turn(&mut runtime, &failed, "partial");
     runtime
         .emit_outputs(vec![EventKind::Output {
             execution_id: failed.execution.id.clone(),
@@ -335,13 +311,7 @@ fn unknown_failure_continue_preserves_and_commits_partial_workspace_after_restar
     let path = PathBuf::from(&worker.execution.worktree);
     let head = workspace::git(&path, &["rev-parse", "HEAD"]).unwrap();
     dirty_workspace(&path);
-    let session = runtime.root.join("sessions").join(&worker.execution.id);
-    fs::create_dir_all(&session).unwrap();
-    fs::write(
-        session.join(format!("test_{}.jsonl", worker.execution.session_id)),
-        "{}\n",
-    )
-    .unwrap();
+    record_pi_turn(&mut runtime, &worker, "partial");
     runtime
         .finish(
             &worker.execution,
@@ -1064,7 +1034,8 @@ fn interrupted_followup_before_session_fork_recovers_after_restart() {
     runtime
         .finish(&second.execution, Ok((second_head, "completed".into())))
         .unwrap();
-
+    // Reclamation of the old writer forces the new checkout to fork.
+    fs::remove_dir_all(&first_path).unwrap();
     runtime
         .intervene("first", "follow up in shared terminal")
         .unwrap();

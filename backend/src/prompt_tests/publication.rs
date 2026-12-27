@@ -39,7 +39,7 @@ fn completed_graph_is_published_by_driver() {
         engine: "fixture".into(),
         pi_command: String::new(),
         post_task_review: false,
-        isolated_workspaces_enabled: false,
+        isolated_workspaces_enabled: true,
         pi_args: Vec::new(),
         model: String::new(),
         thinking_level: "medium".into(),
@@ -55,7 +55,7 @@ fn completed_graph_is_published_by_driver() {
                 nodes: ["first", "middle", "last", "extra"]
                     .into_iter()
                     .map(|name| Node {
-                        isolated_workspace: None,
+                        isolated_workspace: Some(true),
                         id: name.into(),
                         task: name.into(),
                     })

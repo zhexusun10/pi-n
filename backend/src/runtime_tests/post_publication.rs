@@ -1,33 +1,37 @@
 use super::*;
 
+// Follow-ups keep the node's placement. Publish a real private descendant
+// before exercising the shared writer, for both Git and plain projects.
+pub(super) fn published_shared_task(git: bool) -> (TempDir, PathBuf, Runtime) {
+    let mut graph = single();
+    graph.nodes[0].isolated_workspace = Some(false);
+    graph.nodes.push(Node {
+        id: "child".into(), task: "child".into(), isolated_workspace: Some(true),
+    });
+    graph.edges.push(Edge { from: "task".into(), to: "child".into(), feedback: false });
+    let (temp, source, mut runtime) = setup(git, graph);
+    runtime.approve().unwrap();
+    let shared = runtime.jobs().unwrap().remove(0);
+    assert!(shared.source_direct);
+    finish_retained_turn(&mut runtime, &shared);
+    let mut private = runtime.jobs().unwrap().remove(0);
+    prepare_edit_job(&mut runtime, &mut private);
+    finish_retained_turn(&mut runtime, &private);
+    assert!(runtime.jobs().unwrap().is_empty());
+    let publication = runtime.state.publication.as_ref().unwrap();
+    let head = crate::graph_merge::merge_graph(&source, &publication.heads, || Err("unexpected conflict".into())).unwrap();
+    runtime.emit(EventKind::PublicationCompleted { head }).unwrap();
+    assert!(runtime.jobs().unwrap().is_empty());
+    assert_eq!(runtime.state.phase, "completed");
+    (temp, source, runtime)
+}
+
 #[test]
 #[cfg(feature = "fixture")]
 fn post_publication_node_followup_runs_in_source() {
-    let (temp, source, mut runtime) = setup(false, single());
-    workspace::remove_shadow_repo(&source).unwrap();
-    runtime.approve().unwrap();
-    let mut job = runtime.jobs().unwrap().remove(0);
-    assert_admitted_source(&mut runtime, &mut job);
-    let path = Path::new(&job.execution.worktree);
-    workspace::prepare(&source, path, &job.execution.before, &[]).unwrap();
-    fs::write(path.join("result.txt"), "v1").unwrap();
-    let head = workspace::snapshot_node_for_run(path, &source, "task", Some(&runtime.state.run_id))
-        .unwrap();
-    runtime
-        .finish(&job.execution, Ok((head, "completed".into())))
-        .unwrap();
-    assert!(runtime.jobs().unwrap().is_empty());
-    let publication = runtime.state.publication.clone().unwrap();
-    let published =
-        crate::graph_merge::merge_graph(&source, &publication.heads, || Err("conflict".into()))
-            .unwrap();
-    runtime
-        .emit(EventKind::PublicationCompleted { head: published })
-        .unwrap();
-    assert!(runtime.jobs().unwrap().is_empty());
+    let (temp, source, mut runtime) = published_shared_task(false);
     runtime.reclaim_shadow(&source).unwrap();
     assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_none());
-
     runtime.intervene("task", "again").unwrap();
     assert_eq!(runtime.state.phase, "followup");
     let mut followup = runtime.jobs().unwrap().remove(0);
@@ -59,58 +63,7 @@ printf '%s\n' '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"c
 #[test]
 #[cfg(feature = "fixture")]
 fn post_publication_direct_edit_keeps_downstream_and_publication() {
-    let graph = Graph {
-        nodes: vec![
-            Node {
-                isolated_workspace: None,
-                id: "parent".into(),
-                task: "parent task".into(),
-            },
-            Node {
-                isolated_workspace: None,
-                id: "child".into(),
-                task: "child task".into(),
-            },
-        ],
-        edges: vec![Edge {
-            from: "parent".into(),
-            to: "child".into(),
-            feedback: false,
-        }],
-    };
-    let (temp, source, mut runtime) = setup(false, graph);
-    workspace::remove_shadow_repo(&source).unwrap();
-    runtime.approve().unwrap();
-    for name in ["parent", "child"] {
-        let mut job = runtime.jobs().unwrap().remove(0);
-        assert_eq!(job.execution.node, name);
-        assert_admitted_source(&mut runtime, &mut job);
-        let path = Path::new(&job.execution.worktree);
-        let parents: Vec<String> = runtime
-            .parents(name)
-            .iter()
-            .filter_map(|parent| runtime.state.nodes[parent].head.clone())
-            .collect();
-        workspace::prepare(&source, path, &job.execution.before, &parents).unwrap();
-        fs::write(path.join(format!("{name}.txt")), name).unwrap();
-        let head =
-            workspace::snapshot_node_for_run(path, &source, name, Some(&runtime.state.run_id))
-                .unwrap();
-        runtime
-            .finish(&job.execution, Ok((head, "completed".into())))
-            .unwrap();
-    }
-    assert!(runtime.jobs().unwrap().is_empty());
-    let publication = runtime.state.publication.clone().unwrap();
-    let published = crate::graph_merge::merge_graph(&source, &publication.heads, || {
-        Err("merge conflict".into())
-    })
-    .unwrap();
-    runtime
-        .emit(EventKind::PublicationCompleted { head: published })
-        .unwrap();
-    assert!(runtime.jobs().unwrap().is_empty());
-    assert_eq!(runtime.state.phase, "completed");
+    let (temp, source, mut runtime) = published_shared_task(false);
     runtime.reclaim_shadow(&source).unwrap();
     assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_none());
     let child_head = runtime.state.nodes["child"].head.clone().unwrap();
@@ -122,7 +75,7 @@ fn post_publication_direct_edit_keeps_downstream_and_publication() {
         .filter(|event| matches!(event.kind, EventKind::PublicationStarted { .. }))
         .count();
 
-    runtime.intervene("parent", "direct edit").unwrap();
+    runtime.intervene("task", "direct edit").unwrap();
     assert_eq!(runtime.state.phase, "followup");
     assert_eq!(runtime.state.nodes["child"].status, "completed");
     let mut followup = runtime.jobs().unwrap().remove(0);
@@ -135,7 +88,7 @@ fn post_publication_direct_edit_keeps_downstream_and_publication() {
     runtime.finish(&followup.execution, result).unwrap();
     assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.phase, "completed");
-    assert_eq!(runtime.state.nodes["parent"].status, "completed");
+    assert_eq!(runtime.state.nodes["task"].status, "completed");
     assert_eq!(runtime.state.nodes["child"].status, "completed");
     assert_eq!(
         runtime.state.nodes["child"].head.as_deref(),
@@ -171,26 +124,7 @@ fn post_publication_direct_edit_keeps_downstream_and_publication() {
 #[test]
 #[cfg(feature = "fixture")]
 fn standard_git_post_publication_followup_runs_in_source() {
-    let (temp, source, mut runtime) = setup(true, single());
-    runtime.approve().unwrap();
-    let mut job = runtime.jobs().unwrap().remove(0);
-    assert_admitted_source(&mut runtime, &mut job);
-    let path = Path::new(&job.execution.worktree);
-    workspace::prepare(&source, path, &job.execution.before, &[]).unwrap();
-    fs::write(path.join("result.txt"), "v1").unwrap();
-    let head = workspace::snapshot_node_for_run(path, &source, "task", Some(&runtime.state.run_id))
-        .unwrap();
-    runtime
-        .finish(&job.execution, Ok((head, "completed".into())))
-        .unwrap();
-    assert!(runtime.jobs().unwrap().is_empty());
-    let publication = runtime.state.publication.clone().unwrap();
-    let published =
-        crate::graph_merge::merge_graph(&source, &publication.heads, || Err("conflict".into()))
-            .unwrap();
-    runtime
-        .emit(EventKind::PublicationCompleted { head: published })
-        .unwrap();
+    let (temp, source, mut runtime) = published_shared_task(true);
     let before = workspace::git(&source, &["rev-parse", "HEAD"]).unwrap();
 
     runtime.intervene("task", "again").unwrap();
@@ -270,12 +204,12 @@ fn post_publication_revision_with_completed_parent_ignores_stale_commit() {
     let graph = Graph {
         nodes: vec![
             Node {
-                isolated_workspace: None,
+                isolated_workspace: Some(true),
                 id: "parent".into(),
                 task: "parent task".into(),
             },
             Node {
-                isolated_workspace: None,
+                isolated_workspace: Some(true),
                 id: "child".into(),
                 task: "child task".into(),
             },

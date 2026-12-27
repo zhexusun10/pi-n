@@ -7,7 +7,7 @@ fn running_revision_uses_the_latest_workspace_without_draining_its_writer() {
     let repo = crate::fixture::repository(temp.path()).unwrap();
     let script = temp.path().join("running-revise.sh");
     fs::write(&script, r#"cat >/dev/null
-printf '%s' '{"nodes":[{"id":"change","task":"change"},{"id":"other","task":"other"},{"id":"added","task":"added"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
+printf '%s' '{"nodes":[{"id":"change","task":"change","isolatedWorkspace":true},{"id":"other","task":"other","isolatedWorkspace":true},{"id":"added","task":"added"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
 printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Updated"}]}}'
 "#).unwrap();
     let config = Config {
@@ -63,7 +63,8 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
             })
             .unwrap();
     }
-    // The latest running writer is used directly; Planner does not drain it.
+    // The revision preserves the running writers' private placement. Changing
+    // either to shared would wait for the simulated worker to finish.
     let service = Arc::new(Service {
         runtime: Mutex::new(runtime),
         driving: AtomicBool::new(true),

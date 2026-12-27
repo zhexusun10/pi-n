@@ -1541,7 +1541,7 @@ async function read() {
   while (!fs.existsSync(path) && Date.now() < deadline) await sleep(10);
   const {nodeStatuses} = JSON.parse(fs.readFileSync(path, 'utf8'));
   fs.unlinkSync(path);
-  console.log(JSON.stringify({type:'tool_execution_end',toolName:'read_graph',toolCallId:'test'}));
+  console.log(JSON.stringify({type:'tool_execution_end',toolName:'read_graph',toolCallId:'test',isError:false}));
   return nodeStatuses;
 }
 const before = await read();

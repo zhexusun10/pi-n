@@ -372,12 +372,13 @@ fn execution_and_run_metrics_parsing_and_persistence() {
             fresh_restart: false,
         })
         .unwrap();
-    runtime
-        .finish(
-            &execution,
-            Ok(("finished-head".into(), sample_output.into())),
-        )
-        .unwrap();
+    // Process records arrive through the execution log; finish receives only
+    // the final assistant text, not another copy of the JSONL stream.
+    runtime.emit(EventKind::Output {
+        execution_id: execution.id.clone(),
+        text: sample_output.into(),
+    }).unwrap();
+    runtime.finish(&execution, Ok(("finished-head".into(), "done".into()))).unwrap();
 
     // Execution metrics should be populated
     let execution = &runtime.state.executions[0];

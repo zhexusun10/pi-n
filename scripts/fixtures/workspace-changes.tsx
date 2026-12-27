@@ -2,7 +2,7 @@ import { isRunPhase } from "../../src/lib/runPhases.generated";
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { GraphWorkbench } from "../../src/components/views/GraphWorkbench";
-import { runFixture } from "./run-snapshot";
+import { planningActivity, runFixture } from "./run-snapshot";
 import { executionFixture } from "./execution";
 import { workbenchDefaults } from "./workbench";
 import { fixtureFileChangeSummary } from "./current-api.mjs";
@@ -168,8 +168,10 @@ function Fixture() {
     fileChangesOmitted: true,
     events: [{ sequence: revision + 1, timestamp: 1, type: "test_projection_changed" }],
   };
-  // Settled card tests edit a draft in a saved conversation, not a live preview.
-  const state = !running && cardsMode ? { ...preview, ...runFixture(preview.runId, revision + 1) } : preview;
+  // Both saved and streaming Planner card tests edit a draft during the toggle.
+  const state = cardsMode && (!running || mode === "planner")
+    ? { ...preview, ...runFixture(preview.runId, revision + 1, running ? planningActivity : undefined) }
+    : preview;
   (window as any).changesAudit = {
     settle: () => setRunning(false), empty: () => setEmpty(true),
     update: () => setRevision(value => value + 1), select: setSelected,

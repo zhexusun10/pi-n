@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Embedded Pi extension UI.** Direct, Compile and graph node sessions can show Pi's interactive menus, overlays, dynamic widgets, headers and footers inside the composer. Plugins can open a setup screen before the first Run. Closing it returns keyboard focus to the draft.
 - **Agent-to-agent collaboration (A2A 1.0).** Direct, the Planner and graph nodes can delegate work to configured agents. A2A is off by default and has its own switch in **Settings → Integrations**, independent of ACP. Enabling it does not start a server.
 - **Incoming A2A tasks.** Start a separate loopback listener to serve Direct or Compile over JSON-RPC, with streaming, task lookup and cancellation. The public Direct Agent Card lists available tools. **Anyone with the bearer token can run those tools with the server user's permissions.** See [A2A setup](docs/a2a.md).
 - **Claude and Codex quota rings.** Signed-in subscribers can check five-hour and weekly limits, reset times and available credits or extra usage from the sidebar. Both rings default on in **Settings → UI**. The Codex card also lets you switch accounts. App windows share readings for the same login. A failed refresh keeps the last valid values and respects `Retry-After`.
@@ -66,6 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Changes panel now shows edits in linked Git worktrees inside ignored directories. Recorded patches remain available after the temporary worktree is removed.
 - Ambient Hook messages that start with `/` now reach Direct and Compile as text rather than Pi commands. Creating a Hook from Compile with `/ambient hook` clears the submitted command when the new Direct opens, just like `/ambienthook`.
 - Pausing an Ambient Hook no longer loses a queued turn that was about to be claimed. The sidebar refreshes when a manifest becomes invalid or is removed, including while Piⁿ is closed. Explicitly null destinations are rejected instead of starting a new Direct.
 - One-time Ambient Hook listeners no longer restart while a slow final event is still being handed off.
@@ -78,6 +80,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Corrected the setup and user guides for Compile prerequisites, approval, backups and extension commands. The local API guide now lists the fields accepted at each step of an idle command.
 - Corrected the runtime guide’s checkpoint and retry rules. It now distinguishes a committed command from evidence that a message was consumed, a process stopped or files were installed.
 - Browser development (`npm run dev`) keeps using the running backend’s API fingerprint when hot reload picks up new frontend bindings. Desktop and release checks are unchanged.
+- Web development now starts Home and source sessions from the backend’s verified engine snapshot. Editing engine files mid-session no longer breaks the command list or first message. Restart dev to pick up engine changes. The `/` menu keeps one refresh button in its header.
 - The composer’s plus menu now expands without resizing the action row on every animation frame. Tool icons fade in at their final positions.
 - Home now opens a Pi session before a Run exists. Direct and Compile share its identity and retain separate role-specific plugin state. The first message or extension-triggered turn adopts the selected runtime, including when the extension sends its message after the command returns.
 - Pi extension widgets and status lines keep updating after a command returns. Home labels background components when switching between Direct and Compile. The first Run keeps the selected role’s display. Typing and dismissing notices leave live widgets intact.
@@ -107,6 +110,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Transcripts and file changes
 
+- Expanding and collapsing cards at fractional browser zoom keeps the card stack, reply and session details steady.
 - Collapsed Code Mode summaries append new activities in call order so existing labels stay in place as parallel tools start and finish.
 - Live, replayed and forked conversations use the same Code Mode summaries. Forks reject tool results missing a call ID or verdict without modifying the original session.
 - JSON examples in replies no longer change token counts, models or file activity. Opening a transcript does not change its recorded metrics.

@@ -46,7 +46,7 @@ type Assert<T extends true> = T;
 type Equal<A, B> = [A, B] extends [B, A] ? true : false;
 export type ContractInvariants = [
   Assert<Equal<Extract<MetadataCommand, 'control' | 'composer_command' | 'history' | 'snapshot'>, never>>,
-  Assert<Equal<Extract<JsonCommand, 'terminal_stream' | 'plan_goal_stream' | 'get_workspace_image'>, never>>,
+  Assert<Equal<Extract<JsonCommand, 'terminal_stream' | 'session_tui_stream' | 'plan_goal_stream' | 'get_workspace_image'>, never>>,
   Assert<Equal<ApiResult<'composer_command', { operation: 'poll' }>, ExtensionUIRequest[]>>,
   Assert<Equal<ApiResult<'composer_command', { operation: 'respond' }>, null>>,
   Assert<Equal<ApiResult<'history', { runId: string }>, WireSnapshot>>,
@@ -798,8 +798,10 @@ test('browser v1 identifies each generated command and operation without treatin
     }
   }
   // All inherited variants are callable; operation-only commands have no unnamed entry.
-  assert.deepEqual(counts, { read: 55, connectionToken: 54, businessRequestId: 3 });
+  assert.deepEqual(counts, { read: 56, connectionToken: 55, businessRequestId: 3 });
   assert.equal(requestPolicy('session_ui', { operation: 'editor' }).identity, 'connectionToken');
+  assert.equal(requestPolicy('session_ui', { operation: 'tui' }).identity, 'connectionToken');
+  assert.equal(requestPolicy('session_tui_stream', {}).identity, 'read');
   for (const operation of ['home', 'run']) {
     assert.equal(requestPolicy('session_ui', { operation }).identity, 'read');
   }

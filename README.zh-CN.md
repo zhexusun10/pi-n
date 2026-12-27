@@ -349,8 +349,6 @@ Hook 卡片支持查看最近活动、修改规则、暂停与恢复。一次性
 
 ## 快速开始
 
-> **升级前请备份数据目录。** 如果当前构建检测到不支持的 Run 数据库格式，会保留原始数据，改用独立数据库，不导入旧对话和设置。请在**设置 → 存储**中确认当前路径，并检查 **Auto Approve**（默认开启）。[数据与备份 →](docs/user-guide.md#data-and-removal)
-
 ### 1. 原生桌面端安装包（推荐 — macOS 与 Windows）
 
 从 **[GitHub Releases](https://github.com/zhexusun10/pi-n/releases/latest)** 下载对应平台安装包，并使用 `SHA256SUMS.txt` 校验 SHA-256：

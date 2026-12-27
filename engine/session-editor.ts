@@ -5,6 +5,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { EXECUTION } from './contracts/execution.generated.ts';
 import type { Draft, EditorRequest, EditorResult } from './contracts/editor.ts';
 import { overrideMethods } from './contracts/instance-methods.ts';
+import { createSessionTui } from './session-tui.ts';
 import { PiKeybindings, setKeybindings, matchesKey, CombinedAutocompleteProvider, writeRawStdout,
   type AgentSession, type AutocompleteItem, type AutocompleteProvider, type AutocompleteSuggestions } from './pi-compat.ts';
 
@@ -35,7 +36,7 @@ function edit(result: ReturnType<AutocompleteProvider['applyCompletion']>) {
   return { text: lines.join('\n'), caret };
 }
 
-function createEditor(session: AgentSession, ui: UI) {
+function createEditor(session: AgentSession, ui: UI, embedded: boolean) {
   const generation = randomUUID();
   const bindings = PiKeybindings.create();
   setKeybindings(bindings);
@@ -129,12 +130,19 @@ function createEditor(session: AgentSession, ui: UI) {
     },
   });
 
-  function input(data: string): EditorResult {
+  function filter(data: string) {
     for (const listener of listeners) {
       const result = listener(data);
-      if (result?.consume) return { consumed: true };
+      if (result?.consume) return { consume: true };
       if (result?.data !== undefined) data = result.data;
     }
+    return { data };
+  }
+
+  const tui = embedded ? createSessionTui(session, ui, bindings, filter) : undefined;
+
+  function input(raw: string): EditorResult {
+    const { data } = filter(raw);
     if (!data) return { consumed: true };
     for (const [key, shortcut] of shortcuts) {
       if (!matchesKey(data, key)) continue;
@@ -204,7 +212,7 @@ function createEditor(session: AgentSession, ui: UI) {
   }
 
   return {
-    request,
+    request, tui,
     ready() {
       if (ready || closed) return;
       shortcuts = session.extensionRunner.getShortcuts(bindings.getEffectiveConfig());
@@ -215,6 +223,7 @@ function createEditor(session: AgentSession, ui: UI) {
     submitted() { text = ''; start = end = 0; revision = ''; },
     close() {
       closed = true;
+      tui?.dispose();
       search?.abort();
       inputRevision.disable();
       text = '';
@@ -226,14 +235,17 @@ function createEditor(session: AgentSession, ui: UI) {
   };
 }
 
-export function bindEditor(session: AgentSession, ui?: UI) {
-  const old = editors.get(session);
-  if (!ui && !old) return;
-  old?.close();
-  // Pi snapshots the UI methods when it builds a runner. On reload that copy
-  // already exists before beforeSessionStart and owns the next registrations.
-  const context = ui ?? session.extensionRunner.getUIContext();
-  if (context) editors.set(session, createEditor(session, context));
+export function bindEditor(session: AgentSession, ui: UI, embedded: boolean) {
+  closeEditor(session);
+  // Give each runner its own UI object before Pi wraps the prompt methods.
+  // An old extension retaining a method cannot reach a successor's editor.
+  const context = { ...ui };
+  editors.set(session, createEditor(session, context, embedded));
+  return context;
+}
+
+export function tuiRequest(session: AgentSession, request?: Record<string, unknown>) {
+  editors.get(session)?.tui?.request(request);
 }
 
 export function editorReady(session: AgentSession) { editors.get(session)?.ready(); }

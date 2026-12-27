@@ -475,6 +475,13 @@ pub(crate) struct PlannerRequest {
 #[derive(Clone, PartialEq, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum SessionComponent {
+    Tui {
+        key: String,
+        #[ts(type = "'above' | 'below'")]
+        area: String,
+        focus: Option<String>,
+        multiline: bool,
+    },
     Editor {
         key: String,
         shortcuts: Vec<String>,

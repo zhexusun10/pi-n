@@ -33,7 +33,9 @@ export type { AgentToolCall, AgentToolCallOutcome } from '../pi/packages/agent/s
 export { isMcpServerOverride, mcpNamespace } from '../pi/packages/mcp/src/index.ts';
 export { writeRawStdout } from '../pi/packages/coding-agent/src/core/output-guard.ts';
 export { KeybindingsManager as PiKeybindings } from '../pi/packages/coding-agent/src/core/keybindings.ts';
-export { CombinedAutocompleteProvider, matchesKey, setKeybindings,
+export { FooterDataProvider } from '../pi/packages/coding-agent/src/core/footer-data-provider.ts';
+export { CombinedAutocompleteProvider, matchesKey, setKeybindings, TuiMainScreen, Container,
+  type Terminal, type Component, type OverlayHandle,
   type AutocompleteItem, type AutocompleteProvider, type AutocompleteSuggestions } from '@earendil-works/pi-tui';
 
 // Use Pi's public codemode/source entry, not the root that also loads the sandbox.

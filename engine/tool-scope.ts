@@ -1,5 +1,6 @@
 // Pi gives each runner its own public model registry. A SessionManager is
 // shared history, not authority to observe the caller's tools or RPC channel.
+import { usesRpc } from './session-transport.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ExtensionContext } from './pi-compat.ts';
 import { bindDescendant, type CallBinding } from './tool-call-identity.ts';
@@ -53,7 +54,7 @@ export function modelDispatch(registry: Registry, channel: ToolChannel) {
 // calls outside an admitted loop should consult the runner's current mode.
 export function toolRpcUI(ctx: ExtensionContext) {
   const loop = current(ctx.modelRegistry)?.loop;
-  return loop ? loop.channel?.active?.uis.get(loop.key) : ctx.mode === 'rpc' ? ctx.ui : undefined;
+  return loop ? loop.channel?.active?.uis.get(loop.key) : usesRpc(ctx) ? ctx.ui : undefined;
 }
 
 export function bindScriptTool(registry: Registry, script: Script) {

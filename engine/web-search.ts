@@ -1,4 +1,5 @@
 // Isolate the bundled search plugin's credential and TUI adapters from the SDK.
+import { usesRpc } from './session-transport.ts';
 import { extensionLoaderModules, getAgentDir, type ExtensionFactory } from './pi-compat.ts';
 import { join } from 'node:path';
 import { bundled } from './extension-manifest.mjs';
@@ -29,7 +30,7 @@ export async function loadBundledWebSearch() {
   const secretInput = {
     ...originalSecretInput,
     promptApiKey: async (ctx: any, provider: string) => {
-      if (ctx?.__piNRpcLogin || ctx?.mode === 'rpc') {
+      if (ctx?.__piNRpcLogin || usesRpc(ctx)) {
         return ctx.ui.input(
           `${provider} API key`,
           'Hidden input. Saved locally with restricted permissions, not encrypted.',

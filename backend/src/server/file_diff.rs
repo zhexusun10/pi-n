@@ -970,6 +970,86 @@ mod tests {
     }
 
     #[test]
+    fn direct_review_keeps_edits_in_an_ignored_linked_worktree() {
+        use crate::file_changes as changes;
+        use serde_json::json;
+
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| crate::workspace::git(&repo, args).unwrap();
+        git(&["init", "-q"]);
+        git_commit(&repo, ".gitignore", ".tmp/\n*.log\n", "ignore scratch files");
+        git_commit(&repo, "app.txt", "before\n", "base");
+        let run = uuid::Uuid::new_v4().to_string();
+        let work = repo.to_str().unwrap();
+        let mut exec: crate::model::Execution = serde_json::from_value(json!({
+            "id":"exec", "node":"task", "revision":1, "attempt":1, "sessionId":"s",
+            "startedAt":1, "worktree":work, "before":"", "status":"running"
+        })).unwrap();
+        changes::record_direct_snapshot_start(&run, &exec, work, None);
+        git(&["worktree", "add", "--detach", ".tmp/ci fix", "HEAD"]);
+        let path = ".tmp/ci fix/app.txt";
+        let config = serde_json::from_value(json!({"repository":work,"model":"test"})).unwrap();
+        let state = Snapshot {
+            run_id: run.clone(), plan_type: Some("serial".into()), config: Some(config),
+            ..Default::default()
+        };
+        // A pending tool has a path but no post-execution measurement yet.
+        let pending = json!({"type":"tool_execution_start", "toolCallId":"edit",
+                             "toolName":"edit", "args":{"path":path}});
+        let pending = changes::parse_jsonl_file_changes(
+            &pending.to_string(), "task", &exec.id, work, work, true,
+        );
+        let pending = changes::filter_display_ignored(pending, &state);
+        assert_eq!(pending.active_file_path.as_deref(), Some(path));
+        assert_eq!(pending.total_files, 1);
+
+        let mut evidence = ToolEvidence::default();
+        for (id, target) in [
+            ("edit", path),
+            ("new", ".tmp/ci fix/new.txt"),
+            ("cache", ".tmp/ci fix/out.log"),
+            ("scratch", ".tmp/notes.txt"),
+        ] {
+            let tool = if id == "edit" { "edit" } else { "write" };
+            let args = json!({"path":target,"content":"after\n","edits":[{"oldText":"before","newText":"after"}]});
+            evidence.begin(&repo, id, tool, &args);
+            fs::write(repo.join(target), "after\n").unwrap();
+            evidence.finish(&repo, id);
+            let start = json!({"type":"tool_execution_start","toolCallId":id,"toolName":tool,"args":args});
+            let end = json!({"type":"tool_execution_end","toolCallId":id,"toolName":tool,(FIELD):evidence.take(id).unwrap()});
+            exec.output.push_str(&format!("{start}\n{end}\n"));
+        }
+        changes::update_from_log_chunk(&run, &exec.id, "task", work, work, &exec.output, true);
+        let check = |exec: &crate::model::Execution| {
+            let state = Snapshot {
+                executions: vec![exec.clone()],
+                ..state.clone()
+            };
+            let summary = changes::get_cached_run_changes(&state).unwrap_or_default();
+            let summary = changes::filter_display_ignored(summary, &state);
+            assert_eq!(summary.files.iter().map(|row| row.path.as_str()).collect::<Vec<_>>(),
+                       [path, ".tmp/ci fix/new.txt"]);
+            assert_eq!((summary.total_files, summary.total_additions, summary.total_deletions), (2, 2, 1));
+            assert!(summary.files.iter().all(|row| row.source.as_deref() == Some("operation")));
+            let context = build_diff_context(&state, temp.path().into());
+            let diff = resolve_file_diff(&context, None, &[], path, None, Some("modified")).unwrap();
+            assert!(diff.lines.iter().any(|l| l.kind == DiffLineKind::Removed && l.text == "before"));
+            assert!(diff.lines.iter().any(|l| l.kind == DiffLineKind::Added && l.text == "after"));
+        };
+        check(&exec);
+        git(&["worktree", "remove", "--force", ".tmp/ci fix"]);
+        exec.status = "completed".into();
+        changes::settle_execution(&run, &exec, work);
+        changes::persist_run(temp.path(), &run).unwrap();
+        changes::invalidate_run(&run);
+        changes::hydrate_run(temp.path(), &run).unwrap();
+        check(&exec);
+        changes::invalidate_run(&run);
+    }
+
+    #[test]
     fn direct_snapshot_reviews_opaque_outputs_and_keeps_history_stable() {
         use crate::{file_changes, model::EventKind, store::Store};
         use serde_json::json;

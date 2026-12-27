@@ -10,6 +10,7 @@ use std::{
 };
 
 mod editor;
+pub(crate) mod tui;
 pub(crate) use editor::send as editor;
 
 // Bound resident memory and each browser response independently of update rate.
@@ -22,7 +23,7 @@ pub(super) struct Display(Mutex<Contents>);
 impl Drop for Display {
     fn drop(&mut self) {
         let state = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
-        if !state.items.is_empty() || state.editor.component.is_some() {
+        if !state.items.is_empty() || state.editor.component.is_some() || !state.surfaces.is_empty() {
             SessionUiChanged.publish();
         }
     }
@@ -30,6 +31,7 @@ impl Drop for Display {
 
 #[derive(Default)]
 struct Contents {
+    surfaces: Vec<tui::Surface>,
     editor: editor::Editor,
     items: Vec<SessionComponent>,
     fast_mode: Option<String>,
@@ -42,13 +44,13 @@ impl SessionComponent {
         match self {
             Self::Widget { key: k, .. } => widget && k == key,
             Self::Status { key: k, .. } => !widget && k == key,
-            Self::Interaction { .. } | Self::Editor { .. } => false,
+            Self::Interaction { .. } | Self::Editor { .. } | Self::Tui { .. } => false,
         }
     }
 
     fn bytes(&self) -> usize {
         match self {
-            Self::Editor { .. } => 0, // Separate bounded capability record.
+            Self::Editor { .. } | Self::Tui { .. } => 0, // Separate bounded capability records.
             Self::Status { key, text } => key.len() + text.len(),
             Self::Interaction { key, request } => key.len() + request.to_string().len(),
             Self::Widget { key, lines, .. } => key.len() + lines.iter()
@@ -60,7 +62,8 @@ impl SessionComponent {
 impl Display {
     #[cfg(not(feature = "fixture"))]
     pub(super) fn waiting_for_user(&self) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).items.iter().any(|item| {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.surfaces.iter().any(tui::Surface::waiting) || state.items.iter().any(|item| {
             matches!(item, SessionComponent::Interaction { request, .. }
                 if matches!(request["method"].as_str(), Some("input" | "editor" | "confirm" | "select")))
         })
@@ -82,6 +85,7 @@ impl Display {
     // Observe the acknowledgement on the pipe, before the consumer can park
     // or poll. Even two adjacent lines can belong to different lifetimes.
     pub(super) fn observe(self: &Arc<Self>, line: &str) -> bool {
+        if tui::observe(self, line) { return true; }
         if editor::observe(self, line) { return true; }
         if line.contains(crate::execution_contract::STARTUP_DISMISS) {
             if let Ok(event) = serde_json::from_str::<Value>(line) {
@@ -200,7 +204,7 @@ impl Display {
 
     pub(super) fn clear(&self) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.items.is_empty() || state.editor.component.is_some() {
+        if !state.items.is_empty() || state.editor.component.is_some() || !state.surfaces.is_empty() {
             let mut pending = pending().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(SessionComponent::Editor { key, .. }) = &state.editor.component {
                 pending.remove(key);
@@ -272,7 +276,8 @@ static RUNS: OnceLock<Mutex<HashMap<RunKey, View>>> = OnceLock::new();
 pub(super) fn snapshot(view: &View) -> Vec<SessionComponent> {
     view.upgrade().map(|display| {
         let state = display.0.lock().unwrap_or_else(|e| e.into_inner());
-        state.items.iter().chain(state.editor.component.iter()).cloned().collect()
+        state.items.iter().chain(state.editor.component.iter())
+            .chain(state.surfaces.iter().map(|s| &s.component)).cloned().collect()
     }).unwrap_or_default()
 }
 

@@ -805,7 +805,7 @@ test('Direct chooses background Bash from the session entry, not a later system 
   for (const saved of [true, false, true]) {
     const sessionManager = { getBranch: () => [
       { type: 'custom', customType: 'pi-timeout:background', data: saved },
-      { type: 'message', message: { role: 'toolResult', toolName: 'codemode', toolCallId: 'call',
+      { type: 'message', message: { role: 'toolResult', toolName: 'codemode', toolCallId: 'call', isError: false,
         details: { jobId: '382916', backgroundStatus: 'launched' } } },
       { type: 'custom', customType: 'pi-n:background-result', data: { jobId: '735899' } },
       { type: 'message', message: { role: 'system', toolsAdded: [

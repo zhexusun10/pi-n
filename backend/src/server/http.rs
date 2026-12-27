@@ -358,7 +358,7 @@ pub(super) fn handle_http_request_with_options(
         // Apply the same policy before service selection, stream admission or
         // receipt reservation. A missing UI marker never changes the channel.
         use crate::api_contract::RequestIdentity;
-        let limit = if matches!(endpoint.handler, commands::Handler::TerminalStream) {
+        let limit = if matches!(endpoint.handler, commands::Handler::TerminalStream | commands::Handler::TuiStream) {
             protocol::MAX_TERMINAL_STREAM_BYTES
         } else {
             protocol::MAX_REQUEST_BYTES
@@ -408,10 +408,15 @@ pub(super) fn handle_http_request_with_options(
         } else {
             None
         };
-        if matches!(endpoint.handler, commands::Handler::TerminalStream) {
+        if matches!(endpoint.handler, commands::Handler::TerminalStream | commands::Handler::TuiStream) {
             // Session IDs stay in the JSON POST body, never in URLs or the
             // global runtime event broadcast. Stream writers own bounded slots.
-            let stream = match terminal::subscribe(body) {
+            let subscription: ApiResult<Box<dyn std::io::Read + Send>> = match endpoint.handler {
+                commands::Handler::TuiStream => crate::engine::session_ui::tui::subscribe(&body)
+                    .map(|stream| Box::new(stream) as _),
+                _ => terminal::subscribe(body).map(|stream| Box::new(stream) as _),
+            };
+            let stream = match subscription {
                 Ok(stream) => stream,
                 Err(error) => {
                     let (status, body) = api_transport::error_response(error, &request_id);
@@ -421,7 +426,7 @@ pub(super) fn handle_http_request_with_options(
             };
             let epoch = epoch.to_owned();
             if thread::Builder::new()
-                .name("pi-n-terminal-sse".into())
+                .name("pi-n-surface-sse".into())
                 .spawn(move || {
                     let _ = respond_sse(request, stream, req_origin.as_deref(), false, &epoch);
                 })

@@ -69,6 +69,7 @@ pub(super) enum Handler {
     Image(ImageHandler),
     PlanStream,
     TerminalStream,
+    TuiStream,
 }
 
 /// Server-only retention for writes that need a transport receipt. The wire
@@ -164,6 +165,7 @@ impl Command {
                 Handler::Image(_) => Shape::ImageBytes,
                 Handler::PlanStream => Shape::PlannerStream,
                 Handler::TerminalStream => Shape::TerminalStream,
+                Handler::TuiStream => Shape::TuiStream,
             },
         }
     }
@@ -627,7 +629,10 @@ static COMMANDS: &[Command] = &[
         inherit("run", Input::RunSession, Shape::SessionDisplay),
         operation("respond", WRITE, Input::SessionResponse, Shape::Null),
         operation("editor", WRITE, Input::EditorInput, Shape::EditorResult),
+        operation("tui", WRITE, Input::TuiInput, Shape::Null),
     ]).with_receipt(ReceiptPolicy::MemoryOnly),
+    command("session_tui_stream", Primary, RequestPolicy { bounded: false, ..READ },
+        Input::TuiStream, Handler::TuiStream),
     json("extension_command", Primary, WRITE, Input::RequiresOperation, Shape::RequiresOperation, extension_command).operations(&[
         operation("catalog", READ, Input::ExtensionCatalog, Shape::CommandCatalogOrExpiredDraft),
         operation("pending_opening", READ, Input::OpeningListener, Shape::PendingCommandOpening),

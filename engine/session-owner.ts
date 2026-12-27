@@ -1,4 +1,5 @@
 // Return only runner-scoped queries and actions, never an AgentSession.
+import { usesRpc } from './session-transport.ts';
 import type { AgentSession, ExtensionAPI, ExtensionContext, ToolDefinition } from './pi-compat.ts';
 import type { LoadoutHooks } from './pi-session-compat.ts';
 import type { SessionJobs } from './session-jobs.ts';
@@ -73,7 +74,7 @@ export function createSessionOwner(session: AgentSession, actions: Actions) {
 }
 
 export function syncQueueMode(ctx: ExtensionContext) {
-  owners.get(ctx.modelRegistry)?.setRpcMode(ctx.mode === 'rpc');
+  owners.get(ctx.modelRegistry)?.setRpcMode(usesRpc(ctx));
 }
 
 export function releaseRetries(ctx: ExtensionContext) {

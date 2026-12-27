@@ -4,15 +4,20 @@
 // flips rich text and card interiors (icons, badges, labels) between .0 and .5
 // device pixels on every frame, causing visible 1-device-pixel vertical jitter.
 
-export function scrollPixelStep(): number {
-  const scale = typeof window !== "undefined" ? (window.devicePixelRatio || 1) : 1;
+export function devicePixelSize(): number {
+  return typeof window !== "undefined" ? 1 / (window.devicePixelRatio || 1) : 1;
+}
+
+export function scrollPixelStep(precision: "integer" | "fractional" = "integer"): number {
+  const pixel = devicePixelSize();
   // Cover all standard desktop scales (100%, 125%, 133%, 150%, 175%, 200%,
-  // 225%, 250%, 300%) with small integer steps <= 4px, and fall back to 1px
-  // at exotic browser zooms (e.g. 110%) instead of choppy 10px+ or float steps.
+  // 225%, 250%, 300%) with small integer steps <= 4px.
   for (let css = 1; css <= 4; css++) {
-    if (Math.abs(css * scale - Math.round(css * scale)) < 0.00001) return css;
+    if (Math.abs(css / pixel - Math.round(css / pixel)) < 0.00001) return css;
   }
-  return 1;
+  // At e.g. 135%, no small whole CSS step lands on the scroll grid. Tracks
+  // that support fractional heights can move by one physical pixel instead.
+  return precision === "fractional" ? pixel : 1;
 }
 
 // Quantize a monotonic travel delta onto multiples of `step` anchored at 0

@@ -16,7 +16,7 @@ import { bindHostSession, type HostBinding } from './host-session.ts';
 import { applyBundledFlagDefaults, type CliDiscovery } from './global-extensions.ts';
 import { executionRetryPolicy } from './retry-policy.ts';
 import { decodeMailboxFrame } from './rpc-prompt.ts';
-import { editorRequest, editorSubmitted } from './session-editor.ts';
+import { editorRequest, editorSubmitted, tuiRequest } from './session-editor.ts';
 import { overrideMethods } from './contracts/instance-methods.ts';
 
 // Bare CLI factories are for auth and package commands. Only a session's
@@ -217,8 +217,9 @@ export async function runPiCommandCli(args: string[], discover: CliDiscovery,
       async prompt(this: AgentSession, text, promptOptions) {
         const action = promptOptions?.source === 'rpc' && process.env.PI_N_EXECUTION_CONTRACT
           ? decodeMailboxFrame(text) : undefined;
-        if (action?.kind === 'editor') {
-          editorRequest(session, action.id, action.request);
+        if (action?.kind === 'editor' || action?.kind === 'tui') {
+          if (action.kind === 'tui') tuiRequest(session, action.request);
+          else editorRequest(session, action.id, action.request);
           promptOptions?.preflightResult?.('handled');
           return;
         }

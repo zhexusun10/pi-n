@@ -7,7 +7,8 @@ import { reasoningDrop } from './contracts/reasoning-notice.ts';
 import { createSessionOwner } from './session-owner.ts';
 import { createSessionStartup } from './session-startup.ts';
 import { bindStartupUi } from './session-startup-ui.ts';
-import { bindEditor, closeEditor, editorReady } from './session-editor.ts';
+import { bindEditor, closeEditor, editorReady, tuiRequest } from './session-editor.ts';
+import { bindTransport } from './session-transport.ts';
 import { createExecutionRetries } from './retry-policy.ts';
 import { overrideMethods } from './contracts/instance-methods.ts';
 import { bindSessionQueue, type Transport } from './session-queue.ts';
@@ -56,6 +57,7 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
     release: jobs.release, stopStartupJobs: jobs.stopStartupJobs, nestedTools: () => piNestedTools(session),
   };
   type Prepare = (mode?: Parameters<typeof bindExtensions>[0]['mode']) => void;
+  let transportMode: Parameters<Prepare>[0];
   async function start(run: (prepare: Prepare) => Promise<void>) {
     let finishRetries: ReturnType<typeof retries.bind>;
     let finishTools: ReturnType<typeof bindToolExecution>;
@@ -63,7 +65,9 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
       startup.check();
       owner.bind();
       if (host.retries) finishRetries = retries.bind();
-      finishTools = bindToolExecution(session, mode, hooks);
+      transportMode = mode ?? transportMode ?? session.extensionRunner.createContext().mode;
+      bindTransport(session.extensionRunner.getModelRegistry(), transportMode);
+      finishTools = bindToolExecution(session, transportMode, hooks);
     };
     let success = false;
     try {
@@ -77,15 +81,27 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
     }
   }
   let initialRpc = true;
+  // Like Pi itself, retain omitted bindings. Keep the original RPC methods
+  // separate from each runner's copy, including on partial rebind and reload.
+  let sourceUi: Parameters<typeof bindExtensions>[0]['uiContext'];
+  let editor: { source: NonNullable<typeof sourceUi>; embedded: boolean } | undefined;
   const bind: typeof bindExtensions = bindings => start(async prepare => {
     if (bindings.mode === 'rpc') host.bindCommands?.(session);
     prepare(bindings.mode);
-    const ui = bindings.mode === 'rpc' && process.env.PI_N_EXECUTION_CONTRACT && bindings.uiContext;
-    if (ui && (host.transport === 'mailbox' || host.bindCommands)) bindEditor(session, ui);
+    sourceUi = bindings.uiContext ?? sourceUi;
+    const source = transportMode === 'rpc' && process.env.PI_N_EXECUTION_CONTRACT && sourceUi;
+    const role = process.env.PI_N_MODE;
+    const embedded = !!source && host.transport === 'mailbox' && (role === 'node' || role === 'planner');
+    editor = source && (embedded || host.bindCommands) ? { source, embedded } : undefined;
+    if (!editor) closeEditor(session);
+    const ui = editor ? bindEditor(session, editor.source, embedded) : source;
+    const bindPi = () => bindExtensions.call(session, {
+      ...bindings, uiContext: ui || sourceUi, mode: embedded ? 'tui' : bindings.mode,
+    });
     if (initialRpc && ui && !process.stdin.listenerCount('data')) {
-      await bindStartupUi(ui, () => bindExtensions.call(session, bindings));
+      await bindStartupUi(ui, bindPi, embedded ? request => tuiRequest(session, request) : undefined);
     } else {
-      await bindExtensions.call(session, bindings);
+      await bindPi();
     }
     if (ui) initialRpc = false;
     editorReady(session);
@@ -96,7 +112,10 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
         ...options,
         async beforeSessionStart() {
           prepare();
-          bindEditor(session);
+          if (editor) {
+            const ui = bindEditor(session, editor.source, editor.embedded);
+            session.extensionRunner.setUIContext(ui, editor.embedded ? 'tui' : 'rpc');
+          }
           await options?.beforeSessionStart?.();
           startup.check();
         },

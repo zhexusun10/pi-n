@@ -199,7 +199,7 @@ export function writeRowHeights(
   if (row.root && row.collapseGap > 0 && row.gapSide) {
     const safeGap = Math.min(row.collapseGap, Math.max(0, nextGapOffset));
     if (safeGap !== row.lastGapOffset) {
-      const marginPx = Math.round(-(row.collapseGap - safeGap));
+      const marginPx = safeGap - row.collapseGap;
       if (row.gapSide === "top") {
         row.root.style.marginTop = marginPx ? `${marginPx}px` : "";
         row.root.style.marginBottom = "";
@@ -226,7 +226,7 @@ export function applyRowAt(
   eased: number,
   totalDelta?: number,
   anchorBottom = false,
-  step = scrollPixelStep(),
+  step = scrollPixelStep("fractional"),
   topShift?: { current: number; target: number },
 ) {
   if (row.skipHeaderCollapse || row.snapCollapsed) {
@@ -374,7 +374,7 @@ export function applyRowAt(
 
 export function clippedBodyHeight(fullHeight: number, limit: number) {
   if (fullHeight <= limit) return fullHeight;
-  const step = scrollPixelStep();
+  const step = scrollPixelStep("fractional");
   return Math.max(0, fullHeight - Math.ceil((fullHeight - limit) / step) * step);
 }
 

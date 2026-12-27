@@ -51,7 +51,7 @@ The visible composer checks for deferred input on entry, notification and reconn
 
 ## Session display
 
-Pi starts extensions before its RPC stdin reader is attached. The [startup reader](../../engine/session-startup-ui.ts) handles the initial UI questions with Pi's RPC message format, then returns unrelated input bytes in order. On local abort or timeout the startup reader withdraws only its own question and invalidates its response receipt. Subsequent interactions belong to Pi's RPC reader.
+Pi starts extensions before its RPC stdin reader is attached. The [startup reader](../../engine/session-startup-ui.ts) handles the initial GUI answers and private terminal input, then returns unrelated input bytes in order. On local abort or timeout the startup reader withdraws only its own question and invalidates its response receipt. Subsequent interactions belong to Pi's RPC reader.
 
 The stdout reader observes the command acknowledgement in wire order. Events within a command have its invocation receipt. Questions, notifications and editor writes outside that interval have single-use session receipts. Only the foreground role can present them. Replies are delivered to the original process with the original Pi request ID. A view change does not replay an answer or let another role overwrite the editor.
 
@@ -75,7 +75,17 @@ The [keyboard adapter](../../src/components/ui/prompt-input/usePiEditor.ts) tran
 
 Pi composes registered autocomplete providers over the workbench's existing command and file candidates. Registered command argument providers use Pi's resolved invocation name. The browser presents labels in the existing suggestion panel. The host retains the original items for the provider's apply callback, including any private fields. A changed draft, selection or runner invalidates an outstanding result.
 
-Editor bindings exist only while the Pi session is attached. For a saved conversation with no running process, opening the command menu restores the session on demand. The workbench remains an RPC host. Terminal component factories, overlays and extensions that explicitly require TUI mode still require an interactive Pi terminal.
+Editor bindings exist only while the Pi session is attached. For a saved conversation with no running process, opening the command menu restores the session on demand.
+
+## Embedded Pi TUI
+
+Direct, Planner and graph node sessions with a workbench UI bind Pi extensions in `tui` mode. Their [transport](../../engine/session-transport.ts) remains RPC across partial binds, reload and Home promotion. The queue, background jobs, tool execution and credential prompts consult that transport. Standalone CLI and RPC clients retain Pi's own mode.
+
+The [session adapter](../../engine/session-tui.ts) mounts functional widgets, headers, footers and `ui.custom()` in Pi's `TuiMainScreen`. Pi owns component rendering, key dispatch, overlay geometry and focus. Standard questions, notifications, text widgets and the default editor stay in the workbench. A widget key can switch between text and a component. Replacement, completion, reload and shutdown dispose the applicable components. Each Home role keeps its own screen while another role is selected.
+
+The [virtual terminal](../../engine/virtual-terminal.ts) captures complete paints with colors and cursor position. The [display](../../backend/src/engine/session_ui/tui.rs) advertises only surface and focus changes through session snapshots. A private stream supplies the latest paint for each visible surface and skips superseded frames. The [browser](../../src/components/ui/SessionTui.tsx) uses xterm.js for rendering and input. The active component receives keys through the session's existing pipe. Replacing the component invalidates the old focus token. Passive components leave the draft editable.
+
+This provides an embedded text terminal. It does not replace the workbench editor with an arbitrary `setEditorComponent` factory, emulate a process TTY, or implement image, external link and clipboard escape protocols.
 
 ## Verification
 

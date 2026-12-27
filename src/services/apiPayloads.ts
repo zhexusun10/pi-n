@@ -167,6 +167,7 @@ export interface Results {
   ResidentReleaseResult: Wire.ResidentReleaseResult;
   TerminalSession: TerminalSessionInfo;
   TerminalPage: TerminalPage;
+  TuiStream: { key: string; cols: number; rows: number; data: string };
   TerminalStream: TerminalPage & Fields["TerminalId"] & { missing?: boolean };
 }
 

@@ -2,7 +2,7 @@
 //! None of these transforms change the collected or persisted evidence.
 
 use super::{
-    combine_content_versions, direct_snapshot, file_content_fingerprint, FileChangeItem,
+    combine_content_versions, direct_snapshot, file_content_fingerprint, operations, FileChangeItem,
     FileChangeSummary,
 };
 use crate::model::Snapshot;
@@ -17,6 +17,16 @@ pub const MAX_DISPLAYED_FILE_CHANGES: usize = 60;
 
 /// Hide untracked ignored/generated artifacts, never tracked project files.
 pub fn filter_display_ignored(summary: FileChangeSummary, state: &Snapshot) -> FileChangeSummary {
+    let mut summary = filter_checkout_rows(summary, state);
+    for row in &mut summary.files {
+        if operations::is_linked(row) {
+            row.source = Some(operations::SOURCE.into());
+        }
+    }
+    summary
+}
+
+fn filter_checkout_rows(summary: FileChangeSummary, state: &Snapshot) -> FileChangeSummary {
     if summary.files.is_empty() {
         return summary;
     }
@@ -29,38 +39,41 @@ pub fn filter_display_ignored(summary: FileChangeSummary, state: &Snapshot) -> F
         return summary;
     };
     let repo = Path::new(repo_str);
-    // Snapshot rows were already filtered using the rules at capture time.
+    // Snapshots and measured linked-worktree rows were filtered at capture.
+    let captured = |item: &FileChangeItem| {
+        item.source.as_deref() == Some(direct_snapshot::SOURCE) || operations::is_linked(item)
+    };
     let paths: Vec<&str> = summary
         .files
         .iter()
-        .filter(|item| item.source.as_deref() != Some(direct_snapshot::SOURCE))
+        .filter(|item| !captured(item))
         .map(|item| item.path.as_str())
         .collect();
     if paths.is_empty() {
         return summary;
     }
     let raw_ignored = crate::workspace::project_ignored_paths_raw(repo, &paths);
-    let has_generated = summary
-        .files
+    let has_generated = paths
         .iter()
-        .any(|item| crate::workspace::is_generated_artifact(Path::new(&item.path)));
+        .any(|path| crate::workspace::is_generated_artifact(Path::new(path)));
     if raw_ignored.is_empty() && !has_generated {
         return summary;
     }
     let tracked = crate::workspace::project_tracked_paths(repo);
     let tracked_index = crate::workspace::TrackedPathIndex::new(repo, &tracked);
-    let is_hidden = |path: &str| {
-        (raw_ignored.contains(path) || crate::workspace::is_generated_artifact(Path::new(path)))
-            && !tracked_index.matches(path)
-    };
-    let active = summary.active_file_path.filter(|path| !is_hidden(path));
     let files = summary
         .files
         .into_iter()
         .filter(|item| {
-            item.source.as_deref() == Some(direct_snapshot::SOURCE) || !is_hidden(&item.path)
+            let path = &item.path;
+            captured(item)
+                || (!raw_ignored.contains(path) && !crate::workspace::is_generated_artifact(Path::new(path)))
+                || tracked_index.matches(path)
+                // Pending tools and transcript-only edits have no captured ownership.
+                || (item.source.as_deref() != Some("git") && operations::linked_file(repo, path))
         })
-        .collect();
+        .collect::<Vec<_>>();
+    let active = summary.active_file_path.filter(|path| files.iter().any(|row| row.path == *path));
     FileChangeSummary::from_files(files, summary.is_running, active)
         .with_incomplete(summary.incomplete)
 }

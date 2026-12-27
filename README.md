@@ -348,8 +348,6 @@ The Hook card shows recent activity and lets you edit, pause, or resume the rule
 
 ## Quick Start
 
-> **Upgrading?** Back up your data directory first. If the current build detects an unsupported Run database, it preserves the original and uses a separate store without importing the old conversations or settings. Check **Settings → Storage** and **Auto Approve** (on by default). [Data and backups →](docs/user-guide.md#data-and-removal)
-
 ### 1. Desktop App (Recommended — macOS & Windows)
 
 Download the latest installer from **[GitHub Releases](https://github.com/zhexusun10/pi-n/releases/latest)** and verify its SHA-256 against `SHA256SUMS.txt`:

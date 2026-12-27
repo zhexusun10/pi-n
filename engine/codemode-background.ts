@@ -1,3 +1,4 @@
+import { usesRpc } from './session-transport.ts';
 import {
   CODEMODE_OPTIONS_PREFIX, NestedCallRecorder, contentText, writeRawStdout, type CodemodeToolDetails, type ExtensionAPI,
   type ExtensionContext, type ToolDefinition,
@@ -77,7 +78,7 @@ function withScriptExecution(tool: ScriptTool, bridge: SessionJobBridge, pi: Ext
       // Unclaimed RPC calls stay inline and pass through Pi's normal result filters.
       const admission = jobs?.admit(ctx, 'codemode', id, !!options?.background);
       const owner = admission?.kind === 'job' ? admission : undefined;
-      if (!owner && ctx?.mode !== 'rpc') return tool.execute(id, input, signal, onUpdate, ctx);
+      if (!owner && !usesRpc(ctx)) return tool.execute(id, input, signal, onUpdate, ctx);
 
       // Capture the nested call scope before the first child, not when the
       // steer arrives: the very same sandbox and calls must survive the turn.

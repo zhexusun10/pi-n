@@ -366,7 +366,7 @@ pub(super) fn start(run: &str, exec: &Execution, repository: &str, data_root: Op
 
 pub(super) fn settle(run: &str, exec: &Execution) -> bool {
     let key = (run.to_owned(), exec.id.clone());
-    let (start, generation, renames) = {
+    let (start, generation, renames, paths) = {
         let Ok(mut guard) = cache().lock() else {
             return false;
         };
@@ -380,28 +380,45 @@ pub(super) fn settle(run: &str, exec: &Execution) -> bool {
         let Some(start) = guard.direct_snapshot_starts.remove(&key) else {
             return false;
         };
-        let renames = guard
+        let rows = guard
             .log_changes
             .get(&key)
             .into_iter()
-            .flat_map(|log| &log.files)
+            .flat_map(|log| &log.files);
+        let paths = rows.clone().flat_map(|row| {
+            let linked = operations::is_linked(row);
+            std::iter::once(&row.path).chain(row.old_path.iter())
+                .map(move |path| (path.clone(), linked))
+        }).collect::<Vec<_>>();
+        let renames = rows
             .filter(|row| {
                 row.status == "renamed" && row.source.as_deref() == Some(operations::SOURCE)
             })
             .filter_map(|row| Some((row.path.clone(), row.old_path.clone()?)))
             .collect::<BTreeMap<_, _>>();
-        (start, guard.run_generation(run), renames)
+        (start, guard.run_generation(run), renames, paths)
     };
     let exec_id = exec.id.clone();
     let node = exec.node.clone();
     let deadline = Instant::now() + CAPTURE_TIMEOUT;
     let Some(Some(report)) = within_deadline(CAPTURE_TIMEOUT, move || {
-        let after = capture(
+        let mut after = capture(
             &start.objects,
             &start.root,
             start.excluded.as_deref(),
             deadline,
         )?;
+        // Git lists an ignored nested checkout as one opaque directory.
+        // The parent snapshot cannot disprove tool edits beneath it. Measured
+        // edits also retain ownership if the checkout disappeared mid-run.
+        for (path, linked) in paths {
+            if linked || Path::new(&path).parent().and_then(Path::to_str).is_some_and(|dir| {
+                has_path_or_ancestor(&start.capture.ignored, dir)
+                    || has_path_or_ancestor(&after.ignored, dir)
+            }) {
+                after.coverage.skipped.insert(path);
+            }
+        }
         compare(
             &start.objects,
             start.capture,

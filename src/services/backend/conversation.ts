@@ -12,6 +12,8 @@ export const conversationApi = {
     metadata("session_ui", target, signal),
   respondSessionUi: (key: string, response: Record<string, unknown>) =>
     metadata("session_ui", { operation: "respond", key, response }),
+  sessionTui: (key: string, input: { focus: string; data: string } | { cols: number; rows: number }) =>
+    metadata("session_ui", { operation: "tui", key, ...input }),
   sessionEditor: (key: string, request: EditorRequest, signal?: AbortSignal) =>
     metadata("session_ui", { operation: "editor", key, request }, signal),
 };

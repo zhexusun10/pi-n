@@ -6,7 +6,7 @@ import {
   TRANSCRIPT_SCROLL_ADJUSTED_EVENT,
   transcriptReadingTarget,
 } from "../../services/transcriptScroll";
-import { quantizeTransitionStep, scrollPixelStep } from "../../services/pixelQuantization";
+import { devicePixelSize, quantizeTransitionStep, scrollPixelStep } from "../../services/pixelQuantization";
 import {
   CARDS_TRANSITION_DURATION_MS,
   CARDS_TRANSITION_MAX_DURATION_MS,
@@ -120,9 +120,10 @@ function prepareTransitionTailRoom() {
     anchor.tailRoom = Math.max(anchor.carriedRoom, -from, -to);
   }
   if (anchor.tailRoom) {
-    anchor.tailRoom = Math.ceil(anchor.tailRoom / scrollPixelStep()) * scrollPixelStep();
+    const step = scrollPixelStep("fractional");
+    anchor.tailRoom = Math.ceil(anchor.tailRoom / step) * step;
     scroller.style.setProperty(TAIL_ROOM, `${anchor.tailRoom}px`);
-    if (anchor.trigger) scroller.scrollTop += Math.round(anchor.trigger.getBoundingClientRect().top - anchor.targetTop);
+    if (anchor.trigger) scroller.scrollTop += anchor.trigger.getBoundingClientRect().top - anchor.targetTop;
     anchor.startScroll = scroller.scrollTop;
     anchor.targetScroll = anchor.startScroll;
     const range = projectScrollRange(scroller.scrollHeight - viewport - anchor.tailRoom);
@@ -167,18 +168,19 @@ function syncTransitionAnchorScroll(emitEvent = true, scrollBeforeLayout?: numbe
     } else {
       // Fallback before the first tick runs.
       const overflow = scroller.scrollHeight - scroller.clientHeight;
-      const step = scrollPixelStep();
+      const step = scrollPixelStep("fractional");
       const delta = interpolatedScrollTop(anchor, overflow, lastAppliedEased) - anchor.startScroll;
       target = Math.max(0, anchor.startScroll + Math.trunc(delta / step) * step - offset);
     }
   } else if (trigger?.isConnected) {
-    const delta = trigger.getBoundingClientRect().top - (anchor.targetTop + offset);
-    target = scroller.scrollTop + (Math.abs(delta) > 0.5 ? Math.round(delta) : 0);
+    // Native scrolling snaps to device pixels. Rounding the correction to
+    // whole CSS pixels first can overshoot and reverse on the next frame.
+    target = scroller.scrollTop + trigger.getBoundingClientRect().top - (anchor.targetTop + offset);
   } else {
     return;
   }
   const previousTop = scroller.scrollTop;
-  if (Math.abs(previousTop - target) >= 0.5) {
+  if (Math.abs(previousTop - target) >= devicePixelSize() / 2) {
     scroller.scrollTop = target;
     if (emitEvent && scroller.scrollTop !== previousTop) scroller.dispatchEvent(new Event(TRANSCRIPT_SCROLL_ADJUSTED_EVENT));
   }
@@ -724,7 +726,7 @@ function tickCardsTransition(now: number) {
   const progress = Math.min(1, elapsed / transitionDurationMs);
   // Start close to rest, with just enough speed to clear the coarser pixel
   // grids at fractional display scales. Tall groups need no extra push.
-  const step = scrollPixelStep();
+  const step = scrollPixelStep("fractional");
   const eased = easeCardsTransition(progress, step / 8 * (1 - transitionSoftness));
   lastAppliedEased = eased;
 

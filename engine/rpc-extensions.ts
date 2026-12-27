@@ -1,5 +1,6 @@
 // Inline extensions shared by RPC hosts. Pi owns the agent queues and all
 // commands continue to use the active session's extension context.
+import { usesRpc } from './session-transport.ts';
 import { syncQueueMode } from './session-owner.ts';
 import { writeRawStdout, type InlineExtension } from './pi-compat.ts';
 
@@ -21,7 +22,7 @@ export const composerCommandsExtension: InlineExtension = {
     // on every prompt. A fork contains its parent's entries, not its charges.
     let reconciled: string | undefined;
     pi.on('agent_start', (_event, ctx) => {
-      if (ctx.mode !== 'rpc') return;
+      if (!usesRpc(ctx)) return;
       const session = ctx.sessionManager;
       const header = session.getHeader();
       if (!header || header.id === reconciled) return;
@@ -61,8 +62,8 @@ export const composerCommandsExtension: InlineExtension = {
     }
     pi.on('session_start', (_event, ctx) => {
       if (ctx.mode !== 'rpc') return;
-      // Pi's RPC custom() otherwise returns undefined silently. Arbitrary TUI
-      // factories cannot run in a browser; make that limitation visible.
+      // A plain RPC client has no terminal renderer. An embedded TUI
+      // owns custom() even when its session uses the same RPC transport.
       ctx.ui.custom = async () => {
         ctx.ui.notify('This extension requires a terminal-only custom UI. Use its text commands or subcommands in Pi^n.', 'warning');
         return undefined as never;

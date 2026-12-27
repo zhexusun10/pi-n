@@ -1,3 +1,4 @@
+import { readPrivateStream } from "./privateStream";
 import { apiOperation, jsonRequest } from "./apiClient";
 import type { ApiResult } from "./apiTypes";
 import { acceptTerminalSession, type TerminalExitEvent, type TerminalOutputEvent, type TerminalSessionInfo } from "./terminalSession";
@@ -48,51 +49,15 @@ function receive(page: OutputPage) {
     if (!page.exited) return;
   }
   cursors.delete(sessionId);
+  if (!cursors.size) restartStream();
   for (const handler of subscribers) handler.onExit({ sessionId, exitCode: page.exitCode ?? null });
   if (!page.missing) void jsonRequest("terminal_kill", { sessionId }).catch(() => {});
 }
 
 async function readStream(controller: AbortController) {
-  const { signal } = controller;
-  // The server sends a comment every 10s when idle. Recover half-open sockets
-  // as well as clean EOF; only fully delivered frames advance the cursors.
-  let lastActivity = performance.now();
-  const watchdog = setInterval(() => {
-    if (performance.now() - lastActivity >= 30_000) controller.abort();
-  }, 10_000);
-  try {
-    const sessions = Array.from(cursors, ([sessionId, cursor]) => ({ sessionId, cursor }));
-    const response = await apiOperation("terminal_stream", { sessions }).send(signal);
-    if (!response.ok || !response.body || !response.headers.get("content-type")?.includes("text/event-stream")) return;
-    const reader = response.body.getReader();
-    const cancel = () => { void reader.cancel().catch(() => {}); };
-    signal.addEventListener("abort", cancel, { once: true });
-    const decoder = new TextDecoder();
-    let pending = "";
-    try {
-      while (!signal.aborted && cursors.size) {
-        const { done, value } = await reader.read();
-        if (done || signal.aborted) break;
-        lastActivity = performance.now();
-        // The terminal endpoint emits one JSON data line per SSE frame.
-        const frames = (pending + decoder.decode(value, { stream: true })).split(/\r?\n\r?\n/);
-        pending = frames.pop()!;
-        for (const frame of frames) {
-          if (signal.aborted) break;
-          if (frame.startsWith("data:")) receive(JSON.parse(frame.slice(5)));
-        }
-      }
-    } finally {
-      signal.removeEventListener("abort", cancel);
-      cancel();
-      reader.releaseLock();
-    }
-  } catch {
-    // Transport errors and incomplete responses resume from the last cursor.
-  } finally {
-    clearInterval(watchdog);
-    if (stream === controller) restartStream(1000);
-  }
+  const sessions = Array.from(cursors, ([sessionId, cursor]) => ({ sessionId, cursor }));
+  await readPrivateStream(controller, signal => apiOperation("terminal_stream", { sessions }).send(signal), receive);
+  if (stream === controller) restartStream(1000);
 }
 
 function closeOnPageHide() {

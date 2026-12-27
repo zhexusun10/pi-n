@@ -12,6 +12,8 @@ npm run pi:setup
 npm run dev
 ```
 
+The browser UI hot-reloads. `npm run dev` uses the same verified engine snapshot for Home, Direct and Compile for the lifetime of the backend. Restart dev after editing the engine or its execution contract.
+
 - Production UI: `npm run build && npm start`
 - Desktop shell: `npm run desktop:dev` / `npm run desktop:build`
 - Targeted tests: `npm run test:list` (run only the smallest targeted file/filter for your change)

@@ -45,6 +45,54 @@ pub(super) fn is_background_receipt(event: &Value) -> bool {
 }
 
 pub(super) const SOURCE: &str = "operation";
+// Internal provenance for measured patches. The public row is still an
+// operation, but the outer checkout neither owns nor snapshots these paths.
+pub(super) const LINKED_SOURCE: &str = "linked-worktree-operation";
+
+pub(super) fn is_linked(row: &FileChangeItem) -> bool {
+    super::review_source(row).or(row.source.as_deref()) == Some(LINKED_SOURCE)
+}
+
+/// Only a registered checkout of this repository can override the outer
+/// ignore rules. Check its own index and excludes while it still exists.
+pub(super) fn linked_file(root: &Path, path: &str) -> bool {
+    let relative = Path::new(path);
+    if file_diff::validate_relative_diff_path(path).is_err() {
+        return false;
+    }
+    let Some(parent) = relative
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| !dir.as_os_str().is_empty())
+        .find(|dir| root.join(dir).join(".git").exists())
+    else {
+        return false;
+    };
+    let dir = root.join(parent);
+    if !matches!(
+        crate::path_safety::real_child_path(root, &dir.join(".git"), true),
+        Ok(Some(_))
+    ) {
+        return false;
+    }
+    let (Ok(outer), Ok(inner)) = (git2::Repository::open(root), git2::Repository::open(&dir)) else {
+        return false;
+    };
+    if !inner.is_worktree() || !crate::path_identity::same_path(outer.commondir(), inner.commondir()) {
+        return false;
+    }
+    let Ok(link) = git2::Worktree::open_from_repository(&inner) else {
+        return false;
+    };
+    if !crate::path_identity::same_path(link.path(), &dir) {
+        return false;
+    }
+    let name = relative.strip_prefix(parent).expect("ancestor of path");
+    inner.index().is_ok_and(|index| index.get_path(name, 0).is_some())
+        || (!crate::workspace::is_generated_artifact(name)
+            && matches!(inner.is_path_ignored(name), Ok(false)))
+}
+
 // An observed change without a complete patch. Git can establish a net
 // reversal, but a missing baseline must not discard the observation.
 pub(super) const PARTIAL_SOURCE: &str = "bash-partial";
@@ -469,6 +517,11 @@ impl ToolEvidence {
                 }
             }
         }
+        for (item, before, after) in result.values_mut().flatten() {
+            if before.bytes.is_some() && after.bytes.is_some() && linked_file(root, &item.path) {
+                item.source = Some(LINKED_SOURCE.into());
+            }
+        }
         if !result.is_empty() {
             self.finished.insert(id.to_owned(), result);
         }
@@ -493,7 +546,9 @@ impl ToolEvidence {
                 let old_path = item.old_path.take();
                 let (counts, mut rendered) = file_diff::operation_preview(old, new);
                 let mut item = materialize_operation_item(item, &before, &after, Some(counts));
-                item.source = Some(SOURCE.into());
+                if item.source.as_deref() != Some(LINKED_SOURCE) {
+                    item.source = Some(SOURCE.into());
+                }
                 if let Some(old_path) = old_path {
                     item.status = "renamed".into();
                     rendered.old_path = Some(old_path.clone());
@@ -605,7 +660,12 @@ pub(crate) fn compact_file_changes(event: &serde_json::Map<String, Value>) -> Op
                 );
                 for key in ["oldPath", "status", "additions", "deletions", "source", "contentVersion"] {
                     if let Some(value) = item.get(key) {
-                        compact.insert(key.into(), value.clone());
+                        let value = if key == "source" && value == LINKED_SOURCE {
+                            Value::String(SOURCE.into())
+                        } else {
+                            value.clone()
+                        };
+                        compact.insert(key.into(), value);
                     }
                 }
                 Value::Object(compact)

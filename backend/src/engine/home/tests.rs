@@ -81,7 +81,30 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             starts++;
             if (process.env.PI_N_TEST_STARTUP_UI === 'yes' && starts === 1) {
               delete process.env.PI_N_TEST_STARTUP_UI;
+              if (ctx.mode !== 'tui' || !ctx.hasUI) throw Error('No interactive Pi context');
+              let disposed = 0;
+              const view = (title, onKey) => ({
+                render: () => [title], invalidate() {}, handleInput: onKey, dispose() { disposed++; },
+              });
+              ctx.ui.setHeader(() => view('header'));
+              ctx.ui.setWidget('box', () => view('dynamic'));
+              ctx.ui.setStatus('count', 'footer');
+              ctx.ui.setFooter((_, __, data) => view(data.getExtensionStatuses().get('count')));
+              const stop = ctx.ui.onTerminalInput(data => ({data: data.toUpperCase()}));
+              const answer = await ctx.ui.custom(async (tui, theme, keys, done) =>
+                view(theme.fg('accent', 'startup'), key => done(key)));
+              stop();
+              if (answer !== 'A') throw Error('Lost startup key');
+              const second = await ctx.ui.custom((tui, theme, keys, done) =>
+                view('overlay', key => done(key)), { overlay: true, overlayOptions: () => ({width: 16}) });
+              if (second !== 'b') throw Error('Wrong overlay focus');
+              ctx.ui.setWidget('box', ['plain']);
+              ctx.ui.setWidget('box', undefined);
+              ctx.ui.setHeader(undefined);
+              ctx.ui.setFooter(undefined);
+              ctx.ui.setStatus('count', undefined);
               if (!await ctx.ui.confirm('Continue?', 'Open this session')) throw Error('Startup cancelled');
+              if (disposed !== 5) throw Error('Unexpected disposal count ' + disposed);
             }
             manager = ctx.sessionManager;
             sessionFile = manager.getSessionFile.bind(manager);
@@ -214,6 +237,30 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             let request = catalog.clone();
             let loading = thread::spawn(move || dispatch(&request));
             let deadline = Instant::now() + Duration::from_secs(15);
+            // The same early input reader must serve both GUI and native
+            // prompts without consuming the pending catalog request.
+            let mut prior = Value::Null;
+            for (label, data) in [("startup", "a"), ("overlay", "b")] {
+                let screen = loop {
+                    let view = json!(display(&id, &repository).unwrap());
+                    let rows = view["serial"].as_array().unwrap();
+                    if let Some(screen) = rows.iter().find(|row| row["kind"] == "tui"
+                        && row["area"] == "above" && row["focus"].is_string() && row["focus"] != prior["focus"])
+                    {
+                        if rows.iter().any(|row| row["area"] == "below") { break screen.clone(); }
+                    }
+                    assert!(Instant::now() < deadline, "startup component was lost: {view}");
+                    thread::sleep(Duration::from_millis(15));
+                };
+                let mut frames = session_ui::tui::subscribe(&json!({"keys":[screen["key"]]})).unwrap();
+                let mut buf = [0u8; 16384];
+                let n = std::io::Read::read(&mut frames, &mut buf).unwrap();
+                let paint = std::str::from_utf8(&buf[..n]).unwrap();
+                assert!(paint.contains(label) && paint.contains("dynamic") && paint.contains("header"), "{paint}");
+                if !prior.is_null() { assert!(session_ui::tui::input(&prior).is_err()); }
+                prior = json!({"key":screen["key"],"focus":screen["focus"],"data":data});
+                session_ui::tui::input(&prior).unwrap();
+            }
             let key = loop {
                 let view = json!(display(&id, &repository).unwrap());
                 if let Some(dialog) = view["serial"].as_array().unwrap().iter()
@@ -567,6 +614,8 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             )
         });
         assert!(planner_registration(&session).unwrap().is_none());
+        // Surface a failed Home promotion before inspecting its parked display.
+        assert_eq!(result.unwrap(), "ok");
         if !planner {
             let parked = json!(session_ui::for_run(&session, Some(&session)));
             assert_eq!(parked[1]["lines"][0], "ready 2");
@@ -656,7 +705,6 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
         }
         stop_lingering_for_run(&session);
         assert!(session_ui::for_run(&session, (!planner).then_some(session.as_str())).is_empty());
-        assert_eq!(result.unwrap(), "ok");
         let started = started.unwrap();
         assert_eq!(started["prewarmStage"], "home");
         assert_eq!(started["pid"], pid);

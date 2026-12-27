@@ -5,7 +5,7 @@ import type { AgentSession } from './pi-compat.ts';
 import { continuationMessage, type openingAdmission } from './execution-host.ts';
 import { sessionOpening, isExtensionCommand, startPreparedTurn } from './command-opening.ts';
 import { decodeMailboxFrame, type MailboxAction, type MailboxInput } from './rpc-prompt.ts';
-import { editorRequest, editorSubmitted } from './session-editor.ts';
+import { editorRequest, editorSubmitted, tuiRequest } from './session-editor.ts';
 import { bindQueueAccess, type PiQueue, type QueueIdentity, type UserMessage } from './queue-access.ts';
 import { bindTaskCommand } from './goal.ts';
 import type { InputAdmission } from './session-startup.ts';
@@ -185,6 +185,10 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
       input = { kind: 'text', text, literal: true };
     } else if (transport === 'mailbox' && options?.source === 'rpc') {
       const frame = decodeMailboxFrame(text);
+      if (frame?.kind === 'tui') {
+        tuiRequest(session, frame.request);
+        return cancelled();
+      }
       if (frame?.kind === 'editor') {
         editorRequest(session, frame.id, frame.request);
         return cancelled();

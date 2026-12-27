@@ -357,7 +357,7 @@ The main Compile input changes the Planner and every node in the graph, includin
 
 Use the `/` menu’s refresh button after changing extensions outside Piⁿ. On Home, refreshing reloads changed extension or skill files, which can reset in-memory plugin state. An unchanged catalog preserves that state. If the process exits or the app restarts, run any needed setup commands again.
 
-The `/` menu shows loading and retry controls. Changing extension selections in Settings refreshes the menu. Only one command can run at a time in a Pi process. Terminal-only custom screens are not supported. When the web search extension is loaded, select `/pi-better-web-search login` from the menu to configure a search API key. Press Esc to dismiss suggestions for the current `/` and continue typing. Selection dialogs support keyboard navigation and filter long lists. Escape cancels; Enter submits a text input, Shift+Enter inserts a newline, and Ctrl/Cmd+Enter submits an editor. IME composition keeps its normal confirmation behavior.
+If the `/` menu fails to load, use the refresh button in its header to try again. Changing extension selections in Settings refreshes the menu. Only one command can run at a time in a Pi process. Terminal-only custom screens are not supported. When the web search extension is loaded, select `/pi-better-web-search login` from the menu to configure a search API key. Press Esc to dismiss suggestions for the current `/` and continue typing. Selection dialogs support keyboard navigation and filter long lists. Escape cancels; Enter submits a text input, Shift+Enter inserts a newline, and Ctrl/Cmd+Enter submits an editor. IME composition keeps its normal confirmation behavior.
 
 ### Continuing and editing work
 

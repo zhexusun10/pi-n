@@ -175,8 +175,8 @@ to a replacement host.
 
 ## Session UI
 
-`session_ui` reads return full snapshots of widgets, statuses, interactions
-and editors. Replace the display on success; an empty array clears it.
+`session_ui` reads return full snapshots of widgets, statuses, interactions,
+editors and terminal surface metadata. Replace the display on success. An empty array clears it.
 Recheck on `session_ui_changed`. There is no event cursor.
 
 - `home`: send `instance` and the catalog's repository, if any. The result
@@ -190,8 +190,17 @@ Recheck on `session_ui_changed`. There is no event cursor.
 - `editor`: send the editor component's `key` and an
   [editor request](../../engine/contracts/editor.ts) in `request`.
   `sync` returns `null`.
+- `tui` accepts a surface `key` with either the current non-null `focus` and
+  terminal input `data` (up to 65536 UTF-8 bytes), or viewport dimensions
+  `cols` (8–240) and `rows` (1–64). Expired keys and stale focus are rejected.
 
-Receipts for `respond` and `editor` are memory-only.
+Receipts for `respond`, `editor` and `tui` are memory-only.
+
+For components of kind `tui`, POST the visible `keys` array to
+`session_tui_stream`. Each SSE data record contains `key`, `cols`, visible
+`rows` and ANSI `data` for one complete paint. Reconnect with the current
+keys to receive the latest paints. There is no scrollback or resume cursor.
+Paint changes alone do not trigger a session snapshot.
 
 ## Changing the contract
 

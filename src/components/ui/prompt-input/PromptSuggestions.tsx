@@ -90,7 +90,7 @@ export const PromptSuggestions: React.FC<PromptSuggestionProps> = ({
       aria-label={triggerMode === "plugin" ? t("扩展补全") : triggerMode === "@" ? t("提及项目文件") : t("指令与技能")}>
       {triggerMode === "/" && triggerStart === 0 && commandsError && (
         <div className="prompt-box-suggestions-empty" role="status">
-          {commandsError} <button type="button" onClick={refreshCommands}>{t("重试")}</button>
+          {commandsError}
         </div>
       )}
       {suggestions.length === 0 ? (

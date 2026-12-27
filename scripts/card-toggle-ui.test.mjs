@@ -28,9 +28,9 @@ function visuallyEqual(left, right) {
 
 let server, defaultBrowser, rasterBrowser, origin;
 
-// Including the graph overview and composer, the fixture needs about 537px
-// as summaries and 705px as cards. Exercise the crossing, not two pinned views.
-const OVERFLOW_TOGGLE_HEIGHT = 618;
+// Including the graph overview and composer, the fixture needs about 586px
+// as summaries and 754px as cards. Exercise the crossing, not two pinned views.
+const OVERFLOW_TOGGLE_HEIGHT = 671;
 
 before(async () => {
   server = await createServer({
@@ -63,17 +63,17 @@ after(async () => {
   await server?.close();
 });
 
-async function fixture(height = 760, deviceScaleFactor = 1, { softwareRaster = false, settled = true, reducedMotion = false } = {}) {
+async function fixture(height = 760, deviceScaleFactor = 1, { softwareRaster = false, settled = true, reducedMotion = false, browser } = {}) {
   if (softwareRaster) {
     // At 150% DPI the read icon crosses a 256px tile boundary. Even software
     // rasterization rounds the SVG stroke differently when the layer changes.
     // Keep the crop inside one vertical tile for the exact pixel comparison.
     rasterBrowser ??= await connectOrLaunchBrowser({ shared: false,
       args: ["--disable-gpu-rasterization", "--default-tile-height=1024"] });
-  } else {
+  } else if (!browser) {
     defaultBrowser ??= await connectOrLaunchBrowser();
   }
-  const browser = softwareRaster ? rasterBrowser : defaultBrowser;
+  browser ??= softwareRaster ? rasterBrowser : defaultBrowser;
   const context = await browser.newContext({ viewport: { width: 1280, height }, deviceScaleFactor, reducedMotion: reducedMotion ? "reduce" : "no-preference" });
   await context.addInitScript(() => {
     localStorage.setItem("pi_n_language_v1", "en");
@@ -625,6 +625,60 @@ test("card interiors and reply text stay aligned at desktop display scaling", as
   } finally { await context.close(); }
 });
 
+test("card toggles keep the last card, reply and footer steady at fractional browser zoom", async () => {
+  // 150% desktop scaling at 90% zoom. DPR emulation alone leaves Chromium's
+  // native scroll offsets on a whole CSS pixel grid.
+  const scale = 1.35;
+  const browser = await connectOrLaunchBrowser({ shared: false, args: [`--force-device-scale-factor=${scale}`] });
+  try {
+    const { page } = await fixture(760, scale, { browser });
+    await page.evaluate(() => {
+      const items = Array.from({ length: 12 }, (_, group) => [
+        { id: `text_${group}`, type: "text", role: "assistant", content: `Progress ${group}`, status: "success" },
+        ...Array.from({ length: 24 }, (_, i) => ({
+          id: `tool_${group}_${i}`, type: "tool_call", toolName: "bash", args: { command: "echo ok" }, status: "success",
+        })),
+      ]).flat();
+      window.changesAudit.setPlannerItems([...items,
+        { id: "text_end", type: "text", role: "assistant", content: "Final reply", status: "success" },
+      ]);
+    });
+    await page.locator('[data-transcript-id="text_end"]').waitFor();
+    await page.clock.install();
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 300));
+    for (const scrollUp of [0, 20]) {
+      if (scrollUp) await page.locator(".initial-query-scroll").evaluate((el, amount) => {
+        el.dispatchEvent(new WheelEvent("wheel", { deltaY: -amount, bubbles: true }));
+        el.scrollTop -= amount;
+      }, scrollUp);
+      for (const action of ["expand", "collapse"]) {
+        await page.getByTestId("collapse-cards-trigger").evaluate(button => button.click());
+        const samples = [];
+        for (let i = 0; i < 22; i++) {
+          await page.clock.runFor(16);
+          const sample = await page.evaluate(() => {
+            const track = [...document.querySelectorAll(".activity-summary-body-track")].at(-1);
+            const top = el => el.getBoundingClientRect().top;
+            const card = [...document.querySelectorAll(".tool-call-card")].at(-1);
+            return {
+              card: card && (!track || track.offsetHeight > 60) ? top(card) : null,
+              reply: top(document.querySelector('[data-transcript-id="text_end"]')),
+              footer: top(document.querySelector(".workspace-details")),
+            };
+          });
+          samples.push(sample);
+        }
+        for (const key of ["card", "reply", "footer"]) {
+          const positions = samples.map(sample => sample[key]).filter(top => top !== null);
+          assert.ok(positions.length >= 8, `${action} must animate the visible cards`);
+          assert.ok(Math.max(...positions) - Math.min(...positions) < 0.1,
+            `${action} at ${scrollUp}px from bottom moved ${key}: ${positions}`);
+        }
+      }
+    }
+  } finally { await browser.close(); }
+});
+
 test("footer toggles preserve the painted spacing of a bottom rich-text reply at fractional DPI", async () => {
   const { page, context } = await fixture(800, 1.25, { softwareRaster: true });
   try {
@@ -1084,7 +1138,7 @@ test("multi-summary rich text lists, card interiors, and last-card shadows stay 
 });
 
 test("scrolled-up multi-summary expansion hands off without jumping visible rich text", async () => {
-  const { page, context } = await fixture(520, 1.5);
+  const { page, context } = await fixture(720, 1.5);
   try {
     await page.evaluate(() => window.changesAudit.setPlannerItems([
       { id: "p-text-0", type: "text", role: "assistant", content: "Intro:\n\n- Line 1\n- Line 2\n- Line 3", status: "success" },
@@ -2015,7 +2069,8 @@ test("Code Mode scrolls with the card from the first frame without a final heigh
     const first = frames.find(frame => frame.height > before.height);
     assert.ok(first.top < before.top, "scrolling should start with the reveal");
     const settled = frames.at(-1);
-    assert.ok(before.top + settled.height > 800, "exercise a body taller than the initial space");
+    const composer = await page.locator(".pane-bottom-chat").boundingBox();
+    assert.ok(before.top + settled.height > composer.y, "exercise a body taller than the space above the composer");
     const lastChange = frames.findLast(frame => frame.height !== settled.height || frame.top !== settled.top);
     assert.ok(Math.abs(settled.height - lastChange.height) <= 2 && Math.abs(settled.top - lastChange.top) <= 2,
       JSON.stringify(frames));

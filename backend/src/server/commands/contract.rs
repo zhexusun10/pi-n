@@ -83,6 +83,7 @@ pub(in crate::server) enum Shape {
     TerminalPage,
     TerminalSession,
     TerminalStream,
+    TuiStream,
     ExecutionOutputPage,
     PlanningOutputPage,
     WebSearchSettings,
@@ -118,6 +119,7 @@ impl Registration<'_> {
             Handler::Image(_) => "Image",
             Handler::PlanStream => "PlanStream",
             Handler::TerminalStream => "TerminalStream",
+            Handler::TuiStream => "TuiStream",
         };
         let view = match self.result {
             Shape::Snapshot => match self.command.route {

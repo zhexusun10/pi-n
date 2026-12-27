@@ -278,7 +278,8 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     const hasText = currentText.trim().length > 0;
     const hasDraft = hasText || hasAttachment;
     const actionPending = isSubmitting || isPreparing || recall.pending;
-    const inputLocked = disabled || busyProp || actionPending;
+    const [tuiFocused, setTuiFocused] = useState(false);
+    const inputLocked = disabled || busyProp || actionPending || tuiFocused;
     const piEditor = usePiEditor(currentText, cursorPos, inputLocked || isTogglingFast || composing,
       internalTextareaRef, setCommandError);
     const setCommandText = (text: string, caret = text.length) => {
@@ -475,7 +476,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
 
     const handleSubmitAction = async (fromPointer = false, interrupt = false) => {
       const trimmed = currentText.trim();
-      if (disabled || isBusy || isPreparing || isVerifyingModel || submittingRef.current) return;
+      if (disabled || tuiFocused || isBusy || isPreparing || isVerifyingModel || submittingRef.current) return;
       submittedWithTextRef.current = !!trimmed;
       if (!trimmed && !hasAttachment) {
         if (interrupt) {
@@ -678,6 +679,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     // Focus only after React commits the enabled textarea. A single animation
     // frame can run before that commit under load, losing keyboard focus.
     useLayoutEffect(() => {
+      if (tuiFocused) submitFocusKey.current = key;
       if (inputLocked) return;
       if (withdrawFocusKey.current === key) {
         withdrawFocusKey.current = null;
@@ -692,7 +694,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
           internalTextareaRef.current?.focus({ preventScroll: true });
         }
       }
-    }, [key, inputLocked, isWithdrawing]);
+    }, [key, inputLocked, isWithdrawing, tuiFocused]);
 
     const handleWithdraw = async () => {
       if (!onWithdraw || disabled || isBusy || isPreparing || submittingRef.current) return;
@@ -875,7 +877,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
 
     const prompt = (
       <SessionDisplay instance={commands.displayHome} repository={commands.commandRepository} mode={commands.commandMode}
-        onBinding={piEditor.onBinding}
+        onBinding={piEditor.onBinding} onCapture={setTuiFocused}
         editor={{ text: currentText, locked: inputLocked || isTogglingFast || composing, revision: piEditor.revision, write: setCommandText }}
         runId={runId} node={node} sessionId={nodeSessionId} busy={isSubmitting || isTogglingFast}>
       <div

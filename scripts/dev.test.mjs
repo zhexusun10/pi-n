@@ -66,7 +66,9 @@ if (phase === 'setup' || phase === 'build') {
     assert.equal(options.cwd, root);
     assert.equal(options.env.PI_N_PORT, env.PI_N_PORT);
     if (phase === 'build') assert.equal(options.stdio[2], 'inherit', 'Cargo diagnostics must remain visible');
+    if (phase === 'backend') assert.equal(options.env.PI_N_DEV_PIN_ENGINE, '1');
     if (phase === 'frontend') {
+      assert.equal(options.env.PI_N_DEV_PIN_ENGINE, env.PI_N_DEV_PIN_ENGINE);
       assert.equal(args.at(-1), env.PI_N_FRONTEND_PORT);
       assert.equal(options.env.PI_N_WEB_DEV_MEDIA_TYPE, backendMedia);
     }

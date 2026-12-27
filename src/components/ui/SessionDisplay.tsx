@@ -8,10 +8,12 @@ import { startVisibilityPolling, type PollingController } from "../../services/v
 import { PromptSuggestions, type PromptSuggestionProps } from "./prompt-input/PromptSuggestions";
 import { pluginText } from "./prompt-input/pluginText";
 import { SessionInteraction, type SessionEditor } from "./SessionInteraction";
+import { SessionTui } from "./SessionTui";
 import { interactionKind, type InteractionKind, type ExtensionUIRequest } from "../../services/composerCommands";
 
 type Props = {
   onBinding: (binding?: EditorBinding) => void;
+  onCapture: (focused: boolean) => void;
   instance?: string; repository?: string; mode?: PlanMode;
   runId?: string; node?: string; sessionId?: string;
   busy: boolean; children: ReactNode; editor: SessionEditor;
@@ -19,7 +21,8 @@ type Props = {
 type TextRow = { mode?: PlanMode; key: string; area: "toolbar" | "upper"; text: string };
 type RequestRow = { mode?: PlanMode; key: string; area: InteractionKind; request: ExtensionUIRequest };
 export type EditorBinding = Extract<SessionComponent, { kind: "editor" }>;
-type Row = TextRow | RequestRow | { key: string; mode?: PlanMode; area: "editor"; binding: EditorBinding };
+type NativeRow = { mode?: PlanMode; key: string; area: "inline" | "panel"; focus: string | null };
+type Row = TextRow | RequestRow | NativeRow | { key: string; mode?: PlanMode; area: "editor"; binding: EditorBinding };
 
 function isRequest(value: unknown): value is ExtensionUIRequest {
   if (!value || typeof value !== "object") return false;
@@ -38,6 +41,13 @@ function rows(items: SessionComponent[], mode?: PlanMode): Row[] {
   const pending = new Set<RequestRow["area"]>();
   for (const item of items) {
     if (typeof item?.key !== "string") throw new Error("Invalid Pi component key");
+    if (item.kind === "tui") {
+      if ((item.area !== "above" && item.area !== "below") || typeof item.multiline !== "boolean" ||
+          !(item.focus === null || typeof item.focus === "string")) throw new Error("Invalid Pi terminal");
+      const inline = item.area === "below" && !item.multiline && !item.focus;
+      result.push({ key: item.key, mode, area: inline ? "inline" : "panel", focus: item.focus });
+      continue;
+    }
     if (item.kind === "editor") {
       if (![item.shortcuts, item.triggers, item.arguments].every(list =>
         Array.isArray(list) && list.every(value => typeof value === "string"))) throw new Error("Invalid Pi editor");
@@ -81,13 +91,13 @@ function DisplayRow({ row, mode }: { row: TextRow; mode?: PlanMode }) {
 
 export function SessionStatus() {
   const { items, mode } = useContext(DisplayContext);
-  const statuses = items.filter((row): row is TextRow => row.area === "toolbar");
+  const statuses = items.filter((row): row is TextRow | NativeRow => row.area === "toolbar" || row.area === "inline");
   if (!statuses.length) return null;
   return <StatusStrip statuses={statuses} mode={mode} />;
 }
 
 // Consume only the gap between the tools and the model controls.
-function StatusStrip({ statuses, mode }: { statuses: TextRow[]; mode?: PlanMode }) {
+function StatusStrip({ statuses, mode }: { statuses: (TextRow | NativeRow)[]; mode?: PlanMode }) {
   const ref = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -135,9 +145,10 @@ function StatusStrip({ statuses, mode }: { statuses: TextRow[]; mode?: PlanMode 
         event.preventDefault();
         event.stopPropagation();
       }}
-      title={statuses.map(row => row.text).join(" · ")}>
+      title={statuses.flatMap(row => "text" in row ? [row.text] : []).join(" · ")}>
       <div className="prompt-session-status-content" ref={content}>
-        {statuses.map(row => <DisplayRow key={row.key} mode={mode} row={row} />)}
+        {statuses.map(row => "text" in row ? <DisplayRow key={row.key} mode={mode} row={row} />
+          : <SessionTui key={row.key} screen={row.key} inline />)}
       </div>
     </div>
   </div>;
@@ -154,22 +165,26 @@ export function SessionPanel({ suggestions, notice, dialog }: {
   const { items, mode, stale, editor } = useContext(DisplayContext);
   const visible = useSyncExternalStore(subscribeVisibility, () => !document.hidden, () => false);
   const widgets = items.filter((row): row is TextRow => row.area === "upper");
+  const panels = items.filter((row): row is NativeRow => row.area === "panel");
   const requests = items.filter((row): row is RequestRow => "request" in row);
-  if (!widgets.length && !requests.length && !suggestions && !notice && !dialog && !stale) return null;
+  if (!panels.length && !widgets.length && !requests.length && !suggestions && !notice && !dialog && !stale) return null;
   const foreground = (row: RequestRow) => visible && (!row.mode || row.mode === mode);
   // Exactly one question may own focus. An editor write is a proposal,
   // so it must not block a plugin waiting for an answer.
   const question = !dialog && requests.find(row => row.area === "dialog" && foreground(row));
+  const capture = panels.find(row => row.focus);
   return <div className="prompt-session-panel" data-placement="above"
     onClick={event => event.stopPropagation()}>
     <div className="prompt-session-content">
-      {suggestions && <PromptSuggestions {...suggestions} />}
+      {suggestions && !capture && <PromptSuggestions {...suggestions} />}
       {stale && <div className="prompt-session-stale" role="status">
         {t("扩展状态暂时无法更新，正在重试。")}
       </div>}
       {widgets.length > 0 && <div className="prompt-session-widgets">
         {widgets.map(row => <DisplayRow key={row.key} mode={mode} row={row} />)}
       </div>}
+      {panels.map(row => <SessionTui key={row.key} screen={row.key}
+        focus={visible && !dialog && !question && capture === row ? row.focus : null} />)}
       {notice}
       {editor && requests.map(row =>
         <SessionInteraction key={row.key} kind={row.area} receipt={row.key} editor={editor} request={row.request}
@@ -181,7 +196,7 @@ export function SessionPanel({ suggestions, notice, dialog }: {
 
 // Updates rerender just the display. The editor is always the same child,
 // including while the selected Home role or the displayed items change.
-export function SessionDisplay({ instance, repository, mode, runId, node, sessionId, busy, children, editor, onBinding }: Props) {
+export function SessionDisplay({ instance, repository, mode, runId, node, sessionId, busy, children, editor, onBinding, onCapture }: Props) {
   const target = useMemo(() => {
     if (instance && !runId) return { operation: "home", instance, repository } as const;
     if (!runId || runId.startsWith("pending-") || (node && !sessionId)) return;
@@ -236,7 +251,11 @@ export function SessionDisplay({ instance, repository, mode, runId, node, sessio
   useLayoutEffect(() => {
     onBinding(binding?.area === "editor" ? binding.binding : undefined);
   }, [binding, onBinding]);
-  const display = items.filter(row => row.area !== "editor");
+  // Keep background roles alive in Pi. Only the selected role mounts a
+  // terminal, so switching views cannot send input to the previous one.
+  const display = items.filter(row => row.area !== "editor" && (!("focus" in row) || !row.mode || row.mode === mode));
+  const captured = display.some(row => "focus" in row && row.focus);
+  useLayoutEffect(() => { onCapture(captured); }, [captured, onCapture]);
   return <DisplayContext.Provider value={{ items: display, mode, editor, stale: view?.stale && display.length > 0 }}>
     {children}
   </DisplayContext.Provider>;

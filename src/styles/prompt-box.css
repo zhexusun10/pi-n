@@ -161,6 +161,23 @@
 /* A consumed request may render nothing until the next session snapshot. */
 .prompt-session-panel:has(> .prompt-session-content:empty) { display: none; }
 
+.prompt-session-content:has(.prompt-session-tui) {
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.prompt-session-tui {
+  flex: none;
+  min-width: 0;
+  overflow: hidden;
+  cursor: text;
+  user-select: text;
+}
+
+.prompt-session-tui:not([data-focused]) .xterm { pointer-events: none; }
+.prompt-session-tui .xterm-viewport { overflow: hidden !important; background: transparent !important; }
+.prompt-session-tui .xterm-scrollable-element > .scrollbar { display: none; }
+
 @media (prefers-reduced-motion: no-preference) {
   .prompt-session-panel {
     animation: prompt-session-open 200ms cubic-bezier(0.22, 1, 0.36, 1);

@@ -12,6 +12,7 @@ pub(crate) const RESERVED: &str = "\0pi-n-";
 pub(crate) const HOME_OPENING: &str = "pi_n_home_opening";
 pub(crate) const STARTUP_DISMISS: &str = "pi_n_startup_dismiss";
 pub(crate) const EDITOR_EVENT: &str = "pi_n_editor";
+pub(crate) const TUI_EVENT: &str = "pi_n_tui";
 
 /// A continuation is not an empty prompt. Feedback is an identified opening,
 /// never a queue receipt. In particular its identity must survive text edits.
@@ -71,6 +72,7 @@ commands! {
     Refresh => "refresh" {},
     Park => "park" {},
     Editor => "editor" { id: uuid => "id", request: object => "request" },
+    Tui => "tui" { request: object => "request" },
     ResidentCommand => "residentCommand" { text: text => "text" },
     ResidentOpening => "residentOpening" { accept: flag => "accept" },
     Promote => "promote" { binding: object => "binding", opening: flag => "opening" },
@@ -195,6 +197,7 @@ fn descriptor() -> Value {
         "version": VERSION, "commands": commands(), "reserved": RESERVED, "prefix": CONTROL_PREFIX,
         "fileEvidence": FILE_EVIDENCE, "observation": observation_types(), "editor": EDITOR_EVENT,
         "startupDismiss": STARTUP_DISMISS,
+        "tui": TUI_EVENT,
         "roles": ["node", "planner", "merger"],
         "opening": {"feedback":"nodeExecution", "continue":["node", "planner"], "singleUse":true,
             "home": HOME_OPENING},

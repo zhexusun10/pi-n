@@ -1316,6 +1316,69 @@ test('queue recall excludes drained-but-not-yet-rendered turns and preserves que
   assert.equal(agent.peekQueuedMessages()[0], control);
 });
 
+test('managed interactive extensions retain the RPC queue and renew the UI on reload', async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const { usesRpc } = await import('../engine/session-transport.ts');
+  const { toolRpcUI } = await import('../engine/tool-scope.ts');
+  const { HOST_BINDING } = await import('../engine/contracts/execution.generated.ts');
+  const env = ['PI_N_MODE', 'PI_N_EXECUTION_CONTRACT'] as const;
+  for (const key of env) {
+    const value = process.env[key];
+    t.after(() => { if (value === undefined) delete process.env[key]; else process.env[key] = value; });
+  }
+  process.env.PI_N_MODE = 'planner';
+  process.env.PI_N_EXECUTION_CONTRACT = HOST_BINDING;
+  const h = await createHarness({ host: { transport: 'mailbox' }, tools: [],
+    extensionFactories: [rpcQueueExtension, composerCommandsExtension],
+    settings: { steeringMode: 'one-at-a-time', followUpMode: 'one-at-a-time' } });
+  t.after(h.cleanup);
+  const { session } = h;
+  const ui = { ...session.extensionRunner.getUIContext() };
+  await session.bindExtensions({ mode: 'rpc', uiContext: ui });
+  let disposed = 0;
+  const component = () => ({ invalidate() {}, render: () => ['visible'], dispose() { disposed++; } });
+  const first = session.extensionRunner.createContext();
+  assert.equal(first.mode, 'tui');
+  assert.equal(usesRpc(first), true);
+  assert.equal(toolRpcUI(first), first.ui);
+  assert.equal(session.steeringMode, 'all');
+  first.ui.setWidget('same', component);
+  first.ui.setWidget('same', component, { placement: 'belowEditor' });
+  assert.equal(disposed, 1);
+  const pending = first.ui.custom(component, { overlay: true });
+  await session.reload();
+  assert.equal(await pending, undefined);
+  assert.equal(disposed, 3);
+  const current = session.extensionRunner.createContext();
+  assert.equal(current.mode, 'tui');
+  assert.equal(usesRpc(current), true);
+  assert.equal(session.followUpMode, 'all');
+  await session.bindExtensions({});
+  const rebound = session.extensionRunner.createContext();
+  assert.equal(rebound.mode, 'tui');
+  assert.equal(usesRpc(rebound), true);
+  const value = await rebound.ui.custom<string>((_, __, ___, done) => {
+    done('early');
+    done('duplicate');
+    return component();
+  });
+  assert.equal(value, 'early');
+  await Promise.resolve();
+  assert.equal(disposed, 4);
+  await assert.rejects(rebound.ui.custom(async () => { throw Error('factory failed'); }), /factory failed/);
+  await session.bindExtensions({ mode: 'print' });
+  assert.equal(usesRpc(session.extensionRunner.createContext()), false);
+  assert.equal(session.steeringMode, 'one-at-a-time');
+});
+
+test('embedded Pi paints preserve wide text, color and cursor but cannot issue terminal queries or clipboard commands', async () => {
+  const { displayAnsi } = await import('../engine/virtual-terminal.ts');
+  const visible = '\x1b[2J\x1b[H\x1b[38;2;1;2;3m中文 🌠\x1b[0m\r\n\x1b[5G\x1b[?25h';
+  const payload = '\x1b]52;c;private\x07\x1b]8;;https://example.org\x1b\\text\x1b]8;;\x07' +
+    '\x1b[6n\x1b[?1000h\x1bPignored\x1b\\\x1b_Gimage\x1b\\\x9d0;title\x9c\x1b]unfinished';
+  assert.equal(displayAnsi(visible + payload), visible + 'text');
+});
+
 test('composer reload delegates to Pi command context after the current turn is idle', async () => {
   let handler: any;
   let sessionStart: any;

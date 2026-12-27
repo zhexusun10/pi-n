@@ -1779,6 +1779,7 @@ fn commit_items(acc: &mut ChangeAccumulator, items: Vec<FileChangeItem>, failed:
         let candidate = is_candidate(&item);
         if failed
             && !candidate
+            && !operations::is_linked(&item)
             && review_source(&item) != Some(operations::SOURCE)
             && !matches!(
                 item.source.as_deref(),

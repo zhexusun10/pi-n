@@ -1,4 +1,5 @@
 // Per-session RPC job ownership, detached deliveries and quiet stops.
+import { usesRpc } from './session-transport.ts';
 import { bindRpcJobs } from './session-owner.ts';
 import type { AgentSession, ExtensionAPI, ExtensionContext } from './pi-compat.ts';
 import { appendToolUsage } from './tool-usage.ts';
@@ -225,7 +226,7 @@ export class SessionJobs {
 
   bind(ctx: ExtensionContext) {
     this.rememberJobs(ctx);
-    this.rpcMode = ctx.mode === 'rpc';
+    this.rpcMode = usesRpc(ctx);
     // The previous RPC owner detaches itself once its last loop/job drains.
     // A new print/JSON turn must neither adopt nor cancel the old jobs.
     if (this.rpcMode && !this.#binding) bindRpcJobs(ctx, this);
@@ -236,10 +237,10 @@ export class SessionJobs {
     const rpc = this.rpc;
     const owner = rpc && this.#binding?.registry === ctx?.modelRegistry ? this.#binding : undefined;
     const handoff = owner?.tools.claim(name, id, explicit);
-    if (handoff || (explicit && !rpc && ctx?.mode !== 'rpc')) {
+    if (handoff || (explicit && !rpc && !usesRpc(ctx))) {
       return { kind: 'job' as const, foreground: this.foreground, handoff };
     }
-    return { kind: 'inline' as const, foreign: !owner && (rpc || ctx?.mode === 'rpc') };
+    return { kind: 'inline' as const, foreign: !owner && (rpc || usesRpc(ctx)) };
   }
 
   private async stopRpcJobs() {

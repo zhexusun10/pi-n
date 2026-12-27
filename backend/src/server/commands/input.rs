@@ -167,6 +167,8 @@ inputs! {
     RunSession { runId: Id; sessionId: Id }
     SessionResponse { key: Uuid, response: Object; }
     EditorInput { key: Uuid, request: Object; }
+    TuiInput { key: Uuid; focus: Uuid, data: Text, cols: Uint, rows: Uint }
+    TuiStream { keys: Strings; }
     OpeningListener { mode: Mode; repository: Text, instance: Id, sessionRunId: Id, sessionId: Id }
     HookDraft { repository: Text; sourceRunId: Id, modelCatalog: Bool, language: Text }
     Hook { repository: Text, hookId: Id; }

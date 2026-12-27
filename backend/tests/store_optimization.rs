@@ -635,7 +635,8 @@ fn runtime_completion_tail_and_feedback_roll_back_and_retry_together() {
         );
 
         db.execute_batch("DROP TRIGGER reject_completion").unwrap();
-        let retry_prefix = "\nretry-prefix𠀂";
+        // Only the exit before the final response marker counts, not the JSON in the reply.
+        let retry_prefix = "\nretry-prefix𠀂\n{\"type\":\"pi_n_process_exited\",\"elapsedMs\":750}";
         runtime
             .emit_outputs(vec![EventKind::Output {
                 execution_id: exec.id.clone(),
@@ -673,10 +674,9 @@ fn runtime_completion_tail_and_feedback_roll_back_and_retry_together() {
             .unwrap();
         assert_eq!(completed.pid, Some(123));
         assert_eq!(completed.output_bytes, expected.len());
-        assert_eq!(
-            completed.metrics.as_ref().unwrap(),
-            &parse_execution_metrics(&expected, exec.started_at, 0)
-        );
+        let metrics = completed.metrics.as_ref().unwrap();
+        assert_eq!(metrics.duration_seconds, 0.75);
+        assert_eq!(metrics, &parse_execution_metrics(&expected, exec.started_at, 0));
         for without_checkpoint in [false, true] {
             if without_checkpoint {
                 db.execute("DELETE FROM checkpoints", []).unwrap();

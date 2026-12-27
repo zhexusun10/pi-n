@@ -1104,7 +1104,7 @@ pub fn command(role: PiRole, repository: &Path, cwd: &Path) -> Result<Command, S
     if !crate::path_identity::same_path(&repository, &cwd) {
         return Err("Private workspaces require execution_command and its platform context".into());
     }
-    let mut command = source_cli_command(&cwd)?;
+    let mut command = source_cli_command(Some(&cwd))?;
     bind_source_case(&mut command, &repository);
     Ok(command)
 }
@@ -1113,7 +1113,7 @@ pub fn command(role: PiRole, repository: &Path, cwd: &Path) -> Result<Command, S
 /// as a user project. The ordinary execution path validates the project at claim.
 #[cfg(not(feature = "fixture"))]
 pub(crate) fn direct_prewarm_command() -> Result<Command, String> {
-    let mut command = source_cli_command(&installation_root().join("engine"))?;
+    let mut command = source_cli_command(None)?;
     for key in ["PI_N_ORIGINAL_ROOT", "PI_N_WORKSPACE_ROOT", "PI_N_SOURCE_ALIAS", "PI_N_SOURCE_CASE_INSENSITIVE"] {
         command.env_remove(key);
     }
@@ -1123,15 +1123,21 @@ pub(crate) fn direct_prewarm_command() -> Result<Command, String> {
 /// An unbound Home uses only global resources, never the installation's cwd.
 #[cfg(not(feature = "fixture"))]
 pub(crate) fn global_home_command() -> Result<Command, String> {
-    source_cli_command(&agent_dir()?)
+    source_cli_command(Some(&agent_dir()?))
 }
 
-fn source_cli_command(cwd: &Path) -> Result<Command, String> {
+fn source_cli_command(cwd: Option<&Path>) -> Result<Command, String> {
+    // Under npm run dev, the checkout itself may be the project being edited.
+    // Startup prewarm, Home and later turns must import the same engine as
+    // one another, even partway through an edit to the execution contract.
+    let root = if std::env::var("PI_N_DEV_PIN_ENGINE").as_deref() == Ok("1") {
+        prepared_runtime()?
+    } else {
+        installation_root()
+    };
     let mut command = Command::new(trusted_node()?);
-    command.arg(host_path(
-        &installation_root().join("engine/entrypoint.mjs"),
-    ));
-    command.current_dir(host_path(cwd));
+    command.arg(host_path(&root.join("engine/entrypoint.mjs")));
+    command.current_dir(host_path(cwd.unwrap_or(&root.join("engine"))));
     command.env("PI_CODING_AGENT_DIR", host_path(&agent_dir()?));
     command.env_remove("PI_N_EXECUTION_KIND");
     command.env_remove("PI_N_AGENT_KIND");
@@ -2108,6 +2114,44 @@ export default function () {
             fs::read_to_string(source.join("planner-output")).unwrap(),
             "source content"
         );
+    }
+
+    #[cfg(not(feature = "fixture"))]
+    #[test]
+    fn web_dev_shares_the_startup_engine_across_home_and_source_turns() {
+        // A separate process owns the runtime lease and the launcher flag.
+        const CHILD: &str = "PI_N_TEST_DEV_ENGINE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "native::tests::web_dev_shares_the_startup_engine_across_home_and_source_turns",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("PI_N_DEV_PIN_ENGINE", "1")
+                .env("PI_CODING_AGENT_DIR", temp.path().join("agent"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let warm = direct_prewarm_command().unwrap();
+        let entry = warm.get_args().next().unwrap();
+        let runtime = prepared_runtime().unwrap();
+        assert_ne!(runtime, installation_root());
+        assert_eq!(entry, host_path(&runtime.join("engine/entrypoint.mjs")).as_os_str());
+        assert_eq!(warm.get_current_dir().unwrap(), host_path(&runtime.join("engine")));
+        let home = global_home_command().unwrap();
+        assert_eq!(home.get_args().next(), Some(entry));
+        assert_eq!(home.get_current_dir().unwrap(), host_path(&agent_dir().unwrap()));
+        let project = tempfile::tempdir().unwrap();
+        for role in [PiRole::Planner, PiRole::NodeAgent] {
+            let bound = command(role, project.path(), project.path()).unwrap();
+            assert_eq!(bound.get_args().next(), Some(entry));
+            assert!(crate::path_identity::same_path(bound.get_current_dir().unwrap(), project.path()));
+        }
     }
 
     #[test]

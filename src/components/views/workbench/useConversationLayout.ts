@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef } from "react";
 import type { ConversationReader } from "../../../services/conversationReader";
+import { scrollPixelStep } from "../../../services/pixelQuantization";
 import { ScrollOperation } from "../../../services/scrollLifecycle";
 import { COMPOSER_HEIGHT_SYNC_EVENT } from "../../../services/transcriptScroll";
 
@@ -33,6 +34,16 @@ function observeComposer(reader: ConversationReader, view: HTMLElement, scope: S
 }
 
 function observeRows(reader: ConversationReader, el: HTMLElement, scope: ScrollOperation) {
+  const syncPixelSize = () => {
+    const step = scrollPixelStep("fractional");
+    // Whole CSS steps already align the list and its spacers. Rounding the
+    // stream again would move the origin of an expanding inline disclosure.
+    if (Number.isInteger(step)) el.style.removeProperty("--conversation-pixel");
+    else el.style.setProperty("--conversation-pixel", `${step}px`);
+  };
+  syncPixelSize();
+  window.addEventListener("resize", syncPixelSize);
+  scope.onEnd(() => window.removeEventListener("resize", syncPixelSize));
   const observer = scope.observeResize(reader.onResize, el);
   const observed = new Set<Element>();
   const sync = scope.guard(() => {

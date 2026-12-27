@@ -163,6 +163,10 @@ pub(super) fn extensions(request: Request<'_>) -> ApiResult<Value> {
 }
 
 pub(super) fn session_ui(Request { body, .. }: Request<'_>) -> ApiResult<Value> {
+    if body["operation"] == "tui" {
+        crate::engine::session_ui::tui::input(&body).map_err(ApiError::conflict)?;
+        return Ok(Value::Null);
+    }
     if body["operation"] == "editor" {
         return crate::engine::session_ui::editor(&argument::<String>(&body, "key")?, &body["request"])
             .map_err(ApiError::conflict);

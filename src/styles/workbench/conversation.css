@@ -54,6 +54,11 @@
   position: relative;
   display: flex;
   flex-direction: column;
+  /* Virtual spacers and earlier turns can change the fractional part of the
+     stream height when the animation hands off to real rows. Keep the bottom
+     on the native scroll grid and leave any rounding space above the rows. */
+  height: calc-size(auto, round(up, size, var(--conversation-pixel)));
+  justify-content: flex-end;
   gap: 12px;
   width: 100%;
 }

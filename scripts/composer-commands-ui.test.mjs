@@ -885,6 +885,77 @@ test("standalone extension commands work before a conversation and follow the se
   }
 });
 
+test("native Pi components keep the draft, focus, paste and keys with the foreground session", { timeout: 25000 }, async () => {
+  const page = await browser.newPage();
+  const inputs = [], subscriptions = [];
+  const above = { kind: "tui", area: "above", key: crypto.randomUUID(), focus: crypto.randomUUID(), multiline: true };
+  const below = { kind: "tui", area: "below", key: crypto.randomUUID(), focus: null, multiline: false };
+  let opened = false;
+  try {
+    await routeFixtureApi(page, async route => {
+      const request = route.request();
+      const body = request.postDataJSON();
+      let result = { providers: [], models: [] };
+      if (request.url().endsWith("/extension_command")) {
+        result = { instance: "home:shared", draftId: "home:shared", commands: [] };
+      }
+      if (request.url().endsWith("/session_tui_stream")) {
+        subscriptions.push(body.keys);
+        assert.equal(request.headers()["x-pi-n-operation"], undefined);
+        const frames = body.keys.map(key => {
+          const data = "\x1b[2J\x1b[H" + (key === above.key ? "\x1b[31mSelect\x1b[0m\r\n选择" : "ready");
+          return "data: " + JSON.stringify({ key, cols: 40, rows: key === above.key ? 2 : 1, data }) + "\n\n";
+        });
+        return route.fulfill({ contentType: "text/event-stream", body: frames.join("") });
+      }
+      if (request.url().endsWith("/session_ui")) {
+        if (body.operation === "tui") {
+          assert.ok(request.headers()["x-pi-n-operation"]);
+          if (body.data) {
+            inputs.push(body);
+            if (body.data === "\x1b") opened = false;
+          }
+          result = null;
+        } else result = { graph: opened ? [above, below] : [below], serial: [] };
+      }
+      await route.fulfill({ json: { result } });
+    }, { sessionUi: true });
+    await page.goto('http://127.0.0.1:' + server.httpServer.address().port + '/__commands?ready');
+    const input = page.locator(".prompt-box-textarea");
+    const focused = page.locator(".prompt-session-tui[data-focused]");
+    const keys = () => inputs.map(item => item.data);
+    await expect(page.locator(".prompt-session-status .xterm-rows")).toContainText("ready");
+    await input.fill("existing draft");
+    await expect(input).toBeFocused();
+    opened = true;
+    await expect(focused.locator(".xterm-rows")).toContainText("选择");
+    await expect(focused.locator("textarea")).toBeFocused();
+    await expect(input).toBeDisabled();
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.type("ab");
+    await page.keyboard.insertText("中文");
+    await focused.locator("textarea").evaluate(node => {
+      const data = new DataTransfer();
+      data.setData("text/plain", "two\nlines");
+      node.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+    });
+    await expect.poll(keys).toEqual(["\x1b[B", "a", "b", "中文", "\x1b[200~two\rlines\x1b[201~"]);
+    await page.getByText("Switch mode").click();
+    await expect(focused).toHaveCount(0);
+    await expect(input).toBeEnabled();
+    await expect(input).toHaveValue("existing draft");
+    await page.getByText("Switch mode").click();
+    await expect(focused.locator("textarea")).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(input).toBeFocused();
+    await expect(input).toHaveValue("existing draft");
+    assert.equal(keys().at(-1), "\x1b");
+    assert.ok(inputs.every(item => item.key === above.key && item.focus === above.focus));
+    assert.ok(subscriptions.some(keys => keys.includes(above.key) && keys.includes(below.key)));
+    assert.deepEqual(JSON.parse(await page.locator("output").textContent()).calls, []);
+  } finally { await page.close(); }
+});
+
 test("Pi editor routes only foreground shortcuts, mirrors selections and preserves IME and normal typing", { timeout: 25000 }, async () => {
   const page = await browser.newPage();
   const events = [];
@@ -1999,7 +2070,8 @@ test("extension catalogs show loading and retry, refresh selections and reject s
     await expect(refreshButton).toBeEnabled();
     await expect(refreshButton.locator('svg')).not.toHaveClass(/spin-icon/);
     await expect(page.locator('.prompt-box-suggestions-list [role="status"]')).toContainText('扩展指令加载失败');
-    await page.getByRole('button', { name: '重试', exact: true }).click();
+    await expect(page.getByRole('button', { name: '重试', exact: true })).toHaveCount(0);
+    await refreshButton.click();
     await expect.poll(() => reads.length).toBe(2);
     await reads[1].fulfill({ json: { result: { instance: 'host', commands: [{ name: 'totally-custom-extension', description: 'User installed command', source: 'extension' }] } } });
     await expect(page.getByText('/totally-custom-extension', { exact: true })).toBeVisible();

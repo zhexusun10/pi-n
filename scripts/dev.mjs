@@ -153,7 +153,8 @@ export function loadDevEnvironment(installationRoot, base = process.env) {
   const env = Object.create(null);
   const keys = new Set();
   const launcherKeys = new Set(['PI_N_PORT', 'PI_N_FRONTEND_PORT', 'PI_N_FORCE_BUILD', 'PI_N_BACKEND_BIN',
-    'PI_N_INSTALLATION_ROOT', 'PI_N_DEV_LAZY_PRIMARY', 'PI_N_DEV_HIDE_BACKEND_URL', 'PI_N_DESKTOP_DEV', 'USERPROFILE']);
+    'PI_N_INSTALLATION_ROOT', 'PI_N_DEV_LAZY_PRIMARY', 'PI_N_DEV_HIDE_BACKEND_URL', 'PI_N_DEV_PIN_ENGINE',
+    'PI_N_DESKTOP_DEV', 'USERPROFILE']);
   const setIfMissing = (name, value) => {
     const windows = process.platform === 'win32';
     const key = windows ? name.toUpperCase() : name;
@@ -321,7 +322,7 @@ export async function runDev({
     };
     log(`[dev] Starting backend; waiting for port ${backendPort}...`);
     const backendEnv = {
-      ...env, PI_N_DEV_LAZY_PRIMARY: '1', PI_N_DEV_HIDE_BACKEND_URL: '1',
+      ...env, PI_N_DEV_LAZY_PRIMARY: '1', PI_N_DEV_HIDE_BACKEND_URL: '1', PI_N_DEV_PIN_ENGINE: '1',
     };
     const backend = start(binary, [], { env: backendEnv });
     watch(backend, 'Backend');

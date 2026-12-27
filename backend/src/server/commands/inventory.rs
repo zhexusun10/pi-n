@@ -12,6 +12,7 @@ impl Registration<'_> {
         let target = match command.handler {
             Handler::PlanStream => json!("PlannerTurn"),
             Handler::TerminalStream => json!("TerminalSessions"),
+            Handler::TuiStream => json!("SessionSurfaces"),
             _ => json!(command.route),
         };
         let mut row = json!({

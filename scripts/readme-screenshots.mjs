@@ -962,7 +962,7 @@ try {
         id,
         {
           status,
-          revision: status === 'waiting' ? 0 : 1,
+          revision: 1,
           head: status === 'completed' ? `9b4e1${id.slice(0, 2)}` : null,
           instruction: '',
           error: null,
@@ -1173,8 +1173,8 @@ try {
 
     const slashCommands = [
       { name: 'goal', source: 'extension' },
-      { name: 'fast', description: 'Toggle Fast for this session [on|off|status]', source: 'extension' },
-      { name: 'ultra', description: 'Toggle Ultra Fast for this session [on|off|status]', source: 'extension' },
+      { name: 'fast', action: 'speed', description: 'Toggle Fast for this session [on|off|status]', source: 'extension' },
+      { name: 'ultra', action: 'alternateSpeed', description: 'Toggle Ultra Fast for this session [on|off|status]', source: 'extension' },
       { name: 'timeout', description: zh ? '设置 Bash 工具默认超时（默认 120s）' : 'Set default bash tool timeout (default 120s)', source: 'pi-simple-timeout' },
       { name: 'pi-trim', description: zh ? '查看或切换系统提示词精简模式（default / aggressive）' : 'Switch system-prompt trim mode (default / aggressive)', source: 'pi-trim' },
       { name: 'mcp', description: zh ? '查看、登录或重连 MCP 服务器' : 'Inspect, log in, or reconnect MCP servers', source: 'builtin:mcp' },
@@ -1413,8 +1413,8 @@ try {
             result = {
               autoEnableCodemode: true, errorCount: 0, needsManualDiscovery: false,
               servers: [
-                { name: 'github', enabled: true, sources: ['global'], exposure: 'codemode' },
-                { name: 'project-docs', enabled: true, sources: ['project'], exposure: 'deferred' },
+                { name: 'github', enabled: true, sources: ['global'], exposure: 'codemode', hasToolOverrides: false },
+                { name: 'project-docs', enabled: true, sources: ['project'], exposure: 'deferred', hasToolOverrides: false },
               ],
             };
             break;
@@ -1423,7 +1423,9 @@ try {
           break;
         case 'composer_command':
         case 'extension_command':
-          result = { instance: 'demo-cmd', commands: slashCommands };
+          result = body.home
+            ? { instance: 'home:demo', draftId: 'home:demo', commands: slashCommands }
+            : { instance: 'demo-cmd', commands: slashCommands };
           break;
         default:
           errors.push(`Unexpected API: ${command}`);

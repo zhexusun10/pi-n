@@ -310,7 +310,7 @@ function assertPiLoads(files) {
   // import for another. The provider must not load the coding-agent barrel.
   const codingAgent = {
     'engine/pi-compat.ts': ['index', 'core/extensions/jiti-loader', 'core/extensions/virtual-modules',
-      'core/keybindings', 'core/mcp-servers', 'core/nested-tool-calls', 'core/output-guard', 'extensions/mcp/config',
+      'core/footer-data-provider', 'core/keybindings', 'core/mcp-servers', 'core/nested-tool-calls', 'core/output-guard', 'extensions/mcp/config',
       'extensions/mcp/index'],
     'engine/pi-provider-compat.ts': ['core/settings-manager', 'core/model-config', 'core/model-resolver',
       'core/model-runtime', 'core/prompt-templates', 'core/skills'],
@@ -457,7 +457,14 @@ test('tool observers and extension adapters cannot load the host tool pipeline',
 
   assert.deepEqual([...closure('execution-host')], ['engine/contracts/execution.generated.ts'],
     'execution policy cannot import a Pi class, loader or process owner');
-  const observations = ['engine/tool-scope.ts', 'engine/tool-call-identity.ts'];
+  const observations = ['engine/tool-scope.ts', 'engine/tool-call-identity.ts', 'engine/session-transport.ts'];
+  for (const file of observations) {
+    for (const ref of allModules().get(file)) {
+      if (!ref.typeOnly && ref.target === 'engine/session-transport.ts') {
+        assert.deepEqual(ref.names, ['usesRpc'], file + ' may observe transport but never bind it');
+      }
+    }
+  }
   for (const [name, allowed] of [
     ['tool-scope', observations],
     ['tool-file-evidence', [...observations, 'engine/contracts/execution.generated.ts']],

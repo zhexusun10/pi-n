@@ -1,7 +1,11 @@
+import { apiOperation } from "../apiClient";
+import type { ApiRequest, ApiResult } from "../apiTypes";
+
 // Both private POST streams use single-line JSON frames and comment
 // heartbeats. Each owner decides what to request when reconnecting.
-export async function readPrivateStream<T>(controller: AbortController,
-  send: (signal: AbortSignal) => Promise<Response>, receive: (value: T) => void) {
+export async function readPrivateStream<C extends "terminal_stream" | "session_tui_stream">(
+  controller: AbortController, command: C, body: ApiRequest<C>, receive: (value: ApiResult<C>) => void,
+) {
   const { signal } = controller;
   // The server sends a comment at least every 10s when idle. Recover half-open sockets
   // as well as clean EOF; only fully delivered frames advance the cursors.
@@ -10,7 +14,7 @@ export async function readPrivateStream<T>(controller: AbortController,
     if (performance.now() - lastActivity >= 30_000) controller.abort();
   }, 10_000);
   try {
-    const response = await send(signal);
+    const response = await apiOperation(command, body).send(signal);
     if (!response.ok || !response.body || !response.headers.get("content-type")?.includes("text/event-stream")) return;
     const reader = response.body.getReader();
     const cancel = () => { void reader.cancel().catch(() => {}); };

@@ -194,6 +194,7 @@ const adapterCapabilities = {
   images: ['apiOperation', 'retryLookupRead'],
   metadata: ['sendApiJson'],
   planner: ['postPlanningStream', 'beginSnapshotWrite', 'request'],
+  privateStream: ['apiOperation'],
   repositories: ['metadata'],
   request: ['sendMetadata', 'requestContract'],
   retention: ['request'],

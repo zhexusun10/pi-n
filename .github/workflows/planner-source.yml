@@ -348,7 +348,8 @@ jobs:
       - name: Install Playwright Chromium
         run: node node_modules/@playwright/test/cli.js install chromium
       - name: Verify browser edits, history, delayed actions and workspace refresh
-        timeout-minutes: 10
+        # Cold Intel runners can take over ten minutes even with all cases passing.
+        timeout-minutes: 20
         run: npm run test:ui:gate
       # Changing PKG_CONFIG_PATH between fixture invocations rebuilds libz
       # and libgit2, then relinks the entire test binary on Intel macOS.

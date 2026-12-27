@@ -1,5 +1,5 @@
-import { readPrivateStream } from "./privateStream";
-import { apiOperation, jsonRequest } from "./apiClient";
+import { readPrivateStream } from "./backend/privateStream";
+import { jsonRequest } from "./apiClient";
 import type { ApiResult } from "./apiTypes";
 import { acceptTerminalSession, type TerminalExitEvent, type TerminalOutputEvent, type TerminalSessionInfo } from "./terminalSession";
 
@@ -56,7 +56,7 @@ function receive(page: OutputPage) {
 
 async function readStream(controller: AbortController) {
   const sessions = Array.from(cursors, ([sessionId, cursor]) => ({ sessionId, cursor }));
-  await readPrivateStream(controller, signal => apiOperation("terminal_stream", { sessions }).send(signal), receive);
+  await readPrivateStream(controller, "terminal_stream", { sessions }, receive);
   if (stream === controller) restartStream(1000);
 }
 

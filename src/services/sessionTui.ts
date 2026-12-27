@@ -1,6 +1,5 @@
-import { apiOperation } from "./apiClient";
 import type { ApiResult } from "./apiTypes";
-import { readPrivateStream } from "./privateStream";
+import { readPrivateStream } from "./backend/privateStream";
 
 export type Paint = ApiResult<"session_tui_stream">;
 type View = (frame: Paint) => void;
@@ -26,7 +25,7 @@ function restart(delay = 0) {
   timer = setTimeout(async () => {
     const controller = current = new AbortController();
     const keys = [...views.keys()];
-    await readPrivateStream(controller, signal => apiOperation("session_tui_stream", { keys }).send(signal), receive);
+    await readPrivateStream(controller, "session_tui_stream", { keys }, receive);
     if (current === controller) restart(750);
   }, delay);
 }

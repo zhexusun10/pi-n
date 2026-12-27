@@ -1,4 +1,4 @@
-import { isWindowsWorkspacePath, normalizeWorkspacePath } from "./workspacePath";
+import { foldWindowsSpelling, isWindowsWorkspacePath, normalizeWorkspacePath } from "./workspacePath";
 
 /**
  * Utilities for HTML5 file drag-and-drop across WebKit (macOS WKWebView),
@@ -9,23 +9,26 @@ export function fileMention(path: string): string {
   return "@" + (/[\s"\\]/.test(path) ? JSON.stringify(path) : path);
 }
 
-/** Only native absolute paths are trustworthy. Browser File.name and
- * webkitGetAsEntry().fullPath are relative to the drop, not the workspace. */
+/** A mention suggestion only. Never send this relative spelling as the
+ * IPC grant: the native drop owns the exact, unmodified input. */
 export function droppedProjectPath(path: string, repository?: string): string | null {
-  if (!repository) return null;
-  const base = normalizeWorkspacePath(repository);
-  const windows = isWindowsWorkspacePath(base);
-  const source = windows ? normalizeWorkspacePath(path) : path;
-  if (windows && !isWindowsWorkspacePath(source)) return null;
-  if (!windows && (!base.startsWith("/") || !source.startsWith("/"))) return null;
-  const normalize = (value: string) => (windows ? value.replace(/\\/g, "/") : value).replace(/\/+$/, "");
-  const root = normalize(base);
-  const file = normalize(source);
-  const key = (value: string) => windows ? value.toLowerCase() : value;
-  if (key(file) === key(root)) return ".";
-  if (!key(file).startsWith(key(root) + "/")) return null;
-  const relative = file.slice(root.length + 1);
-  return relative.split("/").some(part => !part || part === "." || part === "..") ? null : relative;
+  if (!repository || /[\0\r\n]/.test(repository + path)) return null;
+  const windows = isWindowsWorkspacePath(repository);
+  if (windows) {
+    if (!isWindowsWorkspacePath(path)) return null;
+  } else if (!/^\/(?!\/)/.test(repository) || !/^\/(?!\/)/.test(path)) return null;
+
+  const components = (value: string) => {
+    const native = windows ? normalizeWorkspacePath(value).replaceAll("\\", "/") : value;
+    return native.replace(/\/$/, "").split("/");
+  };
+  const root = components(repository);
+  const file = components(path);
+  // Compare whole components, not offsets in case-converted Unicode.
+  const key = (name: string) => windows ? foldWindowsSpelling(name) : name;
+  if (root.length > file.length || root.some((part, i) => key(part) !== key(file[i]))) return null;
+  if (file.some((part, i) => part === "." || part === ".." || (!part && i > (windows ? 1 : 0)))) return null;
+  return file.slice(root.length).join("/") || ".";
 }
 
 export interface DragDataTransferItemLike {

@@ -206,13 +206,8 @@ pub(super) fn git_read(cwd: &Path, args: &[&str]) -> Option<Result<String, Strin
 
 #[cfg(windows)]
 fn git_cli_path(value: &str) -> String {
-    // Git for Windows cannot open Win32 extended-length paths supplied as
-    // --git-dir/--work-tree, even though Rust's canonicalize() returns them.
-    if let Some(unc) = value.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else {
-        value.strip_prefix(r"\\?\").unwrap_or(value).to_string()
-    }
+    pi_n_host::paths::ordinary_windows_path(value)
+        .map_or_else(|| value.to_owned(), |path| path.into_owned())
 }
 
 #[cfg(all(test, windows))]
@@ -235,6 +230,26 @@ fn long_windows_project_git_directory_can_read_its_own_index() {
 
 #[cfg(all(test, windows))]
 #[test]
+fn long_windows_private_slot_uses_its_own_hidden_git_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let slot = temp.path().join("项目".repeat(24)).join(".pi-n-worktrees/run/node");
+    std::fs::create_dir_all(&slot).unwrap();
+    super::allocate_private_git(&slot).unwrap();
+    let metadata = private_git_dir(&slot).unwrap();
+    assert!(metadata.to_str().unwrap().len() > 220);
+    git(&slot, &["init", "-q"]).unwrap();
+    git(&slot, &["config", "core.longpaths", "true"]).unwrap();
+    std::fs::write(slot.join("result.txt"), "private").unwrap();
+    git(&slot, &["add", "result.txt"]).unwrap();
+    assert_eq!(git(&slot, &["ls-files"]).unwrap(), "result.txt");
+    let dir = metadata.to_str().unwrap();
+    assert_eq!(git(&slot, &["--git-dir", dir, "ls-files"]).unwrap(), "result.txt");
+    assert!(metadata.join("index").is_file());
+    assert!(!slot.join(".git").exists());
+}
+
+#[cfg(all(test, windows))]
+#[test]
 fn git_cli_path_handles_windows_extended_paths() {
     assert_eq!(
         git_cli_path(r"\\?\D:\project\shadow.git"),
@@ -249,7 +264,9 @@ fn git_cli_path_handles_windows_extended_paths() {
 pub(crate) fn git_file_url(path: &Path) -> Result<String, String> {
     let value = path.to_str().ok_or("Invalid Git repository path")?;
     #[cfg(windows)]
-    let local = git_cli_path(value).replace('\\', "/");
+    let local = pi_n_host::paths::ordinary_windows_path(value)
+        .ok_or_else(|| format!("Unsupported Windows Git repository path: {value}"))?
+        .replace('\\', "/");
     #[cfg(windows)]
     let value = {
         if !Path::new(&local).is_absolute() {
@@ -275,7 +292,10 @@ fn git_file_url_handles_windows_extended_paths() {
         git_file_url(Path::new(r"\\?\UNC\server\share\repo%20")).unwrap(),
         "file://server/share/repo%2520"
     );
-    assert!(git_file_url(Path::new(r"C:relative")).is_err());
+    for opaque in [r"C:relative", r"\\?\Volume{abc}\repo", r"\\?\UNC\host", r"\\.\C:\repo"] {
+        assert_eq!(git_cli_path(opaque), opaque);
+        assert!(git_file_url(Path::new(opaque)).is_err());
+    }
 }
 
 fn git_failure_cause(output: &std::process::Output) -> Option<&'static str> {
@@ -729,6 +749,21 @@ pub(super) fn run_git_bytes_allowing(
         }
     }
     command_args.extend_from_slice(args);
+    // Git for Windows caps GIT_DIR even with core.longpaths. Both the
+    // implicit checkout and explicit snapshot commands use this same
+    // sibling database. Do not relativize unrelated or project paths.
+    #[cfg(windows)]
+    let relative_metadata;
+    #[cfg(windows)]
+    if let (Some(dir), ["--git-dir", arg, ..]) = (&metadata, command_args.as_slice()) {
+        if Path::new(arg) == dir {
+            super::check_private_slot(cwd)?;
+            let run = cwd.parent().ok_or("Missing private slot owner")?;
+            let suffix = dir.strip_prefix(run).map_err(|_| "Invalid private Git path")?;
+            relative_metadata = Path::new("..").join(suffix);
+            command_args[1] = relative_metadata.to_str().ok_or("Invalid private Git path")?;
+        }
+    }
     run_git_process(cwd, &command_args, index, input, project_view, allowed_failures)
 }
 

@@ -14,10 +14,10 @@ CODES = set("""
 invalid_command unknown_hook check_unavailable
 missing_on invalid_on invalid_listener invalid_program invalid_prompt invalid_target
 missing_action unknown_field invalid_json missing_script invalid_project listener_start
-missing_manifest definition_too_large duplicate_field invalid_field invalid_legacy
+missing_manifest definition_too_large duplicate_field invalid_field
 invalid_model invalid_name paused receiver_error receiver_pending invalid_file
 """.split())
-STATUS = {"active", "paused", "inactive", "degraded", "pending", "invalid", "error"}
+STATUS = {"active", "paused", "finished", "inactive", "pending", "invalid", "error"}
 ROUTE = {"new-direct", "new-compile", "existing", "current"}
 TRANSPORT = {"stdout", "http"}
 
@@ -58,11 +58,13 @@ def report(text):
             obj, _ = json.JSONDecoder().raw_decode(text, start.end() - 1)
         except ValueError:
             continue
+        if not isinstance(obj, dict) or obj.get("format") != "v1":
+            continue
         status = obj.get("status")
         if not isinstance(status, str) or status not in STATUS:
             continue
-        result = {"status": status}
-        for key, allowed in (("code", CODES), ("defaultTarget", ROUTE), ("format", {"compact", "legacy"}),
+        result = {"status": status, "format": "v1"}
+        for key, allowed in (("code", CODES), ("defaultTarget", ROUTE),
                              ("targetMode", {"direct", "compile"}),
                              ("onEmptyHandlerOutput", {"finish", "use-default-prompt"})):
             if isinstance(obj.get(key), str) and obj[key] in allowed:
@@ -95,8 +97,6 @@ def classify(call, manifest, expected, default_tag):
                 if any(words[i:i+3] == expected for i in range(len(words))):
                     return "command"
                 return "unbound-check"
-        if call.get("name") == "read" and Path(str(args.get("path", ""))) == manifest.with_name("hook-status.json"):
-            return "read-status"
     tag = default_tag(call, manifest)
     return "syntax-check" if tag == "bash:check" else tag
 
@@ -134,7 +134,7 @@ def tools(backend, check, default_tag):
                     if row is None:
                         continue
                     row.update(returned=second, ok=not message.get("isError"))
-                    if row["tool"] in ("command", "read-status", "unbound-check"):
+                    if row["tool"] in ("command", "unbound-check"):
                         body = message.get("content", [])
                         text = body if isinstance(body, str) else "\n".join(
                             p.get("text", "") for p in body if isinstance(p, dict) and p.get("type") == "text")
@@ -147,9 +147,9 @@ def tools(backend, check, default_tag):
 def counts(rows, until):
     stats = Counter()
     for row in rows:
-        if row["tool"] not in ("command", "read-status") or row["at"] > until:
+        if row["tool"] != "command" or row["at"] > until:
             continue
-        stats["command" if row["tool"] == "command" else "read"] += 1
+        stats["command"] += 1
         if (row.get("ok") and row["returned"] <= until and row.get("report", {}).get("status") == "active"):
             stats["seen"] += 1
     return dict(stats)
@@ -166,7 +166,7 @@ def milestones(row):
                 times.setdefault("definition", at)
             if status == "active":
                 times.setdefault("active", at)
-    observed = sorted((r for r in row.get("tools", []) if r["tool"] in ("command", "read-status")
+    observed = sorted((r for r in row.get("tools", []) if r["tool"] == "command"
                        and "report" in r and r["returned"] <= until), key=lambda r: r["returned"])
     for tool in observed:
         at = tool["returned"]

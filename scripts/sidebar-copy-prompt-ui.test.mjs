@@ -1,3 +1,6 @@
+import { fixtureFileChanges } from "./fixtures/current-api.mjs";
+import { homeFixture, runFixture, settledFixture } from "./fixtures/run-snapshot.ts";
+import { fixturePoll, completeFrame, fixtureTrace, missingRun, routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import test, { before, after } from "node:test";
 import { expect } from "@playwright/test";
@@ -8,9 +11,9 @@ import { createServer } from "vite";
 let server, browser, origin;
 const repository = "/mock/sidebar";
 const config = { repository, model: "test/model", thinkingLevel: "low", maxParallel: 2, maxFeedback: 5, autoApprove: false };
-const empty = { runId: "", config: null, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] },
-  nodes: {}, executions: [], events: [], mergers: [], plan: null, approved: false, paused: false, base: "", feedbackCounts: {} };
-const snapshot = (runId, goal) => ({ ...empty, runId, config, phase: "completed", planType: "serial",
+const empty = homeFixture();
+
+const snapshot = (runId, goal) => ({ ...empty, ...runFixture(runId, 1), config, phase: "completed", planType: "serial",
   originalGoal: goal, graph: empty.graph });
 
 before(async () => {
@@ -46,7 +49,7 @@ async function openApp(handler, language = "en", reducedMotion = "reduce", testB
     } });
   }, { repository, config, language });
   const calls = [], errors = [];
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5);
     const body = route.request().postDataJSON();
     calls.push({ command, body });
@@ -54,15 +57,15 @@ async function openApp(handler, language = "en", reducedMotion = "reduce", testB
     const summaries = ["a", "b"].map(runId => ({ runId, repository, title: `Old summary ${runId}`, phase: "completed", planType: "serial" }));
     const defaults = {
       bootstrap: { config, snapshot: empty, runs: ["a", "b"], conversations: summaries, dataPath: "/mock", repositoryInfo: null },
-      history: snapshot(body.runId, `Prompt ${body.runId}`),
+      history: body.runId ? snapshot(body.runId, `Prompt ${body.runId}`) : empty,
       snapshot: body.runId ? snapshot(body.runId, `Prompt ${body.runId}`) : empty,
-      snapshot_if_changed: { version: "fixed", snapshot: null },
+      snapshot_if_changed: fixturePoll(body, body.runId ? snapshot(body.runId, `Prompt ${body.runId}`) : empty),
       repository_status: { repository, valid: true, error: null, localChangeCount: null },
       detect_repository: { path: repository, name: "Sidebar", branch: "main", head: "", clean: true },
       list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
       provider_auth: { providers: [{ id: "test", name: "Test", configured: true, methods: [] }], models: [], warning: null },
       pi_extensions: { globalDirectory: "mock", extensions: [] },
-      get_file_changes: { runId: body.runId, executionId: null, executionIds: null, summary: { files: [], totalFiles: 0, addedCount: 0, modifiedCount: 0, deletedCount: 0, renamedCount: 0, totalAdditions: 0, totalDeletions: 0, isRunning: false } },
+      get_file_changes: fixtureFileChanges(body),
     };
     if (!Object.hasOwn(defaults, command)) errors.push(`Unexpected API: ${command}`);
     await route.fulfill({ json: { result: defaults[command] ?? null } });
@@ -147,14 +150,14 @@ test("holding a conversation never selects it: mouse and pen drag, touch swipes 
 
 test("conversation multi-select exports Markdown or traces and confirms a batch deletion", { timeout: 30_000 }, async () => {
   const events = [
-    { sequence: 1, timestamp: 2, type: "steered", execution_id: "exec", instruction: "Same text" },
-    { sequence: 2, timestamp: 3, type: "steers_withdrawn", execution_id: "exec", message_sequences: [1] },
-    { sequence: 3, timestamp: 4, type: "steered", execution_id: "exec", instruction: "Same text" },
-    { sequence: 4, timestamp: 5, type: "planner_steer_submitted", request_id: "p", instruction: "Recalled planner input" },
-    { sequence: 5, timestamp: 6, type: "planner_steer_status", request_id: "p", status: "withdrawn" },
+    { sequence: 1, timestamp: 2, type: "steered", request_id: "first", execution_id: "exec", instruction: "Same text" },
+    { sequence: 2, timestamp: 3, type: "node_steer_status", execution_id: "exec", request_id: "first", status: "withdrawn" },
+    { sequence: 3, timestamp: 4, type: "steered", request_id: "second", execution_id: "exec", instruction: "Same text" },
+    { sequence: 4, timestamp: 5, type: "planner_steer_submitted", planning_id: "plan", receipt_in_metadata: true, request_id: "p", instruction: "Recalled planner input" },
+    { sequence: 5, timestamp: 6, type: "planner_steer_status", planning_id: "plan", request_id: "p", status: "withdrawn" },
     { sequence: 6, timestamp: 7, type: "node_messaged", node: "task", instruction: "Discarded draft" },
     { sequence: 7, timestamp: 7, type: "node_messaged", node: "sibling", instruction: "Keep sibling" },
-    { sequence: 8, timestamp: 7, type: "conversation_edited", target: "task", nodes: ["task"], from_event_sequence: 6, instruction: "Replacement" },
+    { sequence: 8, timestamp: 7, type: "conversation_edited", retained_steer_sequences: [], target: "task", nodes: ["task"], from_event_sequence: 6, instruction: "Replacement" },
     { sequence: 9, timestamp: 8, type: "steers_withdrawn", execution_id: "different-exec", message_sequences: [3] },
   ];
   const log = [
@@ -165,7 +168,7 @@ test("conversation multi-select exports Markdown or traces and confirms a batch 
     let result;
     if (command === "history" && body.view === "pi-session") result = { runId: body.runId,
       content: JSON.stringify({ type: "session", version: 3, id: body.runId }) + "\n" };
-    else if (command === "history" && !body.view) result = { ...snapshot(body.runId, `Prompt ${body.runId}`), events,
+    else if (command === "history" && !body.view) result = { ...snapshot(body.runId, `Prompt ${body.runId}`), ...runFixture(body.runId, 9), events,
       executions: [{ id: "exec", node: "task", startedAt: 1, status: "completed", outputBytes: log.length }] };
     else if (command === "get_execution_output") {
       const nextOffset = body.offset === 0 ? 35 : log.length;
@@ -444,8 +447,9 @@ async function exportFixture(t) {
   t.mock.method(transcriptApi, "getPlanningOutput", async (id, query) => page(planner[id], query));
   t.mock.method(transcriptApi, "getExecutionOutput", async (_, id, query) => page(execution[id], query));
   return async ({ events, plans = {}, logs = {}, ...run }, format = "markdown") => {
-    state = { ...snapshot("r", "Start"), ...run,
+    state = { ...snapshot("r", "Start"), ...runFixture("r", 100), ...run,
       events: events.map((event, i) => ({ sequence: i + 1, timestamp: 10, ...event })) };
+    if (format === "trace") state = fixtureTrace(state);
     planner = plans;
     execution = logs;
     const content = await exportConversation("r", format);
@@ -496,7 +500,7 @@ test("Markdown chronology scopes consumption, pending inputs and reviews to each
     { type: "started", execution },
     send(follow, "Exec later"), send(pending, "Still queued"), send(steer, "Exec now"),
     { type: "node_steer_status", execution_id: "shared", request_id: pending, status: "queued" },
-    send(failed, "Recalled"), { type: "steers_withdrawn", execution_id: "shared", message_sequences: [13] },
+    send(failed, "Recalled"), { type: "node_steer_status", execution_id: "shared", request_id: failed, status: "withdrawn" },
     { type: "started", execution: other }, { ...send(foreign, "Other request"), node: "other", execution_id: "other" },
     { type: "planner_review_started", planning: plan("review", "internal review") },
     { type: "graph_revised", planning: plan("next", "Start") },
@@ -526,24 +530,24 @@ test("Markdown chronology scopes consumption, pending inputs and reviews to each
   ]);
 });
 
-test("Markdown chronology keeps merged openings, anonymous repeats and Merger continuations out of internal prompts", async t => {
+test("Markdown chronology keeps merged openings, repeated messages and Merger continuations out of internal prompts", async t => {
   const render = await exportFixture(t);
   const execution = { id: "e", node: "merger", startedAt: 10 };
   const merger = { ...execution, id: "m" };
   const events = [
-    { type: "node_messaged", node: "merger", instruction: '<file name="note">hidden</file>Ambient Hook · First\n\n---\n\nhook.json: /ambient-hooks/run/note/hook.json' },
+    { type: "node_messaged", node: "merger", instruction: 'Ambient Hook · First\n\n---\n\nhook.json: /ambient-hooks/run/note/hook.json' },
     { type: "node_messaged", node: "merger", instruction: "Repeat" },
     { type: "started", execution, message_sequences: [1, 2] },
-    { type: "steered", node: "merger", execution_id: "e", instruction: "Repeat" },
-    { type: "steered", node: "merger", execution_id: "e", instruction: "Repeat" },
+    { type: "steered", node: "merger", execution_id: "e", request_id: exportRequest(2), instruction: "Repeat" },
+    { type: "steered", node: "merger", execution_id: "e", request_id: exportRequest(3), instruction: "Repeat" },
     { type: "merger_started", execution: merger },
-    { type: "steered", node: "merger", execution_id: "m", instruction: "Resolve" },
+    { type: "merger_continued", request_id: exportRequest(4), node: "merger", execution_id: "m", instruction: "Resolve" },
     { type: "steered", node: "merger", execution_id: "m", instruction: "Rejected", request_id: exportRequest(1) },
     { type: "node_steer_status", execution_id: "m", request_id: exportRequest(1), status: "failed" },
   ];
   const logs = {
     e: exportUser("internal combined prompt") + exportReply("Merged") + exportUser("Repeat", exportRequest(1)) +
-      exportUser("Repeat") + exportReply("One") + exportUser("Repeat") + "\n── Final response ──\nTwo\n",
+      exportUser("Repeat", exportRequest(2)) + exportReply("One") + exportUser("Repeat", exportRequest(3)) + "\n── Final response ──\nTwo\n",
     m: exportUser("internal merge context") + exportReply("Resolved"),
   };
   const expected = [
@@ -568,10 +572,10 @@ test("Markdown chronology shares scoped task and Merger visibility across a fres
     { type: "steered", node: "merger", execution_id: "task", request_id: "keep", instruction: "same" },
     { type: "started", execution: other },
     { type: "steered", node: "planner", execution_id: "task", request_id: "foreign", instruction: "leak" },
-    { type: "conversation_edited", target: "merger", nodes: ["merger"], from_execution_id: "literal",
+    { type: "conversation_edited", retained_steer_sequences: [], target: "merger", nodes: ["merger"], from_execution_id: "literal",
       from_event_sequence: 3, instruction: "foreign cut" },
     { type: "merger_started", execution: merge },
-    { type: "steered", node: "merger", execution_id: "publish", instruction: "continued" },
+    { type: "merger_continued", request_id: exportRequest(1), node: "merger", execution_id: "publish", instruction: "continued" },
     { type: "node_messaged", node: "removed", instruction: "not in graph" },
     { type: "node_messaged", node: "planner", instruction: "/literal" },
   ];
@@ -590,8 +594,10 @@ test("Markdown chronology binds a replacement at its first submission and skips 
   const events = [
     { type: "created", planning: { planningId: "one", goal: "Start" } },
     { type: "planner_conversation_edited", instruction: "/literal", literal_slash: true,
-      planner_cut: { removed_planning_ids: [], removed_input_sequences: [] } },
-    { type: "planner_steer_submitted", planning_id: "two", request_id: id, instruction: "same" },
+      planner_cut: {
+        replacement: { planning_id: "two", request_id: "edit-596" },
+        removed_planning_ids: [], removed_input_sequences: [] } },
+    { type: "planner_steer_submitted", receipt_in_metadata: true, planning_id: "two", request_id: id, instruction: "same" },
     { type: "planner_turn_aborted", planning: { planningId: "one" } },
     { type: "graph_revised", planning: { planningId: "two", goal: "internal rewrite" } },
   ];
@@ -617,18 +623,18 @@ test("Markdown chronology respects retained execution tags and unresolved Planne
     { type: "started", execution: next, message_sequences: [5] },
   ];
   const run = { events, executions: [anchor, next], supersededExecutionIds: ["anchor"], logs };
-  for (const retained_steer_sequences of [undefined, [4]]) {
-    events[4].retained_steer_sequences = retained_steer_sequences;
-    assert.deepEqual(await render(run), ["U: Start", "A: First", "U: Retained", "A: Kept", "U: Replacement", "A: New answer"]);
-  }
+  events[4].retained_steer_sequences = [4];
+  assert.deepEqual(await render(run), ["U: Start", "A: First", "U: Retained", "A: Kept", "U: Replacement", "A: New answer"]);
   events[4].retained_steer_sequences = [];
   assert.deepEqual(await render(run), ["U: Start", "A: First", "A: Kept", "U: Replacement", "A: New answer"]);
   assert.equal((await render(run, "trace")).logs[0].content, logs.anchor);
   for (const end_offset of [undefined, 0]) {
     const plan = { planType: "graph", events: [
       { type: "created", planning: { planningId: "old", goal: "Start", createdAt: 10 } },
-      { type: "planner_steer_submitted", planning_id: "old", request_id: follow, instruction: "Discarded" },
-      { type: "planner_conversation_edited", instruction: "Edited", planner_cut: { removed_planning_ids: [],
+      { type: "planner_steer_submitted", receipt_in_metadata: true, planning_id: "old", request_id: follow, instruction: "Discarded" },
+      { type: "planner_conversation_edited", instruction: "Edited", planner_cut: {
+        replacement: { planning_id: "pending", request_id: "edit-632" },
+        removed_planning_ids: [],
         removed_input_sequences: [2], prefix: { planning_id: "old", request_id: follow, end_offset } } },
     ] };
     assert.deepEqual(await render(plan), ["U: Start", "U: Edited"]);
@@ -653,16 +659,18 @@ test("a second edit retires the earlier replacement from Markdown, notifications
     revision: exportUser("REPLACEMENT") + exportReply("DISCARDED") };
   const receipt = (request_id, status, offset) => ({ type: "planner_steer_status", planning_id: "original",
     request_id, status, user_turn_offset: offset });
-  const edit = (request_id, text, kept, removed_input_sequences, removed_planning_ids) => ({
+  const edit = (request_id, planning_id, text, kept, removed_input_sequences, removed_planning_ids) => ({
     type: "planner_conversation_edited", old_instruction: "changed", instruction: text,
-    planner_cut: { removed_planning_ids, removed_input_sequences,
+    planner_cut: {
+      replacement: { planning_id: planning_id, request_id: `edit-${planning_id}` },
+      removed_planning_ids, removed_input_sequences,
       prefix: { planning_id: "original", request_id, end_offset: Buffer.byteLength(kept) } },
   });
   const events = [{ type: "created", planning: original },
     ...[later, recalled, first].map(request_id => ({ type: "planner_steer_submitted", planning_id: "original",
       instruction: "same", request_id, images: [image], receipt_in_metadata: true })),
     receipt(recalled, "withdrawn"), receipt(first, "consumed", Buffer.byteLength(opening)),
-    receipt(later, "consumed", Buffer.byteLength(prefix)), edit(later, "REPLACEMENT", prefix, [2, 3], []),
+    receipt(later, "consumed", Buffer.byteLength(prefix)), edit(later, "revision", "REPLACEMENT", prefix, [2, 3], []),
     { type: "graph_revised", planning: revision }];
   const run = { planType: "graph", phase: "completed", planning: revision, plans, events };
   assert.deepEqual(await render(run), ["U: Start", "A: 保留 🚀", "U: same", "A: EARLIER", "U: REPLACEMENT", "A: DISCARDED"]);
@@ -674,7 +682,7 @@ test("a second edit retires the earlier replacement from Markdown, notifications
     mounted.store(id, { start: 0, end, total: end, text, settled: true });
   }
   assert.match(mounted.cachedOutput(), /DISCARDED/);
-  events.push(edit(first, "FINAL", opening, [4, 8], ["revision"]));
+  events.push(edit(first, "final", "FINAL", opening, [4, 8], ["revision"]));
   assert.equal(reader().cachedOutput(), "");
   assert.deepEqual(await render(run), ["U: Start", "A: 保留 🚀", "U: FINAL"]);
   const trace = await render(run, "trace");
@@ -683,33 +691,36 @@ test("a second edit retires the earlier replacement from Markdown, notifications
   assert.deepEqual(trace.snapshot.events.filter(e => e.images).map(e => e.images), [[image], [image], [image]]);
 });
 
-test("Markdown chronology never treats a tool before an opening as a receipt for an anonymous Planner input", async t => {
+test("Markdown chronology never treats an opening as a receipt for an equal Planner input", async t => {
   const render = await exportFixture(t);
   const events = [
     { type: "created", planning: { planningId: "plan", goal: "Start" } },
-    { type: "planner_steer_submitted", planning_id: "plan", instruction: "same" },
+    { type: "planner_steer_submitted", request_id: exportRequest(2), receipt_in_metadata: true, planning_id: "plan", instruction: "same" },
   ];
   const tool = JSON.stringify({ type: "tool_execution_start", toolCallId: "a", toolName: "read", args: {} }) + "\n";
-  const plans = { plan: tool + exportUser("same") + exportReply("First") + exportUser("same") + exportReply("Second") };
+  const plans = { plan: tool + exportUser("same") + exportReply("First") + exportUser("same", exportRequest(2), true) + exportReply("Second") };
   assert.deepEqual(await render({ planType: "graph", events, plans }), ["U: Start", "A: First", "U: same", "A: Second"]);
 });
 
-test("Markdown chronology never restores a rewritten Planner input clipped by a legacy edit", async t => {
+test("Markdown never restores a rewritten Planner input beyond its recorded cut", async t => {
   const render = await exportFixture(t);
   const [first, second] = [1, 2].map(exportRequest);
+  const prefix = exportUser("Start") + exportReply("Initial") + exportUser("changed", first, true) + exportReply("Kept");
   const events = [
     { type: "created", planning: { planningId: "p", goal: "Start" } },
     ...[first, second].flatMap((request_id, i) => [
-      { type: "planner_steer_submitted", planning_id: "p", request_id, instruction: i ? "Discarded" : "Keep" },
+      { type: "planner_steer_submitted", receipt_in_metadata: true, planning_id: "p", request_id, instruction: i ? "Discarded" : "Keep" },
       { type: "planner_steer_status", planning_id: "p", request_id, status: "consumed" },
     ]),
-    { type: "planner_conversation_edited", old_instruction: "rephrased", instruction: "Edited", from_message_timestamp: 10 },
+    { type: "planner_conversation_edited", old_instruction: "rephrased", instruction: "Edited",
+      planner_cut: {
+        replacement: { planning_id: "next", request_id: "edit-709" },
+        removed_planning_ids: [], removed_input_sequences: [4],
+        prefix: { planning_id: "p", end_offset: Buffer.byteLength(prefix) } } },
     { type: "graph_revised", planning: { planningId: "next", goal: "Edited" } },
   ];
-  const marker = id => (id === first ? "changed" : "rephrased") + "\n\n<pi-n-steer-id>" + id + "</pi-n-steer-id>";
   const plans = {
-    p: exportUser("Start") + exportReply("Initial") + exportUser(marker(first), first) + exportReply("Kept") +
-      exportUser(marker(second), second) + exportReply("Removed"),
+    p: prefix + exportUser("rephrased", second, true) + exportReply("Removed"),
     next: exportUser("Edited") + exportReply("New"),
   };
   assert.deepEqual(await render({ planType: "graph", events, plans }), [
@@ -717,16 +728,21 @@ test("Markdown chronology never restores a rewritten Planner input clipped by a 
   ]);
 });
 
-test("legacy Markdown recovery removes the transformed replacement only from its selected view", async t => {
+test("Markdown removes the transformed replacement only from its selected view", async t => {
   const render = await exportFixture(t);
   const plans = { original: exportUser("Start") + exportReply("Before"),
     middle: exportUser("transformed") + exportReply("Obsolete"),
     next: exportUser("latest") + exportReply("After") };
   const events = [
     { type: "created", planning: { planningId: "original", goal: "Start" } },
-    { type: "planner_conversation_edited", instruction: "previous", planner_cut: { removed_planning_ids: [], removed_input_sequences: [] } },
+    { type: "planner_conversation_edited", instruction: "previous", planner_cut: {
+      replacement: { planning_id: "middle", request_id: "edit-729" },
+      removed_planning_ids: [], removed_input_sequences: [] } },
     { type: "graph_revised", planning: { planningId: "middle", goal: "previous" } },
-    { type: "planner_conversation_edited", old_instruction: "transformed", from_message_timestamp: 10, instruction: "latest" },
+    { type: "planner_conversation_edited", old_instruction: "transformed", instruction: "latest",
+      planner_cut: {
+        replacement: { planning_id: "next", request_id: "edit-732" },
+        removed_planning_ids: ["middle"], removed_input_sequences: [2] } },
     { type: "graph_revised", planning: { planningId: "next", goal: "latest" } },
   ];
   const run = { planType: "graph", events, plans };
@@ -751,24 +767,21 @@ test("Planner Markdown exports the selected branch while raw traces retain the f
   const attempt = (planningId, goal, createdAt) => ({ planningId, goal, createdAt, roles: { planner: {} } });
   const events = [
     { type: "created", planning: attempt("first", "Original", 1) },
-    { type: "planner_steer_submitted", planning_id: "first", request_id: edited, instruction: "abandoned request" },
-    { type: "planner_steer_submitted", planning_id: "first", request_id: keep, instruction: "keep me" },
+    { type: "planner_steer_submitted", receipt_in_metadata: true, planning_id: "first", request_id: edited, instruction: "abandoned request" },
+    { type: "planner_steer_submitted", receipt_in_metadata: true, planning_id: "first", request_id: keep, instruction: "keep me" },
     { type: "planner_steer_status", planning_id: "other", request_id: keep, status: "withdrawn" },
     { type: "graph_revised", planning: attempt("dropped", "abandoned turn", 5) },
     { type: "planner_conversation_edited", instruction: "replacement", old_instruction: "changed by extension",
-      planner_cut: { removed_planning_ids: ["dropped"], removed_input_sequences: [2],
+      planner_cut: {
+        replacement: { planning_id: "next", request_id: "edit-762" },
+        removed_planning_ids: ["dropped"], removed_input_sequences: [2],
         prefix: { planning_id: "first", request_id: edited, end_offset: Buffer.byteLength(prefix) } } },
     { type: "graph_revised", planning: attempt("next", "replacement", 7) },
   ].map((e, index) => ({ sequence: index + 1, timestamp: index + 1, ...e }));
-  const legacy = [events[0], {
-    type: "planner_conversation_edited", sequence: 4, timestamp: 4, instruction: "abandoned turn", old_instruction: "missing",
-  }, events[4], {
-    ...events[5], old_instruction: "abandoned turn", planner_cut: undefined, from_message_timestamp: 5,
-  }, events[6]];
   const { context, page, errors, calls } = await openApp(async (route, command, body) => {
     let result;
-    if (command === "history" && ["edited", "legacy"].includes(body.runId)) {
-      result = { ...snapshot(body.runId, "Original"), planType: "graph", events: body.runId === "edited" ? events : legacy };
+    if (command === "history" && body.runId === "edited") {
+      result = { ...snapshot(body.runId, "Original"), ...runFixture(body.runId, 7), planType: "graph", events };
     }
     else if (command === "get_planning_output") {
       const data = Buffer.from(logs[body.planningId]);
@@ -793,10 +806,6 @@ test("Planner Markdown exports the selected branch while raw traces retain the f
     assert.ok(!calls.some(c => c.command === "get_planning_output" && c.body.planningId === "dropped"));
     const trace = JSON.parse(await download("trace")).conversations[0];
     assert.deepEqual(Object.fromEntries(trace.logs.map(({ id, content }) => [id, content])), logs);
-    const previous = await download("markdown", "legacy");
-    assert.doesNotMatch(previous, /abandoned turn|obsolete answer/);
-    assert.match(previous, /Original.*保留这条答复.*replacement.*new answer/s);
-    assert.equal(previous.match(/replacement/g).length, 1);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
@@ -812,7 +821,7 @@ test("switch to Compile from a Direct reply or the sidebar and continue with the
     nodes: { task: { status: "completed", revision: 1 } },
     executions: [{ id: "source", node: "task", startedAt: 1, completedAt: 21, status: "completed", outputBytes: Buffer.byteLength(log) }],
     events: [{ type: "conversation_branched", execution_id: "source", sequence: 1, timestamp: 23 }] };
-  const compile = (runId, output) => ({ ...snapshot(runId, "Opening"), planType: "graph",
+  const compile = (runId, output) => ({ ...snapshot(runId, "Opening"), ...runFixture(runId, 3), planType: "graph",
     events: [{ type: "created", sequence: 1, timestamp: 30 }, { type: "routed", plan_type: "graph", sequence: 2, timestamp: 31 },
       { type: "conversation_branched", execution_id: runId, planner_history_bytes: Buffer.byteLength(output), sequence: 3, timestamp: 32 }] });
   const snapshots = { a: direct, earlier: compile("earlier", first), latest: compile("latest", log) };
@@ -837,10 +846,10 @@ test("switch to Compile from a Direct reply or the sidebar and continue with the
     } else if (command === "plan_goal_stream") {
       const planning = { planningId: "first-plan", runId: "latest", planType: "graph", status: "success",
         goal: body.goal, createdAt: 40, roles: {} };
-      snapshots.latest = { ...snapshots.latest, planning, planningId: planning.planningId, events: [
+      snapshots.latest = { ...snapshots.latest, ...runFixture("latest", 4), planning, planningId: planning.planningId, events: [
         ...snapshots.latest.events, { type: "graph_revised", sequence: 4, timestamp: 43, planning }] };
       await route.fulfill({ contentType: "text/event-stream", body:
-        `event: run_started\ndata: {"runId":"latest"}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot: snapshots.latest })}\n\n` });
+        `event: run_started\ndata: {"runId":"latest"}\n\nevent: complete\ndata: ${completeFrame(snapshots.latest)}\n\n` });
       return true;
     } else if (command === "composer_command") result = { instance: "i", commands: [] };
     else return false;
@@ -2142,7 +2151,7 @@ for (const reducedMotion of ["no-preference"]) {
         return true;
       }
       if ((command === "snapshot" || command === "history") && deleted.has(body.runId)) {
-        await route.fulfill({ status: 400, json: { error: "Run not found" } });
+        await route.fulfill(missingRun);
         return true;
       }
       return false;
@@ -2151,7 +2160,7 @@ for (const reducedMotion of ["no-preference"]) {
       for (const id of ["a", "b"]) {
         await deleteHistory(page, id);
         await page.waitForFunction(id => {
-          const index = JSON.parse(localStorage.getItem("pi-n-format-1:/mock:pi_n_workspace_runs"));
+          const index = JSON.parse(localStorage.getItem("pi-n-format-v1:/mock:pi_n_workspace_runs"));
           return !Object.values(index).flat().includes(id);
         }, id);
         await page.locator(`.run-item[data-run-id="${id}"]`).waitFor({ state: "detached" });
@@ -2168,26 +2177,26 @@ test("deleting an already missing conversation prunes its card, but genuine fail
   let failure = "Cannot delete a running execution";
   const { context, page, calls, errors } = await openApp(async (route, command) => {
     if (command !== "delete_run") return false;
-    await route.fulfill({ status: failure === "Offline" ? 503 : 400, json: { error: failure } });
+    await route.fulfill(failure === missingRun ? missingRun : { status: failure === "Offline" ? 503 : 400, json: { error: failure } });
     return true;
   });
   try {
-    for (const message of ["Cannot delete a running execution", "Offline"]) {
+    for (const message of ["Cannot delete a running execution", "Offline", "Run not found"]) {
       failure = message;
       await deleteHistory(page, "a");
       await page.getByRole("alert").getByText(message, { exact: true }).waitFor();
       assert.equal(await page.locator('.run-item[data-run-id="a"]').count(), 1);
-      assert.deepEqual(await page.evaluate(repository => JSON.parse(localStorage.getItem("pi-n-format-1:/mock:pi_n_workspace_runs"))[repository], repository), ["a", "b"]);
+      assert.deepEqual(await page.evaluate(repository => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock:pi_n_workspace_runs"))[repository], repository), ["a", "b"]);
     }
-    failure = "Run not found";
+    failure = missingRun;
     await deleteHistory(page, "a");
     await page.locator('.run-item[data-run-id="a"]').waitFor({ state: "detached" });
     assert.equal(await page.locator('.run-item[data-run-id="b"]').count(), 1);
-    assert.deepEqual(await page.evaluate(repository => JSON.parse(localStorage.getItem("pi-n-format-1:/mock:pi_n_workspace_runs"))[repository], repository), ["b"]);
+    assert.deepEqual(await page.evaluate(repository => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock:pi_n_workspace_runs"))[repository], repository), ["b"]);
     for (const key of ["pi_n_run_labels", "pi_n_run_modes"]) {
-      assert.equal(await page.evaluate(key => Object.hasOwn(JSON.parse(localStorage.getItem(`pi-n-format-1:/mock:${key}`)), "a"), key), false);
+      assert.equal(await page.evaluate(key => Object.hasOwn(JSON.parse(localStorage.getItem(`pi-n-format-v1:/mock:${key}`)), "a"), key), false);
     }
-    assert.equal(calls.filter(call => call.command === "delete_run").length, 3);
+    assert.deepEqual(calls.filter(call => call.command === "delete_run").map(call => call.body.runId), ["a", "a", "a", "a"]);
     await page.getByRole("alert").waitFor({ state: "detached" });
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
@@ -2244,10 +2253,12 @@ test("an empty Compile draft has no Graph IR editor in the conversation footer",
 });
 
 test("saving a Compile draft keeps node workspace choices without copying retired settings", { timeout: 30_000 }, async () => {
-  const draft = { ...snapshot("b", "Compile draft"), planType: "graph", phase: "awaiting_approval", approvalSequence: 17,
-    config: { ...config, isolateParallelNodes: true, strictWorkspaceIsolation: true },
+  const draft = { ...snapshot("b", "Compile draft"), planType: "graph", phase: "awaiting_approval",
+    ...runFixture("b", 19, { approvalSequence: 17, allow: ["editGraph"], turnOutcome: { status: "awaiting_approval", sequence: 17 } }),
+    events: [{ type: "created", sequence: 17, timestamp: 1 }],
+    config: { ...config, isolatedWorkspacesEnabled: false },
     originalGoal: "Compile draft", graph: { nodes: [{ id: "worker", task: "Task", isolatedWorkspace: false }], edges: [] },
-    nodes: { worker: { status: "waiting", revision: 0 } } };
+    nodes: { worker: { status: "waiting", revision: 1 } } };
   const { context, page, calls, errors } = await openApp(async (route, command, body) => {
     if (body.runId !== "b" || !["history", "snapshot", "save_graph"].includes(command)) return false;
     await route.fulfill({ json: { result: draft } });
@@ -2364,17 +2375,17 @@ test("opening a confirmed missing conversation repairs the sidebar without hidin
   let failure = "Offline";
   const { context, page, calls, errors } = await openApp(async (route, command, body) => {
     if (command !== "snapshot" || body.runId !== "a") return false;
-    await route.fulfill({ status: failure === "Offline" ? 503 : 400, json: { error: failure } });
+    await route.fulfill(failure === missingRun ? missingRun : { status: 503, json: { error: failure } });
     return true;
   });
   try {
     await page.locator('.run-item[data-run-id="a"]').click();
     await page.getByRole("alert").getByText("Offline", { exact: true }).waitFor();
     assert.equal(await page.locator('.run-item[data-run-id="a"]').count(), 1);
-    failure = "Run not found";
+    failure = missingRun;
     await page.locator('.run-item[data-run-id="a"]').click();
     await page.locator('.run-item[data-run-id="a"]').waitFor({ state: "detached" });
-    assert.deepEqual(await page.evaluate(repository => JSON.parse(localStorage.getItem("pi-n-format-1:/mock:pi_n_workspace_runs"))[repository], repository), ["b"]);
+    assert.deepEqual(await page.evaluate(repository => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock:pi_n_workspace_runs"))[repository], repository), ["b"]);
     assert.equal(await page.locator('.run-item[data-run-id="b"]').count(), 1);
     assert.equal(calls.some(call => call.command === "delete_run"), false, "repairing a missing card never deletes another Run");
     await page.getByRole("alert").waitFor({ state: "detached" });
@@ -2599,7 +2610,7 @@ test("a provisional conversation keeps its prompt when the durable ID arrives", 
     requested = true;
     await gate;
     await route.fulfill({ contentType: "text/event-stream", body:
-      `event: run_started\ndata: ${JSON.stringify({ runId: "new-run" })}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot: snapshot("new-run", prompt) })}\n\n` });
+      `event: run_started\ndata: ${JSON.stringify({ runId: "new-run" })}\n\nevent: complete\ndata: ${completeFrame(snapshot("new-run", prompt))}\n\n` });
     return true;
   }, "zh-CN");
   try {
@@ -2636,7 +2647,7 @@ test("/name renames sidebar conversation cards in main Graph and Serial dialogs,
   const renamed = new Map();
   const buildSnapshot = (runId, goal) => ({
     ...empty,
-    runId,
+    ...settledFixture(runId, 1),
     title: renamed.get(runId) ?? null,
     config,
     approved: true,
@@ -2669,7 +2680,7 @@ test("/name renames sidebar conversation cards in main Graph and Serial dialogs,
       return true;
     }
     if (command === "get_file_changes") {
-      await route.fulfill({ json: { result: { summary: { files: [], totalFiles: 0, addedCount: 0, modifiedCount: 0, deletedCount: 0, renamedCount: 0, totalAdditions: 0, totalDeletions: 0 } } } });
+      await route.fulfill({ json: { result: fixtureFileChanges(body) } });
       return true;
     }
     return false;
@@ -2728,7 +2739,7 @@ test("adding workspace and conversation cards opens space smoothly without opaci
       localStorage.setItem("pi_n_language_v1", "en");
       localStorage.setItem("pi_n_projects", JSON.stringify([]));
     });
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       if (command === "pick_repository") {
@@ -2740,7 +2751,7 @@ test("adding workspace and conversation cards opens space smoothly without opaci
       if (command === "plan_goal_stream") {
         await planningGate;
         await route.fulfill({ contentType: "text/event-stream", body:
-          `event: run_started\ndata: ${JSON.stringify({ runId: "conv-3" })}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot: { ...snapshot("conv-3", body.goal), config: body.config } })}\n\n` });
+          `event: run_started\ndata: ${JSON.stringify({ runId: "conv-3" })}\n\nevent: complete\ndata: ${completeFrame({ ...snapshot("conv-3", body.goal), config: body.config })}\n\n` });
         return;
       }
       const defaults = {
@@ -2750,14 +2761,14 @@ test("adding workspace and conversation cards opens space smoothly without opaci
         ], dataPath: "/mock", repositoryInfo: null },
         repository_status: { repository: body.repository, valid: true, error: null, localChangeCount: null },
         detect_repository: { path: body.repository, name: "Workspace", branch: "main", head: "", clean: true },
-        snapshot_if_changed: { version: "fixed", snapshot: null },
+        snapshot_if_changed: fixturePoll(body, body.runId ? snapshot(body.runId, `Prompt ${body.runId}`) : empty),
         list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
         provider_auth: { providers: [{ id: "test", name: "Test", configured: true, methods: [] }], models: [], warning: null },
         pi_extensions: { globalDirectory: "mock", extensions: [] },
         composer_command: { instance: "i", commands: [] },
         get_planning_output: { content: "", startOffset: 0, nextOffset: 0, totalBytes: 0, complete: true, running: false },
         get_execution_output: { content: "", startOffset: 0, nextOffset: 0, totalBytes: 0, complete: true, running: false },
-        get_file_changes: { runId: body.runId, executionId: null, executionIds: null, summary: { files: [], totalFiles: 0, addedCount: 0, modifiedCount: 0, deletedCount: 0, renamedCount: 0, totalAdditions: 0, totalDeletions: 0, isRunning: false } },
+        get_file_changes: fixtureFileChanges(body),
         delete_workspace: [body.repository],
       };
       if (!Object.hasOwn(defaults, command)) errors.push(`Unexpected API: ${command}`);
@@ -2880,7 +2891,7 @@ for (const reducedMotion of ["no-preference"]) {
           { id: ws2, path: ws2, name: "Beta", branch: "main", clean: true, lastOpened: 100 },
         ]));
       }, { ws1, ws2 });
-      await context.route("**/api/*", async route => {
+      await routeFixtureApi(context, async route => {
         const command = new URL(route.request().url()).pathname.slice(5);
         const body = route.request().postDataJSON();
         const summaries = [
@@ -2891,7 +2902,7 @@ for (const reducedMotion of ["no-preference"]) {
         const runRepo = id => (id && id.startsWith("b") ? ws2 : ws1);
         const runSnap = id => ({
           ...empty,
-          runId: id,
+          ...settledFixture(id, 1),
           config: { ...wsConfig, repository: runRepo(id) },
           phase: "completed",
           planType: "serial",
@@ -2899,10 +2910,10 @@ for (const reducedMotion of ["no-preference"]) {
         });
         const defaults = {
           bootstrap: { config: wsConfig, snapshot: empty, runs: ["a1", "a2", "b1"], conversations: summaries, dataPath: "/mock", repositoryInfo: null },
-          save_config: { config: body?.config ?? wsConfig, snapshot: empty, runs: ["a1", "a2", "b1"], dataPath: "/mock", repositoryInfo: null },
+          save_config: { config: body?.config ?? wsConfig, snapshot: body.runId ? runSnap(body.runId) : empty, runs: ["a1", "a2", "b1"], dataPath: "/mock", repositoryInfo: null },
           snapshot: body.runId ? runSnap(body.runId) : empty,
           history: body.runId ? runSnap(body.runId) : empty,
-          snapshot_if_changed: { version: "fixed", snapshot: null },
+          snapshot_if_changed: fixturePoll(body, body.runId ? runSnap(body.runId) : empty),
           repository_status: { repository: body.repository, valid: true, error: null, localChangeCount: null },
           detect_repository: { path: body.repository, name: body.repository === ws2 ? "Beta" : "Alpha", branch: "main", head: "", clean: true },
           list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
@@ -2911,7 +2922,7 @@ for (const reducedMotion of ["no-preference"]) {
           composer_command: { instance: "i", commands: [] },
           get_planning_output: { content: "", startOffset: 0, nextOffset: 0, totalBytes: 0, complete: true, running: false },
           get_execution_output: { content: "", startOffset: 0, nextOffset: 0, totalBytes: 0, complete: true, running: false },
-          get_file_changes: { runId: body.runId, executionId: null, executionIds: null, summary: { files: [], totalFiles: 0, addedCount: 0, modifiedCount: 0, deletedCount: 0, renamedCount: 0, totalAdditions: 0, totalDeletions: 0, isRunning: false } },
+          get_file_changes: fixtureFileChanges(body),
         };
         if (!Object.hasOwn(defaults, command)) errors.push(`Unexpected API: ${command}`);
         await route.fulfill({ json: { result: defaults[command] ?? null } });
@@ -3076,7 +3087,7 @@ test("accepted serial and graph follow-ups move conversations to the top without
   const graphFollowUpGate = new Promise(resolve => { releaseGraphFollowUp = resolve; });
   const serialSnap = (runId, goal, events = []) => ({
     ...empty,
-    runId,
+    ...runFixture(runId, 1),
     config,
     planType: "serial",
     phase: "completed",
@@ -3092,15 +3103,15 @@ test("accepted serial and graph follow-ups move conversations to the top without
   });
   const graphSnap = (runId, goal) => ({
     ...empty,
-    runId,
+    ...runFixture(runId, 1, { approvalSequence: 1, turnOutcome: { status: "awaiting_approval", sequence: 1 } }),
     config,
     planType: "graph",
     planningId: `plan-${runId}`,
     phase: "awaiting_approval",
     approved: false,
     originalGoal: goal, graph: { nodes: [{ id: "a", task: "Task A" }], edges: [] },
-    nodes: { a: { status: "waiting", revision: 0 } },
-    events: [],
+    nodes: { a: { status: "waiting", revision: 1 } },
+    events: [{ type: "created", sequence: 1, timestamp: 1 }],
   });
   const snapshots = {
     "conv-3": serialSnap("conv-3", "Newest conversation"),
@@ -3121,7 +3132,7 @@ test("accepted serial and graph follow-ups move conversations to the top without
       localStorage.setItem("pi_n_language_v1", "en");
       localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Repo", branch: "main", clean: true, lastOpened: 1 }]));
     }, { repository });
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       if (command === "plan_goal_stream") {
@@ -3129,15 +3140,15 @@ test("accepted serial and graph follow-ups move conversations to the top without
         await graphFollowUpGate;
         await route.fulfill({
           contentType: "text/event-stream",
-          body: `event: run_started\ndata: ${JSON.stringify({ runId: targetId })}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot: snapshots[targetId] })}\n\n`,
+          body: `event: run_started\ndata: ${JSON.stringify({ runId: targetId })}\n\nevent: complete\ndata: ${completeFrame(snapshots[targetId])}\n\n`,
         });
         return;
       }
       if (command === "control" && body.action === "intervene") {
         const current = snapshots[body.runId];
         const next = {
-          ...current,
-          events: [...(current.events || []), { sequence: 10, type: "invalidated", target: body.node || "task", instruction: body.instruction, request_id: body.requestId }],
+          ...current, ...runFixture(current.runId, 10),
+          events: [...(current.events || []), { sequence: 10, timestamp: 10, type: "invalidated", target: body.node || "task", instruction: body.instruction, request_id: body.requestId }],
         };
         snapshots[body.runId] = next;
         await route.fulfill({ json: { result: next } });
@@ -3145,10 +3156,10 @@ test("accepted serial and graph follow-ups move conversations to the top without
       }
       const defaults = {
         bootstrap: { config, snapshot: empty, runs: ["conv-3", "conv-2", "conv-1"], conversations: summaries, dataPath: "/mock", repositoryInfo: null },
-        save_config: { config: body?.config ?? config, snapshot: empty, runs: ["conv-3", "conv-2", "conv-1"], dataPath: "/mock", repositoryInfo: null },
+        save_config: { config: body?.config ?? config, snapshot: snapshots[body.runId] ?? empty, runs: ["conv-3", "conv-2", "conv-1"], dataPath: "/mock", repositoryInfo: null },
         snapshot: body?.runId ? snapshots[body.runId] ?? empty : empty,
         history: body?.runId ? snapshots[body.runId] ?? empty : empty,
-        snapshot_if_changed: { version: "fixed", snapshot: null },
+        snapshot_if_changed: fixturePoll(body, snapshots[body.runId] ?? empty),
         repository_status: { repository: body?.repository ?? repository, valid: true, error: null },
         detect_repository: { path: repository, name: "Repo", branch: "main", head: "", clean: true },
         list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
@@ -3157,7 +3168,7 @@ test("accepted serial and graph follow-ups move conversations to the top without
         composer_command: { instance: "i", commands: [] },
         get_planning_output: { runId: body?.runId ?? "", planningId: body?.planningId ?? "", role: "planner", content: "", startOffset: 0, nextOffset: 0, totalBytes: 0, complete: true, running: false },
         get_execution_output: { runId: body?.runId ?? "", executionId: body?.executionId ?? "", content: "", startOffset: 0, nextOffset: 0, totalBytes: 0, complete: true, running: false, status: "completed" },
-        get_file_changes: { runId: body?.runId, executionId: null, executionIds: null, summary: { files: [], totalFiles: 0, addedCount: 0, modifiedCount: 0, deletedCount: 0, renamedCount: 0, totalAdditions: 0, totalDeletions: 0, isRunning: false } },
+        get_file_changes: fixtureFileChanges(body),
       };
       if (!Object.hasOwn(defaults, command)) errors.push(`Unexpected API: ${command}`);
       await route.fulfill({ json: { result: defaults[command] ?? null } });
@@ -3240,20 +3251,20 @@ test("pin menus name the neutral swatch according to the current theme", async (
   } finally { await context.close(); }
 });
 
-test("retired Royal Blue stays pinned and quick-pin remembers the replacement Blue", async () => {
+test("unknown pin colors are ignored and quick-pin uses the default", async () => {
   const { context, page, errors } = await openApp(async () => false);
   try {
     await page.evaluate(() => {
-      localStorage.setItem("pi-n-format-1:/mock:pi_n_pinned_runs", JSON.stringify({ a: "royal-blue" }));
+      localStorage.setItem("pi-n-format-v1:/mock:pi_n_pinned_runs", JSON.stringify({ a: "royal-blue" }));
       localStorage.setItem("pi_n_last_pin_color_v1", "royal-blue");
     });
     await page.reload({ waitUntil: "domcontentloaded" });
     const pin = id => page.locator(`.run-item[data-run-id="${id}"] .run-pin-dot`);
-    await expect(pin("a")).toHaveAttribute("data-pin-color", "blue");
+    await expect(pin("a")).toHaveCount(0);
     await page.locator('.run-item[data-run-id="b"]').click({ button: "right" });
     await page.getByRole("menuitem", { name: "Pin conversation", exact: true }).click();
-    await expect(pin("b")).toHaveAttribute("data-pin-color", "blue");
-    assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_last_pin_color_v1")), "blue");
+    await expect(pin("b")).toHaveAttribute("data-pin-color", "accent");
+    assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_last_pin_color_v1")), "accent");
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
@@ -3413,7 +3424,7 @@ test("conversations can be pinned with customizable dot colors, stay above new c
   ].map(summary => ({ ...summary, updatedAt: Date.now() }));
   const snapshots = Object.fromEntries(summaries.map(s => [s.runId, {
     ...empty,
-    runId: s.runId,
+    ...settledFixture(s.runId, 1),
     config: wsConfig,
     phase: "completed",
     planType: "serial",
@@ -3430,28 +3441,28 @@ test("conversations can be pinned with customizable dot colors, stay above new c
         { id: ws, path: ws, name: "Pin Repo", branch: "main", clean: true, lastOpened: 10 },
       ]));
     }, { ws });
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       if (command === "plan_goal_stream") {
         newRunCounter += 1;
         const newId = `fresh-${newRunCounter}`;
-        const snap = { ...empty, runId: newId, config: wsConfig, phase: "completed", planType: "serial",
+        const snap = { ...empty, ...settledFixture(newId, 1), config: wsConfig, phase: "completed", planType: "serial",
           originalGoal: body.goal, graph: { nodes: [{ id: "task", task: body.goal }], edges: [] },
           nodes: { task: { status: "completed", revision: 1, head: null, instruction: body.goal, error: null } } };
         snapshots[newId] = snap;
         summaries.unshift({ runId: newId, repository: ws, title: body.goal, phase: "completed", planType: "serial" });
         await route.fulfill({
           contentType: "text/event-stream",
-          body: `event: run_started\ndata: ${JSON.stringify({ runId: newId })}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot: snap })}\n\n`,
+          body: `event: run_started\ndata: ${JSON.stringify({ runId: newId })}\n\nevent: complete\ndata: ${completeFrame(snap)}\n\n`,
         });
         return;
       }
       if (command === "control" && body.action === "intervene") {
         const current = snapshots[body.runId];
         const next = {
-          ...current,
-          events: [...(current.events || []), { sequence: 10, type: "invalidated", target: body.node || "task", instruction: body.instruction, request_id: body.requestId }],
+          ...current, ...runFixture(current.runId, 10),
+          events: [...(current.events || []), { sequence: 10, timestamp: 10, type: "invalidated", target: body.node || "task", instruction: body.instruction, request_id: body.requestId }],
         };
         snapshots[body.runId] = next;
         await route.fulfill({ json: { result: next } });
@@ -3459,10 +3470,10 @@ test("conversations can be pinned with customizable dot colors, stay above new c
       }
       const defaults = {
         bootstrap: { config: wsConfig, snapshot: empty, runs: summaries.map(s => s.runId), conversations: summaries, dataPath: "/mock", repositoryInfo: null },
-        save_config: { config: body?.config ?? wsConfig, snapshot: empty, runs: summaries.map(s => s.runId), dataPath: "/mock", repositoryInfo: null },
+        save_config: { config: body?.config ?? wsConfig, snapshot: snapshots[body.runId] ?? empty, runs: summaries.map(s => s.runId), dataPath: "/mock", repositoryInfo: null },
         snapshot: body?.runId ? snapshots[body.runId] ?? empty : empty,
         history: body?.runId ? snapshots[body.runId] ?? empty : empty,
-        snapshot_if_changed: { version: "fixed", snapshot: null },
+        snapshot_if_changed: fixturePoll(body, snapshots[body.runId] ?? empty),
         repository_status: { repository: body?.repository ?? ws, valid: true, error: null },
         detect_repository: { path: ws, name: "Pin Repo", branch: "main", head: "", clean: true },
         list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
@@ -3471,7 +3482,7 @@ test("conversations can be pinned with customizable dot colors, stay above new c
         composer_command: { instance: "i", commands: [] },
         get_planning_output: { runId: body?.runId ?? "", planningId: body?.planningId ?? "", role: "planner", content: "", startOffset: 0, nextOffset: 0, totalBytes: 0, complete: true, running: false },
         get_execution_output: { runId: body?.runId ?? "", executionId: body?.executionId ?? "", content: "", startOffset: 0, nextOffset: 0, totalBytes: 0, complete: true, running: false, status: "completed" },
-        get_file_changes: { runId: body?.runId, executionId: null, executionIds: null, summary: { files: [], totalFiles: 0, addedCount: 0, modifiedCount: 0, deletedCount: 0, renamedCount: 0, totalAdditions: 0, totalDeletions: 0, isRunning: false } },
+        get_file_changes: fixtureFileChanges(body),
       };
       if (!Object.hasOwn(defaults, command)) errors.push(`Unexpected API: ${command}`);
       await route.fulfill({ json: { result: defaults[command] ?? null } });
@@ -3578,7 +3589,7 @@ test("conversations can be pinned with customizable dot colors, stay above new c
       page.waitForResponse(res => res.url().endsWith("/api/control") && res.status() === 200),
       page.locator(".pane-bottom-chat textarea").press("Enter"),
     ]);
-    await page.waitForFunction(() => JSON.parse(localStorage.getItem('pi-n-format-1:/mock:pi_n_run_last_sent_at'))?.c1 > 0);
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('pi-n-format-v1:/mock:pi_n_run_last_sent_at'))?.c1 > 0);
     assert.deepEqual(await cardOrder(), ["c2", "c1", "c3", "fresh-1"]);
 
     // 6. Reload preserves pinned cards, dot colors, and the promoted order.
@@ -3696,22 +3707,22 @@ test("workspace and conversation cards can be reordered by dragging without acci
         { id: ws2, path: ws2, name: "Beta", branch: "main", clean: true, lastOpened: 200 },
         { id: ws3, path: ws3, name: "Gamma", branch: "main", clean: true, lastOpened: 100 },
       ]));
-      localStorage.setItem("pi-n-format-1:/mock:pi_n_pinned_runs", JSON.stringify({ p1: "blue", p2: "yellow" }));
-      localStorage.setItem("pi-n-format-1:/mock:pi_n_workspace_run_order", JSON.stringify({ [ws1]: ["p1", "p2", "u1", "u2"] }));
+      localStorage.setItem("pi-n-format-v1:/mock:pi_n_pinned_runs", JSON.stringify({ p1: "blue", p2: "yellow" }));
+      localStorage.setItem("pi-n-format-v1:/mock:pi_n_workspace_run_order", JSON.stringify({ [ws1]: ["p1", "p2", "u1", "u2"] }));
     }, { ws1, ws2, ws3 });
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       const defaults = {
         bootstrap: { config: wsConfig, snapshot: empty, runs: summaries.map(s => s.runId), conversations: summaries, dataPath: "/mock", repositoryInfo: null },
         save_config: { config: body?.config ?? wsConfig, snapshot: empty, runs: summaries.map(s => s.runId), dataPath: "/mock", repositoryInfo: null },
-        snapshot: empty, history: empty, snapshot_if_changed: { version: "fixed", snapshot: null },
+        snapshot: empty, history: empty, snapshot_if_changed: fixturePoll(body, empty),
         repository_status: { repository: body?.repository ?? ws1, valid: true, error: null },
         detect_repository: { path: body?.repository ?? ws1, name: "Alpha", branch: "main", head: "", clean: true },
         list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
         provider_auth: { providers: [{ id: "test", name: "Test", configured: true, methods: [] }], models: [], warning: null },
         pi_extensions: { globalDirectory: "mock", extensions: [] },
-        get_file_changes: { runId: body?.runId, executionId: null, executionIds: null, summary: { files: [], totalFiles: 0, addedCount: 0, modifiedCount: 0, deletedCount: 0, renamedCount: 0, totalAdditions: 0, totalDeletions: 0, isRunning: false } },
+        get_file_changes: fixtureFileChanges(body),
       };
       if (!Object.hasOwn(defaults, command)) errors.push(`Unexpected API: ${command}`);
       await route.fulfill({ json: { result: defaults[command] ?? null } });
@@ -3830,7 +3841,7 @@ test("ambienthook wakes join Today and the clock slides aside for the running pu
       await start.promise;
       if (body.version) await finish.promise;
       const phase = body.version ? "completed" : "running";
-      result = { version: phase, snapshot: { ...snapshot("fresh", "Long review title ".repeat(8)), phase } };
+      result = { version: phase, snapshot: { ...snapshot("fresh", "Long review title ".repeat(8)), ...(body.version ? settledFixture("fresh", 2) : runFixture("fresh", 1, { live: true, active: true })), phase } };
     } else return false;
     await route.fulfill({ json: { result } });
     return true;
@@ -3884,7 +3895,7 @@ function hookDraft(currentMode, root = "/data") {
   const dir = [root, "ambient-hooks", "owner", "hook-123"].join(separator);
   const path = name => dir + separator + name;
   return {
-    dataRoot: root, definitionPath: path("hook.json"), statusPath: path("hook-status.json"),
+    dataRoot: root, definitionPath: path("hook.json"), checkCommand: "pi-n --check-hook 1421 hook-123",
     scriptsDirectory: path("scripts"), localData: path("localData"), referenceDirectory: path("reference"),
     currentRunId: currentMode ? "b" : undefined, currentMode,
   };
@@ -3904,7 +3915,7 @@ test("ambienthook manager opens beside the disclosure, filters by Hook and prese
   const { context, page, calls, errors } = await openApp(async (route, command, body) => {
     let result;
     if (command === "bootstrap") result = hookBootstrap;
-    else if (command === "ambient_hook_runs") result = [{ runId: "b", name: "Ambient Hook" }];
+    else if (command === "ambient_hook_runs") result = { runs: [{ runId: "b", name: "Ambient Hook" }], hasHooks: true };
     else if (command === "ambient_hook_list") result = hooks;
     else if (command === "ambient_hook_artifacts") result = [{ ...hooks[0], directory: "/data/review",
       files: ["/data/review/hook.json"], truncated: false }];
@@ -3976,12 +3987,12 @@ test("ambienthook manager opens beside the disclosure, filters by Hook and prese
 
 test("ambienthook manager refreshes empty projects, reports stale state and opens the delivered conversation", async () => {
   const hook = { id: "check", name: "检查发布", status: "active", authorRunId: "b", activity: [
-    { event: "release", status: "submitted", runId: "a", at: null },
+    { event: "release", status: "submitted", runId: "a", at: 1712419200 },
   ] };
   let result = [];
   const { context, page, calls, errors } = await openApp(async (route, command) => {
     if (command === "bootstrap") await route.fulfill({ json: { result: hookBootstrap } });
-    else if (command === "ambient_hook_runs") await route.fulfill({ json: { result: [{ runId: "b", name: "Ambient Hook" }] } });
+    else if (command === "ambient_hook_runs") await route.fulfill({ json: { result: { runs: [{ runId: "b", name: "Ambient Hook" }], hasHooks: true } } });
     else if (command === "ambient_hook_list") {
       if (result) await route.fulfill({ json: { result } });
       else await route.fulfill({ status: 400, json: { error: "Unavailable" } });
@@ -4117,11 +4128,11 @@ test("ambienthook tools menu starts Direct and lists only generated artifacts", 
   const { context, page, calls } = await openApp(async (route, command, body) => {
     let result;
     if (command === "bootstrap") result = hookBootstrap;
-    else if (command === "ambient_hook_runs") result = author ? [{ runId: "author", name: "Ambient Hook" }] : [];
+    else if (command === "ambient_hook_runs") result = {runs: author ? [{ runId: "author", name: "Ambient Hook" }] : [], hasHooks: !!author};
     else if (command === "history" && body.runId === "author") result = body.view === "sidebar"
       ? { firstPrompt: author.originalGoal.slice(0, 512).trimEnd() + "…", updatedAt: Date.now() } : author;
     else if (command === "ambient_hook_draft") result = hookDraft();
-    else if (command === "ambient_hook_artifacts") result = [{ directory, files, truncated: false }];
+    else if (command === "ambient_hook_artifacts") result = [{ id: "hook-123",status:"active", directory, files, truncated: false }];
     else if (command === "get_execution_output") {
       await finalPage.promise;
       result = { runId: "author", executionId: "create-hook", content, startOffset: 0, nextOffset: content.length,
@@ -4134,7 +4145,7 @@ test("ambienthook tools menu starts Direct and lists only generated artifacts", 
         executions: [{ id: "create-hook", node: "task", startedAt: 1, completedAt: 2, status: "completed", outputBytes: content.length }] };
       const complete = { snapshot: author };
       await route.fulfill({ contentType: "text/event-stream", body:
-        `event: run_started\ndata: {"runId":"author"}\n\nevent: complete\ndata: ${JSON.stringify(complete)}\n\n` });
+        `event: run_started\ndata: {"runId":"author"}\n\nevent: complete\ndata: ${completeFrame(complete.snapshot)}\n\n` });
       return true;
     } else return false;
     await route.fulfill({ json: { result } });
@@ -4265,6 +4276,7 @@ test("ambienthook tools menu starts Direct and lists only generated artifacts", 
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await expect(card).toContainText("2 files");
     await expect(card.getByRole("button", { name: "Refresh" })).toHaveCount(0);
+    await card.getByRole("button", { name: "2 files" }).click();
     await button("Copy path: scripts/tools/collect stats.py").click();
     assert.deepEqual(await page.evaluate(() => window.copiedTexts), [files[1]]);
     await expect(page.getByRole("heading", { name: "Ambient Hook", exact: true })).toBeVisible();
@@ -4297,13 +4309,13 @@ test("ambienthook requires an explicit choice for matching conversation titles",
     if (command === "plan_goal_stream") {
       const complete = { snapshot: snapshot("author", body.goal) };
       await route.fulfill({ contentType: "text/event-stream", body:
-        `event: run_started\ndata: {"runId":"author"}\n\nevent: complete\ndata: ${JSON.stringify(complete)}\n\n` });
+        `event: run_started\ndata: {"runId":"author"}\n\nevent: complete\ndata: ${completeFrame(complete.snapshot)}\n\n` });
       return true;
     }
     const results = {
       bootstrap: { ...hookBootstrap, runs: [...hookBootstrap.runs, ...extra.map(row => row.runId)],
         conversations: [...hookBootstrap.conversations, ...extra] },
-      ambient_hook_runs: [], ambient_hook_draft: hookDraft(), ambient_hook_artifacts: [],
+      ambient_hook_runs: { runs: [], hasHooks: false }, ambient_hook_draft: hookDraft(), ambient_hook_artifacts: [],
     };
     if (!Object.hasOwn(results, command)) return false;
     await route.fulfill({ json: { result: results[command] } });
@@ -4364,12 +4376,8 @@ test("ambienthook status, activity and edits stay with the selected Hook", async
   const { context, page, calls } = await openApp(async (route, command, body) => {
     let result;
     if (command === "bootstrap") result = hookBootstrap;
-    else if (command === "ambient_hook_runs") result = [{ runId: "b", name: "Ambient Hook" }];
-    else if (command === "ambient_hook_artifacts") result = [
-      { directory: "/data/ambient-hooks/owner/draft", files: [], status: "inactive" },
-      { directory: "/data/ambient-hooks/owner/legacy", files: ["/data/ambient-hooks/owner/legacy/scripts/run.py"] },
-      group,
-    ];
+    else if (command === "ambient_hook_runs") result = { runs: [{ runId: "b", name: "Ambient Hook" }], hasHooks: true };
+    else if (command === "ambient_hook_artifacts") result = [group];
     else if (command === "ambient_hook_pause") {
       assert.equal(body.repository, repository);
       assert.equal(body.hookId, group.id);
@@ -4378,8 +4386,12 @@ test("ambienthook status, activity and edits stay with the selected Hook", async
       result = { paused: body.paused };
     } else if (["history", "snapshot", "load_run", "control"].includes(command) && body.runId === "b") {
       if (body.instruction === "Keep my message") await pending;
-      if (body.action === "intervene") writer.events = [...writer.events, { type: "invalidated", human: true, sequence: 3 + writer.events.length,
-        target: "task", request_id: body.requestId, instruction: body.instruction }];
+      if (body.action === "intervene") {
+        const sequence = writer.eventCursor + 2;
+        Object.assign(writer, runFixture(writer.runId, sequence));
+        writer.events = [...writer.events, { type: "invalidated", human: true, sequence, timestamp: sequence,
+          target: "task", request_id: body.requestId, instruction: body.instruction }];
+      }
       result = writer;
     } else return false;
     await route.fulfill({ json: { result } });
@@ -4515,14 +4527,14 @@ test("ambienthook concurrent confirmations stay with their own cards", async () 
   const prompt = group => `Ambient Hook · ${group.name}\n\n---\n\nhook.json: ${group.files[0]}`;
   const goal = prompt(groups[0]);
   const writer = { ...snapshot("b", goal), approved: true,
-    originalGoal: goal, graph: { nodes: [{ id: "task", task: goal }], edges: [] },
+    ...runFixture("b", 3), originalGoal: goal, graph: { nodes: [{ id: "task", task: goal }], edges: [] },
     nodes: { task: { status: "completed", revision: 1 } },
-    events: [{ type: "invalidated", human: true, sequence: 3, target: "task", instruction: prompt(groups[1]) }] };
+    events: [{ type: "invalidated", human: true, sequence: 3, timestamp: 3, target: "task", instruction: prompt(groups[1]) }] };
   const refresh = Promise.withResolvers();
   const { page, context } = await openApp(async (route, command, body) => {
     let result;
     if (command === "bootstrap") result = hookBootstrap;
-    else if (command === "ambient_hook_runs") result = [{ runId: "b", name: "Ambient Hook" }];
+    else if (command === "ambient_hook_runs") result = { runs: [{ runId: "b", name: "Ambient Hook" }], hasHooks: true };
     else if (command === "ambient_hook_artifacts") {
       if (groups.some(group => group.status === "paused")) await refresh.promise;
       result = groups;
@@ -4563,7 +4575,7 @@ test("ambienthook keeps rule drafts across unrelated requests and rejected sends
   const { context, page, calls } = await openApp(async (route, command, body) => {
     let result;
     if (command === "bootstrap") result = hookBootstrap;
-    else if (command === "ambient_hook_runs") result = [{ runId: "b", name: "Ambient Hook" }];
+    else if (command === "ambient_hook_runs") result = { runs: [{ runId: "b", name: "Ambient Hook" }], hasHooks: true };
     else if (command === "ambient_hook_artifacts") {
       if (writes) await reads[writes - 1].promise;
       result = [group];
@@ -4681,12 +4693,13 @@ test("ambienthook Chinese Direct slash command retries and restores Windows arti
   const { context, page, calls } = await openApp(async (route, command, body) => {
     let result;
     if (command === "bootstrap") result = hookBootstrap;
-    else if (command === "ambient_hook_runs") result = existing.events.length ? [{ runId: "b", name: "Ambient Hook" }] : [];
+    else if (command === "ambient_hook_runs") result = { runs: existing.events.length ? [{ runId: "b", name: "Ambient Hook" }] : [], hasHooks: !!existing.events.length };
     else if (command === "ambient_hook_draft") result = hookDraft("direct", String.raw`D:\用户 数据`);
-    else if (command === "ambient_hook_artifacts") result = [{ directory, files: [definitionPath, `${directory}\\scripts\\检查.py`] }];
+    else if (command === "ambient_hook_artifacts") result = [{ id: "hook-123", status:"active", directory, files: [definitionPath, `${directory}\\scripts\\检查.py`] }];
     else if (["history", "load_run", "snapshot", "control"].includes(command) && body.runId === "b") {
-      if (body.action === "intervene") existing.events = [{ type: "invalidated", human: true, sequence: 3,
+      if (body.action === "intervene") existing.events = [{ type: "invalidated", human: true, sequence: 3, timestamp: 3,
         target: "task", request_id: body.requestId, instruction: body.instruction }];
+      if (body.action === "intervene") Object.assign(existing, runFixture(existing.runId, 3));
       result = existing;
     } else return false;
     await route.fulfill({ json: { result } });
@@ -4714,6 +4727,7 @@ test("ambienthook Chinese Direct slash command retries and restores Windows arti
     await expect(page.getByRole("heading", { name: "Ambient Hook", exact: true })).toBeVisible();
     await openWriter();
     const card = page.getByRole("region", { name: "Ambient Hook 产物" });
+    await card.getByRole("button", { name: "2 个文件" }).click();
     await expect(card).toContainText(directory);
     await expect(card).toContainText("scripts\\检查.py");
     await card.getByRole("button", { name: "复制路径：hook.json" }).click();
@@ -4741,18 +4755,18 @@ async function verifyHookHandoff(source, entry) {
     nodes: { task: { status: "completed", revision: 1, head: "h1", instruction: "", error: null } } }
     : { ...snapshot("b", "Existing Compile"), planType: "graph", phase: "awaiting_approval",
     originalGoal: "Existing Compile", graph: { nodes: [{ id: "a", task: "Task A" }], edges: [] },
-    nodes: { a: { status: "waiting", revision: 0 } } };
+    nodes: { a: { status: "waiting", revision: 1 } } };
   const { context, page, calls } = await openApp(async (route, command, body) => {
     if (command === "plan_goal_stream") {
       const complete = { snapshot: snapshot("author", body.goal) };
       await route.fulfill({ contentType: "text/event-stream", body:
-        `event: run_started\ndata: {"runId":"author"}\n\nevent: complete\ndata: ${JSON.stringify(complete)}\n\n` });
+        `event: run_started\ndata: {"runId":"author"}\n\nevent: complete\ndata: ${completeFrame(complete.snapshot)}\n\n` });
     } else if (command === "bootstrap") {
       await route.fulfill({ json: { result: hookBootstrap } });
     } else if (command === "ambient_hook_runs") {
-      await route.fulfill({ json: { result: [] } });
+      await route.fulfill({ json: { result: {runs:[],hasHooks:false} } });
     } else if (command === "ambient_hook_artifacts") {
-      await route.fulfill({ json: { result: [{ directory: "/data/ambient-hooks/owner/hook-123", files: [hookDraft().definitionPath] }] } });
+      await route.fulfill({ json: { result: [{ id: "hook-123",status:"active",directory: "/data/ambient-hooks/owner/hook-123", files: [hookDraft().definitionPath] }] } });
     } else if (command === "ambient_hook_draft") {
       await route.fulfill({ json: { result: hookDraft(source.toLowerCase()) } });
     } else if (["history", "load_run", "snapshot"].includes(command) && body.runId === "b") {
@@ -4816,7 +4830,9 @@ async function verifyHookHandoff(source, entry) {
       assert.ok(body.goal.includes("PI_N_ACTIVE_RUN_ID"));
       assert.doesNotMatch(body.goal, /写顶层 "target":"current"/);
     }
-    await expect(page.getByRole("region", { name: toolbar ? "Ambient Hook 产物" : "Ambient Hook artifacts" })).toContainText("hook.json");
+    const card = page.getByRole("region", { name: toolbar ? "Ambient Hook 产物" : "Ambient Hook artifacts" });
+    await card.getByRole("button", { name: toolbar ? "1 个文件" : "1 file" }).click();
+    await expect(card).toContainText("hook.json");
     assert.equal(calls.filter(c => c.command === "plan_goal_stream").length, 1);
     assert.ok(!calls.some(c => c.command === "control" && c.body.runId === "b" && c.body.action === "intervene"));
     await page.reload();
@@ -4832,10 +4848,10 @@ test("ambienthook home completion keeps typing inline and sends only the request
     if (command === "plan_goal_stream") {
       const complete = { snapshot: snapshot("author", body.goal) };
       await route.fulfill({ contentType: "text/event-stream", body:
-        `event: run_started\ndata: {"runId":"author"}\n\nevent: complete\ndata: ${JSON.stringify(complete)}\n\n` });
+        `event: run_started\ndata: {"runId":"author"}\n\nevent: complete\ndata: ${completeFrame(complete.snapshot)}\n\n` });
       return true;
     }
-    const results = { bootstrap: hookBootstrap, ambient_hook_runs: [], ambient_hook_draft: hookDraft(),
+    const results = { bootstrap: hookBootstrap, ambient_hook_runs: { runs: [], hasHooks: false }, ambient_hook_draft: hookDraft(),
       ambient_hook_artifacts: [], extension_command: { instance: "home", commands: [] } };
     if (!Object.hasOwn(results, command)) return false;
     await route.fulfill({ json: { result: results[command] } });
@@ -4872,7 +4888,8 @@ test("ambienthook authored in an existing Direct conversation stays in that conv
   const { context, page, calls } = await openApp(async (route, command, body) => {
     let result;
     if (command === "bootstrap") result = hookBootstrap;
-    else if (command === "ambient_hook_runs" || command === "ambient_hook_artifacts") result = [];
+    else if (command === "ambient_hook_runs") result = {runs:[],hasHooks:false};
+    else if (command === "ambient_hook_artifacts") result = [];
     else if (["history", "load_run", "snapshot", "control"].includes(command) && body.runId === "b") result = existing;
     else if (command === "ambient_hook_draft") result = hookDraft("direct");
     else return false;

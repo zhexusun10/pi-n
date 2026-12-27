@@ -140,6 +140,11 @@ pub(super) fn resolve_open_file_target(roots: &[PathBuf], path: &str) -> ApiResu
     if relative.as_os_str().is_empty() {
         return Err("必须提供文件路径。".into());
     }
+    // A verbatim Windows root can collapse .. during join, before the
+    // child walk has a chance to reject it. Validate the original input.
+    if relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+        return Err("Invalid workspace path".into());
+    }
     for root in roots {
         if let Ok(Some(target)) =
             crate::path_safety::real_child_path(root, &root.join(relative), true)
@@ -174,18 +179,8 @@ pub(super) fn open_regular_file_limited(
     max_bytes: u64,
     limit_error: &str,
 ) -> Result<fs::File, String> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(target).map_err(|error| error.to_string())?;
-    let metadata = file.metadata().map_err(|error| error.to_string())?;
-    if !metadata.is_file() {
-        return Err("Workspace path must be a regular file".into());
-    }
+    let (file, metadata) =
+        pi_n_host::paths::open_regular_no_follow(target).map_err(|error| error.to_string())?;
     if metadata.len() > max_bytes {
         return Err(limit_error.into());
     }
@@ -237,22 +232,8 @@ fn external_preview_target(path: &Path) -> ApiResult<(String, PathBuf)> {
 
 #[cfg(windows)]
 fn preview_case_insensitive_relative(path: &Path, root: &Path) -> Option<PathBuf> {
-    // Compare components lexically so an external directory link below a root
-    // stays in the child path (and is rejected by real_child_path) rather than
-    // being resolved away. Windows drive/file-system paths fold ASCII case.
-    let path = crate::native::host_path(path);
-    let root = crate::native::host_path(root);
-    let path_parts: Vec<_> = path.components().collect();
-    let root_parts: Vec<_> = root.components().collect();
-    if root_parts.is_empty() || path_parts.len() < root_parts.len() {
-        return None;
-    }
-    let matches = root_parts.iter().zip(path_parts.iter()).all(|(left, right)| {
-        left.as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
-    });
-    matches.then(|| path_parts[root_parts.len()..].iter().collect())
+    let prefix = crate::path_safety::windows_root_prefix(root, path)?;
+    path.strip_prefix(prefix).ok().map(Path::to_path_buf)
 }
 
 fn preview_relative_path(path: &Path, root: &Path) -> Option<PathBuf> {
@@ -293,7 +274,16 @@ fn preview_target(roots: &[PathBuf], raw: &str) -> ApiResult<(String, PathBuf)> 
         // Keep execution precedence for absolute references inside the Run.
         let relative = roots
             .iter()
-            .filter_map(|root| preview_relative_path(&path, root))
+            .filter_map(|root| {
+                let relative = preview_relative_path(&path, root)?;
+                #[cfg(windows)]
+                if !path.starts_with(root) {
+                    // A lexical case alias must identify this live root before
+                    // it can select a different execution's relative file.
+                    return crate::path_safety::windows_root_relative(root, &path).map(Path::to_path_buf);
+                }
+                Some(relative)
+            })
             .min_by_key(|rel| rel.as_os_str().len());
         let Some(relative) = relative else {
             return external_preview_target(&path);

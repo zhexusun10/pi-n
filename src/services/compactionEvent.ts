@@ -1,5 +1,8 @@
+import { TRANSCRIPT } from "../../engine/contracts/execution.generated";
 import type { CompactionItemInfo, TranscriptItem } from "../types";
 import { extractCompactionUsage } from "./transcriptNotices";
+
+const RecordType = TRANSCRIPT.records;
 
 function normalizeReason(value: unknown): CompactionItemInfo["reason"] {
   return value === "manual" || value === "threshold" || value === "overflow" ? value : undefined;
@@ -154,7 +157,7 @@ function resolveCompactionFiles(
 export function extractCompactionInfo(event: any): CompactionItemInfo | null {
   if (!event || typeof event !== "object") return null;
 
-  if (event.type === "compaction_end") {
+  if (event.type === RecordType.Compacted) {
     if (event.aborted === true) return null;
     const result = event.result;
     if (!result || typeof result !== "object") return null;
@@ -179,7 +182,7 @@ export function extractCompactionInfo(event: any): CompactionItemInfo | null {
     };
   }
 
-  if (event.type === "compaction") {
+  if (event.type === RecordType.Compaction) {
     const stripped = stripCompactionFileSections(typeof event.summary === "string" ? event.summary : "");
     const summary = stripped.summary;
     const tokensBefore = normalizeTokenCount(event.tokensBefore);

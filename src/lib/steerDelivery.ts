@@ -6,8 +6,8 @@ import { inactiveConversationExecutions } from "./runPhase";
 export { isExecutionSteer, requestKey };
 
 /** A new turn cannot also be a receipt, log cursor or occurrence of the old one. */
-const deliveryFields = ["plannerSteerId", "plannerAttemptId", "plannerSteerStatus", "plannerSteerError", "steerRequestId", "steerOrdinal",
-  "inlineSteerOrdinal", "executionId", "userTurnOffset", "piMessageTimestamp", "plannerSource", "delivery", "pendingExecution"] as const;
+const deliveryFields = ["plannerSteerId", "plannerAttemptId", "plannerSteerStatus", "plannerSteerError", "steerRequestId",
+  "executionId", "userTurnOffset", "piMessageTimestamp", "plannerSource", "delivery", "pendingExecution"] as const;
 
 export function withoutSteerIdentity(message: ChatMessage): ChatMessage {
   if (!deliveryFields.some(key => key in message)) return message;
@@ -45,16 +45,7 @@ export function sameImages(first: ChatMessage["images"], second: ChatMessage["im
     image.data === second[i].data && image.mimeType === second[i].mimeType);
 }
 
-/** Legacy anonymous copies included a synthetic [@node] prefix. For matching only;
- * never transform displayed text, edit payloads or identified messages with this. */
-export function nodeInstructionText(text: string): string {
-  return text.replace(/^\[@[^\]]+\]\s*/, "").trim();
-}
-
-/** Legacy inline positions count attachment and text turns together. */
 export function inlineSteerKey(message: ChatMessage): string | null {
-  if (!isExecutionSteer(message)) return null;
-  if (message.steerRequestId) return requestKey(message.executionId, message.steerRequestId);
-  if (message.inlineSteerOrdinal === undefined) return null;
-  return `${message.executionId}\u0000${nodeInstructionText(message.text)}\u0000${message.inlineSteerOrdinal}`;
+  return isExecutionSteer(message) && message.steerRequestId
+    ? requestKey(message.executionId, message.steerRequestId) : null;
 }

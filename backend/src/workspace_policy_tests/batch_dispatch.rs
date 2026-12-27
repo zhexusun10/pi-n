@@ -2,21 +2,21 @@ use super::*;
 
 #[cfg(feature = "fixture")]
 #[test]
-fn reclaimed_git_shadow_follows_revised_batch_size() {
+fn reclaimed_git_shadow_follows_explicit_placement_not_width() {
     let (_temp, source, mut runtime, delivered) = publish_single_node();
     runtime.cleanup_worktrees().unwrap();
     runtime.reclaim_shadow(&source).unwrap();
     let shadow = workspace::shadow_repo_dir(&source).unwrap();
     let config = runtime.state.config.as_mut().unwrap();
     config.max_parallel = 4;
-    config.isolate_parallel_nodes = true;
+    config.isolated_workspaces_enabled = true;
 
-    for count in [3, 4] {
+    for (count, private) in [(4, false), (3, true)] {
         let mut graph = runtime.state.graph.clone();
         for index in 0..count {
             let id = format!("next-{count}-{index}");
             graph.nodes.push(Node {
-                isolated_workspace: None,
+                isolated_workspace: Some(private),
                 id: id.clone(),
                 task: id.clone(),
             });
@@ -30,8 +30,8 @@ fn reclaimed_git_shadow_follows_revised_batch_size() {
         assert!(!shadow.exists());
         let mut jobs = runtime.jobs().unwrap();
         assert_eq!(jobs.len(), count);
-        assert!(!shadow.exists());
-        if count == 3 {
+        assert_eq!(shadow.exists(), private);
+        if !private {
             for job in jobs {
                 assert_eq!(Path::new(&job.execution.worktree), source);
                 finish_shared(&mut runtime, &job, "done");
@@ -52,7 +52,7 @@ fn reclaimed_git_shadow_follows_revised_batch_size() {
             let user_head = workspace::project_git(&source, &["rev-parse", "HEAD"]).unwrap();
             let mut bases = BTreeSet::new();
             for job in &mut jobs {
-                assert!(job.materialize_source);
+                assert!(!job.expected_source_head.is_empty());
                 assert!(!job.parent_heads.contains(&delivered));
                 prepare_private(&mut runtime, job);
                 bases.insert(job.expected_source_head.clone());
@@ -99,7 +99,7 @@ fn capped_dispatch_prefers_longer_remaining_chains_across_ready_layers() {
         &[("wide", "leaf1"), ("wide", "leaf2"), ("chain", "middle"), ("middle", "end")],
     );
     plan.edges.push(Edge { from: "end".into(), to: "chain".into(), feedback: true });
-    let (_temp, _source, mut runtime) = adaptive(false, plan, true, 2);
+    let (_temp, _source, mut runtime) = adaptive(false, plan, false, 2);
     let first = runtime.jobs().unwrap();
     assert_eq!(first.len(), 2);
     assert_eq!(first[0].execution.node, "chain");
@@ -116,10 +116,10 @@ fn capped_dispatch_prefers_longer_remaining_chains_across_ready_layers() {
 
 #[cfg(feature = "fixture")]
 #[test]
-fn capped_dispatch_prioritizes_long_private_roots_and_preserves_reserved_peers() {
+fn capped_dispatch_prioritizes_the_longest_ready_private_path() {
     let (_temp, _source, mut runtime) = adaptive(
         false,
-        graph(
+        private_graph(
             &["a", "b", "c", "d", "chain", "middle", "end"],
             &[("chain", "middle"), ("middle", "end")],
         ),
@@ -133,7 +133,7 @@ fn capped_dispatch_prioritizes_long_private_roots_and_preserves_reserved_peers()
     finish_private(&mut runtime, &first[0], "chain.txt", "done");
     let next = runtime.jobs().unwrap();
     assert_eq!(next.len(), 1);
-    assert_eq!(next[0].execution.node, "d", "a reserved peer gets the next slot");
+    assert_eq!(next[0].execution.node, "middle", "a topology layer does not reserve slots");
 }
 
 #[test]
@@ -172,7 +172,9 @@ fn capped_dispatch_prioritizes_waiting_peers_without_blocking_ready_descendants(
 #[test]
 fn disabled_isolation_and_worker_limit_apply_to_every_batch_including_revisions() {
     for (isolate, limit, expected) in [(false, 0, 4), (true, 3, 3), (true, 2, 2), (true, 1, 1)] {
-        let (_temp, source, mut runtime) = adaptive(false, graph(&["root"], &[]), isolate, limit);
+        let mut plan = graph(&["root"], &[]);
+        plan.nodes[0].isolated_workspace = Some(false);
+        let (_temp, source, mut runtime) = adaptive(false, plan, isolate, limit);
         let root = runtime.jobs().unwrap().remove(0);
         finish_shared(&mut runtime, &root, "done");
         runtime.jobs().unwrap();
@@ -199,18 +201,22 @@ fn disabled_isolation_and_worker_limit_apply_to_every_batch_including_revisions(
 }
 
 #[test]
-fn strict_workspace_isolation_requires_graph_mode_and_parent_toggle() {
-    for (route, isolate) in [("serial", true), ("graph", false)] {
-        let (_temp, source, mut runtime) = setup(true, single());
-        let mut config = runtime.state.config.clone().unwrap();
-        config.isolate_parallel_nodes = isolate;
-        config.strict_workspace_isolation = true;
-        runtime.create(single(), config).unwrap();
+fn private_workspaces_require_graph_mode_and_opt_in() {
+    for (route, enabled, choice) in [
+        ("serial", true, Some(true)),
+        ("graph", false, Some(true)),
+        ("graph", true, None),
+    ] {
+        let mut plan = single();
+        plan.nodes[0].isolated_workspace = choice;
+        let (_temp, source, mut runtime, mut config) = runtime_fixture(true, &plan);
+        config.isolated_workspaces_enabled = enabled;
+        runtime.create(plan, config).unwrap();
         runtime.set_route(route).unwrap();
         runtime.approve().unwrap();
         let job = runtime.jobs().unwrap().remove(0);
         assert_eq!(Path::new(&job.execution.worktree), source);
-        assert!(runtime.state.private_batch.is_empty());
+        assert!(runtime.state.batch_handoff.is_none());
     }
 }
 
@@ -218,9 +224,7 @@ fn strict_workspace_isolation_requires_graph_mode_and_parent_toggle() {
 #[test]
 fn batches_switch_shared_private_shared_private_and_deliver_before_dependents_run() {
     for git in [false, true] {
-        let (_temp, source, mut runtime) = adaptive(
-            git,
-            graph(
+        let mut plan = graph(
                 &["root", "a", "b", "c", "d", "join", "x", "y", "z", "w"],
                 &[
                     ("root", "a"),
@@ -236,10 +240,11 @@ fn batches_switch_shared_private_shared_private_and_deliver_before_dependents_ru
                     ("join", "z"),
                     ("join", "w"),
                 ],
-            ),
-            true,
-            0,
         );
+        for node in &mut plan.nodes {
+            node.isolated_workspace = Some(!matches!(node.id.as_str(), "root" | "join"));
+        }
+        let (_temp, source, mut runtime) = adaptive(git, plan, true, 0);
         let root = runtime.jobs().unwrap().remove(0);
         fs::write(source.join("root.txt"), "shared root").unwrap();
         finish_shared(&mut runtime, &root, "done");
@@ -336,14 +341,14 @@ fn batches_switch_shared_private_shared_private_and_deliver_before_dependents_ru
 }
 
 #[test]
-fn legacy_batch_paused_followups_do_not_reopen_reviewer_dependencies() {
+fn shared_paused_followups_do_not_reopen_reviewer_dependencies() {
     let mut plan = graph(&["owner", "review"], &[("owner", "review")]);
     plan.edges.push(Edge {
         from: "review".into(),
         to: "owner".into(),
         feedback: true,
     });
-    let (_temp, _source, mut rt) = adaptive(false, plan, true, 2);
+    let (_temp, _source, mut rt) = adaptive(false, plan, false, 2);
     for output in ["", "<ACCEPT>"] {
         let job = rt.jobs().unwrap().remove(0);
         finish_shared(&mut rt, &job, output);
@@ -368,9 +373,11 @@ fn legacy_batch_paused_followups_do_not_reopen_reviewer_dependencies() {
 }
 
 #[test]
-fn queued_and_recovered_source_followups_cannot_override_a_new_private_batch() {
+fn queued_and_recovered_source_followups_obey_explicit_placement() {
     for failed in [false, true] {
-        let (_temp, source, mut runtime) = adaptive(false, graph(&["owner"], &[]), true, 0);
+        let mut initial = graph(&["owner"], &[]);
+        initial.nodes[0].isolated_workspace = Some(false);
+        let (_temp, source, mut runtime) = adaptive(false, initial, true, 0);
         let first = runtime.jobs().unwrap().remove(0);
         finish_shared(&mut runtime, &first, "done");
         runtime.jobs().unwrap();
@@ -386,7 +393,7 @@ fn queued_and_recovered_source_followups_cannot_override_a_new_private_batch() {
         }
         runtime
             .revise_graph(
-                graph(&["owner", "a", "b", "c"], &[]),
+                private_graph(&["owner", "a", "b", "c"], &[]),
                 PlanningSummary::default(),
             )
             .unwrap();
@@ -413,15 +420,12 @@ fn queued_and_recovered_source_followups_cannot_override_a_new_private_batch() {
 #[cfg(not(feature = "fixture"))]
 #[test]
 fn approval_is_filesystem_only_and_native_admission_waits_for_a_private_batch() {
-    let (_temp, _source, mut runtime) = adaptive(
-        true,
-        graph(
-            &["root", "a", "b", "c", "d"],
-            &[("root", "a"), ("root", "b"), ("root", "c"), ("root", "d")],
-        ),
-        true,
-        0,
+    let mut plan = private_graph(
+        &["root", "a", "b", "c", "d"],
+        &[("root", "a"), ("root", "b"), ("root", "c"), ("root", "d")],
     );
+    plan.nodes[0].isolated_workspace = Some(false);
+    let (_temp, _source, mut runtime) = adaptive(true, plan, true, 0);
     assert!(runtime.state.environment_baseline.is_none());
     assert!(runtime.state.config.as_ref().unwrap().environment.is_none());
     let root = runtime.jobs().unwrap().remove(0);
@@ -465,91 +469,4 @@ fn restored_private_selection_initializes_native_inputs_before_dispatch() {
         .find(|event| matches!(event.kind, EventKind::Started { .. }))
         .unwrap();
     assert!(initialized.sequence < started.sequence);
-}
-
-#[test]
-fn failed_planner_workspace_is_not_recycled_by_idle_slot_allocation() {
-    let (_temp, source, mut runtime) = adaptive(
-        true,
-        graph(
-            &["a", "b", "c", "d", "e", "f", "g", "h"],
-            &[
-                ("a", "e"),
-                ("b", "f"),
-                ("c", "g"),
-                ("d", "h"),
-            ],
-        ),
-        true,
-        4,
-    );
-    let batch1 = runtime.jobs().unwrap();
-    assert_eq!(batch1.len(), 4);
-    let retained_slot = batch1[0].execution.worktree.clone();
-    let retained_exec_id = batch1[0].execution.id.clone();
-    for job in &batch1 {
-        fs::create_dir_all(&job.execution.worktree).unwrap();
-        let head = format!("head-{}", job.execution.node);
-        runtime
-            .emit(EventKind::Finished {
-                execution_id: job.execution.id.clone(),
-                head,
-                output: String::new(),
-                output_bytes: 0,
-                metrics: None,
-            })
-            .unwrap();
-    }
-    // Simulate a failed Planner turn pinned to batch1[0]'s private slot.
-    runtime
-        .emit(EventKind::PlannerWorkspaceSelected {
-            planning: PlanningSummary {
-                planning_id: "plan-failed".into(),
-                status: Some("failed".into()),
-                error: Some("network error".into()),
-                worktree: Some(retained_slot.clone()),
-                workspace_execution_id: Some(retained_exec_id),
-                ..Default::default()
-            },
-        })
-        .unwrap();
-    // Batch 1 publishes; its completed heads are now delivered so slots become
-    // eligible for idle recycling, except the slot retained by the failed Planner.
-    runtime
-        .emit_outputs(vec![
-            EventKind::BatchHandoffRequested {
-                recovery_execution_ids: vec![],
-                consumers: None,
-            },
-            EventKind::PublicationStarted {
-                repository: source.to_string_lossy().into(),
-                heads: vec![
-                    "head-a".into(),
-                    "head-b".into(),
-                    "head-c".into(),
-                    "head-d".into(),
-                ],
-            },
-        ])
-        .unwrap();
-    runtime
-        .emit(EventKind::PublicationCompleted {
-            head: "pub-1".into(),
-        })
-        .unwrap();
-    let batch2 = runtime.jobs().unwrap();
-    assert_eq!(batch2.len(), 4);
-    assert!(
-        batch2.iter().all(|job| {
-            !crate::path_identity::same_path(
-                Path::new(&job.execution.worktree),
-                Path::new(&retained_slot),
-            )
-        }),
-        "failed Planner slot {retained_slot} must not be recycled by Batch 2: {:?}",
-        batch2
-            .iter()
-            .map(|job| &job.execution.worktree)
-            .collect::<Vec<_>>()
-    );
 }

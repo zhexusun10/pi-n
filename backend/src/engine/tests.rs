@@ -82,7 +82,11 @@ fn cold_and_resumed_hosts_drop_parent_state_before_binding_a_task() {
         .env("PI_N_CONTINUE_INTERRUPTED", "true")
         .env("PI_N_AGENT_KIND", "serial");
     bind_session_environment(&mut command, &[]);
-    assert!(command.get_envs().all(|(_, value)| value.is_none()));
+    assert!(command.get_envs().all(|(key, value)| if key == "PI_N_EXECUTION_CONTRACT" {
+        value.and_then(|v| v.to_str()) == Some(crate::execution_contract::binding())
+    } else {
+        value.is_none()
+    }));
     bind_session_environment(
         &mut command,
         &[
@@ -98,30 +102,27 @@ fn cold_and_resumed_hosts_drop_parent_state_before_binding_a_task() {
         .collect();
     assert_eq!(
         active,
-        HashMap::from([("PI_N_ACTIVE_RUN_ID", "current"), ("PI_N_AGENT_KIND", "node")])
+        HashMap::from([("PI_N_ACTIVE_RUN_ID", "current"), ("PI_N_AGENT_KIND", "node"),
+            ("PI_N_EXECUTION_CONTRACT", crate::execution_contract::binding())])
     );
 }
 
 #[test]
 fn compile_tool_args_only_apply_role_restrictions() {
     for requested in [None, Some("+codemode")] {
-        assert!(PiRole::Planner.tool_args(true, requested).is_empty());
+        assert!(PiRole::Planner.tool_args(requested).is_empty());
         assert_eq!(
-            PiRole::Planner.tool_args(false, requested),
-            ["--exclude-tools", "write,edit"]
-        );
-        assert_eq!(
-            PiRole::Merger.tool_args(false, requested),
+            PiRole::Merger.tool_args(requested),
             ["--tools", "read,write,bash,edit"]
         );
     }
-    assert!(PiRole::NodeAgent.tool_args(false, None).is_empty());
+    assert!(PiRole::NodeAgent.tool_args(None).is_empty());
     assert_eq!(
-        PiRole::NodeAgent.tool_args(false, Some("+codemode")),
+        PiRole::NodeAgent.tool_args(Some("+codemode")),
         ["--tools", "+codemode"]
     );
     for role in [PiRole::Planner, PiRole::NodeAgent, PiRole::Merger] {
-        assert_eq!(role.tool_args(true, Some("")), ["--no-tools"]);
+        assert_eq!(role.tool_args(Some("")), ["--no-tools"]);
     }
 }
 
@@ -163,7 +164,7 @@ fn node_settings_reach_the_agent_without_modifying_the_user_message() {
     fs::write(&script, r#"import json, os, sys
 assert 'PI_N_NODE_NAME' not in os.environ, 'node identity must not reach the agent process'
 text = sys.stdin.read()
-print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[{'type':'text','text':json.dumps({'task':text,'feedback':os.environ.get('PI_N_FEEDBACK_SOURCE'),'isolation':os.environ.get('PI_N_ISOLATE_PARALLEL_NODES')})}]}}), flush=True)
+print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[{'type':'text','text':json.dumps({'task':text,'feedback':os.environ.get('PI_N_FEEDBACK_SOURCE'),'isolation':os.environ.get('PI_N_ISOLATED_WORKSPACES_ENABLED')})}]}}), flush=True)
 "#).unwrap();
     let mut config = Config {
         feedback_enabled: false,
@@ -174,10 +175,8 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[
         repository: temp.path().to_string_lossy().into(),
         model: "mock/model".into(),
         thinking_level: "medium".into(),
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         max_parallel: 1,
         max_feedback: 3,
         auto_approve: false,
@@ -205,16 +204,15 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[
     };
     let task = "/inspect the result";
     for (feedback_source, isolate) in [(false, true), (true, false)] {
-        config.isolate_parallel_nodes = isolate;
+        config.isolated_workspaces_enabled = isolate;
         let captured = execute(
             "",
             &config,
             &execution,
-            PiPrompt { text: task, literal_slash: true },
+            ExecutionInput::Text { text: task, literal_slash: true },
             feedback_source,
             AgentKind::Node,
             None,
-            false,
             false,
             None,
             temp.path(),
@@ -360,11 +358,9 @@ fn serial_node_prewarm_reuses_session_and_rejects_modified_history() {
         feedback_enabled: false,
         environment: None,
         repository: repository.to_string_lossy().into(),
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         model: "openai-codex/gpt-6-sol".into(),
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         thinking_level: "high".into(),
         max_parallel: 1,
         max_feedback: 0,
@@ -453,7 +449,7 @@ def emit(**event): print(json.dumps(event), flush=True)
 
 def observe(phase, call='tool'):
     emit(type='extension_ui_request', method='confirm', title='pi-n:tool-file-evidence:v1',
-         id=phase, message=json.dumps({'phase':phase,'id':call,'tool':'bash','args':args}))
+         id=phase, message=json.dumps({'phase':phase,'id':call,**({'tool':'bash','args':args} if phase=='begin' else {})}))
     assert json.loads(sys.stdin.readline()) == {'type':'extension_ui_response','confirmed':True,'id':phase}
 
 prompt = json.loads(sys.stdin.readline())
@@ -590,9 +586,7 @@ sys.stdin.read()
         auto_approve: false,
         role_models: Default::default(),
         post_task_review: false,
-        planner_write_tools: true,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
+        isolated_workspaces_enabled: false,
     };
     let mut output = String::new();
     let result = run_pi(
@@ -747,8 +741,6 @@ fn finish_turn_parks_a_settled_serial_shell() {
     let session_dir = temp.path().join("session");
     let config = Config {
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         repository: temp.path().to_string_lossy().into(),
         model: "mock/model".into(),
         thinking_level: "medium".into(),
@@ -757,7 +749,7 @@ fn finish_turn_parks_a_settled_serial_shell() {
         max_feedback: 0,
         auto_approve: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         environment: None,
     };
     let mut request = PiRequest {
@@ -941,8 +933,6 @@ fn parked_serial_switches_model_and_thinking_in_place_via_rpc() {
 
     let config = Config {
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         repository: temp.path().to_string_lossy().into(),
         model: "openai/gpt-5".into(),
         thinking_level: "medium".into(),
@@ -951,7 +941,7 @@ fn parked_serial_switches_model_and_thinking_in_place_via_rpc() {
         max_feedback: 0,
         auto_approve: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         environment: None,
     };
     fn build_request<'a>(
@@ -1276,8 +1266,6 @@ fn assert_settled_service_handoff(role: PiRole) {
     let session_dir = temp.path().join("planner-session");
     let config = Config {
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         repository: temp.path().to_string_lossy().into(),
         model: "mock/model".into(),
         thinking_level: "medium".into(),
@@ -1286,7 +1274,7 @@ fn assert_settled_service_handoff(role: PiRole) {
         max_feedback: 0,
         auto_approve: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         environment: None,
     };
     let mut environment = vec![("PI_N_ACTIVE_RUN_ID", run_id.clone())];
@@ -1559,8 +1547,6 @@ sys.exit(2) # No message_end/agent_settled: the partial text must still survive.
 "#).unwrap();
     let config = Config {
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         environment: None,
         engine: "pi".into(),
         pi_command: test_python(),
@@ -1573,7 +1559,7 @@ sys.exit(2) # No message_end/agent_settled: the partial text must still survive.
         auto_approve: false,
         role_models: Default::default(),
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
     };
     let mut output = String::new();
     let result = run_pi_with_timeout(
@@ -1629,8 +1615,6 @@ time.sleep(10)
 "#).unwrap();
     let config = Config {
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         environment: None,
         engine: "pi".into(),
         pi_command: test_python(),
@@ -1643,7 +1627,7 @@ time.sleep(10)
         auto_approve: false,
         role_models: Default::default(),
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
     };
     let mut output = String::new();
     let result = run_pi_with_timeout(
@@ -1689,8 +1673,6 @@ sys.stdin.read() # RPC shutdown is requested by closing stdin.
 "#).unwrap();
     let config = Config {
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         environment: None,
         engine: "pi".into(),
         pi_command: test_python(),
@@ -1703,7 +1685,7 @@ sys.stdin.read() # RPC shutdown is requested by closing stdin.
         auto_approve: false,
         role_models: Default::default(),
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
     };
     let mut events = String::new();
     let result = run_pi(
@@ -1742,8 +1724,6 @@ sys.exit(3)  # Windows fail-fast teardown cannot be represented portably; any no
 "#).unwrap();
     let config = Config {
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         environment: None,
         engine: "pi".into(),
         pi_command: test_python(),
@@ -1756,7 +1736,7 @@ sys.exit(3)  # Windows fail-fast teardown cannot be represented portably; any no
         auto_approve: false,
         role_models: Default::default(),
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
     };
     let mut events = String::new();
     let result = run_pi(
@@ -2018,9 +1998,7 @@ sys.stdin.read()
         auto_approve: false,
         role_models: Default::default(),
         post_task_review: false,
-        planner_write_tools: true,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
+        isolated_workspaces_enabled: false,
     };
     let session = temp.path().join("planning-1").join("planner-session");
     let (ready_tx, ready_rx) = mpsc::channel();
@@ -2099,9 +2077,7 @@ sys.stdin.read()
         auto_approve: false,
         role_models: Default::default(),
         post_task_review: false,
-        planner_write_tools: true,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
+        isolated_workspaces_enabled: false,
     };
     // Both the first-attempt layout and manual Graph revisions must keep
     // independent RPC channels. Manual revisions share the parent directory
@@ -2188,10 +2164,8 @@ sys.stdin.read()
 "#).unwrap();
     let config = Config {
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         environment: None,
         engine: "pi".into(),
         pi_command: test_python(),
@@ -2283,10 +2257,8 @@ sys.stdin.read()
 "#).unwrap();
     let config = Config {
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         environment: None,
         engine: "pi".into(),
         pi_command: test_python(),
@@ -2371,11 +2343,9 @@ sys.stdin.read()
         auto_approve: false,
         role_models: Default::default(),
         post_task_review: false,
-        planner_write_tools: true,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
+        isolated_workspaces_enabled: false,
     };
-    let result = run_pi_with_timeout(
+    let result = run_pi_scoped(
         PiRequest {
             role: PiRole::NodeAgent,
             config: &config,
@@ -2392,8 +2362,13 @@ sys.stdin.read()
         },
         |_| {},
         Some(Duration::from_secs(5)),
+        None,
     );
-    assert_eq!(result.unwrap_err(), "no model available");
+    let failure = result.unwrap_err();
+    assert_eq!(failure.as_str(), "no model available");
+    assert!(failure.prompt_rejected);
+    assert!(!failure.input_pending, "the RPC alone cannot authorize a resend");
+    assert!(!provider_failure("no model available").prompt_rejected);
 }
 
 #[cfg(feature = "fixture")]
@@ -2411,14 +2386,12 @@ fn timeout_settles_silent_and_streaming_children() {
             engine: "pi".into(),
             pi_command: "/bin/sh".into(),
             pi_args: vec!["-c".into(), script.into()],
-            isolate_parallel_nodes: true,
-            strict_workspace_isolation: false,
             repository: temp.path().to_string_lossy().into(),
             model: "mock/model".into(),
             role_models: Default::default(),
             thinking_level: "medium".into(),
             post_task_review: false,
-            planner_write_tools: true,
+            isolated_workspaces_enabled: false,
             max_parallel: 1,
             max_feedback: 0,
             auto_approve: false,
@@ -2473,7 +2446,7 @@ fn node_agent_has_no_deadline_even_if_timeout_env_is_set() {
             model: "mock/model".into(),
             thinking_level: "medium".into(),
             max_parallel: 1,
-            max_feedback: 0, isolate_parallel_nodes: true, strict_workspace_isolation: false, auto_approve: false, post_task_review: false, planner_write_tools: true,
+            max_feedback: 0, auto_approve: false, post_task_review: false, isolated_workspaces_enabled: false,
             role_models: Default::default(),
         };
     let result = run_pi(
@@ -2507,9 +2480,7 @@ fn other_roles_ignore_legacy_timeout_environment() {
     let temp = tempfile::tempdir().unwrap();
     let config = Config {
             feedback_enabled: false,
-            post_task_review: false, planner_write_tools: true,
-            isolate_parallel_nodes: true,
-            strict_workspace_isolation: false,
+            post_task_review: false, isolated_workspaces_enabled: false,
             environment: None,
             engine: "pi".into(),
             pi_command: "/bin/sh".into(),
@@ -2558,11 +2529,9 @@ fn planner_budget_is_explicit_and_overridable() {
     let mut config = Config {
         feedback_enabled: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         environment: None,
         repository: "/tmp/fake".into(),
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         model: "mock/model".into(),
         thinking_level: "medium".into(),
         max_parallel: 1,
@@ -2649,16 +2618,11 @@ fn role_models_resolve_independently_and_environment_still_wins() {
     let config: Config = serde_json::from_value(serde_json::json!({
         "repository": "/tmp/fake", "model": "legacy/default", "thinkingLevel": "medium",
         "maxParallel": 2, "roleModels": {
-            "partitioner": {"model": "example/small", "thinkingLevel": "off"},
             "planner": {"model": "example/large", "thinkingLevel": "high"},
             "nodeAgent": {"model": "example/coder", "thinkingLevel": "low"}
         }
     }))
     .unwrap();
-    assert!(
-        !config.role_models.contains_key("partitioner"),
-        "retired partitioner settings must be ignored on load"
-    );
     for (role, model, thinking) in [
         (PiRole::Planner, "example/large", "high"),
         (PiRole::NodeAgent, "example/coder", "low"),
@@ -2712,7 +2676,6 @@ fn role_models_resolve_independently_and_environment_still_wins() {
     ] {
         std::env::set_var("MERGER_MODEL", model);
         std::env::set_var("MERGER_THINKING", thinking);
-        // Saved roles and legacy configurations share the same precedence.
         for base in [&config, &partial] {
             let merger = PiModelConfig::resolve(PiRole::Merger, base);
             assert_eq!(merger.model, expected_model);
@@ -2816,9 +2779,7 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[
         auto_approve: false,
         role_models: Default::default(),
         post_task_review: false,
-        planner_write_tools: true,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
+        isolated_workspaces_enabled: false,
     };
     let initial = run_pi(
         PiRequest {

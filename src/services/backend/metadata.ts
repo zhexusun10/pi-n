@@ -1,27 +1,24 @@
-import { jsonRequest, type ApiRequestOptions } from "../apiClient";
-import type { ApiCommand, COMMAND_POLICIES } from "../apiContract.generated";
+import { sendApiJson, type ApiRequestOptions } from "../apiClient";
+import type { ApiRequest, ApiResult, JsonCommand, MetadataCommand } from "../apiTypes";
 import { ApiRequestError, RunNotFoundError } from "../apiErrors";
 
-// Every operation of a command must be non-mutating with respect to the
-// Run. A policy change in Rust must not silently bypass the history fence.
-type IndependentCommand = {
-  [C in ApiCommand]: typeof COMMAND_POLICIES[C] extends Record<string, { mutatesSnapshot: false }> ? C : never;
-}[ApiCommand];
-type MetadataCommand = Exclude<IndependentCommand,
-  "bootstrap" | "history" | "snapshot" | "snapshot_if_changed" | "get_planning_snapshot">;
-
-export function metadata<T>(command: MetadataCommand, body: Record<string, unknown> = {}, signal?: AbortSignal) {
-  return sendMetadata<T>(command, body, { signal });
+// The registry excludes every command with a Run projection, including
+// operations hidden behind an otherwise independent command.
+export function metadata<C extends MetadataCommand, const B extends ApiRequest<C>>(
+  command: C, body: B, signal?: AbortSignal,
+): Promise<ApiResult<C, B>>;
+export function metadata(command: MetadataCommand, body: Record<string, unknown>, signal?: AbortSignal) {
+  return sendMetadata(command, body, { signal });
 }
 
 /** Only the Run request adapter adds projection and receipt policies. */
-export async function sendMetadata<T>(
-  command: ApiCommand, body: Record<string, unknown>, options: ApiRequestOptions<T>,
-): Promise<T> {
+export async function sendMetadata(
+  command: JsonCommand, body: Record<string, unknown>, options: ApiRequestOptions<unknown>,
+): Promise<unknown> {
   try {
-    return await jsonRequest<T>(command, { ...body, compact: true, detail: "metadata" }, options);
+    return await sendApiJson(command, { ...body, compact: true, detail: "metadata" }, options);
   } catch (error) {
-    if (error instanceof ApiRequestError && error.code === "RUN_NOT_FOUND" && typeof body.runId === "string" && body.runId) {
+    if (error instanceof ApiRequestError && error.code === "RUN_NOT_FOUND" && error.status === 404 && typeof body.runId === "string" && body.runId) {
       throw new RunNotFoundError(body.runId);
     }
     throw error;

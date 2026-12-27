@@ -130,7 +130,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
 
 fn execute(runtime: &mut crate::runtime::Runtime, job: &Job) {
     let mut job = job.clone();
-    attach(runtime, &mut job);
+    assert_admitted_source(runtime, &mut job);
     let job = &job;
     let root = runtime.root.clone();
     let result = perform(
@@ -501,7 +501,8 @@ fn pending_feedback_survives_restart_and_replays_its_exact_output_range() {
     drop(runtime);
     let mut recovered = Runtime::open(&root).unwrap();
     assert!(recovered.state.paused);
-    assert!(!recovered.feedback_enabled(true).unwrap());
+    recovered.apply_graph_settings(&mut settings).unwrap();
+    assert!(!settings.feedback_enabled);
     assert_eq!(recovered.state.pending_feedback.len(), 1);
     assert_eq!(recovered.state.config.as_ref().unwrap().max_feedback, 1);
     recovered.pause(false).unwrap();
@@ -1035,8 +1036,6 @@ fn edit_after_feedback(workspace: Option<bool>, target: &str) {
         }
         (&review.execution, recheck)
     };
-    // A shared owner never moved. Every recheck and the legacy repair
-    // transfer history, even if the reviewer returns to the very same cwd.
     let transferred = target == "review" || workspace.is_none();
     let file = if transferred {
         assert_eq!(writer.session_fork.as_ref().unwrap().id, selected.id);

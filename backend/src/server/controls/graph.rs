@@ -17,13 +17,16 @@ impl RunCommand<'_> {
         mut self,
         original_goal: Option<String>,
         graph: Graph,
-        mut config: Config,
+        config: Config,
         draft: Option<(String, i64)>,
     ) -> ApiResult<Snapshot> {
         crate::runtime::validate_run_settings(&config).map_err(ApiError::invalid)?;
         if let Some((run, seen)) = draft {
             let runtime = self.acquire(Some(&run), idle)?;
-            if runtime.state.approved || !RunDecision::Draft.is_current(&runtime.state, seen) {
+            if !runtime.state.observed(&run, seen) || runtime.state.approved
+                || !RunDecision::Draft.is_current(&runtime.state, seen)
+                || !runtime.state.run_projection().capabilities.edit_graph.allowed
+            {
                 return Err(ApiError::conflict(
                     "Graph changed while editing; reopen the editor and review the current draft",
                 ));
@@ -41,15 +44,16 @@ impl RunCommand<'_> {
         if !runtime.state.events.is_empty() {
             return Err(ApiError::conflict("A new graph requires an unused Run"));
         }
-        config.clear_legacy_workspace_settings();
         self.commit_with(&mut runtime, |runtime, receipt| {
             runtime.create_manual_graph(
                 original_goal.unwrap_or_default(),
                 graph,
                 config,
                 receipt,
-            )?;
-            Ok(())
+            ).map_err(|error| match error {
+                crate::runtime::CreationError::Invalid(message) => ApiError::invalid(message),
+                crate::runtime::CreationError::Commit(message) => ApiError::internal(message),
+            })
         })?;
         Ok(runtime.state.clone())
     }
@@ -75,6 +79,9 @@ impl RunCommand<'_> {
         })?;
         if runtime.source_repository()?.as_ref() != Some(&repository) {
             return Err(ApiError::conflict("Run changed while adding the node"));
+        }
+        if !runtime.state.run_projection().capabilities.add_manual_node.allowed {
+            return Err(ApiError::conflict("This Run cannot accept a manual node"));
         }
         let event = runtime.manual_node_event(request)?;
         self.commit(&mut runtime, vec![event])?;

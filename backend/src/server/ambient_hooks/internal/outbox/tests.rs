@@ -8,16 +8,22 @@ fn forward(store: &Store, db: &Connection, limit: usize) -> Result<bool, String>
     super::forward(store, db, limit, |_| true)
 }
 
+fn inspect_subscription(repository: &str) -> String {
+    let definition = test_definition(json!({
+        "name":"inspect","on":"pi:conversation.turn.ended","handler":"scripts/log.cjs"
+    }));
+    json!({"repository":repository,"definition":definition}).to_string()
+}
+
 fn setup(root: &Path) -> (Store, Connection, Arc<changes::Inbox>) {
     let mut store = Store::open(&root.join("events.sqlite")).unwrap();
     store.producer = Some(Box::new(Turns(root.into())));
     let db = initialize_database(root).unwrap();
     let inbox = changes::Inbox::register(root);
     for id in ["a", "b"] {
-        let encoded = json!({"repository":"project", "definition":{
-            "name":id, "wakeEvent":EVENT, "source":{"type":"internal"}, "dynamicPrompt":"Review"
-        }})
-        .to_string();
+        let encoded = json!({"repository":"project","definition":test_definition(json!({
+            "name":id,"on":"pi:conversation.turn.ended","prompt":"Review"
+        }))}).to_string();
         db.execute("INSERT INTO file_hooks VALUES(?1,?2)", params![id, encoded])
             .unwrap();
         changes::subscription(root, id, Some(("project", &encoded, false)));
@@ -45,7 +51,7 @@ fn completed(store: &Store, root: &Path, id: &str) -> Snapshot {
         ..Default::default()
     };
     store.append(&mut state, created(vec![])).unwrap();
-    seal(store, root, &state, false).unwrap();
+    seal(store, root, &state).unwrap();
     state
 }
 
@@ -129,7 +135,7 @@ fn ambient_outbox_rolls_back_with_mixed_batch_and_recovers_before_settlement() {
     assert_eq!(store.deliveries(TURN, 1).unwrap().len(), 1);
     db.execute_batch("DROP TRIGGER reject_pending").unwrap();
     forward(&store, &db, 32).unwrap();
-    assert_eq!(pending(&db), [("turn:run:1".into(), "b".into())]);
+    assert_eq!(pending(&db), [("pi:turn:run:1".into(), "b".into())]);
     let path: String = db
         .query_row("SELECT path FROM internal_pending", [], |r| r.get(0))
         .unwrap();
@@ -150,20 +156,23 @@ fn ambient_outbox_ack_retry_does_not_requeue_or_consume_the_next_input() {
     dispatch("run", vec!["a".into()], || {
         store.append(&mut state, created(vec![])).unwrap()
     });
-    seal(&store, root, &state, false).unwrap();
+    seal(&store, root, &state).unwrap();
     dispatch("run", vec!["b".into()], || {
         store
             .append(
                 &mut state,
                 EventKind::PlannerTurnAborted {
-                    planning: Default::default(),
+                    planning: PlanningSummary {
+                        planning_id: "stopped".into(), status: Some("failed".into()),
+                        stopped_by_user: true, ..Default::default()
+                    },
                 },
             )
             .unwrap();
     });
-    seal(&store, root, &state, true).unwrap();
+    seal(&store, root, &state).unwrap();
     store.append(&mut state, EventKind::Settled).unwrap();
-    seal(&store, root, &state, false).unwrap();
+    seal(&store, root, &state).unwrap();
     let source = Connection::open(root.join("events.sqlite")).unwrap();
     source
         .execute_batch(
@@ -172,7 +181,7 @@ fn ambient_outbox_ack_retry_does_not_requeue_or_consume_the_next_input() {
         )
         .unwrap();
     assert!(forward(&store, &db, 32).unwrap_err().contains("ack failed"));
-    assert_eq!(pending(&db), [("turn:run:1".into(), "b".into())]);
+    assert_eq!(pending(&db), [("pi:turn:run:1".into(), "b".into())]);
     // Even if the first delivery has already drained, its receiver cursor survives.
     db.execute("DELETE FROM internal_pending", []).unwrap();
     source
@@ -185,12 +194,12 @@ fn ambient_outbox_ack_retry_does_not_requeue_or_consume_the_next_input() {
     assert_eq!(
         pending(&db),
         [
-            ("turn:run:2".into(), "a".into()),
-            ("turn:run:3".into(), "a".into()),
-            ("turn:run:3".into(), "b".into()),
+            ("pi:turn:run:2".into(), "a".into()),
+            ("pi:turn:run:3".into(), "a".into()),
+            ("pi:turn:run:3".into(), "b".into()),
         ]
     );
-    let status: String = db.query_row("SELECT json_extract(body,'$.payload.status') FROM internal_pending WHERE event='turn:run:2'", [], |r| r.get(0)).unwrap();
+    let status: String = db.query_row("SELECT json_extract(body,'$.payload.status') FROM internal_pending WHERE event='pi:turn:run:2'", [], |r| r.get(0)).unwrap();
     assert_eq!(status, "stopped");
 }
 
@@ -211,9 +220,7 @@ fn ambient_outbox_service_waits_for_teardown_and_freezes_the_log_before_retry() 
         extension: root.join("unused"),
     });
     register_primary(&service).unwrap();
-    let encoded = json!({"repository":"project", "definition":{
-        "name":"inspect", "wakeEvent":EVENT, "source":{"type":"internal"}, "triggerScript":"scripts/log.cjs"
-    }}).to_string();
+    let encoded = inspect_subscription("project");
     for id in ["inspect", "removed"] {
         changes::subscription(&root, id, Some(("project", &encoded, true)));
     }
@@ -242,7 +249,7 @@ fn ambient_outbox_service_waits_for_teardown_and_freezes_the_log_before_retry() 
     settle();
     db.execute_batch("ROLLBACK").unwrap();
     super::forward(&store, &db, 32, |id| id != "removed").unwrap();
-    assert_eq!(pending(&db), [(format!("turn:{run}:1"), "inspect".into())]);
+    assert_eq!(pending(&db), [(format!("pi:turn:{run}:1"), "inspect".into())]);
     let path: String = db
         .query_row("SELECT path FROM internal_pending", [], |r| r.get(0))
         .unwrap();
@@ -277,7 +284,7 @@ fn ambient_outbox_approval_is_not_a_turn_and_deleted_runs_never_replay() {
     assert!(store.deliveries(TURN, 1).unwrap().is_empty());
     assert_eq!(store.unsealed(CAUSE).unwrap().len(), 1);
     store.append(&mut state, EventKind::Settled).unwrap();
-    seal(&store, root, &state, false).unwrap();
+    seal(&store, root, &state).unwrap();
     assert_eq!(store.deliveries(TURN, 1).unwrap().len(), 1);
     store.delete_run("run").unwrap();
     forward(&store, &db, 32).unwrap();

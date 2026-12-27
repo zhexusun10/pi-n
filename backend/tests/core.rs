@@ -48,16 +48,17 @@ fn config() -> Config {
         max_feedback: 3,
         auto_approve: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         feedback_enabled: true,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         role_models: Default::default(),
     }
 }
 
-// Legacy private workspaces; adaptive coverage is in workspace_policy_tests.rs.
-fn create_private(runtime: &mut Runtime, graph: Graph, config: Config) {
+fn create_private(runtime: &mut Runtime, mut graph: Graph, mut config: Config) {
+    config.isolated_workspaces_enabled = true;
+    for node in &mut graph.nodes {
+        node.isolated_workspace = Some(true);
+    }
     // Enable fixture rechecks without production continuation prompts.
     fs::create_dir_all(runtime.root.join("prompts")).unwrap();
     for name in ["feedback-returned.md", "feedback-updated.md"] {
@@ -1193,7 +1194,7 @@ fn steer_does_not_invalidate_and_unrelated_running_node_does_not_block_follow_up
             execution_id: spec.execution.id.clone(),
             node: "spec".into(),
             instruction: "clarify".into(),
-            request_id: None,
+            request_id: "clarify".into(),
             images: None,
         })
         .unwrap();
@@ -1230,7 +1231,7 @@ fn steer_does_not_invalidate_and_unrelated_running_node_does_not_block_follow_up
 }
 
 #[test]
-fn steer_attachments_survive_replay_and_legacy_events_remain_readable() {
+fn steer_attachments_survive_replay_and_request_identity_is_required() {
     let temp = TempDir::new().unwrap();
     let mut runtime = runtime(temp.path());
     let instruction = "<file name=\"notes.txt\">\nunique token\n</file>\nclarify";
@@ -1246,7 +1247,7 @@ fn steer_attachments_survive_replay_and_legacy_events_remain_readable() {
             execution_id: "execution".into(),
             node: "spec".into(),
             instruction: instruction.into(),
-            request_id: Some("d665367c-b8f2-4e58-8b0a-b5643069a8bf".into()),
+            request_id: "d665367c-b8f2-4e58-8b0a-b5643069a8bf".into(),
             images: Some(vec![image.clone()]),
         })
         .unwrap();
@@ -1255,18 +1256,12 @@ fn steer_attachments_survive_replay_and_legacy_events_remain_readable() {
     assert_eq!(event["instruction"], instruction);
     assert_eq!(event["request_id"], "d665367c-b8f2-4e58-8b0a-b5643069a8bf");
     assert_eq!(event["images"][0], serde_json::to_value(image).unwrap());
-    let legacy: EventKind = serde_json::from_value(serde_json::json!({
+    let mut missing = serde_json::json!({
         "type": "steered", "execution_id": "old", "node": "spec", "instruction": "old turn"
-    }))
-    .unwrap();
-    assert!(matches!(
-        legacy,
-        EventKind::Steered {
-            images: None,
-            request_id: None,
-            ..
-        }
-    ));
+    });
+    assert!(serde_json::from_value::<EventKind>(missing.clone()).is_err());
+    missing["request_id"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<EventKind>(missing).is_err());
 }
 
 #[test]
@@ -1555,14 +1550,6 @@ fn human_resolved_workspace_is_imported_before_fresh_execution() {
         },
         config(),
     );
-    runtime
-        .emit(EventKind::WorkspaceIsolationSelected { isolated: true })
-        .unwrap();
-    runtime
-        .emit(EventKind::PrivateBatchSelected {
-            nodes: vec!["worker".into()],
-        })
-        .unwrap();
     runtime.approve().unwrap();
     let job = runtime.jobs().unwrap().remove(0);
     let repository = pi_n::fixture::repository(&root).unwrap();

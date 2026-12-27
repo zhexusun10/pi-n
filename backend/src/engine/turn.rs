@@ -172,8 +172,6 @@ pub(super) fn run_turn(
                 }
                 if let Some(current) = event.as_ref() {
                     if current["type"] == "pi_n_bash_jobs" {
-                        // A worker must never acquire a background lease, even
-                        // if an older session or extension emits a stale frame.
                         if allow_background {
                             if let Some((id, tool)) = background.update(current) {
                                 if let Some(bridge) = file_evidence.as_mut() {
@@ -281,11 +279,12 @@ pub(super) fn run_turn(
                             if event["id"].as_str() == Some(initial_rpc_id)
                                 && event["success"] == false
                             {
-                                agent_error = Some(provider_failure(
-                                    event["error"]
-                                        .as_str()
-                                        .unwrap_or("Pi rejected the initial prompt"),
-                                ));
+                                let message = event["error"].as_str().unwrap_or("Pi rejected the initial prompt");
+                                agent_error = Some(if event["command"] == "prompt" {
+                                    ExecutionFailure::rejected_prompt(clean_model_error(message))
+                                } else {
+                                    provider_failure(message)
+                                });
                                 turn.settle();
                             }
                             if let (Some(id), Some(pending)) =
@@ -293,7 +292,9 @@ pub(super) fn run_turn(
                             {
                                 if let Ok(mut pending) = pending.lock() {
                                     if let Some(reply) = pending.remove(id) {
-                                        let result = if event["success"] == true {
+                                        let result = if reply.queue_command.is_some_and(|expected| event["command"] != expected) {
+                                            Err("Mismatched Pi queue response".into())
+                                        } else if event["success"] == true {
                                             Ok(event["data"].clone())
                                         } else {
                                             Err(event["error"]
@@ -402,33 +403,8 @@ pub(super) fn run_turn(
                         _ => {}
                     }
                 }
-                // Runtime decisions above see the original Pi event. Only the
-                // outbound display log is projected; Pi's session/tool context
-                // is untouched and old persisted byte ranges are not rewritten.
                 if let Some(event) = event.as_mut() {
-                    if let Some(object) = event.as_object_mut() {
-                        object.remove(crate::file_changes::operations::FIELD);
-                        object.remove(crate::file_changes::operations::INCOMPLETE);
-                    }
-                    // Pi's model still gets its launch receipt and steering message.
-                    // The display and file history settle only once, after the job
-                    // has closed its pipes (including an intentional /bg stop).
-                    let terminal = event["type"] == "pi_n_bash_result";
-                    if (terminal || allow_background) && !background.project(event) {
-                        continue;
-                    }
-                    if terminal && event["toolName"] == "bash" {
-                        if let (Some(bridge), Some(id)) =
-                            (file_evidence.as_mut(), event["toolCallId"].as_str())
-                        {
-                            bridge.finish_background(id);
-                        }
-                    }
-                    if let Some(bridge) = file_evidence.as_mut() {
-                        bridge.insert_result(event);
-                    }
-                    feedback_input::project_event(event);
-                    if !tool_output.project(event) {
+                    if !pi_adapter::project(event, &mut background, &mut tool_output, file_evidence.as_mut()) {
                         continue;
                     }
                     if let Some(clock) = &mut timing {
@@ -482,7 +458,11 @@ pub(super) fn run_turn(
             "type":"tool_execution_end", "toolName":tool, "toolCallId":id,
             "isError":true, "piNReceivedAt":crate::model::now(),
             "result":{"details":{"backgroundStatus":"stopped"},
-                "content":[{"type":"text","text":"Background job interrupted before reporting its result."}]}
+                "content":[{"type":"text","text":if tool == "codemode" {
+                    "Background script aborted"
+                } else {
+                    "Background command aborted"
+                }}]}
         });
         if let Some(bridge) = file_evidence.as_mut().filter(|_| tool == "bash") {
             bridge.finish_background(id);
@@ -624,7 +604,7 @@ pub(super) fn finish_turn(
             if stale_resources {
                 on_output(format!(
                     "{}\n",
-                    serde_json::json!({"type":"pi_n_process_exited", "pid":child.id(), "code":null, "success":true, "timedOut":false, "parked":false, "phase":phase, "elapsedMs":started.elapsed().as_millis(), "firstOutputMs":outcome.first_output_ms, "timestamp":crate::model::now()})
+                    serde_json::json!({"type":"pi_n_process_exited", "pid":child.id(), "code":null, "exitObserved":false, "success":true, "timedOut":false, "parked":false, "phase":phase, "elapsedMs":started.elapsed().as_millis(), "firstOutputMs":outcome.first_output_ms, "timestamp":crate::model::now()})
                 ));
                 process_prewarm::warm_direct();
                 reclaim_agent_preserving_services(child, process_tree, channels, &run_id);
@@ -636,7 +616,7 @@ pub(super) fn finish_turn(
             while channels.receiver.try_recv().is_ok() {}
             on_output(format!(
                 "{}\n",
-                serde_json::json!({"type":"pi_n_process_exited", "pid":child.id(), "code":null, "success":true, "timedOut":false, "parked":true, "phase":phase, "elapsedMs":started.elapsed().as_millis(), "firstOutputMs":outcome.first_output_ms, "timestamp":crate::model::now()})
+                serde_json::json!({"type":"pi_n_process_exited", "pid":child.id(), "code":null, "exitObserved":false, "success":true, "timedOut":false, "parked":true, "phase":phase, "elapsedMs":started.elapsed().as_millis(), "firstOutputMs":outcome.first_output_ms, "timestamp":crate::model::now()})
             ));
             on_output(format!(
                 "{}\n",
@@ -721,7 +701,7 @@ pub(super) fn finish_turn(
     process_tree.mark_reaped_if_empty();
     on_output(format!(
         "{}\n",
-        serde_json::json!({"type":"pi_n_process_exited", "pid":child.id(), "code":status.code(), "success":status.success() && !outcome.timed_out && (input_error.is_none() || input_broken_pipe_on_success), "timedOut":outcome.timed_out, "phase":phase, "elapsedMs":started.elapsed().as_millis(), "firstOutputMs":outcome.first_output_ms, "timestamp":crate::model::now()})
+        serde_json::json!({"type":"pi_n_process_exited", "pid":child.id(), "code":status.code(), "exitObserved":true, "stopSignalSent":process_tree.stop_signal_sent(), "success":status.success() && !outcome.timed_out && (input_error.is_none() || input_broken_pipe_on_success), "timedOut":outcome.timed_out, "phase":phase, "elapsedMs":started.elapsed().as_millis(), "firstOutputMs":outcome.first_output_ms, "timestamp":crate::model::now()})
     ));
     if outcome.timed_out {
         return Err(format!(

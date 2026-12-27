@@ -39,8 +39,6 @@ impl BoundCommand {
 
 fn executable(request: &PiRequest<'_>) -> Result<Command, ExecutionFailure> {
     let config = request.config;
-    // Production always runs the pinned, Pi^n-owned entrypoint. Persisted
-    // legacy command fields cannot select a different engine implementation.
     #[cfg(not(feature = "fixture"))]
     let data_root = crate::workspace::data_root();
     #[cfg(all(
@@ -141,8 +139,6 @@ fn executable(request: &PiRequest<'_>) -> Result<Command, ExecutionFailure> {
 
 fn arguments(command: &mut Command, request: &PiRequest<'_>) -> Result<bool, ExecutionFailure> {
     let config = request.config;
-    // Fixture tests opt in with an explicit marker; existing print-mode fixtures
-    // retain their original protocol.
     // RPC's stdin-EOF shutdown exits promptly after agent_settled. Print mode
     // can keep Node's provider handles alive for seconds after the route text.
     let rpc_agent = !cfg!(feature = "fixture")
@@ -177,11 +173,7 @@ fn arguments(command: &mut Command, request: &PiRequest<'_>) -> Result<bool, Exe
         // User extensions/MCP/skills remain excluded at the host launcher boundary.
         command.args(["--no-skills", "--no-approve"]);
     }
-    command.args(
-        request
-            .role
-            .tool_args(config.planner_write_tools, request.tools),
-    );
+    command.args(request.role.tool_args(request.tools));
     if let Some(_extension) = request.extension {
         #[cfg(feature = "fixture")]
         let extension = _extension.to_str().ok_or("Invalid extension path")?;
@@ -250,6 +242,9 @@ fn bind_paths(command: &mut Command, request: &PiRequest<'_>) -> Result<(), Exec
     let config = request.config;
     crate::native::clear_git_environment(command);
     bind_session_environment(command, &request.environment);
+    // The launch, not a caller-supplied environment value, selects the
+    // context policy. The actual continuation still requires a typed input.
+    command.env("PI_N_CONTINUE_INTERRUPTED", matches!(request.task, super::ExecutionInput::Continue).to_string());
     #[cfg(not(feature = "fixture"))]
     if !crate::path_identity::same_path(request.cwd, Path::new(&config.repository)) {
         // Git environment cleanup above must not erase the external project
@@ -274,11 +269,9 @@ fn bind_paths(command: &mut Command, request: &PiRequest<'_>) -> Result<(), Exec
         || (request.role == PiRole::NodeAgent && request_agent_kind(request) == Some("node"))
     {
         command.env(
-            "PI_N_ISOLATE_PARALLEL_NODES",
-            config.isolate_parallel_nodes.to_string(),
+            "PI_N_ISOLATED_WORKSPACES_ENABLED",
+            config.isolated_workspaces_enabled.to_string(),
         );
-    } else {
-        command.env_remove("PI_N_ISOLATE_PARALLEL_NODES");
     }
     if request.role == PiRole::Planner {
         command.env("PI_N_FEEDBACK_ENABLED", config.feedback_enabled.to_string());
@@ -417,4 +410,5 @@ pub(in crate::engine) fn bind_session_environment(
     for key in &keys.clear_only {
         command.env_remove(key);
     }
+    command.env("PI_N_EXECUTION_CONTRACT", crate::execution_contract::binding());
 }

@@ -5,21 +5,14 @@ use super::*;
 fn batch_regression_source_prerequisite_retry_keeps_its_directory_and_refreshes_only_unstarted_peers(
 ) {
     for restart in [false, true] {
-        let (_temp, source, mut runtime) = adaptive(
-            false,
-            graph(
-                &["a", "b", "a1", "a2", "a3", "a4", "b1"],
-                &[
-                    ("a", "a1"),
-                    ("a", "a2"),
-                    ("a", "a3"),
-                    ("a", "a4"),
-                    ("b", "b1"),
-                ],
-            ),
-            true,
-            4,
+        let private = ["a1", "a2", "a3", "a4", "b1"];
+        let plan = planned(
+            &["a", "b", "a1", "a2", "a3", "a4", "b1"],
+            &private,
+            &[("a", "a1"), ("a", "a2"), ("a", "a3"), ("a", "a4"), ("b", "b1")],
         );
+        let (_temp, source, mut runtime) =
+            adaptive(false, with_shared_join(plan, &private), true, 4);
         let roots = runtime.jobs().unwrap();
         let failed = roots
             .iter()
@@ -51,19 +44,16 @@ fn batch_regression_source_prerequisite_retry_keeps_its_directory_and_refreshes_
         }
         let old_baseline = runtime.latest_source_head().to_owned();
         runtime.resume_node("b").unwrap();
-        assert!(
-            runtime.jobs().unwrap().is_empty(),
-            "source recovery must first drain private writers"
-        );
-        assert!(runtime.state.publication.is_none());
-        finish_private(&mut runtime, &children[3], "a4.txt", "done");
         if restart {
+            finish_private(&mut runtime, &children[3], "a4.txt", "done");
             let root = runtime.root.clone();
             drop(runtime);
             runtime = Runtime::open(&root).unwrap();
             runtime.resume_scheduling().unwrap();
         }
+        // A sealed sibling has no claim on the source writer's directory.
         let recovery = runtime.jobs().unwrap();
+        assert_eq!(runtime.state.nodes["a4"].status, if restart { "completed" } else { "running" });
         assert_eq!(
             recovery.len(),
             1,
@@ -77,7 +67,9 @@ fn batch_regression_source_prerequisite_retry_keeps_its_directory_and_refreshes_
         assert!(recovery.session_fork.is_none());
         assert!(runtime.state.publication.is_none());
         assert!(!source.join("a1.txt").exists());
-        if restart {
+        if !restart {
+            finish_private(&mut runtime, &children[3], "a4.txt", "done");
+        } else {
             runtime
                 .finish(&recovery.execution, Err("source retry failed again".into()))
                 .unwrap();
@@ -112,8 +104,9 @@ fn batch_regression_source_prerequisite_retry_keeps_its_directory_and_refreshes_
         }
         finish_private(&mut runtime, &last, "b1.txt", "done");
         assert!(runtime.jobs().unwrap().is_empty());
-        assert_eq!(runtime.state.publication.as_ref().unwrap().heads.len(), 5);
+        assert_delivery(&runtime, &private, &["reader"]);
         deliver_batch(&mut runtime);
+        finish_reader(&mut runtime);
         runtime.jobs().unwrap();
         assert_eq!(runtime.state.phase, "completed");
         assert_eq!(
@@ -138,7 +131,7 @@ fn batch_regression_source_prerequisite_retry_keeps_its_directory_and_refreshes_
 fn batch_regression_unrelated_revision_preserves_undelivered_members_across_restart() {
     for (restart, manual) in [(false, false), (true, false), (true, true)] {
         let (_temp, source, mut runtime) =
-            adaptive(false, graph(&["a", "b", "c", "d", "e", "f"], &[]), true, 4);
+            adaptive(false, private_graph(&["a", "b", "c", "d", "e", "f"], &[]), true, 4);
         let mut first = runtime.jobs().unwrap();
         for job in &mut first {
             prepare_private(&mut runtime, job);
@@ -149,27 +142,19 @@ fn batch_regression_unrelated_revision_preserves_undelivered_members_across_rest
                 "done",
             );
         }
+        let node = Node { id: "z".into(), task: "z".into(), isolated_workspace: Some(true) };
         if manual {
-            runtime
-                .add_manual_node(ManualNodeRequest {
-                    node: Node {
-                        isolated_workspace: None,
-                        id: "z".into(),
-                        task: "z".into(),
-                    },
-                    from: None,
-                    to: None,
-                    feedback: false,
-                    confirmed_completed: vec![],
-                })
-                .unwrap();
+            runtime.add_manual_node(ManualNodeRequest {
+                node,
+                from: None,
+                to: None,
+                feedback: false,
+                confirmed_completed: vec![],
+            }).unwrap();
         } else {
-            runtime
-                .revise_graph(
-                    graph(&["a", "b", "c", "d", "e", "f", "z"], &[]),
-                    PlanningSummary::default(),
-                )
-                .unwrap();
+            let mut expanded = runtime.state.graph.clone();
+            expanded.nodes.push(node);
+            runtime.revise_graph(expanded, PlanningSummary::default()).unwrap();
         }
         if restart {
             let root = runtime.root.clone();
@@ -189,7 +174,7 @@ fn batch_regression_unrelated_revision_preserves_undelivered_members_across_rest
                 .collect::<Vec<_>>(),
             ["e", "f", "z"]
         );
-        assert_eq!(runtime.state.private_batch.len(), 7);
+        assert!(runtime.state.planner_workspaces());
         for job in &mut remaining {
             assert!(!job.source_direct);
             prepare_private(&mut runtime, job);
@@ -202,7 +187,7 @@ fn batch_regression_unrelated_revision_preserves_undelivered_members_across_rest
         }
         assert!(!source.join("a.txt").exists());
         runtime.jobs().unwrap();
-        assert_eq!(runtime.state.publication.as_ref().unwrap().heads.len(), 7);
+        assert_delivery(&runtime, &["a", "b", "c", "d", "e", "f", "z"], &[]);
         deliver_batch(&mut runtime);
         runtime.jobs().unwrap();
         assert_eq!(runtime.state.phase, "completed");
@@ -219,7 +204,7 @@ fn batch_regression_unrelated_revision_preserves_undelivered_members_across_rest
 fn batch_regression_revision_reconciles_removed_members_and_new_prerequisites() {
     for add_parent in [false, true] {
         let (_temp, source, mut runtime) =
-            adaptive(false, graph(&["a", "b", "c", "d", "e", "f"], &[]), true, 4);
+            adaptive(false, private_graph(&["a", "b", "c", "d", "e", "f"], &[]), true, 4);
         let mut first = runtime.jobs().unwrap();
         for job in &mut first {
             prepare_private(&mut runtime, job);
@@ -230,11 +215,15 @@ fn batch_regression_revision_reconciles_removed_members_and_new_prerequisites() 
                 "done",
             );
         }
-        let revised = if add_parent {
-            graph(&["a", "b", "c", "d", "e", "f", "g"], &[("g", "e")])
+        let mut revised = runtime.state.graph.clone();
+        if add_parent {
+            revised.nodes.push(Node {
+                id: "g".into(), task: "g".into(), isolated_workspace: Some(true),
+            });
+            revised.edges.push(Edge { from: "g".into(), to: "e".into(), feedback: false });
         } else {
-            graph(&["a", "b", "c", "d", "e"], &[])
-        };
+            revised.nodes.retain(|n| n.id != "f");
+        }
         runtime
             .revise_graph(revised, PlanningSummary::default())
             .unwrap();
@@ -281,25 +270,10 @@ fn batch_regression_revision_reconciles_removed_members_and_new_prerequisites() 
 }
 
 #[test]
-fn batch_regression_source_recovery_requires_recorded_source_ownership_not_a_path_alias() {
-    let (_temp, source, mut runtime) = adaptive(false, graph(&["a", "b", "c", "d"], &[]), true, 4);
-    let jobs = runtime.jobs().unwrap();
-    runtime
-        .finish(&jobs[0].execution, Err("provider failed".into()))
-        .unwrap();
-    runtime.resume_node("a").unwrap();
-    runtime.state.executions[0].worktree = source.to_string_lossy().into();
-    assert!(
-        !runtime.source_batch_recovery("a"),
-        "a private attempt cannot gain source access through an aliased path"
-    );
-}
-
-#[test]
 fn batch_regression_shared_ready_groups_are_not_filtered_by_private_topology() {
     let (_temp, _source, mut runtime) = adaptive(
         false,
-        graph(&["a", "b", "c", "d"], &[("a", "c"), ("a", "d")]),
+        planned(&["a", "b", "c", "d"], &[], &[("a", "c"), ("a", "d")]),
         true,
         4,
     );
@@ -328,5 +302,5 @@ fn batch_regression_shared_ready_groups_are_not_filtered_by_private_topology() {
         ["b", "c", "d"]
     );
     assert!(jobs.iter().all(|job| job.source_direct));
-    assert!(runtime.state.private_batch.is_empty());
+    assert!(runtime.state.batch_handoff.is_none());
 }

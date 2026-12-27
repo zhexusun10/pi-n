@@ -86,41 +86,35 @@ fn scalar_changes(value: &Value, path: &str, changes: &mut Vec<(String, Value)>)
 
 #[test]
 fn every_serialized_scalar_matches_versioned_normalized_equality() {
-    for schema in [super::super::LEGACY_VIEW_SCHEMA, super::super::VIEW_SCHEMA] {
-        let mut original = fixture(true);
-        original.schema = schema;
-        for child in original.repositories.values_mut() {
-            child.schema = schema;
-        }
-        check_normalization(&original);
-        let value = serde_json::to_value(&original).unwrap();
-        let mut changes = Vec::new();
-        scalar_changes(&value, "", &mut changes);
-        let mut checked = 0;
-        for (path, replacement) in changes {
-            let mut changed = value.clone();
-            *changed.pointer_mut(&path).unwrap() = replacement;
-            // Enum discriminants cannot be arbitrary strings; valid alternative
-            // variants and optional/map shapes are exercised separately below.
-            if let Ok(other) = serde_json::from_value::<View>(changed) {
-                if other.validate_schema().is_err() {
-                    assert!(!equal(&original, &other));
-                    continue;
-                }
-                check_normalization(&other);
-                let expected = legacy_normalized_bytes(&original).unwrap()
-                    == legacy_normalized_bytes(&other).unwrap();
-                assert_eq!(equal(&original, &other), expected, "{path}");
-                assert_eq!(equal(&other, &original), expected, "reverse {path}");
-                assert_eq!(original == other, expected, "View equality at {path}");
-                checked += 1;
+    let original = fixture(true);
+    check_normalization(&original);
+    let value = serde_json::to_value(&original).unwrap();
+    let mut changes = Vec::new();
+    scalar_changes(&value, "", &mut changes);
+    let mut checked = 0;
+    for (path, replacement) in changes {
+        let mut changed = value.clone();
+        *changed.pointer_mut(&path).unwrap() = replacement;
+        // Enum discriminants cannot be arbitrary strings; valid alternative
+        // variants and optional/map shapes are exercised separately below.
+        if let Ok(other) = serde_json::from_value::<View>(changed) {
+            if other.validate_schema().is_err() {
+                assert!(!equal(&original, &other));
+                continue;
             }
+            check_normalization(&other);
+            let expected = legacy_normalized_bytes(&original).unwrap()
+                == legacy_normalized_bytes(&other).unwrap();
+            assert_eq!(equal(&original, &other), expected, "{path}");
+            assert_eq!(equal(&other, &original), expected, "reverse {path}");
+            assert_eq!(original == other, expected, "View equality at {path}");
+            checked += 1;
         }
-        assert!(
-            checked > 200,
-            "the fixture must exercise all evidence fields: {checked}"
-        );
     }
+    assert!(
+        checked > 200,
+        "the fixture must exercise all evidence fields: {checked}"
+    );
 }
 
 #[test]
@@ -279,7 +273,7 @@ fn nested_comparisons_follow_the_records_checksum_version() {
 
 #[test]
 fn loading_rejects_retired_or_unknown_nested_schema_without_mutation() {
-    for schema in [5, 999] {
+    for schema in [0, 999] {
         let mut view = fixture(true);
         let temp = tempfile::tempdir().unwrap();
         save(temp.path(), &view).unwrap();

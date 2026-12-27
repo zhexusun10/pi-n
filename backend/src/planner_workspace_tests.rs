@@ -2,23 +2,7 @@ use super::*;
 use crate::runtime::Job;
 use std::path::Path;
 
-fn create_private(runtime: &mut Runtime, graph: Graph, config: Config) -> Result<(), String> {
-    let nodes = graph.nodes.iter().map(|node| node.id.clone()).collect();
-    runtime.create(graph, config)?;
-    runtime.set_route("graph")?;
-    runtime.emit(EventKind::WorkspaceIsolationSelected { isolated: true })?;
-    runtime.emit(EventKind::PrivateBatchSelected { nodes })?;
-    runtime.store.select_run(Some(&runtime.state.run_id))
-}
-
 fn setup(shadow: bool) -> (tempfile::TempDir, PathBuf, Arc<Service>, Config) {
-    setup_with_environment(shadow, false)
-}
-
-fn setup_with_environment(
-    shadow: bool,
-    managed: bool,
-) -> (tempfile::TempDir, PathBuf, Arc<Service>, Config) {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("source");
     fs::create_dir(&repo).unwrap();
@@ -69,24 +53,18 @@ let input = ''; for await (const chunk of process.stdin) input += chunk;
 const finalText = 'done';
 console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:finalText}]}}));
 "#).unwrap();
-    let mut config: Config = serde_json::from_value(serde_json::json!({
+    let config: Config = serde_json::from_value(serde_json::json!({
         "repository": repo, "engine": "pi", "piCommand": "node", "piArgs": [script],
-        "model": "mock/workspace", "maxParallel": 2, "postTaskReview": false,
+        "model": "mock/workspace", "maxParallel": 2, "postTaskReview": false, "isolatedWorkspacesEnabled": true,
     }))
     .unwrap();
-    if managed {
-        config.environment = crate::environment_automatic::resolve(&repo, false)
-            .unwrap()
-            .0;
-    }
     let mut runtime = Runtime::open(&temp.path().join("runtime")).unwrap();
-    create_private(
-        &mut runtime,
+    runtime.create(
         Graph {
             nodes: ["root", "left", "right", "join"]
                 .into_iter()
                 .map(|name| Node {
-                    isolated_workspace: None,
+                    isolated_workspace: Some(true),
                     id: name.into(),
                     task: name.into(),
                 })
@@ -110,16 +88,6 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     .unwrap();
     runtime.set_route("graph").unwrap();
     runtime.approve().unwrap();
-    if let Some(policy) = runtime.state.config.as_ref().unwrap().environment.as_ref() {
-        let result =
-            crate::environment::Environments::new(&runtime.root, &runtime.state.run_id, policy)
-                .unwrap()
-                .initialize(&repo)
-                .unwrap();
-        runtime
-            .emit(EventKind::EnvironmentInitialized { result })
-            .unwrap();
-    }
     let service = Arc::new(Service {
         runtime: Mutex::new(runtime),
         driving: AtomicBool::new(true),
@@ -130,11 +98,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     (temp, repo, service, config)
 }
 
-fn complete(runtime: &mut Runtime, mut job: Job) -> Execution {
-    if job.materialize_source {
-        let exclusions = runtime.exclusions().unwrap();
-        runtime.attach_job_source(&mut job, &exclusions).unwrap();
-    }
+fn complete(runtime: &mut Runtime, job: Job) -> Execution {
     let mut prepared = None;
     let result = perform_with_merger(
         &job,
@@ -185,7 +149,6 @@ fn turn_with_action(
 
 fn assert_planner_in_source(snapshot: &Snapshot, repo: &Path) {
     let planning = snapshot.planning.as_ref().unwrap();
-    assert_eq!(planning.workspace_execution_id, None);
     assert_eq!(
         Path::new(planning.worktree.as_deref().unwrap())
             .canonicalize()
@@ -195,81 +158,23 @@ fn assert_planner_in_source(snapshot: &Snapshot, repo: &Path) {
 }
 
 #[test]
-fn planner_external_state_only_write_is_sealed_and_replayed_atomically_with_code() {
-    let (temp, _repo, service, _) = setup_with_environment(false, true);
-    let mut runtime = service.runtime.lock().unwrap();
-    let job = runtime.jobs().unwrap().remove(0);
-    let execution = complete(&mut runtime, job);
-    let before = execution.result.as_ref().unwrap();
-    let state = crate::workspace_state::process_root(Path::new(&execution.worktree)).unwrap();
-    fs::create_dir_all(state.join(".agent-home")).unwrap();
-    fs::write(state.join(".agent-home/planner-setting"), "retained").unwrap();
-    runtime.capture_planner_workspace(&execution.id).unwrap();
-    let result = runtime
-        .state
-        .executions
-        .iter()
-        .find(|e| e.id == execution.id)
-        .unwrap()
-        .result
-        .clone()
-        .unwrap();
-    assert_eq!(
-        result.code_ref, before.code_ref,
-        "state-only changes do not invent code changes"
-    );
-    assert_ne!(result.environment_ref, before.environment_ref);
-    assert_ne!(
-        result.generation, execution.id,
-        "Planner is not another node attempt"
-    );
-    let event = runtime
-        .state
-        .events
-        .iter()
-        .rev()
-        .find(|event| matches!(event.kind, EventKind::PlannerWorkspaceSnapshotted { .. }))
-        .unwrap();
-    let mut legacy = serde_json::to_value(&event.kind).unwrap();
-    legacy.as_object_mut().unwrap().remove("result");
-    legacy.as_object_mut().unwrap().remove("detached");
-    assert!(
-        matches!(
-            serde_json::from_value::<EventKind>(legacy),
-            Ok(EventKind::PlannerWorkspaceSnapshotted {
-                detached: false,
-                ..
-            })
-        ),
-        "legacy events stay readable"
-    );
-    let run = runtime.state.run_id.clone();
-    let loaded = runtime.store.load(&run).unwrap();
-    assert_eq!(
-        loaded
-            .executions
-            .iter()
-            .find(|e| e.id == execution.id)
-            .unwrap()
-            .result
-            .as_ref(),
-        Some(&result)
-    );
-    assert_eq!(loaded.nodes["root"].result.as_ref(), Some(&result));
-    drop(runtime);
-    drop(service);
-    let recovered = Runtime::open(&temp.path().join("runtime")).unwrap();
-    assert_eq!(
-        recovered
-            .state
-            .executions
-            .iter()
-            .find(|e| e.id == execution.id)
-            .unwrap()
-            .result
-            .as_ref(),
-        Some(&result)
-    );
+fn planner_rejects_private_workspace_records_without_modifying_sessions() {
+    let (temp, repo, service, config) = setup(false);
+    let state = turn(&service, &config).unwrap();
+    let mut summary = serde_json::to_value(state.planning.as_ref().unwrap()).unwrap();
+    for (field, value) in [("workspaceExecutionId", serde_json::json!("worker")),
+                           ("workspaceExplicit", serde_json::json!(true))] {
+        summary[field] = value;
+        assert!(serde_json::from_value::<PlanningSummary>(summary.clone()).is_err());
+        summary.as_object_mut().unwrap().remove(field);
+    }
+    let dir = temp.path().join("runtime/planner-sessions").join(&state.run_id);
+    let session = crate::session_branch::session_file(&dir, &state.run_id).unwrap();
+    let path = session.0.clone();
+    crate::session_branch::rebind_header(session, temp.path()).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    assert!(planner_session_for_workspace(&temp.path().join("runtime"), &repo, &state).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
 }
 
 #[test]
@@ -403,80 +308,6 @@ fn completed_graph_consumes_rework_marker_and_uses_source() {
 }
 
 #[test]
-fn node_completion_retains_borrowed_workspaces_until_batch_delivery() {
-    let (_temp, repo, service, _config) = setup(false);
-    let mut runtime = service.runtime.lock().unwrap();
-    // Make the two parallel children terminal, so only Planner (not a pending
-    // dependent) can retain their slots after both node writers finish.
-    let mut graph = runtime.state.graph.clone();
-    graph.nodes.retain(|node| node.id != "join");
-    graph.edges.retain(|edge| edge.to != "join");
-    runtime
-        .revise_graph(graph, PlanningSummary::default())
-        .unwrap();
-    let root = runtime.jobs().unwrap().remove(0);
-    complete(&mut runtime, root);
-    let jobs = runtime.jobs().unwrap();
-    assert_eq!(jobs.len(), 2);
-    let planning_id = Uuid::new_v4().to_string();
-    let mut borrowed = Vec::new();
-    for job in jobs {
-        let planning = PlanningSummary {
-            planning_id: planning_id.clone(),
-            status: Some("running".into()),
-            worktree: Some(job.execution.worktree.clone()),
-            workspace_execution_id: Some(job.execution.id.clone()),
-            workspace_explicit: true,
-            ..Default::default()
-        };
-        runtime
-            .emit(EventKind::PlannerWorkspaceSelected { planning })
-            .unwrap();
-        borrowed.push(PathBuf::from(&job.execution.worktree));
-        complete(&mut runtime, job);
-        assert!(
-            borrowed.iter().all(|path| path.is_dir()),
-            "earlier switch targets must survive after Planner moves elsewhere"
-        );
-    }
-    let mut settled = runtime.state.planning.clone().unwrap();
-    settled.status = Some("failed".into());
-    runtime
-        .emit(EventKind::PlannerTurnAborted { planning: settled })
-        .unwrap();
-    // Settling Planner does not release unpublished batch inputs.
-    let mut graph = runtime.state.graph.clone();
-    graph.nodes.push(Node {
-        isolated_workspace: None,
-        id: "later".into(),
-        task: "later".into(),
-    });
-    runtime
-        .revise_graph(graph, PlanningSummary::default())
-        .unwrap();
-    let later = runtime.jobs().unwrap().remove(0);
-    complete(&mut runtime, later);
-    assert!(
-        borrowed.iter().all(|path| path.is_dir()),
-        "unpublished inputs remain private until delivery"
-    );
-    runtime.jobs().unwrap();
-    let publication = runtime.state.publication.as_ref().unwrap();
-    let head = crate::graph_merge::merge_graph_scoped(&repo, &publication.heads, &[], |_| {
-        Err("unexpected conflict".into())
-    })
-    .unwrap();
-    runtime
-        .emit(EventKind::PublicationCompleted { head })
-        .unwrap();
-    runtime.cleanup_worktrees().unwrap();
-    assert!(
-        borrowed.iter().all(|path| !path.exists()),
-        "delivered workspaces can be reclaimed after Planner settles"
-    );
-}
-
-#[test]
 fn planner_workspace_writes_stay_in_source_on_success_and_failure() {
     for action in ["success", "fail"] {
         let (temp, repo, service, config) = setup(false);
@@ -540,22 +371,9 @@ fn planner_source_turn_does_not_touch_an_unready_private_slot() {
         complete(&mut runtime, jobs.pop().unwrap());
         complete(&mut runtime, right)
     };
-    record_legacy_selection(&service, &right);
-    let (selections, captures) = {
-        let runtime = service.runtime.lock().unwrap();
-        let count = |predicate: fn(&EventKind) -> bool| {
-            runtime
-                .state
-                .events
-                .iter()
-                .filter(|event| predicate(&event.kind))
-                .count()
-        };
-        (
-            count(|kind| matches!(kind, EventKind::PlannerWorkspaceSelected { .. })),
-            count(|kind| matches!(kind, EventKind::PlannerWorkspaceSnapshotted { .. })),
-        )
-    };
+    let selections = service.runtime.lock().unwrap().state.events.iter()
+        .filter(|event| matches!(event.kind, EventKind::PlannerWorkspaceSelected { .. }))
+        .count();
     let marker = crate::workspace_state::root(Path::new(&right.worktree))
         .unwrap()
         .join("project-ready");
@@ -570,10 +388,8 @@ fn planner_source_turn_does_not_touch_an_unready_private_slot() {
     let next = turn(&service, &config).unwrap();
     assert_planner_in_source(&next, &repo);
     {
-        let mut runtime = service.runtime.lock().unwrap();
-        // Retirement is a selection decision, not a capture permission.
-        let error = runtime.capture_planner_workspace(&right.id).unwrap_err();
-        assert!(error.contains("unready Planner workspace"), "{error}");
+        let runtime = service.runtime.lock().unwrap();
+        assert!(!marker.exists(), "the Planner must not repair an unvisited worker slot");
         assert_eq!(
             runtime
                 .state
@@ -583,16 +399,6 @@ fn planner_source_turn_does_not_touch_an_unready_private_slot() {
                 .count(),
             selections + 1,
             "the source selection is recorded durably"
-        );
-        assert_eq!(
-            runtime
-                .state
-                .events
-                .iter()
-                .filter(|event| matches!(event.kind, EventKind::PlannerWorkspaceSnapshotted { .. }))
-                .count(),
-            captures,
-            "the unvisited partial slot is never snapshotted"
         );
         assert_eq!(
             runtime.latest_source_head(),
@@ -611,810 +417,6 @@ fn planner_source_turn_does_not_touch_an_unready_private_slot() {
     }
     fs::write(marker, saved).unwrap();
     assert_planner_in_source(&turn(&service, &config).unwrap(), &repo);
-}
-
-#[test]
-fn planner_captures_an_already_visited_superseded_workspace_without_reentering_it() {
-    for write in [false, true] {
-        let (temp, repo, mut service, config) = setup(false);
-        let (selected, prior, run, original_ref) = {
-            let mut runtime = service.runtime.lock().unwrap();
-            let root_job = runtime.jobs().unwrap().remove(0);
-            // Reuse the slot, not the completed root's transcript or metrics.
-            let mut prior = root_job.execution.clone();
-            let head = complete(&mut runtime, root_job).after.unwrap();
-            // An older occupant failed before preparation; a later execution
-            // successfully prepared and then retained this same physical slot.
-            prior.id = Uuid::new_v4().to_string();
-            prior.node = "right".into();
-            prior.before = head.clone();
-            runtime
-                .emit(EventKind::Started {
-                    execution: prior.clone(),
-                    message_sequences: None,
-                    fresh_restart: false,
-                })
-                .unwrap();
-            runtime
-                .emit(EventKind::Failed {
-                    node: prior.node.clone(),
-                    execution_id: Some(prior.id.clone()),
-                    error: "preparation failed".into(),
-                    output_bytes: 0,
-                    metrics: None,
-                })
-                .unwrap();
-            let mut selected = prior.clone();
-            selected.id = Uuid::new_v4().to_string();
-            selected.node = "left".into();
-            runtime
-                .emit(EventKind::Started {
-                    execution: selected.clone(),
-                    message_sequences: None,
-                    fresh_restart: false,
-                })
-                .unwrap();
-            runtime
-                .emit(EventKind::Prepared {
-                    execution_id: selected.id.clone(),
-                    head: head.clone(),
-                })
-                .unwrap();
-            runtime
-                .emit(EventKind::Failed {
-                    node: selected.node.clone(),
-                    execution_id: Some(selected.id.clone()),
-                    error: "paused".into(),
-                    output_bytes: 0,
-                    metrics: None,
-                })
-                .unwrap();
-            let summary = PlanningSummary {
-                planning_id: Uuid::new_v4().to_string(),
-                worktree: Some(selected.worktree.clone()),
-                workspace_execution_id: Some(selected.id.clone()),
-                workspace_explicit: true,
-                ..Default::default()
-            };
-            runtime
-                .emit(EventKind::PlannerWorkspaceSelected {
-                    planning: summary.clone(),
-                })
-                .unwrap();
-            // Supersede the already visited attempt without changing the
-            // physical owner of its workspace.
-            let mut graph = runtime.state.graph.clone();
-            graph.nodes.push(Node {
-                isolated_workspace: None,
-                id: "pre".into(),
-                task: "pre".into(),
-            });
-            graph
-                .edges
-                .retain(|edge| !(edge.from == "root" && edge.to == "left" && !edge.feedback));
-            graph.edges.push(Edge {
-                from: "root".into(),
-                to: "pre".into(),
-                feedback: false,
-            });
-            graph.edges.push(Edge {
-                from: "pre".into(),
-                to: "left".into(),
-                feedback: false,
-            });
-            runtime.revise_graph(graph, summary).unwrap();
-            assert!(runtime
-                .state
-                .superseded_execution_ids
-                .contains(&selected.id));
-            assert!(!runtime.state.superseded_execution_ids.contains(&prior.id));
-            let run = runtime.state.run_id.clone();
-            let node_ref = format!("refs/pi-n/runs/{run}/nodes/left");
-            let original_ref =
-                crate::workspace::repository_git(&repo, &["rev-parse", "--verify", &node_ref]).ok();
-            (selected, prior, run, original_ref)
-        };
-        // Recovery must identify the same physical owner after reopening.
-        drop(service);
-        service = Arc::new(Service {
-            runtime: Mutex::new(Runtime::open(&temp.path().join("runtime")).unwrap()),
-            driving: AtomicBool::new(true),
-            drive_signal: (Mutex::new(0), Condvar::new()),
-            planning: AtomicBool::new(false),
-            extension: temp.path().join("unused.ts"),
-        });
-        {
-            let mut runtime = service.runtime.lock().unwrap();
-            if write {
-                fs::write(
-                    Path::new(&selected.worktree).join("planner.txt"),
-                    "retained",
-                )
-                .unwrap();
-            }
-            let planning_id = runtime.state.planning.as_ref().unwrap().planning_id.clone();
-            capture_planner_turn_workspaces(&mut runtime, &planning_id, None).unwrap();
-        }
-        let snapshot = turn(&service, &config).unwrap();
-        assert_planner_in_source(&snapshot, &repo);
-        assert!(snapshot.superseded_execution_ids.contains(&selected.id));
-        assert_eq!(snapshot.nodes["left"].status, "waiting");
-        assert_eq!(
-            snapshot.nodes["left"].head, None,
-            "historical writes are not a current node result"
-        );
-        assert_eq!(
-            snapshot
-                .executions
-                .iter()
-                .find(|e| e.id == prior.id)
-                .unwrap()
-                .after,
-            None,
-            "the older unprepared occupant must not receive Planner writes"
-        );
-        assert!(
-            !repo.join("planner.txt").exists(),
-            "private writes must not reach source"
-        );
-        let detached = snapshot
-            .events
-            .iter()
-            .filter_map(|event| match &event.kind {
-                EventKind::PlannerWorkspaceSnapshotted {
-                    execution_id,
-                    head,
-                    invalidated,
-                    detached: true,
-                    ..
-                } if execution_id == &selected.id => Some((head.clone(), invalidated.clone())),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(detached.len(), usize::from(write));
-        if write {
-            assert!(detached[0].1.is_empty());
-            assert_eq!(
-                fs::read_to_string(Path::new(&selected.worktree).join("planner.txt")).unwrap(),
-                "retained"
-            );
-            assert_eq!(
-                snapshot
-                    .executions
-                    .iter()
-                    .find(|e| e.id == selected.id)
-                    .unwrap()
-                    .after
-                    .as_deref(),
-                Some(detached[0].0.as_str())
-            );
-        }
-        let node_ref = format!("refs/pi-n/runs/{run}/nodes/left");
-        assert_eq!(
-            crate::workspace::repository_git(&repo, &["rev-parse", "--verify", &node_ref]).ok(),
-            original_ref,
-            "historical Planner capture must not advance the active node ref"
-        );
-        let detached_ref = format!("refs/pi-n/runs/{run}/planner-detached/{}", selected.id);
-        let retained =
-            crate::workspace::repository_git(&repo, &["rev-parse", "--verify", &detached_ref])
-                .unwrap();
-        assert_eq!(
-            retained,
-            if write {
-                detached[0].0.clone()
-            } else {
-                selected.before.clone()
-            }
-        );
-        drop(service);
-        let recovered = Runtime::open(&temp.path().join("runtime")).unwrap();
-        assert_eq!(recovered.state.nodes["left"].head, None);
-        assert_eq!(recovered.state.events.iter().filter(|event| matches!(&event.kind,
-            EventKind::PlannerWorkspaceSnapshotted { execution_id, detached: true, .. } if execution_id == &selected.id)).count(), usize::from(write));
-    }
-}
-
-#[test]
-fn interrupted_planner_in_superseded_workspace_recovers_detached_once() {
-    check_interrupted_detached_recovery(false);
-    check_interrupted_detached_recovery(true);
-}
-
-fn check_interrupted_detached_recovery(sealed_before_event: bool) {
-    let (temp, repo, service, _config) = setup(false);
-    let mut runtime = service.runtime.lock().unwrap();
-    let root_job = runtime.jobs().unwrap().remove(0);
-    let root = complete(&mut runtime, root_job);
-    let run = runtime.state.run_id.clone();
-    let node_ref = format!("refs/pi-n/runs/{run}/nodes/root");
-    let original_ref =
-        crate::workspace::repository_git(&repo, &["rev-parse", "--verify", &node_ref]).unwrap();
-    let mut graph = runtime.state.graph.clone();
-    graph
-        .nodes
-        .iter_mut()
-        .find(|node| node.id == "root")
-        .unwrap()
-        .task = "reworked".into();
-    runtime
-        .revise_graph(
-            graph,
-            PlanningSummary {
-                planning_id: Uuid::new_v4().to_string(),
-                workspace_execution_id: Some(root.id.clone()),
-                workspace_explicit: true,
-                worktree: Some(root.worktree.clone()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert!(runtime.state.superseded_execution_ids.contains(&root.id));
-    let planning_id = Uuid::new_v4().to_string();
-    let attempt = temp.path().join("runtime/planning").join(&planning_id);
-    fs::create_dir_all(&attempt).unwrap();
-    let summary = PlanningSummary {
-        planning_id: planning_id.clone(),
-        run_id: Some(run.clone()),
-        repository: Some(repo.to_string_lossy().into()),
-        goal: Some("additional information".into()),
-        status: Some("running".into()),
-        worktree: Some(root.worktree.clone()),
-        workspace_execution_id: Some(root.id.clone()),
-        workspace_explicit: true,
-        ..Default::default()
-    };
-    write_planning_summary(&attempt, &summary).unwrap();
-    fs::write(
-        attempt.join("request.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "formatVersion": 1, "goal":"additional information", "config":runtime.state.config,
-            "revisionRunId": run, "runId": run,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    runtime
-        .emit(EventKind::PlannerWorkspaceSelected { planning: summary })
-        .unwrap();
-    fs::write(
-        Path::new(&root.worktree).join("interrupted-detached.txt"),
-        "retained",
-    )
-    .unwrap();
-    if sealed_before_event {
-        // Crash after the Git/ref write but before the durable event: replay
-        // must adopt the sealed head once rather than lose or duplicate it.
-        let head = crate::workspace::snapshot_detached_planner_scoped(
-            Path::new(&root.worktree),
-            &repo,
-            &run,
-            &root.id,
-            &runtime.exclusions().unwrap(),
-        )
-        .unwrap();
-        assert_ne!(Some(head), root.after);
-    }
-    drop(runtime);
-    recover_plannings(&service).unwrap();
-    recover_plannings(&service).unwrap();
-    let runtime = service.runtime.lock().unwrap();
-    let historical = runtime
-        .state
-        .executions
-        .iter()
-        .find(|execution| execution.id == root.id)
-        .unwrap();
-    assert_ne!(historical.after, root.after);
-    assert_eq!(
-        runtime.state.nodes["root"].head, None,
-        "historical writes are not an active result"
-    );
-    assert_eq!(runtime.state.events.iter().filter(|event| matches!(&event.kind,
-        EventKind::PlannerWorkspaceSnapshotted { execution_id, detached: true, .. } if execution_id == &root.id)).count(), 1);
-    assert_eq!(
-        runtime
-            .state
-            .events
-            .iter()
-            .filter(|event| matches!(&event.kind,
-        EventKind::PlannerTurnAborted { planning } if planning.planning_id == planning_id))
-            .count(),
-        1
-    );
-    assert_eq!(
-        crate::workspace::repository_git(&repo, &["rev-parse", "--verify", &node_ref]).unwrap(),
-        original_ref
-    );
-    let detached_ref = format!("refs/pi-n/runs/{run}/planner-detached/{}", root.id);
-    assert_eq!(
-        crate::workspace::repository_git(&repo, &["rev-parse", "--verify", &detached_ref]).unwrap(),
-        historical.after.as_ref().unwrap().as_str()
-    );
-    assert!(!repo.join("interrupted-detached.txt").exists());
-    let replay = runtime.store.load(&run).unwrap();
-    assert_eq!(replay.nodes["root"].head, None);
-    assert_eq!(
-        replay
-            .executions
-            .iter()
-            .find(|execution| execution.id == root.id)
-            .unwrap()
-            .after,
-        historical.after
-    );
-}
-
-#[test]
-fn planner_refuses_capture_when_a_newer_physical_owner_is_superseded() {
-    let (_temp, _repo, service, _config) = setup(false);
-    let mut runtime = service.runtime.lock().unwrap();
-    let root_job = runtime.jobs().unwrap().remove(0);
-    let mut newer = root_job.execution.clone();
-    let root = complete(&mut runtime, root_job);
-    newer.id = Uuid::new_v4().to_string();
-    newer.node = "left".into();
-    newer.before = root.before.clone();
-    runtime
-        .emit(EventKind::Started {
-            execution: newer.clone(),
-            message_sequences: None,
-            fresh_restart: false,
-        })
-        .unwrap();
-    runtime
-        .emit(EventKind::Failed {
-            node: newer.node.clone(),
-            execution_id: Some(newer.id.clone()),
-            error: "preparation failed".into(),
-            output_bytes: 0,
-            metrics: None,
-        })
-        .unwrap();
-    let graph = runtime.state.graph.clone();
-    runtime
-        .emit(EventKind::GraphRevised {
-            graph: Some(graph),
-            planning_id: Uuid::new_v4().to_string(),
-            planning: PlanningSummary::default(),
-            invalidated: vec!["left".into()],
-            source_head: None,
-        })
-        .unwrap();
-    assert!(runtime.state.superseded_execution_ids.contains(&newer.id));
-    let error = runtime.capture_planner_workspace(&root.id).unwrap_err();
-    assert!(error.contains("ownership changed"), "{error}");
-}
-
-fn record_legacy_selection(service: &Arc<Service>, execution: &Execution) {
-    service.runtime.lock().unwrap().emit(EventKind::PlannerWorkspaceSelected {
-        planning: PlanningSummary {
-            planning_id: Uuid::new_v4().to_string(),
-            status: Some("success".into()),
-            worktree: Some(execution.worktree.clone()),
-            workspace_execution_id: Some(execution.id.clone()),
-            workspace_explicit: true,
-            ..Default::default()
-        },
-    }).unwrap();
-}
-
-#[test]
-fn planner_workspace_returns_to_source_after_publication_reclaims_its_previous_cwd() {
-    let (temp, repo, service, config) = setup(false);
-    let root = {
-        let mut runtime = service.runtime.lock().unwrap();
-        let job = runtime.jobs().unwrap().remove(0);
-        complete(&mut runtime, job)
-    };
-    let prior = turn(&service, &config).unwrap();
-    let sessions = temp.path().join("runtime/planner-sessions").join(&prior.run_id);
-    let session = crate::session_branch::session_file(&sessions, &prior.run_id).unwrap();
-    crate::session_branch::rebind_header(session, Path::new(&root.worktree)).unwrap();
-    record_legacy_selection(&service, &root);
-    // Finish and publish before cleanup; the old session header still names
-    // the now-reclaimed node directory.
-    {
-        let mut runtime = service.runtime.lock().unwrap();
-        while runtime
-            .state
-            .nodes
-            .values()
-            .any(|node| node.status != "completed")
-        {
-            let jobs = runtime.jobs().unwrap();
-            assert!(!jobs.is_empty());
-            for job in jobs {
-                complete(&mut runtime, job);
-            }
-        }
-        runtime.jobs().unwrap();
-        let heads = runtime.state.publication.as_ref().unwrap().heads.clone();
-        let head = crate::graph_merge::merge_graph_scoped(&repo, &heads, &[], |_| {
-            Err("unexpected conflict".into())
-        })
-        .unwrap();
-        runtime
-            .emit(EventKind::PublicationCompleted { head })
-            .unwrap();
-        runtime.cleanup_worktrees().unwrap();
-    }
-    assert!(!PathBuf::from(root.worktree).exists());
-    let next = turn(&service, &config).unwrap();
-    assert_planner_in_source(&next, &repo);
-    assert_eq!(next.run_id, prior.run_id);
-    let session = temp
-        .path()
-        .join("runtime/planner-sessions")
-        .join(next.run_id);
-    assert_eq!(
-        fs::read_dir(session)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|ext| ext == "jsonl"))
-            .count(),
-        1
-    );
-}
-
-#[test]
-fn interrupted_planner_recovers_all_visited_slots_including_external_state() {
-    let (temp, _repo, service, _) = setup_with_environment(false, true);
-    let mut runtime = service.runtime.lock().unwrap();
-    let root = runtime.jobs().unwrap().remove(0);
-    complete(&mut runtime, root);
-    let jobs = runtime.jobs().unwrap();
-    assert_eq!(jobs.len(), 2);
-    let executions: Vec<_> = jobs
-        .into_iter()
-        .map(|job| complete(&mut runtime, job))
-        .collect();
-    let id = Uuid::new_v4().to_string();
-    let attempt = temp.path().join("runtime/planning").join(&id);
-    fs::create_dir_all(&attempt).unwrap();
-    let run = runtime.state.run_id.clone();
-    for execution in &executions {
-        let summary = PlanningSummary {
-            planning_id: id.clone(),
-            run_id: Some(run.clone()),
-            repository: Some(runtime.state.config.as_ref().unwrap().repository.clone()),
-            goal: Some("additional information".into()),
-            status: Some("running".into()),
-            worktree: Some(execution.worktree.clone()),
-            workspace_execution_id: Some(execution.id.clone()),
-            workspace_explicit: true,
-            ..Default::default()
-        };
-        runtime
-            .emit(EventKind::PlannerWorkspaceSelected {
-                planning: summary.clone(),
-            })
-            .unwrap();
-        write_planning_summary(&attempt, &summary).unwrap();
-        fs::write(
-            Path::new(&execution.worktree).join("planner-retained"),
-            &execution.node,
-        )
-        .unwrap();
-        let state = crate::workspace_state::process_root(Path::new(&execution.worktree)).unwrap();
-        fs::create_dir_all(state.join(".agent-home")).unwrap();
-        fs::write(state.join(".agent-home/planner-retained"), &execution.node).unwrap();
-    }
-    fs::write(
-        attempt.join("request.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "formatVersion": 1, "goal":"additional information", "config":runtime.state.config,
-            "revisionRunId": run, "runId": run,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    drop(runtime);
-    recover_plannings(&service).unwrap();
-    recover_plannings(&service).unwrap();
-    let runtime = service.runtime.lock().unwrap();
-    for original in executions {
-        let updated = runtime
-            .state
-            .executions
-            .iter()
-            .find(|e| e.id == original.id)
-            .unwrap();
-        assert_ne!(updated.after, original.after);
-        assert_ne!(
-            updated.result.as_ref().unwrap().environment_ref,
-            original.result.unwrap().environment_ref
-        );
-    }
-    assert_eq!(
-        runtime
-            .state
-            .events
-            .iter()
-            .filter(|e| matches!(e.kind, EventKind::PlannerWorkspaceSnapshotted { .. }))
-            .count(),
-        2
-    );
-    assert_eq!(
-        runtime
-            .state
-            .events
-            .iter()
-            .filter(|e| matches!(e.kind, EventKind::PlannerTurnAborted { .. }))
-            .count(),
-        1
-    );
-}
-
-#[test]
-fn interrupted_planner_workspace_is_snapshotted_once_before_recovery() {
-    let (temp, _repo, service, _config) = setup(false);
-    let root = {
-        let mut runtime = service.runtime.lock().unwrap();
-        let job = runtime.jobs().unwrap().remove(0);
-        complete(&mut runtime, job)
-    };
-    let id = Uuid::new_v4().to_string();
-    let attempt = temp.path().join("runtime/planning").join(&id);
-    fs::create_dir_all(&attempt).unwrap();
-    let mut runtime = service.runtime.lock().unwrap();
-    let run = runtime.state.run_id.clone();
-    let summary = PlanningSummary {
-        planning_id: id,
-        run_id: Some(run.clone()),
-        repository: Some(runtime.state.config.as_ref().unwrap().repository.clone()),
-        goal: Some("additional information".into()),
-        status: Some("running".into()),
-        worktree: Some(root.worktree.clone()),
-        workspace_execution_id: Some(root.id),
-        workspace_explicit: true,
-        ..Default::default()
-    };
-    write_planning_summary(&attempt, &summary).unwrap();
-    fs::write(
-        attempt.join("request.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "formatVersion": 1, "goal":"additional information", "config":runtime.state.config,
-            "revisionRunId": run, "runId": run,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    runtime
-        .emit(EventKind::PlannerWorkspaceSelected { planning: summary })
-        .unwrap();
-    fs::write(
-        PathBuf::from(root.worktree).join("interrupted.txt"),
-        "keep me",
-    )
-    .unwrap();
-    drop(runtime);
-    recover_plannings(&service).unwrap();
-    recover_plannings(&service).unwrap();
-    let runtime = service.runtime.lock().unwrap();
-    assert_ne!(runtime.state.nodes["root"].head, root.after);
-    assert_eq!(
-        runtime
-            .state
-            .events
-            .iter()
-            .filter(|e| matches!(e.kind, EventKind::PlannerWorkspaceSnapshotted { .. }))
-            .count(),
-        1
-    );
-    assert_eq!(
-        runtime
-            .state
-            .events
-            .iter()
-            .filter(|e| matches!(e.kind, EventKind::PlannerTurnAborted { .. }))
-            .count(),
-        1
-    );
-}
-
-// Stop after the graph commit but before its view/gate is published. Unlike
-// deleting a record, this models an interrupted snapshot without changing any
-// immutable evidence that had already completed.
-fn interrupt_planner_snapshot(execution: &Execution, repository: &Path) -> String {
-    let path = Path::new(&execution.worktree);
-    fs::write(path.join("interrupted.txt"), "keep me").unwrap();
-    let identity = crate::workspace_view::stage_node_snapshot(path, repository, &[])
-        .unwrap()
-        .unwrap();
-    crate::workspace::git(
-        path,
-        &[
-            "commit",
-            "-m",
-            &format!("snapshot\n\nworkspace-view:{identity}"),
-        ],
-    )
-    .unwrap();
-    crate::workspace::git(path, &["rev-parse", "HEAD"]).unwrap()
-}
-
-#[test]
-fn interrupted_planner_snapshot_readiness_recovers_after_restart_once() {
-    for recorded in [false, true] {
-        let (temp, repo, service, _) = setup(false);
-        let mut runtime = service.runtime.lock().unwrap();
-        let job = runtime.jobs().unwrap().remove(0);
-        let execution = complete(&mut runtime, job);
-        let path = Path::new(&execution.worktree);
-        let marker = crate::workspace_state::root(path)
-            .unwrap()
-            .join("project-ready");
-        let previous_gate = fs::read(&marker).unwrap();
-        let id = Uuid::new_v4().to_string();
-        let attempt = temp.path().join("runtime/planning").join(&id);
-        fs::create_dir_all(&attempt).unwrap();
-        let summary = PlanningSummary {
-            planning_id: id.clone(),
-            run_id: Some(runtime.state.run_id.clone()),
-            repository: Some(repo.to_string_lossy().into()),
-            goal: Some("additional information".into()),
-            status: Some("running".into()),
-            plan_type: Some("graph".into()),
-            worktree: Some(execution.worktree.clone()),
-            workspace_execution_id: Some(execution.id.clone()),
-            workspace_explicit: true,
-            ..Default::default()
-        };
-        write_planning_summary(&attempt, &summary).unwrap();
-        fs::write(
-            attempt.join("request.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "formatVersion": 1, "goal":"additional information", "config":runtime.state.config,
-                "revisionRunId": runtime.state.run_id, "runId": runtime.state.run_id,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        runtime
-            .emit(EventKind::PlannerWorkspaceSelected { planning: summary })
-            .unwrap();
-        let head = interrupt_planner_snapshot(&execution, &repo);
-        if recorded {
-            crate::workspace_view::capture_node_scoped(path, &repo, &head, &[], None).unwrap();
-            // The view was published, but the local gate update was lost.
-            fs::write(&marker, &previous_gate).unwrap();
-        }
-        assert!(crate::workspace_view::validate_ready(path, &repo).is_err());
-        let root = runtime.root.clone();
-        drop(runtime);
-        drop(service);
-        let service = Arc::new(Service {
-            runtime: Mutex::new(Runtime::open(&root).unwrap()),
-            driving: AtomicBool::new(true),
-            drive_signal: (Mutex::new(0), Condvar::new()),
-            planning: AtomicBool::new(false),
-            extension: temp.path().join("unused.ts"),
-        });
-        recover_plannings(&service).unwrap();
-        recover_plannings(&service).unwrap();
-        let saved: PlanningSummary =
-            serde_json::from_slice(&fs::read(attempt.join("summary.json")).unwrap()).unwrap();
-        assert_eq!(
-            saved.error.as_deref(),
-            Some(BACKEND_STOPPED_PLANNING_ERROR),
-            "recorded={recorded}"
-        );
-        crate::workspace_view::validate_ready(path, &repo).unwrap();
-        assert_eq!(fs::read_to_string(&marker).unwrap(), head);
-        assert_eq!(
-            fs::read_to_string(path.join("interrupted.txt")).unwrap(),
-            "keep me"
-        );
-        assert!(!repo.join("interrupted.txt").exists());
-        let runtime = service.runtime.lock().unwrap();
-        assert_eq!(
-            runtime
-                .state
-                .executions
-                .iter()
-                .find(|e| e.id == execution.id)
-                .unwrap()
-                .after
-                .as_deref(),
-            Some(head.as_str())
-        );
-        assert_eq!(
-            runtime
-                .state
-                .events
-                .iter()
-                .filter(|event| matches!(event.kind, EventKind::PlannerWorkspaceSnapshotted { .. }))
-                .count(),
-            1
-        );
-    }
-}
-
-#[test]
-fn legacy_planner_snapshot_readiness_requires_an_idle_prepared_owner() {
-    let (_temp, repo, service, _) = setup(false);
-    let mut runtime = service.runtime.lock().unwrap();
-    let mut job = runtime.jobs().unwrap().remove(0);
-    let exclusions = runtime.exclusions().unwrap();
-    runtime.attach_job_source(&mut job, &exclusions).unwrap();
-    let execution = &job.execution;
-    let path = Path::new(&execution.worktree);
-    let prepared = crate::workspace::prepare(&repo, path, &execution.before, &[]).unwrap();
-    let marker = crate::workspace_state::root(path)
-        .unwrap()
-        .join("project-ready");
-    let gate = fs::read(&marker).unwrap();
-    let head = interrupt_planner_snapshot(execution, &repo);
-    assert!(runtime.capture_planner_workspace(&execution.id).is_err());
-    assert_eq!(fs::read(&marker).unwrap(), gate);
-    runtime
-        .emit(EventKind::Prepared {
-            execution_id: execution.id.clone(),
-            head: prepared,
-        })
-        .unwrap();
-    // Even with preparation evidence, recovery cannot snapshot a live writer.
-    assert!(runtime.capture_planner_workspace(&execution.id).unwrap_err().contains("active writer"));
-    assert_eq!(fs::read(&marker).unwrap(), gate);
-    runtime
-        .emit(EventKind::Failed {
-            node: execution.node.clone(),
-            execution_id: Some(execution.id.clone()),
-            error: "interrupted".into(),
-            output_bytes: 0,
-            metrics: None,
-        })
-        .unwrap();
-    // A node retry may already have adopted the live HEAD as its Prepared
-    // input before failing the stale gate. The retained Planner selection must
-    // recover through that current owner, not revive the previous attempt.
-    let mut retry = execution.clone();
-    retry.id = Uuid::new_v4().to_string();
-    retry.before = head.clone();
-    runtime
-        .emit(EventKind::Started {
-            execution: retry.clone(),
-            message_sequences: None,
-            fresh_restart: false,
-        })
-        .unwrap();
-    runtime
-        .emit(EventKind::Prepared {
-            execution_id: retry.id.clone(),
-            head: head.clone(),
-        })
-        .unwrap();
-    runtime
-        .emit(EventKind::Failed {
-            node: retry.node.clone(),
-            execution_id: Some(retry.id.clone()),
-            error: "stale gate".into(),
-            output_bytes: 0,
-            metrics: None,
-        })
-        .unwrap();
-    assert!(runtime.capture_planner_workspace(&execution.id).unwrap_err().contains("ownership changed"));
-    runtime.capture_planner_workspace(&retry.id).unwrap();
-    assert_eq!(fs::read_to_string(&marker).unwrap(), head);
-    assert_eq!(
-        runtime
-            .state
-            .executions
-            .iter()
-            .find(|e| e.id == retry.id)
-            .unwrap()
-            .before,
-        head
-    );
-    assert!(runtime
-        .state
-        .executions
-        .iter()
-        .find(|e| e.id == execution.id)
-        .unwrap()
-        .after
-        .is_none());
 }
 
 #[test]
@@ -1444,17 +446,16 @@ console.log(JSON.stringify({ type: 'message_end', message: {
     .unwrap();
     let config: Config = serde_json::from_value(serde_json::json!({
         "repository": repo, "engine": "pi", "piCommand": "node", "piArgs": [script],
-        "model": "mock/workspace", "maxParallel": 2, "postTaskReview": false,
+        "model": "mock/workspace", "maxParallel": 2, "postTaskReview": false, "isolatedWorkspacesEnabled": true,
     }))
     .unwrap();
     let mut runtime = Runtime::open(&temp.path().join("runtime")).unwrap();
-    create_private(
-        &mut runtime,
+    runtime.create(
         Graph {
             nodes: ["root", "join"]
                 .into_iter()
                 .map(|name| Node {
-                    isolated_workspace: None,
+                    isolated_workspace: Some(true),
                     id: name.into(),
                     task: name.into(),
                 })
@@ -1470,11 +471,7 @@ console.log(JSON.stringify({ type: 'message_end', message: {
     .unwrap();
     runtime.set_route("graph").unwrap();
     runtime.approve().unwrap();
-    let mut running = runtime.jobs().unwrap().remove(0);
-    let exclusions = runtime.exclusions().unwrap();
-    runtime
-        .attach_job_source(&mut running, &exclusions)
-        .unwrap();
+    let running = runtime.jobs().unwrap().remove(0);
     crate::workspace::prepare(
         &repo,
         Path::new(&running.execution.worktree),
@@ -1545,34 +542,6 @@ console.log(JSON.stringify({ type: 'message_end', message: {
     drop(runtime);
     assert!(!service.planning.load(Ordering::SeqCst));
     assert!(!planner_conversation_stopped(&run_id).unwrap());
-}
-
-#[test]
-fn planner_ignores_legacy_private_selection_while_the_slot_is_available() {
-    let (_temp, repo, service, config) = setup(false);
-    let root = {
-        let mut runtime = service.runtime.lock().unwrap();
-        let job = runtime.jobs().unwrap().remove(0);
-        complete(&mut runtime, job)
-    };
-    record_legacy_selection(&service, &root);
-    let snapshot = turn(&service, &config).unwrap();
-    assert_planner_in_source(&snapshot, &repo);
-    let planning_id = &snapshot.planning.as_ref().unwrap().planning_id;
-    let selections: Vec<_> = snapshot
-        .events
-        .iter()
-        .filter_map(|event| match &event.kind {
-            EventKind::PlannerWorkspaceSelected { planning }
-                if &planning.planning_id == planning_id =>
-            {
-                Some(planning.workspace_execution_id.as_deref())
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(selections, [None]);
-    assert_planner_in_source(&turn(&service, &config).unwrap(), &repo);
 }
 
 #[test]
@@ -1650,7 +619,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         let cfg = runtime.state.config.as_mut().unwrap();
         cfg.pi_command = node_bin.clone();
         cfg.pi_args = vec![worker_script.to_string_lossy().into()];
-        cfg.isolate_parallel_nodes = false;
+        cfg.isolated_workspaces_enabled = false;
         runtime.state.isolated_workspaces = Some(false);
     }
     config.pi_command = node_bin;

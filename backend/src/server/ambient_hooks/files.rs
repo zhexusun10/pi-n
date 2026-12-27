@@ -53,22 +53,16 @@ enum Seen {
     // The previous sidecar left work for this registration. A missing file on
     // the very first scan must cancel it even if connection.json is also gone.
     Pending,
-    Active(Version, bool),
+    Active(Version),
     Failed(Option<Version>, Problem, Instant),
 }
 
-const RECEIVER_FILES: [&str; 2] = [STATUS_FILE, "connection.json"];
-
 fn missing_status(dir: &Path) -> bool {
-    RECEIVER_FILES.iter().any(|file| !dir.join(file).is_file())
+    !dir.join("connection.json").is_file()
 }
 
-// Show the fallback even if only a program can supply the message. This is
-// not a promise to wake a Run. Legacy script-only hooks have no wake route.
+// A handler can supply the message even when no default prompt is configured.
 fn default_target(def: &Definition, current: Option<&str>) -> Option<&'static str> {
-    if def.dynamic_prompt.is_none() && def.handler().is_none() {
-        return None;
-    }
     Some(match def.target_run_id.as_deref() {
         Some(id) if Some(id) == current => "current",
         Some(_) => "existing",
@@ -83,34 +77,19 @@ fn checked_scripts(
     definition: &Definition,
     dir: &Path,
     watch: Option<(&mut changes::Watches, &str)>,
-) -> Result<(Vec<PathBuf>, bool), Problem> {
-    let mut listener_scripts: Vec<_> = definition
-        .compact
-        .iter()
-        .flat_map(|plan| plan.listeners.iter())
+) -> Result<Vec<PathBuf>, Problem> {
+    let listeners = &definition.compact.listeners;
+    let listener_scripts: Vec<_> = listeners.iter()
         .filter_map(|listener| listener.program().script())
         .collect();
-    if let Source::Managed { script, .. } = &definition.source {
-        listener_scripts.push(script.as_str());
-    }
     let handler = definition.handler().and_then(compact::Program::script);
-    let condition = match &definition.condition {
-        Some(wake::Condition::Script(path)) => Some(path.as_str()),
-        _ => None,
-    };
-    // Named inputs and condition data files are deliberately late-bound: a
-    // pre-script may generate the input for the current delivery.
     if let Some((watches, id)) = watch {
         watches.scripts(
             id,
             listener_scripts
                 .iter()
                 .copied()
-                .chain(
-                    [handler, condition, definition.script_path()]
-                        .into_iter()
-                        .flatten(),
-                )
+                .chain(handler)
                 .map(|path| dir.join(path)),
         );
     }
@@ -118,43 +97,22 @@ fn checked_scripts(
         return Err(Problem::new("missing_script","$.handler","Handler script is not a file",
             "Save the script first. Relative script paths are resolved from hook.json, not the project directory."));
     }
-    if condition.is_some_and(|path| !dir.join(path).is_file()) {
-        return Err(Problem::new(
-            "missing_script",
-            "$.condition",
-            "Condition script is not a file",
-            "Check the condition script path relative to hook.json.",
-        ));
-    }
-    let missing_trigger = definition
-        .script_path()
-        .is_some_and(|path| !dir.join(path).is_file());
-    if missing_trigger && definition.dynamic_prompt.is_none() {
-        return Err(Problem::new(
-            "missing_script",
-            "$.triggerScript",
-            "Missing triggerScript",
-            "Check the triggerScript path relative to hook.json.",
-        ));
-    }
     let mut paths = Vec::with_capacity(listener_scripts.len());
     for script in listener_scripts {
         let path = listeners::script_path(dir, script).map_err(|_| {
-            let field = match &definition.compact {
-                Some(plan) if plan.listeners.len() > 1 => {
-                    plan.listeners.iter().position(|l| l.program().script()==Some(script))
-                        .map(|index| format!("$.listen[{index}]"))
-                        .unwrap_or_else(|| "$.listen".to_owned())
-                }
-                Some(_) => "$.listen".to_owned(),
-                None => "$.source.script".to_owned(),
+            let field = if listeners.len() > 1 {
+                listeners.iter().position(|l| l.program().script() == Some(script))
+                    .map(|index| format!("$.listen[{index}]"))
+                    .unwrap_or_else(|| "$.listen".to_owned())
+            } else {
+                "$.listen".to_owned()
             };
             Problem::new("missing_script",field,"Listener script is not a file",
                 "Save the listener script first. Relative script paths are resolved from hook.json.")
         })?;
         paths.push(path);
     }
-    Ok((paths, missing_trigger))
+    Ok(paths)
 }
 
 // Bound both arrays in the CLI response. Identical event patterns can have
@@ -162,12 +120,8 @@ fn checked_scripts(
 const CHECK_LIMIT: usize = 12;
 
 fn add_trigger_scope(report: &mut Value, definition: &Definition) {
-    if matches!(definition.source, Source::Managed { .. })
-        || definition
-            .compact
-            .as_ref()
-            .is_some_and(|plan| !plan.listeners.is_empty())
-    {
+    let plan = &definition.compact;
+    if !plan.listeners.is_empty() {
         report["restartDelayMs"] = json!(definition.restart_delay_ms());
         report["listenerExitHint"] = json!("Managed listeners restart even after a normal exit. To finish the entire Hook permanently, return finished:true from a handler or emit a finished control line on listen.stdout. See events.md.");
     }
@@ -184,32 +138,18 @@ fn add_trigger_scope(report: &mut Value, definition: &Definition) {
         }));
         events.push(event);
     };
-    let count = if let Some(plan) = &definition.compact {
-        if matches!(definition.source, Source::Internal {}) {
-            report["reentrant"] = json!(plan.reentrant);
-            report["reentryHint"] = json!(if plan.reentrant {
-                "This Hook can receive repeated turn endings in the same chain. Decide when to stop waking in the handler."
-            } else {
-                "External wakes do not count as turn callbacks. For repeated checks after a turn callback wakes a conversation, set reentrant:true. See events.md."
-            });
-        }
-        for (event, source, filters) in plan.event_scopes().take(CHECK_LIMIT) {
-            push(event, source, filters);
-        }
-        plan.event_scopes().len()
-    } else {
-        let source = if matches!(definition.source, Source::Internal {}) {
-            "internal"
+    if matches!(definition.source, Source::Internal {}) {
+        report["reentrant"] = json!(plan.reentrant);
+        report["reentryHint"] = json!(if plan.reentrant {
+            "This Hook can receive repeated turn endings in the same chain. Decide when to stop waking in the handler."
         } else {
-            "external"
-        };
-        let patterns = definition.wake_event.patterns();
-        for event in patterns.iter().take(CHECK_LIMIT) {
-            push(event, source, definition.match_fields.len());
-        }
-        report["hasCondition"] = json!(definition.condition.is_some());
-        patterns.len()
-    };
+            "External wakes do not count as turn callbacks. For repeated checks after a turn callback wakes a conversation, set reentrant:true. See events.md."
+        });
+    }
+    for (event, source, filters) in plan.event_scopes().take(CHECK_LIMIT) {
+        push(event, source, filters);
+    }
+    let count = plan.event_scopes().len();
     report["events"] = json!(events);
     report["triggerScope"] = Value::Array(scopes);
     report["triggerCount"] = json!(count);
@@ -221,23 +161,18 @@ fn add_trigger_scope(report: &mut Value, definition: &Definition) {
 // A paused check never publishes a definition, starts a process, fetches a
 // provider catalog or reads another conversation. Binding is checked on resume.
 fn paused_report(root: &Path, dir: &Path, hook: &FileHook) -> Value {
-    let inspect = || -> Result<(Definition, bool), Problem> {
+    let inspect = || -> Result<Definition, Problem> {
         let path = crate::path_safety::real_child_path(root, &dir.join("hook.json"), true)?
             .ok_or_else(missing_manifest)?;
         let metadata = fs::metadata(&path).map_err(|e| e.to_string())?;
         let definition = read_definition(&path, &metadata, hook.current.as_deref())?;
-        let (_, missing) = checked_scripts(&definition, dir, None)?;
-        Ok((definition, missing))
+        checked_scripts(&definition, dir, None)?;
+        Ok(definition)
     };
     let mut report = match inspect() {
-        Ok((definition, missing)) => {
-            let mut report = if missing {
-                json!({"status":"paused","code":"missing_script","validation":"degraded","retryable":false,
-                "path":"$.triggerScript","hint":"The trigger script is missing. The default prompt can still be sent after resume."})
-            } else {
-                json!({"status":"paused", "code":"paused","validation":"valid","retryable":false,
-                "hint":"Definition and referenced script files checked. The Hook remains paused. Targets, model settings and listener startup are checked on resume."})
-            };
+        Ok(definition) => {
+            let mut report = json!({"status":"paused", "code":"paused","validation":"valid","retryable":false,
+                "hint":"Definition and referenced script files checked. The Hook remains paused. Targets, model settings and listener startup are checked on resume."});
             add_trigger_scope(&mut report, &definition);
             report
         }
@@ -264,8 +199,8 @@ fn missing_manifest() -> Problem {
 // commands, event filters, prompts, credentials or the contents of a status file.
 fn check_report(root: &Path, hook: &FileHook) -> Result<Value, String> {
     let dir = hook_directory(root, &hook.project, &hook.id)?;
-    let (version, degraded) = match &hook.seen {
-        Some(Seen::Active(version, degraded)) => (version, *degraded),
+    let version = match &hook.seen {
+        Some(Seen::Active(version)) => version,
         Some(Seen::Failed(_, error, _)) => return Ok(error.report("invalid")),
         Some(Seen::Paused) => return Ok(paused_report(root, &dir, hook)),
         Some(Seen::Finished) => return Ok(finished_report()),
@@ -274,9 +209,8 @@ fn check_report(root: &Path, hook: &FileHook) -> Result<Value, String> {
     let active: ActiveHook = serde_json::from_str(&version.json).map_err(|e| e.to_string())?;
     let def = &active.definition;
     let mut report = json!({
-        "status":if degraded { "degraded" } else { "active" },
+        "status":"active",
         "scope":"configuration",
-        "format":if def.compact.is_some() { "compact" } else { "legacy" },
         "project":active.repository,
         "name":def.name.chars().take(160).collect::<String>(),
         "defaultTarget":default_target(def, hook.current.as_deref()),
@@ -295,30 +229,23 @@ fn check_report(root: &Path, hook: &FileHook) -> Result<Value, String> {
     // A configured listener is not a health check. Keep this projection well
     // below the CLI response cap even for large arrays or many selectors.
     add_trigger_scope(&mut report, def);
-    let has_http = if let Some(plan) = &def.compact {
-        report["listenerCount"] = json!(plan.listeners.len());
-        report["listenerTransports"] = json!(plan
-            .listeners
-            .iter()
-            .take(CHECK_LIMIT)
-            .map(|l| match l {
-                compact::Listener::Pipe { .. } => "stdout",
-                compact::Listener::Http(_) => "http",
-            })
-            .collect::<Vec<_>>());
-        if plan.listeners.len() > CHECK_LIMIT {
-            report["listenerTransportsTruncated"] = json!(true);
-        }
-        plan.listeners
-            .iter()
-            .any(|listener| matches!(listener, compact::Listener::Http(_)))
-    } else {
-        let managed = matches!(def.source, Source::Managed { .. });
-        report["listenerCount"] = json!(usize::from(managed));
-        report["listenerTransports"] = if managed { json!(["http"]) } else { json!([]) };
-        report["hasTriggerScript"] = json!(def.script_path().is_some());
-        managed
-    };
+    let plan = &def.compact;
+    report["listenerCount"] = json!(plan.listeners.len());
+    report["listenerTransports"] = json!(plan
+        .listeners
+        .iter()
+        .take(CHECK_LIMIT)
+        .map(|l| match l {
+            compact::Listener::Pipe { .. } => "stdout",
+            compact::Listener::Http(_) => "http",
+        })
+        .collect::<Vec<_>>());
+    if plan.listeners.len() > CHECK_LIMIT {
+        report["listenerTransportsTruncated"] = json!(true);
+    }
+    let has_http = plan.listeners
+        .iter()
+        .any(|listener| matches!(listener, compact::Listener::Http(_)));
     if has_http {
         report["httpListenerHint"] =
             json!("HTTP listeners must POST events. Their stdout is ignored.");
@@ -329,13 +256,6 @@ fn check_report(root: &Path, hook: &FileHook) -> Result<Value, String> {
     if def.accepts_external() && report["listenerCount"] == 0 {
         report["externalEventHint"] =
             json!("No managed listener is configured. External events require a separate sender.");
-    }
-    if degraded {
-        report["code"] = json!("missing_script");
-        report["path"] = json!("$.triggerScript");
-        report["error"] = json!("Missing triggerScript; dynamicPrompt will still be sent");
-        report["hint"] = json!("Check the script path relative to hook.json.");
-        report["retryable"] = json!(false);
     }
     Ok(report)
 }
@@ -373,43 +293,21 @@ fn write_invalid(
 ) -> Result<(), String> {
     let error = problem.summary();
     record_status(db, &hook.id, None, "invalid", Some(&error))?;
-    write_status(
-        root,
-        directory,
-        json!({"status":"invalid", "error":error}),
-        None,
-    )
+    write_connection(root, directory, json!({"status":"invalid", "error":error}))
 }
 
-fn write_status(
-    root: &Path,
-    directory: &Path,
-    connection: Value,
-    target: Option<&str>,
-) -> Result<(), String> {
+fn write_connection(root: &Path, directory: &Path, connection: Value) -> Result<(), String> {
     // A validation already in progress must not recreate a deleted directory
     // through write_file_no_follow's parent creation.
     let _edit = listeners::edit_guard()?;
     if crate::path_safety::real_child_path(root, directory, false)?.is_none() {
         return Ok(());
     }
-    // File tools return the whole file to the author. Publish a separate,
-    // allowlisted receipt, not the sender's connection details with fields removed.
-    let mut public = json!({"status":connection["status"]});
-    if let Some(target) = target {
-        public["defaultTarget"] = json!(target);
-    }
-    if let Some(error) = connection.get("error") {
-        public["error"] = error.clone();
-    }
-    for (name, value) in [("connection.json", connection), (STATUS_FILE, public)] {
-        let path = directory.join(name);
-        crate::path_safety::real_child_path(root, &path, true)?;
-        let mut bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
-        bytes.push(b'\n');
-        crate::path_safety::write_file_no_follow(&path, &bytes)?;
-    }
-    Ok(())
+    let path = directory.join("connection.json");
+    crate::path_safety::real_child_path(root, &path, true)?;
+    let mut bytes = serde_json::to_vec_pretty(&connection).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    crate::path_safety::write_file_no_follow(&path, &bytes)
 }
 
 fn activate(
@@ -469,7 +367,7 @@ fn activate(
     if let Some(target) = definition
         .target_run_id
         .as_ref()
-        .filter(|_| definition.condition.is_none() && definition.handler().is_none())
+        .filter(|_| definition.handler().is_none())
     {
         definition.record_target(db, &active.repository, target)?;
     }
@@ -485,15 +383,9 @@ fn publish_status(
     hook: &FileHook,
     directory: &Path,
     active: &ActiveHook,
-    missing_trigger: bool,
 ) -> Result<(), String> {
     let mut status = json!({"status":"active", "projectPath":active.repository,
         "definitionPath":crate::native::host_path(&directory.join("hook.json"))});
-    if missing_trigger {
-        // A pre-script failure is data for a prompt, not a veto on the wake.
-        status["status"] = json!("degraded");
-        status["error"] = json!("Missing triggerScript; dynamicPrompt will still be sent");
-    }
     if active.definition.accepts_external() {
         status["url"] = json!(format!(
             "http://127.0.0.1:{port}/ambient/{}/events",
@@ -501,23 +393,13 @@ fn publish_status(
         ));
         status["token"] = json!(hook.token);
     }
-    let error = status["error"].as_str().map(str::to_owned);
-    write_status(
-        root,
-        directory,
-        status,
-        default_target(&active.definition, hook.current.as_deref()),
-    )?;
+    write_connection(root, directory, status)?;
     record_status(
         db,
         &hook.id,
         Some(&active.definition.name),
-        if missing_trigger {
-            "degraded"
-        } else {
-            "active"
-        },
-        error.as_deref(),
+        "active",
+        None,
     )
 }
 
@@ -575,7 +457,7 @@ fn sync_one(
             hook.manifest = None;
             if dir.is_dir() {
                 let status = if finished { "finished" } else { "paused" };
-                write_status(root, &dir, json!({"status":status}), None)?;
+                write_connection(root, &dir, json!({"status":status}))?;
             }
             hook.seen = Some(if finished {
                 Seen::Finished
@@ -585,7 +467,7 @@ fn sync_one(
         }
         return Ok(());
     }
-    let candidate = (|| -> Result<Option<(ActiveHook, Version, bool)>, Problem> {
+    let candidate = (|| -> Result<Option<(ActiveHook, Version)>, Problem> {
         watches.manifest(&hook.id, &dir);
         let Some(file) = crate::path_safety::real_child_path(root, &dir.join("hook.json"), true)?
         else {
@@ -596,15 +478,14 @@ fn sync_one(
         let definition = hook.definition(&file, notified).inspect_err(|_| {
             watches.scripts(&hook.id, []);
         })?;
-        let (scripts, missing_trigger) =
-            checked_scripts(&definition, &dir, Some((watches, &hook.id)))?;
+        let scripts = checked_scripts(&definition, &dir, Some((watches, &hook.id)))?;
         let mut listeners = HashMap::new();
         for path in scripts {
             let metadata = fs::metadata(&path).map_err(|e| e.to_string())?;
             let modified = metadata.modified().map_err(|e| e.to_string())?;
             let len = metadata.len();
             let cached = match &hook.seen {
-                Some(Seen::Active(version, _)) if !notified && !work.scripts.contains(&hook.id) => {
+                Some(Seen::Active(version)) if !notified && !work.scripts.contains(&hook.id) => {
                     version
                         .listeners
                         .get(&path)
@@ -633,11 +514,7 @@ fn sync_one(
             .map_err(|_| {
                 Problem::new(
                     "invalid_project",
-                    if definition.compact.is_some() {
-                        "$.project"
-                    } else {
-                        "$.projectPath"
-                    },
+                    "$.project",
                     "Project directory unavailable",
                     "Use an accessible directory that does not contain Pi-n's data directory.",
                 )
@@ -650,34 +527,27 @@ fn sync_one(
             json: serde_json::to_string(&active).map_err(|e| e.to_string())?,
             listeners,
         };
-        Ok(Some((active, version, missing_trigger)))
+        Ok(Some((active, version)))
     })();
     let previous = hook.seen.as_ref();
     let (failed_version, error) = match candidate {
         Ok(None) => {
-            if !matches!(hook.seen, None | Some(Seen::Missing))
-                || RECEIVER_FILES.iter().any(|f| dir.join(f).is_file())
-            {
+            if !matches!(hook.seen, None | Some(Seen::Missing)) || !missing_status(&dir) {
                 deactivate(db, hook, &dir, true)?;
                 changes::subscription(root, &hook.id, None);
                 record_status(db, &hook.id, None, "inactive", None)?;
-                for file in RECEIVER_FILES {
-                    if let Some(path) =
-                        crate::path_safety::real_child_path(root, &dir.join(file), true)?
-                    {
-                        fs::remove_file(path).map_err(|e| e.to_string())?;
-                    }
+                if let Some(path) = crate::path_safety::real_child_path(root, &dir.join("connection.json"), true)? {
+                    fs::remove_file(path).map_err(|e| e.to_string())?;
                 }
             }
             hook.seen = Some(Seen::Missing);
             return Ok(());
         }
-        Ok(Some((active, version, missing))) => {
+        Ok(Some((active, version))) => {
             match previous {
-                Some(Seen::Active(last, was_missing)) if last == &version && !replaced => {
-                    if *was_missing != missing || missing_status(&dir) {
-                        publish_status(db, root, port, hook, &dir, &active, missing)?;
-                        hook.seen = Some(Seen::Active(version, missing));
+                Some(Seen::Active(last)) if last == &version && !replaced => {
+                    if missing_status(&dir) {
+                        publish_status(db, root, port, hook, &dir, &active)?;
                     }
                     return Ok(());
                 }
@@ -698,7 +568,7 @@ fn sync_one(
             let activation = match activate(db, service, root, port, hook, &dir, &active, &version)
             {
                 Ok(false) => return Ok(()),
-                Ok(true) => publish_status(db, root, port, hook, &dir, &active, missing),
+                Ok(true) => publish_status(db, root, port, hook, &dir, &active),
                 Err(error) => Err(error),
             };
             match activation {
@@ -707,12 +577,12 @@ fn sync_one(
                     {
                         changes::pending(root);
                     }
-                    hook.seen = Some(Seen::Active(version, missing));
+                    hook.seen = Some(Seen::Active(version));
                     return Ok(());
                 }
                 Err(error) => (
                     Some(version),
-                    Problem::activation(error).for_format(active.definition.compact.is_none()),
+                    Problem::activation(error),
                 ),
             }
         }
@@ -747,7 +617,7 @@ impl Registry {
         let mut query = db
             .prepare_cached(
                 "SELECT f.rowid,h.id,h.project,h.repository,h.token,
-                        EXISTS(SELECT 1 FROM internal_pending p WHERE p.hook=f.id), h.editor
+                        EXISTS(SELECT 1 FROM internal_pending p WHERE p.hook=f.id), h.current_run_id
                  FROM file_hooks f JOIN hooks h ON h.id=f.id WHERE f.rowid>?1 ORDER BY f.rowid",
             )
             .map_err(|e| e.to_string())?;
@@ -759,11 +629,7 @@ impl Registry {
                 project: row.get(2).map_err(|e| e.to_string())?,
                 repository: row.get(3).map_err(|e| e.to_string())?,
                 token: row.get(4).map_err(|e| e.to_string())?,
-                current: row
-                    .get::<_, String>(6)
-                    .map_err(|e| e.to_string())?
-                    .strip_prefix("current:")
-                    .map(str::to_owned),
+                current: row.get(6).map_err(|e| e.to_string())?,
                 seen: row
                     .get::<_, bool>(5)
                     .map_err(|e| e.to_string())?
@@ -1050,11 +916,8 @@ mod tests {
         pause(false);
         sync(&inbox.take(Duration::ZERO));
         assert!(!enabled());
-        let public = fs::read(file.with_file_name(STATUS_FILE)).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&public).unwrap()["status"],
-            "invalid"
-        );
+        let connection = fs::read(file.with_file_name("connection.json")).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&connection).unwrap()["status"], "invalid");
     }
 
     #[test]
@@ -1131,7 +994,7 @@ mod tests {
         drop(db);
         // A new receiver and registry must use the DB even if status files
         // were lost or the user has since edited the original manifest.
-        fs::remove_file(dir.join(STATUS_FILE)).unwrap();
+        fs::remove_file(dir.join("connection.json")).unwrap();
         fs::write(&file, json!({"on":"*","prompt":"replacement"}).to_string()).unwrap();
         let db = initialize_database(&root).unwrap();
         let (_inbox, report) = load(&db);
@@ -1144,7 +1007,7 @@ mod tests {
             )
             .unwrap());
         let status: Value =
-            serde_json::from_slice(&fs::read(dir.join(STATUS_FILE)).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(dir.join("connection.json")).unwrap()).unwrap();
         assert_eq!(status, json!({"status":"finished"}));
     }
 
@@ -1216,10 +1079,6 @@ mod tests {
             Some("current")
         );
         assert_eq!(
-            classify(json!({"name":"legacy","wakeEvent":"x","triggerScript":"a.js"})),
-            None
-        );
-        assert_eq!(
             classify(json!({"on":"x", "handler":"a.js", "prompt":"go"})),
             Some("new-direct")
         );
@@ -1242,31 +1101,21 @@ mod tests {
     }
 
     #[test]
-    fn ambient_watch_migrates_and_loads_only_new_registrations() {
+    fn ambient_watch_loads_only_new_registrations() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         assert!(database(root).is_err());
         let path = root.join("ambient-hooks.sqlite");
         assert!(!path.exists());
-        Connection::open(path)
-            .unwrap()
-            .execute_batch(
-                "CREATE TABLE file_hooks (id TEXT PRIMARY KEY, active_definition TEXT);
-             INSERT INTO file_hooks(id) VALUES('old');",
-            )
-            .unwrap();
         let db = initialize_database(root).unwrap();
-        db.execute(
-            "INSERT INTO hooks VALUES ('old','project','repo','token','',NULL)",
-            [],
-        )
-        .unwrap();
+        db.execute_batch("INSERT INTO file_hooks(id) VALUES('old');
+            INSERT INTO hooks VALUES ('old','project','repo','token',NULL);").unwrap();
         let mut registry = Registry::default();
         registry.refresh(&db).unwrap();
         assert_eq!(registry.hooks["old"].token, "token");
         let cursor = registry.last_row;
         db.execute_batch(
-            "INSERT INTO hooks VALUES ('new','project','repo','token2','',NULL);
+            "INSERT INTO hooks VALUES ('new','project','repo','token2',NULL);
                           INSERT INTO file_hooks(id) VALUES('new');",
         )
         .unwrap();
@@ -1304,7 +1153,7 @@ mod tests {
             manifest: None,
         };
         let manifest = |name: &str| {
-            json!({"name":name,"wakeEvent":"build","matchFields":{},"dynamicPrompt":"report"})
+            json!({"name":name,"on":"build","prompt":"report"})
                 .to_string()
         };
         fs::write(&file, manifest("old")).unwrap();
@@ -1352,10 +1201,9 @@ mod tests {
                 "require('fs').appendFileSync('log','x')",
             )
             .unwrap();
-            let body = json!({"name":name,"source":{"type":"internal"},"wakeEvent":internal::EVENT,
-                "triggerScript":"scripts/log.cjs"});
+            let body = json!({"name":name,"on":"pi:conversation.turn.ended","handler":"scripts/log.cjs"});
             fs::write(&manifest, body.to_string()).unwrap();
-            let definition: Definition = serde_json::from_value(body).unwrap();
+            let definition = test_definition(body);
             let repository = definition
                 .repository(repo.to_str().unwrap(), &root)
                 .unwrap();
@@ -1365,11 +1213,11 @@ mod tests {
             })
             .unwrap();
             for n in 0..count {
-                let event = format!("turn:{name}:{n}");
-                let data = json!({"id":event,"type":internal::EVENT,"payload":{"runId":name,"status":"completed"}});
+                let event = format!("pi:turn:{name}:{n}");
+                let data = json!({"id":event,"type":"pi:conversation.turn.ended","payload":{"runId":name,"status":"completed"}});
                 db.execute(
-                    "INSERT INTO internal_pending VALUES(?1,?2,?3,?4,'[]')",
-                    params![id, event, version, data.to_string()],
+                    "INSERT INTO internal_pending VALUES(?1,?2,?3,?4,?5)",
+                    params![id, event, version, data.to_string(), json!(internal::Origin::default()).to_string()],
                 )
                 .unwrap();
             }
@@ -1387,7 +1235,7 @@ mod tests {
         fs::remove_file(removed).unwrap();
         fs::write(
             changed,
-            json!({"name":"edited","wakeEvent":"different","triggerScript":"scripts/log.cjs"})
+            json!({"name":"edited","on":"different","handler":"scripts/log.cjs"})
                 .to_string(),
         )
         .unwrap();

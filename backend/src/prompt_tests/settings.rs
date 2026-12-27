@@ -4,12 +4,10 @@ use super::*;
 fn planning_preflight_checks_model_format() {
     let mut config = Config {
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         environment: None,
         repository: "/tmp/fake".into(),
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         model: "".into(),
         thinking_level: "medium".into(),
         max_parallel: 4,
@@ -43,12 +41,10 @@ fn planning_preflight_checks_model_format() {
 fn planning_preflight_fetches_catalog_only_once_for_both_roles() {
     let config = Config {
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         environment: None,
         repository: "/tmp/fake".into(),
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         model: "example/test".into(),
         thinking_level: "medium".into(),
         max_parallel: 2,
@@ -202,13 +198,13 @@ fn saving_node_model_settings_targets_failed_and_unstarted_nodes_only_in_the_req
         result["snapshot"]["nodes"]["task"]["modelConfig"]["model"],
         "new/coder"
     );
-    assert_eq!(result["snapshot"]["nodes"]["task"]["modelRetry"], true);
+    assert!(result["snapshot"]["nodes"]["task"].get("modelRetry").is_none());
     assert_eq!(result["snapshot"]["nodes"]["pending"]["status"], "blocked");
     assert_eq!(
         result["snapshot"]["nodes"]["pending"]["modelConfig"]["model"],
         "new/coder"
     );
-    assert_eq!(result["snapshot"]["nodes"]["pending"]["modelRetry"], false);
+    assert!(result["snapshot"]["nodes"]["pending"].get("modelRetry").is_none());
     assert_eq!(
         result["snapshot"]["executions"].as_array().unwrap().len(),
         1
@@ -277,8 +273,8 @@ fn save_config_updates_bootstrap_and_persists() {
     assert_eq!(initial.config.max_feedback, DEFAULT_MAX_FEEDBACK);
     assert!(initial.config.auto_approve);
     assert!(initial.config.post_task_review);
-    assert!(initial.config.planner_write_tools);
-    assert!(initial.config.feedback_enabled);
+    assert!(!initial.config.isolated_workspaces_enabled);
+    assert!(!initial.config.feedback_enabled);
     let mut legacy = serde_json::to_value(&initial.config).unwrap();
     assert!(legacy.get("isolateParallelNodes").is_none());
     assert!(legacy.get("strictWorkspaceIsolation").is_none());
@@ -295,9 +291,6 @@ fn save_config_updates_bootstrap_and_persists() {
         feedback_enabled: false,
         environment: None,
         repository: temp_dir.path().to_string_lossy().into(),
-        // Saving from an older client cannot reintroduce global overrides.
-        isolate_parallel_nodes: false,
-        strict_workspace_isolation: true,
         model: "openai/gpt-4o".into(),
         role_models: Default::default(),
         thinking_level: "high".into(),
@@ -305,7 +298,7 @@ fn save_config_updates_bootstrap_and_persists() {
         max_feedback: 3,
         auto_approve: true,
         post_task_review: false,
-        planner_write_tools: false,
+        isolated_workspaces_enabled: true,
         #[cfg(feature = "fixture")]
         engine: "pi".into(),
         #[cfg(feature = "fixture")]
@@ -315,7 +308,7 @@ fn save_config_updates_bootstrap_and_persists() {
     };
     // Saving defaults while a serial execution is active must not mutate its
     // binding, model, projection version, or durable event history.
-    let (before, version) = {
+    let (before, wire, version) = {
         let mut runtime = service.runtime.lock().unwrap();
         runtime
             .create(
@@ -337,13 +330,14 @@ fn save_config_updates_bootstrap_and_persists() {
             .unwrap();
         (
             serde_json::to_value(&runtime.state).unwrap(),
+            snapshot_wire(&runtime.state, false).unwrap(),
             runtime.snapshot_version(),
         )
     };
     service.driving.store(true, Ordering::SeqCst);
     let updated = save_config(new_config.clone(), &service).unwrap();
     service.driving.store(false, Ordering::SeqCst);
-    assert_eq!(updated.snapshot, before);
+    assert_eq!(updated.snapshot, wire);
     {
         let runtime = service.runtime.lock().unwrap();
         assert_eq!(runtime.snapshot_version(), version);
@@ -370,13 +364,14 @@ fn save_config_updates_bootstrap_and_persists() {
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(&config_file).unwrap()).unwrap();
     assert!(saved.get("isolateParallelNodes").is_none());
     assert!(saved.get("strictWorkspaceIsolation").is_none());
+    assert!(saved.get("plannerWriteTools").is_none());
     let saved_disk: Config = serde_json::from_value(saved).unwrap();
     assert_eq!(saved_disk.model, "openai/gpt-4o");
     assert_eq!(saved_disk.thinking_level, "high");
     assert!(saved_disk.auto_approve);
     assert!(
-        !saved_disk.planner_write_tools,
-        "Planner tool settings must persist"
+        saved_disk.isolated_workspaces_enabled,
+        "Workspace settings must persist"
     );
 
     // 4. Verify new bootstrap reloads the persisted config
@@ -386,7 +381,7 @@ fn save_config_updates_bootstrap_and_persists() {
     assert_eq!(reloaded.config.max_parallel, 2);
     assert_eq!(reloaded.config.max_feedback, 3);
     assert!(reloaded.config.auto_approve);
-    assert!(!reloaded.config.planner_write_tools);
+    assert!(reloaded.config.isolated_workspaces_enabled);
     assert!(!reloaded.config.feedback_enabled);
     assert_eq!(
         reloaded.effective_role_models.get("planner").unwrap(),

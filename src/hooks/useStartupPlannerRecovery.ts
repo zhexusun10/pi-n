@@ -45,7 +45,9 @@ export function useStartupPlannerRecovery(options: Options) {
       const switched = snapshot.runId !== snapshots.getView().runId;
       if (!current() || !snapshotBelongsToWorkspace(snapshot, repository) || (runId && snapshot.runId !== runId) ||
         !snapshots.commit(snapshot, { since, view: "select" })) return false;
-      onSelect(snapshot, switched);
+      const selected = snapshots.getView();
+      if (!current() || !snapshots.connected(since) || selected.runId !== snapshot.runId) return false;
+      onSelect(selected, switched);
       return true;
     };
     let planningId: string | undefined;
@@ -53,17 +55,18 @@ export function useStartupPlannerRecovery(options: Options) {
     let idleAttempts = 0;
     const poll = async () => {
       if (!current()) return;
+      const since = snapshots.capture();
+      const ownsRead = () => current() && snapshots.connected(since);
       try {
-        const since = snapshots.capture();
         let summary = planningId ? await plannerQueries.getPlanning(planningId, abort.signal)
           : (await plannerQueries.activePlannings(repository, abort.signal)).find(item => item.status === "running" && belongs(item));
-        if (!current() || !summary || !belongs(summary)) return;
+        if (!ownsRead() || !summary || !belongs(summary)) return;
         if (summary.status === "running") {
           const view = snapshots.getView();
-          const known = view.runId === summary.runId && view.planningId === summary.planningId &&
+          const known = view.eventCursor !== undefined && view.runId === summary.runId && view.planningId === summary.planningId &&
             view.planning?.planningId === summary.planningId && view.planning.status === "running";
           const snapshot = known ? view : await plannerQueries.snapshotForRun(summary.runId!, abort.signal);
-          if (!current()) return;
+          if (!ownsRead() || !belongs(summary)) return;
           const restored = runningPlanningFromSnapshot(summary, snapshot, repository);
           if (!restored) {
             if (runId === snapshot.runId) select(snapshot, since);
@@ -79,7 +82,7 @@ export function useStartupPlannerRecovery(options: Options) {
         } else {
           if (summary.status === "success") {
             const snapshot = await plannerQueries.getPlanningSnapshot(summary.planningId, repository, abort.signal);
-            if (snapshot.runId !== summary.runId || !select(snapshot, since)) return;
+            if (!ownsRead() || snapshot.runId !== summary.runId || !select(snapshot, since)) return;
           } else {
             void recovery.finish(recovery.begin(repository), summary, summary.planningId);
           }
@@ -87,7 +90,7 @@ export function useStartupPlannerRecovery(options: Options) {
           finished = true;
         }
       } catch (error) {
-        if (current()) console.warn("Planning recovery:", error);
+        if (ownsRead()) console.warn("Planning recovery:", error);
       }
     };
     const stop = startVisibilityPolling(async () => {

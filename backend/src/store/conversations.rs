@@ -3,7 +3,7 @@
 //! the canonical reducer remains the authority for phase and active work.
 use crate::model::RunPhase;
 use crate::model::{project_event, Event, Snapshot};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -63,10 +63,7 @@ impl super::Store {
         self.connection
             .query_row(
                 "SELECT timestamp, (
-                    SELECT CASE kind
-                        WHEN 'planning_started' THEN json_extract(payload, '$.goal')
-                        WHEN 'created' THEN COALESCE(json_extract(payload, '$.goal'), json_extract(payload, '$.graph.originalGoal'))
-                    END
+                    SELECT json_extract(payload, '$.goal')
                     FROM events
                     WHERE run_id = ?1 AND kind IN ('planning_started', 'created')
                     ORDER BY sequence LIMIT 1
@@ -180,14 +177,7 @@ fn open_catalog_entry(
     file_id: Option<u128>,
     catalogs: &mut HashMap<PathBuf, CatalogSlot>,
 ) -> Result<Arc<Mutex<Catalog>>, String> {
-    // Never call Store::open here: this worker must not initialize or
-    // migrate a database, take the store write lock, or touch runtime state.
-    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| e.to_string())?;
-    connection
-        .busy_timeout(std::time::Duration::from_secs(2))
-        .map_err(|e| e.to_string())?;
-    super::validate_database(&connection)?;
+    let connection = super::open_projection_reader(path)?;
     let catalog = Arc::new(Mutex::new(Catalog {
         connection,
         version: None,

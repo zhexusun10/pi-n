@@ -345,6 +345,12 @@ function fastBaselineFingerprint(installationRoot = root, baseline = lock) {
     const digest = createHash("sha256");
     digest.update(`${installationRoot}\0${baseline.forkCommit}\0${baseline.packageVersion}\0${baseline.packageLockSha256}\0`);
     digest.update(`${piIdentityToken}\0`);
+    // Reused SDK stamps are installation-scoped, never user-selection-scoped.
+    // A standalone Pi baseline fixture may not include the Piⁿ declaration.
+    for (const file of ["engine/contracts/bundled-extensions.json", "package.json", "engine/pi-lock.json"]) {
+      const path = join(installationRoot, file);
+      digest.update(existsSync(path) ? hash(path) : "-").update("\0");
+    }
     digest.update(`${piPkgStat.size}:${piPkgStat.mtimeMs}\0${piLockStat.size}:${piLockStat.mtimeMs}\0${modulesStat.mtimeMs}\0`);
     digest.update(`${depMarker}\0`);
     digest.update(`${depPkgStat.size}:${depPkgStat.mtimeMs}\0${depLockStat.size}:${depLockStat.mtimeMs}\0`);
@@ -396,7 +402,7 @@ export function verifyRuntimeBaseline({ installationRoot = root, baseline = lock
     ? join(process.env.PI_N_RUNTIME_CACHE_DIR, "baseline")
     : join(tmpdir(), "pi-n-pi-baseline-cache");
   const stampKey = createHash("sha256")
-    .update(`v2\0${contextKey}\0${installationRoot}\0${fingerprint}`)
+    .update(`v1\0${contextKey}\0${installationRoot}\0${fingerprint}`)
     .digest("hex");
   const stampFile = join(cacheDir, `${stampKey}.json`);
   const lockFile = join(cacheDir, `${stampKey}.lock`);

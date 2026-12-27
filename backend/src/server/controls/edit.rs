@@ -42,7 +42,9 @@ impl RunCommand<'_> {
             EditTarget::Planner { .. } => RunDecision::PlannerEdit,
             EditTarget::Node { node, .. } | EditTarget::Unstarted { node } => RunDecision::NodeEdit(node),
         };
-        if !decision.is_current(&runtime.state, edit.branch_sequence) {
+        if !runtime.state.observed(&edit.run_id, edit.branch_sequence)
+            || !decision.is_current(&runtime.state, edit.branch_sequence)
+        {
             return Err(ApiError::conflict("Conversation changed. Reload before editing this message."));
         }
         match target {
@@ -81,13 +83,8 @@ fn edit_planner(
         ..
     } = edit;
     let state = &runtime.state;
-    if state.plan_type.as_deref() != Some("graph") {
-        return Err("Select the active Graph Planner conversation".into());
-    }
-    if state.phase.owns_publication() {
-        return Err(ApiError::conflict(
-            "Wait for publication before editing the Planner",
-        ));
+    if !state.run_projection().capabilities.edit_planner.allowed {
+        return Err(ApiError::conflict("Planner history is no longer editable"));
     }
     let has_images = images.as_ref().is_some_and(|items| !items.is_empty());
     if Uuid::parse_str(&request_id).is_err() {
@@ -99,7 +96,7 @@ fn edit_planner(
     let repository = PathBuf::from(&state.config.as_ref().ok_or("Missing config")?.repository);
     crate::workspace::validate_binding(&repository)?;
     crate::session_branch::ensure_planner_marker(&runtime.root, state)?;
-    let (branch, mut planner_cut) = planner_edit::prepare(
+    let (branch, planner_cut) = planner_edit::prepare(
         runtime,
         &repository,
         old_text.trim(),
@@ -116,19 +113,18 @@ fn edit_planner(
     let branch = branch
         .map(crate::session_branch::UserBranch::stage)
         .transpose()?;
-    planner_cut.reserve_replacement(request_id, images, branch.as_ref().map(|b| b.planned_marker()));
+    let literal_slash = crate::session_branch::literal_slash_for_edit(branch.as_ref(), &instruction, has_images);
+    let from_message_timestamp = branch.as_ref().and_then(|branch| branch.selected_timestamp);
+    let from_occurrence = branch.as_ref().map(|branch| branch.selected_occurrence);
+    let planner_cut = planner_cut.reserve_replacement(request_id, images, branch.map(|b| b.session_cut));
     Ok(EventKind::PlannerConversationEdited {
-        literal_slash: crate::session_branch::literal_slash_for_edit(
-            branch.as_ref(),
-            &instruction,
-            has_images,
-        ),
+        literal_slash,
         old_instruction: old_text.trim().into(),
         instruction: instruction.trim().into(),
         first_turn,
         selected_version,
-        from_message_timestamp: branch.as_ref().and_then(|branch| branch.selected_timestamp),
-        from_occurrence: branch.as_ref().map(|branch| branch.selected_occurrence),
-        planner_cut: Some(planner_cut),
+        from_message_timestamp,
+        from_occurrence,
+        planner_cut,
     })
 }

@@ -1,3 +1,5 @@
+import { runFixture } from "./fixtures/run-snapshot.ts";
+import { routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import test, { before, after } from "node:test";
 import { expect } from "@playwright/test";
@@ -8,7 +10,7 @@ let server;
 let browser;
 
 before(async () => {
-  server = await createServer({ cacheDir: "node_modules/.vite-composer-commands", server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false, watch: null },
+  server = await createServer({ cacheDir: "node_modules/.vite-composer-commands", server: { host: "127.0.0.1", port: 0, strictPort: false, open: false, hmr: false, watch: null },
     plugins: [{ name: "composer-commands-fixture", configureServer(vite) {
       vite.middlewares.use(async (req, res, next) => {
         if (!req.url.startsWith("/__commands")) return next();
@@ -36,7 +38,7 @@ test("composer model scope, slash completion, blocking and extension dialogs", a
     const renames = [];
     const errors = [];
     page.on("pageerror", error => errors.push(String(error)));
-    await page.route("**/api/*", async route => {
+    await routeFixtureApi(page, async route => {
       const request = route.request();
       const body = request.postDataJSON();
       let result = [];
@@ -46,7 +48,7 @@ test("composer model scope, slash completion, blocking and extension dialogs", a
       if (request.url().endsWith("/composer_rename")) {
         renames.push(body);
         result = {
-          runId: body.runId,
+          ...runFixture(body.runId, 2, { active: true, live: true, activity: ["nodeRunning"] }),
           title: body.title,
           originalGoal: "Original prompt", graph: { nodes: [{ id: "a", task: "t" }, { id: "b", task: "t" }], edges: [] },
           config: { repository: "/project", model: "test/one", thinkingLevel: "low", maxParallel: 2, maxFeedback: 2, autoApprove: true },
@@ -276,7 +278,7 @@ test("composer model scope, slash completion, blocking and extension dialogs", a
 test("Esc keeps slash suggestions closed while typing until a fresh slash", async () => {
   const page = await browser.newPage();
   try {
-    await page.route("**/api/*", route => {
+    await routeFixtureApi(page, route => {
       const command = route.request().url().split("/").at(-1);
       const result = command === "list_files" ? { files: [] } : command === "list_skills" ? { skills: [] }
         : command === "provider_auth" ? { providers: [], models: [] } : { instance: "host", commands: [] };
@@ -309,7 +311,7 @@ test("explicit /goal tasks survive paste and draft restoration; other pasted and
   const page = await context.newPage();
   const probes = [];
   try {
-    await page.route("**/api/*", route => {
+    await routeFixtureApi(page, route => {
       const command = route.request().url().split("/").at(-1);
       if (["extension_command", "composer_command", "list_skills"].includes(command)) probes.push(command);
       const result = command === "list_files" ? { files: [] } : command === "list_skills" ? { skills: [] }
@@ -396,7 +398,7 @@ test("/goal has no Pi badge, starts a real turn and stays out of Compile nodes",
   try {
     let enabled = true;
     const executed = [];
-    await page.route("**/api/*", route => {
+    await routeFixtureApi(page, route => {
       const command = route.request().url().split("/").at(-1);
       const body = route.request().postDataJSON();
       let result = command === "list_files" ? { files: [] } : command === "list_skills" ? { skills: [] }
@@ -442,7 +444,7 @@ test("web search login completes from a slash query or partial extension argumen
   const page = await browser.newPage();
   try {
     const executed = [];
-    await page.route("**/api/*", route => {
+    await routeFixtureApi(page, route => {
       const command = route.request().url().split("/").at(-1);
       const body = route.request().postDataJSON();
       let result = command === "list_files" ? { files: [] } : command === "list_skills" ? { skills: [] }
@@ -478,7 +480,7 @@ test('missing timeout commands explain availability and never become prompts', a
     const released = [];
     let available = false;
     let fail = false;
-    await page.route('**/api/*', async route => {
+    await routeFixtureApi(page, async route => {
       const request = route.request();
       const body = request.postDataJSON();
       let result = [];
@@ -533,7 +535,7 @@ test('background Bash commands never fall back to another job registry while wor
     const executions = [];
     let standalone = 0;
     let notices = [];
-    await page.route('**/api/*', async route => {
+    await routeFixtureApi(page, async route => {
       const request = route.request();
       const body = request.postDataJSON();
       const active = request.url().endsWith('/composer_command');
@@ -589,7 +591,7 @@ test("standalone extension commands work before a conversation and follow the se
       const cancelled = [];
       const commands = ["custom-help", "provider-preferences", "api-options", "mcp", "custom-settings"].map(name => ({ name, source: "extension" }));
       let liveRequests = 0;
-      await page.route("**/api/*", async route => {
+      await routeFixtureApi(page, async route => {
         const url = route.request().url();
         const body = route.request().postDataJSON();
         let result = [];
@@ -667,7 +669,7 @@ test("standalone commands follow the home model and show only the extension noti
   const page = await browser.newPage();
   try {
     const executed = [];
-    await page.route("**/api/*", async route => {
+    await routeFixtureApi(page, async route => {
       const { operation, model, home, draftId, mode, instance } = route.request().postDataJSON();
       let result = {};
       if (route.request().url().endsWith("/provider_auth")) result = { providers: [], models: [] };
@@ -717,7 +719,7 @@ test('Fast bolt toggles independently to the left of OpenAI/Codex models without
       provider, id: 'gpt', name: 'GPT', api: 'mock', available: true, contextWindow: 1000,
       thinkingLevels: ['low', 'high'], thinkingLevelFallbacks: {},
     }));
-    await page.route('**/api/*', async route => {
+    await routeFixtureApi(page, async route => {
       const url = route.request().url();
       const body = route.request().postDataJSON();
       let result = {};
@@ -885,7 +887,7 @@ test('idle /timeout uses the shared Direct and Planner Run or a specific Compile
   try {
     const executions = [];
     let catalogMode;
-    await page.route('**/api/*', async route => {
+    await routeFixtureApi(page, async route => {
       const body = route.request().postDataJSON();
       let result = {};
       if (route.request().url().endsWith('/provider_auth')) result = { providers: [], models: [] };
@@ -923,7 +925,7 @@ test('Fast in an idle Compile composer targets its Run and never sends a model p
   const page = await browser.newPage();
   try {
     const executions = [];
-    await page.route('**/api/*', async route => {
+    await routeFixtureApi(page, async route => {
       const body = route.request().postDataJSON();
       let result = {};
       if (route.request().url().endsWith('/provider_auth')) result = { providers: [], models: [] };
@@ -957,7 +959,7 @@ test('home menu browsing never binds an ordinary message to a disposable process
   try {
     const catalogs = [];
     let expired = false;
-    await page.route('**/api/*', async route => {
+    await routeFixtureApi(page, async route => {
       const body = route.request().postDataJSON();
       let result = {};
       if (route.request().url().endsWith('/provider_auth')) result = { providers: [], models: [] };
@@ -995,7 +997,7 @@ test("extension catalogs show loading and retry, refresh selections and reject s
     const reads = [];
     page.setDefaultTimeout(5_000);
     let disabled = false;
-    await page.route("**/api/*", async route => {
+    await routeFixtureApi(page, async route => {
       const url = route.request().url();
       const body = route.request().postDataJSON();
       if (url.endsWith('/extension_command')) { reads.push(route); return; }
@@ -1053,7 +1055,7 @@ test("arbitrary extension dialogs support filtering, keyboard selection, IME and
   try {
     const jobs = new Map();
     const replies = [];
-    await page.route('**/api/*', async route => {
+    await routeFixtureApi(page, async route => {
       const url = route.request().url();
       const body = route.request().postDataJSON();
       let result = url.endsWith('/list_files') ? { files: [] } : url.endsWith('/list_skills') ? { skills: [] }
@@ -1126,7 +1128,7 @@ test("a delayed model command cannot overwrite newer settings in the same conver
       let catalogRequest;
       const errors = [];
       page.on("pageerror", error => errors.push(String(error)));
-      await page.route("**/api/*", async route => {
+      await routeFixtureApi(page, async route => {
         const url = route.request().url();
         if (url.endsWith("/provider_auth")) { catalogRequest = route; return; }
         const result = url.endsWith("/list_files") ? { files: [] } : url.endsWith("/list_skills") ? { skills: [] }
@@ -1166,7 +1168,7 @@ test("a delayed live catalog cannot dispatch a command into a replacement attemp
       const calls = [];
       let held;
       const events = [];
-      await page.route("**/api/*", route => {
+      await routeFixtureApi(page, route => {
         const request = route.request();
         const body = request.postDataJSON();
         let result = request.url().endsWith("/provider_auth") ? { providers: [],
@@ -1246,7 +1248,7 @@ test("unresolved and rejected live catalogs never run standalone or submit a pri
   const page = await browser.newPage();
   try {
     const requests = [];
-    await page.route("**/api/*", route => {
+    await routeFixtureApi(page, route => {
       const request = route.request();
       if (request.url().endsWith("/composer_command") || request.url().endsWith("/extension_command")) {
         requests.push(request.postDataJSON());
@@ -1264,6 +1266,15 @@ test("unresolved and rejected live catalogs never run standalone or submit a pri
       await expect(page.locator('.prompt-command-popover[role="alert"]')).toContainText("重试");
       assert.deepEqual(JSON.parse(await page.locator("output").textContent()).calls, []);
       assert.deepEqual(requests.map(body => [body.operation, body.executionId]), suffix ? [] : [["catalog", "exec-a-A"]]);
+      if (suffix) {
+        await input.fill("/thinking low");
+        await input.press("Escape");
+        await input.press("Enter");
+        await expect(input).toBeEnabled();
+        await expect(input).toHaveValue("/thinking low");
+        assert.deepEqual(JSON.parse(await page.locator("output").textContent()).calls, []);
+        assert.deepEqual(requests, []);
+      }
     }
   } finally { await page.close(); }
 });
@@ -1274,7 +1285,7 @@ test("live dispatch rejects a changed catalog and keeps /timeout and registered 
     const commands = ["inspect", "timeout", "codex", "codex-fast"].map(name => ({ name, source: "extension" }));
     let catalog = { instance: "pi-A", commands };
     const executed = [];
-    await page.route("**/api/*", route => {
+    await routeFixtureApi(page, route => {
       const request = route.request();
       const body = request.postDataJSON();
       let result = request.url().endsWith("/provider_auth") ? { providers: [], models: [] } : [];
@@ -1316,7 +1327,7 @@ test("a delayed Home command catalog cannot promote the menu worker or clear new
   try {
     let catalog;
     const executed = [];
-    await page.route("**/api/*", route => {
+    await routeFixtureApi(page, route => {
       const body = route.request().postDataJSON();
       if (body.operation === "catalog" && route.request().url().endsWith("/extension_command")) { catalog = route; return; }
       if (body.operation === "execute") executed.push(body);
@@ -1359,7 +1370,7 @@ test("returning to a live process cannot let an old command cancel the new comma
     const replies = [];
     const errors = [];
     page.on("pageerror", error => errors.push(String(error)));
-    await page.route("**/api/*", async route => {
+    await routeFixtureApi(page, async route => {
       const body = route.request().postDataJSON();
       let result = [];
       if (route.request().url().endsWith("/provider_auth")) result = { providers: [], models: [], warning: null };
@@ -1435,7 +1446,7 @@ test("scope changes and unmount cancel in-flight and subsequent Pi dialogs on th
       const responses = [];
       let events = [];
       let firstPoll = true;
-      await page.route("**/api/*", async route => {
+      await routeFixtureApi(page, async route => {
         const body = route.request().postDataJSON();
         let result = [];
         if (route.request().url().endsWith("/provider_auth")) result = { providers: [], models: [], warning: null };
@@ -1500,7 +1511,7 @@ test("slash command confirmation notices auto-dismiss and reset on repeat, while
     const errors = [];
     page.on("pageerror", error => errors.push(String(error)));
     await page.clock.install();
-    await page.route("**/api/*", async route => {
+    await routeFixtureApi(page, async route => {
       const url = route.request().url();
       const body = route.request().postDataJSON();
       let result = [];
@@ -1562,7 +1573,7 @@ test("unrecognized slash prompts work with attachments and catalog failures whil
     const errors = [];
     let catalogFails = false;
     page.on("pageerror", error => errors.push(String(error)));
-    await page.route("**/api/*", async route => {
+    await routeFixtureApi(page, async route => {
       const url = route.request().url();
       if (url.endsWith("/extension_command")) {
         if (catalogFails) {
@@ -1631,7 +1642,7 @@ test("/reload invalidates cached command catalog so newly registered commands ar
     const executed = [];
     let reloaded = false;
     page.on("pageerror", error => errors.push(String(error)));
-    await page.route("**/api/*", async route => {
+    await routeFixtureApi(page, async route => {
       const url = route.request().url();
       if (url.endsWith("/extension_command")) {
         const body = route.request().postDataJSON();
@@ -1685,7 +1696,7 @@ test("inline composer model selector uses white rounded cards with a thinking-le
     const errors = [];
     let hiddenModels = [];
     page.on("pageerror", error => errors.push(String(error)));
-    await page.route("**/api/*", async route => {
+    await routeFixtureApi(page, async route => {
       const url = route.request().url();
       assert.ok(!url.endsWith("/save_config"), "inline model selector must not save global defaults");
       if (url.endsWith("/provider_auth")) {
@@ -1987,7 +1998,6 @@ test("ambienthook slash stays inline and the toolbar passes localized context to
       const separator = locale === "zh-CN" ? "\\" : "/";
       const hookDirectory = [dataRoot, "ambient-hooks", "3e471a", "unique-draft"].join(separator);
       const definitionPath = hookDirectory + separator + "hook.json";
-      const statusPath = hookDirectory + separator + "hook-status.json";
       const checkCommand = "'/应用 目录/$1/@@CURRENT@@/pi-n' --check-hook 12345 unique-draft";
       const scriptsDirectory = hookDirectory + separator + "scripts";
       const localData = hookDirectory + separator + "localData";
@@ -1995,11 +2005,11 @@ test("ambienthook slash stays inline and the toolbar passes localized context to
       const referenceDirectory = hookDirectory + separator + "reference";
       const sourceLogPath = [dataRoot, "sessions", "origin", "run-a.jsonl"].join(separator);
       const model = { provider: "private", api: "mock", name: "Model", contextWindow: 1000, available: true, thinkingLevelFallbacks: {} };
-      await page.route("**/api/*", async route => {
+      await routeFixtureApi(page, async route => {
         let result = [];
         if (route.request().url().endsWith("/ambient_hook_draft")) {
           prepared.push(route.request().postDataJSON());
-          result = { definitionPath, statusPath, checkCommand, scriptsDirectory, localData, dataRoot, sourceLogPath, currentRunId: "run-a", currentMode: "direct", modelCatalogPath, referenceDirectory };
+          result = { definitionPath, checkCommand, scriptsDirectory, localData, dataRoot, sourceLogPath, currentRunId: "run-a", currentMode: "direct", modelCatalogPath, referenceDirectory };
         } else if (route.request().url().endsWith("/provider_auth")) {
           result = { providers: [], warning: null, models: [
             { ...model, id: "a", thinkingLevels: ["off", "high"] },
@@ -2111,14 +2121,14 @@ test("ambienthook does not send or clear a new conversation's draft when the pro
   let release;
   const hold = new Promise(resolve => { release = resolve; });
   try {
-    await page.route("**/api/*", async route => {
+    await routeFixtureApi(page, async route => {
       if (!route.request().url().endsWith("/ambient_hook_draft")) {
         const result = route.request().url().endsWith("/provider_auth") ? { providers: [], models: [], warning: null } : [];
         await route.fulfill({ json: { result } });
         return;
       }
       await hold;
-      await route.fulfill({ json: { result: { definitionPath: "/data/late/hook.json", statusPath: "/data/late/hook-status.json", scriptsDirectory: "/data/late/scripts", localData: "/data/late/localData", referenceDirectory: "/data/late/reference", dataRoot: "/data" } } });
+      await route.fulfill({ json: { result: { definitionPath: "/data/late/hook.json", checkCommand: "pi-n --check-hook 1421 late", scriptsDirectory: "/data/late/scripts", localData: "/data/late/localData", referenceDirectory: "/data/late/reference", dataRoot: "/data" } } });
     });
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?run=1`);
     const input = page.locator("textarea").first();

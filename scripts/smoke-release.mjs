@@ -7,9 +7,17 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { lock } from './pi-baseline.mjs';
+import { verifyFrontend } from './desktop-payload.mjs';
+import { verifyBundledExtensions } from './bundled-extensions.mjs';
+import { bundled, declarations, privatePackages, acpPackages } from '../engine/extension-manifest.mjs';
 import { BROWSER_API_MEDIA_TYPE } from '../src/services/apiContract.generated.ts';
 
 const [artifact, platform, arch] = process.argv.slice(2);
+const crossArch = platform === 'macos' && process.platform === 'darwin' && arch !== process.arch;
+if (platform !== ({ win32: 'windows', darwin: 'macos', linux: 'linux' })[process.platform] ||
+    (arch !== process.arch && !(crossArch && ['x64', 'arm64'].includes(arch)))) {
+  throw new Error('Release smoke requires a matching platform and architecture');
+}
 const directory = mkdtempSync(join(tmpdir(), 'pi-n-smoke-'));
 const extracted = join(directory, 'Relocated 安装 # %');
 mkdirSync(extracted);
@@ -62,13 +70,15 @@ try {
   }
   for (const file of ['scripts/pi-baseline.mjs', 'scripts/pi-dependencies.mjs', 'scripts/prepare-native-runtime.mjs',
     'scripts/cargo.mjs', 'scripts/bundled-extensions.mjs', 'scripts/model-data-manifest.mjs', 'package.json', 'dist/index.html', 'pi/.git/HEAD',
-    'node_modules/pi-trim/extensions/index.ts', 'node_modules/pi-continuity/extensions/index.ts',
-    'node_modules/pi-goal-rail/extensions/index.ts', 'node_modules/pi-goal-rail/lib/completion.ts',
-    'node_modules/pi-simple-timeout/extensions/index.ts',
-    'node_modules/pi-better-web-search/extensions/index.ts',
+    'engine/contracts/bundled-extensions.json', 'engine/extension-manifest.mjs',
+    ...declarations.map(item => item.npm ? `node_modules/${item.name}/${item.entry}` : `engine/${item.entry}`),
+    ...[...privatePackages, ...acpPackages].map(name => `node_modules/${name}/package.json`),
+    `node_modules/${bundled.goal.name}/lib/completion.ts`,
     'START-HERE.md', platform === 'windows' ? 'start.bat' : 'start.sh']) {
     assert.ok(existsSync(join(installation, file)), `Missing package file: ${file}`);
   }
+  verifyFrontend(join(installation, 'dist'));
+  verifyBundledExtensions(installation, { publicLauncher: true });
   assert.match(readFileSync(join(installation, 'START-HERE.md'), 'utf8'), /Node\.js 22\.19\+/);
   if (platform !== 'windows') {
     assert.ok(statSync(join(installation, 'start.sh')).mode & 0o111, 'start.sh must stay executable inside the archive');
@@ -78,8 +88,13 @@ try {
   const acp = join(installation, platform === 'windows' ? 'pi-n-acp.exe' : 'pi-n-acp');
   assert.equal(provider.config.commandPath, realpathSync(acp));
   assert.deepEqual(provider.config.commandArgs, []);
-  const crossArch = platform === 'macos' && process.platform === 'darwin' && arch !== process.arch;
   if (!crossArch) {
+    const backend = join(installation, platform === 'windows' ? 'pi-n.exe' : 'pi-n');
+    const api = JSON.parse(execFileSync(backend, ['--api-inventory'], {
+      cwd: directory, env, encoding: 'utf8', timeout: 10000,
+    }));
+    assert.equal(api.browserMediaType, BROWSER_API_MEDIA_TYPE);
+    assert.equal(api.applicationVersion, JSON.parse(readFileSync(join(installation, 'package.json'), 'utf8')).version);
     const standalone = execFileSync(acp, ['--t3-config'], { cwd: directory, env, encoding: 'utf8', timeout: 15000 });
     assert.deepEqual(JSON.parse(standalone).providerInstances['pi-n'], provider);
   }
@@ -161,7 +176,7 @@ try {
       const lipo = execFileSync('lipo', ['-info', binary], { encoding: 'utf8' }).trim();
       assert.ok(lipo.includes(expectedArch), `Expected ${expectedArch} Mach-O binary, got: ${lipo}`);
     }
-    console.log(`Release smoke passed (cross-arch): ${platform}-${arch} (archive layout, CLI, Graph runtime, launcher guards, and Mach-O arch ${expectedArch})`);
+    console.log(`Cross-build: host CLI/Graph and Mach-O ${expectedArch} checked; native backend and ACP PENDING. On ${platform}-${arch}: node scripts/smoke-release.mjs "${artifact}" ${platform} ${arch}`);
   } else {
   // Start the packaged launcher once and verify relocated asset serving,
   // launcher URL output, provider catalog, and bundled extension loading.
@@ -201,9 +216,7 @@ try {
   const catalog = await api('provider_auth', { version: 1, operation: 'catalog', refresh: false });
   assert.ok(catalog.providers.length > 0 && catalog.models.length > 0);
   const extensions = await api('pi_extensions', { version: 1, operation: 'catalog' });
-  for (const [id, enabled] of [
-    ['npm:pi-trim', true], ['npm:pi-continuity', true], ['npm:pi-goal-rail', true], ['npm:pi-simple-timeout', true], ['npm:pi-better-web-search', true],
-  ]) {
+  for (const { id, defaultEnabled: enabled } of declarations) {
     const extension = extensions.extensions.find(value => value.id === id);
     assert.ok(extension?.bundled, `${id} must be bundled`);
     assert.equal(extension.enabled, enabled, `${id} enabled state`);

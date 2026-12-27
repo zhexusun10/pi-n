@@ -1,11 +1,12 @@
-import type { Bootstrap, Config, HostPreflight } from "../../types";
+import type { Config } from "../../types";
 import { resolveBackendBaseUrl } from "../apiBase";
 import { waitForRetry } from "../apiClient";
-import type { StorageUsage } from "../apiContract.generated";
 import { ApiRequestError, DesktopBackendError } from "../apiErrors";
 import { isTauriDesktop } from "../desktopPlatform";
 import { RequestTimeoutError } from "../requestTimeout";
 import { request } from "./request";
+import { settingsDefaults } from "../configFields";
+import { wireId } from "../snapshotDelta";
 
 export const settingsApi = {
   bootstrap: async (signal?: AbortSignal) => {
@@ -13,9 +14,9 @@ export const settingsApi = {
       try {
         // Sidecar readiness has its own budget; it must not consume the HTTP deadline.
         if (isTauriDesktop()) await resolveBackendBaseUrl({ signal });
-        const result = await request<Bootstrap>("bootstrap", {}, signal);
+        const result = await request("bootstrap", {}, signal);
         if (!Array.isArray(result.conversations)) throw new Error("Conversation index is unavailable");
-        return result;
+        return { ...result, config: settingsDefaults(result.config) };
       } catch (err) {
         // Three stalled bootstrap attempts must not multiply the wait budget.
         if (signal?.aborted || attempt === 3 || err instanceof RequestTimeoutError) throw err;
@@ -30,8 +31,11 @@ export const settingsApi = {
       }
     }
   },
-  storageUsage: (signal?: AbortSignal) => request<StorageUsage>("storage_usage", {}, signal, 60_000),
-  hostPreflight: (signal?: AbortSignal) => request<HostPreflight>("host_preflight", {}, signal),
-  saveConfig: (config: Config, runId?: string, hideCompileMode?: boolean) =>
-    request<Bootstrap>("save_config", { config, hideCompileMode, ...(runId ? { runId } : {}) }),
+  storageUsage: (signal?: AbortSignal) => request("storage_usage", {}, signal, 60_000),
+  hostPreflight: (signal?: AbortSignal) => request("host_preflight", {}, signal),
+  async saveConfig(config: Config, runId?: string, hideCompileMode?: boolean) {
+    if (runId !== undefined && !wireId(runId)) throw new Error("Invalid settings target");
+    const result = await request("save_config", { config, hideCompileMode, runId });
+    return { ...result, config: settingsDefaults(result.config) };
+  },
 };

@@ -63,7 +63,6 @@ export function useDesktopTitlebar(): DesktopTitlebarState {
           await webview.setBackgroundColor(canvas);
         }
       } catch {
-        // An older host may not support changing the native background.
       }
     })();
     return () => { active = false; };

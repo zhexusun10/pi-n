@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import cases from './fixtures/path-semantics.json' with { type: 'json' };
 import { mkdtempSync, mkdirSync, writeFileSync, realpathSync, symlinkSync, linkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
@@ -8,6 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { createWorkspacePaths, VISIBLE_ROOT, visibleWindowsRoots } from '../engine/workspace-paths.mjs';
 import {
   actualPath,
+  hostPath,
   isCaseInsensitive,
   mapPhysicalPath,
   pathKey,
@@ -17,6 +19,14 @@ import {
   samePath,
   toHostInput,
 } from '../engine/path-identity.mjs';
+
+test('shared host spellings keep opaque namespaces and distinguish Git Bash from WSL', () => {
+  for (const { input, ordinary, git } of cases.paths) {
+    const native = process.platform === 'win32' ? ordinary ?? input : input;
+    assert.equal(hostPath(input), native, input);
+    assert.equal(toHostInput(input), process.platform === 'win32' ? git ?? native : input, input);
+  }
+});
 
 test('Windows visible paths use forward slashes for Bash and JSON spellings', () => {
   assert.equal(visibleWindowsRoots(`${VISIBLE_ROOT}\\a\\b`), './a/b');

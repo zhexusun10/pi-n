@@ -116,55 +116,6 @@ impl Runtime {
         Ok(decision)
     }
 
-    /// Observe physical ownership once per candidate. Admission still checks
-    /// the actual paths after each sibling obtains its Started transaction.
-    fn recorded_workspaces(
-        &self,
-        decision: &scheduler::Decision,
-        mode: DispatchMode,
-        publishing: bool,
-    ) -> batch::Recorded {
-        let held = !self.state.private_batch.is_empty();
-        let pipeline_enabled =
-            !publishing && held && decision.slots != 0 && self.can_pipeline_private(mode);
-        let mut facts = batch::Recorded {
-            pipeline_enabled,
-            ..Default::default()
-        };
-        for node in &decision.ready {
-            let id = &node.id;
-            if publishing && self.private_continuation_during_publication(id) {
-                facts.during_publication.insert(id.clone());
-            }
-            if self.retained_private_continuation(id).is_some() {
-                facts.retained.insert(id.clone());
-            }
-            if !publishing && held && self.source_batch_recovery(id) {
-                facts.source_recovery.insert(id.clone());
-            }
-            if pipeline_enabled && !self.state.private_batch.contains(id) {
-                if let Some(parents) = decision.parents.get(id) {
-                    if self.private_pipeline_candidate(id, parents) {
-                        let linear = matches!(parents.as_slice(), [parent] if self.has_single_consumer(parent));
-                        facts.pipeline.insert(id.clone(), linear);
-                    }
-                }
-            }
-        }
-        if !publishing
-            && !held
-            && self.batch_workspaces()
-            && facts.retained.is_empty()
-            && self.starts_private_batch(decision.ready.len().min(decision.slots))
-        {
-            facts.first_layer = decision
-                .ready
-                .first()
-                .map(|node| self.topology_batch(std::slice::from_ref(&node.id)));
-        }
-        facts
-    }
-
     /// True asks the driver to rerank after launching jobs or a new capture
     /// with independent, already sealed peers.
     pub(crate) fn collect_dispatch(
@@ -175,124 +126,34 @@ impl Runtime {
         baselines: Option<&mut crate::file_changes::DeferredBaselines>,
         preflight: Option<&mut BatchPreflight>,
     ) -> Result<bool, String> {
-        let (publishing, current_batch_only) = match batch::route(
-            &self.state,
-            mode,
-            self.is_serial(),
-            self.result_writer_active(),
-        ) {
-            batch::Path::Wait => return Ok(false),
-            batch::Path::Dag => {
-                self.require_current_file_contract()?;
-                self.drain_feedback()?;
-                return self.dispatch_dag(mode, pending_sources, jobs, baselines, preflight);
-            }
-            batch::Path::Recorded {
-                publishing,
-                current_only,
-            } => (publishing, current_only),
-        };
-        self.require_current_file_contract()?;
-        if !publishing {
-            self.drain_feedback()?;
-            self.restore_private_batch()?;
+        let path = batch::route(&self.state, mode, self.result_writer_active());
+        if path == batch::Path::Wait {
+            return Ok(false);
         }
-        if current_batch_only {
-            // Restoring a no-op batch may have removed it. Never cross into
-            // another layer or publish work a provisional edit would discard.
-            if self.state.private_batch.is_empty()
-                || self.state.preview_graph.as_ref().is_some_and(|draft| {
-                    let affected = self.revision_affected(draft);
-                    self.state
-                        .private_batch
-                        .iter()
-                        .any(|id| affected.contains(id))
-                })
-            {
-                return Ok(false);
-            }
+        self.drain_feedback()?;
+        if path == batch::Path::Dag {
+            return self.dispatch_dag(mode, pending_sources, jobs, baselines, preflight);
         }
-        // Workspace preparation gates private handoff/switching, but shared
-        // source workers may fill free slots as soon as dependencies resolve.
         let config = self.state.config.as_ref().ok_or("Missing config")?;
-        // Adaptive preparation validates source only when dispatch/handoff is
-        // possible. Do not abandon active workers over an idle admission check.
-        // Direct validates before scheduling. Both modes revalidate in the worker.
-        let resolved_repository = if self.is_serial() {
-            Some(resolve_repository(&self.root, config)?)
-        } else {
-            None
-        };
-        let decision = self.scheduling_decision(pending_sources)?;
-        let mut inline = BatchPreflight::inline();
-        let slot = preflight.unwrap_or(&mut inline);
-
-        let facts = self.recorded_workspaces(&decision, mode, publishing);
-        let mut window = facts.select(&self.state, decision, self.is_serial(), current_batch_only);
-        let undelivered_feedback_turns = match self.prepare_feedback_continuations(&window.ready) {
-            Ok(pending) => pending,
-            // The driver owns live completion channels. Do not unwind it over
-            // an admission error before unrelated workers have been settled.
-            Err(_) if self.active() => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        let resolved_repository = match resolved_repository {
-            Some(repository) => repository,
-            None => {
-                let Some(repository) =
-                    self.prepare_execution_batch(&window.ready, &window.alternatives, mode, slot)?
-                else {
-                    return Ok(false);
-                };
-                // A later node may fail admission after the batch committed.
-                // Preserve its durable baseline even on a partial dispatch.
-                slot.confirm_baseline(&self.state);
-                repository
-            }
-        };
+        let resolved_repository = resolve_repository(&self.root, config)?;
+        let mut decision = self.scheduling_decision(pending_sources)?;
+        decision.ready.truncate(decision.slots);
+        let undelivered_feedback_turns = self.prepare_feedback_continuations(&decision.ready)?;
         let config = self.state.effective_config().ok_or("Missing config")?;
-        let target = if self.is_serial() {
-            DispatchTarget::Serial
-        } else if !publishing && self.shared_source_workspace() {
-            DispatchTarget::SharedSource
-        } else {
-            DispatchTarget::Private
-        };
-        let budget = slot.budget.take();
-        window.apply_budget(
-            &self.state,
-            budget.as_ref().is_some_and(|budget| budget.limited),
-        );
         let batch = DispatchBatch {
-            ready: window.ready,
-            slots: window.slots,
-            dependencies: window.parents,
+            ready: decision.ready,
+            slots: decision.slots,
+            dependencies: decision.parents,
             undelivered_feedback_turns,
             resolved_repository,
-            placement: Placement::Recorded(target),
-            budget,
+            placement: Placement::Serial,
+            budget: None,
         };
         self.bind_dispatch_batch(batch, &config, jobs, baselines, false)?;
-        let completion = batch::recorded_completion(
-            &self.state,
-            mode,
-            self.active(),
-            !pending_sources.is_empty(),
-            !jobs.is_empty(),
-        );
-        match completion {
-            batch::Completion::Wait => {}
-            batch::Completion::CheckDelivery => {
-                // A fixed layout can decline the last optional admission.
-                // Prepare delivery before considering settlement.
-                if self
-                    .prepare_execution_batch(&[], &[], mode, &mut BatchPreflight::inline())?
-                    .is_some()
-                {
-                    self.emit(EventKind::Settled)?;
-                }
-            }
-            batch::Completion::Settle => self.emit(EventKind::Settled)?,
+        if batch::serial_settled(
+            &self.state, mode, self.active(), !pending_sources.is_empty(), !jobs.is_empty(),
+        ) {
+            self.emit(EventKind::Settled)?;
         }
         Ok(false)
     }
@@ -321,28 +182,14 @@ impl Runtime {
         // Keep the private environment in Run history, not in source jobs.
         let mut source_config = config.clone();
         source_config.environment = None;
-        // DAG jobs bind a sealed snapshot before admission. Only legacy
-        // private groups materialize their source in the worker.
-        let materialize_source = placement.legacy_private()
-            && (self.latest_source_head().is_empty()
-                || !workspace::is_standard_git(&resolved_repository))
-            && self.job_source_is_fresh(&resolved_repository)?;
         for node in ready {
             if slots == 0 {
                 break;
             }
             let target = placement.target(&node.id);
             let private = target == DispatchTarget::Private;
-            let joining = placement.legacy_private()
-                && !self.state.private_batch.is_empty()
-                && !self.state.private_batch.contains(&node.id)
-                && self.retained_private_continuation(&node.id).is_none();
             let parents = dependencies.remove(&node.id).unwrap_or_default();
-            let pipelined = if matches!(placement, Placement::Dag(_)) {
-                private && self.has_private_input(&parents)
-            } else {
-                joining || self.state.private_pipeline.contains(&node.id)
-            };
+            let pipelined = private && self.has_private_input(&parents);
             let request = Request {
                 node: &node,
                 pipelined,
@@ -352,13 +199,9 @@ impl Runtime {
                 repository: &resolved_repository,
                 parents,
                 feedback_undelivered: undelivered_feedback_turns.contains(&node.id),
-                materialize_source,
             };
             match self.plan_admission(request)? {
                 Admission::Busy => continue,
-                // A fixed native environment may require the next shared
-                // dispatch. Optional overlap must not turn that into failure.
-                Admission::Blocked(_) if joining => continue,
                 Admission::Blocked(error) => {
                     self.emit(EventKind::Blocked {
                         node: node.id,
@@ -367,7 +210,7 @@ impl Runtime {
                     blocked = true;
                 }
                 Admission::Ready {
-                    mut events,
+                    events,
                     mut job,
                 } => {
                     let permit = if let Some(budget) = budget.as_mut().filter(|_| private) {
@@ -388,16 +231,6 @@ impl Runtime {
                     } else {
                         None
                     };
-                    if joining {
-                        // Reserve delivery in the same transaction as Started,
-                        // never for a busy slot or an uncommitted dispatch suffix.
-                        events.insert(
-                            0,
-                            EventKind::PrivateBatchExtended {
-                                nodes: vec![node.id.clone()],
-                            },
-                        );
-                    }
                     self.commit_batch(events, baselines.as_deref_mut())?;
                     if let Some(permit) = permit {
                         job.checkout_ticket = Some(permit.ticket());
@@ -519,7 +352,7 @@ impl Runtime {
             })
             .transpose()?
             .unwrap_or_default();
-        let edit_seal = if editing {
+        let writer_seal = if editing {
             let writer = resume.ok_or("Missing edited Pi session")?;
             let seal = self.pending_edit_seal(writer)?;
             // A preflight edit had no marker to pin. A session appearing
@@ -539,6 +372,12 @@ impl Runtime {
             Some(crate::session_branch::verify_edit_retry(
                 &self.node_session_directory(writer)?, writer, cut, dir.as_deref().zip(fork),
             )?)
+        } else if unstarted_bound_input {
+            // The worker rechecks the seal after workspace preparation. A
+            // late append must not turn an admitted replay into a duplicate.
+            resume.and_then(|writer| self.input_failure(writer))
+                .and_then(ExecutionFailure::pending_writer_seal)
+                .copied()
         } else {
             None
         };
@@ -557,10 +396,6 @@ impl Runtime {
             .then(|| self.state.latest_attempt(&node.id))
             .flatten()
             .filter(|execution| matches!(execution.status.as_str(), "failed" | "resolved"));
-        let retry_input = input_previous.and_then(|previous| self.bound_node_input(previous));
-        if input_previous.is_some() && retry_input.is_none() {
-            return Err("Missing durable node input binding; cannot recover this attempt".into());
-        }
         let input_mode = if initial_recovery {
             InputPlan::RecoverInitial
         } else if continuation
@@ -572,13 +407,8 @@ impl Runtime {
         } else {
             InputPlan::Prompt
         };
-        let source = if let Some((text, images, literal_slash)) = retry_input {
-            InputSource::Bound {
-                text,
-                literal_slash,
-                images,
-                opening: failed_before_session,
-            }
+        let source = if let Some(previous) = input_previous {
+            self.replay_node_input(previous, failed_before_session)?
         } else if feedback_rebase || feedback_undelivered {
             InputSource::Feedback {
                 rebase: feedback_rebase,
@@ -593,7 +423,7 @@ impl Runtime {
             InputSource::ExistingSession
         };
         Ok(Recovery {
-            edit_seal,
+            writer_seal,
             resume,
             fallback_anchor,
             repaired_merger,
@@ -664,25 +494,6 @@ impl Runtime {
                     .workspace_owner(execution)
                     .is_some_and(|owner| owner.id == execution.id)
         };
-        let shared_terminal = (!retained && !recovery.feedback_rebase && state.shared_workspace)
-            .then(|| self.terminal_workspace_for(&node.id))
-            .flatten()
-            .and_then(|terminal| {
-                let owner = self.state.workspace_owner(terminal)?;
-                if owner.id == terminal.id {
-                    return Some(terminal);
-                }
-                // A prior ancestor follow-up can own the same terminal
-                // view now. Use that completed owner's current input,
-                // while keeping a later failed occupant reserved.
-                (owner.status == "completed"
-                    && (owner.node == node.id || owner.workspace_lineage.contains(&terminal.node))
-                    && owner.after.as_ref() == self.state.nodes[&terminal.node].head.as_ref())
-                .then_some(owner)
-            })
-            .filter(|execution| {
-                !Self::same_workspace_path(Path::new(&execution.worktree), &resolved_repository)
-            });
         // Resume in place only with live ownership. An unfinished writer
         // must instead prove its original path in perform(), even if missing.
         let previous_slot = previous.filter(|execution| {
@@ -690,8 +501,6 @@ impl Runtime {
         });
         let input = if target != DispatchTarget::Private {
             WorkspaceInput::CurrentSource
-        } else if let Some(terminal) = shared_terminal {
-            WorkspaceInput::Terminal(terminal)
         } else if let Some(previous) = previous {
             // A standalone edit branches the conversation, not the delivered
             // filesystem. Do not rewind even a not-yet-reclaimed checkout.
@@ -718,13 +527,6 @@ impl Runtime {
         };
         let mut before = match input {
             WorkspaceInput::CurrentSource => source_head.clone(),
-            WorkspaceInput::Terminal(terminal) => self
-                .state
-                .nodes
-                .get(&terminal.node)
-                .and_then(|state| state.head.clone())
-                .or_else(|| terminal.after.clone())
-                .unwrap_or_else(|| source_head.clone()),
             _ => state
                 .head
                 .as_ref()
@@ -737,18 +539,12 @@ impl Runtime {
                 .clone(),
         };
         let preserved_workspace = self.retained_input(request, recovery);
-        let mut materialize_source = request.materialize_source;
         if let Some(previous) = &preserved_workspace {
             before = previous.before.clone();
             if retained {
-                // An already-started handoff (including older schedulers'
-                // sibling delivery) can advance the Run baseline. This
-                // writer still owns its prepared inputs, including across retries before Prepared.
-                // Pin only this Job; never rewind the Run's latest source or
-                // recollect it over retained partial work. Parent/ownership
-                // and prepared-ancestry checks still run in perform().
+                // A sibling handoff may advance the baseline. This writer
+                // still owns its prepared inputs across retries.
                 source_head = before.clone();
-                materialize_source = false;
             }
         } else if let Some(merger) = &repaired_merger {
             if let Some(resolved_head) = merger.after.as_deref().filter(|head| !head.is_empty()) {
@@ -756,7 +552,6 @@ impl Runtime {
                 if source_head.is_empty() {
                     source_head = self.state.publication_base().to_owned();
                 }
-                materialize_source = false;
             }
         }
         let mut inherit_workspace = false;
@@ -796,17 +591,6 @@ impl Runtime {
             merger.worktree.clone()
         } else if let WorkspaceInput::CurrentSource = input {
             fresh_path()
-        } else if let WorkspaceInput::Terminal(terminal) = input {
-            workspace_lineage.extend(terminal.workspace_lineage.iter().cloned());
-            let path = Path::new(&terminal.worktree);
-            // Terminal handoff may use an unpublished result, but only
-            // while its own slot is still live and clear of other writers.
-            if live_slot(terminal) && !self.workspace_reserved(path, Some(&node.id)) {
-                inherit_workspace = self.workspace_has_head(path, &before);
-                terminal.worktree.clone()
-            } else {
-                fresh_path()
-            }
         } else if let WorkspaceInput::Previous(previous) = input {
             let path = Path::new(&previous.worktree);
             workspace_lineage.extend(previous.workspace_lineage.iter().cloned());
@@ -918,7 +702,6 @@ impl Runtime {
                 feedback: feedback_workspace,
                 plan,
                 copy_from: copy_from_workspace,
-                materialize: materialize_source,
                 source_head,
             },
         )))
@@ -1100,11 +883,6 @@ impl Runtime {
                     .environment_baseline
                     .clone()
                     .ok_or("Environment baseline is missing")?
-            } else if let WorkspaceInput::Terminal(terminal) = workspace.input {
-                self.state.nodes[&terminal.node]
-                    .result
-                    .clone()
-                    .ok_or("Current terminal composite result is missing")?
             } else if let Some(previous) = workspace_resume {
                 if restore_history {
                     // The reducer keeps an inherited writer's sealed after
@@ -1348,33 +1126,6 @@ impl Runtime {
             == 1
     }
 
-    pub(super) fn terminal_workspace_for(&self, node: &str) -> Option<&Execution> {
-        let terminal_nodes = self.state.graph.nodes.iter().filter(|candidate| {
-            !self
-                .state
-                .graph
-                .edges
-                .iter()
-                .any(|edge| !edge.feedback && edge.from == candidate.id)
-        });
-        let executions: Vec<_> = terminal_nodes
-            .filter_map(|candidate| self.latest_node_execution(&candidate.id))
-            .filter(|execution| execution.workspace_lineage.iter().any(|name| name == node))
-            .collect();
-        if executions.is_empty() {
-            return None;
-        }
-        let path = &executions[0].worktree;
-        if executions.iter().any(|execution| {
-            !Self::same_workspace_path(Path::new(&execution.worktree), Path::new(path))
-        }) {
-            return None;
-        }
-        executions
-            .into_iter()
-            .max_by_key(|execution| execution.completed_at.unwrap_or(execution.started_at))
-    }
-
     pub fn finish(
         &mut self,
         execution: &Execution,
@@ -1394,20 +1145,32 @@ impl Runtime {
         execution: &Execution,
         result: NodeResult,
     ) -> Result<(Option<(String, String)>, Option<SlotReclaimPlan>), String> {
+        // A late completion can arrive after recovery has already sealed
+        // this ID. Never let it overwrite a successor's node or terminal.
+        let live = self.state.executions.iter().find(|live| {
+            live.id == execution.id && live.node == execution.node && live.session_id == execution.session_id
+        }).ok_or("Execution no longer belongs to this Run")?;
+        if live.status != "running" {
+            return Ok((None, None));
+        }
         crate::process_control::clear_owner_stop(&crate::process_control::execution_owner(
             &self.state.run_id,
             &execution.node,
             &execution.id,
         ));
-        // A worker may return success concurrently with the user's pause. The
-        // persisted request wins; never publish or send feedback from that turn.
-        let result = if self.state.execution_stop_requests.contains(&execution.id) {
-            Err(ExecutionFailure::new(
-                FailureKind::UserPaused,
-                "用户已暂停本次执行；点击继续可恢复未完成的会话。",
-            ))
-        } else {
-            result
+        // Pause fences publication and feedback, not the worker's native
+        // exit. A discarded successful response is a scheduling hold, never
+        // evidence of a killed process. Keep independent typed failures.
+        let requested = self.state.execution_stop_requests.contains(&execution.id);
+        let result = match result {
+            Ok(_) if requested => Err(ExecutionFailure::unpublished_completion()),
+            Err(error) if requested && !self.state.stop_requested && error.user_interrupted() => {
+                Err(ExecutionFailure::new(
+                    FailureKind::UserPaused,
+                    "用户已暂停本次执行；点击继续可恢复未完成的会话。",
+                ))
+            }
+            other => other,
         };
         // The reducer retains obsolete attempts for history only. Don't let
         // their verdicts or workspace errors affect a newer revision either.
@@ -1586,16 +1349,11 @@ impl Runtime {
                 ))
             }
             Err(error) => {
-                // A targeted pause has already replaced the result above.
-                // Otherwise the Run stop and disk monitor outrank the worker.
-                let failure = if self.state.execution_stop_requests.contains(&execution.id) {
-                    error
-                } else if self.state.stop_requested {
-                    ExecutionFailure::new(
-                        FailureKind::UserStopped,
-                        "用户已停止本次执行；可以修改消息或重新运行。",
-                    )
-                } else if !stale && self.disk_permits.get(&execution.id)
+                // A Run flag is not a termination cause. In particular,
+                // persistence and provider failures can race a late Stop.
+                let failure = if self.state.stop_requested && !requested && error.kind() == FailureKind::Unknown {
+                    ExecutionFailure::new(FailureKind::Unknown, "已请求停止；无法确认本次执行的退出原因。")
+                } else if !requested && !stale && self.disk_permits.get(&execution.id)
                     .and_then(disk::Permit::shortage).is_some()
                 {
                     ExecutionFailure::new(FailureKind::WorkspaceDisk, error.into_message())
@@ -1607,24 +1365,6 @@ impl Runtime {
                     execution.node
                 );
                 let kind = failure.kind();
-                // Pin only at an actual preflight block, not on the scheduler's
-                // hot path. Missing or damaged evidence must not suppress Failed.
-                let failure = if !stale
-                    && kind == FailureKind::WorkspaceConflict
-                    && self.state.is_standalone(execution)
-                    && self.state.node_session_origin(execution).id != execution.id
-                    && !self.state.events.iter().any(|e| matches!(&e.kind,
-                        EventKind::Prepared { execution_id, .. } if execution_id == &execution.id))
-                {
-                    let seal = self.node_session_directory(execution)
-                        .and_then(|dir| crate::session_branch::writer_seal(
-                            &dir, &execution.session_id, Path::new(&execution.worktree),
-                        ))
-                        .ok();
-                    ExecutionFailure::preflight_conflict(failure.into_message(), seal)
-                } else {
-                    failure
-                };
                 let block = (!stale && kind == FailureKind::WorkspaceConflict)
                     .then(|| ExecutionFailure::new(kind, failure.as_str()));
                 self.emit(EventKind::Failed {

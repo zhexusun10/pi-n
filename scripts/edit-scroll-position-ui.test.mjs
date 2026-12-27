@@ -1,3 +1,5 @@
+import { homeFixture, runFixture } from "./fixtures/run-snapshot.ts";
+import { routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fixtureSummaries, fixtureFileChanges, fixtureExecutionPage } from "./fixtures/current-api.mjs";
@@ -50,7 +52,7 @@ async function checkEditScroll({ planType, readWhilePending = false, withImage =
   const exec = (id, attempt, text, status = "completed") => ({ id, node: "task", status, revision: attempt, attempt,
     sessionId: "s", worktree: "/a", before: "", after: "", startedAt: attempt * 1000, completedAt: status === "completed" ? attempt * 1000 + 1 : null,
     output: output(text) });
-  let current = { runId: "edit-scroll-run", config, planType, approved: true, paused: false, phase: "completed",
+  let current = { ...runFixture("edit-scroll-run", 2), config, planType, approved: true, paused: false, phase: "completed",
     originalGoal: "Original goal", graph: { nodes: [{ id: "task", task: "Original task" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, instruction: "", error: null, pendingMessages: [] } },
     executions: [exec("e1", 1, tall("Response one", 40))], plan: null,
@@ -58,13 +60,13 @@ async function checkEditScroll({ planType, readWhilePending = false, withImage =
       { type: "started", sequence: 1, timestamp: 1, execution: { id: "e1", node: "task" }, message_sequences: [] },
       { type: "invalidated", sequence: 2, timestamp: 2, target: "task", instruction: "Original goal", human: true },
     ], base: "", feedbackCounts: {} };
-  const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [] };
+  const empty = homeFixture();
   const sendGate = deferred(), editGate = deferred(), errors = [];
   let controls = 0, followUpSeq = 0, branchSequence, recoverySequence;
   const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US",
     reducedMotion: planType === "serial" ? "no-preference" : "reduce" });
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     let result;
     switch (command) {
@@ -82,15 +84,22 @@ async function checkEditScroll({ planType, readWhilePending = false, withImage =
       case "pi_extensions": result = { globalDirectory: "mock", extensions: [] }; break;
       case "control": {
         if (body.action === "resume_after_intervention") {
+          assert.equal(recoverySequence, undefined, "only one resume may follow the accepted edit");
           recoverySequence = body.recoverySequence;
-          result = { ...current, paused: false };
+          const sequence = current.eventCursor + 1;
+          const replacement = exec("e3", 3, tall("Edited response", 2), "running");
+          result = current = { ...current, ...runFixture(current.runId, sequence, {
+            live: true, active: true, activity: ["executionRunning", "nodeRunning"],
+          }), phase: "running", paused: false, nodes: { task: { ...current.nodes.task, status: "running" } },
+            executions: [...current.executions, replacement], events: [...current.events,
+              { type: "started", sequence, timestamp: sequence, execution: replacement, message_sequences: [] }] };
           break;
         }
         controls++;
         await sendGate.promise;
-        followUpSeq = current.events.length + 1;
+        followUpSeq = current.eventCursor + 1;
         const next = exec("e2", 2, tall("Response two", 30));
-        current = { ...current, nodes: { task: { ...current.nodes.task, revision: 2, instruction: body.instruction } },
+        current = { ...current, ...runFixture(current.runId, followUpSeq + 1), nodes: { task: { ...current.nodes.task, revision: 2, instruction: body.instruction } },
           executions: [...current.executions, next], events: [...current.events,
             { type: "invalidated", sequence: followUpSeq, timestamp: 3, target: "task", nodes: ["task"], human: true, request_id: body.requestId, instruction: body.instruction, images: body.images },
             { type: "started", sequence: followUpSeq + 1, timestamp: 3, execution: next, message_sequences: [followUpSeq] }] };
@@ -99,12 +108,23 @@ async function checkEditScroll({ planType, readWhilePending = false, withImage =
       case "edit_node": {
         branchSequence = body.branchSequence;
         await editGate.promise;
-        const seq = current.events.length + 1;
+        const seq = current.eventCursor + 1;
+        // Saving a branch while paused commits the edit, not a Started event.
+        // Only the explicitly permitted resume below may start its replacement.
+        if (ownership) {
+          result = current = { ...current, ...runFixture(current.runId, seq, { canResume: true, allow: ["resume"] }),
+            supersededExecutionIds: ["e2"], events: [...current.events, {
+              type: "conversation_edited", retained_steer_sequences: [], sequence: seq, timestamp: seq, target: "task", nodes: ["task"],
+              instruction: body.instruction, old_instruction: body.oldText, from_execution_id: "e2",
+              from_event_sequence: followUpSeq, first_turn: false,
+            }] };
+          break;
+        }
         const replacement = exec("e3", 3, tall("Edited response", readWhilePending ? 30 : 2), "running");
-        current = { ...current, supersededExecutionIds: ["e2"],
+        current = { ...current, ...runFixture(current.runId, seq + 1, { active: true, live: true, activity: ["executionRunning"] }), supersededExecutionIds: ["e2"],
           executions: [...current.executions.map(e => e.id === "e2" ? { ...e, status: "paused", completedAt: seq } : e), replacement],
           events: [...current.events,
-            { type: "conversation_edited", sequence: seq, timestamp: seq, target: "task", nodes: ["task"], instruction: body.instruction,
+            { type: "conversation_edited", retained_steer_sequences: [], sequence: seq, timestamp: seq, target: "task", nodes: ["task"], instruction: body.instruction,
               old_instruction: body.oldText, images: body.images, from_execution_id: "e2", from_event_sequence: followUpSeq, first_turn: false },
             { type: "started", sequence: seq + 1, timestamp: seq + 1, execution: replacement, message_sequences: [] }] };
         result = current; break;
@@ -176,8 +196,8 @@ async function checkEditScroll({ planType, readWhilePending = false, withImage =
     const editor = page.locator(".chat-bubble-edit-textarea");
     await editor.fill("Edited follow-up");
     if (ownership) {
-      const opened = current.events.at(-1).sequence;
-      current = { ...current, paused: true, canResume: true, phase: "paused",
+      const opened = current.eventCursor;
+      current = { ...current, ...runFixture(current.runId, opened + 1, { canResume: true, allow: ["resume"] }), paused: true, phase: "paused",
         nodes: { task: { ...current.nodes.task, status: "paused" } },
         events: [...current.events, { type: "paused", paused: true, sequence: opened + 1, timestamp: 5 }] };
       await page.locator('[data-node-id="task"] .status', { hasText: "Paused" }).waitFor();
@@ -186,6 +206,7 @@ async function checkEditScroll({ planType, readWhilePending = false, withImage =
       await waitFor(() => recoverySequence !== undefined);
       assert.equal(branchSequence, opened);
       assert.equal(recoverySequence, opened + 1);
+      await page.getByText("Edited response line 0", { exact: false }).first().waitFor();
       assert.deepEqual(errors, []);
       return;
     }

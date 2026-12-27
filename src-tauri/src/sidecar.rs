@@ -17,6 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+// The shell embeds the expected binding; never learn it from the child.
+pub const EXPECTED_API_MEDIA_TYPE: &str = include_str!("../../api-contract.lock");
+
 pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const STDERR_RING_MAX_LINES: usize = 80;
@@ -363,7 +366,7 @@ impl Drop for BackendSidecar {
 pub fn build_sidecar_command(config: &SidecarConfig) -> Result<Command, String> {
     let mut command = Command::new(&config.backend_executable);
     command
-        .arg("--desktop-sidecar")
+        .args(["--desktop-sidecar", env!("CARGO_PKG_VERSION"), EXPECTED_API_MEDIA_TYPE.trim()])
         .args(&config.extra_args)
         .env("PI_N_PORT", "0")
         .env("PI_N_DATA_DIR", &config.data_dir)
@@ -857,7 +860,8 @@ exit 0"#,
         assert_eq!(sidecar.backend_url().unwrap(), "http://127.0.0.1:43210");
 
         let dumped = fs::read_to_string(&env_dump).unwrap();
-        assert!(dumped.contains("ARGS=--desktop-sidecar\n"), "{dumped}");
+        let args = format!("ARGS=--desktop-sidecar {} {}\n", env!("CARGO_PKG_VERSION"), EXPECTED_API_MEDIA_TYPE.trim());
+        assert!(dumped.contains(&args), "{dumped}");
         assert!(dumped.contains("PORT=0\n"), "{dumped}");
         assert!(
             dumped.contains(&format!("DATA={}\n", data.display())),

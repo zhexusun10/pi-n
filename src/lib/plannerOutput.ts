@@ -1,5 +1,5 @@
 // Project the loaded log window without modifying its byte cursors.
-import { plannerSourceMarker, plannerUserRows, plannerContentText, stripPlannerContext, type LegacyPlannerReceipts } from "../services/plannerText";
+import { plannerSourceMarker } from "../services/plannerText";
 import { utf8Bytes } from "./BoundedLruCache";
 import { plannerBranch, plannerBranchFromEdits, plannerLogEnd, type PlannerEdit, type PlannerEvent } from "./plannerHistory";
 export { plannerHistoryIds, plannerTurnIds, reviewPlanningIds, PLANNER_TURN_EVENTS, type PlannerEdit, type PlannerEvent } from "./plannerHistory";
@@ -23,9 +23,9 @@ export function plannerOutputStartsAtActiveGoal(output: string, firstPlanningId?
 export function activePlannerOutput(
   output: string,
   edits: readonly PlannerEdit[],
-  options: { firstPlanningId?: string; planningIds?: readonly string[]; receipts?: LegacyPlannerReceipts } = {},
+  options: { firstPlanningId?: string; planningIds?: readonly string[] } = {},
 ): string {
-  if (!edits.some(edit => edit.cut || edit.old_instruction !== undefined || edit.firstTurn)) return output;
+  if (!edits.length) return output;
   const lines = output.split("\n");
   const removed = new Array<boolean>(lines.length).fill(false);
   const segments: { line: number; planningId: string; startOffset?: number }[] = [];
@@ -34,87 +34,25 @@ export function activePlannerOutput(
     if (marker) segments.push({ line, ...marker });
   }
   const end = lines.length - Number(lines.at(-1) === "");
-  // Raw JSONL callers can supply a full, unbounded window. Paged readers
-  // already bounded each source *before* projection and pass only legacy edits.
-  if (edits.some(edit => edit.cut)) {
-    const branch = plannerBranchFromEdits(edits);
-    const owner = options.firstPlanningId ?? options.planningIds?.[0];
-    // An anonymous tail cannot prove it is outside an abandoned suffix.
-    if (!segments.length && !owner && (branch.prefixes.size || branch.removedPlanningIds.size)) return "";
-    const sources = segments.length ? segments : [{ line: 0, planningId: owner ?? "", startOffset: 0 }];
-    for (const [index, segment] of sources.entries()) {
-      const limit = plannerLogEnd(branch, segment.planningId);
-      if (limit === undefined) continue;
-      const stop = sources[index + 1]?.line ?? end;
-      const first = segments.length ? segment.line + 1 : 0;
-      let offset = segment.startOffset ?? 0;
-      let line = first;
-      while (line < stop && offset < limit) {
-        offset += utf8Bytes(lines[line]);
-        if (offset > limit) break;
-        offset++; // JSONL newline
-        line++;
-      }
-      removed.fill(true, line === first ? segment.line : line, stop);
+  const branch = plannerBranchFromEdits(edits);
+  const owner = options.firstPlanningId ?? options.planningIds?.[0];
+  // An anonymous tail cannot prove it is outside an abandoned suffix.
+  if (!segments.length && !owner && (branch.prefixes.size || branch.removedPlanningIds.size)) return "";
+  const sources = segments.length ? segments : [{ line: 0, planningId: owner ?? "", startOffset: 0 }];
+  for (const [index, segment] of sources.entries()) {
+    const limit = plannerLogEnd(branch, segment.planningId);
+    if (limit === undefined) continue;
+    const stop = sources[index + 1]?.line ?? end;
+    const first = segments.length ? segment.line + 1 : 0;
+    let offset = segment.startOffset ?? 0;
+    let line = first;
+    while (line < stop && offset < limit) {
+      offset += utf8Bytes(lines[line]);
+      if (offset > limit) break;
+      offset++; // JSONL newline
+      line++;
     }
-    edits = edits.filter(edit => !edit.cut);
-  }
-  const rows = edits.length ? Array.from(plannerUserRows(lines, options.receipts), ({ line, segmentStart, timestamp, content, opening }) => ({
-    line, segmentStart, timestamp, opening, text: stripPlannerContext(plannerContentText(content)),
-  })).filter(row => !removed[row.line]) : [];
-  const complete = startsAtConversationBeginning(lines[0], options.firstPlanningId ?? options.planningIds?.[0]);
-  const positions = new Map(options.planningIds?.map((id, index) => [id, index]));
-  for (const edit of edits) {
-    if (edit.old_instruction === undefined && !edit.firstTurn) continue;
-    const replacementPosition = edit.nextPlanningId ? positions.get(edit.nextPlanningId) : undefined;
-    // The replacement can be outside the loaded window. Its place in history
-    // still protects any loaded revision that follows it.
-    const resume = segments.find(segment => {
-      const position = positions.get(segment.planningId);
-      return segment.planningId === edit.nextPlanningId ||
-        (position !== undefined && replacementPosition !== undefined && position >= replacementPosition);
-    })?.line ?? end;
-    if (resume === 0) continue;
-    if (edit.firstTurn || edit.abandonedPlanningIds) {
-      const ids = new Set(edit.abandonedPlanningIds);
-      const first = edit.firstTurn ? 0 : segments.find(segment => ids.has(segment.planningId))?.line;
-      if (first !== undefined) removed.fill(true, first, resume);
-      continue;
-    }
-    const old = edit.old_instruction ?? "";
-    const candidates = rows.filter(row => row.line < resume);
-    const textual = candidates.filter(row => row.text === old || (old && row.text.endsWith(`\n${old}`)));
-    const timestamp = edit.fromMessageTimestamp;
-    // An equal-text row with a different timestamp is a different turn. Use
-    // text alone for older log rows that do not carry the recorded identity.
-    const occurrence = edit.fromOccurrence !== undefined && complete ? textual[edit.fromOccurrence] : undefined;
-    const timed = timestamp === undefined ? [] : candidates.filter(item => item.timestamp === timestamp);
-    const timedMatch = timed.length === 1 ? timed[0] : timestamp === undefined ? undefined : textual.find(item => item.timestamp === timestamp);
-    const lacksConflictingTimestamp = (item: typeof rows[number]) => timestamp === undefined || item.timestamp === undefined;
-    const row = timedMatch
-      ?? (occurrence && lacksConflictingTimestamp(occurrence) ? occurrence : undefined)
-      ?? textual.find(item => !removed[item.line] && lacksConflictingTimestamp(item));
-    if (row) {
-      // If the selected row opens a complete revision, remove its source
-      // marker too. Otherwise a fallback prompt or Markdown export can revive
-      // the abandoned goal. A partial tail or an inline steer cannot prove it.
-      if (!removed[row.line]) removed.fill(true, row.opening ? row.segmentStart : row.line, resume);
-      continue;
-    }
-    // A paged window can contain only the later abandoned turns. Cut from the
-    // earliest one we can identify by timestamp or durable planning ID.
-    let cutStart = resume;
-    if (timestamp !== undefined) {
-      const laterRow = candidates.find(item => !removed[item.line] &&
-        item.timestamp !== undefined && item.timestamp > timestamp);
-      if (laterRow) {
-        const hasEarlierRowInSegment = candidates.some(item =>
-          item.segmentStart === laterRow.segmentStart && item.line < laterRow.line,
-        );
-        cutStart = hasEarlierRowInSegment ? laterRow.line : laterRow.segmentStart;
-      }
-    }
-    removed.fill(true, cutStart, resume);
+    removed.fill(true, line === first ? segment.line : line, stop);
   }
   return lines.filter((_, index) => !removed[index]).join("\n");
 }

@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from urllib import error, request
 
 
@@ -83,21 +85,42 @@ def config_for(repository, model, thinking, max_parallel):
     }
 
 
+API_LOCK = Path(__file__).resolve().parents[1] / "api-contract.lock"
+
+
 class PiNClient:
-    def __init__(self, port):
+    def __init__(self, port, binary, api_lock=API_LOCK):
+        registry = json.loads(subprocess.check_output([binary, "--api-inventory"], timeout=10))
+        schema = registry.get("schema")
+        media = registry.get("browserMediaType")
+        expected = api_lock.read_text(encoding="utf-8").strip()
+        binding = re.fullmatch(r"application/vnd\.pi-n\.v1\.([a-f0-9]{64})\+json", expected)
+        if (type(schema) is not int or schema != 1 or media != expected or not binding
+                or type(registry.get("apiMajor")) is not int or registry["apiMajor"] != 1
+                or registry.get("contractId") != binding[1]):
+            raise RuntimeError("Unsupported Pi^n API inventory")
+        self.media = media
+        self.identities = {(row["command"], row["operation"]): row["httpIdentity"]
+                           for row in registry["commands"] if row["callable"]}
         self.url = f"http://127.0.0.1:{port}/api/"
+        self.epoch = None
         self.last_snapshot = None
 
     def call(self, command, data=None, timeout=30):
-        body = json.dumps(data or {}).encode("utf-8")
-        req = request.Request(
-            self.url + command, body,
-            {"Content-Type": "application/json", "Host": self.url.split("/")[2]},
-            method="POST",
-        )
+        data = {} if data is None else data
+        identity = self.identities[command, data.get("operation", "")]
+        headers = {"Content-Type": self.media, "X-Pi-N-Request-Id": str(uuid.uuid4())}
+        if identity == "connectionToken":
+            if not self.epoch:
+                self.call("operation_epoch", timeout=min(5, timeout))
+            if not self.epoch:
+                raise RuntimeError("Missing Pi^n operation epoch")
+            headers["X-Pi-N-Operation"] = f"{self.epoch}:{time.time_ns() // 1_000_000}:{uuid.uuid4()}"
+        req = request.Request(self.url + command, json.dumps(data).encode("utf-8"), headers, method="POST")
         try:
             with request.urlopen(req, timeout=timeout) as response:
                 reply = json.load(response)
+                self.epoch = response.headers.get("X-Pi-N-Instance")
         except error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
             try:
@@ -105,7 +128,7 @@ class PiNClient:
             except ValueError:
                 pass
             raise RuntimeError(f"Pi^n {command}: {detail}") from exc
-        if not isinstance(reply, dict) or "result" not in reply:
+        if not isinstance(reply, dict) or set(reply) != {"result"}:
             raise RuntimeError(f"Invalid Pi^n {command} response: {reply!r}")
         if command in ("plan_goal", "snapshot", "control") and isinstance(reply["result"], dict):
             self.last_snapshot = reply["result"]
@@ -236,6 +259,7 @@ def free_port():
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True)
+    parser.add_argument("--api-lock", type=Path, default=API_LOCK)
     parser.add_argument("--repository", required=True)
     parser.add_argument("--instruction-file", required=True)
     parser.add_argument("--model", required=True)
@@ -267,12 +291,12 @@ def main(argv=None):
         for key in ROLE_THINKING:
             env.pop(key, None)
         with (logs / "backend.log").open("w", encoding="utf-8") as output:
+            client = PiNClient(port, args.binary, args.api_lock)
             process = subprocess.Popen([args.binary], cwd=data_dir, env=env,
                                        stdout=output, stderr=subprocess.STDOUT,
                                        start_new_session=(os.name == "posix"),
                                        preexec_fn=(_parent_death_signal(os.getpid())
                                                    if sys.platform == "linux" else None))
-            client = PiNClient(port)
             try:
                 for _ in range(100):
                     if process.poll() is not None:

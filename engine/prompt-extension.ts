@@ -5,7 +5,7 @@ import { goalContext } from './goal.ts';
 import { createTrackedWriteToolDefinition, registerWorkspaceTools } from './workspace-tools.ts';
 import { registerToolFileEvidence } from './tool-file-evidence.ts';
 import { executionFacts } from './tool-outcome.ts';
-import { launchId, undeliveredJobs } from './job-events.ts';
+import { abortText, launchId, undeliveredJobs } from './job-events.ts';
 import { managedLaunch, managedBashOptions, managedBashCommand } from './launch-binding.mjs';
 import { canAdaptBash, piBashOptions, registerWorkspaceAdapters } from './tool-registry.ts';
 import {
@@ -15,7 +15,6 @@ import {
 import { stoppedBackgroundJobs } from './session-owner.ts';
 import type { BashTimeoutBridge, BashTimeoutPolicy } from './bash-timeout.ts';
 
-const INTERRUPTED_CONTINUATION = '__pi_n_continue_interrupted__';
 const NODE_HANDOFF_RULE = 'Be concise in your responses. Whoever picks up the work can see the files but not this conversation. Document decisions, constraints, or known issues they need to understand your work in the relevant files.';
 const FEEDBACK_RULE = 'End your response with exactly one standalone final line:\n<ACCEPT>\nor\n<FEEDBACK>\nIf sending <FEEDBACK>, clearly describe the additional instruction for the target before the marker.';
 
@@ -63,23 +62,6 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
   // that once at factory time so the shell scrub still applies after any tool-time
   // env restoration, while the unmanaged compatibility process stays a no-op.
   const managedShell = !!process.env.PI_N_MODE || !!process.env.PI_N_EXECUTION_KIND;
-  if (continuation) {
-    // The host sends a private RPC marker. Intercept it before Pi appends a
-    // user message, then start an empty custom turn. The context hook below
-    // preserves completed tool exchanges and makes incomplete outcomes
-    // explicit; pi-continuity and Pi's public session boundary continue the
-    // existing task without a synthetic "continue" instruction.
-    pi.on('input', event => {
-      if (event.text !== INTERRUPTED_CONTINUATION) return { action: 'continue' };
-      pi.sendMessage({
-        customType: 'pi-n-interrupted-continuation',
-        content: [],
-        display: false,
-        details: { reason: process.env.PI_N_MODE === 'planner' ? 'pi-n-interrupted-planner' : 'pi-n-interrupted-node' },
-      }, { triggerTurn: true });
-      return { action: 'handled' };
-    });
-  }
   if (continuation || process.env.PI_N_MODE === 'node' || process.env.PI_N_MODE === 'planner') {
     // bindExtensions emits session_start again even for the same live owner.
     // Only receipts inherited at startup can represent a lost process.
@@ -129,8 +111,8 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
               projected.push({ ...message, isError: saved.result.isError, content: [{ type: 'text', text: saved.result.text }] });
               continue;
             }
-            const text = live || saved?.stopped ? 'Background job stopped. No completion notification will follow.'
-              : 'Background job interrupted. The outcome is unknown. Check for side effects before retrying.';
+            // Only a started job has a receipt. Never treat it or its mutable log path as partial output.
+            const text = live?.text ?? saved?.stopped ?? abortText(job.toolName, true);
             projected.push({ ...message, isError: true, content: [{ type: 'text', text }] });
             continue;
           }
@@ -164,7 +146,7 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
   const pathGuideline = 'Use project-root-relative paths when working with files';
   const graphNode = process.env.PI_N_MODE === 'node' &&
     (graph || process.env.PI_N_AGENT_KIND === 'node');
-  const nodePathGuidance = graphNode && process.env.PI_N_ISOLATE_PARALLEL_NODES !== 'false';
+  const nodePathGuidance = graphNode && process.env.PI_N_ISOLATED_WORKSPACES_ENABLED === 'true';
   const merger = process.env.PI_N_MODE === 'merger';
   if (graphNode) {
     // Project Node rules into model requests, including mid-session updates,
@@ -250,8 +232,7 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
       if (event.systemPromptOptions) applyModelNameSection(event.systemPromptOptions);
     });
   }
-  // Pi filters the adapters and builtins together, including the Planner's
-  // --exclude-tools write,edit. Path mapping never grants a tool.
+  // Pi filters adapters and builtins together. Path mapping never grants a tool.
   if (graph && !project) throw new Error('Graph execution is missing its host-owned project binding');
   if (activePaths && project) {
     const alias = process.env.PI_N_SOURCE_ALIAS || project;

@@ -3,8 +3,7 @@ use crate::file_changes::operations::{operation_failed, ToolEvidence, FIELD, INC
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::mpsc::Sender};
 
-const TITLE: &str = "pi-n:tool-file-evidence:v1";
-const MAX_REQUEST_BYTES: usize = 256 * 1024;
+use crate::execution_contract::{FileObservation, FILE_EVIDENCE as TITLE};
 
 pub(super) struct EvidenceBridge {
     root: PathBuf,
@@ -52,28 +51,15 @@ impl EvidenceBridge {
     }
 
     fn sample(&mut self, message: &str, background: &BackgroundJobs) -> Option<bool> {
-        if message.len() > MAX_REQUEST_BYTES {
-            return None;
-        }
-        let request: Value = serde_json::from_str(message).ok()?;
-        let id = request["id"]
-            .as_str()
-            .filter(|id| !id.is_empty() && id.len() <= 512)?;
-        match request["phase"].as_str()? {
-            "begin" => {
-                let tool = request["tool"]
-                    .as_str()
-                    .filter(|tool| matches!(*tool, "bash" | "write" | "edit"))?;
-                let needs_finish = self.evidence.begin(&self.root, id, tool, &request["args"]);
-                // Older clients interpret false as a timeout and discard coverage.
-                return Some(needs_finish || request["skipReadOnly"] != true);
+        match FileObservation::decode(message)? {
+            FileObservation::Begin(start) => {
+                return Some(self.evidence.begin(&self.root, &start.id, &start.tool, &start.args));
             }
             // A third-party tool_result hook can replace receipt metadata.
             // Only the owner of a deferred command may settle its evidence.
-            "finish" | "discard" if background.owns(id) => {}
-            "finish" => self.evidence.finish(&self.root, id),
-            "discard" => self.evidence.discard(id),
-            _ => return None,
+            FileObservation::Finish(target) | FileObservation::Discard(target) if background.owns(&target.id) => {}
+            FileObservation::Finish(target) => self.evidence.finish(&self.root, &target.id),
+            FileObservation::Discard(target) => self.evidence.discard(&target.id),
         }
         Some(true)
     }
@@ -165,17 +151,17 @@ mod tests {
     fn only_simple_read_only_bash_can_skip_the_finish_request() {
         let dir = tempfile::tempdir().unwrap();
         let mut bridge = EvidenceBridge::new(dir.path().to_owned());
-        for (command, skip, needs_finish) in [
-            ("ls *.rs", true, false),
-            ("pwd", false, true),
-            ("echo hi > output", true, true),
-            ("echo hi 2>error", true, true),
-            ("echo $(touch file)", true, true),
-            ("cat notes | tee copy", true, true),
-            ("sh generate.sh", true, true),
+        for (command, needs_finish) in [
+            ("ls *.rs", false),
+            ("pwd", false),
+            ("echo hi > output", true),
+            ("echo hi 2>error", true),
+            ("echo $(touch file)", true),
+            ("cat notes | tee copy", true),
+            ("sh generate.sh", true),
         ] {
             let begin = json!({"phase":"begin","id":"call","tool":"bash",
-                "args":{"command":command},"skipReadOnly":skip});
+                "args":{"command":command}});
             assert_eq!(bridge.sample(&begin.to_string(), &Default::default()), Some(needs_finish), "{command}");
             if needs_finish {
                 bridge.evidence.finish(dir.path(), "call");
@@ -204,7 +190,11 @@ mod tests {
         let mut end = json!({"type":"tool_execution_end","toolName":"bash","toolCallId":"job","isError":true});
         bridge.insert_result(&mut end);
         assert_eq!(end[FIELD]["notes.txt"]["item"]["additions"], 1);
-        assert!(end[FIELD].get("shared.txt").is_none());
+        assert_eq!(end[FIELD].get("shared.txt"), Some(&Value::Null));
+        let log = format!("{}\n{}", json!({"type":"tool_execution_start","toolCallId":"job",
+            "toolName":"bash","args":args}), end);
+        let rows = parse_jsonl_file_changes(&log, "task", "exec", root.to_str().unwrap(), root.to_str().unwrap(), false);
+        assert!(rows.files.iter().all(|item| item.path != "shared.txt"));
         assert_eq!(end[INCOMPLETE], true);
     }
 
@@ -308,7 +298,8 @@ mod tests {
             bridge.evidence.finish(root, "fg");
             let mut end = json!({"type":"tool_execution_end","toolName":"write","toolCallId":"fg"});
             bridge.insert_result(&mut end);
-            assert_eq!(end[FIELD].get(path).is_some(), path == "notes.txt");
+            let observation = end[FIELD].get(path).expect("sample or explicit overlap");
+            assert_eq!(observation.is_object(), path == "notes.txt");
             assert_eq!(end[INCOMPLETE] == true, path != "notes.txt");
         }
     }
@@ -338,8 +329,13 @@ mod tests {
                         fs::write(&file, contents).unwrap();
                     }
                 }
+                let message = if phase == "begin" {
+                    json!({"phase":phase, "id":id, "tool":"bash", "args":args})
+                } else {
+                    json!({"phase":phase, "id":id})
+                };
                 let request = json!({ "type":"extension_ui_request", "method":"confirm", "title":TITLE, "id":"transport",
-                    "message":json!({"phase":phase, "id":id, "tool":"bash", "args":args}).to_string() });
+                    "message":message.to_string() });
                 assert!(handle_request(Some(&mut bridge), &Default::default(), &request, Some(&sender)));
                 let reply: Value = serde_json::from_str(&receiver.recv().unwrap()).unwrap();
                 assert_eq!(reply["confirmed"], true);

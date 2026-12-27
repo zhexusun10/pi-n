@@ -1,3 +1,4 @@
+import { fixtureBackend } from "./fixtures/settings-backend.ts";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import React from "react";
@@ -419,15 +420,16 @@ test('only required pi-trim is locked; bundled continuity and user extensions re
   } finally { await vite.close(); }
 });
 
-test('Harness settings enable Feedback by default and preserve explicit selections', async () => {
+test('Compile settings default to automatic approval and review with optional Feedback and private workspaces', async () => {
   assert.equal(defaultConfig.autoApprove, true);
   assert.equal(defaultConfig.postTaskReview, true);
-  assert.equal(defaultConfig.plannerWriteTools, true);
+  assert.ok(!('plannerWriteTools' in defaultConfig));
+  assert.equal(defaultConfig.isolatedWorkspacesEnabled, false);
   assert.ok(!("isolateParallelNodes" in defaultConfig));
   assert.ok(!("strictWorkspaceIsolation" in defaultConfig));
   assert.equal(defaultConfig.maxParallel, 20);
   assert.equal(defaultConfig.maxFeedback, 4);
-  assert.equal(defaultConfig.feedbackEnabled, true);
+  assert.equal(defaultConfig.feedbackEnabled, false);
   assert.equal(normalizeMaxParallel(0), 20);
   assert.equal(normalizeMaxParallel(1), 2);
   assert.equal(normalizeMaxParallel(2), 2);
@@ -467,16 +469,20 @@ test('Harness settings enable Feedback by default and preserve explicit selectio
     for (const [key, label] of [
       ['autoApprove', 'Auto Approve Planner 图纸'],
       ['postTaskReview', '任务后 Planner 复盘'],
-      ['plannerWriteTools', '挂载 Planner write 和 edit 工具'],
     ] as const) {
       assert.match(checkbox(defaultConfig, label), /checked=""/, `${label} defaults on`);
       const legacy: Partial<Config> = { ...defaultConfig }; delete legacy[key];
       assert.match(checkbox(legacy as Config, label), /checked=""/, `${label} defaults on when absent`);
       assert.doesNotMatch(checkbox({ ...defaultConfig, [key]: false }, label), /checked=""/, `${label} preserves opt-outs`);
     }
-    assert.match(checkbox(defaultConfig, '启用 Feedback'), /checked=""/);
-    assert.match(checkbox({ ...defaultConfig, feedbackEnabled: undefined }, '启用 Feedback'), /checked=""/);
-    assert.doesNotMatch(checkbox({ ...defaultConfig, feedbackEnabled: false }, '启用 Feedback'), /checked=""/);
+    for (const [key, label] of [
+      ['isolatedWorkspacesEnabled', '独立工作区'],
+      ['feedbackEnabled', '启用 Feedback'],
+    ] as const) {
+      assert.doesNotMatch(checkbox(defaultConfig, label), /checked=""/);
+      assert.doesNotMatch(checkbox({ ...defaultConfig, [key]: undefined }, label), /checked=""/);
+      assert.match(checkbox({ ...defaultConfig, [key]: true }, label), /checked=""/);
+    }
     // Approval and review remain independent.
     assert.doesNotMatch(checkbox({ ...defaultConfig, autoApprove: true, postTaskReview: false }, '任务后 Planner 复盘'), /checked=""/);
     assert.match(checkbox({ ...defaultConfig, autoApprove: false, postTaskReview: true }, '任务后 Planner 复盘'), /checked=""/);
@@ -498,11 +504,11 @@ test('Harness settings enable Feedback by default and preserve explicit selectio
     const planningCard = markup.match(/<section\b[^>]*aria-labelledby="execution-planning-settings-title"[^>]*>([\s\S]*?)<\/section>/)?.[1];
     assert.ok(planningCard, 'the combined execution planning card is present');
     assert.equal(planningCard.match(/type="checkbox"/g)?.length, 4);
-    for (const label of ['Auto Approve Planner 图纸', '任务后 Planner 复盘', '挂载 Planner write 和 edit 工具']) {
+    for (const label of ['Auto Approve Planner 图纸', '任务后 Planner 复盘', '独立工作区', '启用 Feedback']) {
       assert.ok(planningCard.includes(`aria-label="${t(label)}"`), `${label} is inside the combined card`);
-      assert.match(checkbox(defaultConfig, label), /checked=""/, `${label} is checked by default`);
     }
-    assert.doesNotMatch(planningCard, /并行节点独立工作区|严格独立工作区|Isolate parallel node workspaces|Strict workspace isolation/);
+    assert.ok(planningCard.includes(t('支持在执行图中添加反馈回路，让节点根据下游反馈优化。')));
+    assert.doesNotMatch(planningCard, /挂载 Planner|Mount Planner|并行节点独立工作区|严格独立工作区|Isolate parallel node workspaces|Strict workspace isolation/);
     const maxParallelMarkup = (config: Config) => {
       const rendered = renderToStaticMarkup(React.createElement(SettingsModal, {
         isOpen: true, onClose() {}, config, dataPath: '', onSaveConfig() {},
@@ -535,8 +541,8 @@ test('Harness settings enable Feedback by default and preserve explicit selectio
     assert.match(defaultFeedbackInput, /min="2"/);
     assert.match(defaultFeedbackInput, /max="40"/);
     assert.match(defaultFeedbackInput, /value="4"/);
-    assert.doesNotMatch(defaultFeedbackInput, /disabled=""/);
-    assert.match(maxFeedbackMarkup({ ...defaultConfig, feedbackEnabled: false }) ?? '', /disabled=""/);
+    assert.match(defaultFeedbackInput, /disabled=""/);
+    assert.doesNotMatch(maxFeedbackMarkup({ ...defaultConfig, feedbackEnabled: true }) ?? '', /disabled=""/);
     assert.match(maxFeedbackMarkup({ ...defaultConfig, maxFeedback: 0 }) ?? '', /value="4"/);
     assert.match(maxFeedbackMarkup({ ...defaultConfig, maxFeedback: 24 }) ?? '', /value="24"/);
     assert.match(maxFeedbackMarkup({ ...defaultConfig, maxFeedback: 99 }) ?? '', /value="40"/);
@@ -665,8 +671,8 @@ test("ProviderAuthAdapter refuses to resolve a secret prompt with non-ASCII text
 });
 
 const recordedMetrics = {
-  durationSeconds: 50, assistantMessages: 1, tools: 0, toolErrors: 0,
-  usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0 },
+  durationSeconds: 50, assistantMessages: 1, tools: 0, toolErrors: 0, contextTokens: 0, contextPeak: 0,
+  usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0, consumedTokens: 0 },
 };
 
 test("historical model labels require durable execution metrics", () => {
@@ -743,7 +749,7 @@ test("retry selections are separate from historical attempts and respect environ
     before: "base", after: null, status: "failed", output: "", startedAt: 1, completedAt: 2,
   });
   const node = { status: "failed" as const, revision: 1, head: null, instruction: "", error: "quota",
-    modelRetry: true, modelConfig: { model: "replacement/coder", thinkingLevel: "low" as const } };
+    modelConfig: { model: "replacement/coder", thinkingLevel: "low" as const } };
   assert.deepEqual(resolveRetryModelAndThinking(failed, failed.id, node, legacy), node.modelConfig);
   assert.deepEqual(resolveRetryModelAndThinking(failed, failed.id, node, legacy, {
     nodeAgent: "env/coder", nodeAgentThinking: "off",
@@ -751,10 +757,9 @@ test("retry selections are separate from historical attempts and respect environ
   assert.deepEqual(resolveRetryModelAndThinking(failed, failed.id, { ...node, status: "blocked" }, legacy), node.modelConfig);
   assert.deepEqual(resolveRetryModelAndThinking({ ...failed, status: "paused" }, failed.id,
     { ...node, status: "paused" }, legacy), node.modelConfig);
-  assert.deepEqual(resolveRetryModelAndThinking(failed, failed.id, { ...node, modelRetry: undefined }, legacy), node.modelConfig,
-    "legacy snapshots can lack the retry flag");
+  assert.equal(resolveRetryModelAndThinking({ ...failed, metrics: { ...recordedMetrics, ...node.modelConfig } },
+    failed.id, node, legacy), null, "do not duplicate the model and thinking level that actually ran");
   assert.equal(resolveRetryModelAndThinking(failed, "newer-attempt", node, legacy), null);
-  assert.equal(resolveRetryModelAndThinking(failed, failed.id, { ...node, modelRetry: false }, legacy), null);
   assert.equal(resolveRetryModelAndThinking({ ...failed, status: "running" }, failed.id, node, legacy), null);
   assert.equal(resolveRetryModelAndThinking(failed, failed.id, { ...node, status: "completed" }, legacy), null);
   assert.equal(resolveRetryModelAndThinking(failed, failed.id, { ...node, modelConfig: undefined }, legacy), null);
@@ -904,16 +909,16 @@ test("Codex quota deduplicates reads but never reuses a snapshot across logins",
   let reads = 0;
   const pending = Promise.withResolvers<Response>();
   let oldSignal: AbortSignal | null | undefined;
-  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
-    const { operation } = JSON.parse(String(init.body));
+  t.mock.method(globalThis, "fetch", fixtureBackend(async (_url, init) => {
+    const { operation } = JSON.parse(String(init?.body));
     if (operation === "logout") return Response.json({ result: { loggedOut: true } });
     assert.equal(operation, "codex_usage");
     if (++reads === 2) {
-      oldSignal = init.signal;
+      oldSignal = init?.signal;
       return pending.promise;
     }
     return Response.json({ result: { plan: "Pro", credits: reads, weekly: null, fiveHour: null } });
-  });
+  }));
   const first = watch(), other = watch();
   assert.equal(first.session, other.session);
   await tick();
@@ -1295,12 +1300,12 @@ for (const operation of ["logout", "poll", "respond"] as const) {
     const reply = (result: unknown) => new Response(JSON.stringify({ result }));
     try {
       providerAuth.setCachedCatalog(null);
-      globalThis.fetch = async (_url, init) => {
+      globalThis.fetch = fixtureBackend(async (_url, init) => {
         const body = JSON.parse(String(init?.body));
         if (body.operation === "catalog") return new Promise<Response>(resolve => { pending.push(resolve); });
         assert.equal(body.operation, operation);
         return reply(operation === "logout" ? { loggedOut: true } : { status: "complete" });
-      };
+      });
       const old = providerAuth.catalog(true);
       if (operation === "logout") await providerAuth.logout("example");
       else if (operation === "poll") await providerAuth.poll("login");
@@ -1331,11 +1336,11 @@ test("a failed obsolete provider read adopts the catalog after authentication", 
   let reads = 0;
   try {
     providerAuth.setCachedCatalog(null);
-    globalThis.fetch = async (_url, init) => {
+    globalThis.fetch = fixtureBackend(async (_url, init) => {
       const body = JSON.parse(String(init?.body));
       if (body.operation === "catalog" && ++reads === 1) return new Promise<Response>((_resolve, fail) => { reject = fail; });
       return new Response(JSON.stringify({ result: body.operation === "catalog" ? fresh : { loggedOut: true } }));
-    };
+    });
     const old = providerAuth.catalog(true);
     await providerAuth.logout("example");
     assert.deepEqual(await providerAuth.catalog(true), fresh);
@@ -1355,7 +1360,7 @@ test("model visibility changes overlay an in-flight provider catalog without inv
   let reads = 0;
   try {
     providerAuth.setCachedCatalog(null);
-    globalThis.fetch = async (_url, init) => {
+    globalThis.fetch = fixtureBackend(async (_url, init) => {
       const body = JSON.parse(String(init?.body));
       if (body.operation === "catalog") {
         reads++;
@@ -1363,7 +1368,7 @@ test("model visibility changes overlay an in-flight provider catalog without inv
       }
       assert.equal(body.operation, "set_model_visibility");
       return new Response(JSON.stringify({ result: { hiddenModels: ["example/default"] } }));
-    };
+    });
     const pending = providerAuth.catalog(true);
     await providerAuth.setModelVisibility([{ model: "example/default", hidden: true }]);
     release(new Response(JSON.stringify({ result: { ...catalog, hiddenModels: [] } })));

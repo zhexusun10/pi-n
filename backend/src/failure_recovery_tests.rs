@@ -5,7 +5,7 @@ use super::*;
 fn prepared_jobs(runtime: &mut Runtime) -> Vec<Job> {
     let mut jobs = runtime.jobs().unwrap();
     for job in &mut jobs {
-        attach(runtime, job);
+        assert_admitted_source(runtime, job);
     }
     jobs
 }
@@ -40,7 +40,7 @@ fn user_pause_resume_keeps_attempt_number_across_restarts() {
                         .request_execution_stop(if run_wide { None } else { Some("task") })
                         .unwrap();
                     runtime
-                        .finish(&current, Err("Pi exited with exit code: 1".into()))
+                        .finish(&current, Err(ExecutionFailure::new(FailureKind::UserPaused, "Pi exited with exit code: 1")))
                         .unwrap();
                     let root = runtime.root.clone();
                     drop(runtime);
@@ -62,10 +62,15 @@ fn user_pause_resume_keeps_attempt_number_across_restarts() {
                     assert_eq!(next.initial_recovery, !has_session);
                     assert_eq!(next.task.is_empty(), has_session);
                     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
-                    let checkpoint: Snapshot = serde_json::from_value(
+                    let mut checkpoint: Snapshot = serde_json::from_value(
                         crate::snapshot_view::checkpoint_projection(&replay),
                     )
                     .unwrap();
+                    // The checkpoint omits the business prefix. A bare Stop
+                    // request cannot prove which failure ended this attempt.
+                    assert!(checkpoint.stop_boundary("task", &current.id).is_err());
+                    checkpoint.events.clone_from(&replay.events);
+                    checkpoint.rebuild_planning_turns();
                     for state in [&runtime.state, &replay, &checkpoint] {
                         assert_eq!(state.executions.len(), cycle + 2);
                         assert!(state
@@ -103,7 +108,7 @@ fn user_pause_resume_does_not_inflate_later_retries_or_followups() {
 
     runtime.request_execution_stop(Some("task")).unwrap();
     runtime
-        .finish(&retry.execution, Err("stopped".into()))
+        .finish(&retry.execution, Err(ExecutionFailure::new(FailureKind::UserPaused, "stopped")))
         .unwrap();
     runtime.resume_node("task").unwrap();
     let resumed = runtime.jobs().unwrap().remove(0);
@@ -124,7 +129,7 @@ fn user_pause_resume_does_not_inflate_later_retries_or_followups() {
 
     runtime.request_execution_stop(Some("task")).unwrap();
     runtime
-        .finish(&next_retry.execution, Err("stopped".into()))
+        .finish(&next_retry.execution, Err(ExecutionFailure::new(FailureKind::UserPaused, "stopped")))
         .unwrap();
     runtime
         .intervene("task", "Use a different approach")
@@ -813,7 +818,6 @@ fn missing_feedback_fork_uses_the_target_session_and_original_instruction() {
                 additional_sources: vec![],
                 instruction_lengths: vec![],
             }),
-            shared_workspace: false,
             source_direct: false,
         })
         .unwrap();
@@ -943,11 +947,10 @@ fn production_continue_fails_closed_when_an_active_session_is_missing() {
         &retry.run_id,
         &retry.config,
         &retry.execution,
-        retry.task.as_str().into(),
+        crate::engine::ExecutionInput::Continue,
         retry.feedback_source,
         crate::engine::AgentKind::Serial,
         retry.resume_execution_id.as_deref(),
-        retry.continuation,
         retry.initial_recovery,
         retry.images.as_deref(),
         &runtime.root,

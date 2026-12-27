@@ -14,19 +14,21 @@ pub(crate) struct RunSource {
     pub branch: Option<String>,
 }
 
-/// A Run carries either an explicit checkout or the original view that
-/// proves it. Reading an archived view must happen outside the Run lock.
+/// Once captured, a plain directory may not become a Git checkout mid-Run.
 #[derive(PartialEq, Eq)]
 pub(crate) enum SourceBinding {
     Branch(String),
-    Legacy(String),
+    Plain,
 }
 
 impl SourceBinding {
     pub(crate) fn resolve(&self, repository: &Path) -> Result<Option<String>, String> {
         match self {
             Self::Branch(branch) => Ok(Some(branch.clone())),
-            Self::Legacy(snapshot) => super::legacy_source_branch(repository, snapshot),
+            Self::Plain if is_standard_git(repository) => Err(
+                "Unsupported source binding: Git checkout requires a recorded branch".into(),
+            ),
+            Self::Plain => Ok(None),
         }
     }
 }
@@ -84,6 +86,7 @@ pub(crate) fn collect_run_source(
     Ok(RunSource { head, branch })
 }
 
+#[cfg(test)]
 pub(crate) fn collect_source_snapshot(
     repository: &Path,
     exclusions: &[String],
@@ -174,21 +177,6 @@ pub(crate) fn snapshot_merger_scoped(
         .map(|id| id.to_string())
         .unwrap_or_else(|_| crate::compiler::node_id(execution_id));
     snapshot_slot_to_ref_scoped(path, repository, &format!("refs/pi-n/runs/{run}/mergers/{execution}"), exclusions)
-}
-
-/// Retain Planner writes from a superseded execution without advancing the
-/// active node's ref. The run-owned ref is removed by ordinary Run cleanup.
-pub(crate) fn snapshot_detached_planner_scoped(
-    path: &Path,
-    repository: &Path,
-    run_id: &str,
-    execution_id: &str,
-    exclusions: &[String],
-) -> Result<String, String> {
-    uuid::Uuid::parse_str(run_id).map_err(|_| "Invalid Run ID for Planner snapshot")?;
-    uuid::Uuid::parse_str(execution_id).map_err(|_| "Invalid execution ID for Planner snapshot")?;
-    let target_ref = format!("refs/pi-n/runs/{run_id}/planner-detached/{execution_id}");
-    snapshot_slot_to_ref_scoped(path, repository, &target_ref, exclusions)
 }
 
 fn snapshot_slot_to_ref_scoped(

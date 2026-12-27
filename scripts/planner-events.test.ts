@@ -2,21 +2,23 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createPlannerEventHandler } from "../src/features/planner/application/plannerEvents.ts";
 import { claimPlannerDraft } from "../src/features/planner/application/plannerDraft.ts";
+import { livePlannerSteerId } from "../src/services/plannerText.ts";
 import { ComposerDrafts } from "../src/services/composerDrafts.ts";
 import { landingDraftKey, LandingGoal } from "../src/services/landingDraft.ts";
 import { registerImageBlobUrl, getRegisteredImageBlob } from "../src/services/originalImagePreview.ts";
-import { resolvePlannerQueue } from "../src/services/planningRecovery.ts";
+import { plannerInputView, resolvePlannerQueue } from "../src/services/planningRecovery.ts";
 import { initialPlannerStream, type PlannerStreamState } from "../src/services/plannerStream.ts";
+import { runFixture, planningActivity } from "./fixtures/run-snapshot.ts";
 import { emptySnapshot, type PlannerAgentEvent, type PlanningSummary, type Snapshot } from "../src/types.ts";
 
-function request(expectedRunId?: string) {
+function request(expectedRunId?: string, initial: Snapshot = emptySnapshot) {
   const effects: string[] = [];
   const completed: (string | undefined)[] = [];
   const admissions: [string, string][] = [];
   const failures: [PlanningSummary?, string?][] = [];
   const flags = { current: true, deleted: false, preview: true };
   let stream = initialPlannerStream;
-  let state = emptySnapshot;
+  let state: Snapshot = initial;
   const queue: Array<(prev: PlannerStreamState) => PlannerStreamState> = [];
   const flush = () => { for (const update of queue.splice(0)) stream = update(stream); };
   const send = createPlannerEventHandler({
@@ -39,10 +41,10 @@ function request(expectedRunId?: string) {
   const end = (id: string, exitCode = 0) => agent({ type: "tool_execution_end", toolCallId: id,
     toolName: "edit_graph", isError: exitCode !== 0, result: { details: { exitCode }, content: [{ type: "text", text: "done" }] } });
   const text = (delta: string) => agent({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta } });
-  return { send, agent, text, start, end, flush, flags, effects, admissions, completed, failures, stream: () => stream, graph: () => state.graph };
+  return { send, agent, text, start, end, flush, flags, effects, admissions, completed, failures, view: () => state, stream: () => stream, graph: () => state.graph };
 }
 
-const snapshot: Snapshot = { ...emptySnapshot, runId: "run", originalGoal: "goal", graph: { nodes: [{ id: "task", task: "server" }], edges: [] } };
+const snapshot = { ...emptySnapshot, ...runFixture("run", 1), phase: "draft" as const, originalGoal: "goal", graph: { nodes: [{ id: "task", task: "server" }], edges: [] } };
 
 test("live Planner keeps background Bash running until its own result", () => {
   const run = request();
@@ -110,7 +112,11 @@ test("live Planner steers use the recorded message time, not the time of renderi
   const id = "12345678-1234-4234-8234-123456789abc";
   run.agent({ type: "message_start", message: { role: "user", piNPlannerSteerId: id,
     content: "change direction", timestamp: 1700000000123 } });
-  assert.equal(run.stream().items.at(-1)?.timestamp, 1700000000123);
+  const row = run.stream().items.at(-1)!;
+  assert.equal(row.timestamp, 1700000000123);
+  assert.equal(livePlannerSteerId(row), id);
+  assert.equal(livePlannerSteerId({ ...row, plannerSteerId: undefined }), undefined);
+  assert.equal(livePlannerSteerId({ ...row, id: "other" }), id);
 });
 
 test("a terminal Planner event fences late frames and duplicate completion", () => {
@@ -182,6 +188,8 @@ test("each Planner request owns its tool arguments and text cursor, including de
 test("unidentified arguments cannot be reused by another assistant message or another call ID", () => {
   const run = request();
   run.agent({ type: "tool_execution_start", toolName: "edit_graph", args: { nodes: [{ id: "stale" }] } });
+  run.agent({ type: "tool_execution_end", toolName: "edit_graph", result: { content: [] } });
+  assert.deepEqual(run.graph().nodes, []);
   run.agent({ type: "message_start", message: { role: "assistant" } });
   run.agent({ type: "tool_execution_start", toolName: "edit_graph", toolCallId: "new" });
   run.end("new");
@@ -318,11 +326,43 @@ test("the optimistic Planner turn belongs to the completed operation, not the re
   assert.deepEqual(silent.completed, [undefined], "a projection alone cannot bind the input");
 });
 
+test("neither graph preview grants rights; a confirmed stream may use only its own durable queue", () => {
+  const owner = { runId: "run", planningId: "new" };
+  const base = { ...snapshot, ...runFixture("run", 7, { ...planningActivity, allow: ["editGraph"] }),
+    planningId: "new", planning: { ...owner, roles: {}, modelDuration: 0, totalPlanningDuration: 0, status: "running" } };
+  const stream = { ...initialPlannerStream, ...owner, stage: "planning" as const };
+  for (const tool of [true, false]) {
+    const run = request("run", base);
+    run.send({ type: "run_started", ...owner });
+    if (tool) { run.start("tool", "draft"); run.end("tool"); }
+    else run.send({ type: "graph_preview", graph: snapshot.graph });
+    const preview = run.view();
+    assert.equal(preview.eventCursor, undefined);
+    assert.equal(preview.capabilities, undefined);
+    assert.equal(resolvePlannerQueue(preview, { stream }), undefined);
+    assert.equal(plannerInputView(preview, undefined, stream), undefined);
+    assert.equal(plannerInputView(preview, { ...base, runId: "other" }, stream), undefined);
+    assert.equal(plannerInputView(preview, base, { ...stream, planningId: "other" }), undefined);
+    assert.equal(plannerInputView(preview, base, stream), base);
+    assert.deepEqual(resolvePlannerQueue(base, { stream }), owner);
+  }
+});
+
+test("diagnostic text never converts a Planner failure into cancellation", () => {
+  const run = request("run");
+  const error = "Planning was stopped for this Run";
+  run.send({ type: "error", error });
+  assert.equal(run.failures.length, 1);
+  assert.equal(run.stream().items.at(-1)?.content, error);
+});
+
 test("Planner queue targets require one consistent live owner, not a represented or continued-from log", () => {
   const run = request("run");
   const owner = { runId: "run", planningId: "new" };
-  const history = { ...snapshot, planningId: "old", planning: { runId: "run", planningId: "old", status: "failed" } as const } as Snapshot;
-  const active = { ...snapshot, planningId: "new", planning: { ...owner, status: "running" } } as Snapshot;
+  const history: Snapshot = { ...snapshot, planningId: "old", planning: { runId: "run", planningId: "old", status: "failed",
+    roles: {}, modelDuration: 0, totalPlanningDuration: 0 } };
+  const active = { ...snapshot, ...runFixture("run", 2, planningActivity), planningId: "new",
+    planning: { ...owner, status: "running", roles: {}, modelDuration: 0, totalPlanningDuration: 0 } };
   const resolve = (state = history) => resolvePlannerQueue(state, {
     stream: { ...run.stream(), representedPlanningIds: ["old"] } as PlannerStreamState,
   });

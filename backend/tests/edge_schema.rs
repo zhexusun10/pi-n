@@ -61,7 +61,7 @@ fn edges_reject_retired_and_unknown_fields_and_missing_required_fields() {
 fn graph_ids_roundtrip_through_events_and_checkpoints() {
     let temp = TempDir::new().unwrap();
     let path = temp.path().join("events.sqlite");
-    let store = Store::open(&path).unwrap();
+    let mut store = Store::open(&path).unwrap();
     let mut state = Snapshot {
         run_id: "graph-ids".into(),
         ..Default::default()
@@ -112,7 +112,7 @@ fn graph_ids_roundtrip_through_events_and_checkpoints() {
         EventKind::DraftEdited {
             graph: graph.clone(),
             config,
-            invalidated: None,
+            invalidated: Some(vec![]),
         },
         EventKind::GraphRevised {
             graph: Some(graph.clone()),
@@ -128,23 +128,22 @@ fn graph_ids_roundtrip_through_events_and_checkpoints() {
         store.append(&mut state, kind).unwrap();
     }
     let expected_events = serde_json::to_value(&state.events).unwrap();
-    let mut checkpoint = serde_json::to_value(&state).unwrap();
-    checkpoint["formatVersion"] = json!(1);
-    // The v1 checkpoint writer includes this index even when Snapshot omits it.
-    checkpoint["standaloneExecutionIds"] = json!(state.standalone_execution_ids);
-    checkpoint["events"] = json!([]);
-    checkpoint["checksum"] = json!(git2::Oid::hash_object(
-        git2::ObjectType::Blob,
-        &serde_json::to_vec(&checkpoint).unwrap()
-    )
-    .unwrap()
-    .to_string());
-    assert_eq!(checkpoint["graph"]["nodes"][0]["id"], "owner");
-    assert!(checkpoint["graph"]["nodes"][0].get("name").is_none());
     let db = Connection::open(&path).unwrap();
     for use_checkpoint in [false, true] {
         if use_checkpoint {
+            // Take the exact bytes produced by the current writer. Editing
+            // a covered event below intentionally invalidates the checkpoint.
             let sequence = state.events.last().unwrap().sequence;
+            store.append_batch(&mut state, vec![EventKind::ConversationRenamed {
+                title: "checkpoint".into(),
+            }; 128]).unwrap();
+            let (through, payload): (i64, String) = db.query_row(
+                "SELECT sequence,payload FROM checkpoints WHERE run_id=?1",
+                [&state.run_id], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            let checkpoint: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(checkpoint["graph"]["nodes"][0]["id"], "owner");
+            assert!(checkpoint["graph"]["nodes"][0].get("name").is_none());
             let mut covered_event: serde_json::Value = db
                 .query_row(
                     "SELECT payload FROM events WHERE run_id=?1 AND sequence=?2",
@@ -163,7 +162,7 @@ fn graph_ids_roundtrip_through_events_and_checkpoints() {
             // an event repair intentionally invalidates an existing checkpoint.
             db.execute(
                 "INSERT INTO checkpoints(run_id,sequence,payload) VALUES(?1,?2,?3)",
-                params![state.run_id, sequence, checkpoint.to_string()],
+                params![state.run_id, through, payload],
             )
             .unwrap();
         }
@@ -171,7 +170,7 @@ fn graph_ids_roundtrip_through_events_and_checkpoints() {
         assert_eq!(loaded.graph, graph, "checkpoint={use_checkpoint}");
         if use_checkpoint {
             assert_eq!(
-                serde_json::to_value(loaded.events.last().unwrap()).unwrap()["graph"]["nodes"][0]
+                serde_json::to_value(&loaded.events[2]).unwrap()["graph"]["nodes"][0]
                     ["id"],
                 "event-only",
                 "covered events remain available as history",

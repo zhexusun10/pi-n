@@ -43,7 +43,7 @@ try {
     plan: {
       executionBatches: [["api_spec"], ["frontend", "backend"], ["qa_review"]],
       terminals: ["qa_review"],
-      warnings: ["W303: If <FEEDBACK> from qa_review to frontend is applied, the target and dependency descendants will be invalidated: frontend, qa_review. Completed results must be recomputed; frontend continues its conversation. Nodes outside this set are unaffected."],
+      warnings: ["W303: If <FEEDBACK> is sent from qa_review to frontend, these nodes will rerun: frontend, qa_review."],
     },
   };
   const mergerState = {
@@ -118,18 +118,14 @@ try {
       const isolated = locale === "en" ? /private source snapshot/i : /私有源快照/;
       const copy = html.replace(/<[^>]*>/g, " ");
       assert.match(copy, shared);
-      assert.match(copy, isolated);
-      assert.match(copy, locale === "en" ? /4 or more nodes/ : /4 个及以上节点/);
-      assert.match(copy, locale === "en" ? /entire batch succeeds/ : /整批成功后/);
-      assert.match(copy, locale === "en" ? /does not stage, commit, move your branch, or replace your index/i : /不创建提交，不改变分支或暂存区/);
-      assert.match(copy, locale === "en" ? /excludes Git and Pi\^n internal files/i : /跳过 Git 和 Pi\^n 内部文件/);
+      assert.doesNotMatch(copy, isolated);
       assert.match(copy, locale === "en" ? /up to 4 automatic rework rounds/ : /最多触发 4 次自动返工/);
       // The saved Run takes precedence over current global settings.
       const preview = (settings, graph = state.graph) => renderToStaticMarkup(React.createElement(module[name], {
         ...props, state: { ...state, graph, config: { ...config, ...settings } },
       }));
       for (const sharedOnly of [
-        preview({ isolateParallelNodes: false, strictWorkspaceIsolation: true }),
+        preview({ isolatedWorkspacesEnabled: false }),
         preview({ maxParallel: 3 }),
         preview({}, { nodes: state.graph.nodes.slice(0, 3), edges: [] }),
       ]) {
@@ -140,17 +136,14 @@ try {
       const mixed = preview({ maxParallel: 2 }, planned);
       assert.match(mixed, shared);
       assert.match(mixed, isolated);
+      assert.match(mixed, locale === "en" ? /does not stage, commit, move your branch, or replace your index/i : /不创建提交，不改变分支或暂存区/);
+      assert.match(mixed, locale === "en" ? /excludes Git and Pi\^n internal files/i : /跳过 Git 和 Pi\^n 内部文件/);
       assert.match(mixed, locale === "en" ? /when shared nodes need them/ : /按需写回/);
       assert.match(mixed, locale === "en" ? /successful branches are delivered when work settles/ : /执行结束时写回成功分支的其余成果/);
       assert.doesNotMatch(mixed, /entire batch succeeds|整批成功后/);
       assert.ok(mixed.includes(t("节点数：{0}", 1)));
-      assert.match(preview({ isolateParallelNodes: false }, planned), isolated);
       assert.doesNotMatch(preview({}, { nodes: planned.nodes.slice(0, 1), edges: [] }), shared);
       assert.doesNotMatch(preview({}, { nodes: planned.nodes.map(node => ({ ...node, isolatedWorkspace: false })), edges: [] }), isolated);
-      const strict = preview({ strictWorkspaceIsolation: true, maxParallel: 2 }, planned);
-      assert.match(strict, isolated);
-      assert.match(strict, shared);
-      assert.doesNotMatch(preview({ strictWorkspaceIsolation: true }), shared);
     }
     if (name === "Sidebar") {
       const emptyProjects = locale === "en" ? "No workspaces yet" : "暂无项目";

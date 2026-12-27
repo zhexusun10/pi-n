@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import cases from './fixtures/path-semantics.json' with { type: 'json' };
 import {
   droppedProjectPath,
   fileMention,
@@ -8,6 +9,7 @@ import {
   hasDraggedFiles,
   installWindowFileDropGuard,
 } from '../src/utils/fileDrop.ts';
+import { readDesktopDrop } from '../src/services/desktopDrop.ts';
 import { ComposerDrafts } from '../src/services/composerDrafts.ts';
 import {
   computePerImageBase64Budget,
@@ -202,6 +204,39 @@ test('computeScaledDimensions scales oversized images proportionally and never u
   assert.deepEqual(computeScaledDimensions(1500, 3000, 2000, 2000), { width: 1000, height: 2000, scaled: true });
   assert.equal(extractBase64FromDataUrl('data:image/png;base64,QUJD'), 'QUJD');
   assert.equal(extractBase64FromDataUrl('QUJD'), 'QUJD');
+});
+
+test('desktop drop IPC retains original spellings even when a label would change', async t => {
+  const host = globalThis as Record<string, unknown>;
+  const before = host.__TAURI_INTERNALS__;
+  t.after(() => {
+    if (before === undefined) delete host.__TAURI_INTERNALS__;
+    else host.__TAURI_INTERNALS__ = before;
+  });
+  for (const [path, name] of [
+    ['/Repo/资料 [1]/a\\b.txt', 'a\\b.txt'],
+    ['\\\\?\\C:\\Repo\\a b.txt', 'a b.txt'],
+  ]) {
+    host.__TAURI_INTERNALS__ = { invoke(command: string, params: unknown) {
+      assert.equal(command, 'read_desktop_drop');
+      assert.deepEqual(params, { path, limit: 2, referenceOnly: false });
+      return [1, 2];
+    } };
+    const file = await readDesktopDrop(path, 2);
+    assert.ok(file instanceof File);
+    assert.equal(file.name, name);
+  }
+});
+
+test('shared drop suggestions compare path components without granting access', () => {
+  for (const row of cases.paths) {
+    if ('root' in row) assert.equal(droppedProjectPath(row.input, row.root), row.relative, row.input);
+  }
+  assert.equal(droppedProjectPath('/tmp/a', '/'), 'tmp/a');
+  assert.equal(droppedProjectPath('C:/Users/name', 'C:/'), 'Users/name');
+  assert.equal(droppedProjectPath('C:/Users/name', 'C:'), null);
+  assert.equal(droppedProjectPath('/Repo/a', '/Repo/../Repo'), null);
+  assert.equal(droppedProjectPath('/Repo/a\0b', '/Repo'), null);
 });
 
 test('native references use the project boundary, preserve spelling and quote like @ completion', () => {

@@ -12,6 +12,13 @@ fn service(runtime: Runtime) -> Arc<Service> {
     })
 }
 
+fn record_user(root: &std::path::Path, id: &str, message: serde_json::Value) {
+    let directory = root.join("planning").join(id);
+    fs::create_dir_all(&directory).unwrap();
+    let frame = json!({"type":"message_start", "message":message});
+    fs::write(directory.join("planner.jsonl"), format!("{frame}\n")).unwrap();
+}
+
 #[test]
 fn planner_replacement_survives_unclaimed_and_claimed_restarts() {
     for compiled in [false, true] {
@@ -41,6 +48,7 @@ fn planner_replacement_survives_unclaimed_and_claimed_restarts() {
             plan_type: Some("graph".into()),
         })
         .unwrap();
+        record_user(&root, &plan.planning_id, json!({"role":"user","content":"old","timestamp":1}));
         rt.emit(if compiled {
             EventKind::Created {
                 goal: "old".into(),
@@ -87,10 +95,10 @@ fn planner_replacement_survives_unclaimed_and_claimed_restarts() {
         let seq = result["plannerHistory"]["pendingEditSequence"]
             .as_i64()
             .unwrap();
-        assert_eq!(
-            result["events"].as_array().unwrap().last().unwrap()["request_id"],
-            request
-        );
+        let replacement = &result["events"].as_array().unwrap().last().unwrap()["planner_cut"]["replacement"];
+        assert_eq!(replacement["request_id"], request);
+        assert!(replacement["planning_id"].is_string());
+        assert_eq!(replacement.as_object().unwrap().len(), 2);
         assert!(!result.to_string().contains(&data));
         assert!(dispatch(&owner, "edit_planner", input).is_err());
         let marker = fs::read(&path).unwrap();
@@ -287,10 +295,7 @@ fn planner_replacement_survives_unclaimed_and_claimed_restarts() {
         assert!(resumed.continues_context());
         assert!(resumed.request.images.is_none());
         let resumed = preparation::prepare(&turn, resumed).unwrap();
-        assert_eq!(
-            resumed.task(&turn).unwrap(),
-            "__pi_n_continue_interrupted__"
-        );
+        assert!(resumed.task(&turn).unwrap().is_empty());
         resumed.session(&turn).unwrap();
     }
 }
@@ -321,7 +326,8 @@ if (n === 3) {
   const content = opening ? [{type:'text',text:input},{type:'image',data:'AAAA',mimeType:'image/png'}] : input;
   const row = {type:'message',id:'delivered',parentId,message:{role:'user',content,timestamp:Date.now()}};
   fs.appendFileSync(session,JSON.stringify(row)+'\n');
-  console.log(JSON.stringify(row));
+  // The session stores an entry; the live transport publishes a turn.
+  console.log(JSON.stringify({type:'message_start',message:{...row.message,id:row.id}}));
   process.exit(1);
 }
 console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'done'}]}}));
@@ -364,9 +370,11 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
                 planning: Some(plan.clone()),
             })
             .unwrap();
+            let previous = Uuid::new_v4().to_string();
+            record_user(&root, &previous, json!({"role":"user","content":"old"}));
             rt.emit(EventKind::PlannerTurnAborted {
                 planning: PlanningSummary {
-                    planning_id: Uuid::new_v4().to_string(),
+                    planning_id: previous,
                     goal: Some("old".into()),
                     status: Some("failed".into()),
                     ..plan
@@ -448,11 +456,10 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         }
         assert_eq!(
             calls[3],
-            json!({"input":"__pi_n_continue_interrupted__","continuing":"true"})
+            json!({"input":"\0pi-n-v1:{\"kind\":\"continue\"}","continuing":"true"})
         );
         if !opening {
-            // The actual user belongs to attempt three, while its requirement
-            // belongs to the original edit. Preserve the distinct first turn.
+            // Replacing the follow-up must preserve the distinct first turn.
             let seen = owner.runtime.lock().unwrap().state.event_cursor();
             let result = dispatch(&owner, "edit_planner", json!({
                 "runId":run,"branchSequence":seen,"requestId":Uuid::new_v4().to_string(),
@@ -460,9 +467,10 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
             })).unwrap();
             assert_eq!(result["plannerHistory"]["removedInputSequences"], json!([sequence]));
             let rt = owner.runtime.lock().unwrap();
-            let requirements = Acceptance::for_delivery(&rt.state, "fake");
-            assert_eq!(requirements.items.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(),
-                ["first", "new replacement"]);
+            assert_eq!(rt.state.original_goal, "first");
+            let branch = rt.state.planner_branch();
+            assert_eq!(branch.followups().map(|(_, _, text)| text).collect::<Vec<_>>(),
+                ["new replacement"]);
         }
     }
 }

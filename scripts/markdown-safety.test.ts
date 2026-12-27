@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { workspaceImagePath } from "../src/services/workspaceImages.ts";
 import test from "node:test";
 import { sanitizeHtml, StreamingMarkdownCache, visibleAssistantText } from "../src/services/streamingMarkdown.ts";
 import { fileReference, proseFileReferences } from "../src/services/markdownFileReferences.ts";
@@ -62,6 +63,27 @@ test("Assistant HTML is literal without disabling Markdown or changing other vie
   assert.match(new StreamingMarkdownCache().render('<div>Hello</div>', false), /<div>Hello<\/div>/);
 });
 
+test("Assistant Markdown keeps strikethrough in quoted edits during streaming and replay", () => {
+  const cache = new StreamingMarkdownCache(true);
+  const source = [
+    "> Changing tasks~~, isolatedWorkspace~~ or inputs.",
+    ">",
+    "> Resume with ~~the completed workspace and ~~feedback.",
+    ">",
+    "> Returns status ~~and **isolatedWorkspace**~~ by default.",
+  ].join("\n");
+  for (const streaming of [true, false]) {
+    const html = cache.render(source, streaming);
+    assert.ok(html.includes("tasks<del>, isolatedWorkspace</del> or inputs."));
+    assert.ok(html.includes("with <del>the completed workspace and </del>feedback."));
+    assert.ok(html.includes("status <del>and <strong>isolatedWorkspace</strong></del> by default."));
+    assert.equal(cache.render("`~~code~~` <del>literal</del>", streaming),
+      "<p><code>~~code~~</code> &lt;del&gt;literal&lt;/del&gt;</p>\n");
+    assert.equal(cache.render("~~unfinished ~~valid~~", streaming), "<p>~~unfinished <del>valid</del></p>\n");
+  }
+  assert.equal(sanitizeHtml('<del onclick="evil()">old</del>'), "<del>old</del>");
+});
+
 const attacks = [
   '<img src="x" onerror="window.pwned=1">',
   '<svg onload="window.pwned=1"><a xlink:href="javascript:alert(1)">x</a></svg>',
@@ -107,6 +129,18 @@ test("Markdown allowlist preserves useful formatting, code, links, images and in
   assert.match(output, /type="checkbox" disabled checked/);
   assert.match(output, /type="checkbox" disabled/);
   assert.equal(sanitizeHtml('<input type="text" autofocus onfocus="evil()">'), '<input type="checkbox" disabled />');
+});
+
+test("local references preserve POSIX backslashes and don't manufacture drive mounts", () => {
+  for (const path of ["/Repo/资料 [1]/A\\B.md", "src/Name\\file.md", "/c/a\\file.md"]) {
+    assert.deepEqual(fileReference(path, true), { path });
+    const image = path.replace(".md", ".png");
+    assert.equal(workspaceImagePath(image), image);
+  }
+  for (const path of ["src\\..\\secret.md", "src\\.git\\secret.md", "\\outside.md"]) {
+    assert.equal(fileReference(path, true), undefined);
+    assert.equal(workspaceImagePath(path.replace(".md", ".png")), undefined);
+  }
 });
 
 test("Workspace and local Markdown images stay inert until resolved by their conversation", () => {

@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { RequestError } from '@agentclientprotocol/sdk/unstable';
-import { discover, key } from './catalog.mjs';
+import { commandOwners, discover, key, previewCommands, workerSelection } from './catalog.mjs';
 import { PiRpc } from './pi-rpc.mjs';
+import { directResult } from './result.mjs';
 import { promptContent, replay, toolCall, Turn } from './content.mjs';
 import { claimWorker, enabledSettings } from './runtime.mjs';
 
-const directCommand = message => /^\/(timeout|bg)(?:\s|$)/.exec(message)?.[1];
 const invalid = message => RequestError.invalidParams(undefined, message);
 const modes = [
   { id: 'direct', name: 'Direct', description: 'One Pi agent with client tool permissions.' },
@@ -20,7 +20,7 @@ const permissions = [
 // Both adapters check the original message parts before flattening attachments.
 export function compileControl(text) {
   const command = text.trim();
-  return command === '/retry-publication' || command === '/retry-review' ? command : undefined;
+  return command === '/retry-publication' ? command : undefined;
 }
 
 export class Session {
@@ -102,7 +102,7 @@ export class Session {
       // Pi can discover templates with spaces or names already taken by
       // extensions. ACP command names must be unique, single tokens.
       if (!name || /\s/.test(name)) continue;
-      if (source === 'prompt' && (name === 'timeout' || name === 'bg')) continue;
+      if (source === 'prompt' && commandOwners.has(name)) continue;
       if (source === 'skill' && name.startsWith('skill:')) {
         this.skills.add(name.slice(6));
         name = `$${name.slice(6)}`;
@@ -166,6 +166,7 @@ export class Session {
       if (this.mode !== value) {
         this.mode = value;
         if (value === 'compile') void this.release()?.catch(() => {});
+        if (value === 'direct') this.directCommands = previewCommands(this.directCommands.filter(item => item.source));
         if (!initial) void this.publishCommands(value === 'compile' ? [] : this.directCommands).catch(() => {});
       }
     } else if (configId === 'thinking' && this.hasThinking && this.model.levels.includes(value)) this.thinking = value;
@@ -177,13 +178,16 @@ export class Session {
     await this.closing;
     const settings = this.settings();
     const trusted = this.options.trusted || settings.trustProject;
-    if (this.rpc && (this.rpc.error || this.trusted !== trusted || !this.lease.wake(settings.maxWorkers))) await this.release();
+    const selection = workerSelection();
+    if (this.rpc && (this.rpc.error || this.trusted !== trusted || this.workerSelection !== selection ||
+        !this.lease.wake(settings.maxWorkers))) await this.release();
     turn.cancellation.signal.throwIfAborted();
     const starting = !this.rpc;
     if (starting) {
       if (this.options.file && !existsSync(this.options.file)) throw RequestError.sessionNotFound(this.id);
       this.lease = await claimWorker(settings.maxWorkers, settings.workerDirectory);
       this.trusted = trusted;
+      this.workerSelection = selection;
       this.policyReady = false;
       if (turn.cancellation.signal.aborted) {
         await this.release();
@@ -199,7 +203,7 @@ export class Session {
       const { commands } = await this.rpc.request('get_commands');
       await this.publishCommands(commands);
       if (localCommand && !commands.some(command => command.name === localCommand && command.source === 'extension')) {
-        throw invalid(`/${localCommand} requires pi-simple-timeout. Enable it in Piⁿ Settings → Extensions.`);
+        throw invalid(`/${localCommand} requires ${commandOwners.get(localCommand).name}. Enable it in Piⁿ Settings → Extensions.`);
       }
     }
     const state = await this.rpc.request('get_state');
@@ -247,27 +251,32 @@ export class Session {
     this.lease = lease;
     this.compileTask = runCompile(this, input, turn, this.options.trusted || settings.trustProject);
     try {
-      await this.compileTask;
-      return { stopReason: signal.aborted ? 'cancelled' : turn.last?.stopReason === 'length' ? 'max_tokens' : 'end_turn' };
+      const stopReason = await this.compileTask;
+      return { stopReason: signal.aborted ? 'cancelled' : stopReason };
     } finally { this.compileTask = undefined; }
   }
 
   prepare(prompt) {
-    const input = promptContent(prompt, this.skills);
+    const input = promptContent(prompt);
     if (input.images.length && !this.model.input?.includes('image')) throw invalid('Select a vision model for images');
     // Capture command identity before queuing, without running policy checks.
     // A resource URI or embedded file can flatten to the same message.
     const control = prompt.length === 1 && prompt[0].type === 'text'
       ? compileControl(prompt[0].text) : undefined;
-    return { ...input, localCommand: directCommand(input.message), control };
+    // Only ACP interprets Direct commands and skill aliases. Shared turn
+    // execution must not infer them from another transport's literal text.
+    const slash = /^\/(\S+)/.exec(input.message)?.[1];
+    const command = commandOwners.has(slash) ? slash : undefined;
+    const skill = /^\/?\$(\S+)/.exec(input.message)?.[1];
+    return { ...input, command, skill, control };
   }
 
   async prompt(prompt, signal) {
     if (this.turn || !this.model) throw invalid('Piⁿ session is not ready or is already running');
-    return this.run(prompt, this.prepare(prompt), { signal });
+    return this.run(this.prepare(prompt), { signal });
   }
 
-  async run(prompt, { localCommand, control, ...input }, { signal, userMessageId }) {
+  async run({ command, skill, control, ...input }, { signal, userMessageId }) {
     const turn = this.turn = new Turn();
     turn.userMessageId = userMessageId;
     // A child can exit during startup, before the prompt receipt exists.
@@ -275,26 +284,31 @@ export class Session {
     const cancel = () => this.cancel();
     signal?.addEventListener('abort', cancel, { once: true });
     try {
+      if (signal?.aborted) return { stopReason: 'cancelled' };
       if (this.mode === 'compile') {
         // ACP v2 acknowledges insertion before reporting an execution error.
-        if (localCommand) throw invalid(`/${localCommand} is only available in ACP Direct mode.`);
+        if (commandOwners.get(command)?.factory === 'timeout') throw invalid(`/${command} is only available in ACP Direct mode.`);
         return await this.compile({ ...input, control }, turn);
       }
-      const rpc = await this.acquire(turn, localCommand);
+      // A disabled bundled command must never fall through to a same-name
+      // prompt template or a provider. /bg can also be owned by Code Mode.
+      const rpc = await this.acquire(turn, command);
       turn.cancellation.signal.throwIfAborted();
       // Pi separates extension commands from arguments at the first ASCII space.
-      if (localCommand) input.message = input.message.replace(/^\/(timeout|bg)\s+/, '/$1 ');
-      // A package skill may only have appeared after binding extensions.
-      if (/^\/?\$/.test(input.message)) input.message = promptContent(prompt, this.skills).message;
+      if (command) input.message = input.message.replace(/^\/(\S+)\s+/, '/$1 ');
+      // Resolve against the live registry after binding package extensions.
+      if (skill && this.skills.has(skill)) input.message = input.message.replace(/^\/?\$/, '/skill:');
       // RPC acknowledges preflight, NOT completion. Wait through tools, retries and /goal.
       const receipt = rpc.request('prompt', input).then(({ disposition }) => {
         if (disposition === 'handled') turn.settled.resolve(false);
         else if (turn.cancellation.signal.aborted) rpc.send({ type: 'abort' });
+        return disposition;
       });
-      const [, aborted] = await Promise.all([receipt, turn.settled.promise]);
-      if (aborted || turn.cancellation.signal.aborted || turn.last?.stopReason === 'aborted') return { stopReason: 'cancelled' };
-      if (turn.last?.stopReason === 'error') throw new Error(turn.last.errorMessage || 'Piⁿ provider error');
-      return { stopReason: turn.last?.stopReason === 'length' ? 'max_tokens' : 'end_turn', usage: await this.usage() };
+      const [disposition, aborted] = await Promise.all([receipt, turn.settled.promise]);
+      const stopReason = directResult(turn, disposition, aborted);
+      if (stopReason === 'cancelled') return { stopReason };
+      const usage = await this.usage();
+      return turn.cancellation.signal.aborted ? { stopReason: 'cancelled' } : { stopReason, usage };
     } catch (error) {
       if (turn.cancellation.signal.aborted) return { stopReason: 'cancelled' };
       if (error instanceof RequestError) throw error;

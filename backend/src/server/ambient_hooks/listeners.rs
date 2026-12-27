@@ -263,24 +263,7 @@ pub(super) fn start_group(
         return Err("Sidecar is shutting down".into());
     }
     let mut commands = Vec::new();
-    if let Source::Managed {
-        program,
-        script,
-        args,
-    } = &active.definition.source
-    {
-        let mut command = Command::new(program);
-        command
-            .arg(crate::native::host_path(&script_path(directory, script)?))
-            .args(args);
-        commands.push((command, None));
-    }
-    for listener in active
-        .definition
-        .compact
-        .iter()
-        .flat_map(|plan| &plan.listeners)
-    {
+    for listener in &active.definition.compact.listeners {
         let command = match listener.program() {
             compact::Program::Script(path) => {
                 trigger_script::command(&crate::native::host_path(&script_path(directory, path)?))?
@@ -488,11 +471,10 @@ mod tests {
         let repo = crate::native::host_path(&root);
         let ready = dir.join("ready.json");
         for script in ["scripts/watch.cjs", r"scripts\watch.cjs"] {
-            let active: ActiveHook = serde_json::from_value(json!({"repository":repo,
-                "definition":{"name":"test","wakeEvent":"x", "dynamicPrompt":"test",
-                    "source":{"type":"managed","program":"node","script":script}}
-            }))
-            .unwrap();
+            let active = ActiveHook {
+                repository: repo.to_string_lossy().into_owned(),
+                definition: test_definition(json!({"name":"test","on":"x","prompt":"test","listen":script})),
+            };
             {
                 let _edit = edit_guard().unwrap();
                 start_group(

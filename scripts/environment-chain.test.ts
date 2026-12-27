@@ -5,6 +5,7 @@
 // model is not evidence; backend records, snapshots, reports and the native
 // environment store are. No provider credentials or network packages.
 import assert from 'node:assert/strict';
+import { apiPost } from './fixtures/api-post.ts';
 import { test } from 'node:test';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, stat, copyFile, chmod } from 'node:fs/promises';
@@ -154,7 +155,7 @@ test('native environment discovery binds one private venv across a parallel Grap
     backend = spawn(executable, [], { env, stdio: ['ignore', 'ignore', 'pipe'] });
     backend.stderr!.on('data', chunk => { diagnostics += chunk.toString(); });
     const api = async (command: string, body: any = {}, timeout = 120000) => {
-      const response = await fetch(`http://127.0.0.1:${port}/api/${command}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.any([t.signal, AbortSignal.timeout(timeout)]) });
+      const response = await apiPost(port, command, body, AbortSignal.any([t.signal, AbortSignal.timeout(timeout)]));
       const payload = await response.json() as any;
       if (!response.ok || payload.error) throw new Error(payload.error || response.status);
       return payload.result;
@@ -182,7 +183,7 @@ test('native environment discovery binds one private venv across a parallel Grap
     };
     // The post-task Planner review is accepted by its own harness; this deterministic
     // local model only speaks this Run's chain tasks, so opt the review out.
-    const config = { repository: source, model: 'environment-chain/chain', thinkingLevel: 'off', maxParallel: 4, maxFeedback: 1, postTaskReview: false };
+    const config = { repository: source, model: 'environment-chain/chain', thinkingLevel: 'off', maxParallel: 4, maxFeedback: 1, postTaskReview: false, isolatedWorkspacesEnabled: true };
     const saved = await api('save_graph', { originalGoal, graph, config });
     assert.equal(saved.phase, 'awaiting_approval');
     assert.deepEqual(saved.graph.nodes, graph.nodes);
@@ -326,7 +327,7 @@ test('native environment discovery binds one private venv across a parallel Grap
       await assert.rejects(stat(join(forkNodes[name].worktree, '.venv')), /ENOENT/, 'Runtime does not copy an unportable environment');
     }
     const descriptor = await api('result_descriptor', { runId: fork.runId });
-    assert.equal(descriptor.schema, 2);
+    assert.equal(descriptor.schema, 1);
     assert.deepEqual(descriptor.entries.map((entry: any) => entry.name), ['left', 'right']);
     assert.equal(descriptor.defaultEntry, 'left', 'equivalent unbound business launches permit a default');
     assert.ok(descriptor.entries.every((entry: any) => entry.result.codeRef === forked.publication.head));

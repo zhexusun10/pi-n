@@ -13,6 +13,15 @@ pub(in crate::server) fn live_execution(
     node: &str,
     id: &str,
 ) -> ApiResult<ExecutionRegistration> {
+    current_writer(state, node, id)?;
+    crate::engine::execution_in_run(&state.run_id, id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(changed)
+}
+
+/// Stop also covers the preparation window before mailbox registration.
+/// Return the role from history, not from the spelling of the node.
+pub(super) fn current_writer(state: &Snapshot, node: &str, id: &str) -> ApiResult<bool> {
     let mut owners = state.executions.iter()
         .map(|e| (e, false))
         .chain(state.mergers.iter().map(|e| (e, true)))
@@ -31,17 +40,12 @@ pub(in crate::server) fn live_execution(
     let stale = if merger {
         state.superseded_execution_ids.contains(&writer.id)
             || node.strip_prefix("merge:").is_some_and(|target| {
-                state.nodes.get(target).is_none_or(|n| n.revision != writer.revision.max(1))
+                state.nodes.get(target).is_none_or(|n| n.revision != writer.revision)
             })
     } else {
         state.nodes.get(node).is_none_or(|n| n.status != "running") || state.stale_node_attempt(writer)
     };
-    if stale {
-        return Err(changed());
-    }
-    crate::engine::execution_registration(id)
-        .map_err(ApiError::internal)?
-        .ok_or_else(changed)
+    if stale { Err(changed()) } else { Ok(merger) }
 }
 
 enum Submission<'a> {
@@ -64,7 +68,7 @@ impl Input {
                 event.sequence, Submission::Continuation(previous_execution_id), node, instruction, images,
             )),
             EventKind::Steered {
-                request_id: Some(id), execution_id, node, instruction, images,
+                request_id: id, execution_id, node, instruction, images,
             } if id == &self.request_id => Some((event.sequence, Submission::Live(execution_id), node, instruction, images)),
             EventKind::NodeMessaged {
                 request_id: Some(id), node, instruction, images, queued: true, ..
@@ -162,7 +166,7 @@ impl Input {
             execution_id: bound.id,
             node,
             instruction: self.instruction,
-            request_id: Some(self.request_id),
+            request_id: self.request_id,
             images: self.images,
         };
         receipts::submit(service, &mut runtime, vec![event], reservation)

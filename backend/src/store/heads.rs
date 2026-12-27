@@ -1,62 +1,40 @@
-//! Transactional index of business events. Only the database owner installs it;
-//! existing v1 databases need one covering-index scan, not a format migration.
+//! Transactional index of business events, installed by the database owner.
 use rusqlite::Connection;
 
 pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
-    // Called inside schema admission's BEGIN IMMEDIATE. A failed backfill cannot
-    // leave an apparently installed but partially populated projection.
-    let installed: bool = db.query_row(
-        "SELECT count(*)=9 FROM sqlite_master WHERE name IN
-         ('run_heads','run_head_epoch','head_append','head_backfill','head_delete','head_repair','head_rekey','head_hide','head_unhide')",
-        [], |row| row.get(0),
-    )?;
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS run_head_epoch (
+        "CREATE TABLE run_head_epoch (
             id INTEGER PRIMARY KEY CHECK(id=1), epoch INTEGER NOT NULL, repairs INTEGER NOT NULL
-         );",
+         );
+         INSERT INTO run_head_epoch(id,epoch,repairs) VALUES(1,0,0);",
     )?;
-    let has_repairs: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('run_head_epoch') WHERE name='repairs')",
-        [], |row| row.get(0),
-    )?;
-    if !has_repairs {
-        db.execute_batch("ALTER TABLE run_head_epoch ADD COLUMN repairs INTEGER NOT NULL DEFAULT 0;")?;
-    }
-    if !installed || !has_repairs {
-        // Earlier triggers only advanced the epoch. A checkpoint and workspace
-        // metadata can still have the right sequence but contain the old state.
-        db.execute_batch(
-            "DROP TRIGGER IF EXISTS head_repair;
-             DROP TRIGGER IF EXISTS head_delete;",
-        )?;
-    }
-    let seeded = db.execute("INSERT OR IGNORE INTO run_head_epoch(id,epoch,repairs) VALUES(1,0,0)", [])?;
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS run_heads (
+        "CREATE TABLE run_heads (
             run_id TEXT PRIMARY KEY, first_sequence INTEGER NOT NULL,
             last_sequence INTEGER NOT NULL, event_count INTEGER NOT NULL
          ) WITHOUT ROWID;
-         CREATE INDEX IF NOT EXISTS heads_first ON run_heads(first_sequence);
-         CREATE INDEX IF NOT EXISTS heads_last ON run_heads(last_sequence);
-         CREATE TRIGGER IF NOT EXISTS head_append AFTER INSERT ON events BEGIN
+         CREATE INDEX heads_first ON run_heads(first_sequence);
+         CREATE INDEX heads_last ON run_heads(last_sequence);
+         CREATE TRIGGER head_append AFTER INSERT ON events BEGIN
             INSERT INTO run_heads VALUES(NEW.run_id,NEW.sequence,NEW.sequence,1)
             ON CONFLICT(run_id) DO UPDATE SET
                 first_sequence=MIN(first_sequence,NEW.sequence),
                 last_sequence=MAX(last_sequence,NEW.sequence),event_count=event_count+1;
          END;
-         CREATE TRIGGER IF NOT EXISTS head_backfill AFTER INSERT ON events
+         -- In-place repair of an earlier event must invalidate newer projections.
+         CREATE TRIGGER head_backfill AFTER INSERT ON events
          WHEN NEW.sequence < (SELECT MAX(sequence) FROM events) BEGIN
             DELETE FROM checkpoints WHERE run_id=NEW.run_id AND sequence>=NEW.sequence;
             DELETE FROM run_metadata WHERE run_id=NEW.run_id;
             UPDATE run_head_epoch SET epoch=epoch+1, repairs=repairs+1;
          END;
-         CREATE TRIGGER IF NOT EXISTS head_hide AFTER INSERT ON deleted_runs BEGIN
+         CREATE TRIGGER head_hide AFTER INSERT ON deleted_runs BEGIN
             UPDATE run_head_epoch SET epoch=epoch+1;
          END;
-         CREATE TRIGGER IF NOT EXISTS head_unhide AFTER DELETE ON deleted_runs BEGIN
+         CREATE TRIGGER head_unhide AFTER DELETE ON deleted_runs BEGIN
             UPDATE run_head_epoch SET epoch=epoch+1;
          END;
-         CREATE TRIGGER IF NOT EXISTS head_delete AFTER DELETE ON events
+         CREATE TRIGGER head_delete AFTER DELETE ON events
          WHEN EXISTS (SELECT 1 FROM run_heads WHERE run_id=OLD.run_id) BEGIN
             DELETE FROM checkpoints WHERE run_id=OLD.run_id AND sequence>=OLD.sequence;
             DELETE FROM run_metadata WHERE run_id=OLD.run_id;
@@ -67,7 +45,7 @@ pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
             WHERE run_id=OLD.run_id;
             UPDATE run_head_epoch SET epoch=epoch+1, repairs=repairs+1;
          END;
-         CREATE TRIGGER IF NOT EXISTS head_rekey AFTER UPDATE OF run_id,sequence ON events BEGIN
+         CREATE TRIGGER head_rekey AFTER UPDATE OF run_id,sequence ON events BEGIN
             DELETE FROM run_heads WHERE run_id IN (OLD.run_id,NEW.run_id);
             INSERT INTO run_heads SELECT run_id,MIN(sequence),MAX(sequence),COUNT(*)
                 FROM events WHERE run_id IN (OLD.run_id,NEW.run_id) GROUP BY run_id;
@@ -75,45 +53,57 @@ pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
          -- Image bodies are part of history even though an in-place repair
          -- leaves every event sequence untouched. Normal Run deletion drops
          -- the head first and must not invalidate unrelated cached histories.
-         CREATE TRIGGER IF NOT EXISTS image_repair AFTER UPDATE ON event_images BEGIN
+         CREATE TRIGGER image_repair AFTER UPDATE ON event_images BEGIN
             UPDATE run_head_epoch SET epoch=epoch+1, repairs=repairs+1;
          END;
-         CREATE TRIGGER IF NOT EXISTS image_delete AFTER DELETE ON event_images
+         CREATE TRIGGER image_delete AFTER DELETE ON event_images
          WHEN EXISTS (SELECT 1 FROM run_heads WHERE run_id=OLD.run_id) BEGIN
             UPDATE run_head_epoch SET epoch=epoch+1, repairs=repairs+1;
          END;
          -- A repaired transcript may have exactly the old byte length. Normal
          -- writers only extend a short UTF-8 tail or insert a fresh block;
          -- neither operation should invalidate unrelated Run projections.
-         CREATE TRIGGER IF NOT EXISTS log_repair AFTER UPDATE ON execution_logs
+         CREATE TRIGGER log_repair AFTER UPDATE ON execution_logs
          WHEN NEW.run_id != OLD.run_id OR NEW.execution_id != OLD.execution_id
            OR NEW.offset != OLD.offset OR NEW.bytes <= OLD.bytes
            OR substr(CAST(NEW.text AS BLOB),1,OLD.bytes) != CAST(OLD.text AS BLOB) BEGIN
             UPDATE run_head_epoch SET epoch=epoch+1, repairs=repairs+1;
          END;
-         CREATE TRIGGER IF NOT EXISTS log_delete AFTER DELETE ON execution_logs
+         CREATE TRIGGER log_delete AFTER DELETE ON execution_logs
          WHEN EXISTS (SELECT 1 FROM run_heads WHERE run_id=OLD.run_id) BEGIN
             UPDATE run_head_epoch SET epoch=epoch+1, repairs=repairs+1;
          END;
-         CREATE TRIGGER IF NOT EXISTS head_repair AFTER UPDATE ON events BEGIN
+         CREATE TRIGGER head_repair AFTER UPDATE ON events BEGIN
             DELETE FROM checkpoints WHERE (run_id=OLD.run_id AND sequence>=OLD.sequence)
                                        OR (run_id=NEW.run_id AND sequence>=NEW.sequence);
             DELETE FROM run_metadata WHERE run_id IN (OLD.run_id,NEW.run_id);
             UPDATE run_head_epoch SET epoch=epoch+1, repairs=repairs+1;
          END;",
     )?;
-    // A present but emptied projection must not hide history from cleanup.
-    // Both maxima are indexed seeks, not a full audit on each startup.
-    let rebuild = !installed || !has_repairs || seeded != 0 || db.query_row(
-        "SELECT (SELECT MAX(sequence) FROM events) IS NOT (SELECT MAX(last_sequence) FROM run_heads)",
-        [], |row| row.get::<_, bool>(0),
-    )?;
-    if rebuild {
-        db.execute_batch(
-            "DELETE FROM run_heads;
-             INSERT INTO run_heads SELECT run_id,MIN(sequence),MAX(sequence),COUNT(*) FROM events GROUP BY run_id;
-             UPDATE run_head_epoch SET epoch=epoch+1, repairs=repairs+1;",
-        )?;
+    Ok(())
+}
+
+/// The head index is part of the current store, not an optional projection
+/// to install on first read. Scan the covering events_run index once at owner
+/// admission, never on a poll. A global maximum cannot prove per-Run coverage.
+pub(super) fn validate(db: &Connection) -> Result<(), String> {
+    let valid: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM run_head_epoch WHERE id=1)
+             AND NOT EXISTS (
+                 SELECT 1 FROM (
+                     SELECT run_id, MIN(sequence) AS first_seq, MAX(sequence) AS last_seq, COUNT(*) AS n
+                     FROM events INDEXED BY events_run GROUP BY run_id
+                 ) AS e FULL JOIN run_heads AS h ON e.run_id=h.run_id
+                 WHERE h.first_sequence IS NOT e.first_seq OR h.last_sequence IS NOT e.last_seq
+                    OR h.event_count IS NOT e.n
+             )
+             AND (SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN
+                ('head_append','head_backfill','head_delete','head_repair','head_rekey','head_hide',
+                 'head_unhide','image_repair','image_delete','log_repair','log_delete'))=11",
+        [], |row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+    if !valid {
+        return Err("missing or inconsistent Run heads or maintenance triggers".into());
     }
     Ok(())
 }
@@ -142,32 +132,31 @@ mod tests {
     use super::super::Store;
 
     #[test]
-    fn run_heads_upgrade_early_epoch_and_rebuild_missing_projection() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("events.sqlite");
-        let initial = Store::open(&path).unwrap();
-        initial.connection.execute_batch(
-            "INSERT INTO events(run_id,timestamp,payload,kind) VALUES('a',1,'{}','paused');
-             DROP TRIGGER head_repair; DROP TRIGGER head_delete; DROP TRIGGER head_rekey;
-             DROP TABLE run_head_epoch;
-             CREATE TABLE run_head_epoch(id INTEGER PRIMARY KEY, epoch INTEGER NOT NULL);
-             INSERT INTO run_head_epoch VALUES(1,12);
-             CREATE TRIGGER head_repair AFTER UPDATE ON events BEGIN
-                 UPDATE run_head_epoch SET epoch=epoch+1;
-             END;"
-        ).unwrap();
-        drop(initial);
-        let upgraded = Store::open(&path).unwrap();
-        let stamp = upgraded.head_stamp().unwrap();
-        upgraded.connection.execute("UPDATE events SET timestamp=2", []).unwrap();
-        assert!(upgraded.head_stamp().unwrap().repairs > stamp.repairs);
-        upgraded.connection.execute("DELETE FROM run_heads", []).unwrap();
-        drop(upgraded);
-        let recovered = Store::open(&path).unwrap();
-        assert_eq!(recovered.runs().unwrap(), ["a"]);
-        let stamp = recovered.head_stamp().unwrap();
-        drop(recovered);
-        assert_eq!(Store::open(&path).unwrap().head_stamp().unwrap(), stamp);
+    fn incomplete_run_index_is_rejected_without_backfilling_or_replacing_history() {
+        for change in [
+            "DELETE FROM run_heads WHERE run_id='a'",
+            "UPDATE run_heads SET first_sequence=2 WHERE run_id='a'",
+            "UPDATE run_heads SET last_sequence=1 WHERE run_id='a'",
+            "UPDATE run_heads SET event_count=3 WHERE run_id='a'",
+            "INSERT INTO run_heads VALUES('orphan',1,1,1)",
+            "DELETE FROM run_heads",
+            "DROP TRIGGER head_append",
+            "DROP TABLE run_heads",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("events.sqlite");
+            let initial = Store::open(&path).unwrap();
+            initial.connection.execute_batch(
+                "INSERT INTO events(run_id,timestamp,payload,kind) VALUES
+                    ('a',1,'{}','paused'),('a',2,'{}','paused'),('b',3,'{}','paused');"
+            ).unwrap();
+            initial.connection.execute_batch(change).unwrap();
+            drop(initial);
+            let before = std::fs::read(&path).unwrap();
+            let error = Store::open(&path).err().expect("incomplete Run index");
+            assert!(error.contains("Run index") || error.contains("database schema"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
     }
 
     #[test]
@@ -189,15 +178,14 @@ mod tests {
     }
 
     #[test]
-    fn run_heads_backfill_and_track_commits_repairs_rollback_and_clear() {
+    fn run_heads_track_commits_repairs_rollback_and_clear() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("events.sqlite");
         let initial = Store::open(&path).unwrap();
         initial
             .connection
             .execute_batch(
-                "DROP TRIGGER head_append; DROP TABLE run_heads;
-             INSERT INTO events(run_id,timestamp,payload,kind) VALUES
+                "INSERT INTO events(run_id,timestamp,payload,kind) VALUES
              ('a',1,'{}','paused'),('b',2,'{}','paused'),('a',3,'{}','paused');",
             )
             .unwrap();

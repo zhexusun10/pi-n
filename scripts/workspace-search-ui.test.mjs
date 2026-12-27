@@ -1,3 +1,5 @@
+import { homeFixture, settledFixture } from "./fixtures/run-snapshot.ts";
+import { fixturePoll, routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import { fixtureSummaries, fixtureFileChanges } from "./fixtures/current-api.mjs";
 import test, { before, after } from "node:test";
@@ -37,24 +39,11 @@ const config = {
   maxFeedback: 3,
   autoApprove: false,
 };
-const empty = {
-  runId: "",
-  config: null,
-  phase: "draft",
-  originalGoal: "", graph: { nodes: [], edges: [] },
-  nodes: {},
-  executions: [],
-  events: [],
-  mergers: [],
-  plan: null,
-  approved: false,
-  paused: false,
-  base: "",
-  feedbackCounts: {},
-};
+const empty = homeFixture();
+
 const runOne = {
   ...empty,
-  runId: "run-search-1",
+  ...settledFixture("run-search-1", 1),
   config,
   planType: "graph",
   phase: "completed",
@@ -92,7 +81,7 @@ const runOne = {
 };
 const runTwo = {
   ...empty,
-  runId: "run-search-2",
+  ...settledFixture("run-search-2", 1),
   config,
   planType: "serial",
   phase: "completed",
@@ -105,7 +94,7 @@ const runTwo = {
 };
 const runArchived = {
   ...empty,
-  runId: "run-search-archived",
+  ...settledFixture("run-search-archived", 1),
   config,
   planType: "serial",
   phase: "completed",
@@ -179,10 +168,10 @@ async function openSearchHarness({ failureGate, bootstrapGate, dataPath = bootst
       "pi_n_projects",
       JSON.stringify([{ id: repository, path: repository, name: "SearchWorkspace", lastOpened: 1 }]),
     );
-    localStorage.setItem("pi-n-format-1:/mock:pi_n_archived_runs", JSON.stringify([archivedId]));
+    localStorage.setItem("pi-n-format-v1:/mock:pi_n_archived_runs", JSON.stringify([archivedId]));
   }, { repository, archivedId: runArchived.runId });
 
-  await context.route("**/api/*", async (route) => {
+  await routeFixtureApi(context, async (route) => {
     const command = new URL(route.request().url()).pathname.slice(5);
     if (command === "events") {
       return route.abort("failed");
@@ -290,7 +279,7 @@ async function openSearchHarness({ failureGate, bootstrapGate, dataPath = bootst
       },
       get_file_changes: fixtureFileChanges(body),
       extension_command: { instance: "standalone", commands: [] },
-      snapshot_if_changed: { version: "fixed", snapshot: null },
+      snapshot_if_changed: fixturePoll(body, runsById[body.runId] ?? runTwo),
       repository_status: { repository, valid: true, error: null },
       list_plannings: [],
       list_files: { files: [] },
@@ -324,7 +313,7 @@ test("opening a search result during startup waits for the validated draft direc
     const composer = page.locator(".pane-bottom-chat textarea");
     await composer.fill("saved under the validated path");
     assert.equal(await page.evaluate(() => localStorage.pi_n_data_path), "/new");
-    assert.equal(await page.evaluate(() => localStorage.getItem("pi-n-format-1:/mock:pi_n_composer_drafts:run-search-2")), null);
+    assert.equal(await page.evaluate(() => localStorage.getItem("pi-n-format-v1:/mock:pi_n_composer_drafts:run-search-2")), null);
     await page.reload();
     await page.locator('[data-run-id="run-search-2"]').click();
     assert.equal(await composer.inputValue(), "saved under the validated path");

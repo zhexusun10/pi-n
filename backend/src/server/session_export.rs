@@ -70,7 +70,7 @@ impl MainSession<'_> {
             let Some(session) = find()? else { return Ok(None) };
             let config = state.config.as_ref().ok_or("Missing Planner configuration")?;
             let repository = Path::new(&config.repository);
-            validate_planner_cwd(&session.2, state, repository, repository)?;
+            validate_planner_cwd(&session.2, repository)?;
             session
         };
         Ok(Some(session))
@@ -167,7 +167,7 @@ mod tests {
         let user = serde_json::json!({"type":"message","id":"u","parentId":null,
             "message":{"role":"user","content":"task"}});
         let history = format!("{header}\n{user}\n");
-        let lookup = || planner_session_for_workspace(&root, &root, &root, &state);
+        let lookup = || planner_session_for_workspace(&root, &root, &state);
         let rejected = || {
             assert!(lookup().is_err());
             assert!(export_source(&root, &state).is_err());

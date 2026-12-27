@@ -480,6 +480,7 @@ fn planner_changes_and_diffs_follow_the_active_branch_across_review_and_reload()
     changes::settle_planning(&run, &id);
     let review = PlanningSummary {
         planning_id: Uuid::new_v4().to_string(),
+        review: Some(crate::model::ReviewDelivery { execution_id: "delivery".into() }),
         ..planning
     };
     runtime
@@ -542,14 +543,14 @@ fn planner_changes_and_diffs_follow_the_active_branch_across_review_and_reload()
             selected_version: None,
             from_message_timestamp: None,
             from_occurrence: None,
-            planner_cut: Some(PlannerCut {
+            planner_cut: PlannerCut {
                 prefix: Some(PlannerPrefix {
                     planning_id: id,
                     request_id: None,
                     end_offset: Some(first.len() as u64),
                 }),
                 ..Default::default()
-            }),
+            }.for_attempt("replacement"),
         })
         .unwrap();
     let cut = list();
@@ -688,7 +689,7 @@ fn edited_attempt_windows_match_lists_and_previews_across_cold_reads() {
             from_execution_id: "old".into(),
             from_event_sequence: started,
             from_output_offset: cut,
-            retained_steer_sequences: Some(vec![]),
+            retained_steer_sequences: vec![],
             old_instruction: "work".into(),
             first_turn,
             selected_version: None,
@@ -897,9 +898,9 @@ fn mixed_planner_writes_follow_dispatch_order_in_the_list_and_diff() {
     changes::invalidate_run(&run);
 }
 
-/// An empty runId is the active Run's aggregate, not a Run lookup failure.
+/// A named file read never borrows the active Run on invalid input.
 #[test]
-fn empty_run_id_file_changes_reads_the_active_run() {
+fn file_changes_require_the_explicit_owner_even_when_active() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source");
     fs::create_dir_all(&source).unwrap();
@@ -975,19 +976,12 @@ fn empty_run_id_file_changes_reads_the_active_run() {
         planning: AtomicBool::new(false),
         extension: PathBuf::new(),
     });
-    let scoped = api_service(
-        &primary,
-        "get_file_changes",
-        &serde_json::json!({ "runId": "" }),
-    )
-    .unwrap();
-    let value = read_changes(|| {
-        dispatch(
-            &scoped,
-            "get_file_changes",
-            serde_json::json!({ "runId": "" }),
-        )
-    });
+    for invalid in [serde_json::json!({}), serde_json::json!({"runId":""}), serde_json::json!({"runId":null})] {
+        assert!(dispatch(&primary, "get_file_changes", invalid).is_err());
+    }
+    let body = serde_json::json!({"runId":active});
+    let scoped = api_service(&primary, "get_file_changes", &body).unwrap();
+    let value = read_changes(|| dispatch(&scoped, "get_file_changes", body.clone()));
     assert_eq!(value["runId"], active);
     assert_eq!(value["summary"]["totalFiles"], 1);
 }
@@ -1275,6 +1269,12 @@ fn file_open_resolution_rejects_traversal_absolute_paths_and_missing_files() {
     write_open_file(&repository, "src/lib.rs", "content");
     let roots = vec![repository.clone()];
 
+    for trusted in [&repository, &repository.canonicalize().unwrap()] {
+        let roots = std::slice::from_ref(trusted);
+        for input in [repository.join("src/lib.rs"), PathBuf::from("src/../src/lib.rs")] {
+            assert!(resolve_open_file_target(roots, input.to_str().unwrap()).is_err());
+        }
+    }
     for unsafe_path in ["../outside.rs", "/etc/passwd", "src/../lib.rs", ""] {
         assert!(
             resolve_open_file_target(&roots, unsafe_path).is_err(),
@@ -2595,7 +2595,7 @@ fn file_changes_content_version_changes_when_line_counts_stay_equal() {
     let completed_exec = Execution {
         id: "exec".into(),
         node: "worker".into(),
-        revision: 0,
+        revision: 1,
         attempt: 1,
         session_id: String::new(),
         worktree: repo.to_string_lossy().into(),
@@ -2677,7 +2677,7 @@ fn file_changes_api_paginates_all_files_deterministically() {
     runtime.state.executions.push(Execution {
         id: "exec-1".into(),
         node: "worker".into(),
-        revision: 0,
+        revision: 1,
         attempt: 1,
         session_id: String::new(),
         worktree: source.to_string_lossy().into(),
@@ -2849,7 +2849,7 @@ fn multi_batch_published_run_file_diff_resolves_earlier_publication_and_direct_b
         completed_at: None,
         output: String::new(),
         output_bytes: 0,
-        revision: 0,
+        revision: 1,
         pid: None,
         input: None,
         result: None,

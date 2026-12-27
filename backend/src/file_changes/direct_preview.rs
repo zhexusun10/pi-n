@@ -1,7 +1,7 @@
 //! Immutable previews for Direct executions without Git before/after snapshots.
 use super::{bash_verify, cache, direct_baseline, file_diff, within_deadline, FileChangeItem};
 use crate::model::Execution;
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 pub(super) type Previews = BTreeMap<String, file_diff::ParsedFileDiff>;
 const MAX_PATHS: usize = 32;
@@ -49,7 +49,7 @@ pub(super) fn record(run: &str, exec: &Execution) {
         let mut previews = BTreeMap::new();
         let mut remaining = MAX_BYTES;
         for row in rows {
-            let diff = file_diff::direct_tree_diff(&root, base.head(), &row.path, row.old_path.as_deref());
+            let diff = file_diff::direct_tree_diff(&root, &base.head, &row.path, row.old_path.as_deref());
             let diff = match diff {
                 None if row.status == "added" => file_diff::direct_added_preview(&root, &row.path),
                 other => other,
@@ -84,12 +84,10 @@ pub(super) fn record(run: &str, exec: &Execution) {
 /// A saved patch covers an entire execution. A known Bash row without a
 /// saved patch marks a gap that tool-level patches can only partly fill.
 pub(crate) fn lookup<'a>(
-    root: &Path,
     run: &str,
     executions: impl Iterator<Item = &'a str>,
     path: &str,
 ) -> BTreeMap<String, SavedPreview> {
-    super::hydrate_run(root, run);
     let Ok(guard) = cache().lock() else {
         return BTreeMap::new();
     };

@@ -57,7 +57,7 @@ fn bootstrap(backend: &mut Backend, port: u16, stderr: &Path) -> Value {
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            stream.write_all(format!("POST /api/bootstrap HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").as_bytes()).unwrap();
+            stream.write_all(format!("POST /api/bootstrap HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nContent-Type: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}", pi_n::api_contract::browser_api_media_type()).as_bytes()).unwrap();
             let mut response = String::new();
             stream.read_to_string(&mut response).unwrap();
             let (headers, body) = response.split_once("\r\n\r\n").unwrap();
@@ -192,9 +192,9 @@ fn server_starts_on_incompatible_data_and_reopens_the_same_new_database() {
     )
     .unwrap();
     let selected = root
-        .join("format-1")
+        .join("format-v1")
         .canonicalize()
-        .unwrap_or_else(|_| root.canonicalize().unwrap().join("format-1"));
+        .unwrap_or_else(|_| root.canonicalize().unwrap().join("format-v1"));
     let stderr = temp.path().join("backend.log");
     let (mut backend, port) = start(&root, &stderr);
     let data = bootstrap(&mut backend, port, &stderr);
@@ -263,7 +263,7 @@ fn server_starts_on_incompatible_data_and_reopens_the_same_new_database() {
         .unwrap()
         .iter()
         .any(|run| run["runId"] == "retained"));
-    assert!(!root.join("format-1-2").exists());
+    assert!(!root.join("format-v1-2").exists());
     assert_eq!(fs::read(&original).unwrap(), before);
     assert_eq!(
         fs::read_to_string(root.join("config.json")).unwrap(),

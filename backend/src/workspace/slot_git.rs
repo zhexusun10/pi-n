@@ -44,6 +44,28 @@ pub(super) fn private_slot_layout(path: &Path) -> bool {
         .is_some_and(crate::workspace_state::is_managed_worktrees_bucket)
 }
 
+/// The Run may reuse a physical directory, never a link to another
+/// writer. Hidden slot metadata can survive replacement of the directory.
+/// A fresh checkout may not have created any of these components yet.
+pub(crate) fn check_private_slot(path: &Path) -> Result<(), String> {
+    // Managed slots are <bucket>/<run>/<slot>; the cache parent may
+    // itself have a platform-specific alias outside our control.
+    let run = path.parent().filter(|_| private_slot_layout(path));
+    let bucket = run.and_then(Path::parent);
+    for component in [bucket, run, Some(path)].into_iter().flatten() {
+        match fs::symlink_metadata(component) {
+            Ok(meta) if crate::workspace_symlinks::is_link(&meta) => {
+                return Err("Refusing redirected private workspace".into());
+            }
+            Ok(meta) if !meta.is_dir() => return Err("Private workspace is not a directory".into()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Cannot inspect private workspace: {error}")),
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn graph_metadata_name(slot: &str) -> Result<String, String> {
     Ok(format!(
         "{}.git",
@@ -114,6 +136,24 @@ fn git_dir_has_head_commit(cwd: &Path, git_dir: &Path) -> bool {
     .is_ok()
 }
 
+const LAYOUT_MARKER: &str = "workspace-layout-v1";
+const LAYOUT_CONTENT: &[u8] = b"project-git-separated-v1\n";
+
+fn current_layout(metadata: &Path) -> bool {
+    let marker = metadata.join(LAYOUT_MARKER);
+    fs::symlink_metadata(&marker).is_ok_and(|info| {
+        info.is_file() && !crate::workspace_symlinks::is_link(&info)
+            && info.len() == LAYOUT_CONTENT.len() as u64
+    }) && fs::read(marker).is_ok_and(|bytes| bytes == LAYOUT_CONTENT)
+}
+
+pub(super) fn require_current_layout(metadata: &Path) -> Result<(), String> {
+    if !current_layout(metadata) {
+        return Err("Unsupported slot metadata; create a new Run (existing workspace retained)".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn has_private_git(path: &Path) -> bool {
     let Ok(_lease) = SlotGitGuard::acquire(path) else {
         return false;
@@ -128,7 +168,7 @@ pub(crate) fn has_private_git(path: &Path) -> bool {
         return false;
     }
     if let Some(metadata) = private_git_dir(path) {
-        return git_dir_has_head_commit(path, &metadata);
+        return current_layout(&metadata) && git_dir_has_head_commit(path, &metadata);
     }
     false
 }
@@ -158,17 +198,11 @@ pub(super) fn allocate_private_git(path: &Path) -> Result<(), String> {
     let run = path.parent().ok_or("Missing slot owner")?;
     let target = slot_metadata_dir(path)?;
     crate::path_safety::real_child_path(run, &target, false)?;
-    if target.join("HEAD").exists() && !target.join("workspace-layout-v4").is_file() {
-        return Err(
-            "Unsupported slot metadata; create a new Run (existing workspace retained)".into(),
-        );
+    if target.try_exists().map_err(|e| e.to_string())? {
+        return require_current_layout(&target);
     }
     fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-    fs::write(
-        target.join("workspace-layout-v4"),
-        b"project-git-separated-v4\n",
-    )
-    .map_err(|e| e.to_string())?;
+    fs::write(target.join(LAYOUT_MARKER), LAYOUT_CONTENT).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -195,6 +229,7 @@ pub(crate) fn remove_private_git(path: &Path) -> Result<(), String> {
             ));
         }
         Ok(meta) if meta.is_dir() => {
+            require_current_layout(&metadata)?;
             crate::workspace_cleanup::remove_tree(&metadata).map_err(|error| error.to_string())?;
         }
         Ok(_) => {
@@ -216,8 +251,6 @@ pub(crate) fn remove_private_git(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Reclaim metadata left beside a Run root when its slot directory is already
-/// gone. This is a migration and crash-recovery sweep, not a live-slot sweep.
 pub(crate) fn reclaim_orphan_git_metadata(run_root: &Path) -> Result<(), String> {
     let metadata_root = run_root.join(".pi-n-git");
     let Ok(meta) = fs::symlink_metadata(&metadata_root) else {
@@ -267,7 +300,7 @@ pub(crate) fn reclaim_orphan_git_metadata(run_root: &Path) -> Result<(), String>
                 path.display()
             ));
         }
-        if !path.join("workspace-layout-v4").is_file() {
+        if !current_layout(&path) {
             remaining = true;
             continue;
         }

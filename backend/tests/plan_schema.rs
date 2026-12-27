@@ -4,7 +4,7 @@ use pi_n::{
     snapshot_view::snapshot_metadata,
     store::Store,
 };
-use rusqlite::{params, Connection};
+use rusqlite::Connection;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -54,7 +54,7 @@ fn plan_uses_root_nodes_and_rejects_retired_roots() {
 fn checkpoint_with_root_nodes_loads_without_rewriting_events() {
     let temp = TempDir::new().unwrap();
     let path = temp.path().join("events.sqlite");
-    let store = Store::open(&path).unwrap();
+    let mut store = Store::open(&path).unwrap();
     let mut state = Snapshot {
         run_id: "current-plan".into(),
         ..Default::default()
@@ -76,24 +76,12 @@ fn checkpoint_with_root_nodes_loads_without_rewriting_events() {
         )
         .unwrap();
 
-    let mut checkpoint = serde_json::to_value(&state).unwrap();
-    checkpoint["formatVersion"] = json!(1);
-    // The v1 checkpoint writer includes this index even when Snapshot omits it.
-    checkpoint["standaloneExecutionIds"] = json!(state.standalone_execution_ids);
-    checkpoint["events"] = json!([]);
-    checkpoint["base"] = json!("loaded-from-checkpoint");
-    checkpoint["checksum"] = json!(git2::Oid::hash_object(
-        git2::ObjectType::Blob,
-        &serde_json::to_vec(&checkpoint).unwrap()
-    )
-    .unwrap()
-    .to_string());
-    let decoded: Snapshot = serde_json::from_value(checkpoint.clone()).unwrap();
-    assert_eq!(
-        decoded.plan.unwrap().root_nodes,
-        vec!["build", "independent"]
-    );
-
+    // A distinguishable projection proves that load uses the real writer's
+    // checkpoint rather than silently replaying the journal.
+    state.base = "loaded-from-checkpoint".into();
+    store.append_batch(&mut state, vec![EventKind::ConversationRenamed {
+        title: "current".into(),
+    }; 128]).unwrap();
     let db = Connection::open(&path).unwrap();
     let event_before: String = db
         .query_row(
@@ -102,15 +90,6 @@ fn checkpoint_with_root_nodes_loads_without_rewriting_events() {
             |row| row.get(0),
         )
         .unwrap();
-    db.execute(
-        "INSERT OR REPLACE INTO checkpoints(run_id,sequence,payload) VALUES(?1,?2,?3)",
-        params![
-            state.run_id,
-            state.events.last().unwrap().sequence,
-            checkpoint.to_string()
-        ],
-    )
-    .unwrap();
     let loaded = store.load(&state.run_id).unwrap();
     assert_eq!(
         loaded.base, "loaded-from-checkpoint",

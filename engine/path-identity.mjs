@@ -6,6 +6,7 @@ import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, statSyn
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, parse, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ordinaryWindowsPath } from './contracts/windows-path.ts';
 
 const caseCache = new Map();
 const trailingSep = new RegExp(`\\${sep}+$`);
@@ -13,12 +14,7 @@ const trailingSep = new RegExp(`\\${sep}+$`);
 /** Strip Rust's extended Windows prefix for Node/Git Bash consumers. */
 export function hostPath(value) {
   if (process.platform !== 'win32') return value;
-  if (value.startsWith('\\\\?\\UNC\\')) return `\\\\${value.slice(8)}`;
-  if (value.startsWith('\\\\?\\')) return value.slice(4);
-  // Node consumers also accept the forward-slash extended spelling.
-  if (value.startsWith('//?/UNC/')) return `\\\\${value.slice(8).replaceAll('/', '\\')}`;
-  if (value.startsWith('//?/')) return value.slice(4).replaceAll('/', '\\');
-  return value;
+  return ordinaryWindowsPath(value) ?? value;
 }
 
 function swapAsciiCase(value) {
@@ -256,7 +252,7 @@ export function toHostInput(value) {
   if (/^file:/i.test(text)) {
     try { text = fileURLToPath(text); } catch { return value; }
   }
-  if (process.platform === 'win32') {
+  if (process.platform === 'win32' && !text.includes('\\')) {
     text = text.replace(/^\/(?:cygdrive\/)?([A-Za-z])(?:\/|$)/, (_, drive) => `${drive.toUpperCase()}:/`);
   }
   return hostPath(text);

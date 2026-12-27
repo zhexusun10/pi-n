@@ -74,16 +74,18 @@ Independent benchmarks confirm both the **Harness Tax** and the strength of Pi's
 - **[Coding Agents Harness Tax](https://arena.ai/blog/coding-agents-harness-tax)** *(Arena.ai, 2026)* evaluated 21 model–harness pairs across Claude Code, Codex CLI, and Pi on SWE-bench Lite and Terminal-Bench 2.0: Claude Code started with **>10× Pi's mean initial context** and cost **1.5–2.0× as much as Pi** for comparable task success, while an alternative harness outperformed the model's native vendor harness in **9 of 12** Anthropic/OpenAI comparisons (e.g., GPT-5.6 Sol hit **83.3% in Pi vs. 78.9% in Codex** on Terminal-Bench 2.0 at roughly half the cost).
 - **[Finding the Right Fit: Model-Harness Interactions across Agent Tasks](https://arxiv.org/html/2610.00917v1)** *(Li et al., arXiv:2610.00917, 2026)* evaluated 66 configurations across TUA-Bench, ALE-CLI, and Terminal-Bench 4: GPT-6 Astra achieved its best ALE-CLI and Terminal-Bench 4 scores under **Pi's lean scaffold**—beating native Codex on both (`+2.15` and `+4.76` pts) and outperforming DeepSeek Harness on Terminal-Bench 4 (`60.32%` vs. `52.38%`) at **under a quarter of the cost per task** (`$4.66` vs. `$19.94`).
 
-**But Pi is a minimal runtime, not an out-of-the-box product.** By design, Pi keeps anything outside the minimal agent loop out of its core repository—and in day-to-day engineering, four real gaps show up fast:
+**But Pi is a minimal runtime, not an out-of-the-box product.** By design, Pi keeps anything outside the minimal agent loop out of its core repository—and in day-to-day engineering, five real gaps show up fast:
 
 - **No built-in web search** — Real tasks constantly require checking current docs, RFCs, or breaking API changes, yet bare Pi ships without a `web_search` tool.
 - **Fragile loop edges** — Pi's `bash` tool has no default timeout. [Li et al. (§5.1)](https://arxiv.org/html/2610.00917v1#S5.SS1) recorded **34 Pi runs** stuck in a final shell command until the task deadline. Without a tool result, the model never gets a chance to recover. Output caps and dropped streams also call for recovery at the session boundary.
+- **Long-running tasks block the conversation** — While stock Pi runs a Bash command or Code Mode script, the model must wait for it to finish before acting on new instructions. Manually moving a command to the background doesn’t automatically deliver its result to the model.
 - **Redundant context** — Pi's default system prompt repeats descriptions from tool schemas and includes pointers to Pi's own docs. Once the loop starts, a single verbose `bash` result can dwarf the entire system prompt.
 - **Workbench ergonomics** — Inline diffs, collapsible transcripts, docked terminals, and cross-project session management are left for each developer to wire up.
 
 We deeply respect Pi's discipline in keeping its core minimal—**and that is exactly why Pi<sup>n</sup> exists.** We'd rather give `bash` a `120s` default than put “remember to set a timeout” in every system prompt. **If the runtime can solve it once, the model shouldn't spend tokens on it every turn.**
 
 - **Five plugins enabled by default** — `pi-trim` trims the system prompt, `pi-simple-timeout` and `pi-continuity` handle command timeouts and interrupted turns, and `pi-better-web-search` adds web search. Use `/goal` to engage the completion loop in `pi-goal-rail`.
+- **[Asynchronous Bash and Code Mode](#code-mode)** — Pi<sup>n</sup> keeps tasks running in the background while the model acts on new instructions. Results return to the same conversation automatically, with no need for the model to poll for progress.
 - **Native workbench out of the box** — macOS and Windows installers include the Rust backend, Pi, private Node.js `22.19.0`, and on-demand portable Git. Builds from the current source pin Pi `1.12.0`; published installers use the Pi version pinned for their release. Keep using Pi's OAuth/API keys, `models.json`, MCP, Skills, and extensions. Linux has a prebuilt browser bundle.
 - **[Remote coding with T3 Code](docs/t3-code.md)** — Set up Piⁿ as an **ACP v1 / v2 Preview** provider on your T3 Code server to use **Direct** and **Compile** from another device, even with the Piⁿ workbench closed.
 - **[A2A in both directions](docs/a2a.md)** — Delegate to configured agents from Direct, Planner or graph nodes, or start an authenticated A2A 1.0 server backed by Piⁿ Direct or Compile. Direct publishes available tool names and lets bearer holders use those tools. Off by default; turn on **Settings → Integrations → Enable A2A access** for setup.
@@ -121,17 +123,38 @@ Designed for all-day engineering, Pi<sup>n</sup> lets **deep execution inspectio
 - **Prompt Cache Metrics** — Expand **Session details** for context usage, cache reads, writes, and hit rate. Background cache refresh costs are tracked separately from the foreground hit rate.
 - **Steer / Queue** — **Steer** (default) injects instructions before the next model call. **Queue** waits for the current final reply. Use `Option+S` / `Alt+S` to interrupt and send immediately, or `Option+Q` / `Alt+Q` to recall unread messages. Set the default in **Settings → UI**.
 
-### Code Mode
+<a name="code-mode"></a>
 
-The model can [chain tool calls](docs/user-guide.md#code-mode) using JavaScript.
+### Code Mode: Background Execution and On-Demand Tool Discovery
 
-In model execution traces, we saw the model spend several turns calling `api()` to look up a tool even when the prompt already included its full definition. We traced this behavior to an ambiguity in Pi’s prompt: `Before first use` made the lookup sound mandatory. Pi<sup>n</sup> replaces it with `To discover tools` to clarify that the model can skip the lookup for tools it already knows.
+These improvements work with any model that supports Pi’s built-in Code Mode:
 
-Pi<sup>n</sup> adds support for running Code Mode scripts in the background, which Pi doesn’t offer by default.
+- **Background execution.** The model can start scripts in the background. When you add instructions with Steer, Pi<sup>n</sup> can also move a running script to the background without stopping or restarting it. Pi<sup>n</sup> delivers the result automatically and wakes the model if it’s idle.
+- **On-demand tool discovery.** Pi’s prompt can make a lookup sound mandatory before a tool’s first use. Pi<sup>n</sup> tells the model to call familiar tools directly and look up only the information it needs. This can save unnecessary model requests.
 
-When you use Steer to add instructions, scripts that run for more than 500 ms move to the background. As in Codex, the model can act on your new instructions while the script keeps running.
+#### OpenAI Responses: Smaller Tool Declarations
 
-Use `/bg` to list jobs or `/bg stop <id>` to stop one.
+Both Pi and Codex CLI send GPT-6.3 Astra a Lark grammar describing the script input format. In **Code Mode only**, Pi<sup>n</sup> prefers freeform text, omitting the grammar while keeping Pi’s option checks, sandbox isolation, and tool permissions.
+
+In a controlled test on GPT-6.3 Astra, the model generated identical scripts. **The tool declaration shrank from 230 tokens in stock Pi to 139 in Pi<sup>n</sup> (−39.6%).**
+
+<details>
+<summary>Pi vs. Codex CLI vs. Piⁿ: comparison and test conditions</summary>
+
+| GPT-6.3 Astra | Pi 1.12.0 | Codex CLI 0.180.0 | Pi<sup>n</sup> |
+|---|---|---|---|
+| Script input | Lark grammar | Lark grammar | **Freeform text** |
+| Parallel top-level tool calls | Allowed by default | Off (Responses Lite) | Off |
+| Parallel calls inside a script | Yes | Yes | Yes |
+| Long-running scripts | Foreground | `wait` retrieves results after `exec` yields | **Background with automatic completion notifications** |
+
+**Token usage.** We sent two live requests to GPT-6.3 Astra (`low`) with the same minimal prompt and tool description. Only the input format changed. Neither request hit the cache, and both used 18 output tokens. The 91 input tokens saved refer only to the tool declaration compared with stock Pi, not total task cost or a comparison with Codex CLI.
+
+**Parallelism and compatibility.** We captured Codex CLI requests with a local mock endpoint. Like [Codex CLI with Responses Lite](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/client.rs#L1525), Pi<sup>n</sup> requests at most one top-level tool call per reply. Scripts can still run operations concurrently with `Promise.allSettled()`. If a gateway explicitly rejects `parallel_tool_calls: false`, Pi<sup>n</sup> omits just that parameter. If it rejects freeform input, Pi<sup>n</sup> falls back to Pi’s grammar or JSON format.
+
+</details>
+
+New sessions that start with an `openai` or `openai-codex` model default to **Code Mode only**. For third-party models on compatible Responses endpoints, select **Code Mode only** in **Settings → Harness** to get the same protocol optimizations. [Code Mode settings and background jobs →](docs/user-guide.md#code-mode)
 
 <p align="center">
   <picture>
@@ -156,7 +179,7 @@ Start with one diagnosis of an OAuth refresh race. Implement in-process `single-
 
 ### Live Codex and Claude Plan Quotas
 
-The sidebar shows your remaining quota in real time. A single ring with a diamond shows your weekly quota. With two rings, the outer ring shows your weekly quota and the inner ring shows your five-hour quota. Hover or tap a ring to see percentages and reset times. In **Settings → UI**, you can turn the Codex and Claude rings on or off independently.
+The sidebar shows your remaining quota in real time. The Codex ring surrounds a diamond. The upper arc shows your five-hour quota and the lower arc shows your weekly quota. On weekly-only plans, the whole ring shows your weekly quota. For Claude, the inner ring shows five-hour quota and the outer ring shows weekly quota. Hover or tap a ring to see percentages and reset times. In **Settings → UI**, you can turn the Codex and Claude rings on or off independently.
 
 <p align="center">
   <picture>
@@ -269,7 +292,7 @@ Coding goal
 1. **Self-contained tasks** — Dependencies carry workspace results, not conversations. The [default Planner](backend/resources/prompts/planner.md) spells out key decisions, a concrete approach and how to check the result. For integration and verification, it also describes what users should see and how to resolve disagreements between components. [See an example](docs/user-guide.md#what-a-node-receives).
 2. **No Supervisor in the Execution Loop** — The Planner compiles the execution graph once, then steps out completely. No middle-manager LLM summarizing instructions, babysitting workers, or burning tokens between hops.
 3. **Deterministic** — Dependency resolution, bounded concurrency (2–40 workers), per-node workspace selection (macOS Seatbelt / Linux `bubblewrap` for private workspaces), retries, invalidation, and on-demand write-back are all deterministic Rust state transitions.
-4. **Autonomous Loops & Bounded Feedback** — **Auto Approve** and **Post-task Planner review** are on by default so the Planner inspects delivered code and drives follow-up iterations automatically. **Feedback** is also on by default, so verification nodes can request upstream rework within a retry budget.
+4. **Autonomous Loops & Bounded Feedback** — **Auto Approve** and **Post-task Planner review** are on by default so the Planner inspects delivered code and drives follow-up iterations automatically. **Feedback** is off by default. Turn it on to let nodes refine their work based on downstream feedback.
 5. **Node-level recovery** — A failed or paused private node leaves independent branches running. Retries reuse its session and workspace. Shared consumers get their upstream results without waiting for unrelated private branches. [Recovery and retries →](docs/user-guide.md#recover-without-starting-over)
 6. **Zero Hardcoded Role Theater** — Every node runs a full-capability Pi coding agent; specialization comes purely from its task objective and inherited repository state.
 
@@ -280,7 +303,7 @@ Coding goal
 | **Best for** | Everyday coding, bug fixes, tightly coupled changes | Parallel workstreams (DB + API + UI + workers + E2E tests) |
 | **Agents** | Single upgraded Pi agent (+ default plugins) | Multi-node execution graph (DAG + optional bounded feedback) |
 | **Planning & approval** | Starts immediately | Compiled graph; Auto Approve & Post-task review on by default |
-| **Workspace** | Direct in your project | The Planner chooses shared source or an isolated workspace for each node. |
+| **Workspace** | Direct in your project | Nodes share the source project by default. Enable **Private workspaces** to let the Planner choose per node. |
 | **Scheduling** | Sequential | Dependency-aware, bounded parallelism (2–40 workers) in Rust |
 
 > **Tip:** Adjust the feedback budget or turn off **Enable Feedback** under **Settings → Compile mode settings**.
@@ -336,10 +359,9 @@ Download the latest installer from **[GitHub Releases](https://github.com/zhexus
 No separate Node.js, npm, Rust, or Git installation required—the bundle ships with the Rust backend, pinned Pi runtime, bundled plugins, private Node.js `22.19.0`, and automatic SHA-256-verified portable Git bootstrap if host Git is missing.
 
 <details>
-<summary>Data directory, automatic migration &amp; signed in-app updates</summary>
+<summary>Data directory &amp; signed in-app updates</summary>
 
 - **Data storage:** Runtime state lives in your OS app-data directory (`~/Library/Application Support/io.github.zhexusun10.pi-n/data` on macOS; `%APPDATA%\io.github.zhexusun10.pi-n\data` on Windows); provider logins remain shared in `~/.pi-n/pi-agent`.
-- **Automatic migration:** On first launch, any existing `.pi-n` store (or `PI_N_LEGACY_DATA_DIR`) is copied atomically under an exclusive lock, leaving the original directory intact.
 - **In-app updates:** Signed releases update directly from **Settings → Software Update** (macOS swaps the app bundle in place and relaunches; Windows hands off to the signed NSIS installer).
 
 </details>

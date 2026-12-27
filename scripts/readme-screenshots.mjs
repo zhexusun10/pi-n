@@ -7,6 +7,9 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { posix, win32 } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createServer } from 'vite';
+import { bundled, declarations } from '../engine/extension-manifest.mjs';
+import { completed, homeFixture, runFixture, workerActivity } from './fixtures/run-snapshot.ts';
+import { fixturePoll, missingRun, routeFixtureApi } from './fixtures/ui-api.mjs';
 import { connectOrLaunchBrowser } from './fixtures/ui-browser.mjs';
 import { createDesktopCapture, createDesktopContext } from './fixtures/readme-desktop.mjs';
 
@@ -35,22 +38,13 @@ const config = {
   feedbackEnabled: true,
   autoApprove: true,
   postTaskReview: true,
-  plannerWriteTools: true,
+  isolatedWorkspacesEnabled: true,
 };
-const empty = {
-  runId: '',
-  config: null,
-  originalGoal: '', graph: { nodes: [], edges: [] },
-  nodes: {},
-  plan: null,
-  executions: [],
-  events: [],
-  approved: false,
-  paused: false,
-  phase: 'draft',
-  base: '',
-  feedbackCounts: {},
-};
+const empty = homeFixture();
+const finishedDemo = runId => ({
+  ...runFixture(runId, 2, { turnOutcome: completed(2) }),
+  events: [{ sequence: 1, timestamp: 1, type: 'created' }, { sequence: 2, timestamp: 2, type: 'settled' }],
+});
 // Fix local noon so quota resets, conversation dates and graph timers stay reproducible.
 const captureTime = new Date('2026-12-14T12:00:00').getTime();
 const quotaWindow = (remaining, hours) => ({ remaining, resetsAt: captureTime / 1000 + hours * 3600 });
@@ -461,7 +455,7 @@ try {
 
     const minimalSnapshot = {
       ...empty,
-      runId: 'demo-minimal',
+      ...finishedDemo('demo-minimal'),
       title: minimalTitle,
       config,
       planType: 'serial',
@@ -507,7 +501,6 @@ try {
         },
       ],
       fileChanges: minimalFileChanges,
-      events: [{ sequence: 1, timestamp: 1, type: 'created' }],
     };
 
     // -------------------------------------------------------------------------
@@ -702,7 +695,7 @@ try {
 
     const directSnapshot = {
       ...empty,
-      runId: 'demo-direct',
+      ...finishedDemo('demo-direct'),
       title: directTitle,
       config,
       planType: 'serial',
@@ -748,7 +741,6 @@ try {
         },
       ],
       fileChanges: directFileChanges,
-      events: [{ sequence: 1, timestamp: 1, type: 'created' }],
     };
 
     // -------------------------------------------------------------------------
@@ -826,7 +818,7 @@ try {
     };
     const terminalSnapshot = {
       ...empty,
-      runId: 'demo-terminal',
+      ...finishedDemo('demo-terminal'),
       title: terminalTitle,
       config,
       planType: 'serial',
@@ -872,7 +864,6 @@ try {
         },
       ],
       fileChanges: terminalFileChanges,
-      events: [{ sequence: 1, timestamp: 1, type: 'created' }],
     };
 
     // -------------------------------------------------------------------------
@@ -1004,7 +995,7 @@ try {
 
     const graphSnapshot = {
       ...empty,
-      runId: 'demo-graph',
+      ...runFixture('demo-graph', 1, { ...workerActivity, scheduling: true }),
       title: graphTitle,
       config,
       planType: 'graph',
@@ -1126,63 +1117,12 @@ try {
       codeMode: 'auto',
       openaiCodeModeOnly: true,
       searchSettings: { providers: [], locked: null, publicAllowed: true, search: null, fetch: null },
-      extensions: [
-        {
-          id: 'npm:pi-trim',
-          name: 'pi-trim',
-          source: 'npm:pi-trim',
-          path: 'bundled/pi-trim',
-          enabled: true,
-          bundled: true,
-          required: true,
-        },
-        {
-          id: 'npm:pi-continuity',
-          name: 'pi-continuity',
-          source: 'npm:pi-continuity',
-          path: 'bundled/pi-continuity',
-          enabled: true,
-          bundled: true,
-          required: false,
-        },
-        {
-          id: 'npm:pi-goal-rail',
-          name: 'pi-goal-rail',
-          source: 'npm:pi-goal-rail',
-          path: 'bundled/pi-goal-rail',
-          enabled: true,
-          bundled: true,
-          required: false,
-        },
-        {
-          id: 'npm:pi-simple-timeout',
-          name: 'pi-simple-timeout',
-          source: 'npm:pi-simple-timeout',
-          path: 'bundled/pi-simple-timeout',
-          enabled: true,
-          bundled: true,
-          required: false,
-        },
-        {
-          id: 'npm:pi-better-web-search',
-          name: 'pi-better-web-search',
-          source: 'npm:pi-better-web-search',
-          path: 'bundled/pi-better-web-search',
-          enabled: true,
-          bundled: true,
-          required: false,
-        },
-        {
-          id: 'pi-n:fast',
-          name: 'pi-n-fast',
-          source: 'pi-n:fast',
-          path: 'bundled/pi-n-fast',
-          enabled: true,
-          bundled: true,
-          required: false,
-          fastScope: 'global',
-        },
-      ],
+      // The example operator has explicitly added global Fast.
+      extensions: declarations.map(({ id, name, required, defaultEnabled }) => ({
+        id, name, source: id, path: `bundled/${name}`, bundled: true, required,
+        enabled: defaultEnabled || id === bundled.fast.id,
+        ...(id === bundled.fast.id ? { fastScope: 'global' } : {}),
+      })),
     };
 
     const providerCatalog = {
@@ -1271,8 +1211,8 @@ try {
     }) => {
       const setScoped = (key, val) => {
         const json = JSON.stringify(val);
-        localStorage.setItem(`pi-n-format-1:${dataPath}:${key}`, json);
-        localStorage.setItem(`pi-n-format-1::${key}`, json);
+        localStorage.setItem(`pi-n-format-v1:${dataPath}:${key}`, json);
+        localStorage.setItem(`pi-n-format-v1::${key}`, json);
       };
 
       localStorage.setItem('pi_n_data_path', dataPath);
@@ -1320,7 +1260,9 @@ try {
 
     const errors = [];
     let codexUsage = { plan: null, weekly: quotaWindow(80, 72), fiveHour: quotaWindow(62, 2.5) };
-    await context.route('**/api/*', async route => {
+    const snapshots = new Map([minimalSnapshot, directSnapshot, terminalSnapshot, graphSnapshot]
+      .map(view => [view.runId, view]));
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON() || {};
 
@@ -1361,34 +1303,16 @@ try {
           };
           break;
         case 'ambient_hook_runs':
-          result = [{ runId: 'demo-hook', name: zh ? '跟踪依赖更新' : 'Track dependency updates' }];
+          result = { runs: [{ runId: 'demo-hook', name: zh ? '跟踪依赖更新' : 'Track dependency updates' }], hasHooks: true };
           break;
         case 'history':
         case 'snapshot':
-          result = body.runId === 'demo-graph'
-            ? graphSnapshot
-            : body.runId === 'demo-minimal'
-              ? minimalSnapshot
-              : body.runId === 'demo-direct'
-                ? directSnapshot
-                : body.runId === 'demo-terminal'
-                  ? terminalSnapshot
-                  : empty;
+        case 'snapshot_if_changed': {
+          const snapshot = body.runId ? snapshots.get(body.runId) : empty;
+          if (!snapshot) return route.fulfill(missingRun);
+          result = command === 'snapshot_if_changed' ? fixturePoll(body, snapshot, 'demo') : snapshot;
           break;
-        case 'snapshot_if_changed':
-          result = {
-            version: 'demo',
-            snapshot: body.runId === 'demo-graph'
-              ? graphSnapshot
-              : body.runId === 'demo-minimal'
-                ? minimalSnapshot
-                : body.runId === 'demo-direct'
-                  ? directSnapshot
-                  : body.runId === 'demo-terminal'
-                    ? terminalSnapshot
-                    : null,
-          };
-          break;
+        }
         case 'get_planning_output': {
           const offset = body.offset || 0;
           result = {
@@ -1423,6 +1347,7 @@ try {
         }
         case 'get_file_changes':
           result = {
+            offset: body.offset, limit: body.limit, orderVersion: 'demo',
             runId: body.runId || 'demo-graph',
             executionId: null,
             executionIds: null,

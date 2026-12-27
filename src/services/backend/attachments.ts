@@ -41,7 +41,7 @@ export const attachmentApi = {
     repository?: string,
     context?: { runId?: string; node?: string }
   ): Promise<void> => {
-    await metadata<{ success: boolean }>("delete_workspace_attachment", {
+    await metadata("delete_workspace_attachment", {
       repository,
       filename,
       runId: context?.runId || undefined,

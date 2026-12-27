@@ -28,10 +28,9 @@ pub enum PiRole {
 impl PiRole {
     /// Pi resolves the loadout, including defaults, extension tools and MCP.
     /// Express role restrictions once, including for drafts promoted in place.
-    pub(super) fn tool_args(self, planner_write_tools: bool, requested: Option<&str>) -> Vec<&str> {
+    pub(super) fn tool_args(self, requested: Option<&str>) -> Vec<&str> {
         match (self, requested) {
             (_, Some(tools)) if tools.trim().is_empty() => vec!["--no-tools"],
-            (Self::Planner, _) if !planner_write_tools => vec!["--exclude-tools", "write,edit"],
             (Self::Merger, _) => vec!["--tools", "read,write,bash,edit"],
             (Self::NodeAgent, Some(tools)) => vec!["--tools", tools],
             (Self::Planner, _) | (Self::NodeAgent, None) => vec![],
@@ -128,28 +127,13 @@ impl PiModelConfig {
     }
 }
 
-/// The caller owns the original text and whether a slash is literal. Only the
-/// RPC mailbox encodes those fields, after the execution transport is chosen.
-#[derive(Clone, Copy)]
-pub struct PiPrompt<'a> {
-    pub text: &'a str,
-    pub literal_slash: bool,
-}
-
-impl<'a> From<&'a str> for PiPrompt<'a> {
-    fn from(text: &'a str) -> Self {
-        Self {
-            text,
-            literal_slash: false,
-        }
-    }
-}
+use crate::execution_contract::ExecutionInput;
 
 pub struct PiRequest<'request> {
     pub role: PiRole,
     pub config: &'request Config,
     pub cwd: &'request Path,
-    pub task: PiPrompt<'request>,
+    pub task: ExecutionInput<'request>,
     pub session_dir: &'request Path,
     pub extension: Option<&'request Path>,
     /// Optional Node tool selection. An empty list disables tools for any role.

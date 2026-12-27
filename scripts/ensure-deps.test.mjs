@@ -21,6 +21,10 @@ function fixture(t) {
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, content);
   };
+  for (const file of ['engine/extension-manifest.mjs', 'engine/contracts/bundled-extensions.json']) {
+    write(file, readFileSync(new URL('../' + file, import.meta.url)));
+  }
+  write('engine/fast.ts', 'throw new Error("Readiness must not load Fast");');
   const dependencies = Object.fromEntries(bundledExtensionNames.map(name => [name, '1.2.3']));
   const devDependencies = { vite: '1.2.3', tsx: '1.2.3', typescript: '1.2.3' };
   const packages = Object.fromEntries(Object.keys({ ...dependencies, ...devDependencies }).map(name =>
@@ -146,6 +150,34 @@ for (const { name, entry } of bundledExtensions) {
     assert.deepEqual(missingBundledExtensions(f.root), [name]);
   });
 }
+
+test('Graph requires locked A2A dependencies but only the public launcher requires ACP', t => {
+  const f = fixture(t);
+  verifyBundledExtensions(f.root);
+  assert.throws(() => verifyBundledExtensions(f.root, { publicLauncher: true }), /@agentclientprotocol\/sdk/);
+  f.write('node_modules/jose/package.json', JSON.stringify({ name: 'jose', version: '0.0.0' }));
+  assert.throws(() => verifyBundledExtensions(f.root), /jose/);
+});
+
+test('the extension declaration rejects duplicate ownership, escaping entries and unbound factories without imports', t => {
+  const f = fixture(t);
+  const file = 'engine/contracts/bundled-extensions.json';
+  const original = JSON.parse(readFileSync(join(f.root, file), 'utf8'));
+  const probe = () => spawnSync(process.execPath, ['engine/extension-manifest.mjs'], { cwd: f.root, encoding: 'utf8' });
+  assert.equal(probe().status, 0);
+  for (const change of [
+    { commands: ['goal'] }, { entry: '../outside.ts' }, { factory: 'custom' },
+    { name: 'pi-trim', id: 'npm:pi-trim' }, { roles: ['*'] }, { defaultEnabled: 'false' },
+  ]) {
+    const manifest = structuredClone(original);
+    Object.assign(manifest.extensions.continuity, change);
+    f.write(file, JSON.stringify(manifest));
+    const result = probe();
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Invalid or duplicate bundled Pi extension/);
+    assert.doesNotMatch(result.stderr, /Readiness must not load/);
+  }
+});
 
 test('native preparation reports missing root extensions before verification or copying', t => {
   const f = fixture(t);

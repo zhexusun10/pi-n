@@ -1,3 +1,5 @@
+import { homeFixture, runFixture, settledFixture } from "./fixtures/run-snapshot.ts";
+import { routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import test, { before, after } from "node:test";
 import { connectOrLaunchBrowser } from "./fixtures/ui-browser.mjs";
@@ -34,7 +36,7 @@ async function fixture(query, handler) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
   const errors = [];
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     if (handler) return handler(route, new URL(route.request().url()).pathname.slice(5), route.request().postDataJSON());
     errors.push(`Unexpected API: ${route.request().url()}`);
     await route.fulfill({ status: 500, json: { error: "Unexpected API" } });
@@ -285,7 +287,7 @@ test("SSE open and reconnect each check 200 settled Runs once and poll only miss
     }
     polls.push([command, body.runId]);
     return route.fulfill({ json: { result: { version: "history:201", snapshot: {
-      runId: body.runId, originalGoal: "edited", graph: { nodes: [], edges: [] }, nodes: {}, executions: [],
+      ...runFixture(body.runId, 201), originalGoal: "edited", graph: { nodes: [], edges: [] }, nodes: {}, executions: [],
       phase: "completed", events: [{ type: "conversation_renamed", sequence: 201, timestamp: 1, title: "edited" }],
     } } } });
   });
@@ -327,15 +329,15 @@ test("SSE open and reconnect each check 200 settled Runs once and poll only miss
 async function withRenderProbe(check) {
   const context = await browser.newContext({ locale: "en-US", reducedMotion: "reduce" });
   const config = { repository: "/perf", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const front = { runId: "front", config, planType: "graph", phase: "completed", approved: true, paused: false,
+  const front = { ...runFixture("front", 1), config, planType: "graph", phase: "completed", approved: true, paused: false,
     originalGoal: "Front goal", graph: { nodes: [{ id: "task", task: "Example" }], edges: [] },
     nodes: { task: { status: "completed" } }, plan: null, executions: [], events: [], base: "", feedbackCounts: {} };
-  let back = { ...front, runId: "back", title: "Background" };
+  let back = { ...front, ...runFixture("back", 1), title: "Background" };
   await context.addInitScript(() => {
     localStorage.setItem("pi_n_language_v1", "en");
     window.renderCounts = { App: 0, useGraphElements: 0 };
   });
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     let result;
     switch (command) {
@@ -388,7 +390,9 @@ async function withRenderProbe(check) {
       await page.getByText("Streaming", { exact: true }).waitFor();
     };
     await check({ page, start, counts, setBackPhase(phase) {
-      back = { ...back, phase, title: `Background ${phase}` };
+      back = { ...back, ...(phase === "running"
+        ? runFixture("back", 2, { live: true, active: true, scheduling: true }) : settledFixture("back", 3)),
+        phase, title: `Background ${phase}` };
       return back.title;
     } });
     assert.deepEqual(errors, []);
@@ -523,7 +527,7 @@ for (const outcome of ["confirmation", "rejection", "steer receipt"]) {
           conversationApi.control = (action, fields) => new Promise(resolve => {
             const owner = { planning_id: fields.planningId, request_id: fields.requestId };
             window.pendingSteer = { action, ...fields };
-            window.settlePending = () => resolve({ ...snapshot, events: [
+            window.settlePending = () => resolve({ ...snapshot, eventCursor: 2, capabilities: { ...snapshot.capabilities, version: 2 }, events: [
               { type: "planner_steer_submitted", ...owner, sequence: 1, timestamp: 1, instruction: fields.instruction, receipt_in_metadata: true },
               { type: "planner_steer_status", ...owner, sequence: 2, timestamp: 2, status: "queued" },
             ] });
@@ -564,14 +568,14 @@ test("bootstrap renders 24 authoritative summaries with no history or blank-titl
   const context = await browser.newContext({ locale: "en-US" });
   const config = { repository: "/perf", model: "", thinkingLevel: "medium", maxParallel: 0, maxFeedback: 3, autoApprove: false };
   const info = { name: "Performance", path: "/perf", branch: "main", clean: true, head: "" };
-  const empty = { runId: "", originalGoal: "", graph: { nodes: [], edges: [] }, config: null, nodes: {}, executions: [], events: [], plan: null,
-    approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
-  const snapshots = Object.fromEntries(Array.from({ length: 24 }, (_, i) => [`perf-${i}`, { ...empty, runId: `perf-${i}`, config, phase: "completed",
+  const empty = homeFixture();
+
+  const snapshots = Object.fromEntries(Array.from({ length: 24 }, (_, i) => [`perf-${i}`, { ...empty, ...settledFixture(`perf-${i}`, 1), config, phase: "completed",
     originalGoal: i % 3 ? `Goal ${i}` : "", graph: empty.graph }]));
   const histories = [], snapshotPolls = [], statusReads = [], discovery = [], errors = [];
   let active = 0, maximum = 0;
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     let result;
     switch (command) {

@@ -7,6 +7,9 @@ mod cleanup;
 #[path = "runtime_tests/conversation_edits.rs"]
 mod conversation_edits;
 
+#[path = "runtime_tests/input_delivery.rs"]
+mod input_delivery;
+
 #[path = "runtime_tests/execution_controls.rs"]
 mod execution_controls;
 
@@ -81,7 +84,8 @@ fn runtime_fixture(git: bool, graph: &Graph) -> (TempDir, PathBuf, Runtime, Conf
     }
     let config: Config = serde_json::from_value(serde_json::json!({
         "repository": source, "model": "test/model", "maxParallel": 2, "maxFeedback": 1,
-        "feedbackEnabled": graph.edges.iter().any(|edge| edge.feedback)
+        "feedbackEnabled": graph.edges.iter().any(|edge| edge.feedback),
+        "isolatedWorkspacesEnabled": true
     }))
     .unwrap();
     let runtime = Runtime::open(&temp.path().join("runtime")).unwrap();
@@ -104,8 +108,10 @@ fn setup(git: bool, graph: Graph) -> (TempDir, PathBuf, Runtime) {
     if !git {
         workspace::verify(&source).unwrap();
     }
-    // Exercise a current recorded private scope without launching native workers.
-    let nodes = graph.nodes.iter().map(|node| node.id.clone()).collect();
+    let mut graph = graph;
+    for node in &mut graph.nodes {
+        node.isolated_workspace.get_or_insert(true);
+    }
     runtime.create(graph, config).unwrap();
     runtime
         .store
@@ -120,33 +126,11 @@ fn setup(git: bool, graph: Graph) -> (TempDir, PathBuf, Runtime) {
         )
         .unwrap();
     runtime
-        .emit(EventKind::WorkspaceIsolationSelected { isolated: true })
-        .unwrap();
-    runtime
-        .emit(EventKind::PrivateBatchSelected { nodes })
-        .unwrap();
-    runtime
         .store
         .select_run(Some(&runtime.state.run_id))
         .unwrap();
     runtime.set_route("graph").unwrap();
     (temp, source, runtime)
-}
-
-fn record_private_batch(runtime: &mut Runtime) {
-    let nodes = runtime
-        .state
-        .graph
-        .nodes
-        .iter()
-        .map(|node| node.id.clone())
-        .collect();
-    runtime
-        .emit(EventKind::WorkspaceIsolationSelected { isolated: true })
-        .unwrap();
-    runtime
-        .emit(EventKind::PrivateBatchSelected { nodes })
-        .unwrap();
 }
 
 fn single() -> Graph {
@@ -160,18 +144,16 @@ fn single() -> Graph {
     }
 }
 
-/// Emulate the server worker's lazy source materialization for tests that drive
-/// jobs directly instead of through `perform`. A no-op for standard Git and
-/// serial Runs.
-fn attach(runtime: &mut Runtime, job: &mut Job) {
-    if job.materialize_source {
-        let exclusions = runtime.exclusions().unwrap();
-        runtime.attach_job_source(job, &exclusions).unwrap();
+/// Private dispatch must already have a sealed source; tests must not
+/// compensate for a missing preflight by collecting a second snapshot.
+fn assert_admitted_source(runtime: &Runtime, job: &Job) {
+    if !runtime.is_serial() && !job.source_direct {
+        assert!(!job.expected_source_head.is_empty());
     }
 }
 
 fn prepare_edit_job(runtime: &mut Runtime, job: &mut Job) {
-    attach(runtime, job);
+    assert_admitted_source(runtime, job);
     if !runtime.is_serial() && !job.source_direct {
         let root = runtime.root.clone();
         let result = perform_with_merger(
@@ -275,7 +257,7 @@ fn finish_prepared_turn(runtime: &mut Runtime, job: &Job, value: &str) -> String
             .unwrap();
         if let Some(store) = runtime.environments().unwrap() {
             let input = store.load_record_metadata(&execution.id, "before").unwrap();
-            store.seal(path, &input, &head, vec![]).unwrap();
+            store.seal(path, &input, &head).unwrap();
         }
         head
     };

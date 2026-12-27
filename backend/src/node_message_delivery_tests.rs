@@ -17,18 +17,17 @@ fn node_message_delivery_batches_only_marked_rpc_rows_before_the_terminal_barrie
                 execution_id: "same".into(),
                 node: "task".into(),
                 instruction: "same".into(),
-                request_id: Some((*id).into()),
+                request_id: (*id).into(),
                 images: None,
             },
         });
     }
-    // Older Runs can have the sequence-only receipt.
     state.events.push(Event {
         sequence: 8,
         timestamp: 1,
-        kind: EventKind::SteersWithdrawn {
-            execution_id: "same".into(),
-            message_sequences: vec![7],
+        kind: EventKind::NodeSteerStatus {
+            execution_id: "same".into(), request_id: "recalled".into(),
+            status: Withdrawn, error: None,
         },
     });
     let start = |id| json!({"type":"message_start","message":{"role":"user"},"piNRequestId":id});
@@ -503,7 +502,7 @@ sys.stdin.read()
             .iter()
             .rev()
             .find_map(|event| match &event.kind {
-                EventKind::Steered { request_id, .. } => request_id.clone(),
+                EventKind::Steered { request_id, .. } => Some(request_id.clone()),
                 _ => None,
             })
             .unwrap();
@@ -546,7 +545,7 @@ sys.stdin.read()
             .events
             .iter()
             .find_map(|event| match &event.kind {
-                EventKind::Steered { request_id, .. } => request_id.clone(),
+                EventKind::Steered { request_id, .. } => Some(request_id.clone()),
                 _ => None,
             })
             .unwrap();
@@ -601,7 +600,7 @@ sys.stdin.read()
                 ..
             } => {
                 assert_eq!(id, &execution_id);
-                assert!(request_id.is_some());
+                assert!(!request_id.is_empty());
                 Some(instruction.as_str())
             }
             _ => None,
@@ -612,7 +611,7 @@ sys.stdin.read()
 
 mod live_input {
     use super::*;
-    use crate::engine::mailbox::closed_input;
+    use crate::engine::mailbox::closed_execution_input;
     use serde_json::{json, Value};
     use std::{sync::mpsc, time::Duration};
 
@@ -712,12 +711,14 @@ for line in sys.stdin:
         })).unwrap();
         let (signal, reached) = mpsc::channel();
         let (resume, wait) = mpsc::channel();
+        let run = request["runId"].as_str().unwrap().to_owned();
         let worker = thread::spawn(move || {
             crate::engine::run_pi(crate::engine::PiRequest {
                 role: PiRole::NodeAgent, config: &config, cwd: &root, task: "original".into(),
                 session_dir: &root.join("session"), extension: None, tools: None, session_id: None,
                 extra_args: vec![], system_prompt: None, images: None,
-                environment: vec![("PI_N_TEST_NODE_RPC","1".into()), ("PI_N_NODE_EXECUTION_ID",b)],
+                environment: vec![("PI_N_TEST_NODE_RPC","1".into()), ("PI_N_NODE_EXECUTION_ID",b),
+                    ("PI_N_ACTIVE_RUN_ID", run)],
             }, |line| {
                 if line.contains("tool_execution_start") {
                     signal.send(()).unwrap();
@@ -810,7 +811,7 @@ for line in sys.stdin:
             independent("finish");
             let writer = service.runtime.lock().unwrap().state.executions.last().unwrap().clone();
             let next = replace(&service, writer);
-            let _next = closed_input(next, None);
+            let _next = closed_execution_input(next, request["runId"].as_str().unwrap());
             resume.send(()).unwrap();
             assert_eq!(pending.join().unwrap().unwrap_err().code, ErrorCode::Conflict);
         });
@@ -836,7 +837,7 @@ for line in sys.stdin:
         let rt = service.runtime.lock().unwrap();
         let replay = rt.store.load(&rt.state.run_id).unwrap();
         let steers: Vec<_> = replay.events.iter().filter_map(|e| match &e.kind {
-            EventKind::Steered { execution_id, request_id: Some(id), .. } => {
+            EventKind::Steered { execution_id, request_id: id, .. } => {
                 assert_eq!(request["executionId"], *execution_id);
                 Some(id)
             }
@@ -856,13 +857,14 @@ for line in sys.stdin:
             rt.emit(EventKind::Steered {
                 node: task.node.clone(), execution_id: task.id.clone(),
                 instruction: "/literal".into(), images: None,
-                request_id: Some(a["requestId"].as_str().unwrap().into()),
+                request_id: a["requestId"].as_str().unwrap().into(),
             }).unwrap();
             rt.state.mergers[0].id.clone()
         };
         let b = replace(&service, task);
-        let _worker = closed_input(b.clone(), None);
-        let _merger = closed_input(merger.clone(), None);
+        let run = a["runId"].as_str().unwrap();
+        let _worker = closed_execution_input(b.clone(), run);
+        let _merger = closed_execution_input(merger.clone(), run);
         let post = |body| dispatch(&service, "control", body);
         let count = service.runtime.lock().unwrap().state.events.len();
         for action in ["intervene", "steer", "interrupt_steer"] {
@@ -926,7 +928,7 @@ for line in sys.stdin:
         db.execute_batch("CREATE TRIGGER reject_status BEFORE INSERT ON events WHEN NEW.kind = 'node_steer_status'
             BEGIN SELECT RAISE(ABORT, 'lost failure receipt'); END;").unwrap();
         {
-            let _worker = closed_input(task.id.clone(), None);
+            let _worker = closed_execution_input(task.id.clone(), request["runId"].as_str().unwrap());
             let error = dispatch(&service, "control", request.clone()).unwrap_err();
             assert_eq!(error.code, ErrorCode::OperationOutcomeUnknown);
             assert!(error.message.contains("lost failure receipt"));

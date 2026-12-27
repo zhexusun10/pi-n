@@ -1,19 +1,28 @@
 use super::*;
 
 #[test]
-fn legacy_direct_baselines_keep_raw_path_semantics() {
-    let baseline: DirectBaseline = serde_json::from_str(
-        r#"{"head":"0123456789abcdef0123456789abcdef01234567","dirty":["README.md"]}"#,
-    )
-    .unwrap();
-    let DirectBaseline::Captured { fold, .. } = &baseline else {
-        panic!("expected a captured baseline");
-    };
-    // Older caches stored Git's spelling without volume folding; folding them on
-    // load would stop matching every mixed-case path after an upgrade.
-    assert!(!fold);
-    assert!(baseline.can_verify("readme.md"));
-    assert!(!baseline.can_verify("README.md"));
+fn direct_baselines_require_explicit_volume_and_dirty_evidence() {
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    for invalid in [
+        serde_json::json!(head),
+        serde_json::json!({"head":head,"dirty":["README.md"]}),
+        serde_json::json!({"head":head,"fold":false}),
+    ] {
+        assert!(serde_json::from_value::<DirectBaseline>(invalid).is_err());
+    }
+    for fold in [false, true] {
+        let dirty = crate::path_identity::fold_relative_path("README.md", fold);
+        let baseline: DirectBaseline = serde_json::from_value(
+            serde_json::json!({"head":head,"dirty":[dirty],"fold":fold})
+        ).unwrap();
+        assert_eq!(baseline.can_verify("readme.md"), !fold);
+        assert!(!baseline.can_verify("README.md"));
+        assert!(baseline.can_verify("clean.txt"));
+    }
+    let unknown: DirectBaseline = serde_json::from_value(
+        serde_json::json!({"head":head,"dirty":null,"fold":false})
+    ).unwrap();
+    assert!(!unknown.can_verify("clean.txt"));
 }
 
 #[cfg(target_os = "macos")]
@@ -96,10 +105,15 @@ fn normalizes_paths_and_strips_worktrees() {
     assert_eq!(
         normalize_workspace_path(
             "C:\\Users\\test\\ cache\\.pi-n-worktrees\\run-1\\node-1\\src\\lib\\util.ts",
-            "",
+            r"C:\Users\test\ cache\.pi-n-worktrees\run-1\node-1",
             "C:\\Users\\test\\repo"
         ),
         Some("src/lib/util.ts".into())
+    );
+    assert_eq!(
+        normalize_workspace_path("C:/outside/.pi-n-worktrees/run/slot/code.rs", "", "C:/repo"),
+        None,
+        "a worktree-like suffix alone is not evidence this Run owns the path"
     );
     assert_eq!(
         normalize_workspace_path(".git/config", "/repo", "/repo"),
@@ -650,6 +664,12 @@ fn planning_chunks_reach_the_run_summary() {
     let state = Snapshot {
         run_id: "planning-run".into(),
         planning_id: Some("planning-1".into()),
+        events: vec![crate::model::Event {
+            sequence: 1, timestamp: 1,
+            kind: crate::model::EventKind::PlannerWorkspaceSelected {
+                planning: crate::model::PlanningSummary { planning_id: "planning-1".into(), ..Default::default() },
+            },
+        }],
         ..Snapshot::default()
     };
     let live = get_cached_run_changes(&state).unwrap();
@@ -687,7 +707,7 @@ fn persisted_summary_survives_a_cache_reset() {
     );
 
     invalidate_run(run);
-    hydrate_run(root, run);
+    hydrate_run(root, run).unwrap();
     let state = Snapshot {
         run_id: run.into(),
         ..Default::default()
@@ -695,7 +715,7 @@ fn persisted_summary_survives_a_cache_reset() {
     let execution = Execution {
         id: "exec".into(),
         node: "worker".into(),
-        revision: 0,
+        revision: 1,
         attempt: 1,
         session_id: "session".into(),
         worktree: "/repo".into(),
@@ -721,52 +741,31 @@ fn persisted_summary_survives_a_cache_reset() {
 }
 
 #[test]
-fn stale_sidecar_versions_are_reparsed_instead_of_hydrated() {
+fn unsupported_sidecars_report_errors_and_never_overwrite_originals() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let run = "stale-sidecar-run";
-    let path = root.join("file-changes").join(run).join("changes.json");
+    let run = "unsupported-sidecar-run";
+    let path = persisted_path(root, run).unwrap();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let stale = serde_json::json!({
-        "version": PERSISTED_CHANGES_VERSION - 1,
-        "executions": {
-            "exec": {
-                "files": [{"path": "pkgcheck", "status": "deleted", "source": "bash"}],
-                "totalFiles": 1,
-                "deletedCount": 1
-            }
-        },
-        "planning": {},
-        "publication": null
-    });
-    fs::write(&path, serde_json::to_vec(&stale).unwrap()).unwrap();
-
-    invalidate_run(run);
-    hydrate_run(root, run);
-    let execution = Execution {
-        id: "exec".into(),
-        node: "foundation".into(),
-        revision: 0,
-        attempt: 1,
-        session_id: "session".into(),
-        worktree: "/repo".into(),
-        before: String::new(),
-        workspace_lineage: vec![],
-        after: None,
-        input: None,
-        result: None,
-        status: "completed".into(),
-        output: String::new(),
-        output_bytes: 0,
-        pid: None,
-        started_at: 1,
-        completed_at: Some(2),
-        metrics: None,
-    };
-    assert!(
-        get_cached_execution_changes(run, &execution).is_none(),
-        "a pre-fix sidecar must not keep stale transcript rows authoritative"
-    );
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    for (version, baseline) in [
+        (PERSISTED_CHANGES_VERSION - 1, serde_json::json!({"head":head,"dirty":[],"fold":true})),
+        (PERSISTED_CHANGES_VERSION, serde_json::json!(head)),
+        (PERSISTED_CHANGES_VERSION, serde_json::json!({"head":head,"dirty":[]})),
+        (PERSISTED_CHANGES_VERSION, serde_json::json!({"head":"invalid","dirty":[],"fold":false})),
+    ] {
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "version":version, "executions":{}, "planning":{}, "publication":null,
+            "directBaselines":{"exec":baseline}
+        })).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        invalidate_run(run);
+        assert!(hydrate_run(root, run).unwrap_err().contains("Unsupported file-change data"));
+        assert!(direct_baseline(run, "exec").is_none());
+        cache().lock().unwrap().publication_changes.insert(run.into(), FileChangeSummary::default());
+        assert!(persist_run(root, run).unwrap_err().contains("Unsupported file-change data"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
     invalidate_run(run);
 }
 
@@ -1034,6 +1033,21 @@ fn parse_bash_interpreter_leads_use_active_cwd_before_subsequent_cd() {
 
 #[test]
 fn normalizes_windows_extended_unc_paths_without_leaking_external_roots() {
+    for raw in [
+        r"\\?\Volume{abc}\file",
+        r"\\?\GLOBALROOT\Device\file",
+        r"\\?\UNC\server",
+        r"\\?\Volume{abc}\.pi-n-worktrees\run\slot\file",
+        r"\\.\C:\.pi-n-worktrees\run\slot\file",
+        r"C:relative\.pi-n-worktrees\run\slot\file",
+        r"C:\other\not.pi-n-worktrees\run\slot\file",
+    ] {
+        assert_eq!(normalize_workspace_path(raw, "C:/repo", "C:/repo"), None);
+    }
+    assert_eq!(
+        normalize_workspace_path(r"/Repo/资料 [A]/Raw\name.txt", "/Repo", "/Repo"),
+        Some(r"资料 [A]/Raw\name.txt".into())
+    );
     assert_eq!(
         normalize_workspace_path(
             r"\\?\UNC\server\share\repo\src\app.ts",

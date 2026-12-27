@@ -23,13 +23,19 @@ export function fileReference(source: string, explicit = false): FileReference |
   let value = source;
   if (explicit) {
     try { value = decodeURIComponent(value); } catch { return; }
-    value = value.replace(/^file:\/\/(?:localhost)?(?=\/)/i, "").replace(/^\/([a-z]:\/)/i, "$1");
+    if (/^file:\/\/(?:localhost)?\//i.test(value)) {
+      value = value.replace(/^file:\/\/(?:localhost)?/i, "").replace(/^\/([a-z]:\/)/i, "$1");
+    }
   }
   const suffix = fileLocation(value);
-  const path = value.slice(0, suffix?.index).trimEnd().replace(/\\/g, "/").replace(/^\.\//, "");
+  const target = value.slice(0, suffix?.index).trimEnd();
+  if (target.startsWith("\\")) return;
+  // Only drive spellings imply Windows. Other backslashes are literal on
+  // POSIX; validate both interpretations but pass the input to the host.
+  const path = (/^[a-z]:[/\\]/i.test(target) ? target.replaceAll("\\", "/") : target).replace(/^\.\//, "");
   const relative = path.replace(/^(?:[a-z]:|~)?\//i, "");
   if (!relative || /[\x00-\x1f\x7f:?#<>"|*`]/.test(relative) ||
-      relative.split("/").some(part => !part || /^(?:\.{1,2}|\.git|\.pi-n.*)$/i.test(part))) return;
+      relative.split(/[\\/]/).some(part => !part || /^(?:\.{1,2}|\.git|\.pi-n.*)$/i.test(part))) return;
   const name = path.slice(path.lastIndexOf("/") + 1);
   if (explicit) {
     if (/\.(?:png|jpe?g|gif|webp|bmp|avif|ico|svg)$/i.test(name)) return;
@@ -39,7 +45,7 @@ export function fileReference(source: string, explicit = false): FileReference |
     if (path === "console.log" || /^(?:node|vue|next|nuxt|express|react|three|d3)\.js$/i.test(path)) return;
     // Permit spaces inside a path in a code span, but not a command followed
     // by a filename (e.g. `npm test src/app.ts` or `cat README.md`).
-    if (path.split("/", 1)[0].includes(" ") || !/^[\p{L}\p{N}_.@/+ -]+$/u.test(relative)) return;
+    if (path.split("/", 1)[0].includes(" ") || !/^[\p{L}\p{N}_.@/\\+ -]+$/u.test(relative)) return;
   }
   return suffix ? { path, line: suffix.line } : { path };
 }

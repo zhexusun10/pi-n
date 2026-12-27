@@ -11,183 +11,6 @@ fn service(root: &std::path::Path) -> Arc<Service> {
 }
 
 #[test]
-fn private_planner_continuation_cannot_bypass_a_later_shared_batch() {
-    let temp = tempfile::tempdir().unwrap();
-    let repository = crate::fixture::repository(temp.path()).unwrap();
-    let script = temp.path().join("planner.mjs");
-    fs::write(&script, r#"
-import fs from 'node:fs'; import path from 'node:path';
-let input=''; for await (const chunk of process.stdin) input += chunk;
-const arg = name => process.argv[process.argv.indexOf(name)+1];
-const dir=arg('--session-dir'), id=arg('--session-id');
-if (process.env.PI_N_CONTINUE_INTERRUPTED !== 'true') {
-  fs.writeFileSync(path.join(dir, `test_${id}.jsonl`), JSON.stringify({type:'session',version:3,piNFormat:1,piNRunId:process.env.PI_N_ACTIVE_RUN_ID,id,cwd:process.cwd()})+'\n'+
-    JSON.stringify({type:'message',id:'request',parentId:null,message:{role:'user',content:'retained turn'}})+'\n');
-  process.exit(1);
-}
-fs.writeFileSync('continued-in-private.txt', 'must not execute in the previous batch');
-console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'done'}]}}));
-"#).unwrap();
-    let config: Config = serde_json::from_value(serde_json::json!({
-        "repository":repository, "piCommand":"node", "piArgs":[script],
-        "model":"mock/model", "postTaskReview":false, "maxParallel":4
-    }))
-    .unwrap();
-    let current = service(&temp.path().join("runtime"));
-    current.driving.store(true, Ordering::SeqCst);
-    let run_id = {
-        let mut runtime = current.runtime.lock().unwrap();
-        runtime
-            .create_with_goal(
-                "batch handoff".into(),
-                Graph {
-                    nodes: ["a", "b", "c", "d", "join"]
-                        .into_iter()
-                        .map(|name| Node {
-                            isolated_workspace: None,
-                            id: name.into(),
-                            task: name.into(),
-                        })
-                        .collect(),
-                    edges: ["a", "b", "c", "d"]
-                        .into_iter()
-                        .map(|name| Edge {
-                            from: name.into(),
-                            to: "join".into(),
-                            feedback: false,
-                        })
-                        .collect(),
-                },
-                config.clone(),
-            )
-            .unwrap();
-        runtime.set_route("graph").unwrap();
-        runtime.approve().unwrap();
-        let root = runtime.root.clone();
-        for mut job in runtime.jobs().unwrap() {
-            runtime.attach_job_source(&mut job, &[]).unwrap();
-            let error = perform_with_merger(
-                &job,
-                &root,
-                &[],
-                |_| {},
-                |head| {
-                    runtime.emit(EventKind::Prepared {
-                        execution_id: job.execution.id.clone(),
-                        head,
-                    })?;
-                    Err("prepared only".into())
-                },
-                |_| Err("unexpected merger".into()),
-            )
-            .unwrap_err();
-            assert_eq!(error.as_str(), "prepared only");
-            let head = crate::workspace::git(
-                std::path::Path::new(&job.execution.worktree),
-                &["rev-parse", "HEAD"],
-            )
-            .unwrap();
-            runtime
-                .finish(&job.execution, Ok((head, "done".into())))
-                .unwrap();
-        }
-        // A previous selection must not affect the new turn.
-        let pinned = runtime.state.executions.last().unwrap().clone();
-        runtime
-            .emit(EventKind::PlannerWorkspaceSelected {
-                planning: PlanningSummary {
-                    planning_id: "prior-switch".into(),
-                    status: Some("success".into()),
-                    worktree: Some(pinned.worktree.clone()),
-                    workspace_execution_id: Some(pinned.id.clone()),
-                    workspace_explicit: true,
-                    ..Default::default()
-                },
-            })
-            .unwrap();
-        runtime.state.run_id.clone()
-    };
-    let failed = fixture_graph("revise".into(), config.clone())
-        .revision(Some(run_id.clone()))
-        .run(&current)
-        .unwrap_err()
-        .1
-        .unwrap();
-    assert!(crate::path_identity::same_path(
-        std::path::Path::new(failed.worktree.as_ref().unwrap()),
-        &repository,
-    ));
-    let private;
-    {
-        let mut runtime = current.runtime.lock().unwrap();
-        // Simulate a failed turn recorded by a version that could enter a slot.
-        let pinned = runtime.state.executions.last().unwrap().clone();
-        private = PathBuf::from(&pinned.worktree);
-        runtime.emit(EventKind::PlannerTurnAborted {
-            planning: PlanningSummary {
-                worktree: Some(pinned.worktree),
-                workspace_execution_id: Some(pinned.id),
-                workspace_explicit: true,
-                ..failed.as_ref().clone()
-            },
-        }).unwrap();
-        assert!(runtime.jobs().unwrap().is_empty());
-        let publication = runtime.state.publication.clone().unwrap();
-        let head = crate::graph_merge::merge_graph_scoped(
-            &repository,
-            &publication.heads,
-            &runtime.exclusions().unwrap(),
-            |_| Err("unexpected merger".into()),
-        )
-        .unwrap();
-        runtime
-            .emit(EventKind::PublicationCompleted { head })
-            .unwrap();
-        let join = runtime.jobs().unwrap().remove(0);
-        assert!(join.source_direct);
-        runtime
-            .finish(&join.execution, Ok((String::new(), "done".into())))
-            .unwrap();
-        runtime.jobs().unwrap();
-        assert!(runtime.shared_source_workspace());
-    }
-    let mut started = false;
-    let result = fixture_graph("revise".into(), config)
-        .revision(Some(run_id))
-        .continuation(Some(&failed.planning_id))
-        .observe(
-            &current,
-            PlannerCallbacks {
-                started: &mut |_, _| {
-                    started = true;
-                },
-                route: &mut |_| {},
-                line: &mut |_| {},
-                preview: None,
-            },
-        );
-    let error = result.unwrap_err().0;
-    assert!(error.message.contains("workspace policy"), "{error}");
-    assert!(
-        !started,
-        "reject before recording or launching a replacement turn"
-    );
-    assert!(!private.join("continued-in-private.txt").exists());
-    assert_eq!(
-        current
-            .runtime
-            .lock()
-            .unwrap()
-            .state
-            .planning
-            .as_ref()
-            .unwrap()
-            .planning_id,
-        failed.planning_id
-    );
-}
-
-#[test]
 fn planner_continuation_stays_in_source_during_shared_and_private_batches() {
     for (mode, drain_at) in [
         ("source", "never"),
@@ -215,7 +38,7 @@ if (process.env.PI_N_CONTINUE_INTERRUPTED !== 'true') {
   fs.writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify(graph));
   process.exit(1);
 }
-if (input !== '__pi_n_continue_interrupted__') throw Error('unexpected prompt');
+if (input !== '\0pi-n-v1:{"kind":"continue"}') throw Error('unexpected prompt');
 const history=fs.readFileSync(session,'utf8');
 if (JSON.parse(history.split('\n')[0]).cwd !== process.cwd() || !history.includes('retained request'))
   throw Error('lost session or cwd');
@@ -237,30 +60,22 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
             let graph = Graph {
                 nodes: (0..count)
                     .map(|index| Node {
-                        isolated_workspace: None,
+                        isolated_workspace: Some(mode != "source"),
                         id: format!("worker{index}"),
                         task: format!("work {index}"),
                     })
                     .collect(),
                 edges: vec![],
             };
-            let scope = graph.nodes.iter().map(|node| node.id.clone()).collect();
-            runtime.create(graph, config.clone()).unwrap();
-            if mode == "recorded-private" {
-                runtime
-                    .emit(EventKind::WorkspaceIsolationSelected { isolated: true })
-                    .unwrap();
-                runtime
-                    .emit(EventKind::PrivateBatchSelected { nodes: scope })
-                    .unwrap();
-            }
+            let mut settings = config.clone();
+            settings.isolated_workspaces_enabled = true;
+            runtime.create(graph, settings).unwrap();
             runtime.set_route("graph").unwrap();
             runtime.approve().unwrap();
             let root = runtime.root.clone();
             let jobs = runtime.jobs().unwrap();
             assert_eq!(jobs.len(), count);
-            for mut job in jobs {
-                runtime.attach_job_source(&mut job, &[]).unwrap();
+            for job in jobs {
                 let error = perform_with_merger(
                     &job,
                     &root,
@@ -278,23 +93,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
                 .unwrap_err();
                 assert_eq!(error.as_str(), "prepared only");
             }
-            assert_eq!(runtime.shared_source_workspace(), mode == "source");
-            if mode != "source" {
-                // Explicitly pin Planner into a running private node workspace before the failed turn.
-                let pinned = runtime.state.executions.last().unwrap().clone();
-                runtime
-                    .emit(EventKind::PlannerWorkspaceSelected {
-                        planning: PlanningSummary {
-                            planning_id: "prior-switch".into(),
-                            status: Some("success".into()),
-                            worktree: Some(pinned.worktree.clone()),
-                            workspace_execution_id: Some(pinned.id.clone()),
-                            workspace_explicit: true,
-                            ..Default::default()
-                        },
-                    })
-                    .unwrap();
-            }
+            assert_eq!(runtime.state.isolated_workspaces == Some(false), mode == "source");
             runtime.state.run_id.clone()
         };
         let failed = fixture_graph("revise".into(), config.clone())
@@ -305,7 +104,6 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
             .unwrap();
         let workspace = PathBuf::from(failed.worktree.as_ref().unwrap());
         assert!(crate::path_identity::same_path(&workspace, &repository));
-        assert_eq!(failed.workspace_execution_id, None);
         assert_eq!(current.runtime.lock().unwrap().path_is_running(&workspace), mode == "source");
         let drain_workers = || {
             let mut runtime = current.runtime.lock().unwrap();
@@ -363,7 +161,6 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         assert_eq!(result.run_id, run_id);
         assert_eq!(planning.status.as_deref(), Some("success"));
         assert_eq!(planning.worktree, failed.worktree);
-        assert_eq!(planning.workspace_execution_id, None);
         assert!(result.graph.nodes.iter().any(|node| node.id == "partial"));
         assert_eq!(
             fs::read_to_string(workspace.join("continued.txt")).unwrap(),
@@ -380,13 +177,6 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
             !runtime.state.paused,
             "Planner continuation must not pause shared writers"
         );
-        let captures = runtime
-            .state
-            .events
-            .iter()
-            .filter(|event| matches!(&event.kind, EventKind::PlannerWorkspaceSnapshotted { .. }))
-            .count();
-        assert_eq!(captures, 0, "Planner never captures a private worker's files");
         let replay = runtime.store.load(&run_id).unwrap();
         assert_eq!(replay.planning, result.planning);
         assert_eq!(replay.graph, result.graph);
@@ -411,7 +201,7 @@ if (process.env.PI_N_CONTINUE_INTERRUPTED !== 'true') {
   graph.nodes.push({id:'partial',task:'retained'});
   fs.writeFileSync(process.env.PI_N_GRAPH_PATH,JSON.stringify(graph)); process.exit(1);
 }
-if (input !== '__pi_n_continue_interrupted__') throw Error('unexpected prompt');
+if (input !== '\0pi-n-v1:{"kind":"continue"}') throw Error('unexpected prompt');
 if (!fs.existsSync(session) || !graph.nodes.some(node => node.id === 'partial')) throw Error('missing history or draft');
 graph.nodes.push({id:'finished',task:'done'});
 fs.writeFileSync(process.env.PI_N_GRAPH_PATH,JSON.stringify(graph));
@@ -528,7 +318,7 @@ if (process.env.PI_N_CONTINUE_INTERRUPTED !== 'true') {
   console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'partial'}]}}));
   process.exit(1);
 }
-if (input !== '__pi_n_continue_interrupted__') throw Error(`unexpected prompt: ${input}`);
+if (input !== '\0pi-n-v1:{"kind":"continue"}') throw Error(`unexpected prompt: ${input}`);
 if (!fs.readFileSync(session, 'utf8').includes('original goal')) throw Error('missing session history');
 if (graph.nodes[0]?.id !== 'before') throw Error('missing retained draft');
 if ('originalGoal' in graph) throw Error('opening leaked into the resumed draft');
@@ -601,10 +391,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         before,
         "a rejected preflight must not replace the failed turn"
     );
-    let mut legacy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert!(legacy.get("originalGoal").is_none());
-    legacy["originalGoal"] = serde_json::json!("stale draft text");
-    fs::write(draft, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    fs::write(draft, &bytes).unwrap();
     let mut header = history
         .split(|byte| *byte == b'\n')
         .next()
@@ -748,7 +535,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     let session = fs::read_to_string(session_dir.join(format!("test_{}.jsonl", run_id))).unwrap();
     assert_eq!(session.matches("original goal").count(), 1);
     assert_eq!(session.matches("\"content\":\"revision\"").count(), 2);
-    assert!(!session.contains("__pi_n_continue_interrupted__"));
+    assert!(!session.contains("pi-n-v1:"));
 }
 
 #[test]

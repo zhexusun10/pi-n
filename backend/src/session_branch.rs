@@ -20,7 +20,7 @@ pub(crate) use node_marker::NodeMarker;
 use edit_tree::{EditTree, SessionPin};
 #[cfg(not(feature = "fixture"))]
 pub(crate) use edit_tree::{session_stamp, SessionStamp};
-pub(crate) use edit_tree::{ensure_planner_marker, legacy_input_delivered, read_session_entry, verify_edit_retry, verify_edited_session, writer_seal};
+pub(crate) use edit_tree::{ensure_planner_marker, verify_uncursored_input, read_session_entry, verify_edit_retry, verify_edited_session, writer_seal};
 pub(crate) use files::find_session_path;
 pub(crate) use lineage::prepare_execution_user_branch;
 
@@ -29,7 +29,6 @@ pub struct PreparedBranch {
     path: PathBuf,
     file: fs::File,
     old_len: u64,
-    marker: String,
     pub(crate) session_cut: crate::model::NodeSessionCut,
     pub first_user_turn: bool,
     /// Pi message timestamp of the edited user turn: a durable identity the
@@ -67,9 +66,9 @@ impl PreparedBranch {
             self.file.seek(SeekFrom::Start(self.old_len))?;
             let mut tail = Vec::new();
             (&mut self.file)
-                .take(self.marker.len() as u64 + 1)
+                .take(self.session_cut.marker.len() as u64 + 1)
                 .read_to_end(&mut tail)?;
-            if !self.marker.as_bytes().starts_with(&tail)
+            if !self.session_cut.marker.as_bytes().starts_with(&tail)
                 || self.file.metadata()?.len() != self.old_len + tail.len() as u64
             {
                 return Err(std::io::Error::other("Pi session changed during rollback"));
@@ -82,10 +81,8 @@ impl PreparedBranch {
 }
 
 fn validate_session_header(header: &Value, directory: &Path, id: &str) -> Result<(), String> {
-    if header["type"] != "session"
-        || header["id"] != id
-        || header["version"] != 3
-        || header["piNFormat"] != 1
+    crate::session_metadata::validate(header)?;
+    if header["id"] != id
         || header["cwd"].as_str().is_none_or(|cwd| {
             let path = Path::new(cwd);
             !path.is_absolute()
@@ -96,14 +93,6 @@ fn validate_session_header(header: &Value, directory: &Path, id: &str) -> Result
         })
     {
         return Err("Unsupported Pi^n Pi session format or identity".into());
-    }
-    // A malformed transfer boundary must not make inherited turns editable.
-    if header.get("piNInheritedEntries").is_some_and(|n| !n.is_u64())
-        || header.get("parentSession").is_some_and(|parent| {
-            parent.as_str().is_none_or(str::is_empty) || header.get("piNInheritedEntries").is_none()
-        })
-    {
-        return Err("Invalid Pi session inheritance boundary".into());
     }
     let run = header["piNRunId"]
         .as_str()
@@ -247,43 +236,6 @@ pub(crate) fn startup_metadata(entry: &Value) -> bool {
         Some("message") => entry["message"]["role"] == "system",
         _ => false,
     }
-}
-
-/// An edit selects a new leaf in an otherwise populated session. A retry
-/// can resend its bound input only if that cut is still the tip, allowing
-/// startup metadata but no persisted user or model activity after the cut.
-pub(crate) fn edit_awaits_input(directory: &Path, session_id: &str) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-
-    let Ok((_, mut file, _)) = session_file(directory, session_id) else {
-        return false;
-    };
-    // Do not scan a long abandoned conversation during scheduler admission.
-    // Missing, damaged or ambiguous evidence must never cause a second send.
-    let Ok(size) = file.get_ref().metadata().map(|m| m.len()) else {
-        return false;
-    };
-    let mut tail = Vec::new();
-    if file
-        .seek(SeekFrom::Start(size.saturating_sub(64 * 1024)))
-        .is_err()
-        || file.read_to_end(&mut tail).is_err()
-    {
-        return false;
-    }
-    for line in tail.rsplit(|&b| b == b'\n').filter(|line| !line.is_empty()) {
-        let Ok(entry) = serde_json::from_slice::<Value>(line) else {
-            return false;
-        };
-        match entry["type"].as_str() {
-            Some("custom") if entry["customType"] == "pi-n-edit" => {
-                return entry["data"]["fromId"].is_string() && entry["id"].is_string();
-            }
-            _ if startup_metadata(&entry) => {}
-            _ => return false,
-        }
-    }
-    false
 }
 
 pub(crate) fn open_session(
@@ -436,17 +388,17 @@ pub(crate) fn fork_session_checked(
     target_dir: &Path,
     target_id: &str,
     target_cwd: &Path,
-    edit_seal: Option<&[u8; 20]>,
+    writer_seal: Option<&[u8; 20]>,
 ) -> Result<(), String> {
     use sha1_checked::{Digest, Sha1};
     Uuid::parse_str(target_id).map_err(|_| "Invalid target session ID")?;
     if target_id == source_id {
         return Err("A forked node session needs a new identity".into());
     }
-    // For an edit, verify the bytes actually copied from the opened
+    // For a pinned input, verify the bytes actually copied from the opened
     // writer. A path check followed by another open could fork a substitute.
     let mut proof = None;
-    let (source, mut reader, mut header) = if let Some(seal) = edit_seal {
+    let (source, mut reader, mut header) = if let Some(seal) = writer_seal {
         let (file, reader, header) =
             edit_tree::SessionFile::open(source_dir, source_id, source_cwd, false)?;
         let path = file.path.clone();
@@ -460,7 +412,7 @@ pub(crate) fn fork_session_checked(
     header["parentSession"] = json!(crate::native::host_path(&source));
     // Reserve space for the exact inherited count. A missing boundary would
     // also suppress reconciliation of the new session's own future refreshes.
-    header["piNInheritedEntries"] = json!(u64::MAX);
+    header["piNInheritedEntries"] = json!(crate::session_metadata::MAX_INHERITED);
     if find_session_path(target_dir, target_id)?.is_some() {
         return Err("Cannot overwrite an existing forked node session".into());
     }
@@ -495,6 +447,7 @@ pub(crate) fn fork_session_checked(
             source.verify(hash, expected)?;
         }
         header["piNInheritedEntries"] = json!(inherited);
+        crate::session_metadata::validate(&header)?;
         let mut bytes = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
         bytes.resize(header_len, b' ');
         bytes.push(b'\n');
@@ -515,7 +468,7 @@ pub(crate) fn user_text(value: &Value) -> Option<String> {
     }
     let content = message.get("content")?;
     if let Some(text) = content.as_str() {
-        return Some(crate::engine::feedback_input::strip(text));
+        return Some(text.to_owned());
     }
     content
         .as_array()
@@ -530,7 +483,6 @@ pub(crate) fn user_text(value: &Value) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join("")
         })
-        .map(|text| crate::engine::feedback_input::strip(&text))
 }
 
 pub fn branch_before_user(
@@ -548,7 +500,7 @@ pub fn branch_before_user(
         old_text,
         started_at,
         completed_at,
-        None,
+        false,
         None,
     )?
     .commit()
@@ -597,39 +549,16 @@ pub(crate) fn without_image_dimension_hints(mut text: &str) -> &str {
     }
 }
 
-/// Timestamp bounds belong to the actual submission, not to the turn that
-/// resumes it. A later turn can quote a real receipt verbatim.
-pub(crate) type LegacyPlannerSteers = HashMap<String, [u64; 2]>;
-
-pub(crate) fn legacy_planner_steers(state: &crate::model::Snapshot) -> LegacyPlannerSteers {
-    use crate::model::{DeliveryHistory, DeliveryStatus, EventKind};
-    let mut history = DeliveryHistory::default();
-    for event in &state.events {
-        if matches!(event.kind, EventKind::PlannerSteerSubmitted { .. } | EventKind::PlannerSteerStatus { .. }) {
-            history.read(event);
-        }
-    }
-    history.submissions().filter_map(|(event, receipt)| {
-        let EventKind::PlannerSteerSubmitted { request_id, receipt_in_metadata: false, .. } = &event.kind else {
-            return None;
-        };
-        let receipt = receipt?;
-        matches!(receipt.kind, EventKind::PlannerSteerStatus { status: DeliveryStatus::Consumed, .. })
-            .then(|| (request_id.clone(), [event.timestamp, receipt.timestamp]))
-    }).collect()
-}
-
-/// The same Pi user object is projected from the RPC log and the persisted
-/// tree. The outer RPC ID alone is never evidence (legacy prompts could quote it).
+/// The RPC log and session tree both carry identity in message metadata.
+/// Neither the outer RPC ID nor user-authored text is a Planner receipt.
 #[derive(PartialEq, Eq)]
 pub(crate) struct PlannerUser {
     pub timestamp: Option<u64>,
     pub request_id: Option<String>,
-    pub legacy: bool,
     text: String,
 }
 
-fn planner_user(message: &Value, receipts: &LegacyPlannerSteers) -> Option<PlannerUser> {
+fn planner_user(message: &Value) -> Option<PlannerUser> {
     if message["role"] != "user" {
         return None;
     }
@@ -649,41 +578,21 @@ fn planner_user(message: &Value, receipts: &LegacyPlannerSteers) -> Option<Plann
             .collect(),
         _ => return None,
     };
-    Some(planner_parts(timestamp, request, parts, receipts))
+    Some(planner_parts(timestamp, request, parts))
 }
 
-fn planner_parts<'a>(
+fn planner_parts(
     timestamp: Option<u64>,
-    mut request: Option<&'a str>,
-    mut parts: Vec<&'a str>,
-    receipts: &LegacyPlannerSteers,
+    request: Option<&str>,
+    mut parts: Vec<&str>,
 ) -> PlannerUser {
-    // Old extensions could append another block after the marked block.
-    // Only a confirmed legacy delivery in its time window can strip a suffix.
-    let mut legacy = false;
     for part in &mut parts {
         *part = without_image_dimension_hints(part);
-        if request.is_some() || receipts.is_empty() {
-            continue;
-        }
-        let Some((body, suffix)) = part.rsplit_once("\n\n<pi-n-steer-id>") else {
-            continue;
-        };
-        let Some(id) = suffix.strip_suffix("</pi-n-steer-id>") else {
-            continue;
-        };
-        if receipts.get(id).is_some_and(|[start, end]| timestamp.is_some_and(|at| *start <= at && at <= *end))
-        {
-            *part = body;
-            request = Some(id);
-            legacy = true;
-        }
     }
     PlannerUser {
         timestamp,
         request_id: request.map(str::to_owned),
-        legacy,
-        text: crate::engine::feedback_input::strip(&parts.join("\n")),
+        text: parts.join("\n"),
     }
 }
 
@@ -697,10 +606,7 @@ pub(crate) struct PlannerFrame {
 /// Offsets refer to the original bytes, including stderr, CRLF and UTF-8.
 /// An interrupted start or an end on its own is one row. A paired end is
 /// never a second selectable cursor.
-pub(crate) fn planner_user_frames(
-    log: impl std::io::BufRead,
-    receipts: &LegacyPlannerSteers,
-) -> Result<Vec<PlannerFrame>, String> {
+pub(crate) fn planner_user_frames(log: impl std::io::BufRead) -> Result<Vec<PlannerFrame>, String> {
     let mut frames: Vec<PlannerFrame> = Vec::new();
     let mut offset = 0;
     let mut pending = false;
@@ -733,7 +639,7 @@ pub(crate) fn planner_user_frames(
         if !id.is_null() && entry_id.as_deref().is_none_or(str::is_empty) {
             return Err("Invalid Planner entry identity".into());
         }
-        let user = planner_user(message, receipts).ok_or("Invalid Planner user frame")?;
+        let user = planner_user(message).ok_or("Invalid Planner user frame")?;
         if user
             .request_id
             .as_ref()
@@ -775,7 +681,6 @@ pub(crate) fn prepare_planner_user_branch(
     cwd: &Path,
     old_text: &str,
     selector: Option<OutputUserTurn>,
-    receipts: &LegacyPlannerSteers,
 ) -> Result<UserBranch, String> {
     prepare_user_branch(
         session_dir,
@@ -784,7 +689,7 @@ pub(crate) fn prepare_planner_user_branch(
         old_text,
         0,
         u64::MAX,
-        Some(receipts),
+        true,
         selector.as_ref(),
     )
 }
@@ -850,7 +755,7 @@ impl OutputUserTurn {
         self.planner_request = frame.user.request_id.clone();
         self.entry_id = frame.entry_id.clone();
         // Count exactly the same displayed users as the session matcher,
-        // including older prompts with a workspace or attachment prefix.
+        // including prompts with a transport note or attachment prefix.
         let equal = |row: &&PlannerFrame| {
             row.user.timestamp == self.timestamp
                 && row.user.request_id == self.planner_request
@@ -1049,16 +954,41 @@ pub(crate) fn prepare_followup_branch(
         Path::new(&writer.worktree),
         edit_tree::ReadFor::Followup(delivered, seal),
     )?;
+    retain_tip(tree, run, false)
+}
+
+/// A rejected dispatch may have launched Pi, but the verified append
+/// window contains no turn to abandon. An edit must keep its entire tip.
+pub(crate) fn prepare_pending_input_branch(
+    directory: &Path,
+    run: &str,
+    writer: &crate::model::Execution,
+    seal: &[u8; 20],
+    first_turn: bool,
+) -> Result<UserBranch, String> {
+    let tree = EditTree::read(
+        directory,
+        &writer.session_id,
+        Path::new(&writer.worktree),
+        edit_tree::ReadFor::PendingInput(seal),
+    )?;
+    retain_tip(tree, run, first_turn)
+}
+
+fn retain_tip(tree: EditTree, run: &str, first_turn: bool) -> Result<UserBranch, String> {
     if tree.pin.file.run.as_deref() != Some(run) {
         return Err("Pi session belongs to another Run".into());
     }
     let entries = &tree.index.topology.entries;
-    let leaf = entries.last().ok_or("Missing Pi session history")?.id.to_string();
+    let leaf = entries.last().map(|entry| entry.id.to_string());
+    if leaf.is_none() && !first_turn {
+        return Err("Missing Pi session history".into());
+    }
     Ok(UserBranch {
         writer: tree.pin,
         ancestors: Vec::new(),
         selected_goal: false,
-        selected_id: leaf.clone(),
+        selected_id: leaf.clone().unwrap_or_else(|| "root".into()),
         selected_index: None,
         selected_timestamp: None,
         selected_occurrence: 0,
@@ -1067,8 +997,8 @@ pub(crate) fn prepare_followup_branch(
         active: true,
         previous_user: None,
         previous_user_index: None,
-        parent: Some(leaf),
-        first_user_turn: false,
+        parent: leaf,
+        first_user_turn: first_turn,
         first_in_execution: true,
         writer_index: tree.index,
     })
@@ -1090,7 +1020,7 @@ pub fn prepare_node_user_branch(
         old_text,
         started_at,
         completed_at,
-        None,
+        false,
         selector,
     )
 }
@@ -1103,42 +1033,12 @@ fn matches_user_text(text: &str, old_text: &str, planner: bool) -> bool {
     if !planner {
         return false;
     }
-    // Match the whole instruction, not arbitrary suffixes of a quoted or
-    // multiline prompt. Older Planner turns included a workspace/status list.
-    let matches = |body: &str| {
-        let body = body.trim();
-        body == old_text || crate::attachment_mentions::strip_leading_managed_mentions(body) == old_text
-    };
-    if matches(normalized) {
-        return true;
-    }
-    let mut body = normalized.strip_prefix("User query:\n").unwrap_or(normalized).trim_start();
-    if let Some((workspace, rest)) = body.split_once('\n') {
-        if workspace.starts_with("You are now at ") && workspace.ends_with("'s workspace.") {
-            body = rest.trim_start();
-        }
-    }
-    let rework = |line: &str| {
-        line == crate::planner_protocol::PLANNER_REWORK_NOTE
-            || line.starts_with("Modifying a completed node's task re-runs that node in a fresh session")
-    };
-    if let Some(status) = body.strip_prefix("Current graph node status:\n") {
-        body = status;
-        while let Some((line, rest)) = body.split_once('\n') {
-            if !line.starts_with("- ") && !line.starts_with("Already published in this run:") && !rework(line)
-            {
-                break;
-            }
-            body = rest;
-        }
-        body = body.trim_start();
-    }
-    if let Some((note, rest)) = body.split_once('\n') {
-        if rework(note) {
-            body = rest;
-        }
-    }
-    matches(body)
+    // Only exact current transport notes can be removed from a user turn.
+    let body = normalized.split_once("\n\n")
+        .filter(|(note, _)| matches!(*note,
+            crate::planner_protocol::PLANNER_REWORK_NOTE | crate::planner_protocol::SHARED_REWORK_NOTE))
+        .map_or(normalized, |(_, body)| body).trim();
+    body == old_text || crate::attachment_mentions::strip_leading_managed_mentions(body) == old_text
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1149,15 +1049,14 @@ fn prepare_user_branch(
     old_text: &str,
     started_at: u64,
     completed_at: u64,
-    planner_receipts: Option<&LegacyPlannerSteers>,
+    planner: bool,
     selector: Option<&OutputUserTurn>,
 ) -> Result<UserBranch, String> {
-    let planner = planner_receipts.is_some();
     let mut tree = EditTree::read(
         session_dir,
         session_id,
         cwd,
-        edit_tree::ReadFor::Selection(old_text, planner_receipts),
+        edit_tree::ReadFor::Selection(old_text, planner),
     )?;
     let entries = &tree.index.topology.entries;
     let users = &mut tree.users;
@@ -1351,7 +1250,8 @@ impl UserBranch {
         let marker = json!({
             "type": "custom", "id": Uuid::new_v4().to_string(), "parentId": self.parent,
             "timestamp": tree.index.leaf_timestamp,
-            "customType": "pi-n-edit", "data": {"fromId": tree.index.topology.entries.last().unwrap().id.as_ref()},
+            "customType": "pi-n-edit",
+            "data": {"fromId": tree.index.topology.entries.last().map_or("root", |e| e.id.as_ref())},
         });
         let line = format!("{marker}\n");
         Ok(PreparedBranch {
@@ -1359,13 +1259,12 @@ impl UserBranch {
                 entry_index: self.selected_index.unwrap_or(tree.index.topology.entries.len()),
                 writer_bytes: tree.len + line.len() as u64,
                 writer_seal: tree.seal_after(&line)?,
-                marker: None,
+                marker: line,
             },
             #[cfg(test)]
             path: self.writer.file.path,
             file: tree.handle,
             old_len: tree.len,
-            marker: line,
             first_user_turn: self.first_user_turn,
             selected_timestamp: self.selected_timestamp,
             selected_occurrence: self.selected_occurrence,
@@ -1375,20 +1274,11 @@ impl UserBranch {
 }
 
 impl PreparedBranch {
-    pub(crate) fn planned_marker(&self) -> (crate::model::NodeSessionCut, String) {
-        (self.session_cut.clone(), self.marker.clone())
-    }
-
-    pub(crate) fn into_node_cut(mut self) -> crate::model::NodeSessionCut {
-        self.session_cut.marker = Some(self.marker);
-        self.session_cut
-    }
-
     fn append(self) -> Result<Self, String> {
         let mut branch = self;
         if let Err(error) = branch
             .file
-            .write_all(branch.marker.as_bytes())
+            .write_all(branch.session_cut.marker.as_bytes())
             .and_then(|()| branch.file.sync_data())
         {
             return Err(match branch.rollback() {
@@ -1423,6 +1313,7 @@ mod tests {
             (None, None),
             (Some(2), Some(1)),
             (Some(3), None),
+            (Some(3), Some(99)),
             (Some(4), Some(1)),
         ] {
             let temp = tempfile::tempdir().unwrap();
@@ -1499,7 +1390,6 @@ mod tests {
             temp.path(),
             "goal",
             None,
-            &Default::default()
         )
         .err()
         .expect("foreign run header must be rejected")
@@ -1517,102 +1407,14 @@ mod tests {
     }
 
     #[test]
-    fn legacy_planner_steer_requires_an_owned_receipt_in_the_right_time_window() {
-        use crate::model::{Event, EventKind, Snapshot};
-        let temp = tempfile::tempdir().unwrap();
+    fn planner_receipts_are_never_extracted_from_prompt_text() {
         let id = Uuid::new_v4().to_string();
-        let request = Uuid::new_v4().to_string();
-        let mut state = Snapshot::default();
-        let submitted = json!({"type":"planner_steer_submitted", "planning_id":"plan",
-            "request_id":request, "instruction":"inspect"});
-        let event = |sequence, timestamp, kind| Event { sequence, timestamp, kind };
-        state.events.push(event(1, 10, serde_json::from_value(submitted.clone()).unwrap()));
-        assert!(legacy_planner_steers(&state).is_empty());
-        state.events.push(event(
-            2,
-            30,
-            EventKind::PlannerSteerStatus {
-                user_turn_offset: None,
-                planning_id: "plan".into(),
-                request_id: request.clone(),
-                status: crate::model::DeliveryStatus::Consumed,
-                error: None,
-            },
-        ));
-        let receipts = legacy_planner_steers(&state);
-        assert_eq!(receipts[&request], [10, 30]);
-        let mut recalled = state.clone();
-        recalled.events[1].sequence = 3;
-        recalled.events.insert(1, event(2, 15, serde_json::from_value(json!({
-            "type":"planner_steer_status", "planning_id":"plan", "request_id":request, "status":"withdrawn"
-        })).unwrap()));
-        assert!(legacy_planner_steers(&recalled).is_empty());
-        let mut modern = submitted;
-        modern["receipt_in_metadata"] = json!(true);
-        state.events[0].kind = serde_json::from_value(modern).unwrap();
-        assert!(legacy_planner_steers(&state).is_empty());
-
-        let path = temp.path().join(format!("test_{id}.jsonl"));
-        let marked = format!("inspect\n\n<pi-n-steer-id>{request}</pi-n-steer-id>");
-        let single = json!({"type":"message",
-            "message":{"role":"user", "timestamp":20, "content":marked}});
-        assert_eq!(
-            planner_user(&single["message"], &receipts)
-                .map(|user| user.text)
-                .as_deref(),
-            Some("inspect")
-        );
-        let rows = [
-            json!({"type":"session", "id":id, "cwd":temp.path()}),
-            json!({"type":"message", "id":"goal", "parentId":null,
-                "message":{"role":"user", "timestamp":1, "content":marked}}),
-            json!({"type":"message", "id":"old", "parentId":"goal",
-                "message":{"role":"user", "timestamp":20,
-                    "content":[
-                        {"type":"text", "text":format!("{marked}\n\n[Image: original 3000x2000, displayed at 1500x1000.]")},
-                        {"type":"image", "mimeType":"image/png", "data":"abc"},
-                        {"type":"text", "text":"extension note"}
-                    ]}}),
-            json!({"type":"message", "id":"quote", "parentId":"old",
-                "message":{"role":"user", "timestamp":40, "content":marked}}),
-        ];
-        let raw = rows.iter().map(|row| format!("{row}\n")).collect::<String>();
-        fs::write(&path, &raw).unwrap();
-        let branch = |text, time| {
-            prepare_planner_user_branch(
-                temp.path(),
-                &id,
-                temp.path(),
-                text,
-                OutputUserTurn::planner(time, None),
-                &receipts,
-            )
-        };
-        let old = branch("inspect\nextension note", None).unwrap();
-        // The legacy host put an outer ID on both the real steer and
-        // literal examples. The log and tree must identify the same user.
-        let output = [2, 3].map(|i| format!("{}\n", json!({
-            "type":"message_start", "message":rows[i]["message"], "piNRequestId":request,
-        }))).concat();
-        let frames = planner_user_frames(output.as_bytes(), &receipts).unwrap();
-        assert!(Some(&frames[0].user) == old.planner_user.as_ref());
-        assert!(frames[1].user.request_id.is_none());
-        assert_eq!(old.selected_timestamp, Some(20));
-        assert_eq!(
-            old.planner_user
-                .as_ref()
-                .and_then(|user| user.request_id.as_deref()),
-            Some(request.as_str())
-        );
-        old.commit().unwrap().rollback().unwrap();
-        assert!(branch("inspect", Some(40)).is_err());
-        branch(&marked, Some(40))
-            .unwrap()
-            .commit()
-            .unwrap()
-            .rollback()
-            .unwrap();
-        assert_eq!(fs::read_to_string(path).unwrap(), raw);
+        let content = format!("inspect\n\n<pi-n-steer-id>{id}</pi-n-steer-id>");
+        let row = json!({"type":"message_start", "piNRequestId":id,
+            "message":{"role":"user", "content":content,"timestamp":20}});
+        let frames = planner_user_frames(row.to_string().as_bytes()).unwrap();
+        assert_eq!(frames[0].user.text, content);
+        assert_eq!(frames[0].user.request_id, None);
     }
 
     #[test]
@@ -1644,7 +1446,6 @@ mod tests {
             temp.path(),
             "inspect",
             None,
-            &Default::default(),
         )
         .unwrap()
         .commit()
@@ -1657,20 +1458,17 @@ mod tests {
     }
 
     #[test]
-    fn feedback_delivery_marker_does_not_break_editing_normalized_user_turns() {
+    fn feedback_metadata_does_not_break_editing_normalized_user_turns() {
         let temp = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4().to_string();
         let delivery = Uuid::new_v4().to_string();
         let path = temp.path().join(format!("test_{id}.jsonl"));
         let hint = "\n\n[Image: original 3000x2000, displayed at 2000x1333.]";
-        let marked = format!(
-            "{}{hint}",
-            crate::engine::feedback_input::prompt("inspect", Some(&delivery))
-        );
+        let marked = format!("inspect{hint}");
         let entries = [
             json!({"type":"session", "id":id, "cwd":temp.path()}),
             json!({"type":"message", "id":"goal", "parentId":null, "message":{"role":"user","content":"goal","timestamp":1}}),
-            json!({"type":"message", "id":"feedback", "parentId":"goal", "message":{"role":"user",
+            json!({"type":"message", "id":"feedback", "parentId":"goal", "message":{"role":"user","piNFeedbackId":delivery,
                 "content":[{"type":"text","text":marked}],"timestamp":2}}),
         ];
         let original = entries
@@ -1740,7 +1538,7 @@ mod tests {
             } else {
                 assert!(
                     pending.is_ok(),
-                    "legacy rows without an ID retain unambiguous timestamp matching"
+                    "an RPC row without a Pi entry ID requires an unambiguous active turn"
                 );
             }
             assert_eq!(fs::read_to_string(&path).unwrap(), original);
@@ -2002,7 +1800,7 @@ mod tests {
 
     #[test]
     fn planner_rework_notes_do_not_break_history_edits() {
-        for note in [crate::planner_protocol::PLANNER_REWORK_NOTE, "Modifying a completed node's task re-runs that node in a fresh session and invalidates all its downstream dependents."] {
+        for note in [crate::planner_protocol::PLANNER_REWORK_NOTE, crate::planner_protocol::SHARED_REWORK_NOTE] {
             let dir = tempfile::tempdir().unwrap();
             let id = Uuid::new_v4().to_string();
             let path = dir.path().join(format!("test_{id}.jsonl"));
@@ -2011,7 +1809,7 @@ mod tests {
                 json!({"type":"message", "id":"turn", "parentId":null,
                     "message":{"role":"user", "content":format!("{note}\n\nrevise"), "timestamp":1}}),
             ].iter().map(|entry| format!("{entry}\n")).collect::<String>()).unwrap();
-            prepare_planner_user_branch(dir.path(), &id, dir.path(), "revise", None, &Default::default())
+            prepare_planner_user_branch(dir.path(), &id, dir.path(), "revise", None)
                 .unwrap()
                 .commit()
                 .unwrap()
@@ -2021,7 +1819,7 @@ mod tests {
     }
 
     #[test]
-    fn planner_turn_with_dynamic_status_can_branch_without_matching_a_node_turn() {
+    fn planner_turn_rejects_literal_status_suffix_as_an_edit_target() {
         let dir = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4().to_string();
         let path = dir.path().join(format!("test_{id}.jsonl"));
@@ -2032,13 +1830,13 @@ mod tests {
             json!({"type":"message", "id":"next", "parentId":"root",
                 "message":{"role":"user", "content":"Current graph node status:\n- task: completed\n\nlater", "timestamp":2}}),
         ].iter().map(|entry| format!("{entry}\n")).collect::<String>()).unwrap();
+        assert!(prepare_planner_user_branch(dir.path(), &id, dir.path(), "later", None).is_err());
         let branch = prepare_planner_user_branch(
             dir.path(),
             &id,
             dir.path(),
-            "later",
+            "Current graph node status:\n- task: completed\n\nlater",
             None,
-            &Default::default(),
         )
         .unwrap()
         .commit()
@@ -2072,7 +1870,6 @@ mod tests {
             dir.path(),
             "go",
             None,
-            &Default::default(),
         )
         .unwrap()
         .commit()
@@ -2092,7 +1889,6 @@ mod tests {
             dir.path(),
             "go",
             OutputUserTurn::planner(Some(5), None),
-            &Default::default()
         )
         .is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
@@ -2102,7 +1898,6 @@ mod tests {
             dir.path(),
             "go",
             OutputUserTurn::planner(Some(12), None),
-            &Default::default(),
         )
         .unwrap()
         .commit()

@@ -10,7 +10,6 @@ fn expired_home_handles_do_not_silently_create_new_sessions() {
             root: std::env::temp_dir(),
             repository: std::env::current_dir().unwrap(),
             role: PiRole::NodeAgent,
-            write_tools: false,
             session: session.clone(),
             first_execution: Some(Uuid::new_v4().to_string()),
             inner: Mutex::new(Draft {
@@ -105,7 +104,7 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
         let mode = if planner { "graph" } else { "serial" };
         let config: Config =
             serde_json::from_value(json!({"repository":repository,"model":"probe/second",
-            "thinkingLevel":"off","plannerWriteTools":false,"maxParallel":2,"maxFeedback":0}))
+            "thinkingLevel":"off","maxParallel":2,"maxFeedback":0}))
             .unwrap();
         let id = format!("home:{}", Uuid::new_v4());
         let session = Uuid::new_v4().to_string();
@@ -114,7 +113,6 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             root: temp.path().to_owned(),
             repository: repository.clone(),
             role,
-            write_tools: false,
             session: session.clone(),
             first_execution: execution.clone(),
             inner: Mutex::new(Draft {
@@ -142,7 +140,7 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             .env("PI_N_ISOLATED_PI_SEARCH", "1")
             .env("PI_OFFLINE", "1");
         let mut catalog = json!({"operation":"catalog","home":true,"mode":mode,"draftId":id,
-            "repository":repository,"model":"probe/first","thinkingLevel":"off","plannerWriteTools":false});
+            "repository":repository,"model":"probe/first","thinkingLevel":"off"});
         let session_dir = slot.directory().unwrap();
         fs::create_dir_all(&session_dir).unwrap();
         let unused = std::process::Command::new("must-not-launch");
@@ -442,11 +440,10 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
                 .unwrap()
                 .iter()
                 .any(|tool| tool["function"]["name"] == "edit_graph"));
-            assert!(!body["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|tool| matches!(tool["function"]["name"].as_str(), Some("write" | "edit"))));
+            for name in ["write", "edit"] {
+                assert!(body["tools"].as_array().unwrap().iter()
+                    .any(|tool| tool["function"]["name"] == name));
+            }
         }
         let (file, _, _) = crate::session_branch::open_session(&session_dir, &session, &repository).unwrap();
         let saved = fs::read_to_string(file).unwrap();

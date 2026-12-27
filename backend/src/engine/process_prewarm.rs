@@ -17,9 +17,10 @@ use std::{
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
     repository: PathBuf,
+    generation: u64,
 }
 
-static DIRECT: OnceLock<Pool<(), ReadyProcess>> = OnceLock::new();
+static DIRECT: OnceLock<Pool<u64, ReadyProcess>> = OnceLock::new();
 static PLANNER: OnceLock<Pool<Key, ReadyProcess>> = OnceLock::new();
 static NODE_SOURCE: OnceLock<Pool<Key, ReadyProcess>> = OnceLock::new();
 
@@ -39,6 +40,7 @@ fn slot(role: PiRole) -> &'static OnceLock<Pool<Key, ReadyProcess>> {
 }
 fn key(config: &Config) -> Result<Key, String> {
     Ok(Key {
+        generation: super::current_resource_generation(),
         repository: crate::path_identity::actual_path(Path::new(&config.repository))
             .map_err(|e| e.to_string())?,
     })
@@ -54,6 +56,7 @@ fn prepare_host(
     command
         .args(["--pi-n-prewarm", preparation])
         .env("PI_N_MODE", mode(role))
+        .env("PI_N_EXECUTION_CONTRACT", crate::execution_contract::binding())
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -66,8 +69,9 @@ fn prepare_host(
     )
 }
 
-fn schedule_direct(pool: &Pool<(), ReadyProcess>, timeout: Duration) {
-    pool.request((), move |ticket| {
+fn schedule_direct(pool: &Pool<u64, ReadyProcess>, timeout: Duration) {
+    let generation = super::current_resource_generation();
+    pool.request(generation, move |ticket| {
         let process = prepare_host(
             native::direct_prewarm_command()?,
             PiRole::NodeAgent,
@@ -75,7 +79,7 @@ fn schedule_direct(pool: &Pool<(), ReadyProcess>, timeout: Duration) {
             &ticket,
             timeout,
         )?;
-        Ok(((), process))
+        Ok((generation, process))
     });
 }
 
@@ -175,7 +179,7 @@ fn claim_source(config: &Config, role: PiRole, cwd: &Path, direct: bool) -> Opti
     // Check owner stop before taking so a stopped owner never kills a healthy
     // prewarmed worker and leaves its corpse in `Pool.ready`.
     let candidate = if direct {
-        DIRECT.get()?.take_if(&(), |_| true)?
+        DIRECT.get()?.take_if(&key.generation, |_| true)?
     } else {
         slot(role).get()?.take_if(&key, |_| true)?
     };
@@ -329,7 +333,7 @@ mod tests {
             assert!(claim_source(&config, PiRole::NodeAgent, temp.path(), true).is_none());
             claim_source(&config, PiRole::NodeAgent, &repo, true).unwrap()
         });
-        assert!(pool.take_if(&(), |_| true).is_none());
+        assert!(!pool.has_candidate(|_| true));
         // Even a malformed host request cannot bind the Direct spare as a Graph node.
         let error = spare.exchange(json!({
             "type": "pi_n_bind", "role": "node", "cwd": repo,
@@ -357,10 +361,8 @@ mod tests {
             max_feedback: 0,
             auto_approve: false,
             post_task_review: false,
-            planner_write_tools: true,
+            isolated_workspaces_enabled: false,
             feedback_enabled: false,
-            isolate_parallel_nodes: true,
-            strict_workspace_isolation: false,
             environment: None,
             role_models: Default::default(),
         };

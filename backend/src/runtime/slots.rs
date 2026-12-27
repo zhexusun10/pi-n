@@ -114,37 +114,6 @@ impl Runtime {
         }) {
             return true;
         }
-        // Legacy Planner turns could write to multiple private slots. Never
-        // recycle those workspaces while their writes may still need recovery.
-        if let Some(planning) = self
-            .state
-            .planning
-            .as_ref()
-            .filter(|planning| matches!(planning.status.as_deref(), Some("running" | "failed")))
-        {
-            let visited = self
-                .state
-                .events
-                .iter()
-                .filter_map(|event| match &event.kind {
-                    EventKind::PlannerWorkspaceSelected { planning: selected }
-                        if planning.status.as_deref() == Some("running")
-                            && selected.planning_id == planning.planning_id =>
-                    {
-                        selected.worktree.as_deref()
-                    }
-                    _ => None,
-                });
-            if planning
-                .worktree
-                .as_deref()
-                .into_iter()
-                .chain(visited)
-                .any(|worktree| crate::path_identity::same_path(Path::new(worktree), path))
-            {
-                return true;
-            }
-        }
         // Feedback evidence is reserved even without a managed environment.
         // Unrelated jobs must not recycle an input before batch composition.
         if self.state.pending_feedback.iter().any(|pending| {
@@ -177,17 +146,7 @@ impl Runtime {
             .as_ref()
             .and_then(|c| c.environment.as_ref())
             .is_some_and(|policy| policy.best_effort);
-        let shared_handoff = owner.is_some_and(|owner| {
-            self.state
-                .nodes
-                .get(owner)
-                .is_some_and(|node| node.shared_workspace)
-                && self.terminal_workspace_for(owner).is_some_and(|terminal| {
-                    crate::path_identity::same_path(Path::new(&terminal.worktree), path)
-                })
-        });
         if best_effort
-            && !shared_handoff
             && self.state.graph.nodes.iter().any(|node| {
                 Some(node.id.as_str()) != owner
                     && self.state.nodes[&node.id].status == "completed"
@@ -268,36 +227,6 @@ impl Runtime {
         {
             if let Ok(path) = Path::new(&execution.worktree).canonicalize() {
                 keep.insert(crate::path_identity::path_key(&path));
-            }
-        }
-        // A borrowed slot is still live after its node finishes. A failed
-        // Planner also retains its cwd for explicit retry, including the gap
-        // between continuation preflight and publishing the next selection.
-        if let Some(planning) = self
-            .state
-            .planning
-            .as_ref()
-            .filter(|planning| matches!(planning.status.as_deref(), Some("running" | "failed")))
-        {
-            let visited = self
-                .state
-                .events
-                .iter()
-                .filter_map(|event| match &event.kind {
-                    EventKind::PlannerWorkspaceSelected { planning: selected }
-                        if planning.status.as_deref() == Some("running")
-                            && selected.planning_id == planning.planning_id =>
-                    {
-                        selected.worktree.as_deref()
-                    }
-                    _ => None,
-                });
-            // Running processes may still write in earlier switch targets;
-            // retain all of them until the process tree drains and capture ends.
-            for worktree in planning.worktree.as_deref().into_iter().chain(visited) {
-                if let Ok(path) = Path::new(worktree).canonicalize() {
-                    keep.insert(crate::path_identity::path_key(&path));
-                }
             }
         }
         for pending in &self.state.pending_feedback {

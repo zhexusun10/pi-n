@@ -29,16 +29,25 @@ fn reopen_service(service: Arc<Service>, run_id: &str) -> Arc<Service> {
     })
 }
 
-fn compiled_launch_adapter(root: &Path) -> PathBuf {
-    // This fixture replaces Pi with Node, but its launch adapter must still
-    // match the Rust binary rather than an independently edited live checkout.
-    let directory = root.join("compiled-launch-adapter");
-    fs::create_dir_all(&directory).unwrap();
+fn write_path_adapter(directory: &Path) {
+    fs::create_dir_all(directory.join("contracts")).unwrap();
+    fs::write(
+        directory.join("contracts/windows-path.ts"),
+        include_str!("../../engine/contracts/windows-path.ts"),
+    )
+    .unwrap();
     fs::write(
         directory.join("path-identity.mjs"),
         include_str!("../../engine/path-identity.mjs"),
     )
     .unwrap();
+}
+
+fn compiled_launch_adapter(root: &Path) -> PathBuf {
+    // This fixture replaces Pi with Node, but its launch adapter must still
+    // match the Rust binary rather than an independently edited live checkout.
+    let directory = root.join("compiled-launch-adapter");
+    write_path_adapter(&directory);
     let adapter = directory.join("launch-binding.mjs");
     fs::write(&adapter, include_str!("../../engine/launch-binding.mjs")).unwrap();
     adapter
@@ -78,7 +87,9 @@ if (process.env.PI_N_MODE === 'merger') {
   console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'merged'}]}}));
   process.exit(0);
 }
-const continuation = task.trim() === '__pi_n_continue_interrupted__';
+const frame = task.startsWith('\0pi-n-v1:') ? JSON.parse(task.slice('\0pi-n-v1:'.length)) : null;
+const continuation = frame?.kind === 'continue';
+if (frame?.kind === 'feedback') task = frame.text;
 const followup = task.trim() === 'finish a';
 const resumedNode = fs.existsSync(path.join(control, 'recover-b')) ? 'b' : 'a';
 const name = continuation ? resumedNode : followup ? 'a' : task.trim();
@@ -99,7 +110,7 @@ if (continuation || followup) {
   fs.writeFileSync(`partial-${name}.txt`,'recovered');
 }
 if (!continuation) {
-  fs.appendFileSync(sessionFile, JSON.stringify({type:'message',id:crypto.randomUUID(),parentId:null,timestamp:new Date().toISOString(),message:{role:'user',content:[{type:'text',text:task.trim()}],timestamp:Date.now()}})+'\n');
+  fs.appendFileSync(sessionFile, JSON.stringify({type:'message',id:crypto.randomUUID(),parentId:null,timestamp:new Date().toISOString(),message:{role:'user',piNFeedbackId:frame?.deliveryId,content:[{type:'text',text:task.trim()}],timestamp:Date.now()}})+'\n');
 }
 if (['root','join'].includes(name) && fs.existsSync(path.join(control, 'external-edits'))) {
   if (name === 'root' && fs.readFileSync('base.txt', 'utf8') !== 'before dispatch') throw Error('source edit before dispatch was lost');
@@ -180,7 +191,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     let mut config: Config = serde_json::from_value(serde_json::json!({
         "repository": repo, "engine":"pi", "piCommand":"node", "piArgs":[script],
         "model":"test/batches", "maxParallel":0, "postTaskReview":false,
-        "isolateParallelNodes":isolate,
+        "isolatedWorkspacesEnabled":isolate,
     }))
     .unwrap();
     if managed {
@@ -196,7 +207,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
                 nodes: names
                     .into_iter()
                     .map(|name| Node {
-                        isolated_workspace: None,
+                        isolated_workspace: Some(isolate && matches!(name, "a" | "b" | "c" | "d")),
                         id: name.into(),
                         task: name.into(),
                     })
@@ -226,15 +237,17 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
 }
 
 #[test]
-fn driver_strict_workspace_isolation_hands_off_a_managed_workspace_before_delivery() {
+fn driver_private_nodes_hand_off_a_managed_workspace_before_delivery() {
     let (_temp, repo, service) = setup(true, true, false);
     {
         let mut runtime = service.runtime.lock().unwrap();
         let mut graph = runtime.state.graph.clone();
         graph.nodes.retain(|node| matches!(node.id.as_str(), "root" | "a"));
         graph.edges.retain(|edge| edge.to == "a");
-        let mut config = runtime.state.config.clone().unwrap();
-        config.strict_workspace_isolation = true;
+        let config = runtime.state.config.clone().unwrap();
+        for node in &mut graph.nodes {
+            node.isolated_workspace = Some(true);
+        }
         runtime.create(graph, config).unwrap();
         runtime.set_route("graph").unwrap();
         runtime.approve().unwrap();
@@ -350,11 +363,7 @@ fn compiled_launch_adapter_survives_an_update_between_parallel_process_starts() 
     fs::write(&binding, serde_json::to_vec(&launch).unwrap()).unwrap();
     let live = temp.path().join("live-adapter.mjs");
     fs::write(&live, include_str!("../../engine/launch-binding.mjs")).unwrap();
-    fs::write(
-        temp.path().join("path-identity.mjs"),
-        include_str!("../../engine/path-identity.mjs"),
-    )
-    .unwrap();
+    write_path_adapter(temp.path());
     // Spaces/Unicode/URL-special characters exercise the same URL conversion
     // the batch fixture needs, independently of the checkout's spelling.
     let pinned = compiled_launch_adapter(&temp.path().join("pinned 空格#%"));
@@ -414,9 +423,6 @@ console.log('managed binding ready');
         }
         thread::sleep(Duration::from_millis(10));
     }
-    // Simulate an older entry-first policy in a disposable installation. Rust
-    // has admitted an automatic business-first PATH, but the old adapter rejects
-    // it. Every child is at the import barrier, so this is not a timing bet.
     fs::write(&live, r#"
 import {readFileSync} from 'node:fs';
 import {dirname} from 'node:path';
@@ -1343,7 +1349,7 @@ fn assert_private_followup_during_publication(fail_publication: bool) {
             .emit_outputs(vec![
                 EventKind::BatchHandoffRequested {
                     recovery_execution_ids: vec![],
-                    consumers: None,
+                    consumers: vec![],
                 },
                 EventKind::PublicationStarted {
                     repository: repo.to_string_lossy().into(),
@@ -1758,9 +1764,7 @@ fn driver_private_pipeline_starts_child_before_slow_peer_and_publishes_once() {
     let checks = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
         let state = service.runtime.lock().unwrap().state.clone();
         if temp.path().join("active-e").exists() && state.nodes["child"].status == "completed" {
-            let mut members = state.plan.as_ref().unwrap().execution_batches[0].clone();
-            members.push("child".into());
-            assert_eq!(state.private_batch, members);
+            assert!(state.graph.nodes.iter().find(|n| n.id == "child").unwrap().isolated_workspace == Some(true));
             assert_eq!(state.nodes["e"].status, "running");
             let child = state.executions.iter().find(|e| e.node == "child").unwrap();
             assert_eq!(fs::read_to_string(Path::new(&child.worktree).join("a.txt")).unwrap(), "a");

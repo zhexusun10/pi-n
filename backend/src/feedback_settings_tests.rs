@@ -6,7 +6,7 @@ fn candidate(feedback: bool) -> Graph {
         nodes: ["a", "b", "c"]
             .into_iter()
             .map(|name| Node {
-                isolated_workspace: None,
+                isolated_workspace: Some(false),
                 id: name.into(),
                 task: format!("Work on {name}"),
             })
@@ -86,7 +86,7 @@ fn feedback_settings_saved_opt_out_applies_to_new_runs_without_mutating_existing
     let mut disabled = config.clone();
     disabled.feedback_enabled = false;
     disabled.post_task_review = true;
-    disabled.planner_write_tools = false;
+    disabled.isolated_workspaces_enabled = true;
     runtime.save_default_config(&disabled).unwrap();
     // A new Run uses the updated global setting and cannot add feedback routes.
     assert!(runtime
@@ -106,7 +106,7 @@ fn feedback_settings_saved_opt_out_applies_to_new_runs_without_mutating_existing
     assert_eq!(replay.graph, retargeted);
     let saved = replay.config.unwrap();
     assert!(!saved.post_task_review);
-    assert!(saved.planner_write_tools);
+    assert!(!saved.isolated_workspaces_enabled);
     runtime.approve().unwrap();
     for expected in ["a", "b"] {
         let job = runtime.jobs().unwrap().remove(0);
@@ -158,33 +158,36 @@ fn feedback_settings_revisions_respect_frozen_run_setting() {
         .contains("Enable Feedback"));
 }
 
+fn feedback_enabled(runtime: &Runtime, fallback: bool) -> Result<bool, String> {
+    let mut config: Config = serde_json::from_value(serde_json::json!({
+        "repository": "", "model": "", "feedbackEnabled": fallback,
+    })).unwrap();
+    runtime.apply_graph_settings(&mut config)?;
+    Ok(config.feedback_enabled)
+}
+
 #[test]
 fn feedback_settings_only_missing_files_may_use_the_initial_configuration() {
     let (temp, mut runtime, config) = setup(true);
-    assert!(runtime.feedback_enabled(true).unwrap());
-    assert!(!runtime.feedback_enabled(false).unwrap());
+    assert!(feedback_enabled(&runtime, true).unwrap());
+    assert!(!feedback_enabled(&runtime, false).unwrap());
     let path = temp.path().join("config.json");
     for content in ["", "{", "{}"] {
         fs::write(&path, content).unwrap();
-        assert!(runtime
-            .feedback_enabled(true)
-            .unwrap_err()
-            .contains("Cannot read Feedback setting"));
-        assert!(runtime
-            .create(candidate(true), config.clone())
-            .unwrap_err()
-            .contains("Cannot read Feedback setting"));
+        assert!(!feedback_enabled(&runtime, true).unwrap());
+        assert!(runtime.create(candidate(true), config.clone())
+            .unwrap_err().contains("Enable Feedback"));
         assert!(runtime.state.events.is_empty());
     }
     fs::write(&path, r#"{"repository":"","model":""}"#).unwrap();
     assert!(
-        runtime.feedback_enabled(false).unwrap(),
-        "global settings without a Feedback preference default on"
+        !feedback_enabled(&runtime, true).unwrap(),
+        "global settings without a Feedback preference default off"
     );
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
     assert!(
-        runtime.feedback_enabled(true).is_err(),
+        feedback_enabled(&runtime, true).is_err(),
         "unreadable is not absent"
     );
     assert!(runtime.save_default_config(&config).is_err());
@@ -212,7 +215,7 @@ fn feedback_settings_concurrent_saves_never_reenable_a_stale_run() {
         }
     });
     barrier.wait();
-    let reads: Vec<_> = (0..3000).map(|_| runtime.feedback_enabled(true)).collect();
+    let reads: Vec<_> = (0..3000).map(|_| feedback_enabled(&runtime, true)).collect();
     thread.join().unwrap();
     assert!(
         reads.iter().all(|result| result == &Ok(false)),

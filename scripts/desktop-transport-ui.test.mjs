@@ -1,3 +1,8 @@
+import { emptyMcpCatalog } from "./fixtures/ui-api.mjs";
+import { failedReviewSnapshot } from "./fixtures/wire-snapshot.ts";
+import { fixtureFileChanges, fixtureSummaries } from "./fixtures/current-api.mjs";
+import { executionFixture } from "./fixtures/execution.ts";
+import { completed, homeFixture, runFixture, workerActivity } from "./fixtures/run-snapshot.ts";
 import assert from "node:assert/strict";
 import test, { before, after } from "node:test";
 import { connectOrLaunchBrowser } from "./fixtures/ui-browser.mjs";
@@ -17,24 +22,12 @@ const config = {
   autoApprove: false,
 };
 const info = { path: repository, name: "DesktopTransport", branch: "main", clean: true, head: "" };
-const empty = {
-  runId: "",
-  config: null,
-  phase: "draft",
-  originalGoal: "", graph: { nodes: [], edges: [] },
-  nodes: {},
-  executions: [],
-  events: [],
-  mergers: [],
-  plan: null,
-  approved: false,
-  paused: false,
-  base: "",
-  feedbackCounts: {},
-};
+const empty = homeFixture();
+
 const fast = {
   ...empty,
-  runId: "run-desktop-1",
+  ...runFixture("run-desktop-1", 1, { turnOutcome: completed(1) }),
+  events: [{ type: "settled", sequence: 1, timestamp: 1 }],
   config,
   phase: "completed",
   originalGoal: "Desktop transport conversation", graph: empty.graph,
@@ -88,6 +81,7 @@ after(async () => {
 
 async function setupContext({
   tauriMode = false,
+  run = fast,
   supportsEvents = true,
   platformOverride = null,
   initialBackendResult = null,
@@ -95,6 +89,7 @@ async function setupContext({
   recheckHostPreflight = null,
   autostartConfig = null,
   saveConfigError = null,
+  probeBeforeSave = false,
   initialWindowShowFailures = 0,
   reducedMotion = "reduce",
   viewport = { width: 1440, height: 960 },
@@ -329,6 +324,8 @@ async function setupContext({
     }
   }, { tauriMode, platformOverride, initialBackendResult, repository, autostartConfig, initialWindowShowFailures });
 
+  const startup = run === fast ? bootstrap : { ...bootstrap, snapshot: run, config: run.config,
+    runs: [run.runId], conversations: fixtureSummaries([run]) };
   const requests = [];
   const pageErrors = [];
   const epochs = new Map();
@@ -356,7 +353,16 @@ async function setupContext({
     corsHeaders["X-Pi-N-Request-Id"] = req.headers()["x-pi-n-request-id"] ?? crypto.randomUUID();
     corsHeaders["X-Pi-N-Replayed"] = "0";
     const command = parsed.pathname.slice(5);
+    // Simulate startup behind a proxy that strips the instance header on
+    // ordinary reads. Even a resolved desktop port cannot sign the first save.
+    if (probeBeforeSave && command !== "operation_epoch" && command !== "save_config") {
+      delete corsHeaders["X-Pi-N-Instance"];
+    }
     requests.push({ url, origin: parsed.origin, pathname: parsed.pathname, command });
+    if (command === "operation_epoch") {
+      assert.equal(req.headers()["x-pi-n-operation"], undefined);
+      return route.fulfill({ headers: corsHeaders, json: { result: null } });
+    }
     if (command === "save_config" && saveConfigError) {
       assert.equal(req.headers()["x-pi-n-operation"]?.split(":")[0], epoch);
       await route.fulfill({
@@ -367,18 +373,22 @@ async function setupContext({
       return;
     }
     const defaults = {
-      bootstrap: initialHostPreflight ? { ...bootstrap, hostPreflight: initialHostPreflight } : bootstrap,
+      bootstrap: initialHostPreflight ? { ...startup, hostPreflight: initialHostPreflight } : startup,
       host_preflight: recheckHostPreflight ?? { gitAvailable: true, gitPath: "/usr/bin/git", platform: "macos", xcodeCltMissing: false },
-      history: fast,
-      snapshot: fast,
-      load_run: fast,
-      snapshot_if_changed: { version: "v1", snapshot: null },
+      history: run,
+      snapshot: run,
+      load_run: run,
+      snapshot_if_changed: { version: "v1", snapshot: run, activity: [] },
+      get_file_changes: command === "get_file_changes" && fixtureFileChanges(req.postDataJSON()),
+      get_planning_output: command === "get_planning_output" && { planningId: req.postDataJSON().planningId,
+        role: "planner", content: "", startOffset: 0, nextOffset: 0, totalBytes: 0, complete: true, running: false },
       repository_status: { repository, valid: true, error: null },
       list_plannings: [],
       list_files: { files: [] },
       list_skills: { skills: [] },
       provider_auth: catalog,
-      pi_extensions: { globalDirectory: "/mock/extensions", extensions: [] },
+      pi_extensions: command === "pi_extensions" && req.postDataJSON().operation === "mcp_catalog"
+        ? emptyMcpCatalog : { globalDirectory: "/mock/extensions", extensions: [] },
       extension_command: { instance: "standalone", commands: [] },
     };
     await route.fulfill({
@@ -409,6 +419,58 @@ async function waitForRequestCommands(requests, names, timeout = 5000) {
     if (Date.now() >= deadline) return;
     await new Promise(resolve => setTimeout(resolve, 25));
   }
+}
+
+for (const tauriMode of [false, true]) {
+  for (const reason of [undefined, "missing_workspace"]) {
+    test(`${tauriMode ? "injected WebView" : "browser"} failed review decision: ${reason ?? "eligible"}`, async () => {
+      const run = failedReviewSnapshot(!!reason);
+      const { context, page, requests, pageErrors } = await setupContext({ tauriMode, run });
+      try {
+        await page.goto(origin, { waitUntil: "domcontentloaded" });
+        await page.locator(`[data-run-id="${run.runId}"]`).click();
+        const retry = page.getByRole("button", { name: "Continue this agent (without adding a message)" });
+        await page.locator(".pane-bottom-chat").first().waitFor();
+        if (reason) assert.equal(await retry.count(), 0);
+        else await retry.waitFor();
+        assert.equal(await page.getByText("Review incomplete", { exact: true }).count(), 0);
+        assert.equal(await page.locator(".planning-error-notice").count(), 0);
+        assert.equal(await page.getByText("missing_workspace").count(), 0);
+        assert.equal(requests.find(r => r.command === "bootstrap").origin, tauriMode ? "http://127.0.0.1:45123" : origin);
+        if (reason) {
+          // Read raw sidecar replies through the actual browser/IPC-selected
+          // connection. A malformed refresh must not replace the rendered denial.
+          const read = () => page.evaluate(async id => {
+            const { runQueries } = await import("/src/services/backend/runs.ts");
+            try { return (await runQueries.snapshotForRun(id)).runId; } catch { return null; }
+          }, run.runId);
+          assert.equal(await read(), run.runId);
+          run.capabilities.version--;
+          assert.equal(await read(), null);
+          assert.equal(await retry.count(), 0);
+        }
+        assert.equal(requests.some(r => ["control", "plan_goal_stream"].includes(r.command)), false);
+        assert.deepEqual(pageErrors, []);
+      } finally { await context.close(); }
+    });
+  }
+
+  test(`${tauriMode ? "desktop IPC" : "browser"} first Settings write probes its instance and never repeats a failed save`, async () => {
+    const port = "http://127.0.0.1:45128";
+    const { context, page, requests, pageErrors } = await setupContext({
+      tauriMode, initialBackendResult: { kind: "ok", value: port },
+      probeBeforeSave: true, saveConfigError: "First write refused",
+    });
+    try {
+      await page.goto(origin, { waitUntil: "domcontentloaded" });
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await page.locator(".save-config-btn").click();
+      await page.locator(".settings-save-error", { hasText: "First write refused" }).waitFor();
+      assert.deepEqual(requests.filter(r => ["operation_epoch", "save_config", "operation_status"].includes(r.command))
+        .map(r => [r.origin, r.command]), [[tauriMode ? port : origin, "operation_epoch"], [tauriMode ? port : origin, "save_config"]]);
+      assert.deepEqual(pageErrors, []);
+    } finally { await context.close(); }
+  });
 }
 
 test("browser mode keeps relative /api URLs, SSE path, localStorage settings, and zero desktop status UI", async () => {
@@ -537,6 +599,32 @@ for (const platformOverride of [
     } finally {
       await context.close();
     }
+  });
+}
+
+for (const nextPort of [45123, 45124]) {
+  test(`desktop bootstrap restores the active Direct after reconnect to ${nextPort}`, async () => {
+    const run = { ...fast, ...runFixture("active-direct", 2, workerActivity), phase: "running", approved: true,
+      planType: "serial", graph: { nodes: [{ id: "task", task: "active" }], edges: [] },
+      nodes: { task: { status: "running", revision: 1, head: null, instruction: "", error: null, canResume: false } },
+      executions: [executionFixture({ status: "running", completedAt: null })],
+      events: [{ type: "created", timestamp: 1, sequence: 1 },
+        { type: "started", timestamp: 2, sequence: 2, execution_id: "exec-1" }] };
+    const { page, context, pageErrors } = await setupContext({ tauriMode: true, run,
+      platformOverride: { platform: "Win32", uaPlatform: "Windows", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
+      initialBackendResult: { kind: "queue", items: [45123, nextPort].map(port => ({ ok: true, value: `http://127.0.0.1:${port}` })) } });
+    try {
+      const ports = [];
+      await page.route("**/api/bootstrap", route => {
+        if (route.request().method() !== "POST") return route.fallback();
+        ports.push(Number(new URL(route.request().url()).port));
+        return ports.length === 1 ? route.abort("connectionreset") : route.fallback();
+      });
+      await page.goto(origin, { waitUntil: "domcontentloaded" });
+      await page.locator('[data-run-id="active-direct"][aria-current="true"]').first().waitFor();
+      assert.deepEqual(ports, [45123, nextPort]);
+      assert.deepEqual(pageErrors, []);
+    } finally { await context.close(); }
   });
 }
 
@@ -910,26 +998,30 @@ test("desktop Retry after bootstrap retires pending notification output and keep
   const blocked = Promise.withResolvers();
   const { runId } = fast;
   let sequence = 1, bootstraps = 0;
+  const headers = { "X-Pi-N-Events": "1", "X-Pi-N-Instance": crypto.randomUUID() };
   try {
     await page.route("**/api/bootstrap", route => {
       bootstraps++;
-      return route.fulfill({ headers: { "X-Pi-N-Events": "1" }, json: { result: { ...bootstrap, snapshot: empty,
+      return route.fulfill({ headers, json: { result: { ...bootstrap, snapshot: empty,
         conversations: [{ ...bootstrap.conversations[0], phase: "running", hasActiveExecutions: true }] } } });
     });
-    await page.route("**/api/conversation_revisions", route => route.fulfill({ json: { result: [sequence] } }));
+    await page.route("**/api/conversation_revisions", route => route.fulfill({ headers, json: { result: [sequence] } }));
     await page.route("**/api/snapshot_if_changed", route => {
       const id = "task-" + sequence;
       const snapshot = { ...fast, planType: "serial",
+        ...runFixture(runId, sequence, { turnOutcome: completed(sequence, {
+          sequence, source: { kind: "execution", executionId: id },
+        }) }),
         events: [{ type: "finished", execution_id: id, sequence, timestamp: sequence }],
-        executions: [{ id, node: "task", status: "completed", startedAt: 0, completedAt: sequence, output: "" }] };
-      return route.fulfill({ json: { result: { version: String(sequence), snapshot, activity: [] } } });
+        executions: [executionFixture({ id, node: "task", status: "completed", startedAt: 0, completedAt: sequence, output: "" })] };
+      return route.fulfill({ headers, json: { result: { version: String(sequence), snapshot, activity: [] } } });
     });
     await page.route("**/api/get_execution_output", async route => {
       const { executionId } = route.request().postDataJSON();
       if (executionId === "task-1") await blocked.promise;
       const content = JSON.stringify({ type: "message_end", message: { role: "assistant",
         content: [{ type: "text", text: executionId }] } }) + "\n";
-      await route.fulfill({ json: { result: { runId, executionId, content, startOffset: 0,
+      await route.fulfill({ headers, json: { result: { runId, executionId, content, startOffset: 0,
         nextOffset: content.length, totalBytes: content.length, complete: true, status: "completed" } } });
     });
     const first = page.waitForRequest("**/api/get_execution_output");
@@ -955,8 +1047,8 @@ test("desktop Retry after bootstrap retires pending notification output and keep
         listener({ data: JSON.stringify({ runId, version: "2" }) });
       }
     }, runId);
-    await page.waitForFunction(() => window.__TEST_TAURI__.notifications.some(item => item.body === "task-2"));
-    assert.deepEqual(await page.evaluate(() => window.__TEST_TAURI__.notifications.map(item => item.body)), ["task-2"]);
+    await page.waitForFunction(() => window.__TEST_TAURI__.notifications.some(item => item.title === "task-2"));
+    assert.deepEqual(await page.evaluate(() => window.__TEST_TAURI__.notifications.map(item => item.title)), ["task-2"]);
     assert.equal(await page.evaluate(() => window.__TEST_TAURI__.badges.at(-1)), 1,
       "two background replies in the same conversation contribute one Dock badge across reconnect");
     assert.equal(bootstraps, 1, "post-bootstrap Retry must not reinitialize the workspace");

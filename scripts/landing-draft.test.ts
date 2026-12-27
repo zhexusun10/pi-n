@@ -44,68 +44,20 @@ test("landingDraftKey handles paths, aliases and unbound repos", () => {
   assert.equal(landingDraftKey("\\\\?\\C:\\Projects\\Alpha"), "c:/projects/alpha");
 });
 
-test("migration preserves other projects and newer writes after a partial upgrade", () => {
+test("retired shared draft maps are neither read nor rewritten", () => {
   const store = new MemoryStorage();
-  store.setItem(LANDING_GOAL_STORAGE_KEY, JSON.stringify({ "/a": "old", "/b": "keep", __unbound__: "unbound" }));
-  store.setItem(`${LANDING_GOAL_STORAGE_KEY}:/a`, "new");
-  assert.equal(loadLandingDraft("/a", store), "new");
-  const write = store.setItem.bind(store);
-  store.setItem = () => { throw new Error("quota"); };
-  saveLandingDraft("/c", "blocked", store);
-  assert.equal(loadLandingDraft("/b", store), "keep");
-  store.setItem = write;
-  saveLandingDraft("/c", "updated", store);
-  assert.equal(store.getItem(LANDING_GOAL_STORAGE_KEY), null);
-  assert.equal(loadLandingDraft("/a", store), "new");
-  assert.equal(loadLandingDraft("/b", store), "keep");
-  assert.equal(loadLandingDraft("/c", store), "updated");
-  assert.equal(loadLandingDraft("", store), "unbound");
+  const raw = JSON.stringify({ "/a": "old", "/b": "keep", __unbound__: "unbound" });
+  store.setItem(LANDING_GOAL_STORAGE_KEY, raw);
+  assert.equal(loadLandingDraft("/a", store), "");
+  assert.equal(loadLandingDraft("", store), "");
+  saveLandingDraft("/a", "current", store);
+  assert.equal(loadLandingDraft("/a", store), "current");
+  clearLandingDraft("/a", store);
+  assert.equal(loadLandingDraft("/a", store), "");
+  assert.equal(store.getItem(LANDING_GOAL_STORAGE_KEY), raw);
 });
 
-test("quota-limited migration still allows shortening, clearing, claiming and restoring drafts", () => {
-  const a = "a".repeat(1800), b = "b".repeat(1600);
-  const legacy = JSON.stringify({ "/a": a, "/b": b });
-  for (const limit of [LANDING_GOAL_STORAGE_KEY.length + legacy.length, 5000, 5500]) {
-    const store = new MemoryStorage();
-    const write = store.setItem.bind(store);
-    store.setItem = (key, value) => {
-      let size = key.length + value.length;
-      for (let i = 0; i < store.length; i++) {
-        const other = store.key(i)!;
-        if (other !== key) size += other.length + store.getItem(other)!.length;
-      }
-      if (size > limit) throw new DOMException("full", "QuotaExceededError");
-      write(key, value);
-    };
-    // The original fits but a second copy does not. At 5500 only /a can migrate.
-    const seed = () => {
-      store.clear();
-      store.setItem(LANDING_GOAL_STORAGE_KEY, legacy);
-    };
-    seed();
-    saveLandingDraft("/a", "short", store, a);
-    assert.equal(loadLandingDraft("/a", store), "short");
-    assert.equal(loadLandingDraft("/b", store), b);
-    seed();
-    clearLandingDraft("/b", store);
-    assert.equal(loadLandingDraft("/b", store), "");
-    assert.equal(loadLandingDraft("/a", store), a);
-    seed();
-    const restore = takeLandingDraft("/a", a, store);
-    assert.equal(loadLandingDraft("/a", store), "");
-    restore();
-    assert.equal(loadLandingDraft("/a", store), a);
-    assert.equal(loadLandingDraft("/b", store), b);
-    store.clear();
-    const inherited = a.slice(0, -32);
-    store.setItem(LANDING_GOAL_STORAGE_KEY, JSON.stringify({ __unbound__: inherited, "/b": b }));
-    saveLandingDraft("/a", "edited", store, inherited);
-    assert.equal(loadLandingDraft("/a", store), "edited");
-    assert.equal(loadLandingDraft("", store), "");
-  }
-});
-
-test("rollback fits a standalone multiline draft beside unmigrated projects at quota", () => {
+test("rollback fits a standalone multiline draft beside unrelated data at quota", () => {
   const store = new MemoryStorage();
   const legacy = JSON.stringify({ "/b": "B".repeat(450) });
   const text = "\n".repeat(100) + "end";
@@ -478,20 +430,6 @@ test("saving empty string clears draft", () => {
   assert.equal(store.getItem(LANDING_GOAL_STORAGE_KEY), null);
 });
 
-test("corrupt draft caches can be replaced and cleared without dropping valid workspace drafts", () => {
-  for (const raw of ["{broken", "null", "[]", '"old"', "42", '{"/other":"Keep me","/invalid":null}']) {
-    const store = new MemoryStorage();
-    store.setItem(LANDING_GOAL_STORAGE_KEY, raw);
-    saveLandingDraft("/current", "Recovered draft", store);
-    assert.equal(loadLandingDraft("/current", store), "Recovered draft", raw);
-    if (raw.includes("Keep me")) assert.equal(loadLandingDraft("/other", store), "Keep me");
-    clearLandingDraft("/current", store);
-    assert.equal(loadLandingDraft("/current", store), "");
-    if (raw.includes("Keep me")) assert.equal(loadLandingDraft("/other", store), "Keep me");
-    else assert.equal(store.getItem(LANDING_GOAL_STORAGE_KEY), null);
-  }
-});
-
 test("clearing drafts leaves retired storage untouched", () => {
   const store = new MemoryStorage();
   store.setItem(LANDING_GOAL_STORAGE_KEY, "null");
@@ -508,7 +446,7 @@ for (const operation of ["save", "clear"] as const) {
     const getItem = store.getItem.bind(store);
     const before = [getItem(LANDING_GOAL_STORAGE_KEY), getItem(LEGACY_LANDING_GOAL_STORAGE_KEY)];
     store.getItem = key => {
-      if (key === LANDING_GOAL_STORAGE_KEY) throw new Error("Storage temporarily unreadable");
+      if (key === `${LANDING_GOAL_STORAGE_KEY}:/current`) throw new Error("Storage temporarily unreadable");
       return getItem(key);
     };
     if (operation === "save") saveLandingDraft("/current", "New draft", store);

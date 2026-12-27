@@ -2,6 +2,21 @@
 use super::*;
 use crate::model::RunPhase;
 
+// Keep validation separate from the transaction. A failed SQLite write
+// is not a bad graph, even when both diagnostics are plain text.
+pub(crate) enum CreationError {
+    Invalid(String),
+    Commit(String),
+}
+
+impl From<String> for CreationError {
+    fn from(message: String) -> Self { Self::Invalid(message) }
+}
+
+impl From<&str> for CreationError {
+    fn from(message: &str) -> Self { Self::Invalid(message.into()) }
+}
+
 enum Creation<'a> {
     Planned,
     ManualGraph(Option<&'a crate::store::CommandReceipt>),
@@ -36,7 +51,9 @@ impl Runtime {
             planning_id,
             planning,
             Creation::Planned,
-        )
+        ).map_err(|error| match error {
+            CreationError::Invalid(message) | CreationError::Commit(message) => message,
+        })
     }
 
     pub(crate) fn create_manual_graph(
@@ -45,7 +62,7 @@ impl Runtime {
         graph: Graph,
         config: Config,
         receipt: Option<&crate::store::CommandReceipt>,
-    ) -> Result<(), String> {
+    ) -> Result<(), CreationError> {
         self.create_run(
             goal,
             graph,
@@ -59,12 +76,12 @@ impl Runtime {
     fn create_run(
         &mut self,
         goal: String,
-        graph: Graph,
+        mut graph: Graph,
         config: Config,
         planning_id: Option<String>,
         planning: Option<crate::model::PlanningSummary>,
         creation: Creation<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<(), CreationError> {
         if self.active() {
             return Err("Pause and wait for the current executions to finish first".into());
         }
@@ -72,15 +89,15 @@ impl Runtime {
         let completing_planning = self.state.phase == RunPhase::Planning
             && planning_id.is_some()
             && self.state.planning_id == planning_id;
-        config.feedback_enabled = if completing_planning {
-            self.state
-                .config
-                .as_ref()
-                .map(|frozen| frozen.feedback_enabled)
-                .unwrap_or(config.feedback_enabled)
+        if completing_planning {
+            if let Some(frozen) = &self.state.config {
+                config.feedback_enabled = frozen.feedback_enabled;
+                config.isolated_workspaces_enabled = frozen.isolated_workspaces_enabled;
+            }
         } else {
-            self.feedback_enabled(config.feedback_enabled)?
-        };
+            self.apply_graph_settings(&mut config)?;
+        }
+        graph.normalize_workspaces(config.isolated_workspaces_enabled);
         Self::validate_feedback_additions(&graph, None, config.feedback_enabled)?;
         crate::compiler::compile_for_creation(
             &graph,
@@ -144,7 +161,7 @@ impl Runtime {
                 planning_id,
                 planning,
             },
-            // Enable batch policy; no workspace is allocated before dispatch.
+            // Nothing is allocated until the first private dispatch.
             EventKind::WorkspaceIsolationSelected { isolated: false },
         ];
         if automatic {
@@ -167,8 +184,9 @@ impl Runtime {
             crate::store::CommitOptions {
                 receipt,
                 select_run: true,
+                ..Default::default()
             },
-        )
+        ).map_err(CreationError::Commit)
     }
 
     pub fn set_route(&mut self, plan_type: &str) -> Result<(), String> {

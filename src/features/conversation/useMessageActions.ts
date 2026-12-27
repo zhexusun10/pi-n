@@ -2,7 +2,7 @@ import { useConversationEdits } from "../../hooks/useConversationEdits";
 import type { usePlannerLifecycle } from "../../hooks/usePlannerLifecycle";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { t, localizeError } from "../../i18n";
-import { canDispatchFrom, permissionSource, type PermissionSource } from "../../lib/runCapabilities";
+import { canDispatchFrom, captureDecision, currentObservation, sameVisit, type Decision } from "../../lib/runCapabilities";
 import { selectedMergerNode } from "../../lib/graphNodeIdentity";
 import { plannerSteerOwner, requestKey } from "../../lib/steerDelivery";
 import { submissionId, type ComposerSubmission } from "./application/submission";
@@ -10,6 +10,7 @@ import { deliverExecutionInput, executionSubmission, needsReadBack } from "./app
 import { conversationCursor, executionDestination, type ComposerDestination } from "./domain/composerTarget";
 import type { QueueOwner, QueuedMessageSelection } from "../../services/composerDrafts";
 import { indexConversationBranch } from "../../services/conversationBranch";
+import { plannerInputView, resolvePlannerQueue } from "../../services/planningRecovery";
 import { plannerSteerReceipt } from "../../services/executionIndex";
 import { ApiRequestError, RunNotFoundError } from "../../services/apiErrors";
 import { dispatchTiming } from "../../services/turnTiming";
@@ -37,29 +38,45 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
   const { resumeAcceptedConversation, publishRunReceipt } = inputs.receipts;
   const { beginLocalWork, endLocalWork } = snapshots.indicators;
   const { noteRunMessage } = index;
-  const { goal, setGoal, routeType, selected, selectedMergerId, setSelectedMergerId, publishing, publicationFailed,
+  const { setGoal, routeType, selected, selectedMergerId, setSelectedMergerId, publishing, publicationFailed,
     isPlanning, backendPlanning, plannerRunning, active } = planner;
   const { sessionEntries, setSessionEntries, effectiveMessages, messagesByRunRef,
     revertPlannerSteer, handleCancelEditMessage } = session;
 
+  const visit = foregroundGeneration.current;
+  const observed = captureDecision(state, visit);
+  const livePlanner = () => isPlanning ? planner.stream.getSnapshot() : undefined;
+  const plannerView = (view: Snapshot) => plannerInputView(view, snapshots.latest(view.runId), livePlanner());
+  const queueView = plannerView(state);
+  const plannerSource = queueView && captureDecision(queueView, visit);
   // Recheck the conversation before dispatch, never reselect the attempt.
   // A live send can only reach its captured writer; a passive send must not
   // turn into a steer if a writer appeared while we were preparing it.
-  const ownsView = useStableCallback((destination: ComposerDestination, source: PermissionSource) => {
-    const view = snapshots.getView();
-    if (!canDispatchFrom(source, view) || runNavigation.pendingId !== null ||
+  const ownsView = useStableCallback((destination: ComposerDestination, source: Decision) => {
+    const visible = snapshots.getView();
+    const view = destination.kind === "planner" ? plannerView(visible) : visible;
+    if (!view || !sameVisit(source, view, foregroundGeneration.current) || !currentObservation(view, snapshots.latest(view.runId)) ||
+        runNavigation.pendingId !== null || snapshots.isDeleted(view.runId) ||
         destination.target.runId !== state.runId || view.runId !== state.runId) return false;
     if (destination.kind === "starting") return routeType === "serial";
     if (destination.kind === "planner" || destination.kind === "revision") {
-      return routeType !== "serial" && !selected && (destination.kind === "planner" || !plannerRunning);
+      if (routeType === "serial" || selected) return false;
+      return destination.kind === "planner"
+        ? resolvePlannerQueue(view, { stream: livePlanner() })?.planningId === destination.target.planningId
+        : !plannerRunning && !view.activityFacts?.plannerRunning && view.planType === "graph";
     }
     const { node } = destination.target;
     const merger = selectedMergerNode(state.graph, state.mergers, selected, selectedMergerId);
     if (destination.kind === "continue" || (destination.kind === "steer" && destination.role === "merger")) {
-      return routeType === "graph" && merger === node;
+      const latest = view.mergers?.filter(item => item.node === node).at(-1);
+      return routeType === "graph" && merger === node && latest?.id === destination.target.executionId &&
+        latest.status === (destination.kind === "continue" ? "failed" : "running");
     }
     if (merger || node !== (routeType === "serial" ? view.graph.nodes[0]?.id : selected)) return false;
-    return destination.kind === "steer" || view.nodes[node]?.status !== "running";
+    const latest = indexConversationBranch(view).byNode.get(node)?.executions.at(-1);
+    if (destination.kind === "intervene") return Object.hasOwn(view.nodes, node) &&
+      view.nodes[node].status !== "running" && latest?.id === destination.previousId;
+    return latest?.id === destination.target.executionId && latest.status === "running";
   });
 
   const handleSendMessage = (val: string, options?: ComposerSubmission): boolean | Promise<boolean> => {
@@ -75,12 +92,17 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
       const node = state.graph.nodes[0]?.id;
       const branch = indexConversationBranch(state);
       const direct = executionDestination(state, branch.index.stopped, "task", node, branch.byNode.get(node)?.executions.at(-1));
-      if (direct) options = submissionId(conversationCursor(state, direct));
+      if (direct) options = submissionId(conversationCursor(state, direct, visit));
     }
     const cursor = options?.cursor;
     const destination = cursor?.destination;
-    if (!destination || !options || cursor.runId !== destination.target.runId ||
-        !ownsView(destination, cursor.source)) return false;
+    if (!destination || !options || cursor.runId !== destination.target.runId) return false;
+    if (!ownsView(destination, cursor.source)) {
+      if (cursor.generation === foregroundGeneration.current && cursor.runId === snapshots.getView().runId) {
+        setError(t("操作资格已过期，请刷新后重试。"));
+      }
+      return false;
+    }
     const { kind, target } = destination;
     const { runId } = target;
     if (kind === "starting") {
@@ -96,17 +118,8 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
       return false;
     }
     if (kind === "revision") {
-      // A persisted compile/Planner Run is still the same conversation even when
-      // its graph is empty, undecided, or its previous planning turn failed (for
-      // example a conversational answer that created no nodes).
-      const isGraphConversation = state.planType !== "serial" && state.planning?.planType !== "serial" && (
-        routeType === "graph" || state.planType === "graph" || state.graph.nodes.length > 0 || !!state.planningId || !!state.planning?.planningId
-      );
-      if (isGraphConversation && runId) return startPlanGoal({ goal: text, options, target: { kind: "revision", runId } }).accepted;
-      const baseGoal = state.originalGoal || goal;
-      const fallbackMode = routeType === "graph" || state.planType === "graph" ? "graph" : planner.planMode;
-      return startPlanGoal({ goal: baseGoal && text ? t("{0}\n\n补充规划要求：\n{1}", baseGoal, text) : text, options,
-        target: { kind: "new", mode: fallbackMode } }).accepted;
+      // A stale revision is never an opening.
+      return startPlanGoal({ goal: text, options, source: cursor.source, target: { kind: "revision", runId } }).accepted;
     }
     const generation = foregroundGeneration.current;
     const isCurrent = () => generation === foregroundGeneration.current;
@@ -195,8 +208,9 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
           if (accepted && accepted.execution_id !== latest?.id) return true;
         }
         const resume = kind === "continue" || (accepted && !(accepted.type === "node_messaged" && accepted.queued));
-        const snapshot = resume ? await resumeAcceptedConversation(receipt, generation, cursor) : receipt;
-        if (kind === "continue" && isCurrent() && ownsView(destination, cursor.source)) {
+        const snapshot = resume && cursor.resume && cursor.recoverySequence
+          ? await resumeAcceptedConversation(receipt, generation, { runId, recoverySequence: cursor.recoverySequence }, cursor.resume) : receipt;
+        if (kind === "continue" && isCurrent() && selectedMergerId === target.executionId) {
           const next = snapshot.mergers?.filter(item => item.node === node).at(-1);
           if (next && next.id !== target.executionId && (!accepted || next.id === accepted.execution_id)) {
             setSelectedMergerId(next.id);
@@ -222,6 +236,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
       let snapshot: Snapshot | undefined;
       let failure: unknown;
       try {
+        if (!isCurrent() || !ownsView(destination, cursor.source)) { reject(); return false; }
         snapshot = await conversation.control(interrupt ? "interrupt_steer_planner" : "steer_planner",
           { ...target, ...fields });
         if (snapshot.runId !== runId) throw new Error(t("执行记录与请求不匹配"));
@@ -260,9 +275,12 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
 
   const { handleEditMessageSubmit, handleSwitchMessageVersion, retryPlannerReplacement } = useConversationEdits({
     conversation, state, routeType, setSelectedMergerId, sessionEntries, effectiveMessages,
-    ownsEdit: session => {
+    ownsEdit: (session, cursor) => {
       const view = snapshots.getView();
-      if (runNavigation.pendingId !== null || view.runId !== session.runId || permissionSource(view) === "revoked") return false;
+      if (runNavigation.pendingId !== null || view.runId !== session.runId || snapshots.isDeleted(session.runId)) return false;
+      if (!view.runId) return session.target.kind === "fresh";
+      if (!sameVisit(cursor.source, view, foregroundGeneration.current) || !currentObservation(view, snapshots.latest(view.runId))) return false;
+      if (session.target.kind === "planner" && !view.capabilities?.editPlanner.allowed) return false;
       if (session.routeType !== "graph") return true;
       const merger = selectedMergerNode(state.graph, state.mergers, selected, selectedMergerId);
       if (session.target.kind === "merger") return merger === session.target.node;
@@ -276,8 +294,12 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
   });
 
   const withdrawMessages = async (owner: QueueOwner, requestId: string, queued?: QueuedMessageSelection) => {
-    const view = snapshots.getView();
-    if (owner.runId !== state.runId || owner.runId !== view.runId || !canDispatchFrom(permissionSource(state), view)) {
+    const visible = snapshots.getView();
+    const view = owner.planningId ? plannerView(visible) : visible;
+    if (!view || runNavigation.pendingId !== null || snapshots.isDeleted(owner.runId) || owner.runId !== state.runId ||
+        !currentObservation(view, snapshots.latest(view.runId)) ||
+        !canDispatchFrom(owner.planningId ? plannerSource : observed, view, foregroundGeneration.current) ||
+        (owner.planningId && owner.planningId !== resolvePlannerQueue(view, { stream: livePlanner() })?.planningId)) {
       throw new Error(t("执行记录与请求不匹配"));
     }
     const generation = foregroundGeneration.current;
@@ -287,8 +309,8 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
   };
 
   return {
-    withdrawMessages: useStableCallback(withdrawMessages),
+    withdrawMessages,
     send: useStableCallback(handleSendMessage), edit: handleEditMessageSubmit,
-    switchVersion: useStableCallback(handleSwitchMessageVersion), retryPlannerReplacement,
+    switchVersion: handleSwitchMessageVersion, retryPlannerReplacement,
   };
 }

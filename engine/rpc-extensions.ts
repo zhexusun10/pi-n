@@ -27,10 +27,11 @@ export const composerCommandsExtension: InlineExtension = {
       if (!header || header.id === reconciled) return;
       const { piNRunId: run, piNInheritedEntries } = header as typeof header & { piNRunId?: string; piNInheritedEntries?: number };
       if (!run || (process.env.PI_N_ACTIVE_RUN_ID && run !== process.env.PI_N_ACTIVE_RUN_ID)) return;
-      // Older forks have no trustworthy boundary. Never attribute the parent's
-      // refreshes to them. Live entries still go through entry_appended.
+      // A copied prefix is history, not a new charge. Never guess its size.
       const start = header.parentSession ? piNInheritedEntries : 0;
-      if (start === undefined || !Number.isSafeInteger(start) || start < 0) return;
+      if (start === undefined || !Number.isSafeInteger(start) || start < 0) {
+        throw new Error('Invalid Pi session inheritance boundary');
+      }
       reconciled = header.id;
       const entries: unknown[] = [];
       const flush = () => {

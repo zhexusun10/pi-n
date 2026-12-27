@@ -1,5 +1,3 @@
-//! Root-qualified managed byte evidence. Legacy Version tuples stay unchanged;
-//! rooted manifests never alias same-named paths in different physical roots.
 use super::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

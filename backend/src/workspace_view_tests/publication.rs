@@ -1,34 +1,47 @@
 use super::*;
 
 #[test]
-fn compile_audit_legacy_checkout_uses_only_verified_source_evidence() {
-    for detached in [true, false] {
-        let temp = tempfile::tempdir().unwrap();
-        let repo = if detached {
-            let repo = source(&temp);
-            workspace::git(&repo, &["checkout", "-q", "--detach"]).unwrap();
-            repo
-        } else {
-            let repo = temp.path().join("unborn");
-            fs::create_dir(&repo).unwrap();
-            workspace::git(&repo, &["init", "-q"]).unwrap();
-            fs::write(repo.join("before"), "uncommitted").unwrap();
-            repo
-        };
-        let expected = if detached {
-            workspace::git(&repo, &["rev-parse", "HEAD"]).unwrap()
-        } else {
-            workspace::git(&repo, &["symbolic-ref", "HEAD"]).unwrap()
-        };
-        let head = workspace::snapshot_repository(&repo).unwrap();
-        let read = || workspace::legacy_source_branch(&repo, &head);
-        assert_eq!(read().unwrap().as_deref(), Some(expected.as_str()));
-        let archived = record::record_path(&repo, &head).unwrap().join("git/HEAD");
-        fs::write(&archived, "ref: refs/heads/substitute\n").unwrap();
-        assert!(read().is_err());
-        fs::remove_file(archived).unwrap();
-        assert!(read().is_err());
+fn publication_rejects_unbound_git_without_inference_from_the_archived_view() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = source(&temp);
+    workspace::snapshot_repository(&repo).unwrap();
+    let binding = workspace::SourceBinding::Plain;
+    assert!(binding.resolve(&repo).unwrap_err().contains("Unsupported source binding"));
+}
+
+#[test]
+fn recorded_links_reject_incompatible_evidence_and_preserve_the_record() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = source(&temp);
+    let head = workspace::snapshot_repository(&repo).unwrap();
+    let record = record_path(&repo, &head).unwrap();
+    let path = record.join("view.json");
+    let checksum = fs::read(record.join("checksum")).unwrap();
+    let mut view: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    // Omitting null or false metadata would otherwise decode to the same
+    // normalized checksum as an explicitly recorded value.
+    for (parent, field) in [
+        ("/root_extra", "efs"), ("/root_extra", "owner"),
+        ("", "git_entries"), ("", "git_file_metadata"), ("", "git_link_metadata"),
+    ] {
+        let mut incomplete = view.clone();
+        incomplete.pointer_mut(parent).unwrap().as_object_mut().unwrap().remove(field).unwrap();
+        let bytes = serde_json::to_vec(&incomplete).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let error = recorded_links(&repo, &head).unwrap_err();
+        assert!(error.contains("Unsupported project-view format") && error.contains(field), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read(record.join("checksum")).unwrap(), checksum);
     }
+    view["schema"] = serde_json::json!(VIEW_SCHEMA - 1);
+    let unsupported = serde_json::to_vec(&view).unwrap();
+    fs::write(&path, &unsupported).unwrap();
+    assert!(recorded_links(&repo, &head).unwrap_err().contains("Unsupported project-view schema"));
+    assert_eq!(fs::read(&path).unwrap(), unsupported);
+    assert_eq!(fs::read(record.join("checksum")).unwrap(), checksum);
+    fs::remove_file(&path).unwrap();
+    assert!(recorded_links(&repo, &head).is_err(), "partial records are not absent");
+    assert!(recorded_links(&repo, &"0".repeat(40)).unwrap().is_empty());
 }
 
 #[test]

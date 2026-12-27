@@ -41,30 +41,14 @@ fn rooted_project_native_mismatch_is_rejected_before_missing_w_descriptor_recons
         .unwrap();
     input["blob"] = serde_json::Value::String("0".repeat(40));
     let stale = env.launch(&serde_json::from_value(value).unwrap()).unwrap();
-    for schema in [1, 2] {
+    for schema in [0, 999] {
         let mut legacy = serde_json::to_value(&original).unwrap();
         let evidence = legacy["environment"]["runtimeEvidence"]
             .as_object_mut()
             .unwrap();
         evidence.insert("schema".into(), schema.into());
-        let external = evidence.remove("externalSelectors").unwrap();
-        if schema == 1 {
-            evidence.remove("selectors");
-        } else {
-            evidence.insert("selectors".into(), external);
-        }
-        let legacy = CompositeResult {
-            launch_ref: env
-                .launch(&serde_json::from_value(legacy).unwrap())
-                .unwrap(),
-            ..descriptor.result.clone()
-        };
-        env.preflight_project_runtime_evidence(
-            Path::new("missing source"),
-            "missing codeRef",
-            &legacy,
-        )
-        .unwrap();
+        let error = serde_json::from_value::<LaunchConfig>(legacy).unwrap_err();
+        assert!(error.to_string().contains("Unsupported native runtime evidence schema"));
     }
     fs::write(work.join("partial-code"), "keep W").unwrap();
     fs::create_dir_all(state.join(".agent-home")).unwrap();

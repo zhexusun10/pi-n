@@ -1,5 +1,5 @@
 import { t } from "../../i18n";
-import type { FileChangeSummary, FileDiffRequest, FileDiffResult, LocalFileChanges, LocalFileRequest, OpenWorkspaceFileRequest } from "../../types";
+import type { FileChangeSummary, FileDiffRequest, LocalFileRequest, OpenWorkspaceFileRequest } from "../../types";
 import { metadata } from "./metadata";
 
 function invalidSummary(summary: FileChangeSummary) {
@@ -20,34 +20,26 @@ function invalidSummary(summary: FileChangeSummary) {
 
 export const fileApi = {
   getLocalFileChanges: async (repository: string, limit: number, signal?: AbortSignal) => {
-    const result = await metadata<LocalFileChanges | null>("get_local_file_changes", { repository, limit }, signal);
+    const result = await metadata("get_local_file_changes", { repository, limit }, signal);
     if (result !== null && (!result || result.repository !== repository ||
       (result.branch !== null && typeof result.branch !== "string") ||
       invalidSummary(result.staged) || invalidSummary(result.unstaged) ||
-      (result.totalFiles !== undefined && (!Number.isSafeInteger(result.totalFiles) ||
-        result.totalFiles < Math.max(result.staged.totalFiles, result.unstaged.totalFiles) ||
-        result.totalFiles > result.staged.totalFiles + result.unstaged.totalFiles)))) {
+      !Number.isSafeInteger(result.totalFiles) ||
+      result.totalFiles < Math.max(result.staged.totalFiles, result.unstaged.totalFiles) ||
+      result.totalFiles > result.staged.totalFiles + result.unstaged.totalFiles)) {
       throw new Error("Invalid local file changes response");
     }
     return result;
   },
   getLocalFileDiff: (input: LocalFileRequest, signal?: AbortSignal) =>
-    metadata<FileDiffResult>("get_local_file_diff", { ...input }, signal),
+    metadata("get_local_file_diff", { ...input }, signal),
   getFileChanges: async (
     runId: string,
     execution?: string | string[],
     signal?: AbortSignal,
     pagination?: { offset?: number; limit?: number },
   ) => {
-    const result = await metadata<{
-      runId: string;
-      executionId: string | null;
-      executionIds: string[] | null;
-      offset?: number;
-      limit?: number;
-      orderVersion?: string;
-      summary: FileChangeSummary;
-    }>(
+    const result = await metadata(
       "get_file_changes", {
       runId,
       ...(Array.isArray(execution) ? { executionIds: execution } : execution ? { executionId: execution } : {}),
@@ -57,7 +49,11 @@ export const fileApi = {
     const expectedId = typeof execution === "string" && execution ? execution : null;
     if (!result || result.runId !== runId || result.executionId !== expectedId ||
       (!Array.isArray(execution) && result.executionIds !== null) ||
-      (result.orderVersion !== undefined && typeof result.orderVersion !== "string") || invalidSummary(result.summary)) {
+      typeof result.orderVersion !== "string" || !result.orderVersion ||
+      result.offset !== (pagination?.offset ?? 0) || !Number.isSafeInteger(result.limit) || result.limit < 1 ||
+      (pagination?.limit !== undefined && result.limit !== pagination.limit) ||
+      invalidSummary(result.summary) ||
+      result.summary.files.length !== Math.min(result.limit, Math.max(0, result.summary.totalFiles - result.offset))) {
       throw new Error("Invalid file changes response");
     }
     // Returned data must describe the requested execution scope.
@@ -68,9 +64,9 @@ export const fileApi = {
     return result;
   },
   getFileDiff: (input: FileDiffRequest, signal?: AbortSignal) =>
-    metadata<FileDiffResult>("get_file_diff", { ...input }, signal),
+    metadata("get_file_diff", { ...input }, signal),
   getWorkspaceFilePreview: (runId: string, path: string, executionId?: string, signal?: AbortSignal) =>
-    metadata<{ path: string; content: string | null }>("get_workspace_file_preview", { runId, path, executionId }, signal),
+    metadata("get_workspace_file_preview", { runId, path, executionId }, signal),
   openWorkspaceFile: (input: OpenWorkspaceFileRequest | LocalFileRequest) =>
-    metadata<{ path: string }>("repository" in input ? "open_local_file" : "open_workspace_file", { ...input }),
+    "repository" in input ? metadata("open_local_file", { ...input }) : metadata("open_workspace_file", { ...input }),
 };

@@ -2,6 +2,7 @@
 // Seatbelt and Git. Only model responses come from a deterministic local server.
 // Every repository, credential directory and backend is owned by this test.
 import assert from 'node:assert/strict';
+import { apiPost } from './fixtures/api-post.ts';
 import test from 'node:test';
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from 'node:fs/promises';
@@ -153,8 +154,7 @@ test('macOS browser drives /goal through Compile publication and a persistent Di
       backend.stderr.on('data', chunk => { diagnostics += chunk; });
       backend.on('error', error => { diagnostics += `${error}\n`; });
       api = async (command, body = {}) => {
-        const response = await fetch(`http://127.0.0.1:${port}/api/${command}`, { method: 'POST',
-          headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(15_000) });
+        const response = await apiPost(port, command, body, AbortSignal.timeout(15_000));
         const value = await response.json();
         assert.ok(response.ok && !value.error, `${command}: ${JSON.stringify(value)}`);
         return value.result;
@@ -172,7 +172,7 @@ test('macOS browser drives /goal through Compile publication and a persistent Di
       };
       const bootstrap = await until(async () => { try { return await api('bootstrap'); } catch { return false; } }, 'backend startup');
       const config = { ...bootstrap.config, repository: project, model: 'browser-local/native', thinkingLevel: 'off',
-        maxParallel: 2, autoApprove: false, postTaskReview: false };
+        maxParallel: 2, autoApprove: false, postTaskReview: false, isolatedWorkspacesEnabled: true };
       await api('save_config', { config });
       browser = await chromium.launch({ channel: process.env.PI_N_BROWSER_CHANNEL || 'chromium', headless: true });
       context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, locale: 'en-US', reducedMotion: 'reduce' });

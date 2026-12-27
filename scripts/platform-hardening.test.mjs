@@ -1,5 +1,6 @@
 // Production HTTP regressions, no model calls, isolated data and source folders.
 import assert from 'node:assert/strict';
+import { apiPost } from './fixtures/api-post.ts';
 import { test } from 'node:test';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -38,8 +39,7 @@ test('production HTTP confines static paths and refuses linked workspace cleanup
   backend.stderr.on('data', bytes => { diagnostics += bytes; });
   backend.on('error', error => { spawnError = error; });
   const api = async (command, body = {}, timeoutMs = 5000) => {
-    const response = await fetch(`http://127.0.0.1:${port}/api/${command}`, { method: 'POST',
-      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) });
+    const response = await apiPost(port, command, body, AbortSignal.timeout(timeoutMs));
     const payload = await response.json();
     if (!response.ok || payload.error) throw new Error(payload.error || String(response.status));
     return payload.result;

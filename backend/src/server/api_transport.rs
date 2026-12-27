@@ -18,8 +18,8 @@ use std::{
 };
 use uuid::Uuid;
 
-const RETENTION_MS: u64 = 15 * 60 * 1000;
-const MAX_RECEIPTS: usize = 4096;
+pub(super) const RETENTION_MS: u64 = 15 * 60 * 1000;
+pub(super) const MAX_RECEIPTS: usize = 4096;
 const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
 // Ambient hook leases belong to the process. HTTP epochs belong to a Run registry.
 static INSTANCE: OnceLock<String> = OnceLock::new();
@@ -73,27 +73,34 @@ enum ReceiptState {
 
 // Keep this fallback independent of the shared body budget and bounded by
 // MAX_RECEIPTS. Never retain a prompt, graph or arbitrary response fragment.
-fn compact_outcome(status: u16, body: &Value) -> OperationOutcome {
+pub(super) fn compact_outcome(
+    expected: Option<OperationProjection>,
+    status: u16,
+    body: &Value,
+) -> OperationOutcome {
+    use OperationProjection::*;
+    // A payload can prove the registered projection, never select a different
+    // one. In particular an extension can return arbitrary snapshot-like JSON.
     let result = &body["result"];
-    let wrapped = result["snapshot"].is_object();
-    let state = if wrapped { &result["snapshot"] } else { result };
-    let id = |value: &Value| value.as_str().filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_owned);
-    let run_id = id(&state["runId"]).or_else(|| id(&body["summary"]["runId"]));
-    let planning_id = id(&state["planningId"]).or_else(|| id(&state["planning"]["planningId"]))
-        .or_else(|| id(&body["planningId"]))
-        .or_else(|| id(&body["summary"]["planningId"]));
-    let projection = if status != 200 || !state["graph"].is_object() || !state["nodes"].is_object() {
-        None
-    } else if !wrapped && run_id.is_some() {
-        Some(OperationProjection::Snapshot)
-    } else if wrapped && result["config"].is_object() && result["dataPath"].is_string() {
-        // save_config intentionally omits the conversations catalog.
-        Some(OperationProjection::Bootstrap)
-    } else if wrapped && run_id.is_some() && result.as_object().is_some_and(|map| map.len() == 1) {
-        Some(OperationProjection::Planner)
-    } else {
-        None
+    let state = match expected {
+        Some(Snapshot) => result,
+        Some(Bootstrap | Planner) => &result["snapshot"],
+        None => &Value::Null,
     };
+    let id = |value: &Value| value.as_str().filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_owned);
+    let (run_id, planning_id) = if status >= 400 {
+        (id(&body["summary"]["runId"]), id(&body["planningId"]).or_else(|| id(&body["summary"]["planningId"])))
+    } else {
+        (id(&state["runId"]), id(&state["planningId"]).or_else(|| id(&state["planning"]["planningId"])))
+    };
+    let projection = expected.filter(|kind| {
+        status == 200 && state["graph"].is_object() && state["nodes"].is_object() && match kind {
+            Snapshot => run_id.is_some() && result.get("snapshot").is_none(),
+            Bootstrap => (run_id.is_some() || state["runId"] == "")
+                && result["config"].is_object() && result["dataPath"].is_string(),
+            Planner => run_id.is_some() && result.as_object().is_some_and(|map| map.len() == 1),
+        }
+    });
     let error_info = (status >= 400).then(|| ApiErrorInfo {
         code: serde_json::from_value(body["errorInfo"]["code"].clone()).unwrap_or(ErrorCode::InternalError),
         status: Some(status),
@@ -132,10 +139,15 @@ fn parse_token(token: &str) -> Option<(&str, u64)> {
     if token.len() > 96 { return None; }
     let mut parts = token.split(':');
     let epoch = parts.next()?;
-    Uuid::parse_str(epoch).ok()?;
-    let timestamp = parts.next()?.parse::<u64>().ok()?;
-    Uuid::parse_str(parts.next()?).ok()?;
-    if parts.next().is_some() {
+    let created = parts.next()?;
+    let timestamp = created.parse::<u64>().ok()?;
+    let nonce = parts.next()?;
+    // The exact wire spelling is the receipt key. Never allow a second
+    // spelling of the same timestamp or UUID to reserve a new operation.
+    if parts.next().is_some() || timestamp.to_string() != created
+        || Uuid::parse_str(epoch).ok()?.to_string() != epoch
+        || Uuid::parse_str(nonce).ok()?.to_string() != nonce
+    {
         return None;
     }
     Some((epoch, timestamp))
@@ -261,7 +273,7 @@ impl Receipts {
 
     #[cfg(test)]
     fn finish(&mut self, token: &str, status: u16, body: &Value, bytes: usize, now: u64) {
-        self.finish_with_outcome(token, compact_outcome(status, body), body, bytes, now);
+        self.finish_with_outcome(token, compact_outcome(None, status, body), body, bytes, now);
     }
 
     fn finish_with_outcome(&mut self, token: &str, outcome: OperationOutcome, body: &Value, bytes: usize, now: u64) {
@@ -498,7 +510,12 @@ mod tests {
         let snapshot = json!({"graph":{}, "nodes":{}, "runId":"target", "planningId":"turn"});
         let plan = json!({"result":{"snapshot":snapshot}});
         receipts.reserve("plan", &[1], 1, 1, "first").unwrap();
-        receipts.finish("plan", 200, &plan, 1024 * 1024 + 1, 2);
+        let finish = |receipts: &mut Receipts, token: &str, name: &str, body: &Value, bytes| {
+            let contract = command(name).contract(&json!({})).unwrap();
+            let outcome = compact_outcome(contract.compact_projection, 200, body);
+            receipts.finish_with_outcome(token, outcome, body, bytes, 2);
+        };
+        finish(&mut receipts, "plan", "plan_goal_stream", &plan, 1024 * 1024 + 1);
         let result = operation_status_at(&receipts, "plan", 3);
         assert_eq!(result["state"], "completed");
         assert!(result["response"].is_null());
@@ -510,11 +527,13 @@ mod tests {
         receipts.result_bytes = MAX_RESULT_BYTES;
         for (name, body, projection) in [
             ("control", json!({"result":snapshot}), json!("snapshot")),
-            ("settings", json!({"result":{"snapshot":snapshot,"dataPath":"/data","config":{}}}), json!("bootstrap")),
-            ("other", json!({"result":{"snapshot":snapshot,"messages":[]}}), Value::Null),
+            ("save_config", json!({"result":{"snapshot":snapshot,"dataPath":"/data","config":{}}}), json!("bootstrap")),
+            ("plan_goal_stream", json!({"result":{"snapshot":snapshot,"messages":[]}}), Value::Null),
+            ("reset_workspace", json!({"result":snapshot}), Value::Null),
+            ("terminal_kill", plan.clone(), Value::Null),
         ] {
             receipts.reserve(name, &[1], 2, 2, name).unwrap();
-            receipts.finish(name, 200, &body, 100, 2);
+            finish(&mut receipts, name, name, &body, 100);
             assert_eq!(operation_status_at(&receipts, name, 3)["outcome"]["projection"], projection);
         }
         receipts.reserve("fail", &[2], 3, 3, "error").unwrap();
@@ -628,6 +647,36 @@ mod tests {
         let token = format!("{}:{}:{}", owner.epoch(), now_ms(), Uuid::new_v4());
         (dir, owner, token)
     }
+    #[test]
+    fn identical_payloads_cannot_change_the_admitted_recovery_contract() {
+        let (root, owner, _) = fixture();
+        let run = Uuid::new_v4().to_string();
+        let planning = Uuid::new_v4().to_string();
+        let snapshot = json!({"runId":run, "planningId":planning, "graph":{}, "nodes":{}});
+        let planner = json!({"snapshot":snapshot});
+        let settings = json!({"snapshot":snapshot, "dataPath":"/data", "config":{}});
+        for (name, request, result, expected) in [
+            ("control", json!({}), &snapshot, json!("snapshot")),
+            ("plan_goal_stream", json!({}), &planner, json!("planner")),
+            ("save_config", json!({}), &settings, json!("bootstrap")),
+            ("control", json!({}), &planner, Value::Null),
+            ("save_config", json!({}), &planner, Value::Null),
+            ("plan_goal_stream", json!({}), &settings, Value::Null),
+            ("composer_command", json!({"operation":"send_queued"}), &planner, Value::Null),
+            ("extension_command", json!({"operation":"execute"}), &snapshot, Value::Null),
+        ] {
+            let token = format!("{}:{}:{}", owner.epoch(), now_ms(), Uuid::new_v4());
+            let Begin::New(guard) = owner.begin(&token, command(name), &request, 1421, "test") else {
+                panic!("failed to admit {name}")
+            };
+            guard.finish_with_size(200, &json!({"result":result}), MAX_RESULT_BYTES + 1);
+            let live = owner.status(&token);
+            assert_eq!(live["outcome"]["projection"], expected, "{name}");
+            let reopened = ReceiptOwner::new(root.path().to_owned()).status(&token);
+            assert_eq!(reopened, live, "{name}");
+        }
+    }
+
     #[test]
     fn response_budgets_and_purges_are_independent_between_owners() {
         let (_first, full, _) = fixture();

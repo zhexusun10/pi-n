@@ -4,18 +4,17 @@
 use super::*;
 use crate::path_safety::real_child_path;
 use crate::session_branch::{
-    self, LegacyPlannerSteers, OutputUserTurn, PlannerFrame, PlannerUser, UserBranch,
+    self, OutputUserTurn, PlannerFrame, PlannerUser, UserBranch,
 };
 use std::{collections::BTreeMap, path::Path};
 
 #[derive(Default)]
-struct Attempt<'a> {
+struct Attempt {
     start: Option<u64>,
-    goal: Option<&'a str>,
     review: bool,
 }
 
-fn attempts<'a>(state: &'a Snapshot, prior: &PlannerBranch) -> ApiResult<BTreeMap<&'a str, Attempt<'a>>> {
+fn attempts<'a>(state: &'a Snapshot, prior: &PlannerBranch) -> ApiResult<BTreeMap<&'a str, Attempt>> {
     let mut attempts = BTreeMap::new();
     for event in &state.events {
         let Some(id) = event.planner_id() else { continue };
@@ -33,10 +32,6 @@ fn attempts<'a>(state: &'a Snapshot, prior: &PlannerBranch) -> ApiResult<BTreeMa
                 return Err(ApiError::conflict("Planner attempt belongs to another Run"));
             }
             attempt.start = attempt.start.or(summary.created_at);
-            attempt.goal = attempt.goal.or(summary.goal.as_deref());
-        }
-        if let EventKind::Created { goal, .. } | EventKind::PlanningStarted { goal, .. } = &event.kind {
-            attempt.goal = attempt.goal.or(Some(goal));
         }
     }
     Ok(attempts)
@@ -46,7 +41,6 @@ fn frames(
     runtime: &Runtime,
     id: &str,
     prior: &PlannerBranch,
-    receipts: &LegacyPlannerSteers,
 ) -> ApiResult<Option<Vec<PlannerFrame>>> {
     if !is_valid_planning_id(id)
         || runtime.store.run_for_planning_id(id)?.is_some_and(|run| run != runtime.state.run_id)
@@ -55,8 +49,7 @@ fn frames(
     }
     let root = &runtime.root;
     let dir = root.join("planning").join(id);
-    // Some old Runs have no sidecars. Never use a redirected or foreign file
-    // as either a log or evidence that the log is missing.
+    // Missing logs are not proof; never follow a redirected or foreign attempt file.
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Owner {
@@ -78,7 +71,7 @@ fn frames(
     };
     let file = fs::File::open(log).map_err(ApiError::internal)?;
     let limit = prior.end_offset(id).unwrap_or(u64::MAX);
-    session_branch::planner_user_frames(BufReader::new(file.take(limit)), receipts)
+    session_branch::planner_user_frames(BufReader::new(file.take(limit)))
         .map(Some)
         .map_err(ApiError::conflict)
 }
@@ -86,21 +79,11 @@ fn frames(
 fn session(runtime: &Runtime, repository: &Path) -> ApiResult<Option<(PathBuf, String, PathBuf)>> {
     let state = &runtime.state;
     let root = &runtime.root;
-    let first = state
-        .events
-        .iter()
-        .find_map(Event::planner_id)
+    state.events.iter().find_map(Event::planner_id)
         .or(state.planning_id.as_deref())
         .filter(|id| is_valid_planning_id(id))
         .ok_or("No persisted Planner conversation")?;
-    let attempt = root.join("planning").join(first);
-    let workspace = real_child_path(root, &attempt.join("planner-workspace"), true)?
-        .map(fs::read_to_string)
-        .transpose()
-        .map_err(ApiError::internal)?
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repository.to_owned());
-    let (directory, session) = planner_session_for_workspace(root, repository, &workspace, state)?;
+    let (directory, session) = planner_session_for_workspace(root, repository, state)?;
     let Some((_, _, header)) = session else { return Ok(None) };
     let cwd = header["cwd"].as_str().ok_or("Missing Planner cwd")?;
     Ok(Some((directory, state.run_id.clone(), PathBuf::from(cwd))))
@@ -121,12 +104,11 @@ fn receipt<'a>(
     let mut offset = None;
     for event in &state.events {
         match &event.kind {
-            EventKind::PlannerSteerSubmitted { planning_id, request_id, receipt_in_metadata, .. }
+            EventKind::PlannerSteerSubmitted { planning_id, request_id, .. }
                 if request_id == id =>
             {
                 if owner.replace(planning_id.as_str()).is_some()
                     || !prior.input_active(event.sequence)
-                    || *receipt_in_metadata == user.legacy
                 {
                     return Err(ApiError::conflict("Invalid Planner submission"));
                 }
@@ -168,7 +150,6 @@ pub(super) fn prepare(
     let state = &runtime.state;
     let prior = state.planner_branch();
     let attempts = attempts(state, &prior)?;
-    let receipts = session_branch::legacy_planner_steers(state);
     let cut = |target| {
         prior
             .cut(&state.events, target)
@@ -188,7 +169,7 @@ pub(super) fn prepare(
             return Err(ApiError::conflict("No persisted Pi session for this Planner turn"));
         }
         for id in attempts.keys() {
-            if frames(runtime, id, &prior, &receipts)?.is_some_and(|rows| !rows.is_empty()) {
+            if frames(runtime, id, &prior)?.is_some_and(|rows| !rows.is_empty()) {
                 return Err(ApiError::conflict("Missing Planner Pi session"));
             }
         }
@@ -203,7 +184,7 @@ pub(super) fn prepare(
             {
                 return Err(ApiError::conflict("Planner cursor is outside the active Run"));
             }
-            let rows = frames(runtime, &plan, &prior, &receipts)?;
+            let rows = frames(runtime, &plan, &prior)?;
             if let Some(rows) = &rows {
                 target.bind_planner_frame(rows, offset, text).map_err(ApiError::conflict)?;
             }
@@ -212,7 +193,7 @@ pub(super) fn prepare(
     }
     let selecting_version = selected_version.is_some() && selector.is_none();
     let branch =
-        session_branch::prepare_planner_user_branch(&directory, &id, &cwd, text, selector, &receipts)?;
+        session_branch::prepare_planner_user_branch(&directory, &id, &cwd, text, selector)?;
     if !branch.active {
         if !selecting_version {
             return Err(ApiError::conflict("The selected Planner user is no longer active"));
@@ -239,7 +220,7 @@ pub(super) fn prepare(
         };
         return Ok((Some(branch), cut(target)?));
     }
-    let target = resolve(runtime, attempts, &prior, &receipts, &branch, source, text)?;
+    let target = resolve(runtime, attempts, &prior, &branch, source)?;
     let planner_cut = cut(target)?;
     Ok((Some(branch), planner_cut))
 }
@@ -254,16 +235,11 @@ struct Cursor {
 
 fn resolve<'a>(
     runtime: &Runtime,
-    attempts: BTreeMap<&'a str, Attempt<'_>>,
+    attempts: BTreeMap<&'a str, Attempt>,
     prior: &PlannerBranch,
-    receipts: &LegacyPlannerSteers,
     branch: &'a UserBranch,
     mut source: Option<Cursor>,
-    text: &str,
 ) -> ApiResult<PlannerEditTarget<'a>> {
-    fn clean(text: &str) -> &str {
-        crate::attachment_mentions::strip_leading_managed_mentions(text.trim())
-    }
     let state = &runtime.state;
     let user = branch.planner_user.as_ref().ok_or("Missing Pi user")?;
     let request = receipt(state, prior, user)?;
@@ -271,7 +247,6 @@ fn resolve<'a>(
     let latest =
         attempts.values().filter_map(|p| p.start).filter(|&start| at.is_some_and(|time| start <= time)).max();
     let mut found = None;
-    let mut missing = Vec::new();
     let cursor = source.as_ref().map(|s| s.offset);
     let consumed = request.and_then(|(_, offset)| offset);
     if matches!((cursor, consumed), (Some(a), Some(b)) if a != b) {
@@ -287,7 +262,7 @@ fn resolve<'a>(
         }
         let rows = match &mut source {
             Some(cursor) => cursor.rows.take(),
-            None => frames(runtime, plan, prior, receipts)?,
+            None => frames(runtime, plan, prior)?,
         };
         // An earlier active user inside this same attempt cannot disappear
         // merely because an opening frame is missing from its log.
@@ -299,13 +274,6 @@ fn resolve<'a>(
         let Some(rows) = rows else {
             if let Some(offset) = consumed {
                 found = Some((plan, Some(offset)));
-            } else if can_open
-                && source.is_none()
-                && request.is_none()
-                && prior.end_offset(plan).is_none()
-                && attempt.goal.is_some_and(|goal| clean(goal) == clean(text))
-            {
-                missing.push(plan);
             }
             continue;
         };
@@ -330,11 +298,9 @@ fn resolve<'a>(
             }
         }
     }
-    let (plan, offset) = match (found, missing.as_slice()) {
-        (Some(found), _) => found,
-        (None, [plan]) => (*plan, None),
-        _ => return Err(ApiError::conflict("Cannot align the selected Pi user with its Planner attempt")),
-    };
+    let (plan, offset) = found.ok_or_else(|| {
+        ApiError::conflict("Cannot align the selected Pi user with its Planner attempt")
+    })?;
     if let Some(at) = offset.or(cursor) {
         if state.events.iter().any(|event| {
             matches!(&event.kind,
@@ -361,8 +327,8 @@ fn resolve<'a>(
             // following that edit's marker, never for a later equal prompt.
             state.planner_edit_for_attempt(plan)
                 .filter(|(edit, _)| prior.input_active(edit.sequence)
-                    && edit.input.marker.as_ref().is_some_and(|(_, marker)|
-                        branch.follows_planner_marker(marker)))
+                    && edit.input.session_cut.as_ref().is_some_and(|cut|
+                        branch.follows_planner_marker(&cut.marker)))
                 .map_or(PlannerEditTarget::Attempt(plan), |(edit, _)| {
                     PlannerEditTarget::Replacement(edit.sequence)
                 })

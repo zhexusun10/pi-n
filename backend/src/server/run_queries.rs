@@ -242,11 +242,7 @@ pub(super) fn cold_snapshot(
         }
         return Ok(None);
     }
-    let snapshot = if metadata {
-        snapshot_metadata(&state).map_err(ApiError::internal)?
-    } else {
-        serde_json::to_value(&*state).map_err(ApiError::internal)?
-    };
+    let snapshot = snapshot_wire(&state, metadata).map_err(ApiError::internal)?;
     if polling || versioned {
         reply(version(revision), Some(snapshot))
     } else {

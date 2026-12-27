@@ -35,8 +35,6 @@ fn delta_index_staging() {
         fs::create_dir(&full).unwrap();
         fs::create_dir(&delta).unwrap();
 
-        // Warm both checkout databases. Legacy repair's helper is the retained
-        // full-index implementation, so both paths use identical Git options.
         stage_files(&source, &full, &result, &paths).unwrap();
         stage_entries(&source, &delta, &selected).unwrap();
         let mut full_time = Duration::ZERO;

@@ -4,6 +4,12 @@ import { defaultConfig, emptySnapshot, type PlanStreamEvent } from '../src/types
 import { planningFailureDisposition } from '../src/services/planningErrors.ts';
 import { plannerSteerReceipt } from '../src/services/executionIndex.ts';
 import { createRunControl, directStopTarget } from '../src/services/runControls.ts';
+import { currentDecision, decisionVersion, graphDraft, recoveryTarget } from '../engine/contracts/run-decision.ts';
+import { CAPABILITY_REASONS, FAILURE_KINDS, RUN_ACTION_KEYS } from '../engine/contracts/run-vocabulary.generated.ts';
+import { runCapabilities, runPermissions } from '../src/lib/runCapabilities.ts';
+import { plannerContinuation } from '../src/services/planningRecovery.ts';
+import { failedReviewSnapshot, wireExecution, wireSnapshot } from './fixtures/wire-snapshot.ts';
+import { runFixture } from './fixtures/run-snapshot.ts';
 import { runCapabilitiesFixture } from './fixtures/run-capabilities.ts';
 import { RUN_PHASES, isRunPhase } from '../src/lib/runPhases.generated.ts';
 import { conversationCursor } from '../src/features/conversation/domain/composerTarget.ts';
@@ -12,7 +18,7 @@ import { createRunPublication } from '../src/features/conversation/application/r
 import { createDirectApprovals } from '../src/features/planner/application/directApprovals.ts';
 import { RunSnapshotStore } from '../src/services/runSnapshotStore.ts';
 import { applySnapshotDelta, validateSnapshot } from '../src/services/snapshotDelta.ts';
-import { isReadRequest, jsonRequest, recoverOperationResponse, requestPolicy } from '../src/services/apiClient.ts';
+import { isReadRequest, sendApiJson as jsonRequest, recoverOperationResponse, requestPolicy } from '../src/services/apiClient.ts';
 import {
   ApiRequestError, CompletedWithoutResultError, hasUnknownOutcome, isTransientReadError,
   ReadTransportError, responseError, RunNotFoundError,
@@ -20,6 +26,7 @@ import {
 import { invalidateBackendBaseUrl, resetApiBaseForTest } from '../src/services/apiBase.ts';
 import { ambientApi } from '../src/services/backend/ambient.ts';
 import { conversationApi } from '../src/services/backend/conversation.ts';
+import { graphApi } from '../src/services/backend/graph.ts';
 import { historyApi } from '../src/services/backend/history.ts';
 import { imageApi } from '../src/services/backend/images.ts';
 import { plannerApi } from '../src/services/backend/planner.ts';
@@ -28,16 +35,500 @@ import { settingsApi } from '../src/services/backend/settings.ts';
 import { retentionApi } from '../src/services/backend/retention.ts';
 import { piExtensions } from '../src/services/piExtensions.ts';
 import { RequestTimeoutError } from '../src/services/requestTimeout.ts';
-import type { SnapshotDelta } from '../src/services/apiContract.generated.ts';
+import { API_MAJOR, API_CONTRACT_ID, BROWSER_API_MEDIA_TYPE, COMMAND_CONTRACTS, type SnapshotDelta } from '../src/services/apiContract.generated.ts';
+import type { ApiRequest, ApiResult, JsonCommand, JsonResult, MetadataCommand } from '../src/services/apiTypes';
+import type { ExtensionUIRequest } from '../src/services/composerCommands';
+import type { HistoryTrace, WireSnapshot } from '../src/types';
+
+// Compile-only probes: plain reads must not gain a write or a stream, and
+// the operation, not a caller-supplied type argument, selects the result.
+type Assert<T extends true> = T;
+type Equal<A, B> = [A, B] extends [B, A] ? true : false;
+export type ContractInvariants = [
+  Assert<Equal<Extract<MetadataCommand, 'control' | 'composer_command' | 'history' | 'snapshot'>, never>>,
+  Assert<Equal<Extract<JsonCommand, 'terminal_stream' | 'plan_goal_stream' | 'get_workspace_image'>, never>>,
+  Assert<Equal<ApiResult<'composer_command', { operation: 'poll' }>, ExtensionUIRequest[]>>,
+  Assert<Equal<ApiResult<'composer_command', { operation: 'respond' }>, null>>,
+  Assert<Equal<ApiResult<'history', { runId: string }>, WireSnapshot>>,
+  Assert<Equal<JsonResult<'history', { runId: string }>, HistoryTrace>>,
+  Assert<Equal<JsonResult<'history', { runId: string; detail: 'metadata' }>, WireSnapshot>>,
+  Assert<Equal<ApiResult<'control'>, WireSnapshot>>,
+  Assert<Equal<Extract<ApiRequest<'control'>, { action: 'approve' }>['draftSequence'], number>>,
+  Assert<Equal<Extract<ApiRequest<'control'>, { action: 'stop_merger' }>['executionId'], string>>,
+  Assert<Equal<{ action: 'pause'; runId: string; node: string } extends ApiRequest<'control'> ? true : false, false>>,
+  Assert<Equal<{ action: 'stop'; runId: string; node: string } extends ApiRequest<'control'> ? true : false, false>>,
+  Assert<Equal<Extract<ApiRequest<'composer_command'>, { operation: 'send_queued' }>['queuedMessageId'], string>>,
+  Assert<Equal<Extract<ApiRequest<'provider_auth'>, { operation: 'logout' }>['provider'], string>>,
+  Assert<Equal<Extract<ApiRequest<'provider_auth'>, { operation: 'unknown' }>, never>>,
+  Assert<Equal<{ runId: string } extends ApiRequest<'clear_history'> ? true : false, false>>,
+  Assert<Equal<{ runId: string; graph: never; config: never } extends ApiRequest<'save_graph'> ? true : false, false>>,
+];
 
 const response = (result: unknown, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify({ result }), { headers: { 'Content-Type': 'application/json', ...headers } });
 
+function observation() {
+  const base = wireSnapshot('owner', 12);
+  return { ...base, phase: 'completed' as const, executions: [wireExecution('answer')],
+    events: [{ type: 'finished', execution_id: 'answer', timestamp: 1, sequence: 7 },
+      { type: 'settled', timestamp: 2, sequence: 9 }],
+    turnOutcome: { status: 'completed' as const, sequence: 9,
+      notification: { sequence: 9, source: { kind: 'execution' as const, executionId: 'answer' } } } };
+}
+const unchanged: SnapshotDelta = { baseVersion: 'a', version: 'b', afterSequence: 9, events: [], removed: [], set: {} };
+
+test('v1 wire requires one complete decision even with an already trusted event prefix', () => {
+  const base = validateSnapshot(observation());
+  for (const key of ['capabilities', 'eventCursor', 'activityFacts', 'turnOutcome', 'canResume', 'canContinuePlanner',
+    'originalGoal', 'approved', 'paused', 'base', 'config', 'plan', 'feedbackCounts']) {
+    const partial = { ...base };
+    Reflect.deleteProperty(partial, key);
+    assert.throws(() => validateSnapshot(partial), key);
+    assert.throws(() => applySnapshotDelta(partial, 'a', 'b', unchanged), key);
+    assert.throws(() => applySnapshotDelta(base, 'a', 'b', { ...unchanged, removed: [key] }), key);
+  }
+  for (const eventCursor of [0, 9, 11, 13, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => validateSnapshot({ ...base, eventCursor }));
+    assert.throws(() => validateSnapshot({ ...base, capabilities: { ...base.capabilities, version: eventCursor } }));
+  }
+  const home = wireSnapshot('');
+  validateSnapshot(home);
+  assert.throws(() => validateSnapshot({ ...base, runId: 'foreign', capabilities: runCapabilitiesFixture('foreign', 12) }));
+  assert.throws(() => validateSnapshot(wireSnapshot('pending-local')), /Invalid Run/);
+  assert.throws(() => validateSnapshot({ ...base, events: base.events.map(row => ({ ...row, runId: 'foreign' })) }));
+  assert.throws(() => validateSnapshot({ ...home, capabilities: { ...home.capabilities, pause: { allowed: true } } }));
+  assert.throws(() => validateSnapshot({ ...home, runId: 'owner', capabilities: runCapabilitiesFixture('owner', 0) }));
+});
+
+test('v1 generated decisions agree in scripts, UI, full reads and hidden-only deltas', () => {
+  const base = validateSnapshot(failedReviewSnapshot());
+  assert.equal(plannerContinuation(base), base.planning);
+  const blocked = failedReviewSnapshot(true);
+  const { eventCursor, capabilities, canContinuePlanner } = blocked;
+  const change = { eventCursor, capabilities, canContinuePlanner };
+  const update = (fields: object) => applySnapshotDelta(base, 'a', 'b', {
+    ...unchanged, afterSequence: 4, set: { ...change, ...fields } as SnapshotDelta['set'],
+  });
+  const delta = update({});
+  assert.deepEqual(delta, validateSnapshot(blocked));
+  for (const view of [blocked, delta]) {
+    assert.equal(decisionVersion(view), 8);
+    assert.equal(runPermissions(view).continuePlanner.allowed, false);
+    assert.equal(plannerContinuation(view), undefined);
+    assert.deepEqual(view.turnOutcome, base.turnOutcome);
+  }
+  for (const key of RUN_ACTION_KEYS) {
+    for (const reason of CAPABILITY_REASONS) {
+      if (reason === 'no_run') continue;
+      const fields = { capabilities: { ...capabilities, [key]: { allowed: false, reason } } };
+      assert.equal(currentDecision(validateSnapshot({ ...blocked, ...fields })), true);
+      assert.equal(runCapabilities(update(fields))?.[key].reason, reason);
+    }
+  }
+  for (const failureKind of FAILURE_KINDS) {
+    const executions = [{ ...blocked.executions[0], failureKind }];
+    assert.deepEqual(update({ executions }), validateSnapshot({ ...blocked, executions }));
+  }
+  const executions = [{ ...blocked.executions[0], failureKind: 'future_failure' }];
+  assert.throws(() => validateSnapshot({ ...blocked, executions }));
+  assert.throws(() => update({ executions }));
+
+  const malformed = [
+    { capabilities: Object.create(capabilities) }, { capabilities: Object.assign([], capabilities) },
+    { capabilities: { ...capabilities, version: 7 } }, { capabilities: { ...capabilities, runId: 'foreign' } },
+    { capabilities: { ...capabilities, futureAction: { allowed: true } } },
+    ...[Object.create({ allowed: true }), Object.assign([], { allowed: true }), { allowed: true, reason: 'running' },
+      { allowed: false }, ...['future_reason', 'no_run', 'constructor', '__proto__', ['running']].map(reason => ({ allowed: false, reason }))]
+      .map(continuePlanner => ({ capabilities: { ...capabilities, continuePlanner } })),
+    { planning: { ...blocked.planning, runId: 'foreign' } },
+    { planning: { ...blocked.planning, planningId: 'superseded' } },
+    { activityFacts: Object.create(base.activityFacts) }, { activityFacts: Object.assign([], base.activityFacts) },
+    { turnOutcome: Object.create(base.turnOutcome) }, { turnOutcome: Object.assign([], base.turnOutcome) },
+    { turnOutcome: { status: 'future_status', sequence: 4 } }, { turnOutcome: { status: 'failed', sequence: 5 } },
+    { turnOutcome: { ...base.turnOutcome, oldSequence: 4 } },
+    { turnOutcome: { status: 'pending', notification: {} } }, { canContinuePlanner: 1 }, { paused: 'false' },
+  ];
+  for (const fields of malformed) {
+    const view = Object.assign({}, blocked, fields);
+    assert.equal(currentDecision(view), false);
+    assert.throws(() => recoveryTarget(view));
+    assert.equal(runCapabilities(view), undefined);
+    assert.throws(() => validateSnapshot(view));
+    assert.throws(() => update(fields));
+  }
+});
+
+test('v1 command evidence rejects foreign or fabricated visible rows and never promotes Home', () => {
+  const home = wireSnapshot('');
+  assert.equal(validateSnapshot(home), home);
+  assert.equal(currentDecision(home), false);
+  assert.equal(runCapabilities(home), undefined);
+  assert.throws(() => decisionVersion(home));
+  assert.throws(() => applySnapshotDelta(home, 'a', 'b', { ...unchanged, afterSequence: 0 }));
+  for (const fields of [
+    { capabilities: { ...home.capabilities, resume: { allowed: false, reason: 'paused' } } },
+    { capabilities: { ...home.capabilities, active: true } }, { phase: 'draft' }, { canContinuePlanner: true },
+    { approvalSequence: 1 }, { originalGoal: 'not empty' },
+    { deliveryFacts: { queueOwners: ['other'], withdrawnSequences: [] } },
+    { activityFacts: { ...home.activityFacts, plannerRunning: true } },
+  ]) assert.throws(() => validateSnapshot({ ...home, ...fields }));
+  const valid = graphCommandView();
+  const row = valid.events[0];
+  for (const first of [Object.create(row), Object.assign([], row), { ...row, type: 'output' },
+    { ...row, runId: 'foreign' }, { ...row, planning: { runId: 'foreign' } }]) {
+    const view = { ...valid, events: [first, ...valid.events.slice(1)] };
+    assert.throws(() => graphDraft(view));
+    assert.equal(runCapabilities(view), undefined);
+    assert.throws(() => validateSnapshot(view));
+  }
+});
+
+test('v1 Run profiles and graph fields reject malformed full and incremental observations', () => {
+  const base = validateSnapshot(observation());
+  const node = { status: 'completed', canResume: false, revision: 1, head: null, instruction: '', error: null };
+  for (const fields of [
+    { title: {} }, { feedbackCounts: { task: false } }, { isolatedWorkspaces: 'no' },
+    { modelConfig: { model: [], thinkingLevel: 'low' } },
+    { config: { ...defaultConfig, roleModels: { planner: { model: 3 } } } },
+    { config: { ...defaultConfig, feedbackEnabled: 'false' } },
+    { config: { ...defaultConfig, isolatedWorkspacesEnabled: 1 } },
+    { nodes: { task: { ...node, modelConfig: { model: {} } } } },
+    { plan: { executionBatches: [null], terminals: [], rootNodes: [], warnings: [] } },
+  ]) {
+    assert.throws(() => validateSnapshot({ ...base, ...fields }), JSON.stringify(fields));
+    const set = JSON.parse(JSON.stringify({ ...fields, eventCursor: 13, capabilities: runCapabilitiesFixture('owner', 13) }));
+    assert.throws(() => applySnapshotDelta(base, 'a', 'b', { ...unchanged, set }), JSON.stringify(fields));
+  }
+});
+
+test('same-cursor full reads and deltas cannot replace the edited prompt or conversation model', () => {
+  const base = validateSnapshot(observation());
+  for (const fields of [{ originalGoal: 'another prompt' },
+    { modelConfig: { model: 'test/other', thinkingLevel: 'low' } }]) {
+    const store = new RunSnapshotStore(base);
+    assert.equal(store.commit({ ...base, ...fields } as typeof base), false, JSON.stringify(fields));
+    assert.equal(store.latest(base.runId), base);
+    assert.throws(() => applySnapshotDelta(base, 'a', 'b', { ...unchanged, set: JSON.parse(JSON.stringify(fields)) }));
+  }
+});
+
+test('bootstrap resets only incompatible settings, without defaulting Run history', async t => {
+  const snapshot = observation();
+  const roleModels = { planner: { model: 'test/p', thinkingLevel: 'unknown' }, nodeAgent: { model: {}, thinkingLevel: 'high' } };
+  let config: unknown = { ...defaultConfig, autoApprove: false, maxParallel: '9', feedbackEnabled: 'false',
+    isolatedWorkspacesEnabled: true, postTaskReview: false, roleModels, model: 'invalid', retired: true };
+  t.mock.method(globalThis, 'fetch', async () => response({ config, conversations: [], snapshot }));
+  assert.deepEqual((await settingsApi.bootstrap()).config, { ...defaultConfig, autoApprove: false,
+    isolatedWorkspacesEnabled: true, postTaskReview: false, roleModels: {
+      planner: { model: 'test/p' }, nodeAgent: { model: '', thinkingLevel: 'high' },
+    } });
+  config = [];
+  const result = await settingsApi.bootstrap();
+  assert.deepEqual(result.config, defaultConfig);
+  assert.deepEqual(result.snapshot, snapshot);
+});
+
+test('v1 snapshots require one-based node and execution revisions and reject retired retry flags', () => {
+  const base = observation();
+  const node = { status: 'completed', canResume: false, revision: 1, head: null, instruction: '', error: null };
+  validateSnapshot({ ...base, nodes: { task: node } });
+  for (const invalid of [{ revision: 0 }, { modelRetry: true }]) {
+    assert.throws(() => validateSnapshot({ ...base, nodes: { task: { ...node, ...invalid } } }), /Invalid snapshot node/);
+  }
+  assert.throws(() => validateSnapshot({ ...base, executions: [{ ...base.executions[0], revision: 0 }] }), /Invalid execution row/);
+});
+
+test('v1 wire checks visible approval, terminal and reply evidence on the same Run', () => {
+  const base = observation();
+  const { notification } = base.turnOutcome;
+  for (const turnOutcome of [
+    { status: 'pending', notification }, { status: 'completed' }, { status: 'failed', sequence: 9, notification },
+    { status: 'completed', sequence: 8 }, { status: 'stopped', sequence: 12 },
+    { status: 'awaiting_approval', sequence: 9, notification },
+    { ...base.turnOutcome, notification: { ...notification, sequence: 7 } },
+    ...[null, {}, { kind: 'execution', executionId: 'other' }, { ...notification.source, planningId: 'wrong' },
+      { kind: 'planning', planningId: 'absent' }].map(source => ({ ...base.turnOutcome, notification: { sequence: 9, source } })),
+  ]) assert.throws(() => validateSnapshot({ ...base, turnOutcome }));
+  assert.throws(() => validateSnapshot({ ...base, supersededExecutionIds: ['answer'] }));
+  assert.throws(() => validateSnapshot({ ...base, planning: { planningId: 'turn', runId: 'other' } }));
+  assert.throws(() => validateSnapshot({ ...base, planningId: 'A', planning: { planningId: 'B' } }));
+  validateSnapshot({ ...base, turnOutcome: { ...base.turnOutcome, notification: { sequence: 9 } } });
+  validateSnapshot({ ...base, executions: [], mergers: base.executions, events: [
+    { ...base.events[0], type: 'merger_finished' }, base.events[1]] });
+  const planning = { runId: base.runId, planningId: 'plan', status: 'success', roles: {}, totalPlanningDuration: 0, modelDuration: 0 };
+  const draft = { ...wireSnapshot(base.runId, 12), planning, approvalSequence: 4, phase: 'awaiting_approval',
+    events: [{ type: 'created', sequence: 4, timestamp: 1, planning }],
+    config: { ...defaultConfig, autoApprove: false },
+    capabilities: { ...base.capabilities, reject: { allowed: true } },
+    turnOutcome: { status: 'awaiting_approval', sequence: 4,
+      notification: { sequence: 4, source: { kind: 'planning', planningId: 'plan' } } } };
+  validateSnapshot(draft);
+  for (const approvalSequence of [0, undefined, 3, 9, 12, 13]) assert.throws(() => validateSnapshot({ ...draft, approvalSequence }));
+});
+
+test('v1 wire advances hidden events atomically and never backfills or upgrades a revoked base', () => {
+  const base = validateSnapshot(observation());
+  const advance = { eventCursor: 15, capabilities: runCapabilitiesFixture(base.runId, 15) };
+  const next = applySnapshotDelta(base, 'a', 'b', { ...unchanged, set: advance });
+  assert.deepEqual(next, validateSnapshot({ ...observation(), ...advance }));
+  assert.equal(next.events, base.events);
+  assert.equal(next.turnOutcome, base.turnOutcome);
+  const suffix = [{ sequence: 13, timestamp: 3, type: 'conversation_renamed' }];
+  assert.deepEqual(applySnapshotDelta(base, 'a', 'b', { ...unchanged, set: advance, events: suffix }),
+    validateSnapshot({ ...observation(), ...advance, events: [...base.events, ...suffix] }));
+  for (const sequence of [10, 12, 16]) assert.throws(() => applySnapshotDelta(base, 'a', 'b',
+    { ...unchanged, set: advance, events: [{ ...suffix[0], sequence }] }));
+  for (const set of [{ capabilities: { ...base.capabilities, resume: { allowed: true } } },
+    { canResume: true }, { turnOutcome: { status: 'pending' } }, { eventCursor: 15 }]) {
+    assert.throws(() => applySnapshotDelta(base, 'a', 'b', { ...unchanged, set }));
+  }
+  const preview = { ...base };
+  Reflect.deleteProperty(preview, 'capabilities');
+  assert.throws(() => applySnapshotDelta(preview, 'a', 'b', { ...unchanged, set: advance }));
+});
+
+test('v1 wire rejects late full polls and falls back once on a backfilled delta', async t => {
+  const base = validateSnapshot(observation());
+  const calls: unknown[] = [];
+  const replies = [
+    { snapshot: null, activity: [], version: 'b', delta: { ...unchanged, events: [{ sequence: 11, type: 'late', timestamp: 3 }] } },
+    { snapshot: base, version: 'c', activity: [] },
+    { snapshot: wireSnapshot(base.runId, 11), version: 'd', activity: [] },
+  ];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    calls.push(JSON.parse(String(init.body)).version);
+    return response(replies.shift());
+  });
+  assert.deepEqual((await runQueries.snapshotIfChanged('a', undefined, base.runId, base)).snapshot, base);
+  await assert.rejects(runQueries.snapshotIfChanged('c', undefined, base.runId, base));
+  assert.deepEqual(calls, ['a', null, 'c']);
+});
+
+test('v1 wire binds history, Planner queries and acknowledged writes to their target without redispatch', async t => {
+  await identifyBackend();
+  const calls: string[] = [];
+  let reply: unknown = wireSnapshot('other');
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    calls.push(url.split('/').at(-1)!);
+    return response(reply);
+  });
+  await assert.rejects(historyApi.history('owner'));
+  await assert.rejects(runQueries.getPlanningSnapshot('turn', '/repo'));
+  for (reply of [wireSnapshot('other'), wireSnapshot(''), { runId: 'owner' }, { snapshot: null },
+    { ...observation(), turnOutcome: undefined }]) {
+    await assert.rejects(conversationApi.control('pause', { runId: 'owner' }),
+      error => error instanceof CompletedWithoutResultError && !hasUnknownOutcome(error));
+  }
+  assert.deepEqual(calls, ['history', 'get_planning_snapshot', ...Array(5).fill('control')]);
+});
+
+test('v1 wire cannot revalidate a full receipt against an older Run observation', async t => {
+  await identifyBackend();
+  const calls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    calls.push(url.split('/').at(-1)!);
+    return url.endsWith('/snapshot') ? response(wireSnapshot('owner', 10)) :
+      response(observation(), { 'x-pi-n-replayed': '1' });
+  });
+  await assert.rejects(conversationApi.control('pause', { runId: 'owner' }), CompletedWithoutResultError);
+  assert.deepEqual(calls, ['control', 'snapshot']);
+});
+
+test('a malformed Settings target or receipt cannot become an acknowledged defaults save', async t => {
+  await identifyBackend();
+  const calls: string[] = [];
+  let config: unknown;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    calls.push(url.split('/').at(-1)!);
+    return response({ snapshot: null, config });
+  });
+  const receipts = [undefined, null, [], {}, { ...defaultConfig, autoApprove: 'false' }];
+  for (config of receipts) {
+    await assert.rejects(settingsApi.saveConfig(defaultConfig), CompletedWithoutResultError);
+  }
+  for (const id of ['', 'pending-local', ' ']) {
+    await assert.rejects(settingsApi.saveConfig(defaultConfig, id), /Invalid settings target/);
+  }
+  assert.deepEqual(calls, receipts.map(() => 'save_config'));
+});
+
+test('v1 wire invalid drafts do not become new graphs or even start a handshake', async t => {
+  const fetch = t.mock.method(globalThis, 'fetch', () => assert.fail('unexpected dispatch'));
+  for (const draft of [{ runId: '', draftSequence: 9 }, { runId: 'run', draftSequence: 0 },
+    { runId: 'pending-local', draftSequence: 1 },
+    { runId: 'run', draftSequence: 1.5 }, { runId: 'run', draftSequence: Number.MAX_SAFE_INTEGER + 1 }]) {
+    await assert.rejects(graphApi.saveGraph(emptySnapshot.graph, defaultConfig, draft), /Invalid graph draft/);
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('v1 wire rejects invalid branch targets before probing or issuing a write', async t => {
+  const fetch = t.mock.method(globalThis, 'fetch', () => assert.fail('unexpected dispatch'));
+  for (const input of [{ runId: 'pending-local', branchSequence: 1 }, { runId: 'owner', branchSequence: 0 },
+    { runId: '', branchSequence: 2 }, { runId: 'owner', branchSequence: 1.5 }]) {
+    const edit = { ...input, oldText: 'old', instruction: 'new' };
+    await assert.rejects(conversationApi.editPlanner(edit), /Invalid branch target/);
+    await assert.rejects(conversationApi.editNode({ ...edit, executionId: 'first', node: 'worker' }), /Invalid branch target/);
+    await assert.rejects(graphApi.updateUnstartedNodeTask(input.runId, 'worker', 'old', 'new', input.branchSequence), /Invalid branch target/);
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('v1 wire never promotes a diagnostic trace, summary or local Home into a Run', async t => {
+  const trace = { ...emptySnapshot, runId: 'trace', events: [{ type: 'output', timestamp: 1, sequence: 3 }] };
+  let result: unknown = trace;
+  t.mock.method(globalThis, 'fetch', async () => response(result));
+  assert.deepEqual(await historyApi.exportHistory(trace.runId, 'trace'), trace);
+  await assert.rejects(historyApi.exportHistory('other', 'trace'));
+  await assert.rejects(historyApi.exportHistory(trace.runId, 'markdown'));
+  await assert.rejects(historyApi.history(trace.runId));
+  result = { runId: 'other', content: 'foreign' };
+  await assert.rejects(historyApi.exportPiSession(trace.runId));
+  result = { firstPrompt: 'hello', updatedAt: 1 };
+  assert.deepEqual(await historyApi.conversationPreview(trace.runId), result);
+  result = wireSnapshot(trace.runId);
+  await assert.rejects(historyApi.conversationPreview(trace.runId));
+  await assert.rejects(historyApi.exportHistory(trace.runId, 'trace'));
+  result = { planningId: 'plan', runId: 'trace', roles: {}, totalPlanningDuration: 0, modelDuration: 0 };
+  assert.deepEqual(await runQueries.getPlanning('plan'), result);
+  await assert.rejects(runQueries.getPlanning('other'));
+  await assert.rejects(runQueries.getPlanningSnapshot('plan', '/repo'));
+  result = wireSnapshot('');
+  assert.deepEqual(await runQueries.snapshot(), result);
+  await assert.rejects(runQueries.snapshotForRun('trace'));
+  result = emptySnapshot;
+  await assert.rejects(runQueries.snapshot());
+});
+
+test('v1 wire treats same-cursor array replacement as output, not a new attempt or decision', () => {
+  const active = { ...wireExecution('worker'), status: 'running', completedAt: null };
+  const base = validateSnapshot({ ...wireSnapshot('owner', 2), executions: [active],
+    activityFacts: { ...wireSnapshot('owner').activityFacts, executionRunning: true } });
+  const patch = (changes: object) => applySnapshotDelta(base, 'a', 'b', {
+    ...unchanged, afterSequence: 0, set: JSON.parse(JSON.stringify({ executions: [{ ...active, ...changes }] })),
+  });
+  assert.equal(patch({ outputBytes: 7 }).executions[0].outputBytes, 7);
+  for (const changes of [{ outputBytes: 1 }, { id: 'other' }, { node: 'elsewhere' }, { failureKind: 'user_stopped' }]) {
+    assert.throws(() => patch(changes));
+  }
+  const sparse = { id: active.id, merger: false, outputBytes: 3, index: 0, pid: 1 };
+  assert.throws(() => applySnapshotDelta(base, 'a', 'b', {
+    ...unchanged, afterSequence: 0, executionUpdates: [Object.assign(sparse, { status: 'completed' })],
+  }));
+});
+
+test('first late output of a failed attempt can revoke recovery at the same cursor, never grant it', async t => {
+  // Same transition as Rust browser_poll_late_output_recomputes_run_and_node_recovery_hints.
+  const node = { status: 'blocked', revision: 1, canResume: true, head: null, instruction: '', error: 'Merger failed' };
+  const failed = { ...wireExecution('exec', 'task'), status: 'failed', outputBytes: 0 };
+  const base = validateSnapshot({ ...wireSnapshot('owner'), phase: 'needs_attention', approved: true,
+    graph: { nodes: [{ id: 'task', task: 'test' }], edges: [] }, nodes: { task: node },
+    executions: [failed], canResume: true, capabilities: runCapabilitiesFixture('owner', 1, { resume: { allowed: true } }) });
+  const revoke = { canResume: false, capabilities: runCapabilitiesFixture('owner', 1),
+    nodes: { task: { ...node, canResume: false } }, executions: [{ ...failed, outputBytes: 4 }] };
+  const full = validateSnapshot({ ...base, ...revoke });
+  const patch = (changes: object) => ({ ...unchanged, afterSequence: 0, set: JSON.parse(JSON.stringify(changes)) });
+  const delta = patch(revoke);
+  assert.deepEqual(applySnapshotDelta(base, 'a', 'b', delta), full);
+  for (const changes of [
+    { executions: [failed] },
+    { capabilities: { ...revoke.capabilities, pause: { allowed: true } } },
+    { capabilities: base.capabilities },
+    { nodes: { task: { ...revoke.nodes.task, revision: 2 } } },
+    { nodes: { other: { ...revoke.nodes.task } } },
+  ]) assert.throws(() => applySnapshotDelta(base, 'a', 'b', patch({ ...revoke, ...changes })));
+  assert.throws(() => applySnapshotDelta(full, 'a', 'b', patch({
+    canResume: true, capabilities: base.capabilities, nodes: base.nodes, executions: [{ ...failed, outputBytes: 8 }],
+  })));
+  const other = validateSnapshot({ ...base, executions: [failed, { ...failed, id: 'latest' }] });
+  assert.throws(() => applySnapshotDelta(other, 'a', 'b', patch({
+    ...revoke, executions: [...revoke.executions, other.executions[1]],
+  })));
+  const store = new RunSnapshotStore(base);
+  assert.ok(store.commit(full, { since: store.capture() }));
+  assert.equal(store.getView().capabilities?.resume.allowed, false);
+  assert.equal(store.latest('owner')?.nodes.task.canResume, false);
+  assert.equal(store.commit(base), false);
+
+  const reads: boolean[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    reads.push(body.delta);
+    return response(body.delta ? { version: 'b', snapshot: null, delta, activity: [] }
+      : { version: 'b', snapshot: full, activity: [] });
+  });
+  assert.deepEqual((await runQueries.snapshotIfChanged('a', undefined, 'owner', base)).snapshot, full);
+  assert.deepEqual(reads, [true]);
+  assert.deepEqual((await runQueries.snapshotIfChanged('wrong', undefined, 'owner', base)).snapshot, full);
+  assert.deepEqual(reads, [true, true, false]);
+});
+
+test('v1 wire cached terminal sources and history cuts do not rescan large immutable histories', () => {
+  let visits = 0;
+  const rows = Array.from({ length: 4096 }, (_, i) => ({
+    type: 'conversation_renamed', sequence: i + 8, timestamp: i,
+    get execution_id() { visits++; return undefined; },
+  }));
+  const cuts = new Proxy(Array.from({ length: 4096 }, (_, i) => i + 1), {
+    get(target, key, receiver) {
+      if (typeof key === 'string' && /^\d+$/.test(key)) visits++;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const state = observation();
+  const terminal = { ...state.events[1], sequence: 4104 };
+  const base = validateSnapshot({ ...state, ...wireSnapshot(state.runId, 4110), executions: state.executions,
+    phase: 'completed', events: [state.events[0], ...rows, terminal], deliveryFacts: { withdrawnSequences: cuts, queueOwners: [] },
+    turnOutcome: { status: 'completed', sequence: 4104, notification: { ...state.turnOutcome.notification, sequence: 4104 } } });
+  visits = 0;
+  let next = base;
+  for (let i = 0; i < 10; i++) next = applySnapshotDelta(next, 'a', 'b', { ...unchanged, afterSequence: 4104 });
+  assert.equal(visits, 0);
+  assert.equal(next.events, base.events);
+  // Script and render validation inspect only the tail and a binary search,
+  // not all 4098 rows. No decoder cache is available on this untrusted array.
+  let reads = 0;
+  const view = { ...next, events: new Proxy(next.events, {
+    get(target, key, receiver) {
+      if (typeof key === 'string' && /^\d+$/.test(key)) reads++;
+      return Reflect.get(target, key, receiver);
+    },
+  }) };
+  assert.equal(decisionVersion(view), 4110);
+  assert.equal(runCapabilities(view), next.capabilities);
+  assert.ok(reads > 0 && reads <= 32, String(reads));
+  assert.throws(() => validateSnapshot({ ...next, runId: 'other' }));
+  // Replacing the designated source revokes the cache proof even if the
+  // surrounding outcome and the immutable event prefix are unchanged.
+  next.turnOutcome.notification!.source = { kind: 'execution', executionId: 'other' };
+  assert.throws(() => validateSnapshot(next));
+});
+
+test('v1 wire confirms Planner writes but publishes neither missing decisions nor older refreshes', async t => {
+  await identifyBackend();
+  const calls: string[] = [], events: PlanStreamEvent[] = [];
+  let stream = true;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    calls.push(url.split('/').at(-1)!);
+    if (url.endsWith('/snapshot')) return response(wireSnapshot('owner', 5));
+    const snapshot = wireSnapshot('owner', 7);
+    if (!stream) return response({ snapshot });
+    Reflect.deleteProperty(snapshot, 'activityFacts');
+    return new Response(plannerFrame('complete', { snapshot }));
+  });
+  for (stream of [true, false]) {
+    await assert.rejects(plannerApi.planGoalStream({ goal: 'work', config: defaultConfig }, event => events.push(event)),
+      error => error instanceof CompletedWithoutResultError && !hasUnknownOutcome(error));
+  }
+  assert.deepEqual(calls, ['plan_goal_stream', 'plan_goal_stream', 'snapshot']);
+  assert.ok(!events.some(event => event.type === 'complete'));
+});
+
 test('snapshot deltas preserve unchanged identities, deletions, event order and caller ownership', () => {
-  const base = { ...emptySnapshot, runId: 'delta', old: true,
+  const base = { ...wireSnapshot('delta', 2), old: true,
     events: [{ sequence: 2, timestamp: 1, type: 'started' }] };
   const patch: SnapshotDelta = { baseVersion: 'epoch:1', version: 'epoch:2',
-    set: { phase: 'completed', extra: null }, removed: ['old'], afterSequence: 2,
+    set: { eventCursor: 4, capabilities: runCapabilitiesFixture('delta', 4), phase: 'completed', extra: null }, removed: ['old'], afterSequence: 2,
     events: [{ sequence: 4, timestamp: 2, type: 'finished' }] };
   const next = applySnapshotDelta(base, 'epoch:1', 'epoch:2', patch);
   assert.equal(next.graph, base.graph);
@@ -53,7 +544,7 @@ test('snapshot deltas preserve unchanged identities, deletions, event order and 
     { ...patch, removed: ['graph'] }, { ...patch, set: { nodes: { wrong: { status: 'done' } } } },
   ]) assert.throws(() => applySnapshotDelta(base, 'epoch:1', 'epoch:2', invalid));
   const special = JSON.parse('{"__proto__":{"polluted":true}}');
-  const safe = applySnapshotDelta(base, 'epoch:1', 'epoch:2', { ...patch, set: special });
+  const safe = applySnapshotDelta(base, 'epoch:1', 'epoch:2', { ...patch, set: { ...patch.set, ...special } });
   assert.equal(Object.getPrototypeOf(safe), Object.prototype);
   assert.equal(({} as { polluted?: boolean }).polluted, undefined);
   assert.throws(() => validateSnapshot({ runId: 'missing-graph' }));
@@ -61,19 +552,18 @@ test('snapshot deltas preserve unchanged identities, deletions, event order and 
 
 test('snapshot deltas validate authoritative history before publishing it', () => {
   const plannerHistory = { removedPlanningIds: [], removedInputSequences: [], prefixes: [{ planning_id: 'p' }],
-    replacements: [], unresolvedEdits: [] };
+    replacements: [] };
   const executionHistory = { retiredIds: [], editSequences: [], removedInputSequences: [], prefixes: [] };
   const deliveryFacts = { withdrawnSequences: [], queueOwners: [] };
-  const base = validateSnapshot({ ...emptySnapshot, plannerHistory, executionHistory, deliveryFacts });
+  const base = validateSnapshot({ ...wireSnapshot('cuts'), plannerHistory, executionHistory, deliveryFacts });
   const apply = (set: SnapshotDelta['set'], removed: string[] = []) => applySnapshotDelta(base, 'a', 'b', {
-    baseVersion: 'a', version: 'b', afterSequence: 0, events: [], set, removed,
+    baseVersion: 'a', version: 'b', afterSequence: 0, events: [], set: { eventCursor: 2, capabilities: runCapabilitiesFixture('cuts', 2), ...set }, removed,
   });
   const next = apply({ plannerHistory: { ...plannerHistory, prefixes: [{ planning_id: 'p', end_offset: 0 }] } });
   assert.equal(next.plannerHistory?.prefixes[0].end_offset, 0);
   assert.equal(base.plannerHistory?.prefixes[0].end_offset, undefined);
   assert.equal(next.executionHistory, base.executionHistory);
   assert.equal(next.deliveryFacts, base.deliveryFacts);
-  // A delta must not switch to legacy inference or let a later window reopen an unavailable log.
   for (const key of ['plannerHistory', 'executionHistory', 'deliveryFacts']) {
     assert.throws(() => apply({}, [key]), /Invalid/);
   }
@@ -92,8 +582,9 @@ test('snapshot deltas validate authoritative history before publishing it', () =
 });
 
 test('snapshot deltas patch only matching live execution and merger rows', () => {
-  const row = { id: 'live', status: 'running', outputBytes: 2, pid: null, metrics: null };
-  const base = validateSnapshot({ ...emptySnapshot, runId: 'sparse',
+  const row = { ...wireExecution('live'), status: 'running', completedAt: null };
+  const base = validateSnapshot({ ...wireSnapshot('sparse'),
+    activityFacts: { ...wireSnapshot('sparse').activityFacts, executionRunning: true, mergerRunning: true },
     executions: [{ ...row, id: 'done', status: 'completed' }, row], mergers: [{ ...row, id: 'merge' }] });
   const update = { merger: false, index: 1, id: 'live', outputBytes: 5, pid: 123 };
   const patch: SnapshotDelta = { baseVersion: 'a', version: 'b', set: {}, removed: [], events: [], afterSequence: 0,
@@ -129,21 +620,21 @@ function createPoll(runId: string) {
 test('snapshot polling applies patches and requests a full projection for an invalid base', async () => {
   const original = globalThis.fetch;
   const runId = 'protocol-delta-fallback';
-  const snapshot = { ...emptySnapshot, runId };
+  const snapshot = wireSnapshot(runId);
   const bodies: Record<string, unknown>[] = [];
   let calls = 0;
   globalThis.fetch = async (_url, init) => {
     bodies.push(JSON.parse(String(init?.body)));
     calls++;
-    if (calls === 1) return response({ version: 'epoch:1', snapshot });
-    if (calls === 2) return response({ version: 'epoch:2', snapshot: null, delta: {
-      baseVersion: 'epoch:1', version: 'epoch:2', set: { phase: 'running' }, removed: [], afterSequence: 0, events: [],
+    if (calls === 1) return response({ activity: [], version: 'epoch:1', snapshot });
+    if (calls === 2) return response({ activity: [], version: 'epoch:2', snapshot: null, delta: {
+      baseVersion: 'epoch:1', version: 'epoch:2', set: { eventCursor: 2, capabilities: runCapabilitiesFixture(runId, 2), phase: 'running' }, removed: [], afterSequence: 0, events: [],
     } });
-    if (calls === 3) return response({ version: 'epoch:3', snapshot: null, delta: {
+    if (calls === 3) return response({ activity: [], version: 'epoch:3', snapshot: null, delta: {
       baseVersion: 'wrong', version: 'epoch:3', set: {}, removed: [], afterSequence: 0, events: [],
     } });
-    if (calls === 4) return response({ version: '', snapshot: null, busy: true });
-    return response({ version: 'epoch:3', snapshot: { ...snapshot, phase: 'completed' } });
+    if (calls === 4) return response({ activity: [], version: '', snapshot: null, busy: true });
+    return response({ activity: [], version: 'epoch:3', snapshot: { ...wireSnapshot(runId, 3), phase: 'completed' } });
   };
   try {
     const poll = createPoll(runId);
@@ -155,7 +646,7 @@ test('snapshot polling applies patches and requests a full projection for an inv
     assert.equal((await poll()).snapshot?.phase, 'completed');
     assert.equal(bodies[4].version, 'epoch:2');
     assert.equal(bodies[1].delta, true);
-    assert.equal(bodies[1].executionUpdates, true);
+    assert.ok(!Object.hasOwn(bodies[1], 'executionUpdates'));
     assert.equal(bodies[3].version, null);
     assert.equal(bodies[3].delta, false);
   } finally { globalThis.fetch = original; }
@@ -165,7 +656,7 @@ test('busy snapshots back off per Run without dropping invalidations and reset o
   const store = new RunSnapshotStore(emptySnapshot);
   const id = 'writer';
   let now = 100;
-  store.finishPoll(store.beginPoll(id, now)!, { version: 'v1', snapshot: { ...emptySnapshot, runId: id }, activity: [] }, '', now);
+  store.finishPoll(store.beginPoll(id, now)!, { version: 'v1', snapshot: wireSnapshot(id), activity: [] }, '', now);
   const busy = { version: 'v1', snapshot: null, busy: true, activity: [] };
   for (const delay of [50, 100, 200, 400, 800, 800]) {
     const ticket = store.beginPoll(id, now)!;
@@ -190,11 +681,11 @@ test('busy polls never acknowledge or replace a cached base', async () => {
   globalThis.fetch = async (_url, init) => {
     const body = JSON.parse(String(init?.body));
     calls++;
-    if (calls === 1) return response({ version: 'one', snapshot: { ...emptySnapshot, runId } });
+    if (calls === 1) return response({ activity: [], version: 'one', snapshot: wireSnapshot(runId) });
     assert.equal(body.version, 'one');
-    if (calls === 2) return response({ version: 'one', snapshot: null, busy: true });
-    return response({ version: 'two', snapshot: null, delta: {
-      baseVersion: 'one', version: 'two', set: { phase: 'paused' }, removed: [], afterSequence: 0, events: [],
+    if (calls === 2) return response({ activity: [], version: 'one', snapshot: null, busy: true });
+    return response({ activity: [], version: 'two', snapshot: null, delta: {
+      baseVersion: 'one', version: 'two', set: { eventCursor: 2, capabilities: runCapabilitiesFixture(runId, 2), phase: 'paused' }, removed: [], afterSequence: 0, events: [],
     } });
   };
   try {
@@ -205,7 +696,16 @@ test('busy polls never acknowledge or replace a cached base', async () => {
   } finally { globalThis.fetch = original; }
 });
 
+// Tests below exercise the command reply itself, not a failed handshake.
+async function identifyBackend() {
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => response(null, { 'x-pi-n-instance': crypto.randomUUID() });
+  try { await jsonRequest('operation_epoch'); }
+  finally { globalThis.fetch = original; }
+}
+
 test('Run lookup busy retries only reads, within the original timeout and attempt budget', async () => {
+  await identifyBackend();
   const original = globalThis.fetch;
   let calls = 0;
   let succeedAt = 2;
@@ -237,6 +737,7 @@ test('Run lookup busy retries only reads, within the original timeout and attemp
 });
 
 test('structured errors use stable codes and retain correlation independently of display text', async () => {
+  await identifyBackend();
   const original = globalThis.fetch;
   globalThis.fetch = async () => new Response(JSON.stringify({ error: '文案改变', errorInfo: {
     code: 'CONFLICT', message: 'A newer revision exists', retryable: false, requestId: 'server-request',
@@ -250,13 +751,19 @@ test('structured errors use stable codes and retain correlation independently of
 test('JSON clients reject malformed success envelopes and preserve explicit null results', async () => {
   const original = globalThis.fetch;
   try {
-    for (const data of [null, [], {}, { unrelated: true }]) {
+    for (const data of [null, [], {}, { unrelated: true }, { result: null, error: "" },
+      { result: "ok", errorInfo: { code: "CONFLICT" } }, { result: null, runId: "other" }]) {
       globalThis.fetch = async () => new Response(JSON.stringify(data));
       await assert.rejects(jsonRequest('snapshot'), /Invalid API response envelope/);
     }
     globalThis.fetch = async () => response(null);
     assert.equal(await jsonRequest('get_merger_prompt'), null);
   } finally { globalThis.fetch = original; }
+});
+
+test('only structured errors can select an API error code', () => {
+  assert.equal(responseError({ error: 'Unknown command' }, 400, 'id').code, 'INVALID_REQUEST');
+  assert.equal(responseError({ errorInfo: { code: 'UNKNOWN_COMMAND' } }, 400, 'id').code, 'UNKNOWN_COMMAND');
 });
 
 test('read policy distinguishes stateful commands and provider/extension operations', () => {
@@ -276,18 +783,39 @@ test('read policy distinguishes stateful commands and provider/extension operati
   }
 });
 
+test('browser v1 identifies each generated command and operation without treating writes as reads', () => {
+  assert.equal(API_MAJOR, 1);
+  assert.match(API_CONTRACT_ID, /^[a-f0-9]{64}$/);
+  assert.equal(BROWSER_API_MEDIA_TYPE, `application/vnd.pi-n.v${API_MAJOR}.${API_CONTRACT_ID}+json`);
+  const counts = { read: 0, connectionToken: 0, businessRequestId: 0 };
+  for (const [command, operations] of Object.entries(COMMAND_CONTRACTS)) {
+    for (const [operation, { policy }] of Object.entries(operations)) {
+      const body = operation ? { operation } : {};
+      assert.equal(isReadRequest(command, body), policy.identity === 'read');
+      const resolved = requestPolicy(command, body);
+      assert.deepEqual(resolved, policy);
+      counts[resolved.identity]++;
+    }
+  }
+  // All inherited variants are callable; operation-only commands have no unnamed entry.
+  assert.deepEqual(counts, { read: 52, connectionToken: 53, businessRequestId: 3 });
+});
+
 test('generated policies share read safety, timeouts and history invalidation without operation coercion', () => {
-  assert.deepEqual(requestPolicy('save_config'), { read: false, bounded: true, mutatesSnapshot: true });
-  assert.deepEqual(requestPolicy('control'), { read: false, bounded: false, mutatesSnapshot: true });
-  assert.deepEqual(requestPolicy('ambient_hook_draft'), { read: false, bounded: true, mutatesSnapshot: false });
+  assert.deepEqual(requestPolicy('save_config'), { identity: 'connectionToken', bounded: true, mutatesSnapshot: true });
+  assert.deepEqual(requestPolicy('control'), { identity: 'connectionToken', bounded: false, mutatesSnapshot: true });
+  assert.deepEqual(requestPolicy('ambient_hook_draft'), { identity: 'connectionToken', bounded: true, mutatesSnapshot: false });
   for (const operation of ['withdraw', 'recover_stopped', 'send_queued']) {
     assert.equal(requestPolicy('composer_command', { operation }).mutatesSnapshot, true);
   }
   assert.deepEqual(requestPolicy('composer_command', { operation: 'poll' }),
-    { read: true, bounded: true, mutatesSnapshot: false });
-  for (const operation of ['execute', 'constructor', '__proto__', ['poll'], null]) {
-    assert.deepEqual(requestPolicy('composer_command', { operation }),
-      { read: false, bounded: false, mutatesSnapshot: false });
+    { identity: 'read', bounded: true, mutatesSnapshot: false });
+  assert.deepEqual(requestPolicy('composer_command', { operation: 'execute' }),
+    { identity: 'connectionToken', bounded: false, mutatesSnapshot: false });
+  assert.throws(() => requestPolicy('composer_command'), /Invalid operation/);
+  for (const operation of ['constructor', '__proto__', ['poll'], null, '', undefined]) {
+    assert.throws(() => requestPolicy('composer_command', { operation }), /Invalid operation/);
+    assert.throws(() => requestPolicy('snapshot', { operation }), /Invalid operation/);
   }
   assert.equal(isReadRequest('__proto__', { operation: 'catalog' }), false);
 });
@@ -304,6 +832,21 @@ test('SSE errors retain the server status and never infer deletion from structur
   const missing = responseError({ errorInfo: { code: 'RUN_NOT_FOUND', retryable: true } }, 503, 'http');
   assert.equal(isTransientReadError(missing), false);
   assert.equal(responseError({ errorInfo: { message: 'Run not found' } }, 400, 'http').code, 'INVALID_REQUEST');
+  assert.equal(responseError({ error: 'Run not found' }, 404, 'http').code, 'INVALID_REQUEST');
+});
+
+test('an untyped gateway failure is not a refusal or permission to repeat a write', async t => {
+  await identifyBackend();
+  const calls: string[] = [];
+  let status: number;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    calls.push(url.split('/').at(-1)!);
+    return Response.json({ error: 'Run not found' }, { status });
+  });
+  for (status of [408, 502, 503]) {
+    await assert.rejects(conversationApi.control('pause', { runId: 'owner' }), hasUnknownOutcome);
+    assert.deepEqual(calls.splice(0), ['control']);
+  }
 });
 
 test('mutations reuse a stable operation identity and expose uncertain outcomes for lookup', async () => {
@@ -340,7 +883,7 @@ test('queue HTTP identities and JSON selectors stay bound to the exact owner, op
   const operations: string[] = [];
   let wrongOwner = false;
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
-    if (url.endsWith('/snapshot')) return response(emptySnapshot, { 'x-pi-n-instance': instance });
+    if (url.endsWith('/snapshot')) return response(wireSnapshot(''), { 'x-pi-n-instance': instance });
     const body = JSON.parse(String(init.body));
     const { runId, operation, node, executionId, planningId } = body;
     assert.equal(body.requestId, requestId);
@@ -348,9 +891,14 @@ test('queue HTTP identities and JSON selectors stay bound to the exact owner, op
     assert.equal(typeof executionId === 'string', typeof node === 'string');
     assert.notEqual(typeof executionId, typeof planningId);
     const token = new Headers(init.headers).get('X-Pi-N-Operation');
-    assert.ok(token && token.startsWith(instance + ':'));
-    operations.push(token);
-    const snapshot = { ...emptySnapshot, runId, executions: [{ node, id: executionId }] };
+    if (operation === 'send_queued') {
+      assert.ok(token && token.startsWith(instance + ':'));
+      operations.push(token);
+    } else {
+      assert.equal(token, null);
+      operations.push(JSON.stringify([operation, requestId, runId, node, executionId, planningId, body.queuedMessageId]));
+    }
+    const snapshot = { ...wireSnapshot(runId), executions: executionId ? [wireExecution(executionId, node)] : [] };
     return response({ snapshot, messages: [], executionId: wrongOwner ? 'wrong' : executionId, planningId,
       pending: operation === 'recover_stopped' ? false : undefined });
   });
@@ -367,24 +915,37 @@ test('queue HTTP identities and JSON selectors stay bound to the exact owner, op
     assert.equal(new Set(operations).size, operations.length);
     await conversationApi.withdrawMessages(worker, requestId);
     assert.equal(operations[0], operations.at(-1));
+    await conversationApi.withdrawMessages(worker, requestId, { id: 'one', action: 'send' });
+    assert.equal(operations[6], operations.at(-1));
     wrongOwner = true;
     await assert.rejects(conversationApi.withdrawMessages(worker, requestId));
     await assert.rejects(conversationApi.withdrawMessages({ runId: worker.runId, planningId: 'new' }, requestId));
   } finally { resetApiBaseForTest(); }
 });
 
-const graphCommandView = (action = '') => ({
-  ...emptySnapshot, runId: 'owner', phase: action === 'retry_publication' ? 'publication_failed' as const : 'awaiting_approval' as const, approvalSequence: 4,
-  events: [{ type: 'created', timestamp: 1, sequence: 9 }],
-});
+function graphCommandView(action = '') {
+  const publication = action === 'retry_publication';
+  const observed = runFixture('owner', 9, publication ? { allow: ['retryPublication'] } : {
+    approvalSequence: 4, allow: ['approve', 'reject', 'pause', 'resume', 'editGraph', 'addManualNode'],
+  });
+  const task = { status: 'paused' as const, canResume: true, revision: 1, head: null, instruction: '', error: null };
+  return {
+    ...wireSnapshot('owner', 9), ...observed, planType: action === 'direct' ? 'serial' as const : 'graph' as const,
+    phase: publication ? 'publication_failed' as const : 'awaiting_approval' as const,
+    nodes: { node: task, worker: task, ' worker ': task },
+    events: [{ type: 'created', timestamp: 1, sequence: 4 }, { type: 'renamed', timestamp: 2, sequence: 6 },
+      { type: 'renamed', timestamp: 3, sequence: 9 }],
+  };
+}
 
 test('generated Run phases validate full snapshots and deltas and reject unknown runtime states', () => {
-  const base = validateSnapshot(emptySnapshot);
+  const base = validateSnapshot(wireSnapshot('phases'));
   const delta: SnapshotDelta = { baseVersion: 'one', version: 'two', set: {}, removed: [], afterSequence: 0, events: [] };
   for (const phase of RUN_PHASES) {
     assert.ok(isRunPhase(phase));
-    assert.equal(validateSnapshot({ ...base, phase }).phase, phase);
-    assert.equal(applySnapshotDelta(base, 'one', 'two', { ...delta, set: { phase } }).phase, phase);
+    const facts = { activityFacts: { ...base.activityFacts, publishing: phase === 'merging' || phase === 'publishing' } };
+    assert.equal(validateSnapshot({ ...base, phase, ...facts }).phase, phase);
+    assert.equal(applySnapshotDelta(base, 'one', 'two', { ...delta, set: { phase, ...facts, eventCursor: 2, capabilities: runCapabilitiesFixture('phases', 2) } }).phase, phase);
   }
   for (const phase of ['unknown', 'Running', 'completed ', null, false, 1, ['paused']]) {
     assert.equal(isRunPhase(phase), false);
@@ -398,11 +959,11 @@ test('Run capabilities bind an explicit decision version across approval, recove
   const base = graphCommandView();
   const version = 14; // The metadata event list ends earlier than the server cursor.
   const capabilities = runCapabilitiesFixture(base.runId, version);
-  const denied = { ...base, capabilities };
+  const denied = { ...base, eventCursor: version, capabilities,
+    nodes: { ...base.nodes, worker: { ...base.nodes.worker, canResume: false } } };
   const capture = (state: typeof denied) => captureGraphCommands(state, 'graph', 'worker', 1, '/bound');
   const all = { ...capabilities, approve: allow, reject: allow, pause: allow, resume: allow, retryPublication: allow };
-  const enabled = { ...denied, capabilities: all, nodes: { worker: { status: 'paused' as const, canResume: true,
-    revision: 1, head: null, instruction: '', error: null } } };
+  const enabled = { ...denied, capabilities: all, nodes: base.nodes };
   for (const action of ['approve', 'reject', 'resume', 'resume_node', 'retry_publication', 'pause'] as const) {
     const select = (state: typeof denied) => action === 'approve' ? capture(state).review : capture(state).prepare(action);
     assert.equal(select(denied), undefined, action);
@@ -416,13 +977,14 @@ test('Run capabilities bind an explicit decision version across approval, recove
     }));
   }
   assert.equal(conversationCursor(enabled, null).recoverySequence, version);
-  assert.deepEqual(directStopTarget(enabled), { directStartIndex: 0, directStartSequence: version });
-  assert.equal(conversationCursor({ ...enabled, runId: 'replacement' }, null).recoverySequence, 9);
+  assert.deepEqual(directStopTarget({ ...enabled, planType: 'serial' }), { directStartIndex: 0, directStartSequence: version });
+  assert.equal(conversationCursor({ ...enabled, runId: 'replacement' }, null).recoverySequence, undefined);
   assert.equal(captureGraphCommands({ ...denied, planType: 'serial' }, 'serial', '', 1, '/').direct, undefined);
 });
 
 test('Run capability validation rejects stale, foreign, malformed and removed permissions without losing output-only deltas', () => {
-  const base = { ...graphCommandView(), capabilities: runCapabilitiesFixture('owner', 12) };
+  const base = { ...wireSnapshot('owner', 12), phase: 'awaiting_approval' as const, approvalSequence: 4,
+    events: [{ type: 'created', sequence: 4, timestamp: 1 }, { type: 'renamed', sequence: 9, timestamp: 2 }] };
   validateSnapshot(base);
   for (const change of [
     { runId: 'other' }, { version: 8 }, { version: 1.5 }, { version: Number.MAX_SAFE_INTEGER + 1 },
@@ -438,7 +1000,8 @@ test('Run capability validation rejects stale, foreign, malformed and removed pe
   assert.throws(() => applySnapshotDelta(base, 'one', 'two', { ...delta, events: [{ sequence: 13, type: 'new', timestamp: 2 }] }), /capabilities/);
   assert.throws(() => applySnapshotDelta(base, 'one', 'two', { ...delta,
     set: { capabilities: { ...base.capabilities, version: 11 } } }), /capabilities/);
-  const run = { ...base, executions: [{ id: 'active', status: 'running', outputBytes: 0 }] } as typeof base;
+  const run = { ...base, activityFacts: { ...base.activityFacts, executionRunning: true },
+    executions: [{ ...wireExecution('active'), status: 'running', outputBytes: 0, completedAt: null }] };
   const next = applySnapshotDelta(run, 'one', 'two', { ...delta,
     executionUpdates: [{ id: 'active', merger: false, index: 0, outputBytes: 200, pid: null }] });
   assert.equal(next.capabilities, base.capabilities);
@@ -458,13 +1021,17 @@ test('Graph controls bind the reviewed proposal or clicked recovery target befor
   ] as const) {
     const view = graphCommandView(action);
     const reviewed = captureGraphCommands(view, 'graph', '', 1, '/review').review;
-    view.approvalSequence = 6;
+    if (action !== 'retry_publication') {
+      view.events[1]!.type = 'draft_edited';
+      view.approvalSequence = 6;
+    }
     const displayed = captureGraphCommands(view, 'graph', '', 1, '/displayed');
+    const command = action === 'approve' ? reviewed : displayed.prepare(action, node);
     // Even an outgoing control's delayed callback cannot silently upgrade its decision.
     view.events[0]!.sequence = 10;
     view.runId = 'changed';
     view.approvalSequence = 11;
-    const command = action === 'approve' ? reviewed : displayed.prepare(action, node);
+    assert.equal(displayed.prepare('resume'), undefined);
     assert.ok(command);
     assert.equal(command.startsWork, startsWork);
     assert.equal(command.repository, requiresRepository ? action === 'approve' ? '/review' : '/displayed' : undefined);
@@ -476,7 +1043,9 @@ test('Graph controls bind the reviewed proposal or clicked recovery target befor
 
 test('Graph controls cannot substitute a different Run, a missing review or an unspecified node', async () => {
   const view = { ...graphCommandView(), planType: 'serial' as const, approvalSequence: undefined };
-  const display = captureGraphCommands(view, 'serial', '', 1, '/direct');
+  assert.equal(captureGraphCommands(view, 'serial', '', 1, '/direct').direct, undefined);
+  const display = captureGraphCommands({ ...view, approvalSequence: 9,
+    events: [{ type: 'created', timestamp: 1, sequence: 9 }] }, 'serial', '', 1, '/direct');
   assert.equal(display.review, undefined);
   assert.equal(captureGraphCommands(view, 'graph', '', 1, '/').review, undefined);
   assert.equal(display.prepare('resolve'), undefined);
@@ -499,8 +1068,8 @@ function commandFixture(action = '') {
   const events: string[] = [], bodies: unknown[] = [], tokens = new Set<symbol>();
   const state = { deleted: false, response: 'owner', preflight: () => {} };
   const snapshots = {
-    getView: () => view, capture: () => 0, push() {}, isDeleted: () => state.deleted, selectLatest: () => null,
-    commit(snapshot: typeof emptySnapshot) {
+    getView: () => view, latest: () => view, capture: () => 0, push() {}, isDeleted: () => state.deleted, selectLatest: () => null,
+    commit(snapshot: { runId: string }) {
       events.push(`apply:${snapshot.runId}:${foregroundGeneration.current}`);
       return true;
     },
@@ -515,7 +1084,7 @@ function commandFixture(action = '') {
     foregroundGeneration, runNavigation, snapshots, publishRunReceipt,
     async run(work) { events.push('run'); return work(); },
     async requireRepository(repository) { events.push(repository); state.preflight(); },
-    control: createRunControl(async body => { bodies.push(body); return { ...emptySnapshot, runId: state.response }; }),
+    control: createRunControl(async body => { bodies.push(body); return wireSnapshot(state.response, 10); }),
     recoverStopped() { events.push('recover'); },
   });
   const executor = { execute: async (command: GraphCommand) => (await execute(command)).status };
@@ -525,7 +1094,14 @@ function commandFixture(action = '') {
 test('Graph dispatch rejects stale and revoked views at capture and before a pending write', async () => {
   for (const capabilities of [runCapabilitiesFixture('foreign', 9), runCapabilitiesFixture('owner', 8), undefined]) {
     const fx = commandFixture();
-    const stale = { ...fx.view, capabilities };
+    // Local revocation sets an own property to undefined. Deleting the
+    // field is a different case (a malformed wire response).
+    const revoke = (view: typeof fx.view) => {
+      assert.ok(Reflect.set(view, 'capabilities', capabilities));
+      assert.ok(Object.hasOwn(view, 'capabilities'));
+    };
+    const stale = { ...fx.view };
+    revoke(stale);
     const click = captureGraphCommands(stale, 'graph', 'worker', 1, '/bound');
     assert.equal(click.review, undefined);
     assert.equal(captureGraphCommands({ ...stale, planType: 'serial' }, 'serial', '', 1, '/bound').direct, undefined);
@@ -535,7 +1111,7 @@ test('Graph dispatch rejects stale and revoked views at capture and before a pen
     for (const action of ['save_graph', 'create_graph', 'add_manual_node', 'update_unstarted_node_task'] as const) {
       assert.equal(await fx.executor.execute({ action, owner: click.owner, send: async () => assert.fail() }), 'skipped');
     }
-    fx.state.preflight = () => { fx.view.capabilities = capabilities; };
+    fx.state.preflight = () => revoke(fx.view);
     assert.equal(await fx.executor.execute(fx.decisions.review!), 'skipped');
     assert.deepEqual(fx.bodies, []);
   }
@@ -544,14 +1120,17 @@ test('Graph dispatch rejects stale and revoked views at capture and before a pen
   home.view.capabilities = runCapabilitiesFixture('', 9);
   const { owner } = captureGraphCommands(home.view, 'graph', '', 1, '/bound');
   assert.equal(await home.executor.execute({ owner, action: 'create_graph',
-    send: async () => ({ ...emptySnapshot, runId: 'new' }) }), 'accepted');
+    send: async () => wireSnapshot('new') }), 'accepted');
 });
 
-test('Graph dispatch blocks unprojected publication retries if a writer starts during preflight', async () => {
+test('Graph dispatch blocks publication retries on a new denial when a writer starts during preflight', async () => {
   const fx = commandFixture('retry_publication');
   const retry = fx.decisions.prepare('retry_publication');
   assert.ok(retry);
-  fx.state.preflight = () => { fx.view.resultExecution = { status: 'running' }; };
+  fx.state.preflight = () => {
+    fx.view.resultExecution = { status: 'running' };
+    Object.assign(fx.view, runFixture('owner', 10, { activity: ['resultRunning'], active: true, live: true }));
+  };
   assert.equal(await fx.executor.execute(retry), 'skipped');
   assert.deepEqual(fx.bodies, []);
   assert.equal(fx.decisions.prepare('retry_publication'), undefined);
@@ -569,9 +1148,10 @@ test('Graph dispatch never uses a permission revoked while checking the reposito
     assert.equal(fx.tokens.size, 0);
   }
   const projected = commandFixture();
+  projected.view.eventCursor = 13;
   projected.view.capabilities = runCapabilitiesFixture('owner', 13, { resume: { allowed: true } });
   const captured = captureGraphCommands(projected.view, 'graph', '', 1, '/bound').prepare('resume')!;
-  projected.state.preflight = () => { delete projected.view.capabilities; };
+  projected.state.preflight = () => { assert.ok(Reflect.deleteProperty(projected.view, 'capabilities')); };
   assert.equal(await projected.executor.execute(captured), 'skipped');
   assert.deepEqual(projected.bodies, []);
   for (const action of ['save_graph', 'create_graph', 'add_manual_node'] as const) {
@@ -607,7 +1187,7 @@ test('Graph dispatch rechecks the original owner before and after preflight acro
 });
 
 test('Direct approval drops a detached repository failure without retiring the reopened draft', async () => {
-  const fx = commandFixture();
+  const fx = commandFixture('direct');
   const approvals = createDirectApprovals();
   fx.state.preflight = () => { fx.foregroundGeneration.current++; throw new Error('failed after leaving'); };
   await approvals.submit(fx.direct, false, () => fx.executor.execute(fx.direct), () => false);
@@ -624,6 +1204,7 @@ test('Direct approval drops a detached repository failure without retiring the r
 test('Graph dispatch preserves the clicked cursor and only publishes matching write targets', async () => {
   const fx = commandFixture();
   fx.state.preflight = () => { fx.view.events[0]!.sequence++; };
+  fx.view.approvalSequence = 6;
   assert.equal(await fx.executor.execute(fx.decisions.prepare('resume_node')!), 'accepted');
   assert.deepEqual(fx.bodies, [{ action: 'resume_node', node: 'node', runId: 'owner', recoverySequence: 9 }]);
   assert.deepEqual(fx.events, ['run', '/bound', 'apply:owner:1']);
@@ -632,7 +1213,7 @@ test('Graph dispatch preserves the clicked cursor and only publishes matching wr
     const check = commandFixture();
     check.state.response = 'different';
     const command: GraphCommand = action === 'pause' || action === 'resume' ? check.decisions.prepare(action)!
-      : { action, owner: check.decisions.owner, send: async () => ({ ...emptySnapshot, runId: 'different' }) };
+      : { action, node: 'node', owner: check.decisions.owner, send: async () => wireSnapshot('different') };
     await assert.rejects(check.executor.execute(command));
     assert.deepEqual(check.events, action === 'resume' ? ['run', '/bound'] : ['run']);
     assert.equal(check.tokens.size, 0);
@@ -640,7 +1221,7 @@ test('Graph dispatch preserves the clicked cursor and only publishes matching wr
     assert.equal(await check.executor.execute(command), 'skipped');
   }
   assert.equal(await fx.executor.execute({ owner: fx.decisions.owner, action: 'create_graph',
-    send: async () => ({ ...emptySnapshot, runId: 'new' }) }), 'accepted');
+    send: async () => wireSnapshot('new') }), 'accepted');
   assert.equal(fx.events.at(-1), 'apply:new:1');
 });
 
@@ -682,20 +1263,20 @@ test('Planner steer controls keep the exact attempt and UUID in the JSON and ope
   const fields = { runId, planningId: 'A', requestId, instruction: 'same' };
   const operations: string[] = [];
   const controls: unknown[] = [];
-  const replay = { ...emptySnapshot, runId, planningId: 'B', events: [
+  const replay = { ...wireSnapshot(runId, 2), planningId: 'B', events: [
     { type: 'planner_steer_submitted', sequence: 1, timestamp: 1, planning_id: 'A', request_id: requestId, instruction: 'same', receipt_in_metadata: true },
     { type: 'planner_steer_status', sequence: 2, timestamp: 2, planning_id: 'A', request_id: requestId, status: 'queued' },
   ] };
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body));
     if (url.endsWith('/snapshot')) return body.runId
-      ? response(replay) : response(emptySnapshot, { 'x-pi-n-instance': '44444444-4444-4444-8444-444444444444' });
+      ? response(replay) : response(wireSnapshot(''), { 'x-pi-n-instance': '44444444-4444-4444-8444-444444444444' });
     assert.ok(url.endsWith('/control'));
     controls.push(body);
     const token = new Headers(init.headers).get('X-Pi-N-Operation');
     assert.ok(token);
     operations.push(token);
-    if (body.action === 'steer') return response({ ...emptySnapshot, runId });
+    if (body.action === 'steer') return response(wireSnapshot(runId));
     if (body.planningId !== 'A') return Response.json({ error: 'Different Planner attempt' }, { status: 409 });
     return response(replay, { 'x-pi-n-replayed': '1' });
   });
@@ -737,7 +1318,7 @@ test('a rotated desktop backend may retry reads but never replays a mutation or 
   globalThis.fetch = async input => {
     const url = String(input); calls.push(url);
     const epoch = port === 1421 ? '11111111-1111-4111-8111-111111111111' : '22222222-2222-4222-8222-222222222222';
-    if (url.endsWith('/snapshot')) return response(emptySnapshot, { 'x-pi-n-instance': epoch });
+    if (url.endsWith('/snapshot')) return response(wireSnapshot(''), { 'x-pi-n-instance': epoch });
     if (url.endsWith('/operation_status')) return response({ state: 'unknown' }, { 'x-pi-n-instance': epoch });
     port = 1422;
     throw new TypeError('response lost');
@@ -923,14 +1504,14 @@ test('a lost write response is recovered with a receipt read without submitting 
   let operationId = '';
   globalThis.fetch = async (url, init) => {
     const command = String(url).split('/').at(-1)!; calls.push(command);
-    if (command === 'snapshot') return response(emptySnapshot, { 'x-pi-n-instance': instance });
+    if (command === 'snapshot') return response(wireSnapshot(''), { 'x-pi-n-instance': instance });
     if (command === 'control') {
       operationId = new Headers(init?.headers).get('X-Pi-N-Operation')!;
       throw new TypeError('response lost after commit');
     }
     assert.equal(command, 'operation_status');
     assert.equal(JSON.parse(String(init?.body)).operationId, operationId);
-    return response({ state: 'completed', response: { status: 200, body: { result: { accepted: true } } } });
+    return response({ operationId, state: 'completed', response: { status: 200, body: { result: { accepted: true } } } });
   };
   try {
     await jsonRequest('snapshot');
@@ -947,15 +1528,15 @@ test('a truncated write response recovers from the receipt and revalidates the r
   globalThis.fetch = async (url, init) => {
     const command = String(url).split('/').at(-1)!; calls.push(command);
     if (command === 'control') return new Response('{"result":', { headers: { 'Content-Type': 'application/json' } });
-    if (command === 'operation_status') return response({ state: 'completed', response: {
-      status: 200, body: { result: { ...emptySnapshot, runId, phase: 'paused' } },
+    if (command === 'operation_status') return response({ operationId: JSON.parse(String(init?.body)).operationId, state: 'completed', response: {
+      status: 200, body: { result: { ...wireSnapshot(runId), phase: 'paused' } },
     } });
     if (calls.length > 1) {
       assert.equal(command, 'snapshot');
       assert.equal(JSON.parse(String(init?.body)).runId, runId);
-      return response({ ...emptySnapshot, runId, phase: 'completed' });
+      return response({ ...wireSnapshot(runId, 2), phase: 'completed' });
     }
-    return response(emptySnapshot, { 'x-pi-n-instance': '33333333-3333-4333-8333-333333333333' });
+    return response(wireSnapshot(''), { 'x-pi-n-instance': '33333333-3333-4333-8333-333333333333' });
   };
   try {
     await runQueries.snapshot();
@@ -969,9 +1550,9 @@ test('Settings receipts refresh defaults without selecting an unrelated Run or r
   const epoch = '33333333-3333-4333-8333-333333333333';
   const sent = { ...defaultConfig, model: 'test/first' };
   const newer = { ...defaultConfig, model: 'test/other-window' };
-  const unrelated = { ...emptySnapshot, runId: 'unrelated' };
+  const unrelated = { ...wireSnapshot('unrelated') };
   const bootstrap = { config: newer, hideCompileMode: true, snapshot: unrelated, dataPath: '/data', conversations: [], runs: [] };
-  const fresh = { ...emptySnapshot, runId: 'original', originalGoal: 'Refreshed' };
+  const fresh = { ...wireSnapshot('original', 2), originalGoal: 'Refreshed' };
   const calls: string[] = [];
   let compact = false;
   let target: string | null = null;
@@ -982,7 +1563,7 @@ test('Settings receipts refresh defaults without selecting an unrelated Run or r
     if (command === 'save_config') throw new TypeError('lost response after save');
     if (command === 'operation_status') {
       // save_config deliberately omits conversations, even for full receipts.
-      const saved = { config: sent, hideCompileMode: false, snapshot: target === null ? null : { ...emptySnapshot, runId: target },
+      const saved = { config: sent, hideCompileMode: false, snapshot: target === null ? null : wireSnapshot(target),
         dataPath: '/data', runs: [] };
       return response({ operationId: body.operationId, state: 'completed', ...(compact
         ? { response: null, outcome: { status: 200, runId: target || null, projection: 'bootstrap' } }
@@ -1002,10 +1583,14 @@ test('Settings receipts refresh defaults without selecting an unrelated Run or r
         const result = await settingsApi.saveConfig(sent, target || undefined);
         assert.deepEqual(result.config, newer);
         assert.equal(result.hideCompileMode, true);
-        assert.deepEqual(result.snapshot, target ? fresh : target === null && !compact ? null : emptySnapshot);
+        assert.deepEqual(result.snapshot, target ? fresh : compact ? emptySnapshot : target === null ? null : wireSnapshot(''));
         assert.deepEqual(calls.splice(0), ['save_config', 'operation_status', 'bootstrap', ...(target ? ['snapshot'] : [])]);
         assert.equal(sent.model, 'test/first');
       }
+      bootstrap.config = { ...newer, maxFeedback: -1 };
+      await assert.rejects(settingsApi.saveConfig(sent), CompletedWithoutResultError);
+      assert.deepEqual(calls.splice(0), ['save_config', 'operation_status', 'bootstrap']);
+      bootstrap.config = newer;
       target = 'wrong-run';
       await assert.rejects(settingsApi.saveConfig(sent, 'original'), CompletedWithoutResultError);
       assert.deepEqual(calls.splice(0), ['save_config', 'operation_status']);
@@ -1022,14 +1607,14 @@ test('full and compact receipts pin fork destinations and never recover a reset 
     const command = url.split('/').at(-1)!;
     const body = JSON.parse(String(init.body));
     calls.push(command);
-    if (command === 'bootstrap') return response({ config: defaultConfig, snapshot: emptySnapshot, conversations: [] },
+    if (command === 'bootstrap') return response({ config: defaultConfig, snapshot: wireSnapshot(''), conversations: [] },
       { 'x-pi-n-instance': '33333333-3333-4333-8333-333333333333' });
     if (command === 'operation_status') return response({ operationId: body.operationId, state: 'completed', ...(compact
       ? { response: null, outcome: { status: 200, runId: target || null, projection: target ? 'snapshot' : null } }
-      : { response: { status: 200, body: { result: { ...emptySnapshot, runId: target } } } }) });
+      : { response: { status: 200, body: { result: wireSnapshot(target) } } }) });
     if (command === 'snapshot') {
       assert.equal(body.runId, 'fork');
-      return response({ ...emptySnapshot, runId: 'fork', originalGoal: 'Latest fork' });
+      return response({ ...wireSnapshot('fork', 2), originalGoal: 'Latest fork' });
     }
     throw new TypeError('write response lost');
   });
@@ -1050,7 +1635,7 @@ test('full and compact receipts pin fork destinations and never recover a reset 
       assert.deepEqual(calls.splice(0), ['reset_workspace', 'operation_status']);
       target = '';
       if (compact) await assert.rejects(retentionApi.resetWorkspace(), CompletedWithoutResultError);
-      else assert.deepEqual(await retentionApi.resetWorkspace(), emptySnapshot);
+      else assert.deepEqual(await retentionApi.resetWorkspace(), wireSnapshot(''));
       assert.deepEqual(calls.splice(0), ['reset_workspace', 'operation_status']);
     }
   } finally { resetApiBaseForTest(); }
@@ -1066,7 +1651,7 @@ test('compact write receipts re-read only their own Run and preserve failures', 
     calls.push(command);
     if (command === 'snapshot') {
       if (calls.length > 1) assert.equal(JSON.parse(String(init.body)).runId, runId);
-      return response({ ...emptySnapshot, runId, phase: 'paused' }, { 'x-pi-n-instance': '33333333-3333-4333-8333-333333333333' });
+      return response({ ...wireSnapshot(runId), phase: 'paused' }, { 'x-pi-n-instance': '33333333-3333-4333-8333-333333333333' });
     }
     if (command === 'operation_status') return response({
       operationId: JSON.parse(String(init.body)).operationId, state: 'completed', response: null, outcome,
@@ -1089,6 +1674,36 @@ test('compact write receipts re-read only their own Run and preserve failures', 
   } finally { resetApiBaseForTest(); }
 });
 
+test('a receipt cannot authorize a projection outside the admitted contract', async context => {
+  resetApiBaseForTest();
+  const calls: string[] = [];
+  context.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const name = url.split('/').at(-1)!;
+    calls.push(name);
+    if (name === 'operation_epoch') return response(null, { 'x-pi-n-instance': '33333333-3333-4333-8333-333333333333' });
+    if (name === 'operation_status') return response({
+      operationId: JSON.parse(String(init.body)).operationId, state: 'completed', response: null,
+      outcome: { status: 200, runId: 'other', projection: 'snapshot' },
+    });
+    throw new TypeError('reply lost');
+  });
+  let recovered = 0;
+  try {
+    for (const [command, body] of [
+      ['extension_command', { operation: 'execute' }],
+      ['composer_command', { operation: 'send_queued' }],
+      ['save_config', {}],
+    ] as const) {
+      await assert.rejects(jsonRequest(command, body, {
+        recoverProjection: async () => { recovered++; return null; },
+      }), CompletedWithoutResultError);
+    }
+    assert.equal(recovered, 0);
+    assert.deepEqual(calls, ['operation_epoch', 'extension_command', 'operation_status',
+      'composer_command', 'operation_status', 'save_config', 'operation_status']);
+  } finally { resetApiBaseForTest(); }
+});
+
 test('a failed refresh after a confirmed write never makes its outcome uncertain again', async context => {
   resetApiBaseForTest();
   context.mock.timers.enable({ apis: ['setTimeout'] });
@@ -1105,10 +1720,10 @@ test('a failed refresh after a confirmed write never makes its outcome uncertain
     if (command === 'operation_status') {
       return response({ operationId, state: 'completed', ...(compact
         ? { response: null, outcome: { projection: 'snapshot', status: 200, runId } }
-        : { response: { status: 200, body: { result: { ...emptySnapshot, runId } } } }) });
+        : { response: { status: 200, body: { result: wireSnapshot(runId) } } }) });
     }
     assert.equal(command, 'snapshot');
-    if (calls.length === 1) return response(emptySnapshot, { 'x-pi-n-instance': '33333333-3333-4333-8333-333333333333' });
+    if (calls.length === 1) return response(wireSnapshot(''), { 'x-pi-n-instance': '33333333-3333-4333-8333-333333333333' });
     if (stalled) return new Promise<Response>(() => {});
     if (truncated) return new Response('{"result":');
     throw new TypeError('refresh failed');
@@ -1160,7 +1775,7 @@ for (const [failure, mode] of [['lost', 'graph'], ['stalled', 'graph'], ['lost',
     context.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
       const cmd = url.split('/').at(-1)!;
       calls.push(cmd);
-      if (calls.length === 1) return response(emptySnapshot, { 'x-pi-n-instance': 'eeeeeeee-3333-4333-8333-333333333333' });
+      if (calls.length === 1) return response(wireSnapshot(''), { 'x-pi-n-instance': 'eeeeeeee-3333-4333-8333-333333333333' });
       if (cmd === 'plan_goal_stream') {
         operationId = new Headers(init.headers).get('X-Pi-N-Operation');
         signal = init.signal!;
@@ -1178,7 +1793,7 @@ for (const [failure, mode] of [['lost', 'graph'], ['stalled', 'graph'], ['lost',
       }
       assert.equal(JSON.parse(String(init.body)).runId, runId);
       assert.equal(checks, 2, 'do not read a latest Run snapshot to guess the pending attempt');
-      return response({ ...emptySnapshot, runId, phase: 'completed' });
+      return response({ ...wireSnapshot(runId, 2), phase: 'completed' });
     });
     try {
       await runQueries.snapshot();
@@ -1212,21 +1827,23 @@ const compact = { ...foreign, status: 200, projection: 'planner' };
 for (const [name, wire, receipt] of [
   ['second Run', plannerFrame('run_started', { runId: 'other' })],
   ['second attempt', plannerFrame('run_started', foreign)],
-  ['live Run', plannerFrame('complete', { snapshot: { ...emptySnapshot, runId: 'other' } })],
-  ['live envelope', plannerFrame('complete', { runId: 'other', snapshot: { ...emptySnapshot, ...admitted } })],
-  ['live attempt', plannerFrame('complete', { ...emptySnapshot, ...foreign })],
-  ['live summary', plannerFrame('complete', { snapshot: { ...emptySnapshot, ...admitted, planning: foreign } })],
-  ['live envelope summary', plannerFrame('complete', { summary: foreign, snapshot: { ...emptySnapshot, ...admitted } })],
+  ['live Run', plannerFrame('complete', { snapshot: { ...wireSnapshot('other') } })],
+  ['live envelope', plannerFrame('complete', { runId: 'other', snapshot: { ...wireSnapshot(admitted.runId), ...admitted } })],
+  ['live attempt', plannerFrame('complete', { snapshot: { ...wireSnapshot(foreign.runId, 2), ...foreign } })],
+  ['unwrapped live result', plannerFrame('complete', { ...wireSnapshot(admitted.runId, 2), ...admitted })],
+  ['mixed live result', plannerFrame('complete', { snapshot: { ...wireSnapshot(admitted.runId), ...admitted }, error: 'conflict' })],
+  ['live summary', plannerFrame('complete', { snapshot: { ...wireSnapshot(admitted.runId), ...admitted, planning: foreign } })],
+  ['live envelope summary', plannerFrame('complete', { summary: foreign, snapshot: { ...wireSnapshot(admitted.runId), ...admitted } })],
   ['live failure Run', plannerFrame('error', { ...failed, runId: 'other' })],
   ['live failure summary', plannerFrame('error', { ...failed, summary: foreign })],
   ['live failure attempt', plannerFrame('error', { ...failed, planningId: 'B', summary: foreign })],
   ['pending attempt', '', { state: 'pending', pendingRunId: admitted.runId, pendingPlanningId: 'B' }],
   ['unpaired pending attempt', '', { state: 'pending', pendingPlanningId: 'B' }],
-  ['full Run', '', { response: { status: 200, body: { result: { snapshot: { ...emptySnapshot, runId: 'other' } } } } }],
-  ['full attempt', '', { response: { status: 200, body: { result: { snapshot: { ...emptySnapshot, ...foreign } } } } }],
-  ['full envelope', '', { response: { status: 200, body: { ...foreign, result: { snapshot: { ...emptySnapshot, ...admitted } } } } }],
+  ['full Run', '', { response: { status: 200, body: { result: { snapshot: { ...wireSnapshot('other') } } } } }],
+  ['full attempt', '', { response: { status: 200, body: { result: { snapshot: { ...wireSnapshot(foreign.runId, 2), ...foreign } } } } }],
+  ['full envelope', '', { response: { status: 200, body: { ...foreign, result: { snapshot: { ...wireSnapshot(admitted.runId), ...admitted } } } } }],
   ['full nested Run', '', { response: { status: 200, body: { result: {
-    snapshot: { ...emptySnapshot, ...admitted, planning: { ...admitted, runId: 'other' } },
+    snapshot: { ...wireSnapshot(admitted.runId), ...admitted, planning: { ...admitted, runId: 'other' } },
   } } } }],
   ['compact Run', '', { outcome: { ...compact, runId: 'other' } }],
   ['compact attempt', '', { outcome: compact }],
@@ -1246,7 +1863,7 @@ for (const [name, wire, receipt] of [
     }
     if (cmd === 'operation_status') return response(calls.length === 3
       ? { state: 'completed', operationId, ...receipt } : { state: 'unknown', operationId });
-    return response({ ...emptySnapshot, ...foreign }, { 'x-pi-n-instance': '99999999-9999-4999-8999-999999999999' });
+    return response({ ...wireSnapshot(foreign.runId, 2), ...foreign }, { 'x-pi-n-instance': '99999999-9999-4999-8999-999999999999' });
   });
   try {
     await runQueries.snapshot();
@@ -1268,12 +1885,13 @@ for (const [name, wire, receipt] of [
 });
 
 test('Planner JSON checks the operation separately from its refreshed revision', async t => {
+  await identifyBackend();
   const calls: string[] = [], events: PlanStreamEvent[] = [];
-  let result: unknown = { snapshot: { ...emptySnapshot, ...admitted } }, status = 200;
+  let result: unknown = { snapshot: { ...wireSnapshot(admitted.runId), ...admitted } }, status = 200;
   let planning = foreign;
   t.mock.method(globalThis, 'fetch', async (url: string) => {
     calls.push(url.split('/').at(-1)!);
-    if (url.endsWith('/snapshot')) return response({ ...emptySnapshot, ...foreign, planning });
+    if (url.endsWith('/snapshot')) return response({ ...wireSnapshot(foreign.runId, 2), ...foreign, planning: { ...planning, roles: {}, totalPlanningDuration: 0, modelDuration: 0 } });
     return Response.json(status === 200 ? { result } : result, { status });
   });
   const send = () => plannerApi.planGoalStream({ goal: 'goal', config: {} as never, mode: 'graph', revisionRunId: admitted.runId }, event => events.push(event));
@@ -1284,7 +1902,7 @@ test('Planner JSON checks the operation separately from its refreshed revision',
     await assert.rejects(send(), CompletedWithoutResultError);
     assert.deepEqual(events.splice(0), [{ type: 'run_started', ...admitted }, { type: 'planning_recovery', ...admitted }]);
   }
-  result = { summary: foreign, snapshot: { ...emptySnapshot, ...admitted } };
+  result = { summary: foreign, snapshot: { ...wireSnapshot(admitted.runId), ...admitted } };
   await assert.rejects(send(), CompletedWithoutResultError);
   status = 409;
   result = { ...failed, runId: 'other' };
@@ -1294,23 +1912,26 @@ test('Planner JSON checks the operation separately from its refreshed revision',
 });
 
 test('Planner checks the revision even when the first SSE frame is terminal', async t => {
+  await identifyBackend();
   const events: PlanStreamEvent[] = [];
   let wire = '';
   t.mock.method(globalThis, 'fetch', async () => new Response(wire));
-  for (wire of [started, plannerFrame('complete', { snapshot: { ...emptySnapshot, ...admitted } }), plannerFrame('error', failed)]) {
+  for (wire of [started, plannerFrame('complete', { snapshot: { ...wireSnapshot(admitted.runId), ...admitted } }), plannerFrame('error', failed)]) {
     await assert.rejects(plannerApi.planGoalStream({ goal: 'goal', config: {} as never, mode: 'graph', revisionRunId: 'other' }, event => events.push(event)), error => error instanceof Error && !(error instanceof ApiRequestError));
     assert.deepEqual(events, []);
   }
 });
 
 test('a terminal SSE projection cannot confirm an empty Run even without a preceding start', async t => {
+  await identifyBackend();
   const events: PlanStreamEvent[] = [];
-  t.mock.method(globalThis, 'fetch', async () => new Response(plannerFrame('complete', emptySnapshot)));
+  t.mock.method(globalThis, 'fetch', async () => new Response(plannerFrame('complete', wireSnapshot(''))));
   await assert.rejects(plannerApi.planGoalStream({ goal: 'goal', config: {} as never }, event => events.push(event)), CompletedWithoutResultError);
   assert.deepEqual(events, []);
 });
 
 test('a matching terminal SSE failure keeps its diagnostic and summary; Direct never takes a Planner log', async t => {
+  await identifyBackend();
   const events: PlanStreamEvent[] = [];
   const errorInfo = { code: 'CONFLICT', status: 409, message: failed.error, requestId: 'original' };
   let wire = started + plannerFrame('error', { ...failed, errorInfo });
@@ -1322,7 +1943,7 @@ test('a matching terminal SSE failure keeps its diagnostic and summary; Direct n
     return true;
   });
   assert.deepEqual(events.splice(0), [{ type: 'run_started', ...admitted }, { type: 'error', ...failed }]);
-  wire = started + plannerFrame('complete', { snapshot: { ...emptySnapshot, ...admitted, planType: 'serial' } });
+  wire = started + plannerFrame('complete', { snapshot: { ...wireSnapshot(admitted.runId), ...admitted, planType: 'serial' } });
   await send('serial');
   assert.deepEqual(events[0], { type: 'run_started', runId: admitted.runId });
   assert.ok(events[1].type === 'complete' && !events[1].completedPlanningId);
@@ -1336,14 +1957,14 @@ for (const exit of ['abort', 'throw'] as const) test(`Planner ${exit} during dis
   const body = new ReadableStream({
     start(stream) {
       stream.enqueue(new TextEncoder().encode(started + plannerFrame('planner', { raw: 'late' }) +
-        plannerFrame('complete', { snapshot: { ...emptySnapshot, ...admitted } })));
+        plannerFrame('complete', { snapshot: { ...wireSnapshot(admitted.runId), ...admitted } })));
     },
     cancel() { cancellations++; },
   });
   t.mock.method(globalThis, 'fetch', async (url: string) => {
     calls.push(url.split('/').at(-1)!);
     if (url.endsWith('/plan_goal_stream')) return new Response(body);
-    return response(emptySnapshot, { 'x-pi-n-instance': '99999999-9999-4999-8999-999999999999' });
+    return response(wireSnapshot(''), { 'x-pi-n-instance': '99999999-9999-4999-8999-999999999999' });
   });
   try {
     await runQueries.snapshot();
@@ -1369,7 +1990,7 @@ for (const source of ['SSE', 'pending receipt', 'Run-only receipt', 'Run-only SS
     const cmd = url.split('/').at(-1)!;
     calls.push(cmd);
     const body = JSON.parse(String(init.body));
-    if (cmd === 'snapshot') return response({ ...emptySnapshot, runId, planningId: pending ? 'failed-source' : 'later' },
+    if (cmd === 'snapshot') return response({ ...wireSnapshot(runId, 2), planningId: pending ? 'failed-source' : 'later' },
       { 'x-pi-n-instance': '99999999-9999-4999-8999-999999999999' });
     if (cmd === 'plan_goal_stream') {
       assert.equal(body.revisionRunId, runId);
@@ -1386,7 +2007,7 @@ for (const source of ['SSE', 'pending receipt', 'Run-only receipt', 'Run-only SS
     if (pending) return response({ operationId, state: 'pending', response: null, pendingRunId: runId,
       pendingPlanningId: source === 'Run-only receipt' ? undefined : planningId });
     if (source === 'Run-only SSE → full receipt') return response({ operationId, state: 'completed',
-      response: { status: 200, body: { result: { snapshot: { ...emptySnapshot, runId, planning: { runId, planningId } } } } } });
+      response: { status: 200, body: { result: { snapshot: { ...wireSnapshot(runId), planning: { runId, planningId, roles: {}, totalPlanningDuration: 0, modelDuration: 0 } } } } } });
     return response({ operationId, state: 'completed', outcome: { status: 200, runId, planningId, projection: 'planner' } });
   });
   try {
@@ -1415,7 +2036,7 @@ test('cancelling a stalled JSON Planner replay stops the body read without start
   const calls: string[] = [], events: PlanStreamEvent[] = [];
   t.mock.method(globalThis, 'fetch', async (url: string) => {
     calls.push(url.split('/').at(-1)!);
-    if (!url.endsWith('/plan_goal_stream')) return response(emptySnapshot, { 'x-pi-n-instance': '99999999-9999-4999-8999-999999999999' });
+    if (!url.endsWith('/plan_goal_stream')) return response(wireSnapshot(''), { 'x-pi-n-instance': '99999999-9999-4999-8999-999999999999' });
     const replay = response(null, { 'x-pi-n-replayed': '1' });
     replay.json = () => { reading.resolve(); return delayed.promise; };
     return replay;
@@ -1426,7 +2047,7 @@ test('cancelling a stalled JSON Planner replay stops the body read without start
     await reading.promise;
     controller.abort(new Error('cancelled body'));
     await assert.rejects(work, error => error === controller.signal.reason);
-    delayed.resolve({ result: { snapshot: { ...emptySnapshot, ...admitted } } });
+    delayed.resolve({ result: { snapshot: { ...wireSnapshot(admitted.runId), ...admitted } } });
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(events, []);
     assert.deepEqual(calls, ['snapshot', 'plan_goal_stream']);
@@ -1440,10 +2061,10 @@ test('cancelling the fresh Run read after a full receipt cannot publish a later 
   const events: PlanStreamEvent[] = [], calls: string[] = [];
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     calls.push(url.split('/').at(-1)!);
-    if (calls.length === 1) return response(emptySnapshot, { 'x-pi-n-instance': '99999999-9999-4999-8999-999999999999' });
+    if (calls.length === 1) return response(wireSnapshot(''), { 'x-pi-n-instance': '99999999-9999-4999-8999-999999999999' });
     if (url.endsWith('/plan_goal_stream')) return new Response(started);
     if (url.endsWith('/operation_status')) return response({ state: 'completed', operationId: JSON.parse(String(init.body)).operationId,
-      response: { status: 200, body: { result: { snapshot: { ...emptySnapshot, ...admitted } } } } });
+      response: { status: 200, body: { result: { snapshot: { ...wireSnapshot(admitted.runId), ...admitted } } } } });
     refreshing.resolve();
     return projection.promise; // Ignore cancellation and finish later.
   });
@@ -1453,7 +2074,7 @@ test('cancelling the fresh Run read after a full receipt cannot publish a later 
     await refreshing.promise;
     controller.abort(new Error('left'));
     await assert.rejects(work, error => error === controller.signal.reason);
-    projection.resolve(response({ ...emptySnapshot, ...foreign }));
+    projection.resolve(response({ ...wireSnapshot(foreign.runId, 2), ...foreign }));
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(events, [{ type: 'run_started', ...admitted }]);
     assert.deepEqual(calls, ['snapshot', 'plan_goal_stream', 'operation_status', 'snapshot']);
@@ -1468,7 +2089,7 @@ test('a failed Planner receipt restores the admitted Run even if run_started nev
   let submissions = 0;
   context.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     const command = url.split('/').at(-1);
-    if (command === 'snapshot') return response(emptySnapshot, {
+    if (command === 'snapshot') return response(wireSnapshot(''), {
       'x-pi-n-instance': '44444444-4444-4444-8444-444444444444',
     });
     if (command === 'plan_goal_stream') {
@@ -1522,7 +2143,7 @@ test('an interrupted Planner response recovers its completed receipt without sta
       globalThis.fetch = async (url, init) => {
         const command = String(url).split('/').at(-1)!;
         calls.push(command);
-        if (calls.length === 1) return response(emptySnapshot, {
+        if (calls.length === 1) return response(wireSnapshot(''), {
           'x-pi-n-instance': '44444444-4444-4444-8444-444444444444',
         });
         if (command === 'plan_goal_stream') {
@@ -1535,13 +2156,13 @@ test('an interrupted Planner response recovers its completed receipt without sta
         if (command === 'operation_status') {
           assert.ok(operationId);
           assert.equal(JSON.parse(String(init?.body)).operationId, operationId);
-          return response({ state: 'completed', response: { status: 200,
-            body: { result: { snapshot: { ...emptySnapshot, runId, phase: 'paused' } } },
+          return response({ operationId, state: 'completed', response: { status: 200,
+            body: { result: { snapshot: { ...wireSnapshot(runId), phase: 'paused' } } },
           } });
         }
         assert.equal(command, 'snapshot');
         assert.equal(JSON.parse(String(init?.body)).runId, runId);
-        return response({ ...emptySnapshot, runId, phase: 'completed' });
+        return response({ ...wireSnapshot(runId, 2), phase: 'completed' });
       };
       await runQueries.snapshot();
       const result = await plannerApi.planGoalStream({ goal: 'goal', config: {} as never }, event => events.push(event.type));
@@ -1563,9 +2184,9 @@ test('a confirmed Planner receipt survives a failed snapshot read but cannot rev
     if (command === 'operation_status') return response({ state: 'completed', operationId: body.operationId,
       outcome: { status: 200, runId, planningId: 'turn', projection: 'planner' } });
     assert.equal(command, 'snapshot');
-    if (!body.runId) return response(emptySnapshot, { 'x-pi-n-instance': '55555555-5555-4555-8555-555555555555' });
+    if (!body.runId) return response(wireSnapshot(''), { 'x-pi-n-instance': '55555555-5555-4555-8555-555555555555' });
     assert.equal(body.runId, runId);
-    if (deleted) return Response.json({ error: 'Run not found' }, { status: 404 });
+    if (deleted) return Response.json({ errorInfo: { code: 'RUN_NOT_FOUND', message: 'Run not found', status: 404 } }, { status: 404 });
     throw new TypeError('read failed');
   });
   try {
@@ -1588,22 +2209,27 @@ test('Planner cannot complete from a malformed or mismatched operation receipt',
   resetApiBaseForTest();
   t.after(resetApiBaseForTest);
   const events: PlanStreamEvent[] = [], calls: string[] = [];
-  let token: string | undefined;
+  const contradictions = [
+    { operationId: 'other' }, { operationId: '' }, { operationId: undefined },
+    { outcome: compact }, { pendingRunId: 'other' },
+    { state: 'pending', pendingRunId: admitted.runId, pendingPlanningId: admitted.planningId },
+  ];
+  let invalid: typeof contradictions[number];
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     calls.push(url.split('/').at(-1)!);
-    if (url.endsWith('/snapshot')) return response({ ...emptySnapshot, ...admitted },
+    if (url.endsWith('/snapshot')) return response({ ...wireSnapshot(admitted.runId), ...admitted },
       { 'x-pi-n-instance': '55555555-5555-4555-8555-555555555555' });
     if (url.endsWith('/plan_goal_stream')) return new Response(started);
-    return response({ state: 'completed', operationId: token ?? JSON.parse(String(init.body)).operationId,
-      response: { status: 200, body: { result: { snapshot: { ...emptySnapshot, ...admitted } } } },
-      outcome: token === undefined ? compact : undefined });
+    return response({ state: 'completed', operationId: JSON.parse(String(init.body)).operationId,
+      response: { status: 200, body: { result: { snapshot: { ...wireSnapshot(admitted.runId), ...admitted } } } },
+      ...invalid });
   });
   await runQueries.snapshot();
-  for (token of ['other', '', undefined]) {
+  for (invalid of contradictions) {
     await assert.rejects(plannerApi.planGoalStream({ goal: 'goal', config: {} as never }, event => events.push(event)), hasUnknownOutcome);
     assert.deepEqual(events.splice(0), [{ type: 'run_started', ...admitted }]);
   }
-  assert.deepEqual(calls, ['snapshot', ...Array(3).fill(['plan_goal_stream', 'operation_status']).flat()]);
+  assert.deepEqual(calls, ['snapshot', ...Array(contradictions.length).fill(['plan_goal_stream', 'operation_status']).flat()]);
 });
 
 test('an interrupted Planner with no receipt retains its operation identity and uncertain outcome', async () => {
@@ -1612,7 +2238,7 @@ test('an interrupted Planner with no receipt retains its operation identity and 
   let operationId: string | null = null;
   globalThis.fetch = async (url, init) => {
     const command = String(url).split('/').at(-1)!;
-    if (command === 'snapshot') return response(emptySnapshot, {
+    if (command === 'snapshot') return response(wireSnapshot(''), {
       'x-pi-n-instance': '55555555-5555-4555-8555-555555555555',
     });
     if (command === 'operation_status') return response({ state: 'unknown', response: null });
@@ -1630,6 +2256,7 @@ test('an interrupted Planner with no receipt retains its operation identity and 
 
 test('aborting a Planner POST retires history reads started during the write', async t => {
   resetApiBaseForTest();
+  await identifyBackend();
   t.after(resetApiBaseForTest);
   const history = Promise.withResolvers<Response>();
   const stream = Promise.withResolvers<Response>();
@@ -1640,7 +2267,7 @@ test('aborting a Planner POST retires history reads started during the write', a
     if (String(url).endsWith('/plan_goal_stream')) return stream.promise;
     assert.equal(String(url), '/api/history');
     if (++reads === 1) return history.promise;
-    return response({ ...emptySnapshot, runId, title: 'new' });
+    return response({ ...wireSnapshot(runId), title: 'new' });
   });
   const planning = plannerApi.planGoalStream({ goal: 'goal', config: {} as never, mode: 'graph' }, () => {}, controller.signal);
   const during = historyApi.history(runId);
@@ -1648,7 +2275,7 @@ test('aborting a Planner POST retires history reads started during the write', a
   stream.reject(controller.signal.reason);
   await assert.rejects(planning, e => e === controller.signal.reason);
   const after = historyApi.history(runId);
-  history.resolve(response({ ...emptySnapshot, runId, title: 'old' }));
+  history.resolve(response({ ...wireSnapshot(runId), title: 'old' }));
   assert.equal((await during).title, 'old');
   assert.equal((await after).title, 'new');
   assert.equal(reads, 2);
@@ -1663,7 +2290,7 @@ test('cancelling a Planner stream preserves the cancellation reason without quer
   globalThis.fetch = async url => {
     const command = String(url).split('/').at(-1)!;
     calls.push(command);
-    if (command === 'snapshot') return response(emptySnapshot, {
+    if (command === 'snapshot') return response(wireSnapshot(''), {
       'x-pi-n-instance': '66666666-6666-4666-8666-666666666666',
     });
     return new Response(new ReadableStream({ start(stream) {
@@ -1690,15 +2317,16 @@ test('ApiRequestError stringifies with standard Error prefix so UI error localiz
 
 test('verified snapshot deltas validate only appended events and reject malformed activity', () => {
   let reads = 0;
-  const base = validateSnapshot({ ...emptySnapshot, runId: 'incremental', events: [
-    { sequence: 1, get type() { reads++; return 'started'; } }, { sequence: 2, type: 'finished' },
+  const base = validateSnapshot({ ...wireSnapshot('incremental', 2), events: [
+    { sequence: 1, timestamp: 1, get type() { reads++; return 'started'; } }, { sequence: 2, type: 'finished', timestamp: 2 },
   ] });
   const patch = { baseVersion: 'a', version: 'b', set: { title: 'test' }, removed: [], afterSequence: 2, events: [] };
   const next = applySnapshotDelta(base, 'a', 'b', patch);
   assert.equal(next.events, base.events);
   assert.equal(reads, 1);
   const store = new RunSnapshotStore(base);
-  const append = applySnapshotDelta(base, 'a', 'b', { ...patch, events: [{ sequence: 3, type: 'finished', timestamp: 2 }] });
+  const append = applySnapshotDelta(base, 'a', 'b', { ...patch,
+    set: { eventCursor: 3, capabilities: runCapabilitiesFixture(base.runId, 3) }, events: [{ sequence: 3, type: 'finished', timestamp: 2 }] });
   store.commit(append);
   assert.equal(store.getView().events, append.events);
   assert.equal(store.latest(base.runId)?.events, append.events);
@@ -1712,7 +2340,7 @@ test('verified snapshot deltas validate only appended events and reject malforme
 });
 
 test('snapshot deltas do not trust replacement graph or nodes sharing a verified history', () => {
-  const base = validateSnapshot({ ...emptySnapshot, runId: 'shared-history',
+  const base = validateSnapshot({ ...wireSnapshot('shared-history'),
     events: [{ sequence: 1, timestamp: 1, type: 'started' }] });
   const delta = { baseVersion: 'a', version: 'b', set: { title: 'new' }, removed: [], afterSequence: 1, events: [] };
   for (const replacement of [
@@ -1729,7 +2357,7 @@ test('snapshot deltas do not trust replacement graph or nodes sharing a verified
 });
 
 test('metadata-only deltas reuse the immutable event history', () => {
-  const base = { ...emptySnapshot, runId: 'metadata-only',
+  const base = { ...wireSnapshot('metadata-only'),
     events: [{ sequence: 1, timestamp: 1, type: 'started' }] };
   Object.freeze(base.events[0]); Object.freeze(base.events); Object.freeze(base);
   const next = applySnapshotDelta(base, 'v1', 'v2', {
@@ -1744,7 +2372,7 @@ test('Planner heartbeats reset the idle deadline and a stalled stream follows th
   resetApiBaseForTest();
   const calls: string[] = [], events: any[] = [];
   const runId = 'stalled-run', planningId = 'stalled-turn';
-  const completed = { ...emptySnapshot, runId, phase: 'completed' };
+  const completed = { ...wireSnapshot(runId, 2), phase: 'completed' };
   const tick = () => new Promise<void>(resolve => setImmediate(resolve));
   let controller!: ReadableStreamDefaultController<Uint8Array>;
   let operationId: string | null = null, checks = 0, cancelled = false;
@@ -1753,7 +2381,7 @@ test('Planner heartbeats reset the idle deadline and a stalled stream follows th
   context.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     const command = String(url).split('/').at(-1)!;
     calls.push(command);
-    if (calls.length === 1) return response(emptySnapshot, {
+    if (calls.length === 1) return response(wireSnapshot(''), {
       'x-pi-n-instance': '22222222-2222-4222-8222-222222222222',
     });
     if (command === 'plan_goal_stream') {
@@ -1816,13 +2444,13 @@ test('cancelling while the original Planner receipt is pending stops recovery re
   const abort = new AbortController();
   const calls: string[] = [];
   context.mock.timers.enable({ apis: ['setTimeout'] });
-  context.mock.method(globalThis, 'fetch', async (url: string) => {
+  context.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     const command = String(url).split('/').at(-1)!;
     calls.push(command);
-    if (command === 'snapshot') return response(emptySnapshot, {
+    if (command === 'snapshot') return response(wireSnapshot(''), {
       'x-pi-n-instance': '33333333-3333-4333-8333-333333333333',
     });
-    if (command === 'operation_status') return response({ state: 'pending' });
+    if (command === 'operation_status') return response({ operationId: JSON.parse(String(init.body)).operationId, state: 'pending' });
     return new Response('', { headers: { 'Content-Type': 'text/event-stream' } });
   });
   try {
@@ -1853,12 +2481,14 @@ test('a restarted Planner reports the admitted attempt once without polling a de
   } finally { resetApiBaseForTest(); }
 });
 
+const existingToken = () => `${crypto.randomUUID()}:${Date.now()}:${crypto.randomUUID()}`;
+
 for (const result of ['recovered', 'exhausted', 'cancelled', 'deadline'] as const) {
   test(`write receipt probes after a restart stay bound to the original operation: ${result}`, async t => {
     resetApiBaseForTest();
     t.after(resetApiBaseForTest);
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const operationId = 'original-token', runId = 'edited-run';
+    const operationId = existingToken(), runId = 'edited-run';
     const abort = new AbortController();
     const calls: string[] = [], probes: string[] = [];
     const tick = async (ms = 0) => {
@@ -1898,6 +2528,7 @@ test('write receipt retries never reinterpret a 409, an explicit refusal, or a p
   t.after(resetApiBaseForTest);
   const calls: string[] = [];
   let scenario = '';
+  const operationId = existingToken();
   t.mock.method(globalThis, 'fetch', async (url: string) => {
     const command = url.split('/').at(-1)!;
     calls.push(command);
@@ -1908,11 +2539,11 @@ test('write receipt retries never reinterpret a 409, an explicit refusal, or a p
     if (scenario === 'conflict' || scenario === 'refused') {
       return Response.json({ error: 'old token', errorInfo: { code: 'OPERATION_OUTCOME_UNKNOWN' } }, { status: 409 });
     }
-    return response({ state: scenario, operationId: 'old', response: null });
+    return response({ state: scenario, operationId, response: null });
   });
   for (scenario of ['conflict', 'refused', 'busy', 'pending', 'unknown']) {
     calls.length = 0;
-    await assert.rejects(jsonRequest('control', { action: 'pause', runId: 'run' }, { operationId: 'old' }),
+    await assert.rejects(jsonRequest('control', { action: 'pause', runId: 'run' }, { operationId }),
       error => hasUnknownOutcome(error) && (scenario !== 'conflict' || error instanceof ApiRequestError && error.status === 409));
     assert.deepEqual(calls, scenario === 'conflict' ? ['control'] : ['control', 'operation_status']);
   }
@@ -1921,7 +2552,7 @@ test('write receipt retries never reinterpret a 409, an explicit refusal, or a p
 test('a truncated 409 cannot borrow a previous write’s successful receipt', async t => {
   resetApiBaseForTest();
   t.after(resetApiBaseForTest);
-  const operationId = 'reused-token';
+  const operationId = existingToken();
   const calls: string[] = [];
   let replayed: string | undefined;
   t.mock.method(globalThis, 'fetch', async (url: string) => {
@@ -1932,7 +2563,7 @@ test('a truncated 409 cannot borrow a previous write’s successful receipt', as
     });
     assert.equal(command, 'operation_status');
     return response({ operationId, state: 'completed', response: {
-      status: 200, body: { result: { ...emptySnapshot, runId: 'run', approved: true } },
+      status: 200, body: { result: { ...wireSnapshot('run'), approved: true } },
     } });
   });
   for (replayed of ['1', undefined, '0']) {
@@ -1946,7 +2577,7 @@ test('a truncated 409 cannot borrow a previous write’s successful receipt', as
 test('a truncated dispatched error can recover its matching full or compact failure', async t => {
   resetApiBaseForTest();
   t.after(resetApiBaseForTest);
-  const operationId = 'current-write';
+  const operationId = existingToken();
   const calls: string[] = [];
   let status: number, compact: boolean;
   t.mock.method(globalThis, 'fetch', async (url: string) => {
@@ -1983,7 +2614,7 @@ test('rotating Tauri ports cannot multiply the receipt probe budget', async t =>
     throw new TypeError('backend rotated');
   });
   const failure = assert.rejects(jsonRequest('control', { action: 'pause', runId: 'run' },
-    { operationId: 'original' }), hasUnknownOutcome);
+    { operationId: existingToken() }), hasUnknownOutcome);
   for (const delay of [0, 250, 500]) {
     t.mock.timers.tick(delay);
     await new Promise(resolve => setImmediate(resolve));

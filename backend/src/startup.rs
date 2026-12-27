@@ -31,12 +31,15 @@ struct Selection {
 
 impl DataDirectory {
     pub(crate) fn open(self, load_selected: bool) -> Result<Runtime, String> {
-        let runtime = Runtime::open_primary_with_lease(&self.root, load_selected, self.lease)?;
+        // Preferences belong to the configured profile, not to a database
+        // generation. Only Run data follows the format-specific selection.
+        let profile = self.redirect.as_ref().map_or(&self.root, |redirect| &redirect.configured);
+        let runtime = Runtime::open_primary_with_lease(&self.root, profile, load_selected, self.lease)?;
         if let Some(redirect) = self.redirect {
             if let Some((original, version)) = redirect.incompatible {
                 write_selection(&redirect.configured, &self.root)?;
                 eprintln!(
-                    "[Pi^n] Database format {version} at {} is incompatible with format {}. Using {}; previous data is preserved.",
+                    "[Pi^n] Unsupported database at {} (user_version={version}). Using v{} at {}; previous data is preserved.",
                     original.display(), store::FORMAT_VERSION, self.root.join("events.sqlite").display()
                 );
             } else {
@@ -103,9 +106,9 @@ pub(crate) fn select(requested: &Path) -> Result<DataDirectory, String> {
     let mut index = 1u64;
     loop {
         let name = if index == 1 {
-            format!("format-{}", store::FORMAT_VERSION)
+            format!("format-v{}", store::FORMAT_VERSION)
         } else {
-            format!("format-{}-{index}", store::FORMAT_VERSION)
+            format!("format-v{}-{index}", store::FORMAT_VERSION)
         };
         index = index
             .checked_add(1)
@@ -152,7 +155,7 @@ pub(crate) fn select(requested: &Path) -> Result<DataDirectory, String> {
 }
 
 fn selection_path(root: &Path) -> PathBuf {
-    root.join(format!("startup-format-{}.json", store::FORMAT_VERSION))
+    root.join(format!("startup-format-v{}.json", store::FORMAT_VERSION))
 }
 
 fn read_selection(root: &Path) -> Result<Option<Selection>, String> {
@@ -162,7 +165,7 @@ fn read_selection(root: &Path) -> Result<Option<Selection>, String> {
     let selection: Selection =
         serde_json::from_slice(&fs::read(path).map_err(|error| error.to_string())?)
             .map_err(|error| format!("Invalid startup data directory selection: {error}"))?;
-    let prefix = format!("format-{}", store::FORMAT_VERSION);
+    let prefix = format!("format-v{}", store::FORMAT_VERSION);
     let valid_directory = selection.directory == prefix
         || selection
             .directory
@@ -273,7 +276,7 @@ mod tests {
         let root = temp.path().canonicalize().unwrap();
         let before = unsupported(&root, 0);
         let selected = select(&root).unwrap();
-        assert_eq!(selected.root, root.join("format-1"));
+        assert_eq!(selected.root, root.join("format-v1"));
         assert!(!selected.root.join("events.sqlite").exists());
         assert!(runtime_lock::acquire(&root).is_err());
         assert!(runtime_lock::acquire(&selected.root).is_err());
@@ -293,12 +296,12 @@ mod tests {
         let runtime = open(&root, true).unwrap();
         assert_eq!(runtime.root, root);
         assert_eq!(runtime.state.run_id, "retained");
-        assert!(!root.join("format-1").exists());
+        assert!(!root.join("format-v1").exists());
     }
 
     #[test]
     fn startup_preserves_incompatible_data_and_reuses_its_new_store() {
-        for version in [0, 999] {
+        for version in [0, store::FORMAT_VERSION, 999] {
             let temp = TempDir::new().unwrap();
             let root = temp.path().canonicalize().unwrap();
             let before = unsupported(&root, version);
@@ -310,7 +313,7 @@ mod tests {
             )
             .unwrap();
             let mut runtime = open(&root, false).unwrap();
-            let selected = root.join("format-1");
+            let selected = root.join("format-v1");
             assert_eq!(runtime.root, selected);
             assert!(runtime.store.runs().unwrap().is_empty());
             assert!(!selected.join("config.json").exists());
@@ -332,8 +335,31 @@ mod tests {
                 fs::read_to_string(root.join("config.json")).unwrap(),
                 "incompatible config"
             );
-            assert!(!root.join("format-1-2").exists());
+            assert!(!root.join("format-v1-2").exists());
         }
+    }
+
+    #[test]
+    fn startup_keeps_profile_preferences_separate_from_run_format() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let original = unsupported(&root, 1);
+        let settings = root.join("config.json");
+        let saved = r#"{"model":"test/model","autoApprove":false,"feedbackEnabled":"invalid"}"#;
+        fs::write(&settings, saved).unwrap();
+        {
+            let runtime = open(&root, false).unwrap();
+            let mut config = runtime.app.settings.load().unwrap().unwrap();
+            assert_eq!(config.model, "test/model");
+            assert!(!config.auto_approve && !config.feedback_enabled);
+            assert_eq!(fs::read_to_string(&settings).unwrap(), saved);
+            config.max_parallel = 7;
+            runtime.save_default_config(&config).unwrap();
+            assert!(!runtime.root.join("config.json").exists());
+        }
+        let runtime = open(&root, true).unwrap();
+        assert_eq!(runtime.app.settings.load().unwrap().unwrap().max_parallel, 7);
+        assert_eq!(fs::read(root.join("events.sqlite")).unwrap(), original);
     }
 
     #[test]
@@ -344,9 +370,40 @@ mod tests {
         assert!(root.join("events.sqlite-wal").exists());
         let runtime = open(&root, false).unwrap();
         assert_eq!(runtime.root, root);
-        assert!(!root.join("format-1").exists());
+        assert!(!root.join("format-v1").exists());
         drop(runtime);
         drop(store);
+    }
+
+    #[test]
+    fn startup_refuses_to_initialize_over_orphaned_sqlite_files() {
+        for name in [
+            "events.sqlite-wal",
+            "events.sqlite-shm",
+            "events.sqlite-journal",
+        ] {
+            for truncated in [false, true] {
+                let temp = TempDir::new().unwrap();
+                let root = temp.path();
+                let database = root.join("events.sqlite");
+                if truncated {
+                    fs::write(&database, []).unwrap();
+                }
+                let sidecar = root.join(name);
+                fs::write(&sidecar, b"preserve").unwrap();
+                let error = select(root).err().expect("must fail before SQLite opens");
+                assert!(error.contains(name), "{error}");
+                // Private Compile and standalone tools open the store directly.
+                let error = Runtime::open(root).err().expect("direct open must also fail");
+                assert!(error.contains(name), "{error}");
+                assert_eq!(fs::read(sidecar).unwrap(), b"preserve");
+                assert_eq!(database.exists(), truncated);
+                if truncated {
+                    assert_eq!(fs::metadata(database).unwrap().len(), 0);
+                }
+                assert!(!selection_path(root).exists());
+            }
+        }
     }
 
     #[test]
@@ -363,7 +420,7 @@ mod tests {
         )
         .unwrap();
         let runtime = open(&root, true).unwrap();
-        assert_eq!(runtime.root, root.join("format-1"));
+        assert_eq!(runtime.root, root.join("format-v1"));
         assert_eq!(runtime.state.run_id, "retained");
         assert!(!root.join("events.sqlite").exists());
         assert_eq!(
@@ -388,13 +445,13 @@ mod tests {
                 .unwrap();
             } else {
                 fs::rename(
-                    root.join("format-1/events.sqlite"),
-                    root.join("format-1/saved.sqlite"),
+                    root.join("format-v1/events.sqlite"),
+                    root.join("format-v1/saved.sqlite"),
                 )
                 .unwrap();
             }
             assert!(open(&root, false).is_err());
-            assert!(!root.join("format-1-2").exists());
+            assert!(!root.join("format-v1-2").exists());
             assert_eq!(fs::read(root.join("events.sqlite")).unwrap(), before);
         }
     }
@@ -411,7 +468,7 @@ mod tests {
             database
                 .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
                 .unwrap(),
-            1
+            store::FORMAT_VERSION
         );
     }
 
@@ -420,11 +477,11 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let root = temp.path().canonicalize().unwrap();
         unsupported(&root, 0);
-        fs::create_dir(root.join("format-1")).unwrap();
-        fs::write(root.join("format-1/keep.txt"), "unowned").unwrap();
-        let incompatible = root.join("format-1-2");
+        fs::create_dir(root.join("format-v1")).unwrap();
+        fs::write(root.join("format-v1/keep.txt"), "unowned").unwrap();
+        let incompatible = root.join("format-v1-2");
         let before = unsupported(&incompatible, 999);
-        let selected = root.join("format-1-3");
+        let selected = root.join("format-v1-3");
         let runtime = open(&root, false).unwrap();
         assert_eq!(runtime.root, selected);
         assert_eq!(
@@ -432,12 +489,12 @@ mod tests {
             before
         );
         assert_eq!(
-            fs::read_to_string(root.join("format-1/keep.txt")).unwrap(),
+            fs::read_to_string(root.join("format-v1/keep.txt")).unwrap(),
             "unowned"
         );
         drop(runtime);
         assert_eq!(open(&root, false).unwrap().root, selected);
-        assert!(!root.join("format-1-4").exists());
+        assert!(!root.join("format-v1-4").exists());
     }
 
     #[test]
@@ -447,12 +504,12 @@ mod tests {
         unsupported(&root, 0);
         let original = runtime_lock::acquire(&root).unwrap();
         assert!(open(&root, false).is_err());
-        assert!(!root.join("format-1").exists());
+        assert!(!root.join("format-v1").exists());
         drop(original);
-        let candidate = root.join("format-1");
+        let candidate = root.join("format-v1");
         let active = Runtime::open(&candidate).unwrap();
         assert!(open(&root, false).is_err());
-        assert!(!root.join("format-1-2").exists());
+        assert!(!root.join("format-v1-2").exists());
         drop(active);
     }
 
@@ -465,15 +522,22 @@ mod tests {
             if invalid_schema {
                 let database = Connection::open(&path).unwrap();
                 database
-                    .execute_batch("PRAGMA user_version=1; CREATE TABLE unexpected(payload TEXT);")
+                    .pragma_update(None, "application_id", store::APPLICATION_ID)
+                    .unwrap();
+                database.pragma_update(None, "user_version", store::FORMAT_VERSION).unwrap();
+                database
+                    .execute_batch("CREATE TABLE unexpected(payload TEXT);")
                     .unwrap();
             } else {
                 fs::write(&path, "not a SQLite database").unwrap();
             }
             let before = fs::read(&path).unwrap();
+            // Reject at the read-only probe. Even closing an unused writer
+            // can checkpoint an orphaned WAL into a truncated database.
+            assert!(select(&root).is_err());
             assert!(open(&root, false).is_err());
             assert_eq!(fs::read(&path).unwrap(), before);
-            assert!(!root.join("format-1").exists());
+            assert!(!root.join("format-v1").exists());
         }
     }
 
@@ -485,16 +549,16 @@ mod tests {
         let target = temp.path().join("other");
         let runtime = Runtime::open(&target).unwrap();
         drop(runtime);
-        let link = root.join("format-1");
+        let link = root.join("format-v1");
         crate::path_safety::directory_link(&target, &link);
         let result = open(&root, false);
         assert!(
             result.is_err()
-                || result.unwrap().root == root.canonicalize().unwrap().join("format-1-2")
+                || result.unwrap().root == root.canonicalize().unwrap().join("format-v1-2")
         );
         assert!(fs::read_dir(&target)
             .unwrap()
-            .all(|entry| entry.unwrap().file_name() != "format-1-2"));
+            .all(|entry| entry.unwrap().file_name() != "format-v1-2"));
         crate::path_safety::remove_directory_link(&link);
     }
 }

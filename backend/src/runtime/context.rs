@@ -19,13 +19,13 @@ pub(crate) struct AppContext {
 }
 
 impl AppContext {
-    pub(super) fn new(root: &Path, lease: Arc<RuntimeLock>, primary: &Store) -> Self {
+    pub(super) fn new(root: &Path, settings_root: &Path, lease: Arc<RuntimeLock>, primary: &Store) -> Self {
         Self {
             root: root.into(),
             readers: crate::store::ReaderPool::new(root.join("events.sqlite")),
             retention: database_id(root).map(|id| (id, primary.retention.clone())),
             settings: SettingsStore {
-                root: root.into(),
+                root: settings_root.into(),
                 writer: Mutex::new(()),
                 #[cfg(windows)]
                 replacement: RwLock::new(()),
@@ -68,13 +68,58 @@ fn database_id(root: &Path) -> Option<u128> {
 }
 
 /// Global UI preferences live alongside defaults, never in historical Run configs.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SavedSettings {
     #[serde(flatten)]
     pub config: Config,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hide_compile_mode: bool,
+}
+
+impl SavedSettings {
+    /// Decode preferences independently. A bad field must neither resurrect a
+    /// Run's opt-ins nor discard unrelated choices such as manual approval.
+    fn decode(bytes: &[u8]) -> Self {
+        let value: serde_json::Value = serde_json::from_slice(bytes).unwrap_or_default();
+        let mut config = Config::default();
+        macro_rules! preference {
+            ($key:literal, $field:ident) => {
+                if let Ok(parsed) = serde_json::from_value(value[$key].clone()) {
+                    config.$field = parsed;
+                }
+            };
+        }
+        preference!("repository", repository);
+        preference!("model", model);
+        preference!("thinkingLevel", thinking_level);
+        preference!("maxParallel", max_parallel);
+        preference!("maxFeedback", max_feedback);
+        preference!("autoApprove", auto_approve);
+        preference!("postTaskReview", post_task_review);
+        preference!("feedbackEnabled", feedback_enabled);
+        preference!("isolatedWorkspacesEnabled", isolated_workspaces_enabled);
+        #[cfg(feature = "fixture")]
+        {
+            preference!("engine", engine);
+            preference!("piCommand", pi_command);
+            preference!("piArgs", pi_args);
+        }
+        for role in ["planner", "nodeAgent"] {
+            let saved = &value["roleModels"][role];
+            if saved.is_object() {
+                config.role_models.insert(role.into(), crate::model::RoleModelConfig {
+                    model: saved["model"].as_str().unwrap_or_default().to_owned(),
+                    thinking_level: saved["thinkingLevel"].as_str().map(str::to_owned),
+                });
+            }
+        }
+        config.reset_invalid_model_settings();
+        Self {
+            config,
+            hide_compile_mode: value["hideCompileMode"].as_bool().unwrap_or_default(),
+        }
+    }
 }
 
 pub(crate) struct StartupSettings {
@@ -94,25 +139,18 @@ pub(crate) struct SettingsStore {
 
 impl SettingsStore {
     /// UI defaults and prewarming share the same source priority. A Run's
-    /// environment and historical workspace policy never become global settings.
+    /// environment never becomes a global setting.
     pub(crate) fn startup(&self, fallback: impl FnOnce() -> Option<Config>) -> Option<StartupSettings> {
         let (mut config, hide_compile_mode) = match self.load_settings().ok().flatten() {
             Some(saved) => (saved.config, saved.hide_compile_mode),
             None => (fallback()?, false),
         };
         config.environment = None;
-        config.clear_legacy_workspace_settings();
         config.max_feedback = crate::model::normalize_max_feedback(config.max_feedback);
         config.max_parallel = crate::model::normalize_max_parallel(config.max_parallel);
-        // An invalid historical selection cannot start a worker. Other user
-        // preferences, especially approval policy, remain independently usable.
-        let selected = config.validate_model_selection().is_ok();
-        if !selected {
-            config.model.clear();
-            config.role_models.clear();
-            config.thinking_level = crate::model::default_thinking_level();
-        }
-        let prewarm = selected && !hide_compile_mode && !config.repository.trim().is_empty();
+        config.reset_invalid_model_settings();
+        let prewarm = !hide_compile_mode && !config.repository.trim().is_empty()
+            && (!config.model.is_empty() || config.role_models.get("planner").is_some_and(|s| !s.model.is_empty()));
         Some(StartupSettings { config, hide_compile_mode, prewarm })
     }
 
@@ -130,16 +168,7 @@ impl SettingsStore {
         };
         #[cfg(windows)]
         drop(reader);
-        let mut value: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        // Only global defaults inherit the new policy, never saved Run configs.
-        if let Some(settings) = value.as_object_mut() {
-            settings.entry("feedbackEnabled").or_insert(true.into());
-        }
-        let mut settings: SavedSettings =
-            serde_json::from_value(value).map_err(|e| e.to_string())?;
-        settings.config.clear_legacy_workspace_settings();
-        Ok(Some(settings))
+        Ok(Some(SavedSettings::decode(&bytes)))
     }
 
     pub(crate) fn replace(&self, config: &Config, hide_compile_mode: Option<bool>) -> Result<(), String> {
@@ -174,7 +203,6 @@ impl SettingsStore {
 
     fn publish(&self, mut config: Config, hide_compile_mode: bool) -> Result<(), String> {
         config.environment = None;
-        config.clear_legacy_workspace_settings();
         let bytes = serde_json::to_vec_pretty(&SavedSettings { config, hide_compile_mode })
             .map_err(|e| e.to_string())?;
         let write = || -> std::io::Result<()> {
@@ -199,6 +227,33 @@ impl SettingsStore {
 mod tests {
     use super::*;
     use crate::runtime::Runtime;
+
+    #[test]
+    fn invalid_preferences_default_independently_without_rewriting_the_file() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Runtime::open_lazy(root.path()).unwrap();
+        let path = root.path().join("config.json");
+        let raw = br#"{"repository":"repo","model":"invalid","autoApprove":false,
+            "feedbackEnabled":"true","isolatedWorkspacesEnabled":42,"hideCompileMode":"no",
+            "thinkingLevel":"obsolete","roleModels":{"partitioner":{"model":"old/model"},
+            "planner":{"model":"valid/planner","thinkingLevel":"bad"},"nodeAgent":{"model":42,"thinkingLevel":"high"}},
+            "maxParallel":"old","maxFeedback":6,"strictWorkspaceIsolation":true}"#;
+        fs::write(&path, raw).unwrap();
+        let saved = runtime.app.settings.load_settings().unwrap().unwrap();
+        let config = saved.config;
+        assert!(!saved.hide_compile_mode && !config.auto_approve);
+        assert!(!config.feedback_enabled && !config.isolated_workspaces_enabled);
+        assert!(config.model.is_empty());
+        assert_eq!(config.thinking_level, Config::default().thinking_level);
+        assert_eq!(config.max_parallel, Config::default().max_parallel);
+        assert_eq!(config.max_feedback, 6);
+        assert_eq!(config.role_models.len(), 2);
+        assert_eq!(config.role_models["nodeAgent"].thinking_level.as_deref(), Some("high"));
+        assert!(config.role_models["nodeAgent"].model.is_empty());
+        assert_eq!(config.role_models["planner"].model, "valid/planner");
+        assert_eq!(config.role_models["planner"].thinking_level, None);
+        assert_eq!(fs::read(path).unwrap(), raw);
+    }
 
     #[test]
     fn shared_settings_writer_preserves_global_model_across_runs() {
@@ -230,11 +285,9 @@ mod tests {
         assert_eq!(saved.model, "test/new");
         assert_eq!(saved.max_parallel, 7);
         fs::write(root.path().join("config.json"), "broken").unwrap();
-        assert!(primary
-            .app
-            .settings
-            .save_conversation(&saved, None, None)
-            .is_err());
+        let defaults = primary.app.settings.load().unwrap().unwrap();
+        assert!(defaults.model.is_empty());
+        assert!(!defaults.feedback_enabled && !defaults.isolated_workspaces_enabled);
         assert_eq!(
             fs::read(root.path().join("config.json")).unwrap(),
             b"broken"

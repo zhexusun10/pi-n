@@ -2,6 +2,9 @@ use super::*;
 use crate::server::{api_transport::Begin, commands, service_responsiveness_tests::primary};
 use serde_json::{json, Value};
 
+#[cfg(feature = "fixture")]
+mod faults;
+
 fn draft() -> (tempfile::TempDir, Arc<Service>, String) {
     let temp = tempfile::tempdir().unwrap();
     let service = primary(temp.path());
@@ -103,6 +106,99 @@ fn event_and_receipt_survive_loss_before_http_finish_and_reopen() {
     assert_eq!(stored.phase, "rejected");
     assert_eq!(stored.title.as_deref(), Some("private title"));
     assert_eq!(stored.graph.nodes[0].task, "private task");
+}
+
+#[test]
+fn malformed_stop_never_falls_back_to_the_whole_graph() {
+    let (_root, service, run) = draft();
+    let before = service.runtime.lock().unwrap().state.event_cursor();
+    for (field, value) in [
+        ("executionId", Value::Null),
+        ("node", Value::Null),
+        ("planningId", Value::Null),
+        ("directStartIndex", Value::Null),
+        ("execution_id", json!("another")),
+    ] {
+        let body = json!({"action":"stop","runId":run, (field):value});
+        let (_, mut guard) = admit(&service, "control", &body);
+        let result = dispatch(&service, "control", body, &mut guard);
+        assert_eq!(result.err().map(|e| e.code), Some(ErrorCode::InvalidRequest), "{field}");
+        assert_eq!(service.runtime.lock().unwrap().state.event_cursor(), before);
+    }
+}
+
+#[test]
+fn stop_rejects_unbound_or_ambiguous_targets_before_any_effect() {
+    let (_root, service, run) = draft();
+    let id = {
+        let mut runtime = service.runtime.lock().unwrap();
+        runtime.set_route("serial").unwrap();
+        runtime.approve().unwrap();
+        runtime.jobs().unwrap().remove(0).execution.id
+    };
+    let before = service.runtime.lock().unwrap().state.event_cursor();
+    for body in [
+        json!({"action":"stop","node":"task","executionId":id}),
+        json!({"action":"stop"}),
+        json!({"action":"cancel"}),
+        json!({"action":"stop_planner"}),
+        json!({"action":"stop_planner","runId":run}),
+        json!({"action":"stop","runId":run,"node":""}),
+        json!({"action":"stop","runId":run,"node":"task"}),
+        json!({"action":"stop","runId":run}),
+        json!({"action":"cancel","runId":run}),
+        json!({"action":"stop","runId":run,"directStartIndex":0,"directStartSequence":before}),
+        json!({"action":"stop_merger","runId":run,"node":"task","executionId":id}),
+    ] {
+        let (_, mut guard) = admit(&service, "control", &body);
+        assert!(dispatch(&service, "control", body.clone(), &mut guard).is_err(), "{body}");
+        assert_eq!(service.runtime.lock().unwrap().state.event_cursor(), before);
+    }
+}
+
+#[test]
+fn stop_never_relabels_independent_failures_or_grants_queue_recovery() {
+    for kind in [FailureKind::Unknown, FailureKind::Transport, FailureKind::Persistence] {
+        let (_root, service, run) = draft();
+        let e = {
+            let mut rt = service.runtime.lock().unwrap();
+            rt.set_route("serial").unwrap();
+            rt.approve().unwrap();
+            rt.jobs().unwrap().remove(0).execution
+        };
+        let body = json!({"runId":run, "action":"stop","node":"task","executionId":e.id});
+        let (_, mut guard) = admit(&service, "control", &body);
+        dispatch(&service, "control", body, &mut guard).unwrap();
+        let mut rt = service.runtime.lock().unwrap();
+        rt.finish(&e, Err(ExecutionFailure::new(kind, "process killed"))).unwrap();
+        let replay = rt.store.load(&run).unwrap();
+        assert_eq!(replay.nodes["task"].failure(), Some(kind));
+        assert!(replay.stop_boundary("task", &e.id).is_err());
+    }
+}
+
+#[test]
+fn merger_cancellation_cannot_escape_a_rolled_back_decision() {
+    let (root, service, run) = draft();
+    let id = Uuid::new_v4().to_string();
+    let (_, reservation) = reserve_merger_continuation(&run, &id).unwrap();
+    service.runtime.lock().unwrap().emit(EventKind::MergerStarted {
+        execution: serde_json::from_value(json!({
+            "id":id, "node":"task", "sessionId":"session", "revision":1, "attempt":1,
+            "worktree":"", "before":"", "status":"running", "startedAt":1,
+        })).unwrap(),
+    }).unwrap();
+    let db = rusqlite::Connection::open(root.path().join("events.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_stop BEFORE INSERT ON operation_receipts
+        WHEN NEW.sealed=1 BEGIN SELECT RAISE(ABORT,'stop rolled back'); END;").unwrap();
+    let body = json!({"action":"stop_merger","runId":run,"node":"task","executionId":id});
+    let (token, mut guard) = admit(&service, "control", &body);
+    let error = dispatch(&service, "control", body, &mut guard).unwrap_err();
+    assert!(error.message.contains("stop rolled back"), "{error}");
+    assert!(!reservation.cancelled());
+    let rt = service.runtime.lock().unwrap();
+    assert!(rt.store.load(&run).unwrap().execution_stop_requests.is_empty());
+    assert!(rt.store.read_receipt(&token, crate::model::now()).unwrap().is_none());
 }
 
 #[test]
@@ -217,7 +313,10 @@ fn stale_versions_and_foreign_owners_do_not_publish_success() {
 fn process_handoff_requires_a_durable_intent_and_never_recovers_as_success() {
     let (root, service, run) = draft();
     let db = rusqlite::Connection::open(root.path().join("events.sqlite")).unwrap();
-    let body = json!({"runId":run, "action":"stop_planner"});
+    let turn = planning_turn::Lifecycle::acquire(&service, true).unwrap();
+    let id = Uuid::new_v4().to_string();
+    turn.publish_identity(root.path(), &id);
+    let body = json!({"runId":run, "action":"stop_planner", "planningId":id});
     let (token, mut guard) = admit(&service, "control", &body);
     db.execute_batch(
         "CREATE TRIGGER unavailable BEFORE INSERT ON operation_receipts
@@ -226,6 +325,11 @@ fn process_handoff_requires_a_durable_intent_and_never_recovers_as_success() {
     .unwrap();
     let error = dispatch(&service, "control", body.clone(), &mut guard).unwrap_err();
     assert!(error.message.contains("intent unavailable"), "{error}");
+    turn.check_cancelled().unwrap();
+    let plain = serde_json::from_value(body.clone()).unwrap();
+    let error = dispatch_control(plain, &service).unwrap_err();
+    assert!(error.message.contains("intent unavailable"), "{error}");
+    turn.check_cancelled().unwrap();
     db.execute_batch("DROP TRIGGER unavailable").unwrap();
     drop(guard);
     let (late, mut guard) = admit(&service, "control", &body);
@@ -244,6 +348,7 @@ fn process_handoff_requires_a_durable_intent_and_never_recovers_as_success() {
     .unwrap();
     assert_eq!(evidence["kind"], "Intent");
     assert_eq!(evidence["effect"], "StopPlanner");
+    assert_eq!(evidence["planning"], id);
     assert_eq!(
         evidence["cursor"],
         service.runtime.lock().unwrap().state.event_cursor()
@@ -261,7 +366,8 @@ fn process_handoff_requires_a_durable_intent_and_never_recovers_as_success() {
         ),
         Begin::Reply(409, _)
     ));
-    drop((reader, service));
+    assert!(turn.check_cancelled().is_err());
+    drop((reader, turn, service));
     let reopened = primary(root.path());
     let owner = receipt_owner(&reopened).unwrap();
     assert_eq!(owner.status(&late)["state"], "unknown");
@@ -275,6 +381,57 @@ fn process_handoff_requires_a_durable_intent_and_never_recovers_as_success() {
         ),
         Begin::Reply(409, _)
     ));
+}
+
+#[test]
+fn creation_interrupted_in_first_observer_keeps_the_commit_and_never_reopens() {
+    let (root, service, previous) = draft();
+    let run = Uuid::new_v4().to_string();
+    let mut state = Snapshot { run_id: run.clone(), ..Default::default() };
+    let owner = receipt_owner(&service).unwrap();
+    let body = json!({"originalGoal":"private","graph":{"nodes":[{"id":"task","task":"work"}],"edges":[]}});
+    let (token, mut guard) = admit(&service, "save_graph", &body);
+    let rt = service.runtime.lock().unwrap();
+    assert_eq!(rt.store.selected_run().unwrap().as_deref(), Some(previous.as_str()));
+    let events = vec![
+        EventKind::Created {
+            goal: "private".into(), graph: rt.state.graph.clone(), config: rt.state.config.clone().unwrap(),
+            planning_id: None, planning: None,
+        },
+        EventKind::WorkspaceIsolationSelected { isolated: false },
+        EventKind::Routed { plan_type: "graph".into(), images: None },
+    ];
+    // Use the real post-COMMIT observer slot. The lock is acquired outside
+    // the unwind boundary; this partial projection is never used again.
+    let fault = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        guard.commit_snapshot(root.path(), &run, &run, |receipt| {
+            rt.store.commit_command(
+                &mut state, events, |_| panic!("first observer interrupted"),
+                crate::store::CommitOptions { receipt: Some(receipt), select_run: true, ..Default::default() },
+            )?;
+            Ok(())
+        })
+    }));
+    assert!(fault.is_err());
+    assert_eq!(state.events.len(), 1);
+    drop(rt);
+    guard.finish(500, &json!({"error":"projection failed"}));
+    let reader = history_reader(root.path()).unwrap();
+    assert_eq!(reader.selected_run().unwrap(), Some(run.clone()));
+    let replay = reader.load(&run).unwrap();
+    assert_eq!(replay.events.len(), 3);
+    assert_eq!(replay.plan_type.as_deref(), Some("graph"));
+    let compact = reader.read_receipt(&token, crate::model::now()).unwrap().unwrap();
+    assert!(!compact.contains("private"));
+    assert_eq!(owner.status(&token)["outcome"]["status"], 200);
+    for registry in [&owner, &api_transport::ReceiptOwner::new(root.path().to_owned())] {
+        assert_eq!(registry.status(&token)["outcome"]["runId"], run);
+        assert!(matches!(
+            registry.begin(&token, commands::lookup("save_graph").unwrap(), &body, 1421, "retry"),
+            Begin::Reply(409, _)
+        ));
+    }
+    assert_eq!(reader.load(&run).unwrap().event_cursor(), replay.event_cursor());
 }
 
 #[test]
@@ -319,6 +476,7 @@ fn graph_creation_selects_a_routed_draft_only_on_commit_and_edits_share_the_rece
         let target_version = target.runtime.lock().unwrap().snapshot_version();
         let (token, mut guard) = admit(&service, "save_graph", &body);
         let error = dispatch(&target, "save_graph", body.clone(), &mut guard).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InternalError);
         assert!(error.message.contains("creation interrupted"), "{error}");
         drop(guard);
         let runtime = target.runtime.lock().unwrap();
@@ -384,6 +542,16 @@ fn graph_creation_selects_a_routed_draft_only_on_commit_and_edits_share_the_rece
         assert!(payload.contains(&run) && !payload.contains("private"));
         drop(guard);
         assert_eq!(owner.status(&token)["outcome"]["runId"], run);
+        assert!(matches!(
+            owner.begin(&token, commands::lookup(name).unwrap(), &body, 1421, "lost reply"),
+            Begin::Reply(409, _)
+        ));
+        let replay = runtime.store.load(&run).unwrap();
+        assert_eq!(stored.event_cursor(), replay.event_cursor());
+        assert_eq!(replay.events.iter().filter(|e| matches!(e.kind, EventKind::Created { .. })).count(), 1);
+        assert_eq!(replay.events.iter().filter(|e| matches!(e.kind, EventKind::Routed { .. })).count(), 1);
+        let runs: i64 = db.query_row("SELECT COUNT(DISTINCT run_id) FROM events", [], |r| r.get(0)).unwrap();
+        assert_eq!(runs, 2, "only the previous and new Run exist");
     }
 }
 

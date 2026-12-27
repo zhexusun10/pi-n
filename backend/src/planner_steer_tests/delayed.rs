@@ -416,13 +416,13 @@ fn delayed_planner_commands_cannot_cross_attempts_or_replay_on_a_new_owner() {
     assert!(envelope(&commands[1])["text"]
         .as_str()
         .unwrap()
-        .starts_with(PLANNER_REWORK_NOTE));
+        .starts_with(SHARED_REWORK_NOTE));
     assert_eq!(commands[2]["type"], "abort");
     assert_eq!(commands[3]["id"], interrupt["requestId"]);
     assert_eq!(commands[3]["streamingBehavior"], "steer");
     let log = fs::read(root.join("planning").join(&b.plan).join("planner.jsonl")).unwrap();
     let frames =
-        crate::session_branch::planner_user_frames(log.as_slice(), &Default::default()).unwrap();
+        crate::session_branch::planner_user_frames(log.as_slice()).unwrap();
     assert_eq!(
         frames
             .iter()

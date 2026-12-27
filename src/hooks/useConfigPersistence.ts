@@ -99,7 +99,11 @@ export function useConfigPersistence({
           const snapshot = await runQueries.snapshotForRun(runId);
           if (generation !== foregroundGeneration.current || readGeneration !== settingsReadGeneration.current) return;
           if (snapshot.runId === runId && snapshotBelongsToWorkspace(snapshot, config.repository)) {
-            const conversationConfig = snapshotModelConfig(snapshot, config.repository);
+            // The settings read can overlap both a poll and a model save.
+            // Derive the form from the accepted view, not the raw response.
+            const latest = publishRunReceipt(snapshot, { runId, generation }, { mode: "metadata" }).current();
+            if (!latest || readGeneration !== settingsReadGeneration.current) return;
+            const conversationConfig = snapshotModelConfig(latest, config.repository);
             if (conversationConfig) {
               setConfig((prev) => applyModelConfig(prev, conversationConfig));
             }
@@ -114,6 +118,7 @@ export function useConfigPersistence({
     detachForeground,
     foregroundGeneration,
     navigationPending,
+    publishRunReceipt,
     setConfig,
     setModal,
     snapshotModelConfig,
@@ -126,7 +131,8 @@ export function useConfigPersistence({
   }, [setModal]);
 
   const handleSaveConfig = useCallback(async (draftConfig: Config, hideCompileMode?: boolean): Promise<boolean> => {
-    settingsReadGeneration.current += 1;
+    // Reopening Settings in the same visit creates a different dialog.
+    const opening = ++settingsReadGeneration.current;
     const saveGeneration = ++defaultSaveGeneration.current;
     const generation = foregroundGeneration.current;
     // Settings change models/defaults, not the selected workspace. Rediscovery
@@ -144,10 +150,12 @@ export function useConfigPersistence({
       // Settings always owns the Run profile, regardless of selected node.
       // Outside a Run it edits the global defaults for new conversations.
       const boot = await saveConfigInOrder(() => nextConfig, stateRunId || undefined, hideCompileMode);
-      if (generation !== foregroundGeneration.current || saveGeneration !== defaultSaveGeneration.current) return false;
+      if (generation !== foregroundGeneration.current || opening !== settingsReadGeneration.current ||
+          saveGeneration !== defaultSaveGeneration.current) return false;
       if (boot.snapshot?.runId === stateRunId && stateRunId) {
         if (snapshotBelongsToWorkspace(boot.snapshot, config.repository)) {
-          publishRunReceipt(boot.snapshot, { runId: stateRunId, generation }, { mode: "metadata" });
+          const receipt = publishRunReceipt(boot.snapshot, { runId: stateRunId, generation }, { mode: "metadata" });
+          if (!receipt.current()) return false;
         }
       }
       if (boot.dataPath) {
@@ -171,7 +179,6 @@ export function useConfigPersistence({
     setConfig(nextConfig);
     setIsBootstrapReady(true);
     writeStorageJson(STORAGE_KEYS.config, applyModelConfig(nextConfig, persistedDefaults));
-    // Saving settings never touches the workspace list or its order.
     setModal(null);
     setError("");
     return true;
@@ -245,7 +252,7 @@ export function useConfigPersistence({
       }
       return;
     }
-    const snapshot = await conversationApi.composerModels({ ...scope, settings });
+    const snapshot = await conversationApi.composerModels({ ...scope, runId: scope.runId, settings });
     const latest = publishRunReceipt(snapshot, { runId: scope.runId, generation }, { mode: "metadata" }).current();
     if (!scope.node && latest && displayedRunIdRef.current === scope.runId) {
       setConfig((previous) => applyModelConfig(previous, snapshotModelConfig(latest, config.repository)));

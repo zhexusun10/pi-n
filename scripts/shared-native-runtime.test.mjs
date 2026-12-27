@@ -1,5 +1,6 @@
 // Windows production backend, isolated LocalAppData and a loopback-only model.
 import assert from 'node:assert/strict';
+import { apiPost } from './fixtures/api-post.ts';
 import { test } from 'node:test';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -68,8 +69,6 @@ test('Windows projects/backends share a persistent engine and default workspaces
       await new Promise(completed => listener.close(completed));
       const target = process.env.CARGO_TARGET_DIR ? resolve(process.env.CARGO_TARGET_DIR) : join(root, 'backend/target');
       const env = { ...process.env, PI_N_DATA_DIR: join(directory, `data-${name}`), PI_N_PORT: String(port),
-        // Isolate engine preparation explicitly to avoid inspecting the real
-        // installation's legacy caches; node placement uses the OS default.
         LOCALAPPDATA: local, PI_N_CACHE_DIR: undefined, PI_N_NATIVE_RUNTIME_PARENT: engines,
         PI_N_NATIVE_RUNTIME_DIR: undefined, PI_N_WORKSPACE_PARENT: undefined,
         PI_CODING_AGENT_DIR: agent, PI_N_GLOBAL_PI_AGENT_DIR: join(directory, 'global-agent'), PI_N_ISOLATED_PI_MODELS: '1' };
@@ -83,8 +82,7 @@ test('Windows projects/backends share a persistent engine and default workspaces
       backend.child.stdout.on('data', bytes => { backend.diagnostics += bytes; });
       backend.child.stderr.on('data', bytes => { backend.diagnostics += bytes; });
       backend.api = async (command, body = {}) => {
-        const response = await fetch(`http://127.0.0.1:${port}/api/${command}`, { method: 'POST',
-          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(30000) });
+        const response = await apiPost(port, command, body, AbortSignal.timeout(30000));
         const payload = await response.json();
         assert.ok(response.ok && !payload.error, payload.error || String(response.status));
         return payload.result;
@@ -92,7 +90,7 @@ test('Windows projects/backends share a persistent engine and default workspaces
       await until(backend, async () => { try { await backend.api('snapshot'); return true; } catch { return false; } }, 'Backend not ready');
       // Keep the four private checkouts below the old batch threshold on every dispatch.
       backend.config = { repository: source, model: 'cache-test/node', thinkingLevel: 'off', maxParallel: 2, maxFeedback: 0,
-        autoApprove: false, postTaskReview: false };
+        autoApprove: false, postTaskReview: false, isolatedWorkspacesEnabled: true };
       await backend.api('save_config', { config: backend.config });
       return backend;
     };
@@ -112,7 +110,7 @@ test('Windows projects/backends share a persistent engine and default workspaces
     assert.equal(names.length, 1, 'different projects/data roots must share one copy');
     const engine = join(engines, names[0]);
     const marker = JSON.parse(await readFile(join(engine, '.pi-n-native-runtime.json'), 'utf8'));
-    assert.equal(marker.version, 2);
+    assert.equal(marker.version, 1);
     assert.equal(marker.ready, true);
     for (const backend of [first, second]) {
       const path = backend.diagnostics.match(/Shared Graph runtime ready: ([^\r\n]+)/)[1];

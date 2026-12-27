@@ -27,7 +27,7 @@ export function finalToolCallIds(message: { content?: unknown; stopReason?: stri
   const ids = new Set<string>();
   for (const part of message.content) {
     if (part?.type !== "toolCall") continue;
-    if (!part.id) return null; // A legacy provider may only identify the block by position.
+    if (!part.id) return null;
     ids.add(part.id);
   }
   return ids;

@@ -254,6 +254,11 @@ fn automatic_lazy_bound_environment_retains_workspaces_until_deleted() {
         let runtime_evidence = serde_json::from_value(serde_json::json!({
             "schema": 1,
             "roots": { "workspace": workspace.to_string_lossy() },
+            "selectors": [{
+                "path": workspace.join(".venv/pyvenv.cfg"),
+                "target": workspace.join(".venv/pyvenv.cfg").to_string_lossy().replace('\\', "/")
+            }],
+            "externalSelectors": [],
             "files": [{
                 "location": "root",
                 "root": "workspace",
@@ -265,9 +270,9 @@ fn automatic_lazy_bound_environment_retains_workspaces_until_deleted() {
         bound_launch.environment = Some(crate::environment_discovery::Binding {
             kind: "venv".into(),
             prefix: ".venv".into(),
-            root: Some("workspace".into()),
+            root: "workspace".into(),
             abi: "a".repeat(40),
-            runtime_evidence: Some(runtime_evidence),
+            runtime_evidence,
         });
         let launch_ref = store.launch(&bound_launch).unwrap();
         environment.launch.environment = None;
@@ -277,19 +282,18 @@ fn automatic_lazy_bound_environment_retains_workspaces_until_deleted() {
                 arch: std::env::consts::ARCH.into(),
                 baseline: "base".into(),
                 policy: "policy".into(),
-                contract: "native-workspace-v4".into(),
+                contract: "native-workspace-v1".into(),
             },
             code_ref: "deadbeef".into(),
             environment_ref: "envref".into(),
             launch_ref,
-            resource_refs: vec![],
             layout: Some(workspace.to_string_lossy().into_owned()),
             generation: Uuid::new_v4().to_string(),
             selected_from: vec![],
             inheritance: None,
         };
         let descriptor = crate::environment::ResultDescriptor {
-            schema: 2,
+            schema: 1,
             run_id: runtime.state.run_id.clone(),
             result: composite.clone(),
             config: environment.clone(),
@@ -348,7 +352,11 @@ fn online_deletion_queues_files_and_recovers_cleanup_after_restart() {
         for index in 0..64 {
             fs::write(workspace.join(format!("artifact-{index}")), "output").unwrap();
         }
-        let body = serde_json::json!({"runId": run_id});
+        let body = if command == "delete_run" {
+            serde_json::json!({"runId": run_id})
+        } else {
+            serde_json::json!({})
+        };
         dispatch(&service, command, body).unwrap();
         assert_eq!(fs::read_dir(&workspace).unwrap().count(), 65);
         assert!(service.runtime.try_lock().unwrap().state.run_id.is_empty());

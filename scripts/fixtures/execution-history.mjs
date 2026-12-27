@@ -35,14 +35,10 @@ transcriptApi.getExecutionOutput = async (_, id, { endOffset }) => {
 };
 for (const current of [snapshot, retired]) {
   const active = current === snapshot;
-  // No receipt re-adjudication or edit reconstruction, even when legacy
-  // fields are absent. The raw trace and original logs remain untouched.
+  // Decisions come from the server; the retained index is mandatory even
+  // when the original transcript is no longer available.
   for (const event of current.events) {
-    if (event.type === 'steers_withdrawn') delete event.message_sequences;
-    if (event.type === 'conversation_edited') {
-      delete event.retained_steer_sequences;
-      delete event.from_output_offset;
-    }
+    if (event.type === 'conversation_edited') assert.ok(Array.isArray(event.retained_steer_sequences));
   }
   const sources = active ? [['a', end], ['fork', undefined]] : [['new', undefined]];
   for (const local of [[], copies]) {

@@ -2,12 +2,11 @@ use super::*;
 use crate::model::{Edge, Plan, Publication};
 use batch::{DispatchTarget, Placement};
 use dag::{Action, Delivery, ProbeResult, Probes, Selection, Terminals, WorkspaceFacts};
-use DispatchMode::{CurrentPrivateBatch, DeferPublication, Normal};
+use DispatchMode::{PublicationOnly, DeferPublication, Normal};
 
 fn graph(names: &[&str], edges: &[(&str, &str)]) -> Snapshot {
     let mut state = Snapshot {
         lifecycle: crate::model::RunState::fixture("running", true),
-        dependency_scheduling: true,
         ..Default::default()
     };
     for name in names {
@@ -60,24 +59,15 @@ fn route_distinguishes_live_planner_delivery_from_new_work() {
     let mut state = graph(&["root"], &[]);
     for (mode, dag, result, paused, expected) in [
         (Normal, true, false, false, batch::Path::Dag),
-        (CurrentPrivateBatch, true, false, false, batch::Path::Dag),
-        (CurrentPrivateBatch, false, false, false, batch::Path::Wait),
-        (
-            Normal,
-            false,
-            false,
-            false,
-            batch::Path::Recorded {
-                publishing: false,
-                current_only: false,
-            },
-        ),
+        (PublicationOnly, true, false, false, batch::Path::Dag),
+        (PublicationOnly, false, false, false, batch::Path::Wait),
+        (Normal, false, false, false, batch::Path::Serial),
         (Normal, true, true, false, batch::Path::Wait),
         (Normal, true, false, true, batch::Path::Wait),
     ] {
-        state.dependency_scheduling = dag;
         state.paused = paused;
-        assert_eq!(batch::route(&state, mode, false, result), expected);
+        state.plan_type = Some(if dag { "graph" } else { "serial" }.into());
+        assert_eq!(batch::route(&state, mode, result), expected);
     }
     state.paused = false;
     let ranked = dag::rank(
@@ -87,7 +77,7 @@ fn route_distinguishes_live_planner_delivery_from_new_work() {
         Probes::default(),
     );
     assert!(matches!(
-        ranked.select(&state, CurrentPrivateBatch, &[], input(false, false), false),
+        ranked.select(&state, PublicationOnly, &[], input(false, false), false),
         Selection::CheckTerminals
     ));
 }
@@ -346,7 +336,7 @@ fn terminal_scope_does_not_deliver_a_discarded_branch_or_settle_a_preview() {
         Terminals::All
     );
     assert_eq!(
-        dag::terminals(&state, CurrentPrivateBatch, false, &ids(&["out"])),
+        dag::terminals(&state, PublicationOnly, false, &ids(&["out"])),
         Terminals::Unaffected(ids(&["b", "other"]))
     );
     state.nodes.get_mut("a").unwrap().status = "failed".into();
@@ -363,31 +353,13 @@ fn terminal_scope_does_not_deliver_a_discarded_branch_or_settle_a_preview() {
         (Normal, false, true, false, Delivery::Settle),
         (Normal, false, false, false, Delivery::Wait),
         (Normal, true, false, true, Delivery::Wait),
-        (CurrentPrivateBatch, false, true, false, Delivery::Wait),
+        (PublicationOnly, false, true, false, Delivery::Wait),
         (DeferPublication, true, true, false, Delivery::Wait),
     ] {
         assert_eq!(
             dag::delivery(&state, mode, heads, quiescent, capturing),
             expected
         );
-    }
-}
-
-#[test]
-fn recorded_recovery_precedes_other_work_before_the_worker_cap() {
-    let mut state = graph(&["new", "member", "recovery"], &[]);
-    state.dependency_scheduling = false;
-    state.private_batch = vec!["member".into(), "recovery".into()];
-    for source in [false, true] {
-        let mut facts = batch::Recorded::default();
-        if source {
-            facts.source_recovery = ids(&["recovery"]);
-        } else {
-            facts.retained = ids(&["recovery"]);
-        }
-        let window = facts.select(&state, decision(&state, 1), false, false);
-        assert_eq!(names(&window.ready), ["recovery"]);
-        assert!(window.alternatives.is_empty());
     }
 }
 

@@ -340,10 +340,9 @@ fn execution_reads_finish_while_the_run_projection_is_locked() {
         // Run operation own the mutex for the entire actual byte read.
         let read = capture_execution_output(&body, &service).unwrap();
         let held = service.runtime.lock().unwrap();
-        let reader = service.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || {
-            tx.send(read_execution_output(&body, &reader, read))
+            tx.send(read_execution_output(&body, read))
                 .unwrap();
         });
         let result = rx.recv_timeout(std::time::Duration::from_secs(5));
@@ -373,22 +372,8 @@ fn execution_reads_finish_while_the_run_projection_is_locked() {
                 .unwrap(),
             output.len()
         );
-        if full {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            loop {
-                if service.runtime.lock().unwrap().state.executions[0]
-                    .metrics
-                    .is_some()
-                {
-                    break;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "out-of-lock counters must still reach the projection"
-                );
-                thread::sleep(std::time::Duration::from_millis(5));
-            }
-        }
+        assert!(service.runtime.lock().unwrap().state.executions[0].metrics.is_none(),
+            "reading either a full transcript or a page must not manufacture metrics");
     }
 }
 
@@ -417,7 +402,7 @@ fn a_captured_log_reader_cannot_migrate_or_recreate_a_deleted_run() {
         .store
         .delete_run("deleted-log")
         .unwrap();
-    assert!(read_execution_output(&body, &service, read)
+    assert!(read_execution_output(&body, read)
         .unwrap_err()
         .contains("deleted"));
     assert_eq!(
@@ -516,7 +501,7 @@ fn execution_steer_offsets_survive_chunk_boundaries_and_partial_tail_reads() {
                 execution_id: "exec-1".into(),
                 node: "task".into(),
                 instruction: text.into(),
-                request_id: Some(req.into()),
+                request_id: req.into(),
                 images: None,
             })
             .unwrap();
@@ -723,7 +708,7 @@ fn steer_offsets_handle_multibyte_utf8_split_oversized_images_and_quoted_tool_pa
                 execution_id: "exec-1".into(),
                 node: "task".into(),
                 instruction: text.into(),
-                request_id: Some(req.into()),
+                request_id: req.into(),
                 images: None,
             })
             .unwrap();
@@ -931,6 +916,16 @@ fn card_shell_projection_and_range_hydration_serve_settled_execution_and_plannin
         planning: AtomicBool::new(false),
         extension: PathBuf::new(),
     });
+
+    let mut request = serde_json::json!({
+        "runId":"cards-hydrate-run", "executionId":"exec-cards",
+        "tail":true, "projection":"summary",
+    });
+    let summary = get_execution_output(&request, &service).unwrap();
+    assert_eq!(summary["projection"], "summary");
+    assert!(summary.get("summaryOnly").is_none());
+    request["projection"] = "unknown".into();
+    assert!(get_execution_output(&request, &service).is_err());
 
     // 1. Settled execution CardShell projection strips streaming noise, keeps
     // small cards inline, and omits large payloads with raw ranges + header flags.

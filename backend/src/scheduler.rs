@@ -5,7 +5,7 @@ pub(crate) mod dag;
 pub(crate) mod feedback;
 use crate::compiler::DependencyIndex;
 use crate::model::{
-    Config, EventKind, Node, NodeState, Snapshot, TurnIntent, DEFAULT_MAX_PARALLEL,
+    EventKind, Node, NodeState, Snapshot, TurnIntent, DEFAULT_MAX_PARALLEL,
     MAX_GRAPH_NODE_WORKERS,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) enum DispatchMode {
     Normal,
     DeferPublication,
-    CurrentPrivateBatch,
+    PublicationOnly,
 }
 
 pub(crate) struct Decision {
@@ -57,6 +57,10 @@ fn decide(
         .iter()
         .filter(|e| e.status == "running")
         .map(|e| e.node.as_str())
+        // A composition Merger owns its node until it settles. A concurrent
+        // retry must neither take that slot twice nor write the same input.
+        .chain(state.mergers.iter().filter(|e| e.status == "running")
+            .filter_map(|e| e.node.strip_prefix("merge:")))
         .collect();
     let inputs = DependencyIndex::parents(&state.graph);
     // A post-delivery conversation is not a new evaluation of the graph.
@@ -108,18 +112,6 @@ fn decide(
         .collect();
     // An invalidated writer still occupies its slot until it drains.
     let occupied = running.max(live.len());
-    let limit = if !serial
-        && occupied > 0
-        && state.isolated_workspaces == Some(false)
-        && state.private_batch.is_empty()
-        && !state.planner_workspaces()
-    {
-        state.config.as_ref().map_or(limit, |config| {
-            config.shared_refill_limit(ready.len(), limit)
-        })
-    } else {
-        limit
-    };
     if let Some(plan) = &state.plan {
         let mut ranks = BTreeMap::new();
         for (rank, layer) in plan.execution_batches.iter().enumerate() {
@@ -152,9 +144,9 @@ fn decide(
 }
 
 /// Rank work competing for the same slots. DAG dispatch uses this order to
-/// select snapshot and publication inputs; legacy batches first filter peers.
+/// select snapshot and publication inputs.
 /// Count unfinished nodes on the longest path in reverse topological order.
-/// Keep reserved peers and explicit recovery ahead of new work.
+/// Keep explicit recovery ahead of new work.
 /// Stable ties retain the existing layer and graph order.
 fn prioritize(state: &Snapshot, ready: &mut [Node], slots: usize) {
     if slots == 0 || ready.len() <= slots {
@@ -175,14 +167,8 @@ fn prioritize(state: &Snapshot, ready: &mut [Node], slots: usize) {
             remaining + usize::from(state.nodes[id].status != "completed"),
         );
     }
-    let members: BTreeSet<_> = if state.planner_workspaces() {
-        BTreeSet::new()
-    } else {
-        state.private_batch.iter().collect()
-    };
     ready.sort_by_cached_key(|node| {
         (
-            !members.contains(&node.id),
             !state.nodes[&node.id].continuation,
             std::cmp::Reverse(lengths.get(node.id.as_str()).copied().unwrap_or(0)),
         )

@@ -54,7 +54,7 @@ fn rooted_returning_native_selector_recovers_w_and_s_without_live_prefixes() {
         let launch = env.load_launch(&descriptor.result.launch_ref).unwrap();
         let evidence =
             serde_json::to_value(&launch.environment.as_ref().unwrap().runtime_evidence).unwrap();
-        assert_eq!(evidence["schema"], 3);
+        assert_eq!(evidence["schema"], 1);
         assert!(evidence["files"]
             .as_array()
             .unwrap()
@@ -99,7 +99,6 @@ fn rooted_returning_native_selector_recovers_w_and_s_without_live_prefixes() {
                 &descriptor.result,
                 &Uuid::new_v4().to_string(),
                 &descriptor.result.code_ref,
-                vec![],
                 false,
                 true
             )

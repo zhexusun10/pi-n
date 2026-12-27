@@ -388,7 +388,7 @@ fn recorded_direct_diff(
         .iter()
         .filter(|exec| exec.retained_end.is_none() && exec.status != "running" && exec.before.is_empty())
         .map(|exec| exec.id.as_str());
-    let mut saved = direct_preview::lookup(&context.store_root, &context.run_id, settled_ids, path);
+    let mut saved = direct_preview::lookup(&context.run_id, settled_ids, path);
     let needs_log = executions
         .iter()
         .any(|exec| matches!(saved.get(&exec.id), None | Some(SavedPreview::Missing)));
@@ -475,6 +475,7 @@ fn resolve_file_diff(
     old_path: Option<&str>,
     status: Option<&str>,
 ) -> Result<ParsedFileDiff, String> {
+    crate::file_changes::hydrate_run(&context.store_root, &context.run_id)?;
     let unavailable = ParsedFileDiff::unavailable;
     if scope.is_some() {
         let selected = context.select(scope);
@@ -555,21 +556,20 @@ fn resolve_file_diff(
             !diff.lines.is_empty() || diff.binary || diff.old_path.is_some()
         };
         let published = context.history.published_path(
-            &context.store_root,
             &context.run_id,
             path,
             |span| commit_file_diff(&span.repository, &span.base, &span.head, path, old_path),
             has_diff,
         );
         if let Some(published) = published {
-            let missing = match published {
+            let (position, missing) = match published {
                 PublishedPath::Covered { at, patch } => {
                     return Ok(planner_rewrite_after(at).or(patch).unwrap_or_else(unavailable));
                 }
-                PublishedPath::Uncertain { at } => Some(at),
-                PublishedPath::Unchanged => None,
+                PublishedPath::Uncertain { at } => (at, true),
+                PublishedPath::Unchanged { at } => (at, false),
             };
-            if let Some(diff) = planner_rewrite_after(missing.unwrap_or_else(|| context.history.publication())) {
+            if let Some(diff) = planner_rewrite_after(position) {
                 return Ok(diff);
             }
             let direct_owners: Vec<&DiffExecution> = active
@@ -581,7 +581,7 @@ fn resolve_file_diff(
                 .collect();
             // Recorded shared-source previews remain usable after reclamation.
             // A private owner, however, may have superseded the transcript.
-            if missing.is_some() && nodes.iter().any(|node| {
+            if missing && nodes.iter().any(|node| {
                 node != "planner" && !direct_owners.iter().any(|exec| exec.node == *node)
             }) {
                 return Ok(unavailable());
@@ -590,7 +590,7 @@ fn resolve_file_diff(
                 // Without explicit owners the shared-source executions may be
                 // unrelated. Do not replay a pre-publication Planner write
                 // merely because some other file has a saved Direct preview.
-                let use_planner = include_planner && (missing.is_none() || !nodes.is_empty());
+                let use_planner = include_planner && (!missing || !nodes.is_empty());
                 if let Some(diff) = recorded_direct_diff(context, &direct_owners, use_planner, path, old_path) {
                     if has_diff(&diff) {
                         return Ok(diff);
@@ -607,7 +607,7 @@ fn resolve_file_diff(
                     return Ok(diff);
                 }
             }
-            if missing.is_some() {
+            if missing {
                 return Ok(unavailable());
             }
             return Ok(ParsedFileDiff::default());
@@ -1020,7 +1020,7 @@ mod tests {
         fs::write(root.join("notes.txt"), "later user edit\n").unwrap();
         fs::write(repo.join(".gitignore"), "*.txt\n").unwrap();
 
-        file_changes::hydrate_run(data.path(), &run);
+        file_changes::hydrate_run(data.path(), &run).unwrap();
         let summary = file_changes::get_cached_run_changes(&state).unwrap();
         let summary = file_changes::filter_display_ignored(summary, &state);
         let paths: Vec<_> = summary.files.iter().map(|row| (row.path.as_str(), row.status.as_str())).collect();
@@ -1199,7 +1199,7 @@ mod tests {
         ] {
             file_changes::persist_run(data.path(), run).unwrap();
             file_changes::invalidate_run(run);
-            file_changes::hydrate_run(data.path(), run);
+            file_changes::hydrate_run(data.path(), run).unwrap();
             let summary = file_changes::get_cached_run_changes(state).unwrap();
             let paths: Vec<_> = summary.files.iter().map(|row| row.path.as_str()).collect();
             assert_eq!(paths, [expected_file], "run {run} must not absorb sibling writes");

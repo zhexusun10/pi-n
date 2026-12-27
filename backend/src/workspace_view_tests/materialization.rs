@@ -93,9 +93,6 @@ fn legacy_foreign_ownership_is_inherited_without_privileged_chown() {
         crate::workspace_metadata::capture(&upstream_file, &upstream_meta).unwrap();
     let result = workspace::snapshot_node(&upstream, &source, "upstream").unwrap();
 
-    // Reconstruct an older sealed record that contains numeric owner/group IDs.
-    // It remains immutable and must pass its original checksum before the IDs
-    // are normalized in memory.
     let mut recorded = Vec::new();
     for head in [&base, &result] {
         let record = record_path(&source, head).unwrap();
@@ -318,7 +315,7 @@ fn current_unix_ownership_is_normalized_only_after_checksum_validation() {
         "owner": [123456, 654321], "efs": false
     });
     let view = serde_json::json!({
-        "schema": LEGACY_VIEW_SCHEMA,
+        "schema": VIEW_SCHEMA,
         "source": "/legacy/source",
         "root_mode": 0o750,
         "root_extra": extra,
@@ -336,13 +333,9 @@ fn current_unix_ownership_is_normalized_only_after_checksum_validation() {
     });
     let raw = serde_json::to_vec(&view).unwrap();
     fs::write(temp.path().join("view.json"), &raw).unwrap();
-    // Independently calculated Git blob SHA-1 of the sorted schema-6 JSON,
-    // including security fields. Do not generate it with the production saver.
-    fs::write(
-        temp.path().join("checksum"),
-        "75823a1797798d79147e76c20cf95ecf620b6b74",
-    )
-    .unwrap();
+    // This fixture has no volatile Git entries; its sorted JSON is the identity.
+    let checksum = git2::Oid::hash_object(git2::ObjectType::Blob, &raw).unwrap();
+    fs::write(temp.path().join("checksum"), checksum.to_string()).unwrap();
     let loaded = load(temp.path()).unwrap();
     assert_eq!(loaded.root_mode, 0o750);
     assert!(serde_json::to_value(&loaded.root_extra).unwrap()["owner"].is_null());

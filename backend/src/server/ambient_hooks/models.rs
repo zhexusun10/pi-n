@@ -149,11 +149,7 @@ mod tests {
             {"provider":"custom/vendor","id":"plan","available":true,"thinkingLevels":["medium","high"]},
             {"provider":"vendor","id":"offline","available":false,"thinkingLevels":["high"]}
         ]});
-        let mut hook: Definition = serde_json::from_value(json!({
-            "name":"Watch", "wakeEvent":"update", "matchFields":{}, "dynamicPrompt":"Review",
-            "model":" ", "plannerModel":null
-        }))
-        .unwrap();
+        let mut hook = test_definition(json!({"name":"Watch","on":"update","prompt":"Review"}));
         assert!(hook.model_catalog().unwrap().is_none());
         hook.thinking_level = Some("off".into());
         hook.planner_thinking_level = Some("medium".into());

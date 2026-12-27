@@ -32,138 +32,11 @@ pub(super) fn merger_query(state: &Snapshot) -> String {
 }
 
 fn handoff_merger_query(state: &Snapshot) -> Option<String> {
-    let handoff = state.batch_handoff.as_ref()?;
-    if let Some(consumers) = &handoff.consumers {
-        // The same producers can feed private jobs already in flight and
-        // shared readers outside the ranked window. Neither requested this merge.
-        return (!consumers.is_empty())
-            .then(|| handoff_objective(state, consumers.iter().map(String::as_str).collect()));
-    }
-    // Historical receipts did not name readers. Infer them from the topology.
-    if state.pending_feedback.is_empty()
-        && state.graph.nodes.iter().all(|node| {
-            state
-                .nodes
-                .get(&node.id)
-                .is_some_and(|node| node.status == "completed")
-        })
-    {
-        return None;
-    }
-    let heads: BTreeSet<&str> = state
-        .publication
-        .iter()
-        .flat_map(|publication| publication.heads.iter().map(String::as_str))
-        .collect();
-    let mut producers: BTreeSet<&str> = state
-        .nodes
-        .iter()
-        .filter(|(_, node)| {
-            node.head
-                .as_deref()
-                .is_some_and(|head| heads.contains(head))
-        })
-        .map(|(name, _)| name.as_str())
-        .collect();
-    producers.extend(state.executions.iter().filter_map(|execution| {
-        (execution.status == "completed"
-            && !state.superseded_execution_ids.contains(&execution.id)
-            && execution
-                .after
-                .as_deref()
-                .is_some_and(|head| heads.contains(head)))
-        .then_some(execution.node.as_str())
-    }));
-    let mut targets: BTreeSet<&str> = state
-        .graph
-        .edges
-        .iter()
-        .filter(|edge| {
-            !edge.feedback
-                && producers.contains(edge.from.as_str())
-                && state
-                    .nodes
-                    .get(&edge.to)
-                    .is_none_or(|node| node.status != "completed")
-        })
-        .map(|edge| edge.to.as_str())
-        .collect();
-    targets.extend(state.pending_feedback.iter().filter_map(|feedback| {
-        (!feedback.accepted && heads.contains(feedback.source_head.as_str()))
-            .then_some(feedback.to.as_str())
-    }));
-    // `drain_feedback()` settles `pending_feedback` into `FeedbackResolved` +
-    // `Invalidated` before `prepare_execution_batch()` emits `PublicationStarted`.
-    // Recover only `applied` feedback repair targets (never `accepted`/`exhausted`).
-    let applied_feedback_ids: BTreeSet<&str> = state
-        .events
-        .iter()
-        .filter_map(|event| match &event.kind {
-            EventKind::FeedbackResolved {
-                execution_id,
-                disposition,
-            } if disposition == "applied" => Some(execution_id.as_str()),
-            _ => None,
-        })
-        .collect();
-    if !applied_feedback_ids.is_empty() {
-        let mut matched_by_event = BTreeSet::new();
-        for event in &state.events {
-            if let EventKind::FeedbackQueued { feedback } = &event.kind {
-                if applied_feedback_ids.contains(feedback.execution_id.as_str()) {
-                    matched_by_event.insert(feedback.execution_id.as_str());
-                    if !feedback.accepted
-                        && heads.contains(feedback.source_head.as_str())
-                        && state
-                            .nodes
-                            .get(&feedback.to)
-                            .is_none_or(|node| node.status != "completed")
-                    {
-                        targets.insert(feedback.to.as_str());
-                    }
-                }
-            }
-        }
-        // Fallback for direct `apply_feedback` calls without a prior `FeedbackQueued`.
-        for execution in &state.executions {
-            if execution.status == "completed"
-                && !state.superseded_execution_ids.contains(&execution.id)
-                && applied_feedback_ids.contains(execution.id.as_str())
-                && !matched_by_event.contains(execution.id.as_str())
-                && execution
-                    .after
-                    .as_deref()
-                    .is_some_and(|head| heads.contains(head))
-            {
-                targets.extend(state.graph.edges.iter().filter_map(|edge| {
-                    (edge.feedback
-                        && edge.from == execution.node
-                        && state
-                            .nodes
-                            .get(&edge.to)
-                            .is_none_or(|node| node.status != "completed"))
-                    .then_some(edge.to.as_str())
-                }));
-            }
-        }
-    }
-    if state.planner_workspaces() {
-        targets = state
-            .graph
-            .nodes
-            .iter()
-            .filter(|node| {
-                targets.contains(node.id.as_str())
-                    && node.isolated_workspace != Some(true)
-                    && state
-                        .nodes
-                        .get(&node.id)
-                        .is_some_and(|s| matches!(s.status.as_str(), "waiting" | "dirty"))
-            })
-            .map(|node| node.id.as_str())
-            .collect();
-    }
-    Some(handoff_objective(state, targets))
+    let consumers = &state.batch_handoff.as_ref()?.consumers;
+    // Readers are pinned at dispatch. The current topology can include other
+    // consumers that did not request this publication.
+    (!consumers.is_empty())
+        .then(|| handoff_objective(state, consumers.iter().map(String::as_str).collect()))
 }
 
 fn handoff_objective(state: &Snapshot, targets: BTreeSet<&str>) -> String {
@@ -198,6 +71,34 @@ pub(super) fn merger_query_at_start(state: &Snapshot, execution_id: &str) -> Str
     merger_query(&historical)
 }
 
+#[derive(Debug)]
+pub(super) enum PublicationCommit {
+    Saved,
+    Pending(String),
+}
+
+impl Runtime {
+    // Cold owner construction recovers before run_services::attach installs
+    // the producer. Use the same turn transaction and seal as a live driver.
+    pub(crate) fn commit_recovered_publication(&mut self, events: Vec<EventKind>) -> Result<(), String> {
+        let temporary = self.store.producer.is_none();
+        if temporary {
+            self.store.producer = Some(Box::new(ambient_hooks::internal::Turns(self.root.clone())));
+        }
+        let result = self.emit_outputs(events);
+        if temporary {
+            self.store.producer = None;
+        }
+        result?;
+        if !self.active() {
+            if let Err(error) = ambient_hooks::internal::seal_turn(self) {
+                eprintln!("Cannot seal recovered publication notification: {error}");
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn publish_batch(
     service: &Arc<Service>,
     root: &Path,
@@ -205,25 +106,11 @@ pub(super) fn publish_batch(
     config: Config,
     query: String,
     publication: crate::model::Publication,
-) -> Result<(), String> {
+) -> Result<PublicationCommit, String> {
     let repository = PathBuf::from(&publication.repository);
-    let owns_receipt = |state: &Snapshot| {
-        state.run_id == run_id
-            && state.phase.publishing()
-            && state.publication.as_ref().is_some_and(|current| {
-                current.heads == publication.heads
-                    && (current.repository == publication.repository
-                        || crate::path_identity::same_repository_binding(
-                            &current.repository,
-                            &publication.repository,
-                        ))
-            })
-    };
-    let (preflight, base_commit, fallback_base, source_binding) = {
+    let (start, preflight, base_commit, fallback_base, source_binding) = {
         let runtime = service.runtime.lock().map_err(|e| e.to_string())?;
-        if !owns_receipt(&runtime.state) {
-            return Err("Stale publication worker cannot deliver files for another receipt".into());
-        }
+        let start = runtime.publication_start(run_id, &publication)?;
         // Recovery captures belonged to an older scheduler. New handoffs publish
         // completed inputs only and retain unfinished writers in their own slots.
         if runtime
@@ -246,16 +133,14 @@ pub(super) fn publish_batch(
             runtime.state.publication_base().to_owned()
         };
         (
+            start,
             runtime.publication_environment_input(),
             base,
             latest,
-            runtime.source_binding().unwrap_or_else(|| {
-                crate::workspace::SourceBinding::Legacy(runtime.state.latest_source_base.clone())
-            }),
+            runtime.source_binding().ok_or("Missing original source binding")?,
         )
     };
-    // Never authorize an upgraded Git receipt from the branch that happens
-    // to be checked out at Retry. Read archived views outside the Run lock.
+    let delivery = crate::graph_merge::RunDelivery::new(root, run_id, start, &publication)?;
     let source_branch = source_binding.resolve(&repository)?;
     let (head, descriptor) =
         crate::process_control::with_owner(&crate::process_control::publication_owner(run_id), || {
@@ -264,19 +149,11 @@ pub(super) fn publish_batch(
             .lock()
             .map_err(|e| e.to_string())?
             .exclusions()?;
-        let publication_path = crate::workspace::workspaces_parent(root)
-            .join(".pi-n-worktrees")
-            .join(run_id)
-            .join(
-                crate::graph_merge::publication_workspace(&repository, &publication.heads)?
-                    .file_name()
-                    .ok_or("Invalid publication workspace")?,
-            );
         let head = crate::graph_merge::merge_graph_scoped_at(
             &repository,
             &publication.heads,
             &exclusions,
-            &publication_path,
+            &delivery.path,
             source_branch.as_deref(),
             |publication_workspace| {
                 let attempt = service
@@ -297,8 +174,8 @@ pub(super) fn publish_batch(
                     attempt,
                     &exclusions,
                     |event| service.commit_worker(|runtime| {
-                        if runtime.state.run_id != run_id {
-                            return Err("Stale publication worker cannot emit merger events to another Run".into());
+                        if runtime.publication_start(run_id, &publication)? != start {
+                            return Err("Stale publication Merger".into());
                         }
                         runtime.emit(event)
                     }),
@@ -339,20 +216,27 @@ pub(super) fn publish_batch(
         })
         .ok_or("Files delivered. Could not read the publication diff. Retry publication to finish saving the change summary.")?;
     let mut runtime = service.runtime.lock().map_err(|e| e.to_string())?;
-    if !owns_receipt(&runtime.state) {
+    if runtime.publication_start(run_id, &publication)? != start {
         return Err("Stale publication worker cannot commit to this Run".into());
     }
-    eprintln!("[Pi^n] [Publication] Files delivered; internal result: {head}");
+    eprintln!("[Pi^n] [Publication] Files installed for Run {run_id}; result {head} awaits event commit");
     // PublicationCompleted makes the shadow eligible for every GC path. On a
     // save error the retained journal can finish an already installed delivery.
     crate::file_changes::persist_publication_changes(root, run_id, summary)
         .map_err(|error| format!("Files delivered. Could not save the publication change summary. Retry publication after resolving the storage error: {error}"))?;
     let mut events = Vec::new();
     if let Some(descriptor) = descriptor {
+        // Git evidence alone cannot authorize native launch metadata.
         events.push(EventKind::ResultPublished { descriptor });
+    } else {
+        delivery.ready(&publication, &head)?;
     }
     events.push(EventKind::PublicationCompleted { head });
-    runtime.emit_outputs(events)?;
+    if let Err(error) = runtime.emit_outputs(events) {
+        return Ok(PublicationCommit::Pending(format!(
+            "Run {run_id}: files installed; publication commit unknown. Restart to verify: {error}"
+        )));
+    }
     if let Err(error) = runtime.defer_cleanup_worktrees() {
         eprintln!("Cannot retire completed run worktrees: {error}");
     }
@@ -375,8 +259,12 @@ pub(super) fn publish_batch(
         }
     }
     reclaim_source_snapshot(service, &repository);
-    Ok(())
+    Ok(PublicationCommit::Saved)
 }
+
+#[cfg(all(test, feature = "fixture"))]
+#[path = "server/publication_http_tests.rs"]
+mod publication_http_tests;
 
 #[cfg(test)]
 mod tests {
@@ -388,7 +276,7 @@ mod tests {
             execution_id: execution.into(),
             node: node.into(),
             instruction: instruction.into(),
-            request_id: None,
+            request_id: format!("{execution}-{instruction}"),
             images: None,
         }
     }
@@ -472,7 +360,7 @@ mod tests {
             .collect();
         snapshot.batch_handoff = Some(BatchHandoff {
             recovery_execution_ids: vec![],
-            consumers: None,
+            consumers: vec!["qa".into()],
         });
         snapshot.publication = Some(Publication {
             repository: "/source".into(),
@@ -497,8 +385,7 @@ mod tests {
             to: "unrelated".into(),
             feedback: false,
         });
-        // This private consumer started before right was ready. Even a DAG
-        // receipt from before consumer IDs were recorded must exclude it.
+        // This private consumer never requested the handoff.
         state.nodes.get_mut("unrelated").unwrap().status = "running".into();
         assert!(!merger_query(&state).contains("Node unrelated:"));
 
@@ -507,11 +394,10 @@ mod tests {
             to: "later".into(),
             feedback: false,
         });
-        state.batch_handoff.as_mut().unwrap().consumers = Some(vec!["qa".into()]);
         let query = merger_query(&state);
         assert!(query.contains("Node qa:"));
         assert!(!query.contains("Node unrelated:") && !query.contains("Node later:"));
-        state.batch_handoff.as_mut().unwrap().consumers = Some(vec![]);
+        state.batch_handoff.as_mut().unwrap().consumers.clear();
         assert!(merger_query(&state).starts_with(&state.original_goal));
     }
 
@@ -547,121 +433,32 @@ mod tests {
     }
 
     #[test]
-    fn handoff_merger_objective_handles_multiple_consumers_and_only_delivered_heads() {
+    fn handoff_merger_objective_uses_recorded_readers_even_after_feedback_drains() {
         let mut snapshot = handoff_state();
-        snapshot.graph.edges.extend([
-            Edge {
-                from: "right".into(),
-                to: "unrelated".into(),
-                feedback: false,
-            },
-            Edge {
-                from: "left".into(),
-                to: "later".into(),
-                feedback: true,
-            },
-        ]);
+        snapshot.batch_handoff.as_mut().unwrap().consumers = vec!["qa".into(), "left".into()];
+        snapshot.nodes.get_mut("left").unwrap().status = "dirty".into();
+        snapshot.graph.edges.push(Edge {
+            from: "right".into(), to: "unrelated".into(), feedback: false,
+        });
         let query = merger_query(&snapshot);
         assert!(query.contains("Node qa:"));
-        assert!(query.contains("Node unrelated:"));
-        assert!(
-            !query.contains("Node later:"),
-            "feedback is not an incoming dependency"
-        );
-        snapshot.publication.as_mut().unwrap().heads = vec!["head-left".into()];
-        assert!(!merger_query(&snapshot).contains("Node unrelated:"));
-        snapshot.nodes.get_mut("qa").unwrap().status = "completed".into();
-        let query = merger_query(&snapshot);
-        assert!(
-            !query.contains("Node qa:"),
-            "completed consumers are not upcoming work"
-        );
-        assert!(
-            !query.contains(&snapshot.original_goal),
-            "a handoff with remaining work stays scoped even without a direct consumer"
-        );
-    }
-
-    #[test]
-    fn handoff_merger_objective_includes_a_pending_feedback_target() {
-        let mut snapshot = handoff_state();
-        for node in snapshot.nodes.values_mut() {
-            node.status = "completed".into();
-        }
-        snapshot.pending_feedback.push(PendingFeedback {
-            execution_id: "review".into(),
-            from: "right".into(),
-            to: "left".into(),
-            source_head: "head-right".into(),
-            target_head: Some("head-left".into()),
-            target_revision: 1,
-            target_execution_id: Some("left-execution".into()),
-            accepted: false,
-            output_offset: 0,
-            output_bytes: 0,
-        });
-        let query = merger_query(&snapshot);
         assert!(query.contains("Node left:\nImplement the left branch"));
-        assert!(!query.contains("Refactor login"));
-        assert!(!query.contains("A global user follow-up"));
+        assert!(!query.contains("Node unrelated:"));
+        assert!(!query.contains(&snapshot.original_goal));
     }
 
     #[test]
-    fn handoff_merger_objective_includes_applied_feedback_target_after_drain() {
-        let mut snapshot = handoff_state();
-        snapshot.graph.edges.push(Edge {
-            from: "right".into(),
-            to: "left".into(),
-            feedback: true,
+    fn handoff_requires_a_reader_list_even_for_final_delivery() {
+        let missing = serde_json::json!({
+            "type": "batch_handoff_requested", "recovery_execution_ids": []
         });
-        for node in snapshot.nodes.values_mut() {
-            node.status = "completed".into();
-        }
-        // Simulate real `drain_feedback()` + `Invalidated` before `PublicationStarted`:
-        // `pending_feedback` is already empty, while `left` and `right` are `dirty`.
-        snapshot.nodes.get_mut("left").unwrap().status = "dirty".into();
-        snapshot.nodes.get_mut("right").unwrap().status = "dirty".into();
-        snapshot.nodes.get_mut("right").unwrap().head = None;
-        snapshot.publication.as_mut().unwrap().heads = vec!["head-right".into()];
-        let next_seq = snapshot.events.len() as i64 + 1;
-        snapshot.events.push(Event {
-            sequence: next_seq,
-            timestamp: 0,
-            kind: EventKind::FeedbackQueued {
-                feedback: PendingFeedback {
-                    execution_id: "review".into(),
-                    from: "right".into(),
-                    to: "left".into(),
-                    source_head: "head-right".into(),
-                    target_head: Some("head-left".into()),
-                    target_revision: 1,
-                    target_execution_id: Some("left-execution".into()),
-                    accepted: false,
-                    output_offset: 0,
-                    output_bytes: 0,
-                },
-            },
-        });
-        snapshot.events.push(Event {
-            sequence: next_seq + 1,
-            timestamp: 0,
-            kind: EventKind::FeedbackResolved {
-                execution_id: "review".into(),
-                disposition: "applied".into(),
-            },
-        });
-        let query = merger_query(&snapshot);
-        assert!(
-            query.contains("Node left:\nImplement the left branch"),
-            "applied feedback repair target must remain in Merger objective after drain: {query}"
-        );
-        assert!(!query.contains("Refactor login"));
-        assert!(!query.contains("A global user follow-up"));
+        assert!(serde_json::from_value::<EventKind>(missing).is_err());
     }
 
     #[test]
     fn final_batch_publication_keeps_user_goal_and_requests() {
         let mut snapshot = handoff_state();
+        snapshot.batch_handoff.as_mut().unwrap().consumers.clear();
         for node in snapshot.nodes.values_mut() {
             node.status = "completed".into();
         }
@@ -714,7 +511,7 @@ mod tests {
         }
         append(EventKind::BatchHandoffRequested {
             recovery_execution_ids: vec![],
-            consumers: Some(vec!["qa".into()]),
+            consumers: vec!["qa".into()],
         });
         append(EventKind::PublicationStarted {
             repository: "/source".into(),
@@ -778,9 +575,11 @@ mod tests {
     }
 
     #[test]
-    fn publication_steer_context_accepts_legacy_opening_edits_without_guessing_by_text() {
+    fn publication_steer_context_applies_the_recorded_cut_without_guessing_by_text() {
         let edit = serde_json::from_value(serde_json::json!({
-            "type":"planner_conversation_edited", "old_instruction":"goal", "instruction":"new", "first_turn":true
+            "type":"planner_conversation_edited", "old_instruction":"goal", "instruction":"new", "first_turn":true,
+            "planner_cut":{"removed_planning_ids":[],"removed_input_sequences":[1],
+                "replacement":{"planning_id":"next","request_id":"replace"}}
         })).unwrap();
         let state = state(vec![
             planner_steer("old", "obsolete"),
@@ -799,9 +598,13 @@ mod tests {
             steer("a", "node", "withdrawn"),
             steer("b", "node", "other attempt"),
             planner_steer("planner", "different role"),
+            EventKind::NodeSteerStatus {
+                execution_id: "a".into(), request_id: "a-withdrawn".into(),
+                status: DeliveryStatus::Withdrawn, error: None,
+            },
             EventKind::SteersWithdrawn {
                 execution_id: "a".into(),
-                message_sequences: vec![1, 2, 3, 5],
+                message_sequences: vec![1, 2, 3, 6],
             },
             steer("a", "node", "sent later"),
         ]);
@@ -823,9 +626,9 @@ mod tests {
     fn publication_steer_context_excludes_withdrawn_failed_and_superseded_requests() {
         let mut state = state(vec![
             steer("a-1", "a", "withdrawn node request"),
-            EventKind::SteersWithdrawn {
-                execution_id: "a-1".into(),
-                message_sequences: vec![1],
+            EventKind::NodeSteerStatus {
+                execution_id: "a-1".into(), request_id: "a-1-withdrawn node request".into(),
+                status: DeliveryStatus::Withdrawn, error: None,
             },
             steer("old-a", "a", "superseded node request"),
             planner_steer("failed", "failed Planner request"),

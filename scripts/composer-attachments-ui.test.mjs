@@ -249,7 +249,9 @@ test("an older backend is rejected before a legacy upload can overwrite a projec
       return true;
     }
     if (command === "write_workspace_attachment") {
-      await route.fulfill({ status: 400, json: { error: "Unknown command" } });
+      await route.fulfill({ status: 400, json: { error: "Unknown command", errorInfo: {
+        code: "UNKNOWN_COMMAND", status: 400, message: "Unknown command", retryable: false, requestId: "test",
+      } } });
       return true;
     }
     return false;

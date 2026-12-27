@@ -12,6 +12,10 @@ import { verifyPiDependencies } from './pi-dependencies.mjs';
 import { bundledExtensionNames, verifyBundledExtensions } from './bundled-extensions.mjs';
 
 const BUNDLED_PI_MANIFEST_FILE = '.pi-n-bundled-manifest.json';
+// The same trusted list drives copying and admission. The engine tree
+// includes the extension contract and the metadata-only Node reader.
+const runtimeScripts = ['pi-baseline.mjs', 'pi-dependencies.mjs', 'bundled-extensions.mjs',
+  'cargo.mjs', 'model-data-manifest.mjs', 'prepare-native-runtime.mjs'];
 
 // Fail before the expensive Pi copy when an existing checkout needs npm ci.
 verifyBundledExtensions(root);
@@ -75,10 +79,10 @@ async function computeCacheKey(input, { verifyCachedDeps = false } = {}) {
   for (const name of ['engine', 'package.json', 'package-lock.json', 'pi/package.json', 'pi/package-lock.json', 'pi/packages']) collect(join(input, name), name);
   const bundledManifestPath = join(input, 'pi', BUNDLED_PI_MANIFEST_FILE);
   if (existsSync(bundledManifestPath)) collect(bundledManifestPath, `pi/${BUNDLED_PI_MANIFEST_FILE}`);
-  for (const script of ['pi-baseline.mjs', 'pi-dependencies.mjs', 'bundled-extensions.mjs', 'cargo.mjs', 'model-data-manifest.mjs', 'prepare-native-runtime.mjs']) collect(join(input, 'scripts', script), `scripts/${script}`);
+  for (const script of runtimeScripts) collect(join(input, 'scripts', script), `scripts/${script}`);
   for (const name of bundledExtensionNames) collect(join(input, 'node_modules', name), `node_modules/${name}`);
 
-  const hash = createHash('sha256').update(`pi-n-native-runtime-v2:${process.platform}:${process.arch}:${process.versions.modules}\n`);
+  const hash = createHash('sha256').update(`pi-n-native-runtime-v1:${process.platform}:${process.arch}:${process.versions.modules}\n`);
   const BATCH = 32;
   for (let offset = 0; offset < items.length; offset += BATCH) {
     const slice = items.slice(offset, offset + BATCH);
@@ -193,7 +197,7 @@ try {
   // Preserve the ESM boundary and root Pi peer pins for runtime verification.
   for (const name of ['package.json', 'package-lock.json']) cpSync(join(root, name), join(destination, name));
   mkdirSync(join(destination, 'scripts'));
-  for (const script of ['pi-baseline.mjs', 'pi-dependencies.mjs', 'bundled-extensions.mjs', 'cargo.mjs', 'model-data-manifest.mjs', 'prepare-native-runtime.mjs']) {
+  for (const script of runtimeScripts) {
     cpSync(join(root, 'scripts', script), join(destination, 'scripts', script));
   }
   if (!usesBundledManifest) {

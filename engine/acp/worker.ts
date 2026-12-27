@@ -99,5 +99,5 @@ export async function runAcpWorker(args: string[]) {
     return resources;
   };
   if (a2a === 'catalog') return runPiCommandCli(args, load);
-  await runPiCli(args, { discover: load });
+  await runPiCli(args, { discover: load, transport: a2a === 'turn' ? 'literal-rpc' : 'rpc' });
 }

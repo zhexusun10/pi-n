@@ -11,8 +11,8 @@ pub(crate) struct Extra {
     security: Vec<u8>,
     protected: bool,
     flags: u32,
+    #[serde(deserialize_with = "Option::deserialize")]
     owner: Option<(u32, u32)>,
-    #[serde(default)]
     efs: bool,
 }
 
@@ -88,8 +88,7 @@ impl Extra {
     }
 
     /// Strip host-managed values that do not define a portable project view.
-    /// Legacy records may still carry Unix ownership, provenance, or flags;
-    /// their checksum is validated before this normalization.
+    /// Verify the checksum before filtering host ownership, provenance or flags.
     pub(crate) fn strip_system_managed(&mut self) {
         self.attributes.retain(|(name, _)| !is_system_managed(name));
         self.flags &= !MACOS_HOST_MANAGED_FLAGS;
@@ -104,8 +103,7 @@ impl Extra {
 
 #[cfg(target_os = "macos")]
 fn normalize_empty_acl(security: &mut Vec<u8>) {
-    // acl_to_text represents an empty ACL by a header; legacy captures may
-    // instead contain no bytes (ENOENT/ENOTSUP). Both mean no extended rules.
+    // acl_to_text can represent an empty ACL by just a header.
     if security.trim_ascii() == b"!#acl 1" {
         security.clear();
     }
@@ -403,8 +401,6 @@ mod platform {
             return Ok(());
         }
         // Private project entries are created by the runtime's host user.
-        // Legacy UID/GID values are not replayed, including on symlinks; mode,
-        // ACLs, xattrs and flags are still restored and verified below.
         let p = path(value)?;
         #[cfg(target_os = "macos")]
         {
@@ -1277,7 +1273,6 @@ mod macos_tests {
         set_flags(&target, libc::UF_IMMUTABLE);
 
         let mut expected = capture(&source, &fs::symlink_metadata(&source).unwrap()).unwrap();
-        // Verify legacy SF_ARCHIVED / com.apple.macl strip cleanly.
         let mut legacy = expected.clone();
         legacy.flags |= 0x0001_0000;
         legacy

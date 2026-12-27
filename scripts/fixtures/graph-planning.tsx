@@ -5,7 +5,7 @@ import { workbenchDefaults } from "./workbench";
 import { TaskNode } from "../../src/components/graph/TaskNode";
 import { SmoothWorkflowEdge } from "../../src/components/graph/WorkflowEdge";
 import { useGraphElements } from "../../src/hooks/useGraphElements";
-import { defaultConfig, emptySnapshot, type Snapshot } from "../../src/types";
+import { defaultConfig, emptySnapshot, type LocalSnapshot } from "../../src/types";
 import { tokens } from "../../src/tokens";
 import "@xyflow/react/dist/style.css";
 import "../../src/styles.css";
@@ -18,14 +18,14 @@ const noNewElements = new Set<string>();
 const config = { ...defaultConfig, repository: "/mock/project" };
 
 function Fixture() {
-  const [snapshot, setSnapshot] = useState<Snapshot>({ ...emptySnapshot, runId: "pending-fixture", config,
+  const [snapshot, setSnapshot] = useState<LocalSnapshot>({ ...emptySnapshot, runId: "pending-fixture", config,
     planType: "graph", phase: "planning", originalGoal: "Viewport regression", graph: emptySnapshot.graph });
   const [planning, setPlanning] = useState(true);
   const [selected, setSelected] = useState("");
   const [selectedMergerId, setSelectedMergerId] = useState("");
   const { nodes, edges } = useGraphElements(snapshot, selected, noNewElements, selectedMergerId);
   (window as any).graphFixture = {
-    update: (patch: Partial<Snapshot>, isPlanning = planning) => {
+    update: (patch: Partial<LocalSnapshot>, isPlanning = planning) => {
       setSnapshot(previous => ({ ...previous, ...patch }));
       setPlanning(isPlanning);
     },

@@ -29,7 +29,7 @@ fn failed_node_model_change_is_durable_and_continue_keeps_the_session_and_worksp
             runtime.set_route(route).unwrap();
             runtime.approve().unwrap();
             let mut failed = runtime.jobs().unwrap().remove(0);
-            attach(&mut runtime, &mut failed);
+            assert_admitted_source(&mut runtime, &mut failed);
             record_session(&runtime, &failed.execution);
             if route == "graph" {
                 workspace::prepare_with_merger_expected_for_run(
@@ -133,7 +133,7 @@ fn model_saved_during_execution_is_applied_after_failure_or_pause() {
                 runtime.set_route(route).unwrap();
                 runtime.approve().unwrap();
                 let mut job = runtime.jobs().unwrap().remove(0);
-                attach(&mut runtime, &mut job);
+                assert_admitted_source(&mut runtime, &mut job);
                 record_session(&runtime, &job.execution);
                 if route == "graph" {
                     workspace::prepare_with_merger_expected_for_run(
@@ -172,7 +172,6 @@ fn model_saved_during_execution_is_applied_after_failure_or_pause() {
                     runtime.state.nodes["task"].model_config,
                     Some(settings.node_agent_settings())
                 );
-                assert_eq!(runtime.state.nodes["task"].model_retry, Some(true));
                 let root = runtime.root.clone();
                 drop(runtime);
                 let mut runtime = Runtime::open(&root).unwrap();
@@ -216,7 +215,6 @@ fn model_saved_during_a_composition_failure_is_applied_after_the_block() {
         runtime.state.nodes["task"].model_config,
         Some(settings.node_agent_settings())
     );
-    assert_eq!(runtime.state.nodes["task"].model_retry, Some(true));
     assert!(runtime.state.can_resume());
     runtime.pause(false).unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
@@ -337,7 +335,7 @@ fn successful_node_followups_use_the_latest_selection_without_rewriting_history(
 }
 
 #[test]
-fn legacy_failed_attempts_reconcile_a_model_saved_while_running() {
+fn failure_committed_before_model_reconciliation_preserves_the_saved_selection() {
     for recovery in ["continue", "followup", "save"] {
         let (_temp, _source, mut runtime) = setup(true, single());
         runtime.set_route("serial").unwrap();
@@ -346,7 +344,7 @@ fn legacy_failed_attempts_reconcile_a_model_saved_while_running() {
         record_session(&runtime, &job.execution);
         let settings = replacement(runtime.state.config.as_ref().unwrap());
         runtime.update_node_models(&settings).unwrap();
-        // An old backend recorded the failure without reconciling this node.
+        // Simulate interruption between committing failure and reconciling the model.
         runtime
             .emit(EventKind::Failed {
                 node: "task".into(),
@@ -414,7 +412,6 @@ fn restart_reconciles_stale_retry_selection_without_rewriting_attempts() {
             runtime.state.nodes["task"].model_config,
             Some(previous.node_agent_settings())
         );
-        assert_eq!(runtime.state.nodes["task"].model_retry, Some(true));
         let root = runtime.root.clone();
         let run_id = runtime.state.run_id.clone();
         let mut recovered = if open_run {
@@ -433,7 +430,6 @@ fn restart_reconciles_stale_retry_selection_without_rewriting_attempts() {
             recovered.state.nodes["task"].model_config,
             Some(latest.node_agent_settings())
         );
-        assert_eq!(recovered.state.nodes["task"].model_retry, Some(true));
         assert_eq!(
             recovered.state.executions[1]
                 .metrics
@@ -519,14 +515,12 @@ fn blocked_composition_failure_uses_the_new_model_after_restart() {
         replayed.nodes["first"].model_config,
         Some(settings.node_agent_settings())
     );
-    assert_eq!(replayed.nodes["first"].model_retry, Some(true));
     assert_eq!(
         runtime.state.nodes["first"].model_config,
         Some(settings.node_agent_settings())
     );
-    assert_eq!(runtime.state.nodes["first"].model_retry, Some(true));
     assert_eq!(runtime.state.nodes["first"].error, error);
-    assert_eq!(runtime.state.nodes["after"].model_retry, Some(false));
+    assert_eq!(runtime.state.nodes["after"].model_config, Some(settings.node_agent_settings()));
     assert_eq!(
         runtime.state.executions.len(),
         1,
@@ -547,7 +541,6 @@ fn blocked_composition_failure_uses_the_new_model_after_restart() {
         runtime.state.nodes["first"].model_config,
         Some(settings.node_agent_settings())
     );
-    assert_eq!(runtime.state.nodes["first"].model_retry, Some(true));
     runtime.pause(false).unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
     assert_eq!(retry.execution.node, "first");
@@ -673,7 +666,6 @@ fn preparation_only_failure_is_resumable_without_a_conversation_turn() {
         runtime.state.nodes["task"].model_config,
         Some(settings.node_agent_settings())
     );
-    assert_eq!(runtime.state.nodes["task"].model_retry, Some(true));
 
     runtime.pause(false).unwrap();
     assert_eq!(runtime.state.nodes["task"].status, "waiting");
@@ -788,7 +780,6 @@ fn node_model_change_updates_waiting_and_blocked_nodes_but_not_active_or_complet
     for name in ["after", "pending"] {
         let mut expected = before["nodes"][name].clone();
         expected["modelConfig"] = serde_json::to_value(settings.node_agent_settings()).unwrap();
-        expected["modelRetry"] = serde_json::json!(false);
         assert_eq!(
             after["nodes"][name], expected,
             "only settings change for {name}"
@@ -864,7 +855,6 @@ fn unstarted_node_models_follow_settings_in_drafts_and_before_dispatch() {
                 Some(config.node_agent_settings())
             );
             assert_eq!(runtime.state.nodes["task"].status, "waiting");
-            assert_eq!(runtime.state.nodes["task"].model_retry, Some(false));
             assert_eq!(runtime.state.phase, before["phase"].as_str().unwrap());
             assert_eq!(runtime.state.approved, approved);
             assert!(
@@ -938,20 +928,17 @@ fn prestart_model_settings_are_retained_when_a_later_failure_is_retried() {
         runtime.state.can_resume(),
         "failure recovery survives restart"
     );
-    assert_eq!(runtime.state.nodes["task"].model_retry, Some(false));
+    assert_eq!(runtime.state.nodes["task"].model_config, Some(config.node_agent_settings()));
+    let version = runtime.snapshot_version();
     runtime.update_node_models(&config).unwrap();
-    assert_eq!(
-        runtime.state.nodes["task"].model_retry,
-        Some(false),
-        "an unchanged save does not rewrite the override"
-    );
+    assert_eq!(runtime.snapshot_version(), version, "an unchanged save does not rewrite the override");
     config
         .role_models
         .get_mut("nodeAgent")
         .unwrap()
         .thinking_level = Some("low".into());
     runtime.update_node_models(&config).unwrap();
-    assert_eq!(runtime.state.nodes["task"].model_retry, Some(true));
+    assert_eq!(runtime.state.nodes["task"].model_config, Some(config.node_agent_settings()));
     assert!(runtime.state.can_resume());
 }
 
@@ -1071,7 +1058,6 @@ fn unrelated_settings_do_not_retarget_failed_node_retries() {
     );
     assert_eq!(runtime.state.nodes["task"].status, "failed");
 
-    // Legacy defaults and thinking-only changes are also effective node settings.
     config.thinking_level = "high".into();
     runtime.update_node_models(&config).unwrap();
     assert!(runtime.state.can_resume());
@@ -1201,6 +1187,32 @@ fn a_finished_conversation_records_models_for_future_followups() {
 }
 
 #[test]
+fn retired_node_state_and_zero_revisions_are_not_current_evidence() {
+    let mut node = serde_json::to_value(NodeState::default()).unwrap();
+    node["modelRetry"] = true.into();
+    assert!(serde_json::from_value::<NodeState>(node).is_err());
+    let mut node = serde_json::to_value(NodeState::default()).unwrap();
+    node["revision"] = 0.into();
+    assert!(serde_json::from_value::<NodeState>(node).is_err());
+    let execution = serde_json::json!({
+        "id":"attempt", "node":"task", "revision":1, "attempt":1, "sessionId":"s",
+        "worktree":"repo", "before":"", "status":"running", "startedAt":1
+    });
+    let mut attempt: Execution = serde_json::from_value(execution).unwrap();
+    attempt.revision = 0;
+    assert!(serde_json::from_value::<Execution>(serde_json::json!(attempt)).is_err());
+    let store = crate::store::Store::open(Path::new(":memory:")).unwrap();
+    let mut state = Snapshot { run_id: "zero".into(), ..Default::default() };
+    for event in [
+        EventKind::Started { execution: attempt.clone(), message_sequences: None, fresh_restart: false },
+        EventKind::MergerStarted { execution: attempt },
+    ] {
+        assert!(store.append(&mut state, event).unwrap_err().contains("revision 0"));
+    }
+    assert!(state.events.is_empty() && store.runs().unwrap().is_empty());
+}
+
+#[test]
 fn retired_model_events_are_rejected() {
     for kind in ["failed_node_models_updated", "node_models_updated"] {
         assert!(serde_json::from_value::<EventKind>(serde_json::json!({
@@ -1233,7 +1245,7 @@ fn credential_failure_is_continued_without_a_synthetic_message() {
     let (_temp, source, mut runtime) = setup(true, graph);
     runtime.approve().unwrap();
     let mut failed = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut failed);
+    assert_admitted_source(&mut runtime, &mut failed);
     record_session(&runtime, &failed.execution);
     workspace::prepare_with_merger_expected_for_run(
         &source,

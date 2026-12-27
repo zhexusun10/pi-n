@@ -10,8 +10,32 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
-from benchmark.run import config_for, harbor_usage, observed_trace_usage, retain_trace, run_goal
+from benchmark.run import API_LOCK, PiNClient, config_for, harbor_usage, observed_trace_usage, retain_trace, run_goal
+
+
+FAKE_BACKEND = '''#!/usr/bin/env python3
+import json, os, sys, uuid
+from http.server import HTTPServer, BaseHTTPRequestHandler
+media = ''' + repr(API_LOCK.read_text().strip()) + '''
+epoch = str(uuid.uuid4())
+if sys.argv[1:] == ['--api-inventory']:
+ print(json.dumps({'schema':1, 'apiMajor':1, 'contractId':media.split('.')[-1].split('+')[0], 'browserMediaType':media, 'commands':[
+  {'command':'snapshot','operation':'','httpIdentity':'read','callable':True},
+  {'command':'plan_goal','operation':'','httpIdentity':'connectionToken','callable':True}]}))
+ sys.exit()
+class ProtocolHandler(BaseHTTPRequestHandler):
+ def send_response(self, code, message=None):
+  assert self.headers['Content-Type'] == media
+  assert str(uuid.UUID(self.headers['X-Pi-N-Request-Id'])) == self.headers['X-Pi-N-Request-Id']
+  if self.path.endswith('plan_goal'):
+   assert self.headers['X-Pi-N-Operation'].startswith(epoch + ':')
+  else:
+   assert 'X-Pi-N-Operation' not in self.headers
+  super().send_response(code, message)
+  self.send_header('X-Pi-N-Instance',epoch)
+'''
 
 
 class FakeClient:
@@ -36,6 +60,20 @@ def state(phase, route="graph", approved=True):
 
 
 class AdapterTests(unittest.TestCase):
+    def test_client_never_negotiates_an_unknown_api_inventory(self):
+        media = API_LOCK.read_text().strip()
+        digest = media.split(".")[-1].split("+")[0]
+        valid = {"schema": 1, "apiMajor": 1, "contractId": digest, "browserMediaType": media, "commands": []}
+        for override in ({"schema": None}, {"schema": True}, {"schema": 999}, {"apiMajor": True},
+                         {"contractId": "0" * 64, "browserMediaType": media.replace(digest, "0" * 64)},
+                         {"browserMediaType": "application/json"},
+                         {"browserMediaType": media.replace(".v1.", ".v999.")}):
+            with patch("subprocess.check_output", return_value=json.dumps(valid | override)):
+                with self.assertRaisesRegex(RuntimeError, "Unsupported Pi"):
+                    PiNClient(1234, "backend")
+        with patch("subprocess.check_output", return_value=json.dumps(valid)):
+            self.assertEqual(PiNClient(1234, "backend").media, media)
+
     def test_single_model_graph_mode_and_approval(self):
         with tempfile.TemporaryDirectory() as repo:
             config = config_for(repo, "anthropic/sonnet", "low", 2)
@@ -160,12 +198,10 @@ class AdapterTests(unittest.TestCase):
                 config_for(repo, "sonnet", "medium", 4)
 
     def test_graph_lifecycle_requires_publication_in_task_directory(self):
-        backend = '''#!/usr/bin/env python3
-import json, os
+        backend = FAKE_BACKEND + '''
 from pathlib import Path
-from http.server import HTTPServer, BaseHTTPRequestHandler
 repo = None
-class Handler(BaseHTTPRequestHandler):
+class Handler(ProtocolHandler):
  def do_POST(self):
   global repo
   body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -217,13 +253,12 @@ HTTPServer(('127.0.0.1',int(os.environ['PI_N_PORT'])),Handler).serve_forever()
             self.assertTrue((root / "logs/trace-manifest.json").exists())
 
     def test_cancel_terminates_backend_without_detached_work(self):
-        backend = '''#!/usr/bin/env python3
-import json, os, time
+        backend = FAKE_BACKEND + '''
+import time
 from pathlib import Path
-from http.server import HTTPServer, BaseHTTPRequestHandler
 root = Path(os.environ['FAKE_TEST_DIR'])
 (root/'backend.pid').write_text(str(os.getpid()))
-class Handler(BaseHTTPRequestHandler):
+class Handler(ProtocolHandler):
  def do_POST(self):
   self.rfile.read(int(self.headers['Content-Length']))
   if self.path.endswith('plan_goal'):
@@ -313,10 +348,8 @@ time.sleep(60)
     def test_local_backend_lifecycle_and_fixed_role_models(self):
         # Stand-in for the Pi^n binary to exercise actual loopback HTTP,
         # backend process startup/cleanup, per-trial request and log artifacts.
-        backend = '''#!/usr/bin/env python3
-import json, os
-from http.server import HTTPServer, BaseHTTPRequestHandler
-class Handler(BaseHTTPRequestHandler):
+        backend = FAKE_BACKEND + '''
+class Handler(ProtocolHandler):
  def do_POST(self):
   body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
   if self.path.endswith('plan_goal'):

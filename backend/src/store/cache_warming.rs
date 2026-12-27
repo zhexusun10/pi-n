@@ -16,7 +16,6 @@ fn charge(entry: &Value) -> Option<(&str, TokenUsage)> {
         return None;
     }
     let mut usage = TokenUsage::from_message_usage(raw);
-    usage.backfill_consumed_tokens();
     usage.warming = Some(CacheWarming {
         requests: 1,
         input_tokens: usage

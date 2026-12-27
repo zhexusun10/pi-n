@@ -1,5 +1,4 @@
 import type { ChatMessage, GraphNode, Snapshot } from "../../../types";
-import { numberSteers } from "../../../lib/steerPositions";
 import {
   activeLocalNodeMessages, buildConversationTurns, claimRecordedTurns, indexConversationBranch, type ConversationBranch,
   openingVersions, versionIndexForEdit, versionsForEdit, type ConversationExecution, type ConversationTurnShape,
@@ -20,15 +19,8 @@ function recordedTurns({ state, index }: ProjectionInput, branch: ConversationBr
   const merger = kind === "merger";
   const events = (index.byNode.get(node) ?? []).filter(event =>
     branch.input(event, serial, node) === (merger ? "merger" : "node"));
-  // Exact receipts take precedence over text/ordinal matching. Claim from a
-  // private copy so this selector never consumes the caller's optimistic rows.
-  const remaining = locals.map(message => {
-    // Older resends sometimes kept the superseded event's display ID. That
-    // must not give the two rows one React key or editor target.
-    if (!message.steerRequestId || !message.id.startsWith("event-")) return message;
-    const source = index.bySequence.get(Number(message.id.slice(6)));
-    return source?.request_id === message.steerRequestId ? message : { ...message, id: `msg-${message.steerRequestId}` };
-  });
+  // Claim from a private copy so this selector never consumes the caller's rows.
+  const remaining = locals.slice();
   const matched = claimRecordedTurns(remaining, events, event => index.executionId(state.nodes, event), index);
   const pending = merger ? undefined : state.nodes[node]?.pendingMessages;
   const pendingSequences = new Set(pending?.map(message => message.sequence));
@@ -80,7 +72,7 @@ export function projectNodeMessages(input: ProjectionInput, node: string, merger
   const local = localUsers(input, branch, node, kind);
   const { recorded, remaining } = recordedTurns(input, branch, node, kind,
     merger ? local : activeLocalNodeMessages(local, input.state, node, false, branch));
-  return numberSteers([...recorded, ...remaining]);
+  return [...recorded, ...remaining];
 }
 
 /** A replacement can own even the first attempt. Retries, passive messages
@@ -88,13 +80,12 @@ export function projectNodeMessages(input: ProjectionInput, node: string, merger
 export function projectTurns<T extends ConversationTurnShape>(
   initial: T, messages: ChatMessage[], executions: ConversationExecution[],
   createFollowUpTurn: (message: ChatMessage, executions: ConversationExecution[]) => T,
-  allowSteerContinuation = false,
 ) {
   const first = executions[0];
   const claimed = first && messages.some(message => message.delivery !== "steered" && message.executionId === first.id);
   return buildConversationTurns<T>({
     initialTurn: { ...initial, executions: first && !claimed ? [first] : [] },
-    messages, executions, createFollowUpTurn, allowSteerContinuation,
+    messages, executions, createFollowUpTurn,
   });
 }
 
@@ -134,7 +125,7 @@ export function projectSerialTurns(input: ProjectionInput, node: GraphNode | und
     opening = { ...opening, images: goal.images };
   }
   return projectTurns<SerialTurn>({ id: opening.id, isInitial: true, userMessage: opening, executions: [] },
-    numberSteers([...recorded, ...remaining]), attempts,
+    [...recorded, ...remaining], attempts,
     (message, executions) => ({ id: message.id, isInitial: false, executions,
       userMessage: { ...message, executionId: executions[0]?.id ?? message.executionId } }));
 }
@@ -143,8 +134,8 @@ export function retainedExecutionSteers(index: ExecutionEventIndex, execution: C
   // Retained, byte-bounded prefixes can only use their original durable rows.
   const inputs = index.steers.get(execution.id) ?? [];
   const retained = execution.retainedSteerSequences;
-  return numberSteers(inputs.filter(event => retained?.has(event.sequence)).map(event => ({
+  return inputs.filter(event => retained?.has(event.sequence)).map<ChatMessage>(event => ({
     id: `event-${event.sequence}`, role: "user", text: event.instruction ?? "", node: execution.node, timestamp: event.timestamp,
     executionId: execution.id, images: event.images, delivery: "steered", steerRequestId: event.request_id,
-  })));
+  }));
 }

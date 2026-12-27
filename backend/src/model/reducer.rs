@@ -86,72 +86,6 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
         | EventKind::PlannerSteerSubmitted { .. }
         | EventKind::NodeSteerStatus { .. }
         | EventKind::PlannerSteerStatus { .. } => {}
-        EventKind::PlannerWorkspaceRedirected { .. } => {}
-        EventKind::PlannerWorkspaceSnapshotted {
-            execution_id,
-            head,
-            result,
-            invalidated,
-            detached,
-        } => {
-            if let Some(execution) = state.executions.iter_mut().find(|e| e.id == *execution_id) {
-                let old_head = execution.after.clone();
-                execution.after = Some(head.clone());
-                if let Some(result) = result {
-                    execution.result = Some(result.clone());
-                } else if let Some(result) = &mut execution.result {
-                    result.code_ref = head.clone();
-                }
-                if !*detached {
-                    let mut lineage = execution.workspace_lineage.clone();
-                    lineage.push(execution.node.clone());
-                    for name in lineage {
-                        if let Some(node) = state.nodes.get_mut(&name) {
-                            if node.status == "completed" && node.head == old_head {
-                                node.head = Some(head.clone());
-                                if let Some(result) = result {
-                                    node.result = Some(result.clone());
-                                } else if let Some(result) = &mut node.result {
-                                    result.code_ref = head.clone();
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !*detached {
-                for name in invalidated {
-                    let never_executed = !state
-                        .executions
-                        .iter()
-                        .any(|execution| execution.node == *name);
-                    if let Some(node) = state.nodes.get_mut(name) {
-                        let unstarted = node.status == "waiting"
-                            || (node.status == "blocked" && never_executed);
-                        node.status = if unstarted { "waiting" } else { "dirty" }.into();
-                        if !unstarted {
-                            node.revision += 1;
-                        }
-                        node.head = None;
-                        node.result = None;
-                        node.error = None;
-                        node.baseline_head = None;
-                        node.invalidate_turn(name, &state.executions, &mut state.feedback_counts);
-                    }
-                }
-                state.publication = None;
-                // A resumed private Planner can produce files after the last
-                // batch completed, even without changing the graph. Delivery
-                // must run again; keeping `completed` would bypass the barrier.
-                if state.isolated_workspaces.is_some()
-                    && state.approved
-                    && state.phase == RunPhase::Completed
-                    && !state.paused
-                {
-                    state.lifecycle.advance(Transition::Schedule { standalone: false });
-                }
-            }
-        }
         EventKind::PlannerReviewStarted { planning } => {
             state.planning_id = Some(planning.planning_id.clone());
             state.planning = Some(planning.clone());
@@ -175,7 +109,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             state.review_graph = None;
             state.lifecycle.advance(Transition::Reviewed {
                 approval_required: *approval_required,
-                complete: state.nodes.values().all(|node| node.status == "completed"),
+                complete: state.all_nodes_completed(),
             });
         }
         // History marker only: an aborted revision keeps the compiled graph
@@ -205,8 +139,6 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 state.lifecycle.advance(Transition::ClearStop);
             }
             state.original_goal.clone_from(goal);
-            state.dependency_scheduling = graph.planner_workspaces()
-                || (graph.nodes.is_empty() && planning_id.is_some());
             state.graph = graph.clone();
             state.config = Some(config.clone());
             state.planning_id = planning_id.clone();
@@ -240,31 +172,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
         EventKind::WorkspaceIsolationSelected { isolated } => {
             state.isolated_workspaces = Some(*isolated);
         }
-        EventKind::PrivateBatchSelected { nodes } => {
-            // A legacy editor could clear a DAG and refill it without any
-            // workspace choices. Respect a batch already bound by that host.
-            if !nodes.is_empty() && !state.graph.planner_workspaces() {
-                state.dependency_scheduling = false;
-            }
-            state.private_batch = nodes.clone();
-            state.private_pipeline.clear();
-        }
-        EventKind::PrivateBatchExtended { nodes } => {
-            for node in nodes {
-                if !state.private_batch.contains(node) {
-                    state.private_batch.push(node.clone());
-                    state.private_pipeline.insert(node.clone());
-                }
-            }
-        }
-        EventKind::ExecutionBatchStarted {
-            nodes, isolated, resumed
-        } => {
-            // Shared DAG passes always reuse the current source. A fresh
-            // shared batch on an unmarked graph records the legacy policy.
-            if !isolated && !resumed && !state.graph.planner_workspaces() {
-                state.dependency_scheduling = false;
-            }
+        EventKind::ExecutionBatchStarted { nodes, isolated, .. } => {
             let followup = !nodes.is_empty()
                 && nodes.iter().all(|name| {
                     state
@@ -330,30 +238,14 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             }
             state.plan = crate::compiler::compile(&state.graph, true).ok();
         }
-        EventKind::DraftEdited { graph, config, invalidated: Some(invalidated) } => {
+        EventKind::DraftEdited { graph, config, invalidated } => {
+            // Store admission requires an explicit list, even when empty.
+            let Some(invalidated) = invalidated else { return false };
             state.config = Some(config.clone());
             state.plan_type = Some("graph".into());
             state.apply_graph_revision(Some(graph), invalidated, None);
         }
-        EventKind::DraftEdited { graph, config, invalidated: None } => {
-            state.dependency_scheduling |= state.graph.planner_workspaces() || graph.planner_workspaces();
-            state.graph = graph.clone();
-            state.preview_graph = None;
-            state.config = Some(config.clone());
-            state.plan_type = Some("graph".into());
-            state.plan = crate::compiler::compile(graph, true).ok();
-            state.nodes = graph
-                .nodes
-                .iter()
-                .map(|node| (node.id.clone(), NodeState::default()))
-                .collect();
-            state.lifecycle.advance(Transition::Draft { empty: graph.nodes.is_empty() });
-            // Planning identity and conversation history stay with this Run.
-        }
-        EventKind::ConversationBranched { lineage, base_title, planner_history_bytes, .. } => {
-            // A transfer creates a new Compile draft before it has either
-            // a Planner attempt or a node to carry its workspace choice.
-            state.dependency_scheduling |= planner_history_bytes.is_some();
+        EventKind::ConversationBranched { lineage, base_title, .. } => {
             let prefix: String = lineage.iter().map(|p| format!("({})", p.ordinal)).collect();
             state.title = Some(format!("{prefix} {base_title}"));
         }
@@ -383,7 +275,6 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             if let Some(node) = state.nodes.get_mut(node) {
                 node.model_config = Some(settings.clone());
                 node.model_override = true;
-                node.model_retry = Some(true);
             }
         }
         EventKind::ConversationModelsUpdated { settings, nodes } => {
@@ -406,7 +297,6 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                                 && matches!(node.status.as_str(), "waiting" | "blocked" | "dirty")))
                     {
                         node.model_config = Some(node_settings.clone());
-                        node.model_retry = Some(retry);
                     }
                 }
             }
@@ -417,16 +307,9 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             resume_failed,
             source_direct_nodes,
         } => {
-            // Legacy batch events recorded only retries physically in source.
-            // Recover the original turn when replaying a private retry.
-            let legacy = !state.planner_workspaces() && !state.standalone_execution_ids.is_empty();
             for name in nodes {
                 let pending_followup = state.node_has_pending_followup(name);
-                let standalone = source_direct_nodes.contains(name)
-                    || (legacy && continuation_nodes.contains(name)
-                        && state.latest_attempt(name).is_some_and(|e| {
-                            e.status == "failed" && state.is_standalone(e)
-                        }));
+                let standalone = source_direct_nodes.contains(name);
                 let Some(node) = state.nodes.get_mut(name) else {
                     continue;
                 };
@@ -539,7 +422,6 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             // A revision may have added consumers while a standalone turn
             // was failed. Release scheduler blocks, never a descendant's own
             // failure or workspace conflict, when that turn restarts.
-            let legacy = !standalone && !state.planner_workspaces();
             for name in crate::compiler::downstream(&state.graph, &execution.node) {
                 if name == execution.node {
                     continue;
@@ -550,7 +432,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                     if dag && !standalone {
                         node.feedback_was_completed = false;
                     }
-                    if node.dependency_blocked() || (legacy && node.status == "blocked") {
+                    if node.dependency_blocked() {
                         node.status = "waiting".into();
                         node.error = None;
                         node.failure_kind = None;
@@ -566,9 +448,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 state.latest_source_base = head.clone();
             }
         }
-        EventKind::WorkspaceIsolationRequested
-        | EventKind::SharedWorkspaceReviewRequested { .. }
-        | EventKind::PlannerReviewRetryRequested { .. }
+        EventKind::SharedWorkspaceReviewRequested { .. }
         | EventKind::NodeInputBound { .. }
         | EventKind::SteersWithdrawn { .. }
         | EventKind::MergerContinued { .. }
@@ -760,7 +640,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                                 || (head.is_empty() && state.planner_workspaces())
                         });
                     let dependents: Vec<String> =
-                        if changed && !state.nodes[&node_name].shared_workspace {
+                        if changed {
                             crate::compiler::downstream(&state.graph, &node_name)
                                 .into_iter()
                                 .filter(|name| name != &node_name)
@@ -775,7 +655,6 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                         node.result = result.clone();
                         node.instruction_images = None;
                         node.baseline_head = None;
-                        node.shared_workspace = false;
                         node.feedback_workspace = None;
                         node.clear_feedback_inputs();
                         node.feedback_continuation = None;
@@ -827,7 +706,6 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                         node.human_instruction = true;
                         node.instruction = message.instruction.clone();
                         node.instruction_images = message.images.clone();
-                        node.shared_workspace = message.shared_workspace;
                         if message.source_direct && state.isolated_workspaces == Some(false) {
                             state.lifecycle.advance(Transition::Schedule { standalone: true });
                         }
@@ -885,28 +763,11 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             }
         }
         EventKind::Blocked { node, error } => {
-            // An old environment-selection error carried the underlying
-            // cause, not Admission. Require a matching private dispatch that
-            // never reached Started. A bare Unknown, a prior attempt or a
-            // Merger conflict does not confer permission to continue.
-            let current = &state.nodes[node];
-            let admission = matches!(error.kind(), FailureKind::Unknown | FailureKind::WorkspaceConflict)
-                && matches!(current.status.as_str(), "waiting" | "dirty")
-                && current.edit_execution_id.is_none()
-                && state.environment_baseline.is_some()
-                && state.config.as_ref().is_some_and(|c| c.environment.is_some())
-                && state.events.iter().rev().find_map(|event| match &event.kind {
-                    EventKind::ExecutionBatchStarted { nodes, isolated, .. } =>
-                        Some(*isolated && nodes.contains(node)),
-                    EventKind::SourceSnapshotted { .. } | EventKind::SourceBranchBound { .. }
-                    | EventKind::NodeInputBound { .. } | EventKind::FeedbackContinuationQueued { .. } => None,
-                    EventKind::Started { execution, .. } if &execution.node != node => None,
-                    EventKind::Blocked { node: other, .. } if other != node => None,
-                    _ => Some(false),
-                }) == Some(true);
+            // Only the admission path can grant an admission retry. A nearby
+            // batch receipt does not identify the cause of a blocked node.
             let node = state.nodes.get_mut(node).unwrap();
             node.status = "blocked".into();
-            node.failure_kind = Some(if admission { FailureKind::Admission } else { error.kind() });
+            node.failure_kind = Some(error.kind());
             node.error = Some(error.as_str().into());
         }
         EventKind::WorkspaceResolved {
@@ -990,15 +851,10 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             human,
             images,
             workspace,
-            shared_workspace,
             source_direct,
             ..
         } => {
             state.lifecycle.advance(Transition::ClearStop);
-            if !*human {
-                state.private_batch.clear();
-                state.private_pipeline.clear();
-            }
             let human_message = *human && super::has_message_content(instruction, images.as_deref());
             if human_message {
                 let node = state.nodes.get_mut(target).unwrap();
@@ -1008,7 +864,6 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                     instruction: instruction.clone(),
                     images: images.clone(),
                     source_direct: *source_direct,
-                    shared_workspace: *shared_workspace,
                 });
                 // A new turn cannot overwrite a queued turn or reconfigure a
                 // live writer. The scheduler claims the immutable FIFO batch.
@@ -1038,7 +893,6 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 node.instruction_images = images.clone();
                 node.edit_execution_id = None;
                 node.human_instruction = true;
-                node.shared_workspace = false;
                 node.feedback_workspace = None;
                 node.clear_feedback_inputs();
                 if !publishing {
@@ -1065,9 +919,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                     node.status == "waiting" || (node.status == "blocked" && never_executed);
                 node.status = if unstarted { "waiting" } else { "dirty" }.into();
                 node.error = None;
-                // Descendants always take fresh parent files. New feedback
-                // batches queue their own conversation anchors separately;
-                // legacy invalidations retain their from-zero semantics.
+                // Descendants take fresh parent files; feedback queues its own anchors.
                 if name != target {
                     node.head = None;
                     node.baseline_head = None;
@@ -1080,7 +932,6 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 }
             }
             let target_node = state.nodes.get_mut(target).unwrap();
-            target_node.shared_workspace = false;
             if workspace.is_some() || !*human {
                 target_node.feedback_continuation = None;
                 target_node.clear_feedback_inputs();
@@ -1102,14 +953,11 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 target_node.human_instruction = true;
             } else if human_message {
                 // A user follow-up continues from the target's current result.
-                // A shared-workspace follow-up already edits the terminal result,
-                // so completed descendants remain valid and are not rescheduled.
                 target_node.baseline_head = target_node.head.clone();
                 target_node.instruction = instruction.clone();
                 target_node.instruction_images = images.clone();
                 target_node.edit_execution_id = None;
                 target_node.human_instruction = true;
-                target_node.shared_workspace = *shared_workspace;
             } else if !instruction.is_empty() {
                 // Feedback retains the target's conversation, but a pinned
                 // workspace input can transfer the sender's completed tree.
@@ -1120,7 +968,6 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 target_node.human_instruction = true;
             } else {
                 target_node.baseline_head = None;
-                target_node.shared_workspace = false;
             }
             if !publishing {
                 state.lifecycle.advance(Transition::Schedule { standalone: false });
@@ -1146,9 +993,9 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 return false;
             };
             let anchor = &state.executions[anchor_index];
-            // Validate an explicit writer before supersession. A legacy
-            // event owns its cut attempt, but even a second edit without a
-            // writer ID cannot switch sessions while a dispatch is pending.
+            // Only a fork records a separate writer. Otherwise the cut
+            // attempt owns the session, and a second edit cannot switch
+            // sessions while dispatch is pending.
             let Some(target_node) = state.nodes.get(target) else {
                 return false;
             };
@@ -1290,8 +1137,6 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             state.lifecycle.advance(Transition::Publish);
         }
         EventKind::PublicationCompleted { head } => {
-            state.private_batch.clear();
-            state.private_pipeline.clear();
             state.published_head = Some(head.clone());
             // Accumulate instead of replacing: a post-review publication must
             // not re-request earlier heads whose objects were reclaimed.
@@ -1436,7 +1281,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             }
             if let Some((target_name, revision)) = failed_target {
                 if let Some(node) = state.nodes.get_mut(&target_name) {
-                    if (revision == 0 || node.revision == revision) && node.status != "completed" {
+                    if node.revision == revision && node.status != "completed" {
                         // On restart the node fails before its in-flight Merger.
                         // Keep the interruption so Continue retries the original input.
                         if !node.is_user_paused() {
@@ -1452,7 +1297,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
         }
         EventKind::Settled => {
             state.lifecycle.advance(Transition::Settle {
-                complete: state.nodes.values().all(|node| node.status == "completed"),
+                complete: state.all_nodes_completed(),
             });
         }
     }

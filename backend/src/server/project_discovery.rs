@@ -10,12 +10,13 @@ use std::{
 
 const MAX_SKILL_PREVIEW_BYTES: u64 = 64 * 1024;
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SkillItem {
     pub(super) name: String,
     pub(super) description: String,
     pub(super) path: String,
+    #[ts(type = "'workspace' | 'global' | 'builtin'")]
     pub(super) scope: String,
 }
 

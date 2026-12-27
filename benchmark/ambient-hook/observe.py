@@ -79,7 +79,7 @@ def shape(d):
 
 class Observed(Backend):
     def __init__(self, b):
-        super().__init__(b.base, b.url)
+        super().__init__(b.base, b.client)
         self.started = None
         self.changes = []
         self.sessions = set()

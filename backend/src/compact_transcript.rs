@@ -1,7 +1,7 @@
 //! Transcript projections and on-demand card hydration.
 //!
 //! Supports two compact projections over append-only Pi JSONL logs:
-//! - `Summary` (`summaryOnly=true`, collapsed cards): strips tool return payloads,
+//! - `Summary` (`projection=summary`, collapsed cards): strips tool return payloads,
 //!   thinking prose, large tool arguments, and streaming updates while retaining
 //!   assistant text, user turns (with exact original byte offsets), error
 //!   diagnostics, lifecycle markers, minimal tool metadata, and exact raw byte
@@ -1017,18 +1017,9 @@ fn project_file_activity(
     let changes = compact_file_changes(event);
     let incomplete = event.get(FILE_COVERAGE_INCOMPLETE) == Some(&Value::Bool(true));
     if tool == "write" {
-        let created = source_details
-            .and_then(|details| details["piNCreatedFile"].as_bool())
-            .or_else(|| {
-                // Older logs have only the tool-local observation. A net change
-                // can describe a creation by an earlier tool call.
-                (!incomplete
-                    && changes.as_ref().is_some_and(|items| {
-                        items.len() == 1 && items[0]["status"] == "added"
-                    }))
-                .then_some(true)
-            });
-        if let Some(created) = created {
+        // A sampled addition may belong to a previous call. Only the write
+        // tool knows whether it acquired the path by exclusive creation.
+        if let Some(created) = source_details.and_then(|details| details["piNCreatedFile"].as_bool()) {
             details.insert("piNCreatedFile".into(), Value::Bool(created));
         }
     }
@@ -1228,18 +1219,12 @@ fn compact_message_update(
             if content_index > MAX_TOOLCALL_CONTENT_INDEX {
                 return None;
             }
-            // Pi JSON/RPC sends identity on the start event itself. Older
-            // logs only have it in the cumulative assistant snapshot.
-            let part = inner
-                .get("partial")
-                .and_then(|p| p.get("content")?.get(content_index as usize));
             let mut start = json!({ "type": kind, "contentIndex": content_index });
-            for (key, legacy_key) in [("id", "id"), ("toolName", "name")] {
+            for key in ["id", "toolName"] {
                 if let Some(value) = inner
                     .get(key)
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .or_else(|| part?.get(legacy_key)?.as_str())
                 {
                     start[key] = value.into();
                 }
@@ -1789,8 +1774,8 @@ fn compact_transcript_chunk_stateful(
     out
 }
 
-/// Backward-compatible wrapper for Summary projection without settled deduplication.
-pub fn compact_transcript_chunk(raw: &str, base_offset: usize, leading_fragment: bool) -> String {
+#[cfg(test)]
+pub(crate) fn compact_transcript_chunk(raw: &str, base_offset: usize, leading_fragment: bool) -> String {
     compact_transcript_chunk_with_options(
         raw,
         base_offset,
@@ -1829,16 +1814,6 @@ pub fn compact_forward_chunk_with_options(
     (
         compact_transcript_chunk_with_options(slice, start_offset, false, projection, settled),
         slice.len(),
-    )
-}
-
-pub fn compact_forward_chunk(raw: &str, start_offset: usize, reached_eof: bool) -> (String, usize) {
-    compact_forward_chunk_with_options(
-        raw,
-        start_offset,
-        reached_eof,
-        TranscriptProjection::Summary,
-        false,
     )
 }
 
@@ -2023,7 +1998,8 @@ where
     Ok((result, start_offset))
 }
 
-pub fn compact_tail_pages<F>(
+#[cfg(test)]
+fn compact_tail_pages<F>(
     end: usize,
     compact_limit: usize,
     read_raw_tail: F,
@@ -2571,7 +2547,7 @@ mod tests {
         let mut partial = end("partial", "write", added.clone());
         partial[FILE_COVERAGE_INCOMPLETE] = json!(true);
         let raw = [
-            end("legacy", "write", added.clone()),
+            end("unconfirmed", "write", added.clone()),
             overwrite,
             partial,
             end("net", "write", json!({(path): {"item":{"status":"modified"}, "net":{"item":{"status":"added"}}}})),
@@ -2591,7 +2567,7 @@ mod tests {
             assert_eq!(events[0]["piNFileChanges"][0], json!({"path":path, "status":"added"}));
             assert!(events[0]["piNFileEvidence"].is_null());
             let created = |i: usize| events[i]["result"]["details"]["piNCreatedFile"].as_bool();
-            assert_eq!(created(0), Some(true));
+            assert_eq!(created(0), None);
             assert_eq!(created(1), Some(false));
             assert_eq!(created(2), None);
             assert_eq!(events[2][FILE_COVERAGE_INCOMPLETE], true);
@@ -2612,17 +2588,13 @@ mod tests {
         let start = json!({
             "type": "toolcall_start", "contentIndex": 1, "id": "call-1", "toolName": "bash"
         });
-        let legacy = json!({
-            "type": "toolcall_start", "contentIndex": 1,
-            "partial": { "content": [
-                { "type": "thinking", "thinking": "omit" },
-                { "type": "toolCall", "id": "call-1", "name": "bash", "arguments": { "command": "omit" } }
-            ] }
-        });
-        let mut mixed = legacy.clone();
-        mixed["id"] = json!("call-1");
-        mixed["partial"]["content"][1]["id"] = json!("stale");
-        for update in [&start, &legacy, &mixed] {
+        let mut mixed = start.clone();
+        mixed["partial"] = json!({ "content": [
+            {}, { "type": "toolCall", "id": "stale", "name": "read" }
+        ] });
+        let mut unnamed = mixed.clone();
+        unnamed.as_object_mut().unwrap().remove("id");
+        for update in [&start, &mixed, &unnamed] {
             let raw = json!({ "type": "message_update", "assistantMessageEvent": update }).to_string();
             for (mode, settled) in [
                 (TranscriptProjection::Summary, false),
@@ -2630,7 +2602,11 @@ mod tests {
             ] {
                 let projected = compact_transcript_chunk_with_options(&raw, 0, false, mode, settled);
                 let event: Value = serde_json::from_str(&projected).unwrap();
-                assert_eq!(event["assistantMessageEvent"], start);
+                let projected = &event["assistantMessageEvent"];
+                assert_eq!(projected["id"], update["id"]);
+                assert_eq!(projected["toolName"], "bash");
+                assert_eq!(projected["contentIndex"], 1);
+                assert!(projected.get("partial").is_none());
             }
         }
     }
@@ -2883,7 +2859,9 @@ mod tests {
         // Truncated giant JSONL line in a non-EOF forward chunk advances cursor without emitting raw JSON.
         let giant_fragment =
             format!(r#"{{"type":"tool_execution_end","result":"{}"#, "Z".repeat(5000));
-        let (out, consumed) = compact_forward_chunk(&giant_fragment, 0, false);
+        let (out, consumed) = compact_forward_chunk_with_options(
+            &giant_fragment, 0, false, TranscriptProjection::Summary, false,
+        );
         assert_eq!(consumed, giant_fragment.len());
         assert!(out.is_empty());
 

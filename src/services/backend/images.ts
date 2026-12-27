@@ -1,18 +1,16 @@
 import { t } from "../../i18n";
+import type { ApiRequest, ImageCommand } from "../apiTypes";
 import type { LocalFileRequest } from "../../types";
-import { fetchApi } from "../apiBase";
-import { requestHeaders, retryLookupRead } from "../apiClient";
+import { apiOperation, retryLookupRead } from "../apiClient";
 import { responseError } from "../apiErrors";
 import { withRequestTimeout } from "../requestTimeout";
 
 const WORKSPACE_IMAGE_MIME = /^image\/(?:png|jpeg|gif|webp|bmp|avif|x-icon|svg\+xml)$/i;
 
-function readImage(command: 'get_workspace_image' | 'get_local_file_image' | 'get_attachment_image', body: Record<string, unknown>, allowed: RegExp, signal?: AbortSignal): Promise<Blob> {
+function readImage<C extends ImageCommand>(command: C, body: ApiRequest<C>, allowed: RegExp, signal?: AbortSignal): Promise<Blob> {
   return withRequestTimeout(deadline => retryLookupRead(async () => {
-    const { headers, requestId } = requestHeaders();
-    const response = await fetchApi(`/api/${command}`, {
-      method: 'POST', headers, body: JSON.stringify(body), signal: deadline,
-    }, { retrySafe: true });
+    const { send, requestId } = apiOperation(command, body);
+    const response = await send(deadline);
     const mime = (response.headers.get('Content-Type') || '').split(';', 1)[0].trim();
     if (!response.ok && (mime === 'application/json' || response.status === 415)) {
       throw responseError(await response.json().catch(() => null), response.status, requestId);

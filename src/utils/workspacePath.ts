@@ -1,13 +1,15 @@
-export function normalizeWorkspacePath(path: string): string {
-  if (/^(?:\\\\\?\\UNC\\|\/\/\?\/UNC\/)/i.test(path)) return `\\\\${path.slice(8)}`;
-  if (path.startsWith("\\\\?\\") || /^\/\/\?\/[a-z]:[/\\]/i.test(path)) return path.slice(4);
-  return path;
+import { ordinaryWindowsPath } from "../../engine/contracts/windows-path.ts";
+
+// UI keys only. Unicode lowercasing can change component length and merge
+// distinct Windows spellings; real aliases are resolved by the host.
+export function foldWindowsSpelling(value: string): string {
+  return value.replace(/[A-Z]/g, c => c.toLowerCase());
 }
 
-/** Recognize drive and UNC roots after removing any extended path prefix.
- * Ordinary POSIX paths keep their case and literal backslashes. */
-export function isWindowsWorkspacePath(normalized: string): boolean {
-  return /^[a-z]:[/\\]/i.test(normalized) ||
-    /^\\\\[^\\/?]+[\\/][^\\/]/.test(normalized) ||
-    /^\/\/(?!\.{1,2}\/)[^\\/:*?"<>|\s]+\/[^\\/]/.test(normalized);
+export function normalizeWorkspacePath(path: string): string {
+  return ordinaryWindowsPath(path) ?? path;
+}
+
+export function isWindowsWorkspacePath(path: string): boolean {
+  return ordinaryWindowsPath(path) !== undefined;
 }

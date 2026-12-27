@@ -13,10 +13,18 @@ pub(super) fn get_resident_processes() -> ResidentProcessStatus {
 pub(super) fn release_resident_processes(
     body: &serde_json::Value,
 ) -> Result<ResidentReleaseResult, String> {
-    let run_id = body
-        .get("runId")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty());
-    let scope = ResidentReleaseScope::parse(body.get("scope").and_then(serde_json::Value::as_str))?;
-    Ok(engine_release_resident_processes(run_id, scope))
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Release {
+        run_id: Option<String>,
+        scope: Option<ResidentReleaseScope>,
+    }
+    let Release { run_id, scope } = super::commands::decode_request(body)?;
+    if run_id.as_deref().is_some_and(|id| id.trim().is_empty()) {
+        return Err("Invalid resident Run identity".into());
+    }
+    Ok(engine_release_resident_processes(
+        run_id.as_deref(),
+        scope.unwrap_or(ResidentReleaseScope::All),
+    ))
 }

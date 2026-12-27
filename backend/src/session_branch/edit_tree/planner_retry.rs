@@ -79,7 +79,7 @@ impl PlannerEditDelivery {
                 continue;
             }
             let message = &row["message"];
-            let user = planner_user(message, &Default::default()).ok_or(CHANGED)?;
+            let user = planner_user(message).ok_or(CHANGED)?;
             // Pi stores the RPC payload in order. A matching count or a
             // display filename cannot identify an image-only replacement.
             let attached = message["content"]

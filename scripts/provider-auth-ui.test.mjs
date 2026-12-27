@@ -121,7 +121,9 @@ test("Codex OAuth presents its method selection, opens the URL once and accepts 
     await page.waitForFunction(() => window.audit.copied.length === 1);
     assert.deepEqual(await page.evaluate(() => window.audit.copied), [url], "the authorization URL can be copied from Settings");
     await page.waitForFunction(() => window.audit.opened.length === 1);
+    await page.locator(".modal-backdrop").click({ position: { x: 8, y: 8 } });
     await page.waitForTimeout(1600); // repeated polls must not reopen the browser
+    assert.ok(await page.locator("#auth-answer").isVisible(), "clicking outside Settings keeps browser sign-in active");
     assert.deepEqual(await page.evaluate(() => window.audit.opened), [[url, "_blank", "noopener,noreferrer"]]);
     await page.locator("#auth-answer").fill("http://127.0.0.1:1455/auth/callback?code=fixture-only");
     await page.getByRole("button", { name: "Submit callback URL" }).click();

@@ -1,25 +1,9 @@
 import { getTauriInvoke, isMacosTauriDesktop, isTauriDesktop, isWindowsTauriDesktop } from "./desktopPlatform";
 import { createWebTerminal, killWebTerminal, resizeWebTerminal, subscribeWebTerminalEvents, writeWebTerminal } from "./webTerminal";
+import { acceptTerminalSession, type TerminalExitEvent, type TerminalOutputEvent, type TerminalSessionInfo } from "./terminalSession";
 
 export const DESKTOP_TERMINAL_OUTPUT_EVENT = "pi-n://terminal-output";
 export const DESKTOP_TERMINAL_EXIT_EVENT = "pi-n://terminal-exit";
-
-export interface TerminalSessionInfo {
-  sessionId: string;
-  shell: string;
-  cwd: string;
-  ptyBackend?: "conpty" | "unix";
-}
-
-export interface TerminalOutputEvent {
-  sessionId: string;
-  data: string;
-}
-
-export interface TerminalExitEvent {
-  sessionId: string;
-  exitCode: number | null;
-}
 
 /** Built-in PTY terminal is supported in the Windows and macOS Tauri desktop clients. */
 export function isDesktopTerminalSupported(): boolean {
@@ -55,15 +39,7 @@ export async function createDesktopTerminal(
     cols,
     rows,
   });
-  if (!raw || typeof raw.sessionId !== "string" || !raw.sessionId) {
-    throw new Error("Desktop terminal returned an invalid session");
-  }
-  return {
-    sessionId: raw.sessionId,
-    shell: typeof raw.shell === "string" && raw.shell ? raw.shell : "shell",
-    cwd: typeof raw.cwd === "string" && raw.cwd ? raw.cwd : workspacePath,
-    ptyBackend: raw.ptyBackend === "conpty" || raw.ptyBackend === "unix" ? raw.ptyBackend : undefined,
-  };
+  return acceptTerminalSession(raw, id => invoke<void>("terminal_kill", { sessionId: id }));
 }
 
 const inputQueues = new Map<string, Promise<void>>();

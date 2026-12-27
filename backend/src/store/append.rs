@@ -8,6 +8,7 @@ use super::*;
 pub(crate) struct CommitOptions<'a> {
     pub(crate) receipt: Option<&'a CommandReceipt>,
     pub(crate) select_run: bool,
+    pub(crate) withdrawal: Option<&'a WithdrawalSeal>,
 }
 
 struct PendingChange {
@@ -44,28 +45,13 @@ impl Store {
             .iter()
             .all(|kind| matches!(kind, EventKind::Output { .. }))
         {
-            if options.receipt.is_some() || options.select_run {
+            if options.receipt.is_some() || options.select_run || options.withdrawal.is_some() {
                 return Err("A command receipt requires a business event".into());
             }
             return self.append_logs(state, kinds, observe);
         }
-        // Inline imports could replace already committed logs. All output must
-        // pass through the append-only output channel, including mixed batches.
         for kind in &kinds {
             kind.validate_current_format()?;
-            match kind {
-                EventKind::Finished { output, .. } if !output.is_empty() => {
-                    return Err(
-                        "Inline execution transcripts are unsupported; append output first".into(),
-                    );
-                }
-                EventKind::Started { execution, .. } | EventKind::MergerStarted { execution }
-                    if !execution.output.is_empty() =>
-                {
-                    return Err("Executions must start without inline output".into());
-                }
-                _ => {}
-            }
         }
         let messages = match &self.producer {
             Some(producer) => producer.prepare(state, &kinds)?,
@@ -93,6 +79,7 @@ impl Store {
                 .connection
                 .unchecked_transaction()
                 .map_err(|e| e.to_string())?;
+            let mut withdrawal = options.withdrawal;
             for mut kind in kinds {
                 // Allocate inside the same write transaction as the new Run. Two
                 // windows can branch the same parent through different children.
@@ -138,11 +125,14 @@ impl Store {
                 ).map_err(|e| e.to_string())?;
                 // The durable receipt replaces the external handoff atomically.
                 // A failed event batch must retain the original Pi evidence.
-                if let EventKind::QueueWithdrawalRecorded { request_id, .. } = &kind {
-                    tx.execute(
-                        "DELETE FROM pending_queue_withdrawals WHERE run_id=?1 AND request_id=?2",
-                        params![state.run_id, request_id],
-                    ).map_err(|e| e.to_string())?;
+                if let EventKind::QueueWithdrawalRecorded {
+                    request_id, node,
+                    scope: crate::model::WithdrawalScope::Withdraw { owner_id, queued_message_id },
+                    ..
+                } = &kind {
+                    withdrawal.take().ok_or("Missing verified queue removal")?.retire(
+                        &tx, &state.run_id, request_id, node.as_deref(), owner_id, queued_message_id.as_deref(),
+                    )?;
                 }
                 changes.push(PendingChange {
                     event: Event {
@@ -152,6 +142,9 @@ impl Store {
                     },
                     output_bytes: 0,
                 });
+            }
+            if withdrawal.is_some() {
+                return Err("Missing queue withdrawal receipt".into());
             }
             for message in &messages {
                 let source = changes
@@ -171,6 +164,11 @@ impl Store {
                 receipt.insert(&tx, &state.run_id)?;
             }
             tx.commit().map_err(|e| e.to_string())?;
+            // A projection/observer may unwind before returning to the
+            // caller. Hand off acceptance before any post-commit work.
+            if let Some(receipt) = options.receipt {
+                receipt.committed.set(true);
+            }
         }
         trace.finish("events", count);
         drop(insert);

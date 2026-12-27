@@ -22,7 +22,7 @@ const fileChangeSummaryCache = new BoundedLruCache<string, { runId: string; summ
 );
 export interface PrefetchedFileChanges {
   summary: FileChangeSummary;
-  orderVersion?: string;
+  orderVersion: string;
 }
 const inFlightSummaryPrefetches = new Map<string, { runId: string; promise: Promise<PrefetchedFileChanges | null> }>();
 const MAX_CACHED_FILE_DIFFS = 32;

@@ -36,7 +36,7 @@ impl MergerTarget {
             _ => None,
         });
         if !matches!(target.status.as_str(), "failed" | "blocked")
-            || target.revision != previous.revision.max(1)
+            || target.revision != previous.revision
             || owns_conflict != Some(true)
             // A removed and re-created target can be blocked at revision
             // one without a newer Started. Its old conflict is retired.
@@ -267,32 +267,29 @@ impl MergerTarget {
     }
 }
 
-impl ControlRequest {
-    pub(super) fn continue_merger(mut self, service: &Arc<Service>) -> ApiResult<Snapshot> {
-        if self.planning_id.is_some() {
-            return Err(ApiError::invalid("Inconsistent merger input owner"));
-        }
-        let previous_id = self.execution_id.take().ok_or("Missing merger execution identity")?;
-        let node = self.node.take();
-        let input = Input::normalize(self)?;
-        let gate = input_gate(&input.run_id, false, &input.request_id)?;
-        let _guard = gate.lock()?;
+impl Input {
+    pub(super) fn continue_merger(
+        self,
+        service: &Arc<Service>,
+        node: String,
+        previous_id: String,
+    ) -> ApiResult<Snapshot> {
         let target = {
-            let runtime = input.runtime(service)?;
+            let runtime = self.runtime(service)?;
             let previous = runtime.state.mergers.iter()
-                .find(|m| m.id == previous_id && node.as_ref().is_none_or(|n| n == &m.node))
+                .find(|m| m.id == previous_id && m.node == node)
                 .ok_or_else(|| ApiError::missing("Merger execution not found in this Run"))?;
             // A retry remains valid after the new writer has already settled.
-            if input.node_recorded(&runtime.state, &previous.node, Some(&previous_id))? {
+            if self.node_recorded(&runtime.state, &node, Some(&previous_id))? {
                 return Ok(runtime.state.clone());
             }
             MergerTarget::select(service, &runtime, previous)?
         };
         let mut execution = target.execution()?;
-        let (merger_owner, reservation, snapshot) = target.reserve(service, &input, &mut execution)?;
+        let (merger_owner, reservation, snapshot) = target.reserve(service, &self, &mut execution)?;
         let id = execution.id.clone();
         let MergerTarget { previous, config, exclusions, session_dir, .. } = target;
-        let Input { run_id, instruction: worker_instruction, images: worker_images, literal_slash, .. } = input;
+        let Input { run_id, instruction: worker_instruction, images: worker_images, literal_slash, .. } = self;
         let worker_service = service.clone();
         let worker_execution = execution;
         let worker_previous = previous;
@@ -308,7 +305,7 @@ impl ControlRequest {
                                 &reservation,
                                 &worker_previous,
                                 &worker_execution,
-                                crate::engine::PiPrompt { text: &worker_instruction, literal_slash },
+                                crate::engine::ExecutionInput::Text { text: &worker_instruction, literal_slash },
                                 worker_images.as_deref(),
                                 &worker_config,
                                 &session_dir,

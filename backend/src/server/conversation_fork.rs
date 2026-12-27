@@ -249,7 +249,7 @@ fn import_admitted(
         if let Some(guard) = receipt {
             guard.commit_snapshot(root, &state.run_id, &fork_id, |receipt| {
                 writer.commit_command(&mut fork, events, |_| {}, crate::store::CommitOptions {
-                    receipt: Some(receipt), select_run: false,
+                    receipt: Some(receipt), ..Default::default()
                 }).map(|_| ()).map_err(ApiError::internal)
             })?;
         } else {

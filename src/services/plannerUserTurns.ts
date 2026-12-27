@@ -1,8 +1,8 @@
-import type { ChatMessage, PlanningSummary, TranscriptItem } from "../types";
+import type { ChatMessage, TranscriptItem } from "../types";
 import { plannerLogEnd, type PlannerBranch } from "../lib/plannerHistory";
 import { normalizeTranscriptProjection, type TranscriptWindow } from "./transcriptWindow";
 import { stripLeadingAttachmentPrefix } from "../utils/attachmentPath";
-import { plannerUserRows, plannerContentText, stripPlannerContext, type LegacyPlannerReceipts } from "./plannerText";
+import { plannerUserRows, plannerContentText, stripPlannerContext } from "./plannerText";
 
 /** Planner inputs have no node address. Even "planner" can be a literal task ID. */
 export function plannerConversationMessages(messages: readonly ChatMessage[]) {
@@ -35,9 +35,9 @@ export function plannerHistoryMessage(runId: string, item: TranscriptItem,
 
 /** Keep ownership through reconciliation: a saved opening claimed by its
  * local prompt isn't another equal-text turn available to a later prompt. */
-export function recordedPlannerTurns(output: string, receipts?: LegacyPlannerReceipts) {
+export function recordedPlannerTurns(output: string) {
   const turns: { text: string; source?: string; opening: boolean; steerId?: string; timestamp?: number }[] = [];
-  for (const { content, source, opening, steerId, timestamp } of plannerUserRows(output.split("\n"), receipts)) {
+  for (const { content, source, opening, steerId, timestamp } of plannerUserRows(output.split("\n"))) {
     const text = stripPlannerContext(plannerContentText(content)).trim();
     if (text || (Array.isArray(content) && content.some(part => part?.type === "image" &&
       typeof part.mimeType === "string" && typeof part.data === "string"))) turns.push({ text, source, opening, steerId, timestamp });
@@ -50,57 +50,31 @@ export function plannerUserTurnKey(text: string): string {
   return stripLeadingAttachmentPrefix(stripPlannerContext(text).trim());
 }
 
-/** Reserve confirmed follow-ups first. Only older unbound prompts need
- * a unique compatible goal between this send and the next. */
+/** Only an explicit attempt binding can associate a local prompt with a saved log. */
 export function plannerHistoryMessageSources(
-  messages: readonly ChatMessage[], turns: readonly PlanningSummary[],
+  messages: readonly ChatMessage[],
   historyIds: readonly string[], reviewIds: ReadonlySet<string>,
 ): Map<string, string> {
   const eligible = new Set(historyIds);
   const sources = new Map<string, string>();
-  const claimed = new Set<string>();
   const prompts = messages.slice(1).filter(message => message.role === "user" && !message.plannerSteerId);
   for (const { id, plannerAttemptId: source } of prompts) {
     if (source && eligible.has(source) && !reviewIds.has(source)) {
       sources.set(id, source);
-      claimed.add(source);
     }
-  }
-  const dated = prompts.filter(message => message.timestamp != null);
-  for (const [index, message] of dated.entries()) {
-    if (message.plannerAttemptId) continue;
-    const next = dated[index + 1];
-    const key = plannerUserTurnKey(message.text);
-    const candidates = turns.filter(turn => eligible.has(turn.planningId) && !reviewIds.has(turn.planningId) &&
-      !claimed.has(turn.planningId) && turn.createdAt != null && turn.createdAt >= message.timestamp! &&
-      (next?.timestamp == null || turn.createdAt < next.timestamp) && turn.goal != null &&
-      (turn.goal || message.images?.length) &&
-      plannerUserTurnKey(turn.goal) === key);
-    if (candidates.length !== 1) continue;
-    sources.set(message.id, candidates[0].planningId);
-    claimed.add(candidates[0].planningId);
   }
   return sources;
 }
 
-/** Reconcile each handoff once. Source-owned openings (even rewritten
- * ones) and queue receipts are never also anonymous equal-text matches. */
+/** Reconcile saved and live rows by source or receipt, not by prompt text. */
 export function projectPlannerFollowUps(messages: readonly ChatMessage[], sources: ReadonlyMap<string, string>,
   recorded: ReturnType<typeof recordedPlannerTurns>, options: {
     branch?: PlannerBranch; replay: boolean; skipFirst: boolean; live?: readonly TranscriptItem[];
   }) {
-  const { branch, replay, skipFirst, live } = options;
+  const { branch, replay, live } = options;
   const claimed = new Set(sources.values());
-  const remaining = new Map<string, (number | undefined)[]>();
-  if (replay) for (const [index, turn] of recorded.entries()) {
-    if (turn.steerId || (turn.source && plannerLogEnd(branch, turn.source) !== undefined)) continue;
-    // The first visible user of a partial source might be its opening too.
-    if (turn.source && (claimed.delete(turn.source) || branch?.replacements.has(turn.source))) continue;
-    if (index === 0 && skipFirst) continue;
-    const key = plannerUserTurnKey(turn.text);
-    const times = remaining.get(key);
-    if (times) times.push(turn.timestamp);
-    else remaining.set(key, [turn.timestamp]);
+  if (replay) for (const turn of recorded) {
+    if (!turn.steerId && turn.source) claimed.delete(turn.source);
   }
   const fallbacks = new Map<string, ChatMessage[]>();
   const followUps = messages.slice(1).filter(message => {
@@ -114,15 +88,6 @@ export function projectPlannerFollowUps(messages: readonly ChatMessage[], source
       }
     }
     if (live?.some(item => item.role === "user" && item.id === message.id)) return false;
-    // Anonymous legacy rows cannot acknowledge an identified submission,
-    // or one that was sent after Pi had already committed that row.
-    if (message.steerRequestId || message.plannerSource || message.plannerAttemptId) return true;
-    const times = remaining.get(plannerUserTurnKey(message.text));
-    if (!times) return true;
-    while (times.length) {
-      const at = times.shift();
-      if (at === undefined || message.timestamp === undefined || at >= message.timestamp) return false;
-    }
     return true;
   });
   return { followUps, fallbacks };

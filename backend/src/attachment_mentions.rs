@@ -15,7 +15,7 @@ fn valid_mention_name(name: &str) -> bool {
 }
 
 /// Existing mentions can come from another OS. Only apply host filename
-/// restrictions when choosing a name for storage or the Planner checklist.
+/// restrictions when choosing a name for storage.
 pub(crate) fn valid_name(name: &str) -> bool {
     if !valid_mention_name(name) {
         return false;

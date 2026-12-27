@@ -235,7 +235,7 @@ jobs:
         if: matrix.platform == 'macos'
         shell: bash
         run: sudo mdutil -a -i off || true
-      - name: Stage runtime and build Tauri desktop installer
+      - name: Build and unpack final desktop artifacts (offline 7-Zip on Windows)
         if: matrix.platform != 'linux'
         shell: bash
         env:
@@ -258,6 +258,7 @@ jobs:
             --target "$DESKTOP_TARGET" \
             --verify-tag "$RELEASE_TAG" \
             --skip-build \
+            --proof desktop-check.json \
             --output-dir desktop-dist
       - name: Clean up temporary macOS signing material
         if: always() && matrix.platform == 'macos'
@@ -298,11 +299,42 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
+      - uses: actions/upload-artifact@v6
+        if: matrix.target == 'macos-arm64'
+        with:
+          name: desktop-proof-macos-arm64
+          path: desktop-check.json
+          if-no-files-found: error
+
+  verify-arm64:
+    name: Execute cross-built artifacts on Apple Silicon
+    needs: build-release
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22.19.0'
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: '*macos-arm64'
+          path: verify
+          merge-multiple: true
+      - name: Require native smoke of the exact installer, updater and archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          node scripts/verify-desktop-package.mjs verify/desktop-check.json verify/*.dmg verify/*.app.tar.gz
+          node scripts/smoke-release.mjs verify/pi-n-macos-arm64.tar.gz macos arm64
+
   create-release:
     name: Create GitHub Release draft
     needs:
       - preflight
       - build-release
+      - verify-arm64
     # Serialize writers for a tag without interrupting an asset upload.
     concurrency:
       group: release-draft-${{ github.ref }}
@@ -323,6 +355,7 @@ jobs:
       - uses: actions/download-artifact@v7
         with:
           path: release-assets
+          pattern: '!desktop-proof-*'
           merge-multiple: true
       - name: Verify the downloads linked from the release notes
         shell: bash
@@ -330,6 +363,7 @@ jobs:
         run: |
           set -euo pipefail
           version="${RELEASE_TAG#v}"
+          test ! -e desktop-check.json
           for asset in pi-n-linux-x64.tar.gz pi-n-macos-{arm64,x64}.tar.gz pi-n-windows-x64.zip \
                        "Pi-n_${version}_"{aarch64.dmg,x64.dmg,x64-setup.exe}; do
             test -s "$asset" && test -s "$asset.sha256" || { echo "Missing release asset or checksum: $asset"; exit 1; }

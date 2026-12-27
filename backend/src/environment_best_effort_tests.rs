@@ -80,14 +80,6 @@ fn run_created_at_with(
     workspace_owned: bool,
     configure: impl Fn(&Path, &Path) -> Result<(), String>,
 ) {
-    let mut prepared = job.clone();
-    if prepared.materialize_source {
-        let exclusions = runtime.exclusions().unwrap();
-        runtime
-            .attach_job_source(&mut prepared, &exclusions)
-            .unwrap();
-    }
-    let job = &prepared;
     let root = runtime.root.clone();
     let result = perform(
         job,
@@ -237,6 +229,65 @@ fn publish(runtime: &mut Runtime, source: &Path) -> ResultDescriptor {
 }
 
 #[test]
+fn retry_recaptures_scopes_created_after_the_failed_attempt_was_prepared() {
+    let (_temp, _, mut runtime) = setup(
+        graph(&["A"], &[]),
+        automatic(),
+        r#"
+if (!fs.existsSync('working-env/marker')) {
+  fs.mkdirSync('working-env');
+  fs.writeFileSync('working-env/pyvenv.cfg', 'home = test\n');
+  fs.writeFileSync('working-env/marker', 'partial work');
+  process.exit(9);
+}
+if (fs.readFileSync('working-env/marker', 'utf8') !== 'partial work') throw Error('partial work lost');
+"#,
+    );
+    let first = runtime.jobs().unwrap().remove(0);
+    let root = runtime.root.clone();
+    let outcome = perform(
+        &first,
+        &root,
+        &[],
+        |_| {},
+        |head| runtime.emit(EventKind::Prepared {
+            execution_id: first.execution.id.clone(),
+            head,
+        }),
+    );
+    assert!(outcome.is_err());
+    runtime.finish(&first.execution, outcome).unwrap();
+    let original = runtime.state.executions[0].input.clone().unwrap();
+    let work = Path::new(&first.execution.worktree);
+    assert_eq!(fs::read_to_string(work.join("working-env/marker")).unwrap(), "partial work");
+    runtime.intervene("A", "continue the partial work").unwrap();
+    let retry = runtime.jobs().unwrap().remove(0);
+    assert!(retry.preserve_failed_environment);
+    assert_eq!(retry.execution.worktree, first.execution.worktree);
+    run(&mut runtime, &retry);
+
+    let env = store(&runtime);
+    let prepared = env
+        .load_record_metadata(&retry.execution.id, "before")
+        .unwrap();
+    assert_eq!(env.exclusions(&prepared.launch_ref).unwrap(), ["working-env"]);
+    assert_ne!(prepared.environment_ref, original.environment_ref);
+    assert_eq!(
+        env.load_record_metadata(&first.execution.id, "before").unwrap(),
+        original
+    );
+    let mismatched = CompositeResult {
+        launch_ref: prepared.launch_ref.clone(),
+        ..original
+    };
+    assert!(env.validate_result_metadata(&mismatched).unwrap_err().contains("coverage differs"));
+    let result = runtime.state.nodes["A"].result.as_ref().unwrap();
+    env.verify_view(work, result).unwrap();
+    let tree = workspace::git(work, &["ls-tree", "-r", "--name-only", &result.code_ref]).unwrap();
+    assert!(!tree.contains("working-env/"), "{tree}");
+}
+
+#[test]
 fn unbound_dual_root_ownership_excludes_environments_without_hiding_project_files() {
     let (_temp, _source, mut runtime) = setup(
         graph(&["A"], &[]),
@@ -270,7 +321,6 @@ fs.writeFileSync('code.txt','business-code');
         "metadata alone must not activate an interpreter"
     );
     let scopes = launch.owned_scopes.as_ref().unwrap();
-    assert!(launch.managed_scopes.is_empty());
     for (root, path) in [
         ("workspace", "env-a"),
         ("workspace", "env-b"),
@@ -301,12 +351,8 @@ fs.writeFileSync('code.txt','business-code');
             .join("marker")
             .is_file());
     }
-    env.verify_view(
-        Path::new(&job.execution.worktree),
-        &result.launch_ref,
-        &result.environment_ref,
-    )
-    .unwrap();
+    env.verify_view(Path::new(&job.execution.worktree), result)
+        .unwrap();
 
     // A later failed activation retains the same ownership, even though no
     // active binding remains. It must not reinterpret state paths as project paths.
@@ -315,10 +361,8 @@ fs.writeFileSync('code.txt','business-code');
         kind: "venv".into(),
         prefix: "env-a".into(),
         abi: "0".repeat(40),
-        root: Some("workspace".into()),
-        runtime_evidence: Some(super::tests::metadata_runtime_evidence(Path::new(
-            &job.execution.worktree,
-        ))),
+        root: "workspace".into(),
+        runtime_evidence: super::tests::metadata_runtime_evidence(Path::new(&job.execution.worktree)),
     });
     let input = CompositeResult {
         launch_ref: env.launch(&bound).unwrap(),
@@ -340,6 +384,26 @@ fs.writeFileSync('code.txt','business-code');
         env.exclusions(&next.launch_ref).unwrap(),
         vec!["env-a", "env-b"]
     );
+}
+
+// Selection tests need a materialized, root-qualified manifest, not the
+// empty initialization manifest with a different launch and layout attached.
+fn recorded_slot(
+    store: &Environments,
+    baseline: &CompositeResult,
+    slot: &Path,
+    launch_ref: String,
+) -> CompositeResult {
+    fs::create_dir_all(slot).unwrap();
+    let environment_ref = store
+        .capture_scoped(slot, &baseline.environment_ref, &launch_ref)
+        .unwrap();
+    CompositeResult {
+        environment_ref,
+        launch_ref,
+        layout: Some(slot.to_string_lossy().into_owned()),
+        ..baseline.clone()
+    }
 }
 
 #[test]
@@ -372,25 +436,16 @@ fn root_qualified_scopes_keep_state_names_out_of_project_capture_and_survive_loc
         kind: "venv".into(),
         prefix: "business-env".into(),
         abi: "0".repeat(40),
-        root: Some("workspace".into()),
-        runtime_evidence: Some(super::tests::metadata_runtime_evidence(&project)),
+        root: "workspace".into(),
+        runtime_evidence: super::tests::metadata_runtime_evidence(&project),
     });
     let reference = env.launch(&launch).unwrap();
     assert_eq!(env.exclusions(&reference).unwrap(), vec!["business-env"]);
     assert_eq!(env.scope_paths(&reference).unwrap(), vec!["business-env"]);
-    let slot = temp.path().join("current-slot");
-    fs::create_dir(&slot).unwrap();
-    let spelling = temp
-        .path()
-        .join(".")
-        .join("current-slot")
-        .to_string_lossy()
-        .into_owned();
-    let current = CompositeResult {
-        launch_ref: reference,
-        layout: Some(spelling),
-        ..baseline.clone()
-    };
+    let run = temp.path().join(".pi-n-worktrees/ownership");
+    let slot = run.join("current-slot");
+    let mut current = recorded_slot(&env, &baseline, &slot, reference);
+    current.layout = Some(run.join(".").join("current-slot").to_string_lossy().into_owned());
     let selected = env
         .select_for_workspace(
             "next",
@@ -447,11 +502,12 @@ fn retained_slot_ownership_cannot_be_inherited_from_invalid_current_evidence() {
         root: "workspace".into(),
         path: "owned-env".into(),
     }]);
-    let current = CompositeResult {
-        layout: Some(temp.path().join("slot").to_string_lossy().into()),
-        launch_ref: env.launch(&launch).unwrap(),
-        ..baseline.clone()
-    };
+    let current = recorded_slot(
+        &env,
+        &baseline,
+        &temp.path().join(".pi-n-worktrees/ownership/slot"),
+        env.launch(&launch).unwrap(),
+    );
     let inputs = vec![("parent".into(), baseline.clone())];
     let path = current.layout.as_deref().unwrap();
     env.select_for_workspace("next", &inputs, path, &baseline, Some(&current))
@@ -584,7 +640,7 @@ fn best_effort_bound_fanout_is_parallel_and_custom_prefixes_never_enter_git() {
     );
     run(&mut runtime, &d);
     let descriptor = publish(&mut runtime, &source);
-    assert_eq!(descriptor.schema, 2);
+    assert_eq!(descriptor.schema, 1);
     assert_eq!(descriptor.default_entry.as_deref(), Some("D"));
     assert!(runtime.state.mergers.is_empty());
     assert_eq!(
@@ -794,22 +850,11 @@ fn rooted_terminals_with_w_and_s_bindings_keep_named_results_and_real_interprete
         let result = runtime.state.nodes[name].result.as_ref().unwrap();
         let env = store(&runtime);
         let launch = env.load_launch(&result.launch_ref).unwrap();
-        assert_eq!(
-            launch.environment.as_ref().unwrap().root.as_deref(),
-            Some(if name == "A" { "workspace" } else { "state" })
-        );
-        assert!(launch
-            .environment
-            .as_ref()
-            .unwrap()
-            .runtime_evidence
-            .is_some());
-        env.verify_view(
-            Path::new(result.layout.as_deref().unwrap()),
-            &result.launch_ref,
-            &result.environment_ref,
-        )
-        .unwrap();
+        let binding = launch.environment.as_ref().unwrap();
+        assert_eq!(binding.root, if name == "A" { "workspace" } else { "state" });
+        assert_eq!(binding.runtime_evidence.schema, 1);
+        env.verify_view(Path::new(result.layout.as_deref().unwrap()), result)
+            .unwrap();
         let entry = descriptor
             .entries
             .iter()
@@ -837,29 +882,12 @@ fn rooted_terminals_with_w_and_s_bindings_keep_named_results_and_real_interprete
                 &entry.result,
                 &Uuid::new_v4().to_string(),
                 &entry.result.code_ref,
-                vec![],
                 false,
                 true,
             )
             .unwrap();
         assert_eq!(fs::read_to_string(expected.join("marker")).unwrap(), name);
         assert_eq!(restored.environment_ref, entry.result.environment_ref);
-        env.validate_launch(
-            Path::new(&entry.workspace),
-            &env.load_launch(&restored.launch_ref).unwrap(),
-        )
-        .unwrap();
-        let mut legacy = env.load_launch(&restored.launch_ref).unwrap();
-        legacy.environment.as_mut().unwrap().runtime_evidence = None;
-        assert!(env
-            .launch(&legacy)
-            .unwrap_err()
-            .contains("runtime file evidence"));
-        if name == "B" {
-            let mut missing_root = env.load_launch(&restored.launch_ref).unwrap();
-            missing_root.environment.as_mut().unwrap().root = None;
-            assert!(env.launch(&missing_root).unwrap_err().contains("root"));
-        }
         env.validate_launch(
             Path::new(&entry.workspace),
             &env.load_launch(&restored.launch_ref).unwrap(),
@@ -923,7 +951,6 @@ fn rooted_runtime_preflight_mismatch_preserves_code_both_roots_and_history() {
             &stale,
             &Uuid::new_v4().to_string(),
             &stale.code_ref,
-            vec![],
             false,
             true
         )
@@ -1121,18 +1148,16 @@ if(name==='C') {
             .unwrap()
             .environment
             .unwrap()
-            .root
-            .as_deref(),
-        Some("workspace")
+            .root,
+        "workspace"
     );
     assert_eq!(
         env.load_launch(&second.launch_ref)
             .unwrap()
             .environment
             .unwrap()
-            .root
-            .as_deref(),
-        Some("state")
+            .root,
+        "state"
     );
     let c = runtime.jobs().unwrap().remove(0);
     assert_eq!(
@@ -1163,7 +1188,6 @@ if(name==='C') {
                 selected,
                 &Uuid::new_v4().to_string(),
                 &selected.code_ref,
-                vec![],
                 false,
                 true,
             )
@@ -1580,14 +1604,8 @@ fn fan_in_merges_external_environment_hints_without_choosing_or_blocking() {
                 executable: "conda".into(),
             });
         let launch_ref = store.launch(&launch).unwrap();
-        (
-            name.into(),
-            CompositeResult {
-                layout: Some(temp.path().join(name).to_string_lossy().into()),
-                launch_ref,
-                ..baseline.clone()
-            },
-        )
+        let path = temp.path().join(".pi-n-worktrees/hints").join(name);
+        (name.into(), recorded_slot(&store, &baseline, &path, launch_ref))
     };
     let inputs = vec![parent("B", "name:train"), parent("C", "name:report")];
     let selected = store

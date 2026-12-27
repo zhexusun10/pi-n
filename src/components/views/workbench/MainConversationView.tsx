@@ -3,7 +3,7 @@ import type { EditActions } from "./useSteerPresentation";
 import React, { type MutableRefObject, type RefObject } from "react";
 import { AlertCircle, ArrowDown, Clock } from "lucide-react";
 import { motion } from "motion/react";
-import { t, localizeError } from "../../../i18n";
+import { t } from "../../../i18n";
 import type {
   ChatMessage, Config, Execution, PlanRouteType, PlanningSummary,
   RuntimeActivity, SessionContext, Snapshot, TokenUsage, TranscriptItem, WorkspaceDirectory,
@@ -24,7 +24,6 @@ import { SessionTokenUsage } from "../../SessionTokenUsage";
 import { AmbientHookArtifacts } from "../../ambient-hook/AmbientHookArtifacts";
 import { ExecutionTranscript, ExecutionTranscriptPlaceholder } from "../../ExecutionTranscript";
 import { PlanningActivity } from "../../PlanningActivity";
-import { PlannerAcceptance } from "../../PlannerAcceptance";
 import { PlannerTranscript } from "../../PlannerTranscript";
 import { AnimatedUserTurn } from "../../AnimatedUserTurn";
 import { plannerContinuation } from "../../../services/planningRecovery";
@@ -77,7 +76,6 @@ export interface MainConversationViewProps extends EditActions {
   isMainViewCompacting: boolean;
   compactingAttempts: Record<string, boolean>;
   activity: RuntimeActivity[];
-  publicationWorking: boolean;
   publicationWorkingLabel?: string;
   hasCompletedPublication: boolean;
   completed: number;
@@ -94,16 +92,7 @@ export interface MainConversationViewProps extends EditActions {
   handleAttemptCompacting: (execId: string, compacting: boolean) => void;
   effectiveCardsCollapsed: boolean;
   cardsTransition: CardsTransitionPhase;
-  handleInlineUserTurns: (
-    execId: string,
-    texts: string[],
-    complete: boolean,
-    turns: { text: string; offset?: number; requestId?: string }[],
-    end?: number,
-    start?: number,
-    steerOffsets?: Readonly<Record<string, number>>,
-    steerOffsetsAuthoritative?: boolean,
-  ) => void;
+  handleInlineUserTurns: NonNullable<React.ComponentProps<typeof ExecutionTranscript>["onInlineUserTurnsChange"]>;
   plannerMessages: ChatMessage[];
   plannerFollowUps: readonly ChatMessage[];
   savedPlannerViewKey: string;
@@ -124,7 +113,6 @@ export interface MainConversationViewProps extends EditActions {
   setSavedPlannerRecord: React.Dispatch<React.SetStateAction<{ key: string; text: string; hasLatestOutput: boolean }>>;
   plannerTranscript: PlanningTranscript;
   renderLivePlanner: boolean;
-  livePlannerItems: TranscriptItem[];
   displayedLivePlannerItems: TranscriptItem[];
   pendingPlannerSteers: import("../../../services/plannerSteers").PlannerSteerRow[];
   onPlannerQueueAction?: (id: string, action: import("../../../services/composerDrafts").QueuedMessageAction) => Promise<void>;
@@ -194,7 +182,6 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   isMainViewCompacting,
   compactingAttempts,
   activity,
-  publicationWorking,
   publicationWorkingLabel,
   hasCompletedPublication,
   completed,
@@ -232,8 +219,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   setSavedPlannerRecord,
   plannerTranscript,
   renderLivePlanner,
-  livePlannerItems,
-  displayedLivePlannerItems,
+  displayedLivePlannerItems: plannerRows,
   pendingPlannerSteers,
   onPlannerQueueAction,
   showPlannerDetails,
@@ -279,19 +265,6 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   const openingTime = inherited?.opening_timestamp ?? firstEvent?.planning?.createdAt ??
     (firstEvent && ["planning_started", "created", "routed"].includes(firstEvent.type)
       ? firstEvent.timestamp : plannerTurnHistory[0]?.createdAt);
-  // Legacy planner updates without structured rows use the same reveal order.
-  let plannerRows = displayedLivePlannerItems;
-  if (renderLivePlanner && !livePlannerItems.length) {
-    plannerRows = [];
-    if (plannerStream.plannerThinking) plannerRows.push({
-      id: "live_planner_thinking", type: "thinking", role: "assistant", content: plannerStream.plannerThinking,
-      status: isPlanning && plannerStream.plannerThinkingActive ? "running" : "success",
-    });
-    if (plannerStream.plannerText) plannerRows.push({
-      id: "live_planner_text", type: "text", role: "assistant", content: plannerStream.plannerText,
-      status: isPlanning ? "running" : "success",
-    });
-  }
   const latestSerialTurn = serialTurns.at(-1);
   const latestFollowUp = latestSerialTurn && !latestSerialTurn.isInitial && latestSerialTurn.userMessage.delivery !== "steered"
     ? latestSerialTurn : undefined;
@@ -585,16 +558,11 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
         )}
       </div>
 
-      {routeType === "graph" && state.planning?.acceptance && (
-        <PlannerAcceptance key={state.planning.planningId} review={state.planning.acceptance}
-          onResize={handleExpandableContentChange} />
-      )}
-
       {/* 规划失败提示 */}
       {planningFailure && (
         <div ref={failureNoticeRef} className="planning-error-notice">
           <AlertCircle size={14} />
-          <span>{t("规划未通过：")}{localizeError(planningFailure)}</span>
+          <span>{planningFailure}</span>
         </div>
       )}
 
@@ -603,7 +571,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
           aria-hidden={hidePlannerResultCards || undefined}
           inert={hidePlannerResultCards ? true : undefined}>
           <div className="planner-result-cards-inner">
-            <ExecutionOverview state={state} completed={completed} publicationWorking={publicationWorking}
+            <ExecutionOverview state={state} completed={completed}
               hasCompletedPublication={hasCompletedPublication} repository={config?.repository || repoInfo?.path}
               onSelectNode={id => { setSelected(id); setSelectedMergerId(""); }} />
           </div>
@@ -663,7 +631,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
         onSendQueued={sendQueuedMessage}
         onContinue={retryDirectApproval ?? (isSerialExecution && serialNode && canContinueNode(serialNodeState) ? () => continueNode(serialNode.id)
           : routeType === "graph" && canRetryPublication ? retryPublication
-            : routeType === "graph" && !isMainViewWorking && plannerContinuation(state, failedPlanning)
+            : routeType === "graph" && !isMainViewWorking && plannerContinuation(state)
             ? onContinuePlanner : undefined)}
         disabled={mainComposerDisabled}
       />

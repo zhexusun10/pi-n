@@ -96,6 +96,7 @@ test("same-line-count diffs refresh when content, owning nodes, attempts or comp
 
   const { page, context, errors } = await openFixture("serial", {
     getFileChanges: (body) => ({
+      offset: body.offset, limit: body.limit, orderVersion: "one-file",
       runId: body.runId,
       executionId: null,
       executionIds: null,
@@ -251,7 +252,7 @@ test("failed file-change reads back off and reopening requests a fresh projectio
   } finally { await context.close(); }
 });
 
-for (const scenario of ["stable", "changed", "updated", "same totals", "legacy", "short page", "multi-page", "settled on expansion"]) test(
+for (const scenario of ["stable", "changed", "updated", "same totals", "short page", "multi-page", "settled on expansion"]) test(
   `remote file-change pagination with ${scenario} order metadata`,
   { timeout: 30_000 }, async () => {
   const allFiles = Array.from({ length: scenario === "multi-page" ? 505 : 85 }, (_, i) => ({
@@ -262,7 +263,7 @@ for (const scenario of ["stable", "changed", "updated", "same totals", "legacy",
     contentVersion: `v:${i}`,
   }));
   const seenOffsets = [];
-  let orderVersion = scenario === "legacy" ? undefined : "initial";
+  let orderVersion = "initial";
   let shortPage = false;
   let changeBetweenPages = false;
   let summaryRunning = scenario === "settled on expansion";
@@ -371,8 +372,7 @@ for (const scenario of ["stable", "changed", "updated", "same totals", "legacy",
     const expanded = seenOffsets.filter(entry => entry.offset > 0 || entry.limit > 60);
     const nextPage = { offset: 60, limit: 60 };
     const rebuilt = { offset: 0, limit: 120 };
-    assert.deepEqual(expanded, scenario === "legacy" ? [rebuilt] :
-      [nextPage, ...(["changed", "updated", "settled on expansion"].includes(scenario) ? [rebuilt] :
+    assert.deepEqual(expanded, [nextPage, ...(["changed", "updated", "settled on expansion"].includes(scenario) ? [rebuilt] :
         scenario === "short page" ? [nextPage] : [])]);
     assert.deepEqual(errors, []);
   } finally {
@@ -389,7 +389,7 @@ test("live file-change polling sweeps bounded pages without losing loaded rows o
     getFileChanges: body => {
       const { offset, limit } = body;
       requests.push({ offset, limit });
-      return { ...fixtureFileChanges(body, { ...totals, files: files.slice(offset, offset + limit) }), offset, limit, orderVersion: "same" };
+      return fixtureFileChanges(body, totals);
     },
     getFileDiff: body => ({ runId: body.runId, path: body.path, lines: [{ kind: "added", text: files[510].contentVersion }] }),
   });

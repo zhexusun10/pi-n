@@ -58,20 +58,13 @@ fn reopen(rt: Runtime) -> Runtime {
 }
 
 #[test]
-fn legacy_to_dag_must_keep_unpublished_result_on_followup() {
-    check_migrated_followup(|_| {});
+fn dag_keeps_unpublished_result_on_followup_after_peer_edits() {
+    check_private_followup(|_| {});
+    check_private_followup(|plan| { plan.nodes.remove(1); });
 }
 
-#[test]
-fn legacy_to_dag_preserves_unpublished_work_across_shared_default_normalization() {
-    check_migrated_followup(|plan| plan.nodes[0].isolated_workspace = Some(false));
-    check_migrated_followup(|plan| {
-        plan.nodes.remove(1); // Removing the last choice normalizes a to false.
-    });
-}
-
-fn check_migrated_followup(revise: impl FnOnce(&mut Graph)) {
-    let mut plan = graph(&["a", "b", "c", "d"], &[]);
+fn check_private_followup(revise: impl FnOnce(&mut Graph)) {
+    let mut plan = planned(&["a", "b", "c", "d"], &["a", "b", "c", "d"], &[]);
     let (_tmp, source, mut rt) = adaptive(false, plan.clone(), true, 4);
     let mut jobs = rt.jobs().unwrap();
     assert_eq!(jobs.len(), 4);
@@ -82,13 +75,12 @@ fn check_migrated_followup(revise: impl FnOnce(&mut Graph)) {
     for j in &jobs {
         rt.finish(&j.execution, Err("transient".into())).unwrap();
     }
-    assert!(rt.jobs().unwrap().is_empty());
-    assert_eq!(rt.state.phase, "needs_attention");
+    // Defer publication explicitly: normal DAG settlement can publish a
+    // successful terminal even when unrelated workers failed.
+    assert!(rt.jobs_with_publication(false).unwrap().is_empty());
+    assert!(rt.state.publication.is_none());
     assert!(!source.join("original_work.txt").exists());
     rt.pause(true).unwrap();
-    plan.nodes[1].isolated_workspace = Some(true);
-    rt.revise_graph(plan.clone(), PlanningSummary::default())
-        .unwrap();
     revise(&mut plan);
     if plan != rt.state.graph {
         rt.revise_graph(plan, PlanningSummary::default()).unwrap();
@@ -337,7 +329,7 @@ for (const [role, text] of [["user", prompt], ["assistant", answer]]) {
 }
 fs.writeFileSync(file, prompt);
 "#).unwrap();
-    attach(rt, job);
+    assert_admitted_source(rt, job);
     job.config.pi_command = crate::native::trusted_node().unwrap().to_string_lossy().into_owned();
     let new = job.resume_execution_id.is_none() && job.session_fork.is_none();
     job.config.pi_args = vec![
@@ -368,7 +360,7 @@ fs.writeFileSync(file, prompt);
 }
 
 pub(super) fn block_before_prepared(rt: &mut Runtime, job: &mut Job) -> crate::runtime::NodeResult {
-    attach(rt, job);
+    assert_admitted_source(rt, job);
     let result = perform_with_merger(
         job,
         &rt.root,

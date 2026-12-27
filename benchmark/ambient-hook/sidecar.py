@@ -5,11 +5,14 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from benchmark.run import PiNClient
 PROVIDER, MODEL, LEVEL = 'openai-codex', 'gpt-6-luna', 'max'
 PROFILE = {'model': f'{PROVIDER}/{MODEL}', 'thinkingLevel': LEVEL}
 
@@ -32,15 +35,12 @@ def until(fn, seconds=240):
 
 
 class Backend:
-    def __init__(self, base, url):
+    def __init__(self, base, client):
         self.base = base
-        self.url = url
+        self.client = client
 
     def api(self, name, **body):
-        result = post(self.url + '/api/' + name, body)
-        if 'error' in result:
-            raise RuntimeError(result['error'])
-        return result['result']
+        return self.client.call(name, body, timeout=120)
 
     def start(self, repo, goal):
         return self.api('plan_goal', goal=goal, config={'repository': str(repo), **PROFILE}, mode='serial')['runId']
@@ -100,7 +100,7 @@ def sidecar(*, credentials=True):
             try:
                 ready = json.loads(child.stdout.readline())
                 assert ready['type'] == 'pi_n_ready'
-                yield Backend(base, 'http://127.0.0.1:' + str(ready['port']))
+                yield Backend(base, PiNClient(ready['port'], exe))
             finally:
                 child.stdin.close()
                 try:

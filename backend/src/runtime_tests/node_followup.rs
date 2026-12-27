@@ -91,7 +91,7 @@ fn intervention_continues_the_previous_result_in_place() {
     let (_temp, source, mut runtime) = setup(true, single());
     runtime.approve().unwrap();
     let mut first = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut first);
+    assert_admitted_source(&mut runtime, &mut first);
     let session_id = first.execution.session_id.clone();
     let first_execution_id = first.execution.id.clone();
     let path = Path::new(&first.execution.worktree);
@@ -351,7 +351,7 @@ fn failed_preflight_edit_requires_a_genuinely_unwritten_session() {
     assert_eq!(retry.execution.session_id, e.session_id);
     assert_eq!(retry.resume_execution_id.as_ref(), Some(&e.id));
     let root = runtime.root.clone();
-    attach(&mut runtime, &mut retry);
+    assert_admitted_source(&mut runtime, &mut retry);
     let result = perform(
         &retry,
         &root,
@@ -434,7 +434,7 @@ fn messaging_a_failed_followup_keeps_the_original_session_and_last_result() {
         .unwrap();
     if let Some(store) = runtime.environments().unwrap() {
         let input = store.load_record_metadata(&first.execution.id, "before").unwrap();
-        store.seal(path, &input, &head, vec![]).unwrap();
+        store.seal(path, &input, &head).unwrap();
     }
     runtime
         .finish(&first.execution, Ok((head.clone(), "completed".into())))
@@ -485,7 +485,7 @@ fn mid_run_completed_node_message_keeps_worktree_semantics() {
     workspace::remove_shadow_repo(&source).unwrap();
     runtime.approve().unwrap();
     let mut parent = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut parent);
+    assert_admitted_source(&mut runtime, &mut parent);
     let path = Path::new(&parent.execution.worktree);
     workspace::prepare(&source, path, &parent.execution.before, &[]).unwrap();
     fs::write(path.join("parent.txt"), "parent").unwrap();
@@ -543,7 +543,7 @@ fn failed_node_intervention_resumes_running_phase_and_clears_needs_attention() {
             execution_id: retry_job.execution.id.clone(),
             node: "task".into(),
             instruction: "steer msg".into(),
-            request_id: None,
+            request_id: "followup".into(),
             images: None,
         })
         .unwrap();

@@ -60,7 +60,7 @@ function renderHighlightedText(text: string, spans: SyntaxSpan[]): React.ReactNo
 
 export const DiffLinesView = React.memo(function DiffLinesView({
   path,
-  lines: savedLines,
+  lines,
   truncated,
   hiddenLines,
   preview,
@@ -71,8 +71,6 @@ export const DiffLinesView = React.memo(function DiffLinesView({
   hiddenLines?: number;
   preview?: { line?: number };
 }) {
-  // Older saved previews include a CRLF annotation after each changed line.
-  const lines = useMemo(() => savedLines.filter(line => line.kind !== "note" || line.text !== "CRLF line ending"), [savedLines]);
   // Open a bounded window around a deep citation, not every line before it.
   const target = preview?.line && preview.line <= lines.length ? preview.line : undefined;
   const initialStart = Math.max(0, Math.min(lines.length - INITIAL_VISIBLE_DIFF_LINES,

@@ -120,6 +120,11 @@ impl<Previous> WorkspacePlan<Previous> {
         } else {
             WorkspacePlan::Compose
         };
+        // Recheck at worker launch as well as admission: even a retained
+        // checkout with the expected HEAD can now point at a sibling.
+        if !source {
+            workspace::check_private_slot(path)?;
+        }
         Ok(workspace)
     }
 }

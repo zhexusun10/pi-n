@@ -13,7 +13,6 @@ export interface TranscriptWindow {
   /** A bounded detail read could not cover this mounted history. Keep paging
    * its projection and hydrate individual card bodies instead. */
   keepProjection?: boolean;
-  summaryOnly?: boolean;
   projection?: TranscriptProjectionMode;
   steerOffsets?: Record<string, number>;
   steerOffsetsAuthoritative?: boolean;
@@ -24,28 +23,25 @@ export interface TranscriptPage {
   startOffset: number;
   nextOffset: number;
   totalBytes: number;
-  summaryOnly?: boolean;
   projection?: string;
   steerOffsets?: Record<string, number>;
   steerOffsetsAuthoritative?: boolean;
 }
 
-export function normalizeTranscriptProjection(value: { summaryOnly?: boolean; projection?: string } | null | undefined): TranscriptProjectionMode | undefined {
-  if (!value) return undefined;
-  if (value.projection === "summary" || value.summaryOnly) return "summary";
-  if (value.projection === "cards") return "cards";
-  return undefined;
+export function normalizeTranscriptProjection(value: { projection?: string } | null | undefined): TranscriptProjectionMode | undefined {
+  const projection = value?.projection;
+  if (projection === undefined || projection === "summary" || projection === "cards") return projection;
+  throw new Error("Unsupported transcript projection");
 }
 
 /** Toggling presentation need not downgrade an already loaded projection.
  * If a detail page was too short, keep the wider reader for this mount. */
 export function targetTranscriptProjection(
   current: TranscriptWindow | null | undefined,
-  options: { full: boolean; summary: boolean; cards: boolean },
+  options: { summary: boolean; cards: boolean },
 ): TranscriptProjectionMode | undefined {
   const projection = normalizeTranscriptProjection(current);
   if (current?.keepProjection) return projection;
-  if (options.full) return undefined;
   if (options.summary) return current ? projection : "summary";
   if (current && !projection) return undefined;
   return options.cards ? "cards" : undefined;
@@ -54,7 +50,6 @@ export function targetTranscriptProjection(
 export function windowFromPage(page: TranscriptPage, settled: boolean): TranscriptWindow {
   const start = page.startOffset;
   const projection = normalizeTranscriptProjection(page);
-  const summaryOnly = projection === "summary";
   // Comparisons alone accept NaN/Infinity totals and fractional byte cursors.
   // Those can poison the cache or keep an incomplete-page poll spinning forever.
   if (![start, page.nextOffset, page.totalBytes].every(value => Number.isSafeInteger(value) && value >= 0) ||
@@ -62,7 +57,6 @@ export function windowFromPage(page: TranscriptPage, settled: boolean): Transcri
       (!projection && utf8Bytes(page.content) !== page.nextOffset - start)) throw new Error("Invalid transcript byte range");
   return {
     text: page.content, start, end: page.nextOffset, total: page.totalBytes, settled,
-    ...(summaryOnly ? { summaryOnly: true } : {}),
     ...(projection ? { projection } : {}),
     ...(page.steerOffsets !== undefined ? { steerOffsets: page.steerOffsets } : {}),
     ...(page.steerOffsetsAuthoritative !== undefined ? { steerOffsetsAuthoritative: page.steerOffsetsAuthoritative } : {}),

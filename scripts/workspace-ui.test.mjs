@@ -1,3 +1,5 @@
+import { homeFixture, runFixture, settledFixture } from "./fixtures/run-snapshot.ts";
+import { fixturePoll, completeFrame, routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import { expect } from "@playwright/test";
 import { fixtureSummaries, fixtureFileChanges, fixtureFileChangeSummary } from "./fixtures/current-api.mjs";
@@ -76,12 +78,12 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`workspace card Lo
   const alpha = { path: "/mock/alpha", name: "Alpha" };
   const beta = { path: "/mock/beta", name: "Beta" };
   const config = { repository: alpha.path, model: "test/model" };
-  const empty = { runId: "", phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
-    executions: [], events: [], mergers: [], approved: false, paused: false, base: "", feedbackCounts: {} };
+  const empty = homeFixture();
+
   const runs = ["serial", "graph"].map(planType => ({
-    ...empty, config, runId: planType, originalGoal: planType, planType, phase: "completed",
+    ...empty, config, ...settledFixture(planType, 1), originalGoal: planType, planType, phase: "completed",
     graph: { nodes: [{ id: "task", task: "Test" }], edges: [] },
-    nodes: { task: { status: "completed", revision: 0, instruction: "" } },
+    nodes: { task: { status: "completed", revision: 1, instruction: "" } },
   }));
   const shared = { path: "src/shared.ts", status: "modified", additions: 1, deletions: 1 };
   const untracked = { path: "z-notes.md", status: "added", source: "untracked", additions: 2, deletions: 0 };
@@ -94,7 +96,7 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`workspace card Lo
       localStorage.setItem("pi_n_language_v1", "en");
       localStorage.setItem("pi_n_projects", JSON.stringify(projects.map((p, i) => ({ ...p, id: p.path, lastOpened: 2 - i }))));
     }, [alpha, beta]);
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       calls.push({ command, body });
@@ -102,13 +104,13 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`workspace card Lo
       const data = {
         bootstrap: { config, snapshot: empty, runs: runs.map(r => r.runId), conversations: fixtureSummaries(runs),
           repositoryInfo: alpha, dataPath: "/mock/.pi-n" },
-        history: snapshot, snapshot, snapshot_if_changed: { version: "fixed", snapshot: null },
+        history: snapshot, snapshot, snapshot_if_changed: fixturePoll(body, snapshot),
         repository_status: { repository: body.repository, valid: true,
-          ...(body.repository === alpha.path && { localChangeCount: plain ? null : 2 }) },
+          localChangeCount: plain ? null : 2 },
         list_plannings: [], list_files: { files: [] },
         list_skills: { skills: [] }, provider_auth: { providers: [], models: [] },
         get_file_changes: fixtureFileChanges(body, fixtureFileChangeSummary([{ ...shared, path: "run-only.ts" }])),
-        get_local_file_changes: plain ? null : { repository: body.repository, branch: "main",
+        get_local_file_changes: plain ? null : { repository: body.repository, branch: "main", totalFiles: 2,
           staged: fixtureFileChangeSummary([shared]),
           unstaged: { ...fixtureFileChangeSummary([{ ...shared, contentVersion: version }, untracked]), incomplete: true } },
         get_local_file_diff: { path: body.path, runId: "", lines: [{ kind: "added", text: body.staged ? "index" : version }] },
@@ -132,7 +134,7 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`workspace card Lo
     const draft = page.locator(".landing-screen textarea");
     await draft.fill("Keep this draft");
     assert.ok(!calls.some(c => c.command === "get_local_file_changes"));
-    // An older backend without localChangeCount still reports both groups on hover.
+    // Hover uses the status count, not a full file list.
     await card("Beta").hover();
     await expect(page.getByRole("tooltip")).toContainText("2 files changed");
     await open("Beta");
@@ -249,7 +251,7 @@ for (const active of [true, false]) test(`workspace preview loads once per hover
   const project = { path: "/mock/project", name: "Project" };
   const checkout = active ? project : { path: "/mock/other", name: "Other" };
   const config = { repository: project.path, model: "test/model" };
-  const snapshot = { runId: "", phase: "draft", graph: { nodes: [], edges: [] }, nodes: {}, executions: [], events: [] };
+  const snapshot = homeFixture();
   const context = await browser.newContext({ viewport: { width: 1280, height: 768 }, locale: "en-US", reducedMotion: "reduce" });
   let counts = 0, lists = 0, branches = 0;
   let localCount = 1, commit = "12345678";
@@ -262,7 +264,7 @@ for (const active of [true, false]) test(`workspace preview loads once per hover
       localStorage.setItem("pi_n_language_v1", "en");
       localStorage.setItem("pi_n_projects", JSON.stringify(projects.map((p, i) => ({ ...p, id: p.path, lastOpened: 2 - i }))));
     }, active ? [project] : [project, checkout]);
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       let result = {
@@ -280,7 +282,7 @@ for (const active of [true, false]) test(`workspace preview loads once per hover
       }
       if (command === "get_local_file_changes") {
         const path = await listGates[lists++]?.promise;
-        result = { repository: checkout.path, branch: "main", staged: fixtureFileChangeSummary([]),
+        result = { repository: checkout.path, branch: "main", totalFiles: 1, staged: fixtureFileChangeSummary([]),
           unstaged: fixtureFileChangeSummary([{ path, status: "modified", additions: 1, deletions: 1 }]) };
       }
       await route.fulfill({ json: { result } }).catch(() => {});
@@ -387,7 +389,7 @@ for (const active of [true, false]) test(`workspace preview loads once per hover
 test("open Local changes pane backs off a stable worktree poll and speeds up on change", { timeout: 30_000 }, async () => {
   const project = { path: "/mock/project", name: "Project" };
   const config = { repository: project.path, model: "test/model" };
-  const snapshot = { runId: "", phase: "draft", graph: { nodes: [], edges: [] }, nodes: {}, executions: [], events: [] };
+  const snapshot = homeFixture();
   const context = await browser.newContext({ viewport: { width: 1280, height: 768 }, locale: "en-US", reducedMotion: "reduce" });
   let reads = 0;
   let changing = false;
@@ -396,7 +398,7 @@ test("open Local changes pane backs off a stable worktree poll and speeds up on 
       localStorage.setItem("pi_n_language_v1", "en");
       localStorage.setItem("pi_n_projects", JSON.stringify([{ ...project, id: project.path, lastOpened: 1 }]));
     }, project);
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       let result = {
@@ -406,7 +408,7 @@ test("open Local changes pane backs off a stable worktree poll and speeds up on 
       }[command] ?? null;
       if (command === "get_local_file_changes") {
         reads++;
-        result = { repository: project.path, branch: "main", staged: fixtureFileChangeSummary([]),
+        result = { repository: project.path, branch: "main", totalFiles: 1, staged: fixtureFileChangeSummary([]),
           unstaged: fixtureFileChangeSummary([{ path: "a.ts", status: "modified", additions: 1, deletions: 1, contentVersion: changing ? String(reads) : "stable" }]) };
       }
       await route.fulfill({ json: { result } }).catch(() => {});
@@ -461,7 +463,7 @@ test("new workspace refreshes Git locally and throttles upstream fetches on swit
   const alpha = { path: "/mock/alpha", name: "Alpha" };
   const beta = { path: "/mock/beta", name: "Beta" };
   const config = { repository: alpha.path, model: "test/model" };
-  const snapshot = { runId: "", phase: "draft", graph: { nodes: [], edges: [] }, nodes: {}, executions: [], events: [] };
+  const snapshot = homeFixture();
   const context = await browser.newContext({ viewport: { width: 1280, height: 768 }, locale: "en-US", reducedMotion: "reduce" });
   let betaBranch = null;
   let commit = "1234abcd";
@@ -476,7 +478,7 @@ test("new workspace refreshes Git locally and throttles upstream fetches on swit
       localStorage.setItem("pi_n_language_v1", "en");
       localStorage.setItem("pi_n_projects", JSON.stringify([{ ...alpha, id: alpha.path, lastOpened: 1 }]));
     }, { alpha });
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       let result = null;
@@ -749,9 +751,9 @@ test("workspace isolation, accessible home and delayed planning ownership", { ti
   const repositoryB = "C:\\Projects\\Beta";
   const config = { repository: repositoryA, model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
   const makeSnapshot = (runId, repository, goal) => ({
-    runId, config: { ...config, repository }, planType: "graph",
+    ...settledFixture(runId, 1), config: { ...config, repository }, planType: "graph",
     originalGoal: goal, graph: { nodes: [], edges: [] }, nodes: {},
-    plan: null, executions: [], events: [], approved: false, paused: false,
+    plan: null, executions: [], approved: false, paused: false,
     phase: "completed", base: "", feedbackCounts: {},
   });
   const snapshots = {
@@ -759,7 +761,7 @@ test("workspace isolation, accessible home and delayed planning ownership", { ti
     "run-b": makeSnapshot("run-b", repositoryB, "Beta conversation"),
     "new-a": makeSnapshot("new-a", repositoryA, "Detached Alpha conversation"),
   };
-  const empty = { ...makeSnapshot("", repositoryA, ""), config: null, phase: "draft" };
+  const empty = homeFixture();
   const info = repository => ({ path: repository, name: repository.includes("Beta") ? "Beta" : "Alpha", branch: "main", head: "", clean: true });
   const bootstrap = { config, snapshot: empty, runs: ["run-a", "run-b"], conversations: fixtureSummaries([snapshots["run-a"], snapshots["run-b"]]), repositoryInfo: info(repositoryA), dataPath: "/mock/.pi-n" };
   const errors = [];
@@ -784,12 +786,12 @@ test("workspace isolation, accessible home and delayed planning ownership", { ti
       localStorage.setItem("pi_n_run_labels", JSON.stringify({ "run-a": "Alpha conversation", "run-b": "Beta conversation" }));
       localStorage.setItem("pi_n_config", JSON.stringify(config));
     }, { repositoryA, repositoryB, config });
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       let result;
       switch (command) {
-        case "bootstrap": case "save_config": result = bootstrap; break;
+        case "bootstrap": case "save_config": result = body.runId ? { ...bootstrap, snapshot: snapshots[body.runId] } : bootstrap; break;
         case "get_file_changes": result = fixtureFileChanges(body); break;
         case "extension_command": result = { instance: "standalone", commands: [] }; break;
         case "load_run": case "history": case "snapshot": result = snapshots[body.runId] || empty; break;
@@ -808,7 +810,7 @@ test("workspace isolation, accessible home and delayed planning ownership", { ti
           planningRequested = true;
           await planningGate;
           await route.fulfill({ contentType: "text/event-stream", body:
-            `event: run_started\ndata: ${JSON.stringify({ runId: "new-a" })}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot: snapshots["new-a"] })}\n\n` });
+            `event: run_started\ndata: ${JSON.stringify({ runId: "new-a" })}\n\nevent: complete\ndata: ${completeFrame(snapshots["new-a"])}\n\n` });
           return;
         default:
           errors.push(`Unexpected API: ${command}`);
@@ -820,7 +822,7 @@ test("workspace isolation, accessible home and delayed planning ownership", { ti
     page.on("pageerror", error => errors.push(String(error)));
     await page.goto(origin, { waitUntil: "networkidle" });
     await page.waitForFunction(() => {
-      const index = JSON.parse(localStorage.getItem("pi-n-format-1:/mock/.pi-n:pi_n_workspace_runs"));
+      const index = JSON.parse(localStorage.getItem("pi-n-format-v1:/mock/.pi-n:pi_n_workspace_runs"));
       return index?.["c:/projects/alpha"]?.join() === "run-a" && index?.["c:/projects/beta"]?.join() === "run-b";
     });
     assert.deepEqual(await page.locator(".runs-list [data-run-id]").evaluateAll(cards => cards.map(card => card.dataset.runId)), ["run-a"]);
@@ -1020,7 +1022,7 @@ test("workspace isolation, accessible home and delayed planning ownership", { ti
     assert.equal(await page.locator(".run-item.chosen").count(), 0);
     await page.locator('[data-run-id="run-b"]').waitFor();
     assert.equal(await page.locator('.runs-list [data-run-id="run-a"]').count(), 0);
-    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-1:/mock/.pi-n:pi_n_workspace_runs"))), {
+    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock/.pi-n:pi_n_workspace_runs"))), {
       "c:/projects/alpha": ["run-a"], "c:/projects/beta": ["run-b"],
     });
 
@@ -1049,7 +1051,7 @@ test("workspace isolation, accessible home and delayed planning ownership", { ti
     await page.locator('[data-run-id="run-b"]').click();
     await page.locator(".chat-messages-stream", { hasText: "Beta conversation" }).waitFor();
     releasePlanning();
-    await page.waitForFunction(() => JSON.parse(localStorage.getItem("pi-n-format-1:/mock/.pi-n:pi_n_workspace_runs"))["c:/projects/alpha"]?.includes("new-a"));
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock/.pi-n:pi_n_workspace_runs"))["c:/projects/alpha"]?.includes("new-a"));
     assert.deepEqual(await page.locator(".runs-list [data-run-id]").evaluateAll(cards => cards.map(card => card.dataset.runId)), ["run-b"]);
     assert.ok((await page.locator(".chat-messages-stream").innerText()).includes("Beta conversation"));
     assert.ok(!(await page.locator(".chat-messages-stream").innerText()).includes("Detached Alpha"));
@@ -1066,15 +1068,15 @@ test("workspace removal commits backend deletion before pruning indexes and surv
   const repositoryB = "C:\\Projects\\Beta";
   const config = { repository: repositoryA, model: "test/model", maxParallel: 1, maxFeedback: 3 };
   const makeSnapshot = (runId, repository, goal) => ({
-    runId, config: { ...config, repository }, planType: "graph", phase: "completed",
+    ...settledFixture(runId, 1), config: { ...config, repository }, planType: "graph", phase: "completed",
     originalGoal: goal, graph: { nodes: [], edges: [] }, nodes: {}, plan: null,
-    executions: [], mergers: [], events: [], approved: false, paused: false, base: "", feedbackCounts: {},
+    executions: [], mergers: [], approved: false, paused: false, base: "", feedbackCounts: {},
   });
   const snapshots = {
     "run-a": makeSnapshot("run-a", repositoryA, "Alpha conversation"),
     "run-b": makeSnapshot("run-b", repositoryB, "Beta conversation"),
   };
-  const empty = { ...makeSnapshot("", repositoryA, ""), config: null, phase: "draft" };
+  const empty = homeFixture();
   const info = repository => ({ path: repository, name: repository.includes("Beta") ? "Beta" : "Alpha", branch: "main", head: "", clean: true });
   const errors = [];
   const removals = [];
@@ -1097,7 +1099,7 @@ test("workspace removal commits backend deletion before pruning indexes and surv
       localStorage.setItem("pi_n_run_modes", JSON.stringify({ "run-a": "graph", "run-b": "graph", "server-only-a": "graph" }));
       localStorage.setItem("pi_n_config", JSON.stringify(config));
     }, { repositoryA, repositoryB, config });
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       let result;
@@ -1105,7 +1107,7 @@ test("workspace removal commits backend deletion before pruning indexes and surv
         case "bootstrap": case "save_config":
           // Keep a stale backend default after removing the final entry: an
           // explicitly empty browser workspace list must not be repopulated.
-          result = { config, snapshot: empty, runs: Object.keys(snapshots), conversations: fixtureSummaries(Object.values(snapshots)), repositoryInfo: info(repositoryA), dataPath: "/mock/.pi-n" }; break;
+          result = { config, snapshot: body.runId ? snapshots[body.runId] : empty, runs: Object.keys(snapshots), conversations: fixtureSummaries(Object.values(snapshots)), repositoryInfo: info(repositoryA), dataPath: "/mock/.pi-n" }; break;
         case "get_file_changes": result = fixtureFileChanges(body); break;
         case "extension_command": result = { instance: "standalone", commands: [] }; break;
         case "load_run": case "history": case "snapshot": result = snapshots[body.runId] || empty; break;
@@ -1163,11 +1165,11 @@ test("workspace removal commits backend deletion before pruning indexes and surv
     releaseDeletion();
     await page.waitForFunction(() => JSON.parse(localStorage.getItem("pi_n_projects")).length === 1);
     assert.ok((await page.locator(".chat-messages-stream").innerText()).includes("Beta conversation"));
-    for (const key of ["pi-n-format-1:/mock/.pi-n:pi_n_run_labels", "pi-n-format-1:/mock/.pi-n:pi_n_run_modes"]) {
+    for (const key of ["pi-n-format-v1:/mock/.pi-n:pi_n_run_labels", "pi-n-format-v1:/mock/.pi-n:pi_n_run_modes"]) {
       const saved = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), key);
       assert.deepEqual(Object.keys(saved), ["run-b"]);
     }
-    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-1:/mock/.pi-n:pi_n_workspace_runs"))), { "c:/projects/beta": ["run-b"] });
+    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock/.pi-n:pi_n_workspace_runs"))), { "c:/projects/beta": ["run-b"] });
     await page.evaluate(() => {
       window.workspaceScrollbarFrames = [];
       window.sampleWorkspaceScrollbar = true;
@@ -1197,7 +1199,7 @@ test("workspace removal commits backend deletion before pruning indexes and surv
     await page.reload({ waitUntil: "networkidle" });
     assert.equal(await page.locator(".project-workspace-item").count(), 0);
     assert.equal(await page.locator(".runs-list [data-run-id]").count(), 0);
-    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-1:/mock/.pi-n:pi_n_workspace_runs"))), {});
+    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock/.pi-n:pi_n_workspace_runs"))), {});
     assert.deepEqual(errors, []);
   } finally {
     releaseDeletion();
@@ -1210,11 +1212,11 @@ test("desktop allows selecting Compile but rejects sending without clearing the 
   const project = { path: "/mock/Desktop/Project", name: "Project" };
   const sent = [];
   const config = { repository: project.path, model: "test/model" };
-  const snapshot = { runId: "", phase: "draft", graph: { nodes: [], edges: [] }, nodes: {}, executions: [], events: [] };
+  const snapshot = homeFixture();
   const context = await browser.newContext({ locale: "en-US", reducedMotion: "reduce" });
   try {
     await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       if (command === "plan_goal_stream" || command === "write_workspace_attachment") sent.push(body);
@@ -1265,14 +1267,11 @@ test("desktop allows selecting Compile but rejects sending without clearing the 
   } finally { await context.close(); }
 });
 
-test("Compile reaches the plan without restoring retired workspace settings or showing a size warning", { timeout: 30_000 }, async () => {
+test("Compile passes the private workspace option without showing a size warning", { timeout: 30_000 }, async () => {
   const repository = "C:\\Projects\\Alpha";
-  let config = { repository, model: "test/model", maxParallel: 1, maxFeedback: 3, isolateParallelNodes: true };
-  const empty = {
-    runId: "", config, planType: "undecided", phase: "draft",
-    originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, plan: null,
-    executions: [], mergers: [], events: [], approved: false, paused: false, base: "", feedbackCounts: {},
-  };
+  let config = { repository, model: "test/model", thinkingLevel: "off", autoApprove: false, maxParallel: 1, maxFeedback: 3, isolatedWorkspacesEnabled: true };
+  const empty = homeFixture();
+
   let current = empty;
   const info = { path: repository, name: "Alpha", branch: "main", head: "", clean: true };
   const errors = [];
@@ -1285,20 +1284,21 @@ test("Compile reaches the plan without restoring retired workspace settings or s
       localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Alpha", lastOpened: 1 }]));
       localStorage.setItem("pi_n_config", JSON.stringify(config));
     }, { repository, config });
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       if (command === "plan_goal_stream") {
         planRequests.push(body);
         current = {
           ...empty,
-          runId: "admitted-isolated-run",
+          ...runFixture("admitted-isolated-run", 1, { approvalSequence: 1, turnOutcome: { status: "awaiting_approval", sequence: 1 } }),
+          events: [{ type: "created", sequence: 1, timestamp: 1 }],
           config: body.config,
           planType: "graph",
           phase: "awaiting_approval",
           originalGoal: body.goal, graph: { nodes: [{ id: "task", task: body.goal }], edges: [] },
           plan: { executionBatches: [["task"]], rootNodes: ["task"], terminals: ["task"], warnings: [] },
-          nodes: { task: { status: "waiting", revision: 0, head: null, instruction: "", error: null } },
+          nodes: { task: { status: "waiting", revision: 1, head: null, instruction: "", error: null } },
         };
         await route.fulfill({
           status: 200,
@@ -1306,7 +1306,7 @@ test("Compile reaches the plan without restoring retired workspace settings or s
           body: [
             `event: run_started\ndata: ${JSON.stringify({ runId: current.runId })}\n\n`,
             `event: route_decision\ndata: ${JSON.stringify({ planType: "graph" })}\n\n`,
-            `event: complete\ndata: ${JSON.stringify({ snapshot: current })}\n\n`,
+            `event: complete\ndata: ${completeFrame(current)}\n\n`,
           ].join(""),
         });
         return;
@@ -1314,7 +1314,7 @@ test("Compile reaches the plan without restoring retired workspace settings or s
       let result;
       switch (command) {
         case "bootstrap": result = { config, snapshot: current, runs: current.runId ? [current.runId] : [], conversations: current.runId ? fixtureSummaries([current]) : [], repositoryInfo: info, dataPath: "/mock/.pi-n" }; break;
-        case "save_config": config = { ...config, ...body.config }; result = { config, snapshot: current, runs: [], conversations: [], repositoryInfo: info, dataPath: "/mock/.pi-n" }; break;
+        case "save_config": config = { ...config, ...body.config }; result = { config, snapshot: body.runId ? current : empty, runs: [], conversations: [], repositoryInfo: info, dataPath: "/mock/.pi-n" }; break;
         case "host_preflight": result = { gitAvailable: true, gitError: null }; break;
         case "extension_command": result = { instance: "standalone", commands: [] }; break;
         case "snapshot": case "history": case "load_run": result = current; break;
@@ -1348,7 +1348,7 @@ test("Compile reaches the plan without restoring retired workspace settings or s
     await page.locator('.task-node[data-node-id="task"]').waitFor();
     assert.equal(planRequests.length, 1);
     assert.equal(planRequests[0].mode, "graph");
-    assert.ok(!("isolateParallelNodes" in planRequests[0].config));
+    assert.equal(planRequests[0].config.isolatedWorkspacesEnabled, true);
     assert.equal(await alert.count(), 0);
     assert.deepEqual(errors, []);
   } finally {
@@ -1361,15 +1361,15 @@ test("removing active workspace returns to home landing page instead of switchin
   const repositoryB = "C:\\Projects\\Beta";
   const config = { repository: repositoryA, model: "test/model", maxParallel: 1, maxFeedback: 3 };
   const makeSnapshot = (runId, repository, goal) => ({
-    runId, config: { ...config, repository }, planType: "graph", phase: "completed",
+    ...settledFixture(runId, 1), config: { ...config, repository }, planType: "graph", phase: "completed",
     originalGoal: goal, graph: { nodes: [], edges: [] }, nodes: {}, plan: null,
-    executions: [], mergers: [], events: [], approved: false, paused: false, base: "", feedbackCounts: {},
+    executions: [], mergers: [], approved: false, paused: false, base: "", feedbackCounts: {},
   });
   const snapshots = {
     "run-a": makeSnapshot("run-a", repositoryA, "Alpha conversation"),
     "run-b": makeSnapshot("run-b", repositoryB, "Beta conversation"),
   };
-  const empty = { ...makeSnapshot("", repositoryA, ""), config: null, phase: "draft" };
+  const empty = homeFixture();
   const info = repository => ({ path: repository, name: repository.includes("Beta") ? "Beta" : "Alpha", branch: "main", head: "", clean: true });
   const errors = [];
   let context;
@@ -1382,13 +1382,13 @@ test("removing active workspace returns to home landing page instead of switchin
         { id: repositoryB, path: repositoryB, name: "Beta", branch: "main", clean: true, lastOpened: 1 },
       ]));
     }, { repositoryA, repositoryB });
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       let result;
       switch (command) {
         case "bootstrap": case "save_config":
-          result = { config, snapshot: empty, runs: Object.keys(snapshots), conversations: fixtureSummaries(Object.values(snapshots)), repositoryInfo: info(repositoryA), dataPath: "/mock/.pi-n" }; break;
+          result = { config, snapshot: body.runId ? snapshots[body.runId] : empty, runs: Object.keys(snapshots), conversations: fixtureSummaries(Object.values(snapshots)), repositoryInfo: info(repositoryA), dataPath: "/mock/.pi-n" }; break;
         case "get_file_changes": result = fixtureFileChanges(body); break;
         case "extension_command": result = { instance: "standalone", commands: [] }; break;
         case "load_run": case "history": case "snapshot": result = snapshots[body.runId] || empty; break;
@@ -1432,7 +1432,7 @@ test("removing active workspace returns to home landing page instead of switchin
     assert.equal(await page.locator(".project-workspace-item").count(), 1);
     assert.equal(await page.locator(".project-workspace-item.active").count(), 0);
     assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("pi_n_projects")).map(p => p.name)), ["Beta"]);
-    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-1:/mock/.pi-n:pi_n_config")).repository), "");
+    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock/.pi-n:pi_n_config")).repository), "");
 
     // Switching to Beta still starts at home; the user opens its conversation explicitly.
     await page.locator(".project-workspace-item", { hasText: "Beta" }).click();
@@ -1452,16 +1452,16 @@ test("home composer accepts dragged image attachments and preserves them across 
   const repositoryB = "/projects/beta";
   const config = { repository: repositoryA, model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
   const makeSnapshot = (runId, repository, goal) => ({
-    runId, config: { ...config, repository }, planType: "graph",
+    ...settledFixture(runId, 1), config: { ...config, repository }, planType: "graph",
     originalGoal: goal, graph: { nodes: [], edges: [] }, nodes: {},
-    plan: null, executions: [], events: [], approved: false, paused: false,
+    plan: null, executions: [], approved: false, paused: false,
     phase: "completed", base: "", feedbackCounts: {},
   });
   const snapshots = {
     "run-a": makeSnapshot("run-a", repositoryA, "Alpha history conversation"),
     "run-b": makeSnapshot("run-b", repositoryB, "Beta history conversation"),
   };
-  const empty = { ...makeSnapshot("", repositoryA, ""), config: null, phase: "draft" };
+  const empty = homeFixture();
   const info = repository => ({ path: repository, name: repository.includes("beta") ? "Beta" : "Alpha", branch: "main", head: "", clean: true });
   const errors = [];
   let context;
@@ -1474,13 +1474,13 @@ test("home composer accepts dragged image attachments and preserves them across 
         { id: repositoryB, path: repositoryB, name: "Beta", branch: "main", clean: true, lastOpened: 1 },
       ]));
     }, { repositoryA, repositoryB });
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       let result;
       switch (command) {
         case "bootstrap": case "save_config":
-          result = { config, snapshot: empty, runs: Object.keys(snapshots), conversations: fixtureSummaries(Object.values(snapshots)), repositoryInfo: info(repositoryA), dataPath: "/mock/.pi-n" }; break;
+          result = { config, snapshot: body.runId ? snapshots[body.runId] : empty, runs: Object.keys(snapshots), conversations: fixtureSummaries(Object.values(snapshots)), repositoryInfo: info(repositoryA), dataPath: "/mock/.pi-n" }; break;
         case "get_file_changes": result = fixtureFileChanges(body); break;
         case "extension_command": result = { instance: "standalone", commands: [] }; break;
         case "load_run": case "history": case "snapshot": result = snapshots[body.runId] || empty; break;

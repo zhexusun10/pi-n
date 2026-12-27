@@ -8,6 +8,7 @@ use std::io::Seek;
 pub(super) enum InputSource {
     /// A previous dispatch claimed these messages but never delivered them.
     Bound {
+        replay_of: String,
         text: String,
         images: Option<Vec<ImageAttachment>>,
         opening: bool,
@@ -23,13 +24,79 @@ pub(super) enum InputSource {
 }
 
 pub(super) struct BoundInput {
+    replay_of: Option<String>,
     pub task: String,
     pub literal_slash: bool,
     pub images: Option<Vec<ImageAttachment>>,
     pub mode: InputPlan,
 }
 
+#[cfg(test)]
+#[test]
+fn dispatch_requires_a_recorded_cursor_or_explicit_read_failure() {
+    let mut event = serde_json::json!({
+        "type":"node_input_bound","execution_id":"worker","instruction":"test"
+    });
+    assert!(serde_json::from_value::<EventKind>(event.clone()).is_err());
+    for value in [serde_json::json!(null), serde_json::json!(0), serde_json::json!(17)] {
+        event["session_bytes"] = value;
+        let current = serde_json::from_value::<EventKind>(event.clone()).unwrap();
+        assert_eq!(serde_json::to_value(current).unwrap(), event);
+    }
+}
+
+/// The Run owns the input and its identity. Pi owns the delivery evidence.
+/// In particular, starting another attempt is not proof of a new user turn.
+#[derive(Clone, Copy)]
+pub(super) struct DispatchInput<'a> {
+    pub replay_of: Option<&'a str>,
+    session_bytes: Option<u64>,
+    prepared: bool,
+    pub text: &'a str,
+    pub images: Option<&'a [ImageAttachment]>,
+    pub literal_slash: bool,
+}
+
+impl DispatchInput<'_> {
+    pub fn matches(&self, text: &str, images: Option<&[ImageAttachment]>, literal: bool) -> bool {
+        self.text == text && self.images == images && self.literal_slash == literal
+    }
+}
+
 impl Runtime {
+    pub(super) fn node_input_binding(&self, id: &str) -> Option<DispatchInput<'_>> {
+        let mut prepared = false;
+        self.state.events.iter().rev().find_map(|event| match &event.kind {
+            EventKind::Prepared { execution_id, .. } if execution_id == id => {
+                prepared = true;
+                None
+            }
+            EventKind::NodeInputBound {
+                execution_id, instruction, images, literal_slash, replay_of, session_bytes,
+            } if execution_id == id => Some(DispatchInput {
+                prepared,
+                session_bytes: *session_bytes,
+                text: instruction,
+                images: images.as_deref(),
+                literal_slash: *literal_slash,
+                replay_of: replay_of.as_deref(),
+            }),
+            _ => None,
+        })
+    }
+
+    pub(super) fn replay_node_input(&self, previous: &Execution, opening: bool) -> Result<InputSource, String> {
+        let input = self.node_input_binding(&previous.id)
+            .ok_or("Missing durable node input binding; cannot recover this attempt")?;
+        Ok(InputSource::Bound {
+            replay_of: previous.id.clone(),
+            text: input.text.to_owned(),
+            images: input.images.map(<[_]>::to_vec),
+            literal_slash: input.literal_slash,
+            opening,
+        })
+    }
+
     fn input_session(&self, execution: &Execution) -> Result<Option<session_branch::Session>, String> {
         let directory = self.node_session_directory(execution)?;
         let session = session_branch::find_session_file(&directory, &execution.session_id)?;
@@ -48,25 +115,14 @@ impl Runtime {
     /// Prepared seals files, not the prompt. A user entry can be durable
     /// before the first output flush. Only a proven empty suffix permits replay.
     pub(super) fn prepared_input_unread(&self, execution: &Execution) -> Result<bool, String> {
-        let mut prepared = false;
-        let cursor = self.state.events.iter().rev().find_map(|event| match &event.kind {
-            EventKind::Prepared { execution_id, .. } if execution_id == &execution.id => {
-                prepared = true;
-                None
-            }
-            EventKind::NodeInputBound { execution_id, session_bytes, .. }
-                if execution_id == &execution.id => Some(*session_bytes),
-            _ => None,
-        });
-        // A Continue has no prompt. A preparation-only failure has a
-        // separate recovery path that doesn't require opening a session.
-        let Some(cursor) = cursor.filter(|_| prepared) else {
+        // Continue has no binding. Preparation-only failures never launched Pi.
+        let Some(input) = self.node_input_binding(&execution.id).filter(|input| input.prepared) else {
             return Ok(false);
         };
         if self.execution_has_session_activity(execution) {
             return Ok(false);
         }
-        self.input_delivered(execution, cursor)
+        self.input_delivered(execution, input.session_bytes)
             .map(|delivered| !delivered)
             .map_err(|error| format!("Cannot verify Pi input delivery for {}: {error}", execution.node))
     }
@@ -86,8 +142,8 @@ impl Runtime {
             return session_branch::input_delivered(reader, cursor);
         }
 
-        // Upgrade a dispatch without a byte cursor (including a transient
-        // read error at admission). Never guess from prompt text or time alone.
+        // A transient session read failure at admission leaves the cursor unknown.
+        // Require exact evidence of the prior deliveries in this writer.
         let mut prior = Vec::new();
         for previous in self.state.executions.iter()
             .take_while(|e| e.id != execution.id)
@@ -96,13 +152,90 @@ impl Runtime {
             prior.extend(self.edit_users(previous, None)?);
         }
         let inherited = header["piNInheritedEntries"].as_u64().unwrap_or(0);
-        session_branch::legacy_input_delivered(reader, inherited, &prior)
+        session_branch::verify_uncursored_input(reader, inherited, &prior)
+    }
+
+    /// The RPC result, not the provider diagnosis, tells us whether to
+    /// check for a rejected prompt. Interrupted launches use the same proof.
+    /// Unreadable evidence keeps the claim pending but cannot authorize edits.
+    pub(super) fn settle_node_input(
+        &self, node: &str, id: &str, output_bytes: usize, error: &mut ExecutionFailure,
+    ) {
+        let check_delivery = error.prompt_rejected || error.kind().interrupted() || self.feedback_interrupts(node);
+        let conflict = error.kind() == FailureKind::WorkspaceConflict;
+        if !check_delivery && !conflict {
+            return;
+        }
+        let Some(execution) = self.state.executions.iter().rev()
+            .find(|e| e.id == id && e.node == node && e.output_bytes == output_bytes)
+        else {
+            error.settle_input(false, None);
+            return;
+        };
+        let unread = if check_delivery { self.prepared_input_unread(execution) } else { Ok(false) };
+        // A pre-launch composition block has no Prepared cursor to inspect.
+        // Both kinds of tip edit must pin the actual writer before Failed.
+        let blocked = conflict && self.state.is_standalone(execution)
+            && self.state.node_session_origin(execution).id != execution.id
+            && self.node_input_binding(id).is_some_and(|input| !input.prepared);
+        let seal = if (blocked || matches!(unread, Ok(true))) && !self.state.stale_node_attempt(execution) {
+            self.node_session_directory(execution).and_then(|dir| {
+                session_branch::writer_seal(&dir, &execution.session_id, Path::new(&execution.worktree))
+            }).ok()
+        } else {
+            None
+        };
+        error.settle_input(unread.unwrap_or(true), seal);
+    }
+
+    pub(super) fn input_failure(&self, execution: &Execution) -> Option<&ExecutionFailure> {
+        self.state.events.iter().rev().find_map(|event| match &event.kind {
+            EventKind::Failed { execution_id: Some(id), error, .. } if id == &execution.id => Some(error),
+            _ => None,
+        })
     }
 
     pub(super) fn input_was_unread(&self, execution: &Execution) -> bool {
-        self.state.events.iter().rev().any(|event| matches!(&event.kind,
-            EventKind::Failed { execution_id: Some(id), error, .. }
-                if id == &execution.id && error.input_pending))
+        self.input_failure(execution).is_some_and(|error| error.input_pending)
+    }
+
+    /// Recheck the actual append window at admission: a late user row wins
+    /// over a pending failure, and a damaged writer permits neither choice.
+    pub(super) fn bound_input_pending(&self, previous: &Execution, retrying_edit: bool) -> Result<bool, String> {
+        if previous.pid.is_none() && self.state.execution_is_preparation_only(previous) {
+            return Ok(self.node_input_binding(&previous.id).is_some()
+                && self.state.events.iter().rev().any(|e| matches!(&e.kind,
+                    EventKind::Started { execution, fresh_restart: false, .. } if execution.id == previous.id)));
+        }
+        if self.input_was_unread(previous) || retrying_edit {
+            return self.prepared_input_unread(previous);
+        }
+        Ok(false)
+    }
+
+    /// Only an explicit replay can transfer delivery. A Continue, another
+    /// equal-text prompt, a different session or an intervening cut ends it.
+    pub(super) fn input_replays<'a>(
+        &'a self, anchor: &'a Execution,
+    ) -> impl Iterator<Item = (&'a Execution, DispatchInput<'a>)> {
+        let retired = &self.state.superseded_execution_ids;
+        let saved = retired.contains(&anchor.id);
+        self.state.executions.iter()
+            .skip_while(move |e| e.id != anchor.id).skip(1)
+            .filter(move |e| e.node == anchor.node)
+            .scan(anchor, move |previous, next| {
+                if previous.status != "failed" || next.session_id != previous.session_id
+                    || retired.contains(&next.id) != saved
+                {
+                    return None;
+                }
+                let input = self.node_input_binding(&next.id)?;
+                if input.replay_of != Some(previous.id.as_str()) {
+                    return None;
+                }
+                *previous = next;
+                Some((next, input))
+            })
     }
 
     pub(super) fn empty_opening_session(&self, execution: &Execution) -> bool {
@@ -161,12 +294,16 @@ impl Runtime {
             _ if include_instruction && !state.instruction.is_empty() => literal_instruction,
             _ => state.pending_messages.first().is_some_and(|m| m.literal_slash),
         };
+        let mut replay_of = None;
         let task = match source {
-            InputSource::Bound { text, opening, .. } => match queued {
-                Some(prompt) if opening => format!("{text}\n{prompt}"),
-                Some(prompt) => format!("{text}\n\n{prompt}"),
-                None => text,
-            },
+            InputSource::Bound { text, opening, replay_of: previous, .. } => {
+                replay_of = Some(previous);
+                match queued {
+                    Some(prompt) if opening => format!("{text}\n{prompt}"),
+                    Some(prompt) => format!("{text}\n\n{prompt}"),
+                    None => text,
+                }
+            }
             InputSource::Feedback { rebase } => {
                 let notice = feedback
                     .and_then(|input| input.instruction.as_deref())
@@ -215,6 +352,7 @@ impl Runtime {
             },
         };
         Ok(BoundInput {
+            replay_of,
             mode,
             literal_slash: literal_slash && task.starts_with('/'),
             task,
@@ -245,6 +383,7 @@ impl BoundInput {
             };
             events.push(EventKind::NodeInputBound {
                 execution_id: execution.id.clone(),
+                replay_of: self.replay_of.clone(),
                 session_bytes,
                 literal_slash: self.literal_slash,
                 instruction: self.task.clone(),

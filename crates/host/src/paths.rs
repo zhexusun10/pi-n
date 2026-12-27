@@ -1,42 +1,178 @@
 //! Host paths passed to native tools by the server and desktop shell.
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 pub fn is_windows_drive_path(path: &str) -> bool {
     matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic())
 }
 
-/// Only drive and UNC paths have ordinary equivalents. Stripping other
-/// verbatim prefixes (e.g. Volume{GUID}) would create a relative path.
-#[cfg(windows)]
-pub(crate) fn ordinary_windows_path(path: &Path) -> Option<PathBuf> {
-    let text = path.to_str()?;
-    let rest = text
+/// Reject names whose meaning changes under Win32 normalization (including
+/// alternate streams, DOS devices, traversal and trailing spaces or dots).
+pub fn ordinary_windows_component(name: &str) -> bool {
+    if name.is_empty()
+        || name.ends_with([' ', '.'])
+        || name.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*'])
+        || name.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap().trim_end_matches(' ');
+    if !matches!(stem.len(), 3..=7) {
+        return true;
+    }
+    let upper = stem.to_ascii_uppercase();
+    !matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !matches!(
+        upper
+            .strip_prefix("COM")
+            .or_else(|| upper.strip_prefix("LPT")),
+        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+    )
+}
+
+/// Pure spelling rules, also used for stored Windows paths on other hosts.
+/// None means opaque, not relative. Never use this as an access check.
+pub fn ordinary_windows_path(text: &str) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    let plain = if let Some(rest) = text
         .strip_prefix(r"\\?\")
-        .or_else(|| text.strip_prefix("//?/"))?;
-    if is_windows_drive_path(rest) {
-        return Some(PathBuf::from(rest.replace('/', "\\")));
-    }
-    let (prefix, unc) = rest.split_once(['/', '\\'])?;
-    if !prefix.eq_ignore_ascii_case("UNC") || unc.starts_with(['/', '\\']) {
+        .or_else(|| text.strip_prefix("//?/"))
+    {
+        // A real verbatim path bypasses Win32 slash translation. Do not
+        // repair it by accident. //?/ is the slash-serialized spelling.
+        if text.starts_with('\\') && rest.contains('/') {
+            return None;
+        }
+        if is_windows_drive_path(rest) {
+            Cow::Owned(rest.replace('/', "\\"))
+        } else {
+            let (kind, unc) = rest.split_once(['/', '\\'])?;
+            if !kind.eq_ignore_ascii_case("UNC") {
+                return None;
+            }
+            Cow::Owned(format!(r"\\{}", unc.replace('/', "\\")))
+        }
+    } else {
+        Cow::Borrowed(text)
+    };
+    let parts = if is_windows_drive_path(&plain) {
+        &plain[3..]
+    } else {
+        let unc = plain
+            .strip_prefix(r"\\")
+            .or_else(|| plain.strip_prefix("//"))?;
+        let (server, share) = unc.split_once(['/', '\\'])?;
+        if server.contains(char::is_whitespace) || share.is_empty() {
+            return None;
+        }
+        unc
+    };
+    if !parts
+        .split_terminator(['/', '\\'])
+        .all(ordinary_windows_component)
+    {
         return None;
     }
-    let (server, share) = unc.split_once(['/', '\\'])?;
-    if matches!(server, "." | "?") || share.is_empty() || share.starts_with(['/', '\\']) {
-        return None;
-    }
-    Some(PathBuf::from(format!(r"\\{}", unc.replace('/', "\\"))))
+    Some(plain)
 }
 
 /// Node, Git Bash and other child tools expect ordinary drive or UNC paths.
 pub fn host_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
-    if let Some(plain) = ordinary_windows_path(path) {
-        return plain;
+    if let Some(std::borrow::Cow::Owned(plain)) = path.to_str().and_then(ordinary_windows_path) {
+        return PathBuf::from(plain);
     }
     path.to_path_buf()
 }
 
+/// cmd silently changes directory for verbatim paths. Only substitute an
+/// ordinary cwd when both spellings actually resolve to the same directory.
+pub(crate) fn terminal_path(path: PathBuf) -> PathBuf {
+    let path = normalize_windows_path(path);
+    #[cfg(windows)]
+    {
+        let plain = host_path(&path);
+        if plain != path
+            && plain
+                .canonicalize()
+                .is_ok_and(|actual| path.canonicalize().is_ok_and(|expected| actual == expected))
+        {
+            return plain;
+        }
+    }
+    path
+}
+
+/// Encode an absolute, NUL-terminated path for raw Win32 filesystem calls.
+/// Unlike canonicalize, this does not follow the final symlink/junction (which
+/// may be dangling). Keep this native boundary separate from Node/Git paths.
 #[cfg(windows)]
+pub fn windows_api_path(path: &Path) -> Result<Vec<u16>, String> {
+    use std::{
+        ffi::OsStr,
+        os::windows::ffi::OsStrExt,
+        path::{Component, Prefix},
+    };
+    let absolute = std::path::absolute(path)
+        .map_err(|e| format!("Cannot prepare native Windows path {}: {e}", path.display()))?;
+    let (prefix, skip) = match absolute.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) => (r"\\?\", 0),
+            Prefix::UNC(..) => (r"\\?\UNC\", 2),
+            _ => ("", 0),
+        },
+        _ => ("", 0),
+    };
+    Ok(OsStr::new(prefix)
+        .encode_wide()
+        .chain(absolute.as_os_str().encode_wide().skip(skip))
+        .chain([0])
+        .collect())
+}
+
+/// All reparse tags are redirects for scoped reads, not only symlinks.
+pub fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+/// Leaf guard only. Callers must independently authorize the path and
+/// check ancestors. Inspect the handle before returning any bytes.
+pub fn open_regular_no_follow(path: &Path) -> std::io::Result<(fs::File, fs::Metadata)> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || is_link(&metadata) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Expected a regular file",
+        ));
+    }
+    Ok((file, metadata))
+}
+
 fn drive_mount(rest: &str) -> Option<String> {
     let (drive, tail) = rest.split_once('/').unwrap_or((rest, ""));
     let [letter] = drive.as_bytes() else {
@@ -48,8 +184,10 @@ fn drive_mount(rest: &str) -> Option<String> {
 }
 
 /// Native Git Bash paths and environment overrides do not use WSL mounts.
-#[cfg(windows)]
 pub fn msys_drive_path(text: &str) -> Option<PathBuf> {
+    if text.contains('\\') {
+        return None;
+    }
     let rest = text.strip_prefix('/')?;
     drive_mount(rest.strip_prefix("cygdrive/").unwrap_or(rest)).map(PathBuf::from)
 }
@@ -64,7 +202,6 @@ pub fn normalize_windows_path(path: PathBuf) -> PathBuf {
 
 /// Pi's normalizeWindowsShellPath also accepts WSL and case-insensitive
 /// mount prefixes, and leaves inputs containing backslashes untouched.
-#[cfg(windows)]
 pub fn windows_shell_path(path: &str) -> Option<String> {
     let rest = path.strip_prefix('/')?;
     if rest.contains('\\') {
@@ -80,7 +217,7 @@ pub fn windows_shell_path(path: &str) -> Option<String> {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -92,7 +229,9 @@ mod tests {
             (r"\\?\UNC\server\share\目录", r"\\server\share\目录"),
             ("//?/unc/server/share", r"\\server\share"),
         ] {
-            assert_eq!(host_path(Path::new(raw)).as_os_str(), expected);
+            assert_eq!(ordinary_windows_path(raw).as_deref(), Some(expected));
+            let native = if cfg!(windows) { expected } else { raw };
+            assert_eq!(host_path(Path::new(raw)).as_os_str(), native);
         }
         for raw in [
             r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\data",
@@ -101,6 +240,33 @@ mod tests {
             r"\\server\share\file",
             "C:/ordinary/dir",
         ] {
+            assert_eq!(host_path(Path::new(raw)).as_os_str(), raw);
+        }
+    }
+
+    #[test]
+    fn opaque_names_are_not_ordinary_paths() {
+        for raw in [
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\data",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1",
+            r"\\.\C:\x",
+            r"\\?\C:relative",
+            r"\\?\C:\x\..",
+            r"\\?\C:\x/file",
+            r"\\?\C:\x.",
+            r"\\?\C:\x ",
+            r"\\?\C:\con.txt",
+            r"\\?\C:\LPT².log",
+            r"\\?\C:\file:stream",
+            r"\\?\UNC\server",
+            r"\\?\UNC\\share",
+            r"\\?\UNC\server\\share",
+            r"\\?\UNC\..\share",
+            r"\\?\UNC\server\..\file",
+            "//?/UNC/./share",
+            "//?/UNC/server/",
+        ] {
+            assert_eq!(ordinary_windows_path(raw), None, "{raw}");
             assert_eq!(host_path(Path::new(raw)).as_os_str(), raw);
         }
     }
@@ -120,5 +286,6 @@ mod tests {
             assert_eq!(msys_drive_path(input), None);
         }
         assert_eq!(windows_shell_path(r"/c/dir\file"), None);
+        assert_eq!(msys_drive_path(r"/c/dir\file"), None);
     }
 }

@@ -1,6 +1,5 @@
 //! Run Pi against the private draft and stream progress. This stage cannot commit a graph.
 use super::*;
-mod review;
 use std::path::Path;
 use std::sync::{RwLock, RwLockWriteGuard};
 
@@ -85,24 +84,13 @@ fn run_planner(
     if let Some(role) = turn.running.roles.get_mut("planner") {
         role.model = planner_config.model.clone();
     }
-    let mut planner_system_prompt = planner_system_prompt(
+    let planner_system_prompt = planner_system_prompt(
         &std::env::var("PLANNER_SYSTEM_PROMPT")
-            .unwrap_or_else(|_| PLANNER_PROMPT.trim().to_string()),
+            .unwrap_or_else(|_| bundled_planner_prompt(planner_config.isolated_workspaces_enabled)),
         planner_config.post_task_review,
     )?;
     let task = turn.task(lifecycle)?;
     let session = turn.session(lifecycle)?;
-    let exchange = review::Exchange::open(&session.graph_path, &turn.running)?;
-    if exchange.is_some() {
-        planner_system_prompt.push_str(
-            "\n\nThis is a post-task review. Call review_goals({}) to read the original requirements. \
-             Check the delivered workspace against every item. If something is unmet, use edit_graph \
-             to arrange rework. After the last edit, call review_goals with one observation per ID. \
-             Cite concrete evidence (file, test result or observed behavior), or explain what could \
-             not be verified. A completed node alone is not evidence of success. Do not claim \
-             completion while any requirement remains unmet or unverified.",
-        );
-    }
     let mut output = PlannerOutput::new(turn, &planner_config.model)?;
     let rpc = register_rpc(
         lifecycle,
@@ -123,13 +111,7 @@ fn run_planner(
         fallback_edit: None,
         snapshots: Vec::new(),
     };
-    let mut environment = tools.environment()?;
-    if !turn.input.legacy_steers.is_empty() {
-        environment.push((
-            "PI_N_PLANNER_LEGACY_REQUEST",
-            turn.directory.join("request.json").to_string_lossy().into_owned(),
-        ));
-    }
+    let environment = tools.environment()?;
     tools.allow_current_batch()?;
     let extra_args = model
         .thinking
@@ -145,9 +127,13 @@ fn run_planner(
             role: PiRole::Planner,
             config: &planner_config,
             cwd: &turn.input.repository,
-            task: crate::engine::PiPrompt {
-                text: &task,
-                literal_slash: turn.input.request.literal_slash,
+            task: if turn.input.continues_context() {
+                crate::engine::ExecutionInput::Continue
+            } else {
+                crate::engine::ExecutionInput::Text {
+                    text: &task,
+                    literal_slash: turn.input.request.literal_slash,
+                }
             },
             session_dir: &session.directory,
             extension: Some(&lifecycle.service.extension),
@@ -179,9 +165,6 @@ fn run_planner(
     }
     let bytes = fs::read(&session.graph_path).map_err(ApiError::internal)?;
     let graph = serde_json::from_slice(&bytes).map_err(ApiError::internal)?;
-    if let Some(exchange) = exchange {
-        exchange.collect(&graph, &mut turn.running)?;
-    }
     fs::write(turn.directory.join("graph.json"), bytes).map_err(ApiError::internal)?;
     Ok(Candidate {
         graph,
@@ -209,8 +192,11 @@ fn register_rpc(
                 lifecycle.owner.clone(),
                 request.target.run_id().map(str::to_owned),
                 graph_path.to_owned(),
-                request.config.feedback_enabled,
-                input.kind == TurnKind::Review,
+                PlannerRpcOptions {
+                    feedback_enabled: request.config.feedback_enabled,
+                    isolated_workspaces_enabled: request.config.isolated_workspaces_enabled,
+                    background_review: input.kind == TurnKind::Review,
+                },
                 preview,
             )
         })
@@ -242,10 +228,6 @@ impl PlannerTools<'_> {
             .unwrap_or_default();
         let mut planner_env = vec![
             ("PI_N_MODE", "planner".into()),
-            (
-                "PI_N_CONTINUE_INTERRUPTED",
-                self.input.continues_context().to_string(),
-            ),
             (
                 "PI_N_PLANNER_RUN_ID",
                 request
@@ -292,7 +274,7 @@ impl PlannerTools<'_> {
             return Err(ApiError::conflict("Run changed before Planner launch"));
         }
         if runtime.state.approved
-            && (!runtime.state.private_batch.is_empty() || runtime.state.planner_workspaces())
+            && runtime.state.planner_workspaces()
             && (!continuing || runtime.state.preview_graph.is_some())
         {
             runtime.planner_batch_gate = Arc::downgrade(self.batch_gate);

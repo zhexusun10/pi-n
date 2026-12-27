@@ -30,9 +30,11 @@ export function fixtureExecutionPage(body, snapshots) {
     status: execution.status };
 }
 
-export function fixtureFileChanges(body, summary) {
-  return { runId: body?.runId, executionId: body?.executionId ?? null, executionIds: body?.executionIds ?? null,
-    summary: summary ?? fixtureFileChangeSummary([]) };
+export function fixtureFileChanges(body = {}, summary = fixtureFileChangeSummary([])) {
+  const { offset = 0, limit = 60 } = body;
+  const orderVersion = JSON.stringify(summary.files.map(file => file.path));
+  return { runId: body.runId, executionId: body.executionId ?? null, executionIds: body.executionIds ?? null,
+    offset, limit, orderVersion, summary: { ...summary, files: summary.files.slice(offset, offset + limit) } };
 }
 
 // Synthetic complete row sets only. Production counters and scoped aggregates

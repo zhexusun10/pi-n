@@ -1,11 +1,15 @@
 use super::*;
 
+fn shared_graph(names: &[&str], edges: &[(&str, &str)]) -> Graph {
+    planned(names, &[], edges)
+}
+
 #[test]
-fn up_to_three_nodes_share_source_without_snapshots_or_environment() {
+fn shared_workspaces_do_not_require_snapshots_or_environments_at_any_width() {
     for git in [false, true] {
-        for count in [1, 2, 3] {
+        for count in [1, 2, 3, 4] {
             let (_temp, source, mut runtime) =
-                adaptive(git, graph(&["a", "b", "c"][..count], &[]), true, 0);
+                adaptive(git, shared_graph(&["a", "b", "c", "d"][..count], &[]), true, 0);
             assert!(runtime.state.base.is_empty());
             assert!(runtime.state.environment_baseline.is_none());
             let jobs = runtime.jobs().unwrap();
@@ -13,7 +17,7 @@ fn up_to_three_nodes_share_source_without_snapshots_or_environment() {
             for job in &jobs {
                 assert_eq!(Path::new(&job.execution.worktree), source);
                 assert!(job.source_direct);
-                assert!(!job.materialize_source);
+                assert!(job.expected_source_head.is_empty());
                 assert!(job.config.environment.is_none());
                 assert!(job.environment_input.is_none());
             }
@@ -63,7 +67,7 @@ fn shared_source_dispatches_ready_children_while_unrelated_sibling_runs() {
         for isolate in [false, true] {
             let (_temp, source, mut runtime) = adaptive(
                 git,
-                graph(
+                shared_graph(
                     &[
                         "foundation",
                         "agent-runtime",
@@ -155,7 +159,7 @@ fn shared_dispatch_reuses_admission_but_revalidates_before_worker_launch() {
     for git in [false, true] {
         let (_temp, source, mut runtime) = adaptive(
             git,
-            graph(
+            shared_graph(
                 &["root", "a", "b", "c", "join"],
                 &[
                     ("root", "a"),
@@ -179,7 +183,7 @@ fn shared_dispatch_reuses_admission_but_revalidates_before_worker_launch() {
             );
             assert!(jobs.iter().all(|job| job.source_direct
                 && Path::new(&job.execution.worktree) == source
-                && !job.materialize_source));
+                && job.expected_source_head.is_empty()));
             jobs
         };
         let root = dispatch(&mut runtime).remove(0);
@@ -236,19 +240,16 @@ fn shared_dispatch_keeps_historical_environment_evidence_inert_after_replay() {
     for isolate in [false, true] {
         let (_temp, source, mut runtime) = adaptive(
             false,
-            graph(&["root", "child"], &[("root", "child")]),
+            shared_graph(&["root", "child"], &[("root", "child")]),
             isolate,
             3,
         );
         let root = runtime.jobs().unwrap().remove(0);
         finish_shared(&mut runtime, &root, "done");
-        // Legacy/source-bound E/L evidence remains historical even if its
-        // physical layout matches today's source. Its absent records must not
-        // become an input to a new, explicitly unmanaged source job.
         let historical: crate::environment::CompositeResult = serde_json::from_value(serde_json::json!({
             "domain": {"platform":"historical", "arch":"historical", "baseline":"old", "policy":"old", "contract":"old"},
             "codeRef":"historical", "environmentRef":"unavailable", "launchRef":"unavailable",
-            "resourceRefs":[], "layout":source, "generation":"historical",
+            "layout":source, "generation":"historical", "selectedFrom":[],
         })).unwrap();
         runtime
             .emit(EventKind::ExecutionResultRecorded {
@@ -286,7 +287,11 @@ fn shared_replenishment_waits_for_idle_before_isolating_seven_children() {
         for fast_first in [false, true] {
             let names = ["fast", "slow", "a", "b", "c", "d", "e", "f", "g"];
             let edges: Vec<_> = names[2..].iter().map(|&id| ("fast", id)).collect();
-            let (_temp, source, mut runtime) = adaptive(false, graph(&names, &edges), true, limit);
+            let mut plan = shared_graph(&names, &edges);
+            for child in &mut plan.nodes[2..] {
+                child.isolated_workspace = Some(true);
+            }
+            let (_temp, source, mut runtime) = adaptive(false, plan, true, limit);
             let roots = runtime.jobs().unwrap();
             let first = usize::from(!fast_first);
             finish_shared(&mut runtime, &roots[first], "done");
@@ -298,7 +303,7 @@ fn shared_replenishment_waits_for_idle_before_isolating_seven_children() {
             finish_shared(&mut runtime, &roots[1 - first], "done");
             let children = runtime.jobs().unwrap();
             assert_eq!(children.len(), if limit == 0 { 7 } else { limit });
-            assert_eq!(runtime.state.private_batch.len(), 7);
+            assert!(runtime.state.planner_workspaces());
             assert!(children.iter().all(|job| !job.source_direct
                 && Path::new(&job.execution.worktree) != source));
         }
@@ -306,23 +311,21 @@ fn shared_replenishment_waits_for_idle_before_isolating_seven_children() {
 }
 
 #[test]
-fn shared_replenishment_bounds_total_source_writers() {
+fn shared_replenishment_only_limits_writers_by_worker_capacity() {
     let (_temp, _source, mut runtime) = adaptive(
         false,
-        graph(&["a", "b", "x", "y", "z"], &[("a", "x"), ("a", "y"), ("a", "z")]),
+        shared_graph(&["a", "b", "x", "y", "z"], &[("a", "x"), ("a", "y"), ("a", "z")]),
         true,
         8,
     );
     let roots = runtime.jobs().unwrap();
     finish_shared(&mut runtime, &roots[0], "done");
     let next = runtime.jobs().unwrap();
-    assert_eq!(next.len(), 2);
+    assert_eq!(next.len(), 3);
     assert!(next.iter().all(|job| job.source_direct));
     assert!(runtime.jobs().unwrap().is_empty());
     finish_shared(&mut runtime, &roots[1], "done");
-    let last = runtime.jobs().unwrap();
-    assert_eq!(last.len(), 1);
-    assert!(last[0].source_direct);
+    assert!(runtime.jobs().unwrap().is_empty());
 }
 
 #[test]
@@ -341,7 +344,7 @@ fn shared_replenishment_respects_small_limits_and_disabled_isolation() {
             .iter()
             .map(|name| ("fast", name.as_str()))
             .collect();
-        let (_temp, source, mut runtime) = adaptive(false, graph(&names, &edges), isolate, limit);
+        let (_temp, source, mut runtime) = adaptive(false, shared_graph(&names, &edges), isolate, limit);
         let first = runtime.jobs().unwrap();
         assert_eq!(first.len(), 2);
         finish_shared(
@@ -361,7 +364,7 @@ fn shared_replenishment_respects_small_limits_and_disabled_isolation() {
         assert_eq!(next.len(), capacity - 1);
         assert!(next.iter().all(|job| job.source_direct
             && Path::new(&job.execution.worktree) == source
-            && !job.materialize_source));
+            && job.expected_source_head.is_empty()));
         assert_eq!(runtime.state.isolated_workspaces, Some(false));
         assert!(runtime.state.environment_baseline.is_none());
         assert!(runtime.jobs().unwrap().is_empty());
@@ -395,7 +398,7 @@ fn active_shared_batches_do_not_validate_source_without_dispatchable_work() {
     for full in [false, true] {
         let (_temp, source, mut runtime) = adaptive(
             false,
-            graph(&["a", "b", "child"], &[("a", "child"), ("b", "child")]),
+            shared_graph(&["a", "b", "child"], &[("a", "child"), ("b", "child")]),
             true,
             2,
         );
@@ -421,7 +424,7 @@ fn active_shared_batches_do_not_validate_source_without_dispatchable_work() {
 fn invalid_source_defers_shared_replenishment_error_until_existing_workers_drain() {
     let (_temp, source, mut runtime) = adaptive(
         false,
-        graph(&["a", "b", "child"], &[("a", "child")]),
+        shared_graph(&["a", "b", "child"], &[("a", "child")]),
         true,
         3,
     );
@@ -456,7 +459,7 @@ fn invalid_source_defers_shared_replenishment_error_until_existing_workers_drain
 fn restart_during_invalid_source_wait_keeps_completed_and_unstarted_work_distinct() {
     let (_temp, source, mut runtime) = adaptive(
         false,
-        graph(&["a", "b", "child"], &[("a", "child")]),
+        shared_graph(&["a", "b", "child"], &[("a", "child")]),
         true,
         2,
     );
@@ -506,10 +509,10 @@ fn restart_during_invalid_source_wait_keeps_completed_and_unstarted_work_distinc
 }
 
 #[test]
-fn standalone_merger_excludes_shared_replenishment_until_it_finishes() {
+fn active_node_merger_excludes_its_target_until_it_finishes() {
     let (_temp, _source, mut runtime) = adaptive(
         false,
-        graph(&["a", "b", "child"], &[("a", "child")]),
+        shared_graph(&["a", "b", "child"], &[("a", "child")]),
         true,
         3,
     );
@@ -545,7 +548,7 @@ fn standalone_merger_excludes_shared_replenishment_until_it_finishes() {
 #[test]
 fn shared_failure_retry_and_feedback_repair_can_refill_beside_unrelated_work() {
     for feedback in [false, true] {
-        let mut plan = graph(
+        let mut plan = shared_graph(
             &["owner", "other", "review", "related"],
             &[("owner", "review"), ("owner", "related")],
         );
@@ -619,7 +622,7 @@ fn shared_failure_retry_and_feedback_repair_can_refill_beside_unrelated_work() {
 
 #[test]
 fn shared_replenishment_respects_pending_feedback_scope() {
-    let mut plan = graph(
+    let mut plan = shared_graph(
         &["owner", "review", "consumer", "other", "after-other"],
         &[
             ("owner", "review"),
@@ -674,7 +677,7 @@ fn shared_replenishment_respects_pending_feedback_scope() {
 fn shared_replenishment_resumes_interrupted_work_before_longer_new_chains() {
     let (_temp, _source, mut runtime) = adaptive(
         false,
-        graph(
+        shared_graph(
             &["a", "b", "left", "right", "left-end", "right-end"],
             &[
                 ("b", "left"),
@@ -706,7 +709,7 @@ fn shared_replenishment_resumes_interrupted_work_before_longer_new_chains() {
 fn shared_replenishment_respects_pause_and_restart_recovery() {
     let (_temp, source, mut runtime) = adaptive(
         false,
-        graph(&["a", "b", "c", "d"], &[("b", "c"), ("b", "d")]),
+        shared_graph(&["a", "b", "c", "d"], &[("b", "c"), ("b", "d")]),
         true,
         2,
     );
@@ -755,7 +758,7 @@ fn shared_replenishment_respects_pause_and_restart_recovery() {
 
 #[test]
 fn failed_shared_retry_stays_in_place_and_review_is_claimed_once() {
-    let (_temp, source, mut runtime) = adaptive(false, graph(&["a"], &[]), true, 0);
+    let (_temp, source, mut runtime) = adaptive(false, shared_graph(&["a"], &[]), true, 0);
     let job = runtime.jobs().unwrap().remove(0);
     fs::write(source.join("partial.txt"), "keep me").unwrap();
     runtime

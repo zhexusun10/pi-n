@@ -5,7 +5,7 @@ import { ToolCallIds } from '../engine/tool-call-identity.ts';
 import { isJobNotice, launchId } from '../engine/job-events.ts';
 import { createBashTimeoutBridge } from '../engine/bash-timeout.ts';
 import { createCodemodeExtension, obj, type ExtensionAPI } from '../engine/pi-compat.ts';
-import { inToolPhase, toolObservation, toolRpcUI } from '../engine/tool-scope.ts';
+import { resultPhase, toolObservation, toolRpcUI } from '../engine/tool-scope.ts';
 import { fauxAssistantMessage, fauxToolCall } from '../pi/packages/ai/src/index.ts';
 import { createHarness, getMessageText, getToolResult, type Harness } from './fixtures/pi-session.ts';
 
@@ -393,9 +393,9 @@ for (const end of ['reload', 'failed reload', 'disposal', 'failed bind']) test(`
       // must not depend on a later read throwing in Pi's live getters.
       const saved = { ...ctx };
       assert.ok(toolRpcUI(saved));
-      assert.ok(inToolPhase(saved.modelRegistry));
+      assert.ok(resultPhase(saved.modelRegistry));
       delayed = release.promise.then(() => ({
-        ui: !!toolRpcUI(saved), phase: inToolPhase(saved.modelRegistry),
+        ui: !!toolRpcUI(saved), phase: !!resultPhase(saved.modelRegistry),
       }));
     });
     if (end === 'failed bind') pi.on('session_start', () => h.session.prompt('startup', { source: 'rpc' }));

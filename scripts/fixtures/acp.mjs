@@ -112,6 +112,18 @@ export async function fixture() {
       waiting.resolve();
       return;
     }
+    // A real failed tool, followed by an explicit provider failure. Neither
+    // the tool's diagnostic nor the earlier streamed text settles the task.
+    if (user.includes('tool-failure-proof')) {
+      if (result.role !== 'tool') {
+        emit({ content: 'working' });
+        emit({ tool_calls: [{ id: 'failed', index: 0, type: 'function',
+          function: { name: 'bash', arguments: JSON.stringify({ command: 'exit 7' }) } }] });
+        emit({}, 'tool_calls');
+      } else emit({}, 'content_filter');
+      res.end('data: [DONE]\n\n');
+      return;
+    }
     if (user.includes('progress-proof')) {
       const step = messages.slice(messages.findLastIndex(m => m.role === 'user')).filter(m => m.role === 'tool').length;
       const [gate, name, args] = [
@@ -164,37 +176,14 @@ export async function fixture() {
       const code = 'await tools.read({path:"activity.txt"}); try { await tools.read({path:"missing.txt"}) } catch {}';
       emit({ tool_calls: [{ id: 'script', index: 0, type: 'function', function: script(code) }] });
       emit({}, 'tool_calls');
-    } else if (!scripted && reviewing && state.omitReviewEvidence !== true) {
-      const tools = messages.slice(messages.findLastIndex(m => m.role === 'user')).filter(m => m.role === 'tool');
-      const call = (name, input) => {
-        emit({ tool_calls: [{ id: 'review-' + requests.length, index: 0, type: 'function',
-          function: { name, arguments: JSON.stringify(input) } }] });
-        emit({}, 'tool_calls');
-      };
-      const text = ({ content }) => typeof content === 'string' ? content : content.map(part => part.text).join('');
-      if (!tools.length) call('review_goals', {});
-      else if (tools.length === 1) call('read', { path: 'compiled.txt' });
-      else if (tools.length === 2) {
-        const { items } = JSON.parse(text(tools[0]));
-        const evidence = text(tools[1]).trim();
-        call('review_goals', { observations: items.map(({ id }) => ({
-          id, verdict: evidence.includes('Executed by Runtime') ? 'passed' : 'failed', evidence: 'compiled.txt: ' + evidence,
-        })) });
-      } else {
-        emit({ content: 'Planner:' });
-        emit({ content: 'reviewed' });
-        emit({}, 'stop');
-      }
+    } else if (reviewing && state.interruptReview) {
+      emit({}, 'content_filter');
     } else if (scripted && planner && result.role !== 'tool' && (reviewing || user.includes('background-probe'))) {
       // Reuse the planning call ID on review. The native graph snapshot must
       // still reach the second child after the usual background launch window.
       const code = reviewing
         ? `await tools.bash({command:"sleep 0.7"});
-           const {items} = await tools.review_goals({});
-           const observed = JSON.stringify(await tools.read({path:"compiled.txt"}));
-           await tools.review_goals({observations: items.map(({id}) => ({
-             id, verdict: observed.includes("compiled") ? "passed" : "failed", evidence: "compiled.txt: " + observed,
-           }))});
+           await tools.read({path:"compiled.txt"});
            return await tools.read_graph({node_id:"proof"})`
         : '// @options: {"background":true}\nreturn await tools.read_graph({})';
       emit({ tool_calls: [{ id: reviewing ? 'graph' : 'probe', index: 0, type: 'function', function: script(code) }] });

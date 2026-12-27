@@ -17,16 +17,14 @@ export interface ParsedMessageAttachments {
   images: ImageAttachment[];
 }
 
-/** Display projection only. Recognize managed paths anywhere (including
- * batched user messages), but legacy XML only in the attachment envelope.
- * Neither Markdown filenames nor ordinary paths establish attachment identity. */
+/** Only managed paths and explicit attachment metadata identify attachments. */
 export function parseMessageAttachmentsAndText(
   rawText: string,
   existingFiles?: FileAttachment[],
   existingImages?: ImageAttachment[]
 ): ParsedMessageAttachments {
   const prefix = extractLeadingAttachmentPrefix(rawText);
-  let cleanText = stripManagedAttachmentMentions(rawText.slice(prefix.length));
+  const cleanText = stripManagedAttachmentMentions(rawText.slice(prefix.length));
   const attachments: FileAttachment[] = existingFiles ? [...existingFiles] : [];
   const images: ImageAttachment[] = existingImages ? [...existingImages] : [];
 
@@ -42,34 +40,6 @@ export function parseMessageAttachmentsAndText(
         });
       }
     }
-  }
-
-  let match: RegExpExecArray | null;
-  // XML tags: <file name="...">content</file> or <file name="..."></file>
-  if (prefix.includes("<file name=")) {
-    const fileTagRegex = /<file name="([^"]+)">([\s\S]*?)<\/file>\s*/g;
-    while ((match = fileTagRegex.exec(prefix)) !== null) {
-      const fullName = match[1].trim();
-      const fileName = fullName.split(/[/\\]/).pop() || fullName;
-      const content = match[2];
-      const isImage = /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(fileName);
-      if (!attachments.some((a) => a.name === fileName || a.name === fullName)) {
-        attachments.push({
-          name: fileName,
-          size: content ? new Blob([content]).size : undefined,
-          type: isImage ? "image" : "file",
-          content,
-        });
-      }
-    }
-  }
-
-  // Old clients appended explicit labels to messages carrying metadata.
-  // A bracketed filename alone is not evidence of an attachment.
-  if (existingFiles?.length || existingImages?.length) {
-    const names = new Set([...attachments, ...images].map(item => item.name));
-    cleanText = cleanText.replace(/\[(?:附件|图片|Attachment):\s*([^\]]+)\]$/i,
-      (label, name: string) => names.has(name.trim()) ? "" : label);
   }
 
   const filteredAttachments = images.length > 0

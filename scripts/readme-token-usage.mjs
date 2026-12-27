@@ -4,19 +4,25 @@ import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { requireRunStore } from './fixtures/run-store.mjs';
 import { createServer } from 'vite';
 import { fixtureExecutionPage, fixtureFileChanges, fixtureSummaries } from './fixtures/current-api.mjs';
+import { homeFixture, runFixture } from './fixtures/run-snapshot.ts';
+import { fixturePoll, routeFixtureApi } from './fixtures/ui-api.mjs';
 import { connectOrLaunchBrowser } from './fixtures/ui-browser.mjs';
 import { createDesktopCapture, createDesktopContext } from './fixtures/readme-desktop.mjs';
 
 function loadRecording({ dataPath, runId }) {
   const db = new DatabaseSync(join(dataPath, 'events.sqlite'), { readOnly: true });
   try {
+    requireRunStore(db);
     const checkpoint = db.prepare('SELECT payload FROM checkpoints WHERE run_id = ?').get(runId);
     assert.ok(checkpoint, 'No checkpoint for the recorded session');
     const snapshot = JSON.parse(checkpoint.payload);
+    assert.equal(snapshot.formatVersion, 1, 'Unsupported Piⁿ checkpoint format');
+    assert.equal(snapshot.runId, runId);
     const events = db.prepare('SELECT sequence, timestamp, payload FROM events WHERE run_id = ? ORDER BY sequence')
-      .all(runId).map(({ payload, ...row }) => ({ ...row, ...JSON.parse(payload) }));
+      .all(runId).map(({ payload, ...row }) => ({ ...JSON.parse(payload), ...row }));
     // The checkpoint precedes the final settled event in this recording.
     assert.equal(events.at(-1)?.type, 'settled');
     assert.equal(snapshot.planType, 'serial');
@@ -32,7 +38,13 @@ function loadRecording({ dataPath, runId }) {
     const output = db.prepare('SELECT text FROM execution_logs WHERE run_id = ? AND execution_id = ? ORDER BY offset')
       .all(runId, execution.id).map(row => row.text).join('');
     assert.equal(Buffer.byteLength(output), execution.outputBytes);
-    return { ...snapshot, phase: 'completed', events, executions: [{ ...execution, output }] };
+    // A raw checkpoint is not a workbench projection. This offline, one-turn
+    // display has no grants or notices; the query above includes ALL Run events.
+    const { config, originalGoal, graph, nodes, plan, approved, base, feedbackCounts, planType } = snapshot;
+    return { ...homeFixture(), ...runFixture(runId, events.at(-1).sequence),
+      config, originalGoal, graph, plan, approved, base, feedbackCounts, planType,
+      nodes: Object.fromEntries(Object.entries(nodes).map(([key, node]) => [key, { ...node, canResume: false }])),
+      phase: 'completed', events, executions: [{ ...execution, output }] };
   } finally {
     db.close();
   }
@@ -53,25 +65,25 @@ async function capture(browser, origin, snapshot, lang) {
   }, repository);
   const replies = {
     bootstrap: { config, runs: [runId], conversations: [{ ...conversation, updatedAt: execution.completedAt }],
-      snapshot: { runId: '', config: null, phase: 'draft', originalGoal: '', graph: { nodes: [], edges: [] },
-        nodes: {}, plan: null, executions: [], events: [], approved: false, paused: false, base: '', feedbackCounts: {} },
+      snapshot: homeFixture(),
       repositoryInfo: { path: repository, name: 'Pi-n', branch: 'main', head: '', clean: true },
       dataPath: '/recording', supportsAmbientHooks: true },
-    history: snapshot, snapshot, snapshot_if_changed: { version: 'recorded', snapshot: null },
+    history: snapshot, snapshot,
     repository_status: { repository, valid: true, error: null },
-    pi_extensions: { mode: null }, list_plannings: [], ambient_hook_runs: [],
+    pi_extensions: { mode: null }, list_plannings: [], ambient_hook_runs: { runs: [], hasHooks: false },
     provider_auth: { providers: [{ id: provider, name: 'OpenAI Codex', configured: true, methods: [] }],
       models: [{ id, provider, name: 'GPT-6 Luna', api: 'openai-codex-responses', available: true,
         contextWindow: contextUsage.window, thinkingLevels: ['low', 'medium', 'high', 'xhigh', 'max'], thinkingLevelFallbacks: {} }],
       hiddenModels: [], warning: null },
   };
-  await context.route('**/api/**', async route => {
+  await routeFixtureApi(context, async route => {
     const req = route.request();
     const command = new URL(req.url()).pathname.slice(5);
     if (command === 'events') return route.fulfill({ contentType: 'text/event-stream', body: ': ready\n\n' });
     const body = req.postDataJSON();
     let result;
-    if (command === 'get_execution_output') result = fixtureExecutionPage(body, [snapshot]);
+    if (command === 'snapshot_if_changed') result = fixturePoll(body, snapshot, 'recorded');
+    else if (command === 'get_execution_output') result = fixtureExecutionPage(body, [snapshot]);
     else if (command === 'get_file_changes') result = fixtureFileChanges(body, execution.fileChanges);
     else if (Object.hasOwn(replies, command)) result = replies[command];
     else errors.push(`Unexpected API: ${command}`);

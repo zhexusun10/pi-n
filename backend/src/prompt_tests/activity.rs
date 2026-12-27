@@ -4,15 +4,15 @@ use super::*;
 fn busy_background_poll_is_retryable_instead_of_a_client_error() {
     let result = busy_snapshot_poll(
         true,
-        r#"{"version":"run:7","runId":"run"}"#,
+        "run:7",
         ErrorCode::RunLookupBusy,
     )
     .unwrap();
     assert_eq!(result["version"], "run:7");
     assert_eq!(result["busy"], true);
     assert!(result["snapshot"].is_null());
-    assert!(busy_snapshot_poll(false, "{}", ErrorCode::RunLookupBusy).is_none());
-    assert!(busy_snapshot_poll(true, "{}", ErrorCode::Conflict).is_none());
+    assert!(busy_snapshot_poll(false, "", ErrorCode::RunLookupBusy).is_none());
+    assert!(busy_snapshot_poll(true, "", ErrorCode::Conflict).is_none());
 }
 
 #[test]

@@ -153,10 +153,8 @@ fn planning_metrics_parsing_and_persistence() {
         #[cfg(feature = "fixture")]
         pi_args: Vec::new(),
         model: "test-model".into(),
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         thinking_level: "medium".into(),
         max_parallel: 4,
         max_feedback: 1,
@@ -324,15 +322,13 @@ fn execution_and_run_metrics_parsing_and_persistence() {
         pi_args: Vec::new(),
         model: "test-model".into(),
         role_models: Default::default(),
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         thinking_level: "medium".into(),
         feedback_enabled: false,
         max_parallel: 2,
         max_feedback: 1,
         auto_approve: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
     };
     runtime
         .create_with_goal(

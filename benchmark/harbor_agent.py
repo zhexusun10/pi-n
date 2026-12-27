@@ -89,6 +89,8 @@ class PiNAgent(BaseInstalledAgent):
         await self.exec_as_agent(environment, command="PATH=/installed-agent/pi-n-tools/bin:$PATH; " + " && ".join(checks))
         await environment.upload_file(Path(__file__).with_name("run.py"),
                                       "/installed-agent/pi-n-harbor-run.py")
+        await environment.upload_file(Path(__file__).resolve().parents[1] / "api-contract.lock",
+                                      "/installed-agent/api-contract.lock")
 
     @with_prompt_template
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
@@ -106,6 +108,7 @@ class PiNAgent(BaseInstalledAgent):
         parts = [
             "python3", "/installed-agent/pi-n-harbor-run.py",
             "--binary", f"{root}/backend/target/release/pi-n",
+            "--api-lock", "/installed-agent/api-contract.lock",
             "--repository", repository,
             "--instruction-file", "/installed-agent/pi-n-instruction.txt",
             "--model", self.model_name,

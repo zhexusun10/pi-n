@@ -12,10 +12,8 @@ fn config(source: &Path) -> Config {
         max_feedback: 1,
         auto_approve: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: true,
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         #[cfg(feature = "fixture")]
         engine: "pi".into(),
         #[cfg(feature = "fixture")]
@@ -26,6 +24,7 @@ fn config(source: &Path) -> Config {
     }
 }
 fn source(root: &Path) -> (std::path::PathBuf, String) {
+    pi_n::ensure_test_data_root();
     let path = root.join("source");
     fs::create_dir(&path).unwrap();
     workspace::git(&path, &["init"]).unwrap();
@@ -42,7 +41,7 @@ fn publication_is_durable_before_completed_and_merger_does_not_mutate_a_node_nam
     let (source, head) = source(temp.path());
     let root = temp.path().join("runtime");
     let mut runtime = Runtime::open(&root).unwrap();
-    // Record a current private batch; adaptive small Graphs otherwise use source.
+    // Both nodes write in private workspaces.
     runtime.unbound_state_mut().unwrap().run_id = uuid::Uuid::new_v4().to_string();
     runtime
         .emit(EventKind::Created {
@@ -50,12 +49,12 @@ fn publication_is_durable_before_completed_and_merger_does_not_mutate_a_node_nam
             graph: Graph {
                 nodes: vec![
                     Node {
-                        isolated_workspace: None,
+                        isolated_workspace: Some(true),
                         id: "merger".into(),
                         task: "A real graph node with this name".into(),
                     },
                     Node {
-                        isolated_workspace: None,
+                        isolated_workspace: Some(true),
                         id: "other".into(),
                         task: "Another node".into(),
                     },
@@ -65,14 +64,6 @@ fn publication_is_durable_before_completed_and_merger_does_not_mutate_a_node_nam
             config: config(&source),
             planning_id: None,
             planning: None,
-        })
-        .unwrap();
-    runtime
-        .emit(EventKind::WorkspaceIsolationSelected { isolated: true })
-        .unwrap();
-    runtime
-        .emit(EventKind::PrivateBatchSelected {
-            nodes: vec!["merger".into(), "other".into()],
         })
         .unwrap();
     runtime
@@ -202,5 +193,12 @@ fn load_run_recovers_publication_and_serial_has_no_publication_step() {
     *runtime.unbound_state_mut().unwrap() = Snapshot::default();
     runtime.load_run(&run).unwrap();
     assert_eq!(runtime.state.phase, RunPhase::PublicationFailed);
-    assert!(runtime.state.publication.as_ref().unwrap().error.is_some());
+    let error = runtime.state.publication.as_ref().unwrap().error.as_deref().unwrap();
+    assert!(error.contains("unknown") && error.contains("verify"), "{error}");
+    let stored = runtime.store.load(&run).unwrap();
+    assert!(stored.published_head.is_none());
+    drop(runtime);
+    let reopened = Runtime::open(&temp.path().join("runtime")).unwrap();
+    assert_eq!(reopened.state.events.len(), stored.events.len());
+    assert_eq!(reopened.state.phase, RunPhase::PublicationFailed);
 }

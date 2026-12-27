@@ -5,7 +5,7 @@ use super::*;
 fn dispatch_with_source(runtime: &mut Runtime) -> Vec<Job> {
     let mut jobs = runtime.jobs().unwrap();
     if let Some(job) = jobs.first_mut() {
-        attach(runtime, job);
+        assert_admitted_source(runtime, job);
     }
     jobs
 }

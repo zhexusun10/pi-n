@@ -133,9 +133,9 @@ test('managed Bash preserves Pi shell settings and tool selection across Code Mo
         t.mock.timers.enable({ apis: ['setTimeout'] });
         try {
           await session.prompt('run', { source: 'rpc' });
-          const log = (getToolResult(h, 'bash').details as any).fullOutputPath;
-          try { assert.equal(await readFile(log, 'utf8'), 'prefix-once'); }
-          finally { await rm(log, { force: true }); }
+          const inline = getToolResult(h, 'bash');
+          assert.equal(text(inline), 'prefix-once');
+          assert.equal((inline.details as any)?.fullOutputPath, undefined);
         } finally { t.mock.timers.reset(); }
       }
       const user = await session.extensionRunner.emitUserBash({ type: 'user_bash', command, cwd: root, excludeFromContext: false });

@@ -13,6 +13,21 @@ use uuid::Uuid;
 const PREFIX: &str = "pi-n-native-engine-";
 const MARKER: &str = ".pi-n-native-runtime.json";
 const LEASE: &str = "runtime.lock";
+const PREPARING: &str = r#"{"kind":"pi-n-native-runtime","version":1,"ready":false}"#;
+
+fn read_marker(path: &Path) -> Option<serde_json::Value> {
+    let marker: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    if marker["kind"] != "pi-n-native-runtime" || marker["version"] != 1 {
+        return None;
+    }
+    match (marker["ready"].as_bool(), marker.get("cacheKey")) {
+        (Some(false), None) => Some(marker),
+        (Some(true), Some(key)) if key.as_str().is_some_and(|key|
+            key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+        ) => Some(marker),
+        _ => None,
+    }
+}
 
 fn runtime_name(name: &str) -> bool {
     name.strip_prefix(PREFIX).is_some_and(|suffix| {
@@ -212,11 +227,7 @@ pub(crate) fn create(parent: &Path) -> Result<NativeRuntime, String> {
     fs::create_dir(&directory).map_err(|error| error.to_string())?;
     let result = (|| {
         let lease = acquire(&directory)?;
-        fs::write(
-            directory.join(MARKER),
-            r#"{"kind":"pi-n-native-runtime","version":1}"#,
-        )
-        .map_err(|error| error.to_string())?;
+        fs::write(directory.join(MARKER), PREPARING).map_err(|error| error.to_string())?;
         Ok(NativeRuntime {
             directory: directory.clone(),
             _lease: lease,
@@ -255,13 +266,11 @@ impl Preparation {
         fs::write(
             &marker,
             serde_json::to_vec(&serde_json::json!({
-                "kind": "pi-n-native-runtime", "version": 2, "ready": true, "cacheKey": key,
+                "kind": "pi-n-native-runtime", "version": 1, "ready": true, "cacheKey": key,
             }))
             .map_err(|error| error.to_string())?,
         )
         .map_err(|error| error.to_string())?;
-        // Never truncate the ownership marker: an interrupted commit remains
-        // a recognizable v1 preparation that the next backend can reclaim.
         fs::rename(marker, runtime.directory.join(MARKER)).map_err(|error| error.to_string())?;
         // The parent lock prevents cleanup/another preparer during downgrade.
         unlock(&runtime._lease)?;
@@ -325,26 +334,11 @@ fn unused_locked(parent: &Path, keep_key: Option<&str>) -> Result<Vec<NativeRunt
         let Some(directory) = real_child_path(parent, &path, false)? else {
             continue;
         };
-        let marker = real_child_path(parent, &path.join(MARKER), true)?;
-        if let Some(marker) = marker {
-            let value = fs::read(marker)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-            let Some(value) = value.filter(|value| {
-                value["kind"] == "pi-n-native-runtime"
-                    && matches!(value["version"].as_u64(), Some(1 | 2))
-            }) else {
-                continue;
-            };
-            if keep_key.is_some_and(|key| {
-                value["version"] == 2
-                    && value["ready"] == true
-                    && value["cacheKey"].as_str() == Some(key)
-            }) && real_child_path(parent, &path.join("engine/entrypoint.mjs"), true)?.is_some()
-            {
-                continue;
-            }
-        } else {
+        let Some(marker) = real_child_path(parent, &path.join(MARKER), true)?
+            .and_then(|path| read_marker(&path)) else { continue };
+        if keep_key.is_some_and(|key| marker["cacheKey"].as_str() == Some(key))
+            && real_child_path(parent, &path.join("engine/entrypoint.mjs"), true)?.is_some()
+        {
             continue;
         }
         // Validate an existing lock file before acquire() opens it.
@@ -387,7 +381,6 @@ pub(crate) fn get_or_prepare_verified(
     }
     let parent = parent_directory(parent)?.ok_or("Native runtime parent is missing")?;
     let _guard = lock_parent(&parent, &cancelled)?;
-    // Reap failed/old preparations and obsolete versions, never live readers.
     for copy in unused_locked(&parent, Some(key))? {
         if let Err(error) = remove(&copy) {
             eprintln!("[Pi^n] {error}");
@@ -405,15 +398,7 @@ pub(crate) fn get_or_prepare_verified(
         let Some(marker) = real_child_path(&parent, &path.join(MARKER), true)? else {
             continue;
         };
-        let value = fs::read(marker)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-        if !value.is_some_and(|value| {
-            value["kind"] == "pi-n-native-runtime"
-                && value["version"] == 2
-                && value["ready"] == true
-                && value["cacheKey"].as_str() == Some(key)
-        }) {
+        if !read_marker(&marker).is_some_and(|value| value["cacheKey"].as_str() == Some(key)) {
             continue;
         }
         if real_child_path(&parent, &path.join("engine/entrypoint.mjs"), true)?.is_none() {
@@ -538,10 +523,7 @@ pub(crate) fn remove(runtime: &NativeRuntime) -> Result<(), String> {
         }
         Err(error) => {
             if runtime.directory.is_dir() && !runtime.directory.join(MARKER).exists() {
-                let _ = fs::write(
-                    runtime.directory.join(MARKER),
-                    r#"{"kind":"pi-n-native-runtime","version":1}"#,
-                );
+                let _ = fs::write(runtime.directory.join(MARKER), PREPARING);
             }
             Err(format!(
                 "Cannot remove native runtime {}: {error}",
@@ -772,8 +754,13 @@ mod tests {
         drop(stale);
         let unknown = parent.join("pi-n-native-engine-unknown");
         fs::create_dir(&unknown).unwrap();
+        let foreign = parent.join("pi-n-native-engine-foreign");
+        fs::create_dir(&foreign).unwrap();
+        let bytes = r#"{"kind":"pi-n-native-runtime","version":999,"ready":false}"#;
+        fs::write(foreign.join(MARKER), bytes).unwrap();
         let candidates = unused(&parent).unwrap();
         assert_eq!(candidates.len(), 1);
+        assert_eq!(fs::read_to_string(foreign.join(MARKER)).unwrap(), bytes);
         assert_eq!(candidates[0].directory, stale_path);
         remove(&candidates[0]).unwrap();
         assert!(!stale_path.exists());

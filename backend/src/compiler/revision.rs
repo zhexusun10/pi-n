@@ -4,12 +4,12 @@ use super::*;
 #[derive(Default, PartialEq, Eq)]
 struct Inputs<'a> {
     task: &'a str,
-    isolated_workspace: Option<bool>,
+    isolated_workspace: bool,
     parents: BTreeSet<&'a str>,
     reviews: BTreeSet<&'a str>,
 }
 
-fn inputs(graph: &Graph, default_workspace: Option<bool>) -> BTreeMap<&str, Inputs<'_>> {
+fn inputs(graph: &Graph) -> BTreeMap<&str, Inputs<'_>> {
     let mut nodes: BTreeMap<_, _> = graph
         .nodes
         .iter()
@@ -18,7 +18,7 @@ fn inputs(graph: &Graph, default_workspace: Option<bool>) -> BTreeMap<&str, Inpu
                 node.id.as_str(),
                 Inputs {
                     task: &node.task,
-                    isolated_workspace: node.isolated_workspace.or(default_workspace),
+                    isolated_workspace: node.isolated_workspace.unwrap_or(false),
                     ..Default::default()
                 },
             )
@@ -50,12 +50,8 @@ impl RevisionDelta {
         if previous == candidate {
             return delta;
         }
-        // In an existing DAG omission already means shared, including a
-        // preview that removed the last explicit choice. Preserve the distinction
-        // for a legacy run whose unannotated nodes still have a batch policy.
-        let default_workspace = previous.planner_workspaces().then_some(false);
-        let old = inputs(previous, default_workspace);
-        let new = inputs(candidate, default_workspace);
+        let old = inputs(previous);
+        let new = inputs(candidate);
         let mut pending = Vec::new();
         for (&id, before) in &old {
             match new.get(id) {

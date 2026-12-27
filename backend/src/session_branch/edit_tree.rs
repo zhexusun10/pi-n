@@ -13,7 +13,8 @@ use std::{
 mod planner_retry;
 pub(crate) use planner_retry::PlannerEditDelivery;
 
-const CHANGED: &str = "Pi session history changed after edit validation";
+const CHANGED: &str = "Pi session history changed after validation";
+const MISSING_TIMESTAMP: &str = "2025-01-01T00:00:00.000Z";
 
 fn digest(hash: Sha1) -> Result<[u8; 20], String> {
     let result = hash.try_finalize();
@@ -119,8 +120,11 @@ pub(super) struct EditTree {
 }
 
 pub(super) enum ReadFor<'a> {
-    Selection(&'a str, Option<&'a LegacyPlannerSteers>),
+    Selection(&'a str, bool),
     Followup(&'a [ExecutionUser], &'a [u8; 20]),
+    /// The dispatch cursor proved the prompt unread. Keep the exact
+    /// failure-time leaf, including any prior edits or inherited history.
+    PendingInput(&'a [u8; 20]),
     Fork,
     Retry(&'a crate::model::NodeSessionCut),
     Commit(&'a SessionPin, WriterIndex),
@@ -153,11 +157,12 @@ impl<'a> Row<'a> {
         self.message.as_ref()?.role.as_deref()
     }
 
-    pub fn user_text(&self) -> Option<String> {
-        if self.role() != Some("user") {
+    pub fn feedback_id(&self) -> Option<&str> {
+        let message = self.message.as_ref()?;
+        if self.role() != Some("user") || message.request.is_some() || message.invalid_receipt {
             return None;
         }
-        Some(self.message.as_ref()?.parts.as_ref()?.join(""))
+        message.feedback.as_deref()
     }
 }
 
@@ -184,10 +189,9 @@ pub(crate) fn read_session_entry<'a>(
     Ok(Some(row))
 }
 
-/// Older dispatches have no byte cursor. Match the prior user entries in
-/// file order against this writer's earlier output, using IDs/timestamps as
-/// well as text. A new equal message still counts as a new delivery.
-pub(crate) fn legacy_input_delivered(
+/// If the session was unreadable during admission, verify all persisted
+/// user rows against earlier deliveries before treating the input as unread.
+pub(crate) fn verify_uncursored_input(
     mut reader: BufReader<fs::File>,
     inherited: u64,
     prior: &[ExecutionUser],
@@ -222,6 +226,7 @@ struct Message<'a> {
     parts: Option<Vec<Cow<'a, str>>>,
     timestamp: Option<u64>,
     request: Option<Cow<'a, str>>,
+    feedback: Option<Cow<'a, str>>,
     invalid_receipt: bool,
     goal: bool,
 }
@@ -240,7 +245,7 @@ impl Message<'_> {
             _ => return Ok(()),
         }
         let expected = delivered.next().ok_or(CHANGED)?;
-        let user = self.project(expected.session_text(), None);
+        let user = self.project(expected.session_text(), false);
         if !user.matched
             || (expected.entry_id.is_none() && expected.timestamp.is_none())
             || expected.entry_id.as_deref().is_some_and(|key| key != id)
@@ -251,11 +256,11 @@ impl Message<'_> {
         Ok(())
     }
 
-    fn project(self, text: &str, receipts: Option<&LegacyPlannerSteers>) -> User {
+    fn project(self, text: &str, is_planner: bool) -> User {
         let has_content = self.parts.is_some();
         let mut planner = None;
         let matched = self.parts.is_some_and(|parts| {
-            if let Some(receipts) = receipts {
+            if is_planner {
                 if self.invalid_receipt {
                     return false;
                 }
@@ -263,13 +268,12 @@ impl Message<'_> {
                     self.timestamp,
                     self.request.as_deref(),
                     parts.iter().map(AsRef::as_ref).collect(),
-                    receipts,
                 );
                 let matched = matches_user_text(&user.text, text, true);
                 planner = Some(user);
                 matched
             } else {
-                let body = crate::engine::feedback_input::strip(&parts.join(""));
+                let body = parts.join("");
                 matches_user_text(&body, text, false)
             }
         });
@@ -352,6 +356,7 @@ impl<'de> de::Visitor<'de> for Pick<'_, 'de> {
                 }
                 (Self::Row(row, _), "timestamp") => map.next_value_seed(Pick::Text(&mut row.timestamp))?,
                 (Self::Row(row, true), "message") => {
+                    if row.message.is_some() { return Err(de::Error::duplicate_field("message")); }
                     map.next_value_seed(Pick::Message(row.message.insert(Message::default())))?;
                 }
                 (Self::Message(msg), "role") => {
@@ -368,7 +373,13 @@ impl<'de> de::Visitor<'de> for Pick<'_, 'de> {
                     map.next_value_seed(Pick::Time(&mut msg.timestamp))?;
                     msg.invalid_receipt |= msg.timestamp.is_none();
                 }
-                (Self::Message(msg), "piNPlannerSteerId") => {
+                (Self::Message(msg), crate::session_metadata::FEEDBACK_ID) => {
+                    if msg.feedback.is_some() { return Err(de::Error::duplicate_field("piNFeedbackId")); }
+                    msg.feedback = Some(map.next_value::<Text>()?.0);
+                    msg.invalid_receipt |= msg.request.is_some();
+                }
+                (Self::Message(msg), crate::session_metadata::PLANNER_ID) => {
+                    msg.invalid_receipt |= msg.request.is_some() || msg.feedback.is_some();
                     map.next_value_seed(Pick::Text(&mut msg.request))?;
                     msg.invalid_receipt |= msg.request.is_none();
                 }
@@ -440,9 +451,9 @@ fn writer_digest(body: Sha1, header: [u8; 20], identity: u128) -> Result<[u8; 20
 
 pub(crate) fn ensure_planner_marker(root: &Path, state: &crate::model::Snapshot) -> Result<(), String> {
     let Some(pending) = state.pending_planner_edit() else { return Ok(()) };
-    let Some((cut, marker)) = &pending.input.marker else { return Ok(()) };
+    let Some(cut) = &pending.input.session_cut else { return Ok(()) };
     let directory = files::planner_directory(root, &state.run_id)?;
-    ensure_marker(&directory, &state.run_id, cut, marker)
+    ensure_marker(&directory, &state.run_id, cut)
 }
 
 /// SQLite is authoritative for saved edits. Complete an interrupted marker
@@ -452,8 +463,8 @@ pub(super) fn ensure_marker(
     directory: &Path,
     id: &str,
     cut: &crate::model::NodeSessionCut,
-    marker: &str,
 ) -> Result<(), String> {
+    let marker = &cut.marker;
     let (_, handle, identity) = files::locate(directory, id, true)?.ok_or(CHANGED)?;
     let mut input = BufReader::new(handle);
     let (_, header) = read_header_line(&mut input, directory, id)?;
@@ -527,9 +538,14 @@ impl SessionFile {
 
 impl EditTree {
     pub fn read(directory: &Path, id: &str, cwd: &Path, purpose: ReadFor<'_>) -> Result<Self, String> {
-        let (file, input, _) =
+        let (file, input, header) =
             SessionFile::open(directory, id, cwd, matches!(purpose, ReadFor::Commit(..)))?;
-        Self::read_open(file, input, purpose)
+        let mut tree = Self::read_open(file, input, purpose)?;
+        if tree.index.topology.entries.is_empty() {
+            // A rejected opening can leave a header but no leaf.
+            tree.index.leaf_timestamp = header["timestamp"].as_str().unwrap_or(MISSING_TIMESTAMP).into();
+        }
+        Ok(tree)
     }
 
     fn read_open(
@@ -542,15 +558,21 @@ impl EditTree {
         let mut index = WriterIndex::default();
         let mut selection = None;
         let mut followup = None;
+        let mut pending = None;
+        let mut allow_empty = false;
         let mut boundary = None;
         let mut retry = None;
         match purpose {
-            ReadFor::Selection(text, receipts) => selection = Some((text, receipts)),
+            ReadFor::Selection(text, planner) => selection = Some((text, planner)),
             ReadFor::Followup(delivered, seal) => {
                 if delivered.is_empty() || file.parent.is_some() || file.inherited_count.is_some() {
                     return Err(CHANGED.into());
                 }
                 followup = Some((delivered.iter(), seal));
+            }
+            ReadFor::PendingInput(seal) => {
+                pending = Some(seal);
+                allow_empty = true;
             }
             ReadFor::Fork => boundary = file.inherited_count,
             ReadFor::Retry(cut) => retry = Some(cut),
@@ -566,6 +588,7 @@ impl EditTree {
                     return Err(CHANGED.into());
                 }
                 len += pin.history.bytes;
+                allow_empty = pin.history.count == 0;
                 index = pinned;
             }
         }
@@ -593,14 +616,14 @@ impl EditTree {
                 if kind == "message" {
                     row.message.ok_or(CHANGED)?.verify_delivery(&id, delivered)?;
                 }
-            } else if let (Some((text, receipts)), Some(message)) = (selection, row.message) {
+            } else if let (Some((text, planner)), Some(message)) = (selection, row.message) {
                 if kind == "message" && message.role.as_deref() == Some("user") {
-                    users.insert(position, message.project(text, receipts));
+                    users.insert(position, message.project(text, planner));
                 }
             }
             index.leaf_timestamp.clear();
             index.leaf_timestamp.push_str(
-                row.timestamp.as_deref().unwrap_or("2025-01-01T00:00:00.000Z"),
+                row.timestamp.as_deref().unwrap_or(MISSING_TIMESTAMP),
             );
             if let Some(cut) = retry.filter(|cut| cut.writer_bytes == len) {
                 file.verify(hash.clone(), &cut.writer_seal)?;
@@ -614,10 +637,13 @@ impl EditTree {
                 });
             }
         }
-        if index.topology.entries.is_empty() {
+        if index.topology.entries.is_empty() && !allow_empty {
             return Err("Pi session has no conversation".into());
         }
         index.topology.mark_active();
+        if let Some(seal) = pending {
+            file.verify(hash.clone(), seal)?;
+        }
         if let Some((mut remaining, seal)) = followup {
             if remaining.next().is_some() || index.topology.entries.iter().any(|entry| !entry.active) {
                 return Err(CHANGED.into());

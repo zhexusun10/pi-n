@@ -3,13 +3,16 @@ use git2::{ErrorCode, Repository, RepositoryOpenFlags};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(rename = "GitBranchStatus")]
 pub(super) struct BranchStatus {
     branch: Option<String>,
     commit: Option<String>,
     upstream: Option<String>,
+    #[ts(type = "number | null")]
     ahead: Option<u64>,
+    #[ts(type = "number | null")]
     behind: Option<u64>,
     default_branch: Option<String>,
 }

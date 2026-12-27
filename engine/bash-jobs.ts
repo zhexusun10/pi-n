@@ -1,30 +1,31 @@
 // Adapt Pi's command, progress and structured result to a session-owned wait.
-import { finished } from 'node:stream/promises';
-import { stripVTControlCharacters } from 'node:util';
-import { createBashToolDefinition, createLocalBashOperations, DEFAULT_MAX_BYTES, truncateTail, type AgentToolResult,
+import { createBashToolDefinition, createLocalBashOperations, DEFAULT_MAX_BYTES, type AgentToolResult,
   type BashToolDetails, type BashToolInput, type BashToolOptions, type ExtensionToolContext } from './pi-compat.ts';
-import { writeChunk, SteerLog } from './bash-capture.ts';
+import { SteerLog } from './bash-capture.ts';
 import type { ForegroundJobs } from './foreground-jobs.ts';
-import { launchDetails, launchText, truncatedMarker } from './job-events.ts';
-import { JobLog, saveJobLog } from './job-log.ts';
+import { launchDetails, launchText } from './job-events.ts';
+import { saveJobLog } from './job-log.ts';
 import type { Handoff } from './steer-tools.ts';
-import { bashFailure, bashTimeoutStatus, executionFacts, type ExecutionFacts } from './tool-outcome.ts';
+import { bashTimeoutStatus } from './tool-outcome.ts';
 
-type BashLaunch = { toolCallId: string; command: string; signal?: AbortSignal; view?: (text: string) => string; handoff?: Handoff };
-type BashStream = (signal: AbortSignal, onData: (chunk: Buffer) => void) => Promise<AgentToolResult<unknown>>;
-// A streamed job reads a tail, not the entire file. It has a truncation
-// flag, not Pi's full TruncationResult (line counts, retained text, etc.).
-export type BashDetails = (BashToolDetails | {
-  fullOutputPath?: string;
-  bashStatus: ExecutionFacts['status'];
-  exitCode: number | null;
-  truncation: Partial<NonNullable<BashToolDetails['truncation']>> & { truncated: boolean };
-}) & { jobId?: string };
+type Tail = NonNullable<BashToolDetails['truncation']>;
+type BashFormat = {
+  BASH_MAX_BYTES: number;
+  bashResultText(output: string, exitCode: unknown, error?: string): string;
+  previewFooter(tail: Tail, location: string, lineSize?: string): string;
+};
+type BashLaunch = {
+  toolCallId: string; command: string; signal?: AbortSignal; view?: (text: string) => string;
+  handoff?: Handoff; format: BashFormat;
+};
+export type BashDetails = BashToolDetails & { jobId?: string };
 type Result = AgentToolResult<BashToolDetails | undefined>;
 type Update = (value: Result) => void;
 type BashWait = BashLaunch & {
   update?: Update;
-  execute(signal: AbortSignal, update: Update, capture: SteerLog): Promise<Result>;
+  background?: boolean;
+  timeout?: number;
+  execute(signal: AbortSignal, update: Update, capture: SteerLog, onExit?: () => void): Promise<Result>;
 };
 
 // A result handler can redact output. No unreviewed bytes may reach that
@@ -41,10 +42,19 @@ function commandOutput(value: unknown) {
 export function bashExecution(cwd: string, options: BashToolOptions, maxBytes: number) {
   const operations = options.operations ?? createLocalBashOperations({ shellPath: options.shellPath });
   const native = createBashToolDefinition(cwd, { ...options, operations });
-  type OnData = Parameters<typeof operations.exec>[2]['onData'];
-  function withOutput(route: (onData: OnData) => OnData) {
+  function withCapture(capture: SteerLog, onExit?: () => void) {
     return createBashToolDefinition(cwd, { ...options, operations: {
-      exec: (command, dir, run) => operations.exec(command, dir, { ...run, onData: route(run.onData) }),
+      async exec(command, dir, run) {
+        try {
+          return await operations.exec(command, dir, { ...run, onData(data) {
+            run.onData(data);
+            capture.append(data, this);
+          } });
+        } finally {
+          // Close the launch window before Pi flushes a log or formats an error.
+          onExit?.();
+        }
+      },
     } });
   }
 
@@ -64,16 +74,9 @@ export function bashExecution(cwd: string, options: BashToolOptions, maxBytes: n
 
   return {
     native,
-    stream(id: string, params: BashToolInput, ctx: ExtensionToolContext): BashStream {
-      // A job file already owns the bytes. Do not accumulate them again.
-      return (signal, onData) => withOutput(() => onData).execute(id, params, signal, undefined, ctx);
-    },
     async foreground(id: string, params: BashToolInput, signal: AbortSignal | undefined, update: Update,
-      ctx: ExtensionToolContext, capture?: SteerLog) {
-      const tool = capture ? withOutput(onData => function (this: unknown, data) {
-        onData(data);
-        capture.append(data, this);
-      }) : native;
+      ctx: ExtensionToolContext, capture?: SteerLog, onExit?: () => void) {
+      const tool = capture ? withCapture(capture, onExit) : native;
       let last: Result | undefined;
       try {
         const result = await tool.execute(id, params, signal, value => {
@@ -99,8 +102,8 @@ export function bashExecution(cwd: string, options: BashToolOptions, maxBytes: n
   };
 }
 
-function bashReceipt(id: string, started: number, path: string | undefined, steered: boolean) {
-  const output = launchText('bash', id, path, steered);
+function bashReceipt(id: string, started: number, path: string | undefined, steered: boolean, timeout?: number) {
+  const output = launchText('bash', id, path, steered, timeout);
   return {
     content: [{ type: 'text' as const, text: output }],
     details: { ...launchDetails(id), fullOutputPath: path },
@@ -109,126 +112,80 @@ function bashReceipt(id: string, started: number, path: string | undefined, stee
   };
 }
 
-export async function startBash(jobs: ForegroundJobs,
-  { execute, maxBytes, ...call }: BashLaunch & { execute: BashStream; maxBytes: number }) {
-  type Capture = Awaited<ReturnType<typeof captureBash>>;
-  let capture: Capture | undefined;
-  const logs = new JobLog('bash', liveOutput(call));
-  const result = await jobs.run<Capture['result'] | ReturnType<typeof bashReceipt>>({
-    ...call, policy: 'window', capture: logs,
-    async execute(jobSignal, log) {
-      capture = await captureBash(log!, execute, jobSignal, maxBytes);
-      return capture.result;
-    },
-    receipt: (id, started, path) => bashReceipt(id, started, path, false),
-    result(value) {
-      const { details } = value;
-      if ('jobId' in details || !capture) throw new Error('A receipt cannot settle a job');
-      return { truncated: details.truncation.truncated, text: value.content[0].text, label: capture.label, output: capture.body };
-    },
-    failure: message => ({ text: message }),
-  });
-  // Inline results bypass the delivery envelope. Verify the closed file
-  // immediately before returning any of its three public references.
-  if (capture && result === capture.result) {
-    const path = logs.publishedPath();
-    if (!path) {
-      delete capture.result.details.fullOutputPath;
-      if (capture.result.structuredContent) delete capture.result.structuredContent.full_output_path;
-    }
-    if (capture.result.details.truncation.truncated) {
-      const location = path ? `Full output: ${path}` : 'Could not save the full output.';
-      result.content[0].text = `${capture.label}\n\n${truncatedMarker}${capture.body}\n${location}`;
-    }
-  }
-  return result;
+// The plugin has already selected the visible output. Review it without
+// a log link, then render its original range with the verified job path.
+function bashOutput(format: BashFormat, output: string, tail: Tail | undefined, exitCode: unknown, error?: string) {
+  const text = format.bashResultText(output, exitCode, error);
+  if (!tail?.truncated) return { text };
+  return { text, truncated: true, withLocation: (location: string) =>
+    format.bashResultText(output + format.previewFooter(tail, location), exitCode, error) };
 }
 
-export function runBash(jobs: ForegroundJobs, { execute, update, ...call }: BashWait) {
+export async function runBash(jobs: ForegroundJobs,
+  { execute, update, background = false, timeout, ...call }: BashWait): Promise<AgentToolResult<BashDetails | undefined>> {
   // Pi throws on timeout. Its last progress snapshot still has the raw
   // output and the truncation flag, including a line-limited short tail.
   let last: Result | undefined;
   const capture = new SteerLog(DEFAULT_MAX_BYTES, liveOutput(call));
-  return jobs.run<AgentToolResult<BashDetails | undefined>>({
-    ...call, capture,
-    execute(jobSignal) {
+  const result = await jobs.run<Result | ReturnType<typeof bashReceipt>>({
+    ...call, capture, policy: background ? 'window' : 'steer',
+    execute(jobSignal, closeWindow) {
       return execute(jobSignal, value => {
         last = value;
-        update?.(value);
-      }, capture);
+        if (!background) update?.(value);
+      }, capture, background ? closeWindow : undefined);
+    },
+    partial() {
+      const block = last?.content[0];
+      return block?.type === 'text' ? block.text : undefined;
     },
     receipt(id, started, path) {
       update = undefined;
-      return bashReceipt(id, started, path, true);
+      return bashReceipt(id, started, path, !background, background ? timeout : undefined);
     },
     result(result, { exitCode }) {
       // Review the structured tail, not a rendered location notice. A
       // command can print the same text, and the public job path can change.
+      if (result.details && 'jobId' in result.details) throw new Error('A receipt cannot settle a job');
       const output = commandOutput(result.structuredContent);
-      const truncated = result.details?.truncation?.truncated;
-      const reviewText = truncated && output !== undefined
-        ? output + (exitCode ? `\n\nCommand exited with code ${exitCode}` : '') : undefined;
-      const text = reviewText ?? result.content.map(block => block.type === 'text' ? block.text : '').join('\n');
-      return { text, output, truncated, reviewText };
+      if (output === undefined) {
+        return { text: result.content.map(block => block.type === 'text' ? block.text : '').join('\n') };
+      }
+      return bashOutput(call.format, output, result.details?.truncation, exitCode);
     },
     failure(message) {
       const block = last?.content[0];
-      const output = block?.type === 'text' ? block.text : undefined;
-      const truncated = last?.details?.truncation?.truncated;
-      const timeout = truncated && bashTimeoutStatus(message);
-      const reviewText = timeout && output !== undefined ? output + '\n\n' + timeout : undefined;
-      return { text: `failed: ${reviewText ?? message}`, output, truncated, reviewText };
+      const timeout = bashTimeoutStatus(message);
+      const tail = last?.details?.truncation;
+      // A custom operation's exception, unlike command output, has no
+      // producer limit. Match the plugin without displacing captured output.
+      if (!timeout && Buffer.byteLength(message) > call.format.BASH_MAX_BYTES) {
+        const output = block?.type === 'text' ? block.text : '';
+        const error = '[Job details truncated]';
+        if (tail?.truncated) return bashOutput(call.format, output, tail, undefined, error);
+        return { text: call.format.bashResultText(output, undefined, error), truncated: true,
+          withLocation: (location: string) => call.format.bashResultText(output, undefined, location + '\n' + error) };
+      }
+      const output = timeout && tail?.truncated && block?.type === 'text' ? block.text
+        : timeout && message !== timeout ? message.slice(0, -timeout.length - 2) : '';
+      return bashOutput(call.format, output, tail, undefined, timeout ?? message);
     },
   });
-}
-
-async function captureBash(log: Awaited<ReturnType<JobLog['open']>>, run: BashStream, signal: AbortSignal, maxBytes: number) {
-  const { file } = log;
-  const started = performance.now();
-  const stream = file.createWriteStream({ autoClose: false });
-  const writer = new AbortController();
-  const flushed = finished(stream).catch(error => writer.abort(error));
-  let exitCode: number | undefined;
-  let status: 'completed' | 'failed' | 'timed_out' = 'failed';
-  let label: string;
-  try {
-    try {
-      const result = await run(AbortSignal.any([signal, writer.signal]), function (this: unknown, data) {
-        writeChunk(stream, data, this);
-      });
-      const facts = executionFacts('bash', result, !!result.isError);
-      exitCode = facts.exitCode ?? undefined;
-      if (exitCode !== undefined) status = facts.status;
-      label = status + (exitCode === undefined ? '' : ` (exit code ${exitCode})`);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      status = bashFailure(message);
-      label = 'failed: ' + message;
+  // An inline spill can be replaced while the executor releases its handles.
+  // Do not send a link to a file that no longer belongs to this invocation.
+  if (background && result.details?.fullOutputPath && !('jobId' in result.details) &&
+      result.details.truncation && !capture.publishedPath()) {
+    const { truncation } = result.details;
+    const location = 'Could not save the full output.';
+    const preview = truncation.content + call.format.previewFooter(truncation, location);
+    const structured = result.structuredContent;
+    if (structured && typeof structured === 'object' && 'exit_code' in structured) {
+      const { full_output_path: _, ...fields } = structured as typeof structured & { full_output_path?: string };
+      result.structuredContent = { ...fields, full_output_error: location };
+      result.content = [{ type: 'text', text: call.format.bashResultText(preview, fields.exit_code) }];
     }
-    stream.end();
-    await flushed;
-    writer.signal.throwIfAborted();
-    const { size } = await file.stat();
-    const length = Math.min(size, maxBytes + 4);
-    const { buffer, bytesRead } = await file.read(Buffer.alloc(length), 0, length, size - length);
-    const tail = truncateTail(buffer.toString('utf8', 0, bytesRead), { maxBytes });
-    const output = stripVTControlCharacters(tail.content).replace(/[\x00-\x08\x0b-\x1f]/g, '');
-    const truncated = tail.truncated || size > length;
-    // Keep transport metadata separate so XML escaping can truncate only
-    // the body. Both parts still go through the result filter together.
-    const body = output || '(no output)';
-    const path = log.currentPath();
-    const result = {
-      content: [{ type: 'text' as const, text: label + '\n\n' + body }],
-      details: { ...(path && { fullOutputPath: path }), exitCode: exitCode ?? null, bashStatus: status, truncation: { truncated } },
-      isError: status !== 'completed',
-      structuredContent: exitCode === undefined ? undefined : {
-        output, truncated, ...(path && { full_output_path: path }), exit_code: exitCode,
-        wall_time_seconds: (performance.now() - started) / 1000,
-      },
-    };
-    return { result, label, body };
-  } finally {
-    stream.destroy();
+    delete result.details.fullOutputPath;
+    result.details.fullOutputError = location;
   }
+  return result;
 }

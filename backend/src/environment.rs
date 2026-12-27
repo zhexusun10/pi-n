@@ -11,6 +11,7 @@ pub use crate::environment_contract::{
 };
 use serde::Serialize;
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fs,
     io::Write,
@@ -24,8 +25,9 @@ mod forks;
 #[path = "environment_snapshots.rs"]
 mod snapshots;
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(rename = "EnvironmentCapabilities")]
 pub struct Capabilities {
     pub platform: &'static str,
     pub arch: &'static str,
@@ -229,11 +231,6 @@ impl LaunchConfig {
         if let Some(binding) = &self.environment {
             binding.validate()?;
         }
-        if !self.managed_scopes.is_empty() {
-            return Err(
-                "Unsupported single-root managed scopes; use root-qualified ownership".into(),
-            );
-        }
         if let Some(scopes) = &self.owned_scopes {
             for scope in scopes {
                 if !matches!(scope.root.as_str(), "workspace" | "state") {
@@ -276,12 +273,12 @@ impl LaunchConfig {
     pub(crate) fn same_business_launch(&self, other: &Self) -> bool {
         let mut left = self.clone();
         let mut right = other.clone();
-        for launch in [&mut left, &mut right] {
-            if let Some(binding) = &mut launch.environment {
-                binding.runtime_evidence = None;
-            }
-        }
-        left == right
+        let bindings_match = match (left.environment.take(), right.environment.take()) {
+            (Some(a), Some(b)) => a.same_interpreter(&b),
+            (None, None) => true,
+            _ => false,
+        };
+        bindings_match && left == right
     }
 
     pub(crate) fn state_bound(&self) -> bool {
@@ -322,7 +319,6 @@ impl LaunchConfig {
             inherit: self.inherit.clone(),
             inherit_ambient: self.inherit_ambient,
             hook: self.hook.as_ref().map(|v| expand(v)),
-            managed_scopes: self.managed_scopes.clone(),
             owned_scopes: self.owned_scopes.clone(),
             ambient_hints: self.ambient_hints.clone(),
             environment: self.environment.clone(),
@@ -482,6 +478,30 @@ pub(crate) struct Environments {
     config: EnvironmentConfig,
 }
 
+/// Discovery can change the launch and its owned scopes in a live slot.
+/// The new launch is not a CompositeResult until its own bytes are captured.
+/// Keep the original pair intact for validation and ancestry.
+#[derive(Debug)]
+pub(crate) struct LiveEnvironment<'a> {
+    recorded: &'a CompositeResult,
+    launch_ref: Cow<'a, str>,
+}
+
+impl LiveEnvironment<'_> {
+    pub(crate) fn launch_ref(&self) -> &str {
+        &self.launch_ref
+    }
+}
+
+impl<'a> From<&'a CompositeResult> for LiveEnvironment<'a> {
+    fn from(recorded: &'a CompositeResult) -> Self {
+        Self {
+            recorded,
+            launch_ref: Cow::Borrowed(&recorded.launch_ref),
+        }
+    }
+}
+
 fn persist(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if path.exists() {
         if fs::read(path).map_err(|e| e.to_string())? == bytes {
@@ -570,12 +590,7 @@ impl Environments {
     /// project `.venv`) or the external process-state root (provisioned envs).
     fn environment_root(&self, path: &Path, launch: &LaunchConfig) -> Result<PathBuf, String> {
         let (workspace, state) = self.discovery_roots(path)?;
-        let roots = match state.as_deref() {
-            Some(state) => vec![("workspace", workspace.as_path()), ("state", state)],
-            None => vec![("workspace", workspace.as_path())],
-        };
-        let label = crate::environment_discovery::binding_root_label(launch, &roots);
-        if label == "state" {
+        if self.scope_root(launch) == "state" {
             state.ok_or("Native environment state root is unavailable".into())
         } else {
             Ok(workspace)
@@ -589,10 +604,11 @@ impl Environments {
     pub(crate) fn verify_view(
         &self,
         path: &Path,
-        launch: &str,
-        version: &str,
+        result: &CompositeResult,
     ) -> Result<(), String> {
-        if let Some(layouts) = self.snapshot_layouts(launch, version)? {
+        let launch = &result.launch_ref;
+        let version = &result.environment_ref;
+        if let Some(layouts) = self.snapshot_layouts(result)? {
             self.files
                 .verify_roots(&self.snapshot_targets(path, &layouts)?, version)
         } else {
@@ -671,7 +687,8 @@ impl Environments {
             return Err("Unsupported native launch record format".into());
         }
         let launch: LaunchConfig =
-            serde_json::from_value(record["launch"].clone()).map_err(|e| e.to_string())?;
+            serde_json::from_value(record["launch"].clone())
+                .map_err(|e| format!("Unsupported native launch record {id}: {e}"))?;
         if launch.owned_scopes.is_none() {
             return Err("Native launch lacks root-qualified ownership".into());
         }
@@ -729,7 +746,7 @@ impl Environments {
             arch: std::env::consts::ARCH.into(),
             baseline: digest(&bytes)?,
             policy: policy_digest,
-            contract: "native-workspace-v4".into(),
+            contract: "native-workspace-v1".into(),
         };
         if let Some(key) = cache_key {
             if let Ok(mut cache) = automatic_baseline_cache().lock() {
@@ -830,7 +847,6 @@ impl Environments {
             code_ref: String::new(),
             environment_ref,
             launch_ref,
-            resource_refs: vec![],
             layout: None,
             generation: "baseline".into(),
             selected_from: vec!["baseline".into()],
@@ -843,7 +859,7 @@ impl Environments {
     pub(crate) fn validate_result_metadata(&self, result: &CompositeResult) -> Result<(), String> {
         if result.domain.platform != platform()
             || result.domain.arch != std::env::consts::ARCH
-            || result.domain.contract != "native-workspace-v4"
+            || result.domain.contract != "native-workspace-v1"
             || result.domain.policy
                 != digest(&serde_json::to_vec(&self.config).map_err(|e| e.to_string())?)?
         {
@@ -851,8 +867,7 @@ impl Environments {
         }
         self.scoped_files(&result.launch_ref)?
             .validate_manifest(&result.environment_ref)?;
-        self.snapshot_layouts(&result.launch_ref, &result.environment_ref)?;
-        self.load_launch(&result.launch_ref)?;
+        self.snapshot_layouts(result)?;
         Ok(())
     }
 
@@ -862,8 +877,7 @@ impl Environments {
         }
         self.scoped_files(&result.launch_ref)?
             .validate(std::slice::from_ref(&result.environment_ref))?;
-        self.snapshot_layouts(&result.launch_ref, &result.environment_ref)?;
-        self.load_launch(&result.launch_ref)?;
+        self.snapshot_layouts(result)?;
         Ok(())
     }
 
@@ -1028,20 +1042,22 @@ impl Environments {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare(
+    pub(crate) fn prepare<'a>(
         &self,
         path: &Path,
-        selected: &CompositeResult,
+        live: impl Into<LiveEnvironment<'a>>,
         generation: &str,
         head: &str,
-        resources: Vec<String>,
         preserve_failed: bool,
         history_edit: bool,
     ) -> Result<CompositeResult, PreparationError> {
+        let live = live.into();
+        let selected = live.recorded;
         self.validate_result_metadata(selected)?;
-        let root_layouts =
-            self.snapshot_layouts(&selected.launch_ref, &selected.environment_ref)?;
+        if !preserve_failed && live.launch_ref != selected.launch_ref {
+            return Err("A discovered launch cannot restore a recorded environment".into());
+        }
+        let root_layouts = self.snapshot_layouts(selected)?;
         let project_exclusions = if root_layouts.is_some() {
             self.exclusions_at(path, &selected.launch_ref)?
         } else {
@@ -1055,7 +1071,7 @@ impl Environments {
         }
         self.config.check_tracked(path)?;
         let layout = workspace::normalize_workspace_display_path(path);
-        if self.requires_fixed_layout(&selected.launch_ref)?
+        if self.requires_fixed_layout(&live.launch_ref)?
             && selected.layout.as_ref().is_some_and(|original| {
                 !crate::path_identity::same_path(Path::new(original), Path::new(&layout))
             })
@@ -1092,11 +1108,11 @@ impl Environments {
         if !preserve_failed && !unbound_best_effort && (history_edit || !same_view) {
             self.preflight_prepared_runtime_evidence(path, selected)?;
         }
-        let state = self.environment_root_for(path, &selected.launch_ref)?;
+        let state = self.environment_root_for(path, &live.launch_ref)?;
         let mut retained_home = None;
         let mut view_verified_exact = false;
         if !unbound_best_effort && same_view && !history_edit && !preserve_failed {
-            self.verify_view(path, &selected.launch_ref, &selected.environment_ref)?;
+            self.verify_view(path, selected)?;
             view_verified_exact = true;
         } else if will_materialize {
             // Operation intent and recorded byte/launch coverage govern this
@@ -1109,7 +1125,7 @@ impl Environments {
                 scoped.validate(std::slice::from_ref(&selected.environment_ref))?;
             } else {
                 // Materialization validates every root's bytes and destinations
-                // before applying any root. Legacy records keep their own format.
+                // before applying any root.
                 if let Some(layouts) = &root_layouts {
                     self.files.materialize_roots(
                         &self.snapshot_targets(path, layouts)?,
@@ -1130,7 +1146,7 @@ impl Environments {
         }
         if will_initialize {
             view_verified_exact = false;
-            let launch = self.load_launch(&selected.launch_ref)?.expanded(path);
+            let launch = self.load_launch(&live.launch_ref)?.expanded(path);
             let expand = |v: &str| {
                 v.replace(
                     "{workspace}",
@@ -1165,9 +1181,9 @@ impl Environments {
         self.finalize_input(
             path,
             retained_home.as_ref().unwrap_or(selected),
+            &live.launch_ref,
             generation,
             head,
-            resources,
             view_verified_exact,
         )
         .map_err(Into::into)
@@ -1181,12 +1197,12 @@ impl Environments {
         &self,
         path: &Path,
         selected: &CompositeResult,
+        live_launch: &str,
         generation: &str,
         head: &str,
-        resources: Vec<String>,
         view_verified_exact: bool,
     ) -> Result<CompositeResult, String> {
-        let launch = self.configured_launch(path, &selected.launch_ref)?;
+        let launch = self.configured_launch(path, live_launch)?;
         if self.config.discovery {
             self.validate_launch(path, &launch)?;
         }
@@ -1205,7 +1221,10 @@ impl Environments {
         // When the view was just verified or freshly materialized from
         // `selected.environment_ref` and the launch configuration did not
         // change, skip a redundant full-tree re-hash and reuse the ref.
-        let environment_ref = if view_verified_exact && launch_ref == selected.launch_ref {
+        let environment_ref = if view_verified_exact
+            && selected.layout.is_some()
+            && launch_ref == selected.launch_ref
+        {
             selected.environment_ref.clone()
         } else {
             self.capture_scoped(path, &selected.environment_ref, &launch_ref)?
@@ -1215,7 +1234,6 @@ impl Environments {
             code_ref: head.into(),
             environment_ref,
             launch_ref,
-            resource_refs: resources,
             layout: Some(workspace::normalize_workspace_display_path(path)),
             generation: generation.into(),
             selected_from: selected.selected_from.clone(),
@@ -1249,9 +1267,7 @@ impl Environments {
             if self.scope_root(&before) != self.scope_root(&target) {
                 return Err("Historical rollback changes the environment ownership root; refusing unsafe partial scope restoration".into());
             }
-            // L records ownership in both W and S, but the historical Files
-            // format captures only the active root. Never treat exclusion or
-            // ownership evidence as restorable bytes from the other root.
+            // A single-root policy cannot restore bytes from the other root.
             for launch in [&before, &target] {
                 let captured_root = self.scope_root(launch);
                 if self.config.launch.state_bound() && captured_root != "state" {
@@ -1374,47 +1390,17 @@ impl Environments {
     fn exclusions_impl(&self, root: Option<&Path>, reference: &str) -> Result<Vec<String>, String> {
         if self.config.launch.state_bound() {
             let launch = self.load_launch(reference)?;
-            if let Some(scopes) = &launch.owned_scopes {
-                let mut paths: Vec<_> = scopes
-                    .iter()
-                    .filter(|scope| scope.root == "workspace")
-                    .map(|scope| scope.path.clone())
-                    .collect();
-                if let Some(binding) = &launch.environment {
-                    if binding.root.as_deref() == Some("workspace") {
-                        paths.push(binding.prefix.clone());
-                    }
-                }
-                return Ok(Self::dedup_scopes(root, paths));
-            }
-            // A genuine project environment stays in the visible workspace, so
-            // its project-relative scopes must remain excluded from Git. An
-            // environment provisioned under {state} is not project-relative.
-            let project = launch
-                .environment
-                .as_ref()
-                .and_then(|binding| binding.root.as_deref())
-                .is_some_and(|root| root == "workspace");
-            if !project {
-                return Ok(Vec::new());
-            }
-            let mut paths = self.config.scopes.clone();
-            if let Some(binding) = &launch.environment {
-                let covered = paths.iter().any(|scope| {
-                    root.map_or_else(
-                        || workspace::scope_contains(Path::new(&binding.prefix), Path::new(scope)),
-                        |root| {
-                            workspace::scope_contains_at(
-                                root,
-                                Path::new(&binding.prefix),
-                                Path::new(scope),
-                            )
-                        },
-                    )
-                });
-                if !covered {
-                    paths.push(binding.prefix.clone());
-                }
+            // Only workspace-owned scopes are project exclusions. Never
+            // infer them from HOME or the spelling of a state-owned prefix.
+            let mut paths: Vec<_> = launch
+                .owned_scopes
+                .iter()
+                .flatten()
+                .filter(|scope| scope.root == "workspace")
+                .map(|scope| scope.path.clone())
+                .collect();
+            if let Some(binding) = launch.environment.filter(|b| b.root == "workspace") {
+                paths.push(binding.prefix);
             }
             return Ok(Self::dedup_scopes(root, paths));
         }
@@ -1425,7 +1411,7 @@ impl Environments {
         launch
             .environment
             .as_ref()
-            .and_then(|binding| binding.root.as_deref())
+            .map(|binding| binding.root.as_str())
             .unwrap_or(if self.config.launch.state_bound() {
                 "state"
             } else {
@@ -1434,9 +1420,7 @@ impl Environments {
     }
 
     fn uses_project_scopes(&self, launch: &LaunchConfig) -> bool {
-        self.config.launch.state_bound()
-            && launch.owned_scopes.is_some()
-            && self.scope_root(launch) == "workspace"
+        self.config.launch.state_bound() && self.scope_root(launch) == "workspace"
     }
 
     #[cfg(all(test, feature = "fixture"))]
@@ -1558,14 +1542,14 @@ impl Environments {
         }
     }
 
-    pub(crate) fn discover(
+    pub(crate) fn discover<'a>(
         &self,
         path: &Path,
-        input: &CompositeResult,
+        input: &'a CompositeResult,
         session: &Path,
-    ) -> Result<CompositeResult, String> {
+    ) -> Result<LiveEnvironment<'a>, String> {
         if !self.config.discovery {
-            return Ok(input.clone());
+            return Ok(input.into());
         }
         let (_, state) = self.discovery_roots(path)?;
         let deny = self.verification_deny_reads(path);
@@ -1581,7 +1565,7 @@ impl Environments {
         )?;
         let reference = self.launch(&launch)?;
         let exclusions = self.exclusions_at(path, &reference)?;
-        if self.config.launch.state_bound() && launch.owned_scopes.is_some() {
+        if self.config.launch.state_bound() {
             // Inspect authored project Git, not the force-collected graph index.
             // Ordinary folders have no native index. Never silently hide a
             // tracked file or adopt an escaping link as an environment scope.
@@ -1627,9 +1611,9 @@ impl Environments {
                 .collect();
             policy.check_tracked(path)?;
         }
-        Ok(CompositeResult {
-            launch_ref: reference,
-            ..input.clone()
+        Ok(LiveEnvironment {
+            recorded: input,
+            launch_ref: Cow::Owned(reference),
         })
     }
 
@@ -1638,23 +1622,23 @@ impl Environments {
         self.files.capture_reusing(path, parent)
     }
 
-    pub(crate) fn seal(
+    pub(crate) fn seal<'a>(
         &self,
         path: &Path,
-        input: &CompositeResult,
+        live: impl Into<LiveEnvironment<'a>>,
         head: &str,
-        resources: Vec<String>,
     ) -> Result<CompositeResult, String> {
+        let live = live.into();
+        let input = live.recorded;
         self.config.check_tracked(path)?;
         if self.baseline()? != input.domain {
             return Err("Native baseline changed during execution".into());
         }
-        let launch_ref = self.launch(&self.configured_launch(path, &input.launch_ref)?)?;
+        let launch_ref = self.launch(&self.configured_launch(path, &live.launch_ref)?)?;
         let result = CompositeResult {
             code_ref: head.into(),
             environment_ref: self.capture_scoped(path, &input.environment_ref, &launch_ref)?,
             launch_ref,
-            resource_refs: resources,
             ..input.clone()
         };
         self.record(&input.generation, "after", &result)?;
@@ -1665,7 +1649,7 @@ impl Environments {
         &self,
         repository: &Path,
         path: &Path,
-        input: &CompositeResult,
+        live: &LiveEnvironment<'_>,
     ) -> Result<(), String> {
         if self
             .config
@@ -1681,12 +1665,7 @@ impl Environments {
             .parent()
             .and_then(Path::parent)
             .ok_or("Missing native data root")?;
-        let run = self
-            .directory
-            .file_name()
-            .and_then(|v| v.to_str())
-            .ok_or("Missing native Run ID")?;
-        let session = self.directory.join("proofs").join(&input.generation);
+        let session = self.directory.join("proofs").join(&live.recorded.generation);
         fs::create_dir_all(&session).map_err(|e| e.to_string())?;
         let mut command = native::execution_command(
             crate::engine::PiRole::NodeAgent,
@@ -1705,7 +1684,7 @@ impl Environments {
             .env("PI_N_EXECUTION_KIND", "graph")
             .env("PI_N_WORKSPACE_ROOT", native::host_path(path))
             .env("PI_N_ORIGINAL_ROOT", native::host_path(repository));
-        bind_command(&mut command, data, run, &self.config, input, path, &session)?;
+        bind_live_command(&mut command, self, live, path, &session)?;
         let output = controlled_output(command)?;
         let proof: serde_json::Value = serde_json::from_slice(&output)
             .map_err(|e| format!("Invalid native accelerator computation proof: {e}"))?;
@@ -1768,8 +1747,8 @@ impl Environments {
         let path = real_child_path(&self.directory, &path, true)?
             .ok_or("Missing composite execution evidence")?;
         let result: CompositeResult =
-            serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
+            serde_json::from_slice(&fs::read(&path).map_err(|e| e.to_string())?)
+                .map_err(|e| format!("Unsupported composite result at {}: {e}", path.display()))?;
         if result.generation != execution {
             return Err("Composite result generation mismatch".into());
         }
@@ -1798,7 +1777,7 @@ impl Environments {
         // Native use validates baseline/bytes outside the event actor.
         self.validate_result_metadata(result)?;
         Ok(ResultDescriptor {
-            schema: 2,
+            schema: 1,
             entries: vec![ResultEntry {
                 name: "default".into(),
                 result: result.clone(),
@@ -1819,8 +1798,8 @@ impl Environments {
     }
 }
 
-/// Business values are transient, not part of immutable L. Legacy launches
-/// keep explicit inheritance; automatic launches retain ordinary host variables.
+/// Business values are transient, not part of immutable L. Explicit launches
+/// use an allowlist; automatic launches retain ordinary host variables.
 pub(crate) fn clean_command(
     command: &mut Command,
     launch: &LaunchConfig,
@@ -2306,10 +2285,22 @@ pub(crate) fn bind_command(
     session: &Path,
 ) -> Result<(), String> {
     let store = Environments::new(data, run, config)?;
-    // Called only after the owning worker prepares/validates the selected view.
-    // Rebinding L (also for proofs) must not rescan every environment byte.
+    bind_live_command(command, &store, &input.into(), path, session)
+}
+
+fn bind_live_command(
+    command: &mut Command,
+    store: &Environments,
+    live: &LiveEnvironment<'_>,
+    path: &Path,
+    session: &Path,
+) -> Result<(), String> {
+    let config = &store.config;
+    let input = live.recorded;
+    // Only the original launch can validate its snapshot. A proof can run
+    // against newly discovered scopes before the worker seals them.
     store.validate_result_metadata(input)?;
-    let launch = store.load_launch(&input.launch_ref)?.expanded(path);
+    let launch = store.load_launch(&live.launch_ref)?.expanded(path);
     let state = if config.launch.state_bound() {
         Some(store.state_root(path)?)
     } else {

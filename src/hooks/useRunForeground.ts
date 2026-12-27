@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { createForeground } from "../features/conversation/application/foreground";
 import { createRunNavigation } from "../services/runNavigation";
 import type { RunQueries } from "../services/runQueries";
@@ -10,7 +10,7 @@ export function useRunForeground(snapshots: RunSnapshotStore, read: RunQueries["
   const [loadingRunId, setLoadingRunId] = useState<string | null>(null);
   const [runNavigation] = useState(() => createRunNavigation(snapshots, read, setLoadingRunId));
   const [foreground] = useState(() => createForeground(runNavigation.cancel, setBusy, setError));
-  useEffect(() => foreground.retire, [foreground]);
+  useLayoutEffect(() => foreground.retire, [foreground]);
 
   return { ...foreground, busy, error, setError, loadingRunId, runNavigation };
 }

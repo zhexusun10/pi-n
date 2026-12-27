@@ -1,16 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { ConversationIndex } from "../src/features/conversation/conversationIndex.ts";
+import { useRunReceipts, type RunReceipts } from "../src/features/conversation/useRunReceipts.ts";
 import { createForeground } from "../src/features/conversation/application/foreground.ts";
 import { createRunPublication } from "../src/features/conversation/application/runPublication.ts";
 import { createRunNavigation } from "../src/services/runNavigation.ts";
 import { RunSnapshotStore } from "../src/services/runSnapshotStore.ts";
 import { startSnapshotPolling } from "../src/services/snapshotPolling.ts";
-import { dispatchSnapshotChangedForTest } from "../src/services/runtimeEvents.ts";
+import { dispatchSnapshotChangedForTest, setRuntimeEventsConnectedForTest } from "../src/services/runtimeEvents.ts";
+import { resetApiBaseForTest } from "../src/services/apiBase.ts";
+import { applySnapshotDelta } from "../src/services/snapshotDelta.ts";
 import { RunNotFoundError } from "../src/services/apiErrors.ts";
 import { runQueries } from "../src/services/backend/runs.ts";
-import { defaultConfig, emptySnapshot, type Snapshot } from "../src/types.ts";
+import { captureDecision, sameVisit } from "../src/lib/runCapabilities.ts";
+import { plannerContinuation } from "../src/services/planningRecovery.ts";
+import { failedReviewSnapshot, wireSnapshot, advanceCursor, wireExecution } from "./fixtures/wire-snapshot.ts";
+import { defaultConfig, emptySnapshot, type Snapshot, type WireSnapshot } from "../src/types.ts";
 
-const snapshot = (runId: string, repository = "/here"): Snapshot => ({ ...emptySnapshot, runId, config: { ...defaultConfig, repository } });
+const snapshot = (runId: string, repository = "/here", cursor = 1): WireSnapshot => ({ ...wireSnapshot(runId, cursor), config: { ...defaultConfig, repository } });
+function output(runId: string, outputBytes: number) {
+  const base = snapshot(runId);
+  return { ...base, phase: "running" as const, activityFacts: { ...base.activityFacts, executionRunning: true },
+    executions: [{ ...wireExecution("task"), status: "running", completedAt: null, outputBytes }] };
+}
 const project = { id: "other", path: "/other", name: "Other", lastOpened: 0, branch: "", clean: false };
 
 function fixture() {
@@ -24,11 +38,31 @@ function fixture() {
   return { store, reads, navigation, loading };
 }
 
+test("returning to the same failed review cannot revive Continue or replace its refusal with a late grant", async () => {
+  const eligible = failedReviewSnapshot(), blocked = failedReviewSnapshot(true);
+  const foreground = createForeground(() => {}, () => {}, assert.fail);
+  const generation = foreground.foregroundGeneration;
+  const store = new RunSnapshotStore(eligible);
+  const click = captureDecision(store.getView(), generation.current);
+  assert.ok(click && plannerContinuation(store.getView()));
+  const repository = eligible.config!.repository;
+  const navigation = createRunNavigation(store, async id => id === eligible.runId ? blocked : snapshot(id, repository), () => {});
+  for (const id of ["other", eligible.runId]) {
+    foreground.retire();
+    await navigation.open(id, { repository, onSelect: view => assert.equal(view.runId, id), onError: assert.fail });
+  }
+  assert.equal(store.commit(eligible), false);
+  assert.equal(store.getView().runId, eligible.runId);
+  assert.equal(sameVisit(click, store.getView(), generation.current), false);
+  assert.equal(plannerContinuation(store.getView()), undefined);
+  assert.deepEqual(store.getView().turnOutcome, eligible.turnOutcome);
+});
+
 test("a versioned navigation skips the duplicate full poll and drafts keep only the durable cursor", async context => {
   const previous = globalThis.document;
   Object.defineProperty(globalThis, "document", { configurable: true, value: Object.assign(new EventTarget(), { hidden: false }) });
   context.mock.timers.enable({ apis: ["setTimeout"] });
-  const opened = { ...snapshot("chosen"), phase: "completed" };
+  const opened = { ...snapshot("chosen"), phase: "completed" as const };
   const store = new RunSnapshotStore(emptySnapshot);
   store.seedSummaries([{ runId: "chosen", title: "Saved", phase: "completed", lastSequence: 1, repository: "/here" }], store.capture());
   const scheduler = startSnapshotPolling(store);
@@ -80,6 +114,40 @@ test("a versioned navigation skips the duplicate full poll and drafts keep only 
   }
 });
 
+test("a replacement connection releases a held sidebar reconciliation without trusting its late result", async t => {
+  const original = globalThis.document;
+  Object.defineProperty(globalThis, "document", { configurable: true, value: Object.assign(new EventTarget(), { hidden: false }) });
+  const store = new RunSnapshotStore(snapshot("front"));
+  store.seedSummaries([{ runId: "idle", title: "saved", repository: "/here", phase: "completed", lastSequence: 5 }], store.capture());
+  const old = Promise.withResolvers<number[]>();
+  const signals: AbortSignal[] = [];
+  t.mock.method(runQueries, "conversationRevisions", async (ids: string[], signal: AbortSignal) => {
+    assert.deepEqual(ids, ["idle"]);
+    signals.push(signal);
+    return signals.length === 1 ? old.promise : [5];
+  });
+  const scheduler = startSnapshotPolling(store);
+  try {
+    scheduler.update({ viewedRunId: "front", runIds: ["idle", "front"], viewedPhase: "draft",
+      viewedHasActiveExecutions: false, heldRunId: "", workingRunIds: [], hiddenNotifications: false });
+    setRuntimeEventsConnectedForTest(true);
+    assert.equal(signals.length, 1);
+    resetApiBaseForTest();
+    assert.ok(signals[0].aborted);
+    setRuntimeEventsConnectedForTest(true, true);
+    assert.equal(signals.length, 2);
+    old.resolve([6]);
+    await old.promise;
+    await Promise.resolve();
+    assert.equal(store.status("idle").pending, null);
+  } finally {
+    scheduler.stop();
+    setRuntimeEventsConnectedForTest(false);
+    if (original) Object.defineProperty(globalThis, "document", { configurable: true, value: original });
+    else Reflect.deleteProperty(globalThis, "document");
+  }
+});
+
 test("a delayed versioned navigation cannot rewind an activity-only poll", () => {
   const store = new RunSnapshotStore(emptySnapshot);
   const runId = "chosen";
@@ -98,12 +166,11 @@ test("a delayed versioned navigation cannot rewind an activity-only poll", () =>
 test("an overlapping poll and navigation with different cursors at the same sequence need a conditional refresh", () => {
   const store = new RunSnapshotStore(emptySnapshot);
   const runId = "chosen";
-  const state = { ...snapshot(runId), phase: "running" as const, events: [{ sequence: 1, type: "started", timestamp: 1 }] };
   const poll = store.beginPoll(runId)!;
   const since = store.capture();
   // Transcript output changes the version without appending a browser event.
   const read = (version: string, outputBytes: number) => ({ version, activity: [],
-    snapshot: { ...state, executions: [{ id: "task", status: "running", outputBytes } as Snapshot["executions"][number]] } });
+    snapshot: { ...output(runId, outputBytes), events: [{ sequence: 1, type: "started", timestamp: 1 }] } });
   store.finishPoll(poll, read("first", 10));
   const opened = read("second", 20);
   store.selectRead(opened, since, () => true);
@@ -120,8 +187,7 @@ test("navigation finishing first cannot discard a concurrent output poll without
   const runId = "streaming";
   const store = new RunSnapshotStore(emptySnapshot);
   const read = (version: string, outputBytes: number) => ({ version, activity: [],
-    snapshot: { ...snapshot(runId), phase: "running" as const,
-      executions: [{ id: "task", status: "running", outputBytes } as Snapshot["executions"][number]] } });
+    snapshot: output(runId, outputBytes) });
   store.finishPoll(store.beginPoll(runId)!, read("first", 10));
   const since = store.capture();
   // The watchdog read can observe more bytes than the navigation it overlaps.
@@ -208,7 +274,7 @@ test("an evicted newer projection triggers a single fresh navigation read", asyn
   for (const catchesUp of [true, false]) {
     const { navigation, reads, store, loading } = fixture();
     const stale = snapshot("chosen");
-    const fresh: Snapshot = { ...stale, events: [{ type: "status", sequence: 1, timestamp: 1 }] };
+    const fresh: Snapshot = { ...stale, ...advanceCursor("chosen", 2), events: [{ type: "status", sequence: 1, timestamp: 1 }] };
     let error: string | undefined;
     const open = navigation.open("chosen", { repository: "/here", onSelect: () => {}, onError: message => { error = message; } });
     const first = reads.get("chosen")!;
@@ -296,7 +362,7 @@ test("Run receipts separate acceptance, publication and view ownership", () => {
   const owner = { runId: "initial", generation };
   const graph = { nodes: [{ id: "preview", task: "preview" }], edges: [] };
   store.updateView({ ...snapshot("initial"), graph });
-  const fresh = { ...snapshot("initial"), events: [{ sequence: 2, timestamp: 1, type: "status" }] };
+  const fresh = { ...snapshot("initial", "/here", 2), events: [{ sequence: 2, timestamp: 1, type: "status" }] };
   const receipt = publish(fresh, owner, { mode: "composer" });
   assert.ok(receipt.published);
   assert.deepEqual(receipt.current()?.graph, graph, "a composer write preserves a Planner preview");
@@ -308,7 +374,9 @@ test("Run receipts separate acceptance, publication and view ownership", () => {
   assert.equal(store.latest("other"), undefined);
 
   preview = false;
-  assert.ok(publish(fresh, owner, { mode: "metadata" }).published);
+  assert.equal(receipt.current()?.capabilities, undefined, "holding a graph never lends it the receipt's authority");
+  assert.equal(store.commit(receipt.current()!), false);
+  assert.ok(publish(fresh, owner, { mode: "metadata", since: store.capture() }).published);
   assert.deepEqual(store.getView().graph, fresh.graph);
   assert.equal(publish(snapshot("foreign", "/other"), owner, { mode: "create" }).current(), undefined);
   foreground.retire();
@@ -321,6 +389,238 @@ test("Run receipts separate acceptance, publication and view ownership", () => {
   }).current(), undefined);
   assert.deepEqual(indexed, ["initial", "foreign", "old"]);
   assert.equal(store.getView().runId, "initial");
+});
+
+test("hidden-only deltas advance the same gate as full reads and receipts, not a sidebar or preview", () => {
+  const id = "hidden";
+  const store = new RunSnapshotStore(emptySnapshot);
+  const first = snapshot(id, "/here", 7);
+  const opening = store.beginPoll(id)!;
+  store.seedSummaries([{ runId: id, repository: "/here", title: "summary", lastSequence: 9, phase: "completed" }], store.capture());
+  assert.equal(store.latest(id), undefined);
+  assert.ok(store.current(opening), "a read-only summary cannot retire the first projection");
+  assert.ok(store.selectRead({ snapshot: first, version: "z", activity: [] }, store.capture(), () => true));
+  const ticket = store.beginPoll(id)!;
+  const delta = { baseVersion: "z", version: "a", afterSequence: 0, set: advanceCursor(id, 10), removed: [], events: [] };
+  const next = applySnapshotDelta(ticket.base!.snapshot, "z", "a", delta);
+  store.finishPoll(ticket, { version: "a", activity: [], delta, snapshot: next });
+  const accepted = store.latest(id)!;
+  assert.equal(accepted.events, first.events);
+  assert.equal(store.knownSequence(id), 10);
+  const since = store.capture();
+  assert.equal(store.commit(first, { since }), false);
+  assert.equal(store.commit({ ...next, phase: "running" }, { since }), false);
+  assert.equal(store.commit({ ...next, capabilities: { ...next.capabilities, version: 11 } }), false);
+  store.updateView(view => ({ ...view, paused: true }));
+  const preview = store.getView();
+  assert.equal(preview.eventCursor, undefined);
+  assert.equal(store.commit(preview), false);
+  assert.equal(store.selectRead(preview, since, () => true), null);
+  assert.equal(store.getView(), preview);
+  assert.equal(store.latest(id), accepted);
+  assert.equal(store.beginPoll(id)?.base?.version, "a");
+  store.releaseDraft(id);
+  assert.deepEqual(store.getView(), accepted);
+});
+
+test("detached Planner results without a dispatch fence are hints, not authority", () => {
+  const { store } = fixture();
+  const id = "initial";
+  const before = store.getView();
+  const ticket = store.beginPoll(id)!;
+  assert.equal(store.commit(snapshot(id, "/here", 5), { view: "background" }), false);
+  assert.equal(store.current(ticket), true);
+  assert.equal(store.latest(id), before);
+  assert.ok(store.status(id).pending);
+  store.finishPoll(ticket, { snapshot: snapshot(id, "/here", 2), version: "read", activity: [] });
+  assert.ok(store.status(id).pending);
+  assert.equal(store.latest(id)?.eventCursor, 2);
+  const since = store.capture();
+  store.remove(id);
+  assert.equal(store.commit(snapshot(id, "/here", 6), { view: "background", since }), false);
+  assert.equal(store.latest(id), undefined);
+});
+
+test("an unchanged response for another opaque version cannot acknowledge a newer activity hint", () => {
+  const id = "stream";
+  const store = new RunSnapshotStore(emptySnapshot);
+  store.finishPoll(store.beginPoll(id)!, { snapshot: output(id, 20), version: "new", activity: [] });
+  store.push(id, "");
+  const pending = store.beginPoll(id)!;
+  store.finishPoll(pending, { snapshot: null, version: "other", activity: [{ kind: "bash_wait", nodes: ["task"] }] });
+  assert.equal(store.status(id).pending, pending.pending);
+  assert.equal(store.status(id).version, "new");
+  assert.equal(store.status(id).activity.length, 0);
+  assert.equal(store.latest(id)?.executions[0].outputBytes, 20);
+});
+
+test("a retired connection cannot navigate, acknowledge a push or publish even a higher receipt", async () => {
+  const { store, reads, navigation } = fixture();
+  const id = "initial";
+  const generation = { current: 1 };
+  const publish = createRunPublication({ snapshots: store, repository: "/here", recordRunToWorkspace: () => assert.fail() },
+    generation, () => false, navigation);
+  store.finishPoll(store.beginPoll(id)!, { snapshot: snapshot(id), version: "reused", activity: [] });
+  const since = store.capture();
+  const ticket = store.beginPoll(id)!;
+  const open = navigation.open("elsewhere", { repository: "/here", onSelect: () => assert.fail(), onError: () => assert.fail() });
+  resetApiBaseForTest();
+  reads.get("elsewhere")!.resolve(snapshot("elsewhere"));
+  await open;
+  assert.equal(store.getView().runId, id);
+  assert.equal(store.latest("elsewhere"), undefined);
+  store.push(id, "reused");
+  store.finishPoll(ticket, { snapshot: snapshot(id, "/here", 8), version: "late", activity: [] });
+  const receipt = publish(snapshot(id, "/here", 9), { runId: id, generation: 1 }, { since });
+  assert.equal(receipt.status, "accepted");
+  assert.equal(receipt.published, false);
+  assert.equal(receipt.current(), undefined);
+  assert.equal(store.latest(id)?.eventCursor, 1);
+  const fresh = store.beginPoll(id, store.status(id).retryAt)!;
+  assert.equal(fresh.version, null, "the identical port/version does not identify a delta base");
+  assert.ok(fresh.pending);
+  store.finishPoll(fresh, { snapshot: snapshot(id, "/here", 2), version: "reused", activity: [] });
+  assert.equal(store.getView().eventCursor, 2);
+});
+
+test("only an applied intervention in the same visit may resume once, never a stale or missing receipt", async () => {
+  const { navigation, store } = fixture();
+  const foreground = createForeground(navigation.cancel, () => {}, () => {});
+  const index = new ConversationIndex(store);
+  index.recordRunToWorkspace = () => {};
+  const sent: unknown[] = [];
+  const errors: unknown[] = [];
+  const result = Promise.withResolvers<Snapshot>();
+  let actions!: RunReceipts;
+  function Harness() {
+    actions = useRunReceipts({ snapshots: store, index, config: { ...defaultConfig, repository: "/here" } },
+      { ...foreground, runNavigation: navigation, error: "", setError: message => errors.push(message) },
+      { control: async (action, fields) => { sent.push([action, fields]); return result.promise; } }, () => false);
+    return null;
+  }
+  renderToStaticMarkup(createElement(Harness));
+  const owner = { runId: "initial", generation: foreground.foregroundGeneration.current };
+  const pause = (cursor: number) => {
+    const view = snapshot(owner.runId, "/here", cursor);
+    return { ...view, phase: "paused" as const, paused: true, capabilities: { ...view.capabilities, resume: { allowed: true } } };
+  };
+  const resume = (receipt: Snapshot) => actions.resumeAcceptedConversation(receipt, owner.generation,
+    { runId: owner.runId, recoverySequence: 1 }, true);
+  const first = pause(2);
+  assert.ok(actions.publishRunReceipt(first, owner).published);
+  const latest = pause(3);
+  store.finishPoll(store.beginPoll(owner.runId)!, { snapshot: latest, activity: [], version: "new" });
+  await resume(first);
+  const late = pause(3);
+  const superseded = actions.publishRunReceipt(late, owner);
+  assert.equal(superseded.published, false);
+  assert.equal(superseded.current()?.eventCursor, 3);
+  await resume(late);
+  await resume(latest);
+  assert.deepEqual(sent, []);
+  // A background receipt can invalidate a still-visible click. It cannot
+  // turn that old editor into the owner of a newer pause.
+  const visible = pause(4);
+  assert.ok(actions.publishRunReceipt(visible, owner).published);
+  assert.ok(store.commit(pause(5), { view: "background", since: store.capture() }));
+  assert.equal(store.getView().eventCursor, 4);
+  const obsolete = resume(visible);
+  assert.deepEqual(sent, []);
+  await obsolete;
+  const beforeReconnect = pause(6);
+  assert.ok(actions.publishRunReceipt(beforeReconnect, owner).published);
+  resetApiBaseForTest();
+  assert.ok(store.commit(pause(6)));
+  const retired = resume(beforeReconnect);
+  assert.deepEqual(sent, []);
+  await retired;
+
+  renderToStaticMarkup(createElement(Harness));
+  const accepted = pause(7);
+  assert.ok(actions.publishRunReceipt(accepted, owner).published);
+  const pending = resume(accepted);
+  await resume(accepted);
+  assert.deepEqual(sent, [["resume_after_intervention", { runId: owner.runId, recoverySequence: 1 }]]);
+  foreground.retire();
+  store.commit(pause(8));
+  result.reject(new Error("obsolete failure"));
+  await pending;
+  assert.deepEqual(errors, []);
+  assert.equal(store.latest(owner.runId)?.eventCursor, 8);
+});
+
+test("synchronous observers cannot resurrect deleted shards or overwrite a nested poll cursor", () => {
+  const id = "observed";
+  const store = new RunSnapshotStore(emptySnapshot);
+  let commits = 0;
+  store.onCommit(() => {
+    if (++commits === 1) {
+      store.finishPoll(store.beginPoll(id)!, { snapshot: snapshot(id, "/here", 2), version: "nested", activity: [] });
+    } else if (commits === 3) store.remove(id);
+  });
+  store.finishPoll(store.beginPoll(id)!, { snapshot: snapshot(id), version: "old", activity: [] });
+  assert.equal(store.status(id).version, "nested");
+  assert.equal(store.latest(id)?.eventCursor, 2);
+  assert.equal(store.status(id).failedPolls, 0);
+  store.finishPoll(store.beginPoll(id)!, { snapshot: snapshot(id, "/here", 3), version: "gone", activity: [] });
+  assert.equal(store.latest(id), undefined);
+  assert.equal(store.indicators.get()[id], undefined);
+  assert.equal(store.beginPoll(id), null);
+});
+
+test("a stale workspace lookup cannot move a newer Run card", async () => {
+  const { navigation, reads, store } = fixture();
+  let selected = "";
+  const open = navigation.open("chosen", { repository: "/here", onSelect: view => { selected = view.runId; },
+    onForeignOwner: () => assert.fail(), onError: () => assert.fail() });
+  const own = snapshot("chosen", "/here", 3);
+  store.commit(own);
+  const first = reads.get("chosen")!;
+  first.resolve(snapshot("chosen", "/other"));
+  await Promise.resolve();
+  assert.notEqual(reads.get("chosen"), first);
+  reads.get("chosen")!.resolve(own);
+  await open;
+  assert.equal(selected, "chosen");
+  assert.equal(store.getView().config?.repository, "/here");
+});
+
+test("retired polls and a late not-found cannot remove a newer selection", async () => {
+  const { store, reads, navigation } = fixture();
+  const open = navigation.open("initial", { repository: "/here", onSelect: () => assert.fail(), onMissing: store.remove });
+  const old = store.beginPoll("initial")!;
+  store.cancelPoll(old);
+  const current = store.beginPoll("initial")!;
+  store.finishPoll(current, { snapshot: { ...output("initial", 30), ...advanceCursor("initial", 2) }, version: "winner", activity: [] });
+  store.finishPoll(old, { snapshot: snapshot("initial", "/here", 99), version: "late", activity: [] });
+  reads.get("initial")!.reject(new RunNotFoundError("initial"));
+  await open;
+  assert.equal(store.isDeleted("initial"), false);
+  assert.equal(store.status("initial").version, "winner");
+  assert.equal(store.latest("initial")?.executions[0].outputBytes, 30);
+});
+
+test("reopening a Run protects the new editor, draft and poll from the previous visit's receipt", () => {
+  const { navigation, store } = fixture();
+  const foreground = createForeground(navigation.cancel, () => {}, () => {});
+  const publish = createRunPublication({ snapshots: store, repository: "/here", recordRunToWorkspace: () => assert.fail() },
+    foreground.foregroundGeneration, () => false, navigation);
+  const owner = { runId: "initial", generation: foreground.foregroundGeneration.current };
+  const since = store.capture();
+  foreground.retire();
+  store.commit(snapshot("other"), { view: "select" });
+  foreground.retire();
+  store.selectRead({ snapshot: snapshot("initial", "/here", 2), version: "new", activity: [] }, store.capture(), () => true);
+  store.updateView(view => ({ ...view, graph: { nodes: [{ id: "draft", task: "unsaved" }], edges: [] } }));
+  const draft = store.getView();
+  const poll = store.beginPoll("initial")!;
+  const late = publish(snapshot("initial", "/here", 3), owner, { since, mode: "composer" });
+  assert.equal(late.status, "accepted");
+  assert.equal(late.published, false);
+  assert.equal(late.current(), undefined);
+  assert.equal(store.getView(), draft);
+  assert.equal(store.current(poll), true);
+  assert.equal(store.latest("initial")?.eventCursor, 2);
 });
 
 test("leaving the view retires an obsolete not-found error without pruning the card", async () => {
@@ -337,7 +637,7 @@ test("leaving the view retires an obsolete not-found error without pruning the c
 test("navigation refetches a newer snapshot evicted while its first read was pending", async () => {
   const store = new RunSnapshotStore(snapshot("initial"));
   const stale = { ...snapshot("target"), events: [{ sequence: 1, timestamp: 1, type: "status" }] };
-  const fresh = { ...stale, phase: "completed" as const, title: "Latest result", events: [{ sequence: 2, timestamp: 2, type: "status" }] };
+  const fresh = { ...stale, ...advanceCursor("target", 2), phase: "completed" as const, title: "Latest result", events: [{ sequence: 2, timestamp: 2, type: "status" }] };
   let reads = 0;
   const navigation = createRunNavigation(store, async () => {
     if (++reads > 1) return fresh;
@@ -357,7 +657,7 @@ for (const outcome of ["cancel", "missing", "foreign", "stale"] as const) {
   test(`a navigation refetch handles ${outcome} without selecting an obsolete response`, async () => {
     const store = new RunSnapshotStore(snapshot("initial"));
     const stale = snapshot("target");
-    const fresh = { ...stale, events: [{ sequence: 2, timestamp: 2, type: "status" }] };
+    const fresh = { ...stale, ...advanceCursor("target", 2), events: [{ sequence: 2, timestamp: 2, type: "status" }] };
     const started = Promise.withResolvers<void>(), gate = Promise.withResolvers<Snapshot>();
     let reads = 0, errors = 0, missing = 0;
     const navigation = createRunNavigation(store, async id => {

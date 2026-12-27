@@ -147,7 +147,7 @@ test('Direct tool evidence skips read-only Bash finishes, preserving inline resu
       const request = JSON.parse(message);
       phases.push(request.phase);
       if (request.phase !== 'begin') return true;
-      assert.equal(request.skipReadOnly, true);
+      assert.ok(!Object.hasOwn(request, 'skipReadOnly'));
       assert.equal(request.args.background, true);
       if (command === 'timeout') throw new Error('transport disconnected');
       return command !== 'pwd';

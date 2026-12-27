@@ -17,7 +17,7 @@ fn ambient_outbox_poison_is_quarantined_without_leaking_lineage_or_blocking_othe
         .unwrap();
     completed(&store, root, "healthy");
     store.append(&mut damaged, EventKind::Settled).unwrap();
-    seal(&store, root, &damaged, false).unwrap();
+    seal(&store, root, &damaged).unwrap();
     assert!(forward(&store, &db, 1).unwrap());
     assert!(!forward(&store, &db, 32).unwrap());
     assert_eq!(pending(&db).len(), 4);
@@ -44,7 +44,7 @@ fn ambient_outbox_transient_error_only_delays_the_affected_run_in_order() {
     let (store, db, _inbox) = setup(root);
     let mut first = completed(&store, root, "first");
     store.append(&mut first, EventKind::Settled).unwrap();
-    seal(&store, root, &first, false).unwrap();
+    seal(&store, root, &first).unwrap();
     completed(&store, root, "second");
     db.execute_batch(
         "CREATE TRIGGER delay_first BEFORE INSERT ON internal_turns
@@ -92,11 +92,11 @@ fn ambient_outbox_result_failure_is_sealed_before_the_api_returns() {
     .unwrap();
     let result: CompositeResult = serde_json::from_value(json!({
         "domain":{"platform":"stale","arch":"stale","baseline":"old","policy":"old","contract":"old"},
-        "codeRef":"code","environmentRef":"env","launchRef":"launch","resourceRefs":[],"generation":"previous"
+        "codeRef":"code","environmentRef":"env","launchRef":"launch","generation":"previous","layout":null,"selectedFrom":[]
     })).unwrap();
     let workspace = root.join("result").display().to_string();
     let descriptor = ResultDescriptor {
-        schema: 2,
+        schema: 1,
         run_id: run.clone(),
         result: result.clone(),
         config: policy.clone(),

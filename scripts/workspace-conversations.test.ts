@@ -55,7 +55,7 @@ test("Windows path aliases round-trip as keys without changing POSIX case or bac
   const aliases = [
     ["c:/projects/app", "\\\\?\\C:\\Projects\\App\\"],
     ["//server/share/app", "//Server/Share/App/", "\\\\?\\unc\\Server\\Share\\App", "//?/UNC/Server/Share/App", "\\\\server\\share\\app\\"],
-    ["c:/", "C:\\", "C:/", "\\\\?\\C:\\", "//?/C:/", "c:"],
+    ["c:/", "C:\\", "C:/", "\\\\?\\C:\\", "//?/C:/"],
   ];
   for (const [key, ...spellings] of aliases) {
     for (const path of [key, ...spellings]) {
@@ -63,7 +63,9 @@ test("Windows path aliases round-trip as keys without changing POSIX case or bac
       assert.equal(workspaceKey(workspaceKey(path)), key, path);
     }
   }
-  for (const path of ["/", "/work/App", "/work/app", "/work/a\\b", "/work/a/b", "/\\Server\\Share", "///Not/UNC", "//./Root", "//Root"]) {
+  assert.notEqual(workspaceKey("C:"), workspaceKey("C:/"));
+  assert.notEqual(workspaceKey("C:/İ"), workspaceKey("C:/i\u0307"));
+  for (const path of ["//?/UNC/host/", "\\\\?\\Volume{abc}\\", "\\\\?\\C:relative", "/", "/work/App", "/work/app", "/work/a\\b", "/work/a/b", "/\\Server\\Share", "///Not/UNC", "//./Root", "//Root"]) {
     assert.equal(workspaceKey(path), path);
   }
 });
@@ -71,7 +73,7 @@ test("Windows path aliases round-trip as keys without changing POSIX case or bac
 test("persisted aliases merge in first-seen order across repeated normalization", () => {
   const index = normalizeWorkspaceRuns({
     "\\\\Server\\Share\\App": ["a", "b"], "//?/UNC/SERVER/SHARE/App/": ["b", "c", "pending-1"],
-    "c:": ["root"], "C:/": ["root", "more"], default: ["foreign"],
+    "c:/": ["root"], "C:/": ["root", "more"], default: ["foreign"],
   });
   assert.deepEqual(index, { "//server/share/app": ["a", "b", "c"], "c:/": ["root", "more"] });
   assert.deepEqual(normalizeWorkspaceRuns(index), index);
@@ -193,7 +195,7 @@ test("workspace cards deduplicate aliases without changing explicit order or sel
   const project = (path: string, lastOpened: number, archived = false) => ({ id: path, path, name: path, branch: "", clean: true, lastOpened, archived });
   const items = [project("C:\\", 1), project("c:/", 5), project("/Posix", 4), project("/posix", 3), project("/archived", 9, true)];
   const ordered = orderProjects(items, ["/posix", "C:", "/Posix", "C:/"]);
-  assert.deepEqual(ordered.map(p => p.path), ["/archived", "/posix", "c:/", "/Posix"]);
+  assert.deepEqual(ordered.map(p => p.path), ["/archived", "/posix", "/Posix", "c:/"]);
   assert.equal(selectWorkspaceProject(ordered, "/Posix")?.path, "/Posix");
   assert.equal(selectWorkspaceProject(ordered, "/archived")?.path, "c:/");
   assert.deepEqual(reorderSubset(items, ["c:/", "c:/", "/Posix"], 2, 0, p => workspaceKey(p.path)), items);

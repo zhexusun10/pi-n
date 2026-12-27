@@ -15,19 +15,18 @@ import { transcriptRetry } from "../services/transcriptRetry";
 import { liveOutputDelay, startVisibilityPolling } from "../services/visibilityPolling";
 import { isRuntimeEventsConnected, notifyExecutionSettled, RUNTIME_EVENTS_OUTPUT_WATCHDOG_MS, subscribeExecutionOutput, subscribeRuntimeEventsStatus } from "../services/runtimeEvents";
 import { cacheTranscriptWindow, executionTranscriptCache, executionTranscriptKey, transcriptFromCache } from "../services/transcriptCache";
-import { appendTranscriptPage, coversTranscriptWindow, normalizeTranscriptProjection, prependTranscriptWindow, renderTranscriptWindow, retainTranscriptCoverage, targetTranscriptProjection, validateTranscriptPrepend, windowFromPage, type TranscriptProjectionMode, type TranscriptWindow } from "../services/transcriptWindow";
+import { appendTranscriptPage, coversTranscriptWindow, normalizeTranscriptProjection, prependTranscriptWindow, renderTranscriptWindow, retainTranscriptCoverage, targetTranscriptProjection, validateTranscriptPrepend, windowFromPage, type TranscriptWindow } from "../services/transcriptWindow";
 import { isTranscriptPinned, markTranscriptPrepend, markTranscriptPrependIfReading, olderPageFits, TRANSCRIPT_SCROLL_ADJUSTED_EVENT, transcriptScrollParent } from "../services/transcriptScroll";
 import { INITIAL_TRANSCRIPT_BYTES, OLDER_TRANSCRIPT_BYTES, SUMMARY_INITIAL_TRANSCRIPT_BYTES, SUMMARY_OLDER_TRANSCRIPT_BYTES, transcriptAutoFillBudget, TRANSCRIPT_REVEAL_FALLBACK_MS } from "../services/transcriptPaging";
 import { observeElementResize } from "../services/sharedResizeObserver";
 import { utf8Bytes } from "../lib/BoundedLruCache";
-import { collectHydrationRanges, extractHydratedCardPatches, hydrationKeyForItem, isItemHydrated, type HydratedCardPatch } from "../services/cardHydration";
-import type { TranscriptItem } from "../types";
+import { useTranscriptHydration } from "../hooks/useTranscriptHydration";
 import { TranscriptHistoryStatus } from "./TranscriptHistoryStatus";
 import { useStableCallback } from "../hooks/useStableCallback";
 import { TranscriptCatchUp, useTranscriptCatchUp } from "../hooks/useTranscriptCatchUp";
 import { useTranscriptReader } from "../hooks/useTranscriptReader";
 import { useAutoTranscriptHistory } from "../hooks/useAutoTranscriptHistory";
-import type { InlineSteerAttachment, LiveSteerMarker } from "../lib/pendingSteers";
+import type { InlineSteerAttachment, InlineUserTurnWindow, LiveSteerMarker } from "../lib/pendingSteers";
 import { registerLiveExpandPreparer, type CardsTransitionPhase } from "./ActivitySummaryRow";
 export { executionTranscriptCache } from "../services/transcriptCache";
 
@@ -48,18 +47,8 @@ type Props = {
   onCompactingChange?: (executionId: string, compacting: boolean) => void;
   /** Render only these steer turns inline; the surrounding chat owns the task
    * and continuation turns. */
-  inlineUserTurnTexts?: readonly string[];
   inlineUserTurnRequestIds?: readonly string[];
-  onInlineUserTurnsChange?: (
-    executionId: string,
-    texts: string[],
-    complete: boolean,
-    turns: { text: string; offset?: number; requestId?: string }[],
-    end?: number,
-    start?: number,
-    steerOffsets?: Readonly<Record<string, number>>,
-    steerOffsetsAuthoritative?: boolean,
-  ) => void;
+  onInlineUserTurnsChange?: (executionId: string, window: InlineUserTurnWindow) => void;
   liveSteers?: readonly LiveSteerMarker[];
   inlineSteerAttachments?: readonly InlineSteerAttachment[];
   cardsCollapsed?: boolean;
@@ -83,7 +72,6 @@ function sameLiveSteers(a?: readonly LiveSteerMarker[], b?: readonly LiveSteerMa
   if (!a || !b || a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
     if (a[i].requestId !== b[i].requestId || a[i].text !== b[i].text ||
-      a[i].afterOffset !== b[i].afterOffset || a[i].occurrence !== b[i].occurrence ||
       a[i].images !== b[i].images || a[i].files !== b[i].files) return false;
   }
   return true;
@@ -95,7 +83,6 @@ function sameInlineAttachments(a?: readonly InlineSteerAttachment[], b?: readonl
   if (!a || !b || a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
     if (a[i].requestId !== b[i].requestId || a[i].text !== b[i].text ||
-      a[i].inlineSteerOrdinal !== b[i].inlineSteerOrdinal ||
       a[i].images !== b[i].images || a[i].files !== b[i].files) return false;
   }
   return true;
@@ -123,7 +110,6 @@ export const ExecutionTranscript = memo(function ExecutionTranscript(props: Prop
   prev.onCompactingChange === next.onCompactingChange &&
   prev.onInlineUserTurnsChange === next.onInlineUserTurnsChange &&
   prev.onEditUser === next.onEditUser &&
-  sameList(prev.inlineUserTurnTexts, next.inlineUserTurnTexts) &&
   sameList(prev.inlineUserTurnRequestIds, next.inlineUserTurnRequestIds) &&
   sameLiveSteers(prev.liveSteers, next.liveSteers) &&
   sameInlineAttachments(prev.inlineSteerAttachments, next.inlineSteerAttachments)
@@ -197,7 +183,7 @@ export function ExecutionTranscriptPlaceholder() {
 
 function ExecutionHistory({
   runId, execution, endOffset, onDeferredReveal, loadInPlace, onLoadingChange, onUserResize,
-  onInitialOutputReady, onFinalOutputReady, onCompactingChange, inlineUserTurnTexts, inlineUserTurnRequestIds,
+  onInitialOutputReady, onFinalOutputReady, onCompactingChange, inlineUserTurnRequestIds,
   onInlineUserTurnsChange, onEditUser, liveSteers, inlineSteerAttachments, cardsCollapsed = false, cardsTransition = "idle",
 }: Props & { onDeferredReveal?: () => void }) {
   const deferredReveal = Boolean(onDeferredReveal);
@@ -213,13 +199,6 @@ function ExecutionHistory({
   // layout in that case, including across a running-to-completed update.
   // Cold history keeps its loader even if the pane reveals after a timeout.
   const [showHistoryLoader] = useState(() => settled && (deferredReveal || !loadInPlace));
-  const [fullRequested, setFullRequested] = useState(false);
-  const [cardsUnsupported, setCardsUnsupported] = useState(false);
-  const [hydratedCards, setHydratedCards] = useState<Map<string, HydratedCardPatch>>(() => new Map());
-  const [hydratingKeys, setHydratingKeys] = useState<Set<string>>(() => new Set());
-  const hydratedCardsRef = useRef(hydratedCards);
-  hydratedCardsRef.current = hydratedCards;
-  const hydratingKeysRef = useRef<Set<string>>(new Set());
   const [window, setWindow] = useState(() => {
     const full = transcriptFromCache(executionTranscriptCache.get(fullCacheKey));
     if (!cardsCollapsed) {
@@ -234,13 +213,10 @@ function ExecutionHistory({
   const currentProjection = normalizeTranscriptProjection(window);
   // Keep summary mode through an active expand animation so an arriving fetch
   // never swaps DOM mid-flight. In settled expanded mode, request the compact
-  // `cards` shell projection unless a raw window is already loaded or requested.
+  // `cards` shell projection unless a raw window is already loaded.
   const targetProjection = targetTranscriptProjection(window, {
-    full: fullRequested, summary: cardsCollapsed || cardsTransition === "expanding", cards: settled && !cardsUnsupported,
+    summary: cardsCollapsed || cardsTransition === "expanding", cards: settled,
   });
-  useEffect(() => {
-    if (!cardsCollapsed) setFullRequested(false);
-  }, [cardsCollapsed]);
   // An execution that already has cached or persisted output when this view
   // mounts should render its existing running card settled, without replaying
   // an entrance animation on entry; later live chunks still animate in.
@@ -260,15 +236,8 @@ function ExecutionHistory({
   const lifetime = useTranscriptReader("execution", fullCacheKey);
   const notifyLoading = useStableCallback((loading: boolean) => onLoadingChange?.(execution.id, loading));
   const notifyCompacting = useStableCallback((compacting: boolean) => onCompactingChange?.(execution.id, compacting));
-  const notifyInlineUserTurns = useStableCallback((
-    texts: string[],
-    complete: boolean,
-    turns: { text: string; offset?: number; requestId?: string }[],
-    end?: number,
-    start?: number,
-    steerOffsets?: Readonly<Record<string, number>>,
-    steerOffsetsAuthoritative?: boolean,
-  ) => onInlineUserTurnsChange?.(execution.id, texts, complete, turns, end, start, steerOffsets, steerOffsetsAuthoritative));
+  const notifyInlineUserTurns = useStableCallback((window: InlineUserTurnWindow) =>
+    onInlineUserTurnsChange?.(execution.id, window));
   const handleEditUser = useCallback<EditTranscriptUser>(
     ({ userTurnOffset, userTurnOffsetExplicit, images, files, content }) => {
       if (!onEditUser || userTurnOffset === undefined || (currentProjection && !userTurnOffsetExplicit)) return;
@@ -420,22 +389,19 @@ function ExecutionHistory({
       void upgradeLiveSummaryToFull(false);
       return;
     }
-    const prefetchProj: TranscriptProjectionMode | undefined = !cardsUnsupported ? "cards" : undefined;
+    const prefetchProj = "cards";
     const prefetchKey = executionTranscriptKey(fullCacheKey, prefetchProj);
     const cachedFull = transcriptFromCache(executionTranscriptCache.get(fullCacheKey));
     if (executionTranscriptCache.get(prefetchKey) || cachedFull) return;
     const abort = new AbortController();
     const signal = combineAbortSignals(abort.signal, lifetime.current);
-    const prefetchLimit = prefetchProj === "cards"
-      ? SUMMARY_OLDER_TRANSCRIPT_BYTES
-      : OLDER_TRANSCRIPT_BYTES;
+    const prefetchLimit = SUMMARY_OLDER_TRANSCRIPT_BYTES;
     void transcriptApi.getExecutionOutput(
       runId, execution.id, { kind: "tail", before: currentWin.end, limit: prefetchLimit, endOffset, projection: prefetchProj }, signal,
     ).then(page => {
       if (signal.aborted) return;
       const win = windowFromPage(page, true);
       const actualProj = normalizeTranscriptProjection(win);
-      if (prefetchProj === "cards" && actualProj !== "cards") setCardsUnsupported(true);
       const latest = windowRef.current;
       if (normalizeTranscriptProjection(latest) !== "summary") return;
       const upgrade = retainTranscriptCoverage(win, latest);
@@ -443,7 +409,7 @@ function ExecutionHistory({
       else executionTranscriptCache.set(executionTranscriptKey(fullCacheKey, actualProj), cacheTranscriptWindow(win));
     }).catch(() => { /* Best-effort transition prefetch; normal fetch runs on idle. */ });
     return () => abort.abort();
-  }, [cardsTransition, settled, cardsUnsupported, fullCacheKey, runId, execution.id, endOffset, lifetime, publish, upgradeLiveSummaryToFull]);
+  }, [cardsTransition, settled, fullCacheKey, runId, execution.id, endOffset, lifetime, publish, upgradeLiveSummaryToFull]);
 
   const initialReady = useAutoTranscriptHistory(wrapperRef, hasOlder, loadingOlder, error, window,
     preserveReading => { void loadOlder(preserveReading, false); }, ready, window ? window.end - window.start : 0, holdingOlder,
@@ -512,15 +478,13 @@ function ExecutionHistory({
       lastPullAt = performance.now();
       try {
         const upgradingFromSummary = !before && targetProjection !== "summary" && currentProj === "summary";
-        const upgradeFullRange = upgradingFromSummary && targetProjection === undefined && settled && currentWin!.start === 0 && currentWin!.end <= 4 * 1024 * 1024;
         const initialLimit = targetProjection === "summary"
           ? SUMMARY_INITIAL_TRANSCRIPT_BYTES
           : (upgradingFromSummary
             ? (targetProjection === "cards" ? SUMMARY_OLDER_TRANSCRIPT_BYTES : OLDER_TRANSCRIPT_BYTES)
             : INITIAL_TRANSCRIPT_BYTES);
         const page = await transcriptApi.getExecutionOutput(runId, execution.id,
-          upgradeFullRange ? { kind: "full", endOffset }
-            : before ? { kind: "forward", offset, endOffset, projection: targetProjection }
+          before ? { kind: "forward", offset, endOffset, projection: targetProjection }
             : { kind: "tail", limit: initialLimit, endOffset, projection: targetProjection }, signal);
         if (signal.aborted) return null;
         if (page.nextOffset < offset || (!page.complete && page.nextOffset === offset)) {
@@ -543,8 +507,6 @@ function ExecutionHistory({
           // upgrade already switched to our target projection.
           return normalizeTranscriptProjection(next) === targetProjection ? 0 : null;
         }
-        if (targetProjection === "summary" && pageProj !== "summary") setFullRequested(true);
-        if (targetProjection === "cards" && pageProj !== "cards") setCardsUnsupported(true);
         if (!before) {
           const scroller = transcriptScrollParent(wrapperRef.current);
           if (scroller) transcriptAutoFillBudget(scroller).charge(normalizeTranscriptProjection(next) ? utf8Bytes(next.text) : (next.end - next.start));
@@ -607,52 +569,9 @@ function ExecutionHistory({
     };
   }, [runId, execution.id, execution.status, settled, retry, publish, lifetime, endOffset, targetProjection, window?.keepProjection, fullCacheKey, recordPage]);
 
-  const requestFullTranscript = useCallback(() => setFullRequested(true), []);
-
-  const hydrateItems = useStableCallback((targetItems: readonly TranscriptItem[]) => {
-    const signal = lifetime.current;
-    if (!signal || signal.aborted) return;
-    const needed: TranscriptItem[] = [];
-    const keys: string[] = [];
-    for (const item of targetItems) {
-      if (!item.bodyOmitted) continue;
-      const key = hydrationKeyForItem(item);
-      if (!key || isItemHydrated(item, hydratedCardsRef.current.get(key)) || hydratingKeysRef.current.has(key)) continue;
-      needed.push(item);
-      keys.push(key);
-    }
-    if (!needed.length) return;
-    const ranges = collectHydrationRanges(needed);
-    if (!ranges.length) {
-      setFullRequested(true);
-      return;
-    }
-    for (const key of keys) hydratingKeysRef.current.add(key);
-    setHydratingKeys(new Set(hydratingKeysRef.current));
-    void transcriptApi.getExecutionOutput(runId, execution.id, { kind: "hydrate", ranges, endOffset }, signal)
-      .then(page => {
-        if (signal.aborted) return;
-        if (page.projection !== "hydrated") {
-          setFullRequested(true);
-          return;
-        }
-        const patches = extractHydratedCardPatches(page.content, needed);
-        if (patches.size > 0) {
-          setHydratedCards(prev => {
-            const next = new Map(prev);
-            for (const [k, v] of patches) next.set(k, { ...next.get(k), ...v });
-            return next;
-          });
-        }
-      })
-      .catch(() => {
-        if (!signal.aborted) setFullRequested(true);
-      })
-      .finally(() => {
-        for (const key of keys) hydratingKeysRef.current.delete(key);
-        if (!signal.aborted) setHydratingKeys(new Set(hydratingKeysRef.current));
-      });
-  });
+  const { hydratedCards, hydratingKeys, hydrateItems, hydrationError, retryHydration } =
+    useTranscriptHydration(lifetime, (_, ranges, signal) =>
+      transcriptApi.getExecutionOutput(runId, execution.id, { kind: "hydrate", ranges, endOffset }, signal));
 
   const activeProjection = normalizeTranscriptProjection(window);
   // Completion can reach the view before the output reader. Until its final
@@ -666,6 +585,7 @@ function ExecutionHistory({
   const showOutput = !showHistoryLoader || deferredReveal || announcedRef.current || initialReady || revealFallback || Boolean(error);
 
   return <div ref={wrapperRef} data-execution-id={execution.id} data-run-id={runId} aria-busy={!initialReady || awaitingOutput}>
+    {hydrationError && <p role="alert">{localizeError(hydrationError)} <button type="button" onClick={retryHydration}>{t("重试")}</button></p>}
     {error && <p role="alert">{localizeError(error)} <button type="button" onClick={() => {
       if (failedOlder.current) { setError(""); void loadOlder(); }
       else setRetry(value => value + 1);
@@ -685,19 +605,16 @@ function ExecutionHistory({
       suppressInitialAppear={suppressInitialAppear} onDeferredReveal={onDeferredReveal}
       parseCacheKey={`${runId}:execution:${execution.id}:${endOffset ?? "full"}${activeProjection ? `:${activeProjection}` : ""}`}
       executionId={execution.id}
-      showUserTurns={inherited || !!inlineUserTurnTexts?.length || !!inlineUserTurnRequestIds?.length}
-      skipLeadingUserTurn={!inherited}
-      userTurnTexts={inherited ? undefined : inlineUserTurnTexts}
+      showUserTurns={inherited || !!inlineUserTurnRequestIds?.length}
+      onlyTaggedUserTurns={!inherited}
       userTurnRequestIds={inlineUserTurnRequestIds}
       liveSteers={liveSteers}
       inlineSteerAttachments={inlineSteerAttachments}
       cardsCollapsed={cardsCollapsed}
       cardsTransition={cardsTransition}
-      onExpandSummary={activeProjection ? requestFullTranscript : undefined}
       hydratedCards={hydratedCards}
       hydratingKeys={hydratingKeys}
       onHydrateItems={activeProjection ? hydrateItems : undefined}
-      outputEndOffset={window?.end}
       steerOffsets={window?.steerOffsets}
       steerOffsetsAuthoritative={window?.steerOffsetsAuthoritative}
       onEditUser={!inherited && onEditUser ? handleEditUser : undefined}

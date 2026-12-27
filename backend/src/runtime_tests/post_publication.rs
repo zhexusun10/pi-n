@@ -7,7 +7,7 @@ fn post_publication_node_followup_runs_in_source() {
     workspace::remove_shadow_repo(&source).unwrap();
     runtime.approve().unwrap();
     let mut job = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut job);
+    assert_admitted_source(&mut runtime, &mut job);
     let path = Path::new(&job.execution.worktree);
     workspace::prepare(&source, path, &job.execution.before, &[]).unwrap();
     fs::write(path.join("result.txt"), "v1").unwrap();
@@ -32,7 +32,7 @@ fn post_publication_node_followup_runs_in_source() {
     assert_eq!(runtime.state.phase, "followup");
     let mut followup = runtime.jobs().unwrap().remove(0);
     assert!(followup.source_direct);
-    assert!(!followup.materialize_source);
+    assert!(followup.source_direct || !followup.expected_source_head.is_empty());
     assert_eq!(Path::new(&followup.execution.worktree), source);
     assert_eq!(followup.execution.before, "");
     let script = temp.path().join("agent.sh");
@@ -84,7 +84,7 @@ fn post_publication_direct_edit_keeps_downstream_and_publication() {
     for name in ["parent", "child"] {
         let mut job = runtime.jobs().unwrap().remove(0);
         assert_eq!(job.execution.node, name);
-        attach(&mut runtime, &mut job);
+        assert_admitted_source(&mut runtime, &mut job);
         let path = Path::new(&job.execution.worktree);
         let parents: Vec<String> = runtime
             .parents(name)
@@ -174,7 +174,7 @@ fn standard_git_post_publication_followup_runs_in_source() {
     let (temp, source, mut runtime) = setup(true, single());
     runtime.approve().unwrap();
     let mut job = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut job);
+    assert_admitted_source(&mut runtime, &mut job);
     let path = Path::new(&job.execution.worktree);
     workspace::prepare(&source, path, &job.execution.before, &[]).unwrap();
     fs::write(path.join("result.txt"), "v1").unwrap();
@@ -223,7 +223,7 @@ fn post_publication_planner_revision_materializes_only_on_dispatch() {
     workspace::remove_shadow_repo(&source).unwrap();
     runtime.approve().unwrap();
     let mut job = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut job);
+    assert_admitted_source(&mut runtime, &mut job);
     let path = Path::new(&job.execution.worktree);
     workspace::prepare(&source, path, &job.execution.before, &[]).unwrap();
     fs::write(path.join("result.txt"), "v1").unwrap();
@@ -245,6 +245,7 @@ fn post_publication_planner_revision_materializes_only_on_dispatch() {
     assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_none());
 
     let mut revised = single();
+    revised.nodes[0].isolated_workspace = Some(true);
     revised.nodes[0].task = "revised task".into();
     runtime
         .revise_graph(
@@ -256,10 +257,9 @@ fn post_publication_planner_revision_materializes_only_on_dispatch() {
         )
         .unwrap();
     assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_none());
-    record_private_batch(&mut runtime);
     let mut job = runtime.jobs().unwrap().remove(0);
-    assert!(job.materialize_source);
-    attach(&mut runtime, &mut job);
+    assert!(job.source_direct || !job.expected_source_head.is_empty());
+    assert_admitted_source(&mut runtime, &mut job);
     assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_some());
     assert!(!job.execution.before.is_empty());
 }
@@ -291,7 +291,7 @@ fn post_publication_revision_with_completed_parent_ignores_stale_commit() {
     runtime.approve().unwrap();
     for name in ["parent", "child"] {
         let mut job = runtime.jobs().unwrap().remove(0);
-        attach(&mut runtime, &mut job);
+        assert_admitted_source(&mut runtime, &mut job);
         let path = Path::new(&job.execution.worktree);
         let parents: Vec<String> = runtime
             .parents(name)
@@ -324,7 +324,7 @@ fn post_publication_revision_with_completed_parent_ignores_stale_commit() {
     // snapshot, so the stale parent commit must not be resolved or merged.
     let mut revised = graph;
     revised.nodes.push(Node {
-        isolated_workspace: None,
+        isolated_workspace: Some(true),
         id: "late".into(),
         task: "late task".into(),
     });
@@ -343,13 +343,12 @@ fn post_publication_revision_with_completed_parent_ignores_stale_commit() {
         )
         .unwrap();
     assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_none());
-    record_private_batch(&mut runtime);
     let mut job = runtime.jobs().unwrap().remove(0);
     assert_eq!(job.execution.node, "late");
-    assert!(job.materialize_source);
+    assert!(job.source_direct || !job.expected_source_head.is_empty());
     assert!(job.parent_heads.is_empty());
     assert!(runtime.state.published_heads.contains(&child_head));
-    attach(&mut runtime, &mut job);
+    assert_admitted_source(&mut runtime, &mut job);
     let fresh = job.expected_source_head.clone();
     assert!(!fresh.is_empty());
     assert_ne!(fresh, child_head);

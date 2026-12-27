@@ -203,8 +203,7 @@ fn persist_locked(root: &Path, run: &str, after_capture: impl FnOnce()) -> Resul
     let Some(path) = persisted_path(root, run) else {
         return Ok(());
     };
-    // Missing, incompatible, or corrupt cache files can be rebuilt. An I/O
-    // error could hide valid executions that are no longer in memory.
+    // Only a missing sidecar is empty. Never overwrite unreadable evidence.
     let previous = read_persisted(&path)
         .map_err(|e| e.to_string())?
         .unwrap_or_default();

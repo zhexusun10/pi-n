@@ -768,13 +768,6 @@ button.session-label-toggle:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
-.plan-private-batch-status {
-  flex-basis: 100%;
-  font-size: 12px;
-  font-weight: var(--font-weight-regular);
-  color: var(--text-secondary);
-}
-
 .plan-summary-sep {
   color: var(--text-primary);
 }

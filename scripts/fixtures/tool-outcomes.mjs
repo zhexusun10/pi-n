@@ -87,6 +87,7 @@ async function emit() {
           filtered++;
           const [, , filter, , tokens] = scenario;
           if (filter === 'throw') throw new Error('fixture filter failure');
+          if (filter === 'skip') return { content: [] };
           if (filter === 'wait') {
             reviewing.resolve();
             await resume.promise;
@@ -164,7 +165,7 @@ async function emit() {
           assert.equal(await stopped, true);
         } else await wake.promise;
       }
-      assert.equal(filtered, route === 'stop' ? 0 : 1, route);
+      assert.equal(filtered, 1, route);
     }
     // A fork ends at a completed assistant reply, never the aborted tail.
     // Reopen the actual file with no in-memory queue and finish a fresh turn.
@@ -256,17 +257,21 @@ async function check() {
   assert.doesNotMatch(JSON.stringify(terminals), /deep-private-/);
   assert.equal(terminals.at(-1).data.piNJobResult.result.details.backgroundStatus, 'completed');
   for (const [i, [, , filter, status, tokens]] of cases.entries()) {
-    if (status === 'interrupted') assert.match(bodies[i], /^Command cancelled/);
+    if (status === 'interrupted') assert.equal(bodies[i], 'Background command aborted');
     else if (filter === 'throw') {
       const { fullOutputPath } = deliveries[delivered.indexOf(cases[i])].details;
       const error = 'Could not process the background tool result.';
-      assert.equal(bodies[i], `${error}\n\nFull output: ${fullOutputPath}`);
+      assert.equal(bodies[i], error);
       assert.equal(readFileSync(fullOutputPath, 'utf8'), error, 'the log must not expose unreviewed output');
     } else assert.ok(bodies[i].includes('reviewed-' + tokens + 'x'.repeat(2400)));
   }
   for (const [i, entry] of deliveries.entries()) {
-    const verdict = delivered[i][3] === 'success' ? 'completed' : 'failed';
-    assert.ok(entry.content.startsWith('<background-result ') && entry.content.includes(`status="${verdict}"`));
+    if (delivered[i][0] === 'script') {
+      assert.ok(entry.content.startsWith(`<background-result id="${entry.details.jobId}">\nreviewed-`));
+      continue;
+    }
+    assert.ok(entry.content.startsWith(`<background-result id="${entry.details.jobId}">\n`));
+    assert.doesNotMatch(entry.content, /Full output:/);
   }
   bodies[0] = 'final summary ' + 'z'.repeat(2600);
   let signature;

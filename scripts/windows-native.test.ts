@@ -4,6 +4,7 @@
 // Only model responses are deterministic/local; there is no fixture engine,
 // sandbox, VM, provider credential, or external API.
 import assert from 'node:assert/strict';
+import { apiPost } from './fixtures/api-post.ts';
 import { test } from 'node:test';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, readFile, rm, stat } from 'node:fs/promises';
@@ -61,7 +62,7 @@ test('production Windows Planner/Graph: concurrent shared-source runs, dependenc
           { id: 'beta', task: `${label} LEAF_BETA: create b.txt containing beta using Bash.` },
           { id: 'join', task: `${label} JOIN_BRANCHES: verify a.txt and b.txt and create joined.txt containing alpha-beta.` },
         ].map(node => ({ name: 'edit_graph', arguments: {
-          nodes: [label === 'WIN_ONE' ? { ...node, isolatedWorkspace: false } : node],
+          nodes: [node],
         } }));
         if (results === 4) tools = [
           { from: 'alpha', to: 'join' },
@@ -132,7 +133,7 @@ test('production Windows Planner/Graph: concurrent shared-source runs, dependenc
     const api = async (command: string, body: any = {}) => {
       const timeout = command === 'plan_goal' ? 180000 : 10000;
       const signal = AbortSignal.any([workSignal, AbortSignal.timeout(timeout)]);
-      const response = await fetch(`http://127.0.0.1:${port}/api/${command}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal });
+      const response = await apiPost(port, command, body, signal);
       const payload = await response.json() as any;
       if (!response.ok || payload.error) throw new Error(payload.error || String(response.status));
       return payload.result;

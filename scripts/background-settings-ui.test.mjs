@@ -1,3 +1,5 @@
+import { completed, homeFixture, runFixture, settledFixture, workerActivity } from "./fixtures/run-snapshot.ts";
+import { fixturePoll, routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import { fixtureSummaries, fixtureFileChanges, fixtureExecutionPage } from "./fixtures/current-api.mjs";
 import test, { before, after } from "node:test";
@@ -7,9 +9,9 @@ import { createServer } from "vite";
 let server, browser, origin;
 const repository = "/background-test";
 const config = { repository, model: "test/model", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-const empty = { runId: "", config: null, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
-  executions: [], events: [], mergers: [], plan: null, approved: false, paused: false, base: "", feedbackCounts: {} };
-const conversation = { ...empty, runId: "saved", config, phase: "completed", originalGoal: "Saved conversation", graph: empty.graph };
+const empty = homeFixture();
+
+const conversation = { ...empty, ...settledFixture("saved", 1), config, phase: "completed", originalGoal: "Saved conversation", graph: empty.graph };
 const bootstrap = { config, snapshot: empty, runs: ["saved"], conversations: fixtureSummaries([conversation]), repositoryInfo: { path: repository, name: "Background", branch: "main", clean: true, head: "" }, dataPath: "/mock", envOverrides: {} };
 const catalog = { providers: [{ id: "test", name: "Test", methods: [], configured: true }], warning: null,
   models: [{ provider: "test", id: "model", name: "Model", api: "mock", available: true, contextWindow: 1000, thinkingLevels: ["off"], thinkingLevelFallbacks: {} }] };
@@ -90,7 +92,7 @@ async function assertSloganAligned(page, selector) {
   assert.ok(Math.abs(delta) < 0.5, `welcome text is centered over ${selector}, offset: ${delta}px`);
 }
 
-test("Codex quota defaults on, follows the login, and shows weekly or dual rings with hover details", { timeout: 60_000 }, async () => {
+test("Codex quota defaults on, follows the login, and shows a weekly or split ring with hover details", { timeout: 60_000 }, async () => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce", hasTouch: true });
   const errors = [];
   const codex = { id: "openai-codex", name: "OpenAI Codex", methods: [], configured: true, authType: "oauth" };
@@ -101,7 +103,7 @@ test("Codex quota defaults on, follows the login, and shows weekly or dual rings
     localStorage.setItem("pi_n_language_v1", "en");
     localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Usage", lastOpened: 1 }]));
   }, repository);
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5);
     const body = route.request().postDataJSON();
     if (command === "provider_auth" && body.operation === "codex_usage") {
@@ -109,9 +111,9 @@ test("Codex quota defaults on, follows the login, and shows weekly or dual rings
       return route.fulfill({ json: { result: usage } });
     }
     const defaults = {
-      bootstrap, save_config: { ...bootstrap, config: body?.config }, history: conversation, snapshot: conversation, load_run: conversation,
+      bootstrap, save_config: { ...bootstrap, snapshot: body?.runId ? conversation : empty, config: body?.config }, history: conversation, snapshot: conversation, load_run: conversation,
       get_file_changes: fixtureFileChanges(body), extension_command: { instance: "standalone", commands: [] },
-      snapshot_if_changed: { version: "fixed", snapshot: null }, repository_status: { repository, valid: true, error: null },
+      snapshot_if_changed: fixturePoll(body, conversation), repository_status: { repository, valid: true, error: null },
       list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
       provider_auth: { ...catalog, providers: [...catalog.providers, provider] },
       pi_extensions: { globalDirectory: "mock", extensions: [] },
@@ -161,6 +163,12 @@ test("Codex quota defaults on, follows the login, and shows weekly or dual rings
     assert.ok(await manage.evaluate(el => el === document.activeElement));
     await page.keyboard.press("Enter");
     assert.equal(await page.evaluate(() => window.lastUsageUrl), "https://chatgpt.com/settings/usage?tab=overview");
+    const switchAccount = panel.getByRole("button", { name: "Switch account" });
+    await page.keyboard.press("Tab");
+    assert.ok(await switchAccount.evaluate(el => el === document.activeElement));
+    await page.keyboard.press("Shift+Tab");
+    assert.ok(await manage.evaluate(el => el === document.activeElement));
+    await page.keyboard.press("Tab");
     await page.keyboard.press("Escape");
     await panel.waitFor({ state: "detached" });
     assert.ok(await ring.evaluate(el => el === document.activeElement));
@@ -178,11 +186,20 @@ test("Codex quota defaults on, follows the login, and shows weekly or dual rings
     usage = { ...usage, plan: "Business", fiveHour: { remaining: 9, resetsAt: now + 18000 }, credits: null };
     await page.locator(".sidebar-theme-btn").click();
     await page.reload({ waitUntil: "domcontentloaded" });
-    await ring.locator('circle[stroke-dasharray="9 100"]').waitFor();
-    assert.equal(await ring.locator("g.provider-usage-low").count(), 1);
-    assert.equal(await ring.locator("g.provider-usage-low circle").last().evaluate(el => getComputedStyle(el).stroke), "rgb(255, 145, 145)");
-    assert.equal(await ring.locator("rect").count(), 0);
-    assert.equal(await ring.locator("g").count(), 2);
+    const fiveHour = ring.locator('path[stroke-dasharray="9 100"]');
+    const weekly = ring.locator('path[stroke-dasharray="80 100"]');
+    await fiveHour.waitFor();
+    assert.equal(await ring.locator("circle").count(), 0);
+    assert.equal(await ring.locator("rect").count(), 1);
+    assert.ok(await fiveHour.evaluate(el => el.getBBox().y + el.getBBox().height < 12), "five-hour arc is above the diamond");
+    assert.ok(await weekly.evaluate(el => el.getBBox().y + el.getBBox().height > 12), "weekly arc curves below the diamond");
+    assert.equal(await ring.locator("path.provider-usage-low").count(), 1);
+    assert.equal(await fiveHour.evaluate(el => getComputedStyle(el).stroke), "rgb(255, 145, 145)");
+    const neutral = await ring.evaluate(el => getComputedStyle(el).color);
+    assert.deepEqual(await ring.locator("path:first-child").evaluateAll(nodes => nodes.map(el => getComputedStyle(el).stroke)),
+      [neutral, neutral]);
+    assert.equal(await weekly.evaluate(el => getComputedStyle(el).stroke), neutral);
+    assert.equal(await ring.locator("rect").evaluate(el => getComputedStyle(el).fill), neutral);
     await checkIconAlignment();
     await ring.hover();
     await panel.getByText("5-hour limit").waitFor();
@@ -218,6 +235,84 @@ test("Codex quota defaults on, follows the login, and shows weekly or dual rings
   } finally { await context.close(); }
 });
 
+test("Codex quota switches accounts through browser OAuth even after the hover card closes", { timeout: 30_000 }, async () => {
+  const context = await browser.newContext({ locale: "en-US", reducedMotion: "reduce" });
+  const provider = { id: "openai-codex", name: "Codex", configured: true, authType: "oauth", methods: [{ id: "oauth", name: "OAuth" }] };
+  const url = "https://auth.openai.com/authorize?state=fixture";
+  const errors = [], requests = [];
+  let login, complete = false, browserPolls = 0;
+  await context.addInitScript(repository => {
+    localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Usage", lastOpened: 1 }]));
+    window.opened = [];
+    window.open = url => { window.opened.push(url); return null; };
+  }, repository);
+  await routeFixtureApi(context, async route => {
+    const command = new URL(route.request().url()).pathname.slice(5);
+    const body = route.request().postDataJSON();
+    if (command === "provider_auth") {
+      const reply = result => route.fulfill({ json: { result } });
+      if (body.operation === "catalog") return reply({ ...catalog, providers: [...catalog.providers, provider] });
+      if (body.operation === "codex_usage") return reply({ weekly: { remaining: complete ? 95 : 12 } });
+      if (body.operation !== "poll") requests.push(body);
+      switch (body.operation) {
+        case "login":
+          login = { id: String(requests.length), provider: provider.id, status: "pending", events: [], prompt: null, error: null };
+          return reply(login);
+        case "poll":
+          if (!login.prompt) return reply({ ...login, prompt: { id: "method", type: "select", message: "Choose", options: [
+            { id: "device_code", label: "Device" }, { id: "browser", label: "Browser" },
+          ] } });
+          browserPolls++;
+          return reply(complete ? { ...login, status: "complete", prompt: null } : { ...login, events: [{ type: "auth_url", url }] });
+        case "respond":
+          login.prompt = { id: "callback", type: "manual_code", message: "Paste callback" };
+          return reply(login);
+        case "cancel": return reply({ ...login, status: "cancelled" });
+        default: throw new Error(`Unexpected provider request: ${body.operation}`);
+      }
+    }
+    const result = {
+      bootstrap, snapshot_if_changed: fixturePoll(body, conversation), repository_status: { repository, valid: true, error: null },
+      extension_command: { instance: "standalone", commands: [] }, list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
+    }[command];
+    return route.fulfill({ json: { result: result ?? null } });
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(8_000);
+  page.on("pageerror", error => errors.push(String(error)));
+  const ring = page.getByRole("img", { name: "Remaining Codex quota" });
+  const panel = page.locator(".provider-usage-card");
+  const switchAccount = panel.getByRole("button", { name: "Switch account" });
+  try {
+    await page.goto(origin, { waitUntil: "domcontentloaded" });
+    await ring.hover();
+    await panel.getByText("12% left").waitFor();
+    const manage = await panel.getByRole("button", { name: "Manage usage" }).boundingBox();
+    const change = await switchAccount.boundingBox();
+    assert.ok(change.x >= manage.x + manage.width && change.y === manage.y);
+    await switchAccount.click();
+    await panel.getByRole("button", { name: "Open the authorization page in your browser" }).waitFor();
+    await panel.getByRole("button", { name: "Cancel sign-in" }).click();
+    await switchAccount.waitFor();
+    assert.equal(await panel.getByText("12% left").count(), 1);
+    await switchAccount.click();
+    await page.locator(".sidebar-theme-btn").hover();
+    await panel.waitFor({ state: "detached" });
+    await page.waitForFunction(() => window.opened.length === 2);
+    assert.equal(await page.locator(".settings-modal").count(), 0);
+    complete = true;
+    await ring.locator('circle[stroke-dasharray="95 100"]').waitFor();
+    assert.ok(browserPolls >= 3);
+    assert.deepEqual(await page.evaluate(() => window.opened), [url, url]);
+    assert.deepEqual(requests.map(body => body.operation), ["login", "respond", "cancel", "login", "respond"]);
+    for (const body of requests) {
+      if (body.operation === "login") assert.deepEqual([body.provider, body.method], [provider.id, "oauth"]);
+      if (body.operation === "respond") assert.deepEqual([body.promptId, body.value], ["method", "browser"]);
+    }
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("Claude quota is independent of Codex and only appears for an Anthropic OAuth login", { timeout: 45_000 }, async () => {
   const context = await browser.newContext({ locale: "en-US", reducedMotion: "reduce" });
   const errors = [];
@@ -226,26 +321,26 @@ test("Claude quota is independent of Codex and only appears for an Anthropic OAu
     localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Usage", lastOpened: 1 }]));
     window.open = url => { window.lastUsageUrl = url; };
   }, repository);
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5);
     const body = route.request().postDataJSON();
     if (command === "provider_auth" && body.operation === "claude_usage") {
       reads++;
       return route.fulfill({ json: { result: {
-        fiveHour: { remaining: 10, resetsAt: Math.floor(Date.now() / 1000) + 18000 }, weekly: { remaining: 0, resetsAt: null },
+        fiveHour: { remaining: 5, resetsAt: Math.floor(Date.now() / 1000) + 18000 }, weekly: { remaining: 0, resetsAt: null },
         sonnet: { remaining: 72, resetsAt: null }, extra: { used: 1.25, limit: 10, currency: "USD" },
       } } });
     }
     if (command === "provider_auth" && body.operation === "codex_usage") {
-      return route.fulfill({ json: { result: { weekly: { remaining: 65 }, plan: "Pro" } } });
+      return route.fulfill({ json: { result: { weekly: { remaining: 5 }, plan: "Pro" } } });
     }
     const providers = [
       { id: "anthropic", name: "Anthropic", configured: true, authType, methods: [] },
       { id: "openai-codex", name: "Codex", configured: true, authType: "oauth", methods: [] },
     ];
     const result = {
-      bootstrap, save_config: { ...bootstrap, config: body.config }, provider_auth: { ...catalog, providers },
-      snapshot_if_changed: { version: "fixed", snapshot: null }, repository_status: { repository, valid: true, error: null },
+      bootstrap, save_config: { ...bootstrap, snapshot: body?.runId ? conversation : empty, config: body.config }, provider_auth: { ...catalog, providers },
+      snapshot_if_changed: fixturePoll(body, conversation), repository_status: { repository, valid: true, error: null },
       extension_command: { instance: "standalone", commands: [] }, list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
       pi_extensions: { globalDirectory: "mock", extensions: [] },
     }[command];
@@ -276,9 +371,13 @@ test("Claude quota is independent of Codex and only appears for an Anthropic OAu
       [["Show remaining Codex quota", true], ["Show remaining Claude quota", true]]);
     await page.locator(".save-config-btn").click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
-    await claude.locator('circle[stroke-dasharray="10 100"]').waitFor();
-    assert.equal(await claude.locator("g.provider-usage-low").count(), 1);
-    assert.equal(await claude.locator("g.provider-usage-low circle").evaluate(el => getComputedStyle(el).stroke), "rgb(239, 68, 68)");
+    await claude.locator('circle[r="6"][stroke-dasharray="5 100"]').waitFor();
+    const orange = await claude.evaluate(el => getComputedStyle(el).color);
+    assert.deepEqual(await claude.locator('circle[r="6"]').evaluateAll(nodes => nodes.map(el => getComputedStyle(el).stroke)),
+      [orange, "rgb(239, 68, 68)"], "only Claude's remaining five-hour arc turns red");
+    assert.equal(await claude.locator('circle[r="10"]').evaluate(el => getComputedStyle(el).stroke), orange,
+      "an exhausted weekly limit leaves only the original track");
+    assert.equal(await claude.locator("rect").count(), 0);
     assert.equal(await claude.locator("svg").getAttribute("width"), "18");
     assert.notEqual(await claude.evaluate(el => getComputedStyle(el).color), await codex.evaluate(el => getComputedStyle(el).color));
     const themeHover = await hoverStyle(page.locator(".sidebar-theme-btn"));
@@ -287,15 +386,20 @@ test("Claude quota is independent of Codex and only appears for an Anthropic OAu
     await claude.click();
     assert.equal(await page.evaluate(() => window.lastUsageUrl), undefined);
     await panel.getByText("Sonnet weekly limit").waitFor();
-    assert.match(await panel.innerText(), /10% left[\s\S]*0% left[\s\S]*72% left[\s\S]*\$1\.25 \/ \$10\.00/);
-    assert.equal(await panel.locator(".provider-usage-low").innerText(), "0% left");
+    assert.equal(await panel.getByRole("button", { name: "Switch account" }).count(), 0);
+    assert.match(await panel.innerText(), /5% left[\s\S]*0% left[\s\S]*72% left[\s\S]*\$1\.25 \/ \$10\.00/);
+    assert.deepEqual(await panel.locator(".provider-usage-low").allInnerTexts(), ["5% left", "0% left"]);
     await panel.getByRole("button", { name: "Manage usage" }).click();
     assert.equal(await page.evaluate(() => window.lastUsageUrl), "https://claude.ai/settings/usage");
     assert.deepEqual(await hoverStyle(codex), themeHover);
     assert.equal(await codex.evaluate(el => getComputedStyle(el).cursor), "default");
     await codex.click();
     assert.equal(await page.evaluate(() => window.lastUsageUrl), "https://claude.ai/settings/usage");
-    await panel.getByText("65% left").waitFor();
+    await panel.getByText("5% left").waitFor();
+    const neutral = await codex.evaluate(el => getComputedStyle(el).color);
+    assert.deepEqual(await codex.locator("circle").evaluateAll(nodes => nodes.map(el => getComputedStyle(el).stroke)),
+      [neutral, "rgb(239, 68, 68)"], "only the remaining weekly arc turns red");
+    assert.equal(await codex.locator("rect").evaluate(el => getComputedStyle(el).fill), neutral);
     assert.doesNotMatch(await panel.innerText(), /Sonnet|Extra usage/);
     authType = "api_key";
     await page.reload({ waitUntil: "domcontentloaded" });
@@ -316,7 +420,7 @@ test("Codex quota refreshes on the active and idle clocks, on completion and on 
   const poll = Promise.withResolvers();
   const snapshot = runId => {
     const active = running.has(runId);
-    return { ...conversation, runId, config: { ...config, model: "openai-codex/test" }, phase: active ? "running" : "completed",
+    return { ...conversation, ...runFixture(runId, active ? 1 : 2, active ? { active: true, live: true } : { turnOutcome: completed(2) }), config: { ...config, model: "openai-codex/test" }, phase: active ? "running" : "completed",
       events: active ? [] : [{ type: "finished", sequence: 2, timestamp: 100 }] };
   };
   let reads = 0, claudeReads = 0;
@@ -324,7 +428,7 @@ test("Codex quota refreshes on the active and idle clocks, on completion and on 
     localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Usage", lastOpened: 1 }]));
     localStorage.setItem("pi_n_codex_usage_v1", "1");
   }, repository);
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5);
     const body = route.request().postDataJSON();
     if (command === "provider_auth" && body.operation === "codex_usage") {
@@ -332,7 +436,8 @@ test("Codex quota refreshes on the active and idle clocks, on completion and on 
       if (reads === 2) await poll.promise;
       if (reads === 8) return route.fulfill({ status: 503, json: { error: "Simulated outage" } });
       if (reads === 9) return route.fulfill({ json: { result: { retryAfterSeconds: 120 } } });
-      return route.fulfill({ json: { result: { plan: "Pro", weekly: { remaining }, credits: null } } });
+      const credits = reads === 6 ? "available" : reads === 7 ? 12.5 : null;
+      return route.fulfill({ json: { result: { plan: "Pro", weekly: { remaining }, credits } } });
     }
     if (command === "provider_auth" && body.operation === "claude_usage") {
       return route.fulfill({ json: { result: { weekly: { remaining: 90 - ++claudeReads } } } });
@@ -342,7 +447,7 @@ test("Codex quota refreshes on the active and idle clocks, on completion and on 
       bootstrap: { ...bootstrap, runs, conversations: fixtureSummaries(runs.map(snapshot)) },
       provider_auth: { ...catalog, providers: ["openai-codex", "anthropic"].map(id =>
         ({ id, name: id, configured: true, authType: "oauth", methods: [] })) },
-      snapshot_if_changed: { version: String(running.size), snapshot: snapshot(body.runId), activity: [] },
+      snapshot_if_changed: { version: String(running.size), snapshot: body.runId ? snapshot(body.runId) : empty, activity: [] },
       extension_command: { instance: "standalone", commands: [] },
       repository_status: { repository, valid: true, error: null }, list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
       pi_extensions: { globalDirectory: "mock", extensions: [] },
@@ -385,7 +490,7 @@ test("Codex quota refreshes on the active and idle clocks, on completion and on 
     await expectRead(6);
     await page.clock.fastForward(12_000);
     await ring.hover();
-    await page.locator(".provider-usage-card").waitFor();
+    await page.locator(".provider-usage-card").getByText("Available", { exact: true }).waitFor();
     assert.equal(reads, 6);
     await page.clock.fastForward(4_000);
     await page.locator(".sidebar-theme-btn").hover();
@@ -395,6 +500,7 @@ test("Codex quota refreshes on the active and idle clocks, on completion and on 
     const card = page.locator(".provider-usage-card");
     const confirmed = await card.innerText();
     assert.match(confirmed, /93% left/);
+    assert.match(confirmed, /Credits\s+12\.5/);
     assert.doesNotMatch(confirmed, /Last updated:/);
     for (const expectedStatus of [503, 200]) {
       const next = page.waitForResponse(res => res.url().endsWith("/api/provider_auth") &&
@@ -418,26 +524,26 @@ test("Codex quota refreshes on the active and idle clocks, on completion and on 
   } finally { poll.resolve(); await context.close(); }
 });
 
-test("Harness defaults enable Feedback and saved choices survive reload", { timeout: 90_000 }, async () => {
+test("Harness defaults disable Feedback and private workspaces and saved choices survive reload", { timeout: 90_000 }, async () => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
-  let savedConfig = { ...config, maxParallel: 0, maxFeedback: 0, isolateParallelNodes: false, strictWorkspaceIsolation: true };
+  let savedConfig = { ...config, maxParallel: 0, maxFeedback: 0 };
   delete savedConfig.autoApprove;
   const errors = [], saves = [];
   await context.addInitScript(({ repository }) => {
     localStorage.setItem("pi_n_language_v1", "en");
     localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Harness defaults", lastOpened: 1 }]));
   }, { repository });
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5);
     const body = route.request().postDataJSON();
     if (command === "save_config") {
       savedConfig = body.config;
       saves.push(savedConfig);
-      return route.fulfill({ json: { result: { ...bootstrap, config: savedConfig } } });
+      return route.fulfill({ json: { result: { ...bootstrap, snapshot: body?.runId ? conversation : empty, config: savedConfig } } });
     }
     const defaults = { bootstrap: { ...bootstrap, config: savedConfig }, history: conversation, snapshot: conversation, load_run: conversation,
       get_file_changes: fixtureFileChanges(body), extension_command: { instance: "standalone", commands: [] },
-      snapshot_if_changed: { version: "fixed", snapshot: null }, repository_status: { repository, valid: true, error: null },
+      snapshot_if_changed: fixturePoll(body, conversation), repository_status: { repository, valid: true, error: null },
       list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] }, provider_auth: catalog,
       pi_extensions: { globalDirectory: "mock", extensions: [] } };
     if (!(command in defaults)) errors.push(`Unexpected API: ${command}`);
@@ -449,10 +555,10 @@ test("Harness defaults enable Feedback and saved choices survive reload", { time
   const modes = page.locator(".landing-screen .prompt-box-mode-btn");
   const harnessCard = page.getByRole("region", { name: "Compile mode settings", exact: true });
   const uiCard = page.getByRole("region", { name: "UI settings", exact: true });
-  const defaultOnHarnessLabels = ["Auto approve Planner graphs", "Post-task Planner review",
-    "Mount Planner write and edit tools"];
+  const defaultOnHarnessLabels = ["Auto approve Planner graphs", "Post-task Planner review"];
   const checkbox = name => harnessCard.getByRole("checkbox", { name, exact: true });
   const feedback = checkbox("Enable Feedback");
+  const privateWorkspaces = checkbox("Private workspaces");
   const maxParallelInput = harnessCard.getByRole("spinbutton", { name: "Parallel agents", exact: true });
   const maxFeedbackInput = harnessCard.getByRole("spinbutton", { name: "Feedback rework budget", exact: true });
   try {
@@ -464,9 +570,11 @@ test("Harness defaults enable Feedback and saved choices survive reload", { time
     assert.equal(await checkbox("Isolate parallel node workspaces").count(), 0);
     assert.equal(await checkbox("Strict workspace isolation").count(), 0);
     assert.equal(await uiCard.getByRole("checkbox", { name: "Hide Auto mode", exact: true }).count(), 0);
-    assert.equal(await feedback.isChecked(), true, "Feedback defaults on when absent from saved settings");
+    assert.equal(await feedback.isChecked(), false);
+    assert.equal(await privateWorkspaces.isChecked(), false);
+    assert.equal(await checkbox("Mount Planner write and edit tools").count(), 0);
     assert.equal(await harnessCard.getByText("Maximum number of automatic rework cycles Feedback can trigger per run (2–40, default 4).", { exact: true }).isVisible(), true);
-    assert.equal(await maxFeedbackInput.isEnabled(), true);
+    assert.equal(await maxFeedbackInput.isEnabled(), false);
     assert.equal(await maxParallelInput.inputValue(), "20", "legacy maxParallel=0 defaults to 20");
     assert.equal(await maxParallelInput.getAttribute("min"), "2");
     assert.equal(await maxParallelInput.getAttribute("max"), "40");
@@ -476,12 +584,14 @@ test("Harness defaults enable Feedback and saved choices survive reload", { time
     assert.equal(await page.locator(".role-model-group").count(), 2);
     await page.locator(".save-config-btn").click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
-    for (const key of ["autoApprove", "postTaskReview", "plannerWriteTools"]) {
+    for (const key of ["autoApprove", "postTaskReview"]) {
       assert.equal(saves[0][key], true, `${key} saves the enabled default`);
     }
     assert.equal(saves[0].maxParallel, 20);
     assert.equal(saves[0].maxFeedback, 4);
-    assert.equal(saves[0].feedbackEnabled, true);
+    assert.equal(saves[0].feedbackEnabled, false);
+    assert.equal(saves[0].isolatedWorkspacesEnabled, false);
+    assert.ok(!("plannerWriteTools" in saves[0]));
     assert.ok(!("isolateParallelNodes" in saves[0]) && !("strictWorkspaceIsolation" in saves[0]));
 
     await openSettings(page);
@@ -493,6 +603,8 @@ test("Harness defaults enable Feedback and saved choices survive reload", { time
     await maxParallelInput.blur();
     assert.equal(await maxParallelInput.inputValue(), "40", "values above 40 clamp to maximum 40");
     await maxParallelInput.fill("24");
+    await privateWorkspaces.check();
+    await feedback.check();
     await maxFeedbackInput.fill("1");
     await maxFeedbackInput.blur();
     assert.equal(await maxFeedbackInput.inputValue(), "2", "feedback budget below 2 clamps to minimum 2");
@@ -504,18 +616,20 @@ test("Harness defaults enable Feedback and saved choices survive reload", { time
     assert.equal(await maxFeedbackInput.isDisabled(), true);
     await page.locator(".save-config-btn").click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
-    for (const key of ["autoApprove", "postTaskReview", "plannerWriteTools"]) {
+    for (const key of ["autoApprove", "postTaskReview"]) {
       assert.equal(saves[1][key], false, `${key} saves an explicit opt-out`);
     }
     assert.equal(saves[1].maxParallel, 24);
     assert.equal(saves[1].maxFeedback, 16);
     assert.equal(saves[1].feedbackEnabled, false);
+    assert.equal(saves[1].isolatedWorkspacesEnabled, true);
     assert.ok(!("isolateParallelNodes" in saves[1]) && !("strictWorkspaceIsolation" in saves[1]));
     await page.reload({ waitUntil: "domcontentloaded" });
     await modes.filter({ hasText: "Compile" }).waitFor();
     await openSettings(page);
     for (const label of defaultOnHarnessLabels) assert.equal(await checkbox(label).isChecked(), false, label);
     assert.equal(await feedback.isChecked(), false);
+    assert.equal(await privateWorkspaces.isChecked(), true);
     assert.equal(await maxFeedbackInput.isDisabled(), true);
     assert.equal(await maxParallelInput.inputValue(), "24");
     assert.equal(await maxFeedbackInput.inputValue(), "16");
@@ -532,18 +646,18 @@ test("home always starts in Direct and Settings groups execution and UI cards cl
     localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Mode fallback", lastOpened: 1 }]));
     if (!localStorage.getItem("pi_n_plan_mode")) localStorage.setItem("pi_n_plan_mode", "graph");
   }, { repository });
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     if (command === "save_config") {
       savedConfig = body.config;
       hideCompileMode = body.hideCompileMode ?? hideCompileMode;
-      return route.fulfill({ json: { result: { ...bootstrap, config: savedConfig, hideCompileMode } } });
+      return route.fulfill({ json: { result: { ...bootstrap, snapshot: body?.runId ? conversation : empty, config: savedConfig, hideCompileMode } } });
     }
     if (command === "plan_goal_stream") return route.fulfill({ status: 500, json: { error: "Mock planning rejected" } });
     const defaults = { bootstrap: { ...bootstrap, config: savedConfig, hideCompileMode, supportsAmbientHooks: true },
-      ambient_hook_runs: [], history: conversation, snapshot: conversation, load_run: conversation,
+      ambient_hook_runs: { runs: [], hasHooks: false }, history: conversation, snapshot: conversation, load_run: conversation,
       get_file_changes: fixtureFileChanges(body), extension_command: { instance: "standalone", commands: [] },
-      snapshot_if_changed: { version: "fixed", snapshot: null }, repository_status: { repository, valid: true, error: null },
+      snapshot_if_changed: fixturePoll(body, conversation), repository_status: { repository, valid: true, error: null },
       list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] }, provider_auth: catalog,
       pi_extensions: { globalDirectory: "mock", extensions: [] } };
     if (!(command in defaults)) errors.push(`Unexpected API: ${command}`);
@@ -574,8 +688,8 @@ test("home always starts in Direct and Settings groups execution and UI cards cl
     const planningCard = page.getByRole("region", { name: "Compile mode settings", exact: true });
     assert.deepEqual(await planningCard.getByRole("checkbox").evaluateAll(inputs => inputs.map(input => input.getAttribute("aria-label"))), [
       "Auto approve Planner graphs", "Post-task Planner review",
-      "Mount Planner write and edit tools", "Enable Feedback",
-    ], "planning, approval and Planner file-tool options share one card");
+      "Private workspaces", "Enable Feedback",
+    ], "planning, approval and graph options share one card");
     assert.deepEqual(await uiCard.getByRole("checkbox").evaluateAll(inputs => inputs.map(input => input.getAttribute("aria-label"))), [
       "Auto-expand chain of thought while running", "Enable Compile mode", "Show execution graph overview",
       "Completion notifications", "Notification sound", "Show remaining Codex quota", "Show remaining Claude quota",
@@ -694,20 +808,20 @@ test("home background saves only after acceptance, persists, and preserves the a
     localStorage.setItem("pi_n_language_v1", "en");
     localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Background", lastOpened: 1 }]));
     localStorage.setItem("pi_n_data_path", "/mock");
-    localStorage.setItem("pi-n-format-1:/mock:pi_n_config", JSON.stringify(config));
+    localStorage.setItem("pi-n-format-v1:/mock:pi_n_config", JSON.stringify(config));
   }, { repository, config });
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5);
     const body = route.request().postDataJSON();
     if (command === "save_config") {
       saves.push(body.config);
       if (failSave) return route.fulfill({ status: 500, json: { error: "Mock save failed" } });
-      return route.fulfill({ json: { result: { ...bootstrap, config: body.config } } });
+      return route.fulfill({ json: { result: { ...bootstrap, snapshot: body?.runId ? conversation : empty, config: body.config } } });
     }
     const defaults = { bootstrap, history: conversation, snapshot: conversation, load_run: conversation,
       storage_usage: { dataBytes: 1024, workspaceBytes: 0, engineBytes: 0, partial: false },
       get_file_changes: fixtureFileChanges(body), extension_command: { instance: "standalone", commands: [] },
-      snapshot_if_changed: { version: "fixed", snapshot: null }, repository_status: { repository, valid: true, error: null },
+      snapshot_if_changed: fixturePoll(body, conversation), repository_status: { repository, valid: true, error: null },
       list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] }, provider_auth: catalog,
       pi_extensions: { globalDirectory: "mock", extensions: [] } };
     if (!(command in defaults)) errors.push(`Unexpected API: ${command}`);
@@ -906,7 +1020,7 @@ test("home background saves only after acceptance, persists, and preserves the a
 
 test("UI settings switch live messages from Steer to Queue without losing interrupt-and-send", { timeout: 45_000 }, async () => {
   const context = await browser.newContext({ locale: "en-US", reducedMotion: "reduce" });
-  const run = { ...conversation, planType: "serial", phase: "running", approved: true,
+  const run = { ...conversation, ...runFixture("saved", 1, workerActivity), planType: "serial", phase: "running", approved: true,
     graph: { ...conversation.graph, nodes: [{ id: "task", task: "Work" }] },
     nodes: { task: { status: "running", revision: 1, instruction: "Work" } },
     executions: [{ id: "live", node: "task", revision: 1, attempt: 1, status: "running", startedAt: 1, outputBytes: 0 }] };
@@ -916,7 +1030,7 @@ test("UI settings switch live messages from Steer to Queue without losing interr
     localStorage.setItem("pi_n_language_v1", "en");
     localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Queue", lastOpened: 1 }]));
   }, repository);
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5);
     const body = route.request().postDataJSON();
     if (command === "control") {
@@ -924,10 +1038,11 @@ test("UI settings switch live messages from Steer to Queue without losing interr
       const target = { timestamp: Date.now(), execution_id: "live", request_id: body.requestId };
       run.events = [{ ...target, type: "steered", sequence: 1, node: "task", instruction: body.instruction },
         { ...target, type: "node_steer_status", sequence: 2, status: "queued" }];
+      Object.assign(run, runFixture(run.runId, 2, workerActivity));
     }
-    const results = { bootstrap: initial, save_config: { ...initial, config: body?.config },
-      history: run, load_run: run, snapshot: run, control: run, composer_command: { snapshot: run, messages: [] },
-      snapshot_if_changed: { version: "fixed", snapshot: null }, repository_status: { repository, valid: true },
+    const results = { bootstrap: initial, save_config: { ...initial, snapshot: body?.runId ? run : empty, config: body?.config },
+      history: run, load_run: run, snapshot: run, control: run, composer_command: { executionId: "live", snapshot: run, messages: [] },
+      snapshot_if_changed: fixturePoll(body, run), repository_status: { repository, valid: true },
       get_file_changes: fixtureFileChanges(body), extension_command: { instance: "standalone", commands: [] },
       list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] }, provider_auth: catalog,
       pi_extensions: { globalDirectory: "mock", extensions: [] } };
@@ -967,7 +1082,7 @@ test("UI settings switch live messages from Steer to Queue without losing interr
 test("Graph status labels and sidebar logo keep their colors when display preferences change", { timeout: 30_000 }, async () => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" });
   const runningGraph = {
-    ...conversation, planType: "graph", phase: "running", approved: true,
+    ...conversation, ...runFixture("saved", 1, { active: true, live: true, activity: ["nodeRunning"] }), planType: "graph", phase: "running", approved: true,
     graph: { ...conversation.graph, nodes: [{ id: "task", task: "Run a task" }, { id: "done", task: "Finished task" }] },
     nodes: {
       task: { status: "running", revision: 1, head: null, instruction: "", error: null },
@@ -981,14 +1096,14 @@ test("Graph status labels and sidebar logo keep their colors when display prefer
       localStorage.setItem("pi_n_language_v1", "en");
       localStorage.setItem("pi_n_projects", JSON.stringify([{ id: path, path, name: "Background", lastOpened: 1 }]));
     }, repository);
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       if (command === "save_config") graphBootstrap = { ...graphBootstrap, config: body.config };
       const results = {
-        bootstrap: graphBootstrap, save_config: graphBootstrap, history: runningGraph, snapshot: runningGraph, load_run: runningGraph,
+        bootstrap: graphBootstrap, save_config: { ...graphBootstrap, snapshot: body.runId ? runningGraph : empty }, history: runningGraph, snapshot: runningGraph, load_run: runningGraph,
         get_file_changes: fixtureFileChanges(body), extension_command: { instance: "standalone", commands: [] },
-        snapshot_if_changed: { version: "fixed", snapshot: null }, repository_status: { repository, valid: true, error: null },
+        snapshot_if_changed: fixturePoll(body, runningGraph), repository_status: { repository, valid: true, error: null },
         list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] }, provider_auth: catalog,
         pi_extensions: { globalDirectory: "mock", extensions: [] },
       };
@@ -1067,7 +1182,7 @@ test("execution graph overview defaults on, sits under Compile, and commits only
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
   const graphSnapshot = {
     ...conversation,
-    runId: "graph-overview",
+    ...settledFixture("graph-overview", 1),
     planType: "graph",
     originalGoal: "Graph overview test",
     graph: {
@@ -1086,15 +1201,15 @@ test("execution graph overview defaults on, sits under Compile, and commits only
     localStorage.setItem("pi_n_language_v1", "en");
     localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Overview", lastOpened: 1 }]));
     localStorage.setItem("pi_n_data_path", "/mock");
-    localStorage.setItem("pi-n-format-1:/mock:pi_n_config", JSON.stringify(config));
+    localStorage.setItem("pi-n-format-v1:/mock:pi_n_config", JSON.stringify(config));
   }, { repository, config });
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5);
     const body = route.request().postDataJSON();
     if (command === "save_config") {
       saves.push(body.config);
       if (failSave) return route.fulfill({ status: 500, json: { error: "Mock save failed" } });
-      return route.fulfill({ json: { result: { ...bootstrap, config: body.config } } });
+      return route.fulfill({ json: { result: { ...bootstrap, snapshot: body?.runId ? graphSnapshot : empty, config: body.config } } });
     }
     const defaults = {
       bootstrap: { ...bootstrap, runs: [graphSnapshot.runId], conversations: fixtureSummaries([graphSnapshot]) },
@@ -1102,7 +1217,7 @@ test("execution graph overview defaults on, sits under Compile, and commits only
       snapshot: body?.runId === graphSnapshot.runId ? graphSnapshot : empty,
       load_run: body?.runId === graphSnapshot.runId ? graphSnapshot : empty,
       get_file_changes: fixtureFileChanges(body), extension_command: { instance: "standalone", commands: [] },
-      snapshot_if_changed: { version: "fixed", snapshot: null },
+      snapshot_if_changed: fixturePoll(body, graphSnapshot),
       repository_status: { repository, valid: true, error: null },
       list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] }, provider_auth: catalog,
       pi_extensions: { globalDirectory: "mock", extensions: [] },
@@ -1173,6 +1288,11 @@ test("execution graph overview defaults on, sits under Compile, and commits only
   }
 });
 
+function notificationTurn(runId, executionId, status) {
+  return status === "running" ? runFixture(runId, 1, workerActivity) :
+    runFixture(runId, 2, { turnOutcome: completed(2, { sequence: 2, source: { kind: "execution", executionId } }) });
+}
+
 test("completion notifications default to on, notify with agent final output when unfocused, and can be disabled in UI settings", { timeout: 90_000 }, async () => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
   const otherRepository = "/mock/other";
@@ -1182,7 +1302,7 @@ test("completion notifications default to on, notify with agent final output whe
   let execStatus = "running";
   const makeLiveSnapshot = () => ({
     ...empty,
-    runId: "notify-run",
+    ...notificationTurn("notify-run", "exec-notify-1", execStatus),
     title: "Refactor parser",
     planType: "serial",
     approved: true,
@@ -1210,7 +1330,7 @@ test("completion notifications default to on, notify with agent final output whe
       pid: null,
       metrics: null,
     }],
-    events: [{ sequence: execStatus === "completed" ? 2 : 1, timestamp: 2000, type: "status" }],
+    events: [{ sequence: execStatus === "completed" ? 2 : 1, timestamp: 2000, type: execStatus === "completed" ? "finished" : "started", execution_id: "exec-notify-1" }],
   });
   const finalAssistantJsonl = JSON.stringify({
     type: "message_end",
@@ -1246,11 +1366,11 @@ test("completion notifications default to on, notify with agent final output whe
     window.Notification = MockNotification;
   }, { repository, otherRepository });
 
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5);
     const body = route.request().postDataJSON();
     if (command === "save_config") {
-      return route.fulfill({ json: { result: { ...bootstrap, config: body.config, runs: ["notify-run"], conversations: fixtureSummaries([makeLiveSnapshot()]) } } });
+      return route.fulfill({ json: { result: { ...bootstrap, snapshot: body?.runId ? makeLiveSnapshot() : empty, config: body.config, runs: ["notify-run"], conversations: fixtureSummaries([makeLiveSnapshot()]) } } });
     }
     if (command === "bootstrap") {
       return route.fulfill({ json: { result: { ...bootstrap, snapshot: empty, runs: ["notify-run"], conversations: fixtureSummaries([makeLiveSnapshot()]) } } });
@@ -1309,8 +1429,8 @@ test("completion notifications default to on, notify with agent final output whe
     await page.waitForFunction(() => window.__sentNotifications.length === 1);
     const first = await page.evaluate(() => window.__sentNotifications[0]);
     assert.deepEqual(first, {
-      title: "Refactor parser",
-      body: "Parser refactor is complete. Would you like me to run benchmarks next?",
+      title: "Parser refactor is complete.",
+      body: "Would you like me to run benchmarks next?",
       silent: true,
     });
 
@@ -1393,7 +1513,7 @@ test("completion notification fires for the currently viewed conversation when h
   const hiddenPollVersions = [];
   const makeLiveSnapshot = () => ({
     ...empty,
-    runId: "viewed-notify-run",
+    ...notificationTurn("viewed-notify-run", "exec-viewed-1", execStatus),
     title: "Hidden active run",
     planType: "serial",
     approved: true,
@@ -1421,7 +1541,7 @@ test("completion notification fires for the currently viewed conversation when h
       pid: null,
       metrics: null,
     }],
-    events: [{ sequence: execStatus === "completed" ? 2 : 1, timestamp: 2000, type: "status" }],
+    events: [{ sequence: execStatus === "completed" ? 2 : 1, timestamp: 2000, type: execStatus === "completed" ? "finished" : "started", execution_id: "exec-viewed-1" }],
   });
   const finalAssistantJsonl = JSON.stringify({
     type: "message_end",
@@ -1450,7 +1570,7 @@ test("completion notification fires for the currently viewed conversation when h
     window.Notification = MockNotification;
   }, { repository });
 
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5);
     const body = route.request().postDataJSON();
     if (command === "bootstrap") {
@@ -1463,7 +1583,7 @@ test("completion notification fires for the currently viewed conversation when h
         const unchanged = body.version === snapshotVersion;
         return route.fulfill({ json: { result: { version: snapshotVersion, snapshot: unchanged ? null : makeLiveSnapshot(), activity: [] } } });
       }
-      return route.fulfill({ json: { result: { version: "idle", snapshot: null, activity: [] } } });
+      return route.fulfill({ json: { result: fixturePoll(body, empty, "idle") } });
     }
     if (command === "get_execution_output") {
       return route.fulfill({
@@ -1518,8 +1638,8 @@ test("completion notification fires for the currently viewed conversation when h
     await page.waitForFunction(() => window.__sentNotifications.length === 1, null, { timeout: 10_000 });
     const received = await page.evaluate(() => window.__sentNotifications[0]);
     assert.deepEqual(received, {
-      title: "Hidden active run",
-      body: "Finished while window was hidden.",
+      title: "Finished while window was hidden.",
+      body: "Conversation completed",
     });
     assert.deepEqual(errors, []);
   } finally {
@@ -1539,7 +1659,7 @@ test("accent color stages with Settings, keeps sidebar cards gray and updates bu
   })}\n`;
   const activeRun = {
     ...empty,
-    runId: "accent-run",
+    ...runFixture("accent-run", 1, workerActivity),
     title: "Accent test prompt",
     planType: "serial",
     approved: true,
@@ -1591,14 +1711,14 @@ test("accent color stages with Settings, keeps sidebar cards gray and updates bu
     localStorage.setItem("pi_n_language_v1", "en");
     localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Accent workspace", lastOpened: 1 }]));
   }, { repository });
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5);
     const body = route.request().postDataJSON();
     if (command === "save_config") {
       if (failSave) return route.fulfill({ status: 500, json: { error: "save rejected" } });
       savedConfig = body.config;
       saves.push(savedConfig);
-      return route.fulfill({ json: { result: { ...accentBootstrap, config: savedConfig } } });
+      return route.fulfill({ json: { result: { ...accentBootstrap, snapshot: body?.runId ? activeRun : empty, config: savedConfig } } });
     }
     if (command === "get_execution_output") {
       return route.fulfill({
@@ -1623,7 +1743,7 @@ test("accent color stages with Settings, keeps sidebar cards gray and updates bu
       load_run: activeRun,
       get_file_changes: fixtureFileChanges(body),
       extension_command: { instance: "standalone", commands: [] },
-      snapshot_if_changed: { version: "accent-v1", snapshot: null, activity: [] },
+      snapshot_if_changed: fixturePoll(body, activeRun, "accent-v1"),
       repository_status: { repository, valid: true, error: null },
       list_plannings: [],
       list_files: { files: [] },
@@ -1834,7 +1954,7 @@ test("custom hex accent color validates input, updates preview, applies on save,
   const errors = [];
   const runningConversation = {
     ...conversation,
-    runId: "custom-accent-run",
+    ...runFixture("custom-accent-run", 1, { active: true, live: true, activity: ["nodeRunning"] }),
     phase: "running",
     originalGoal: "Custom hex accent", graph: { nodes: [{ id: "step", task: "Work" }], edges: [] },
     nodes: { step: { status: "running", revision: 1, head: null, instruction: "", error: null } },
@@ -1844,20 +1964,20 @@ test("custom hex accent color validates input, updates preview, applies on save,
     localStorage.setItem("pi_n_language_v1", "en");
     localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Custom Accent", lastOpened: 1 }]));
     localStorage.setItem("pi_n_data_path", "/mock");
-    localStorage.setItem("pi-n-format-1:/mock:pi_n_config", JSON.stringify(config));
+    localStorage.setItem("pi-n-format-v1:/mock:pi_n_config", JSON.stringify(config));
   }, { repository, config });
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5);
     const body = route.request().postDataJSON();
     const defaults = {
       bootstrap: { ...bootstrap, runs: [runningConversation.runId], conversations: fixtureSummaries([runningConversation]) },
-      save_config: { ...bootstrap, config: body?.config ?? config },
+      save_config: { ...bootstrap, snapshot: body?.runId ? runningConversation : empty, config: body?.config ?? config },
       history: runningConversation,
       snapshot: runningConversation,
       load_run: runningConversation,
       get_file_changes: fixtureFileChanges(body),
       extension_command: { instance: "standalone", commands: [] },
-      snapshot_if_changed: { version: "fixed", snapshot: null },
+      snapshot_if_changed: fixturePoll(body, runningConversation),
       repository_status: { repository, valid: true, error: null },
       list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] }, provider_auth: catalog,
       pi_extensions: { globalDirectory: "mock", extensions: [] },

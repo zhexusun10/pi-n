@@ -1,0 +1,60 @@
+import { MODEL_ROLES, THINKING_LEVELS } from "../../engine/contracts/run-vocabulary.generated";
+import { defaultConfig, type Config, type RoleModelConfig, type ThinkingLevel } from "../types";
+
+const record = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+const thinkingLevels = new Set<string>(THINKING_LEVELS);
+const modelRoles = new Set<string>(MODEL_ROLES);
+const isThinkingLevel = (value: unknown): value is ThinkingLevel => typeof value === "string" && thinkingLevels.has(value);
+
+function validModel(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const slash = value.indexOf("/");
+  return value === "" || (slash > 0 && !!value.slice(0, slash).trim() && !!value.slice(slash + 1).trim());
+}
+
+export function settingsFields(value: unknown): Partial<Config> | null {
+  if (!record(value)) return null;
+  const result: Partial<Config> = {};
+  if (typeof value.repository === "string") result.repository = value.repository;
+  if (validModel(value.model)) result.model = value.model;
+  if (isThinkingLevel(value.thinkingLevel)) result.thinkingLevel = value.thinkingLevel;
+  for (const key of ["maxParallel", "maxFeedback"] as const) {
+    if (typeof value[key] === "number" && Number.isSafeInteger(value[key]) && value[key] >= 0) result[key] = value[key];
+  }
+  for (const key of ["autoApprove", "postTaskReview", "isolatedWorkspacesEnabled", "feedbackEnabled"] as const) {
+    if (typeof value[key] === "boolean") result[key] = value[key];
+  }
+  if (record(value.roleModels)) {
+    const roles: NonNullable<Config["roleModels"]> = {};
+    for (const role of MODEL_ROLES) {
+      const model = value.roleModels[role];
+      if (!record(model)) continue;
+      const settings: RoleModelConfig = { model: validModel(model.model) ? model.model : "" };
+      if (isThinkingLevel(model.thinkingLevel)) settings.thinkingLevel = model.thinkingLevel;
+      if (settings.model || settings.thinkingLevel) roles[role] = settings;
+    }
+    if (Object.keys(roles).length) result.roleModels = roles;
+  }
+  return result;
+}
+
+// Only preferences default field by field. A Run's recorded configuration
+// must instead pass wire validation unchanged. The opaque execution environment
+// is owned by the backend, never restored from localStorage.
+export function settingsDefaults(value: unknown): Config {
+  return { ...defaultConfig, ...settingsFields(value),
+    ...(record(value) && record(value.environment) && { environment: value.environment }) };
+}
+
+export function validRoleProfile(value: unknown) {
+  return record(value) && typeof value.model === "string" &&
+    (value.thinkingLevel === undefined || isThinkingLevel(value.thinkingLevel));
+}
+
+export function validModelProfile(value: unknown) {
+  return record(value) && typeof value.model === "string" && isThinkingLevel(value.thinkingLevel) &&
+    (value.roleModels === undefined || (record(value.roleModels) &&
+      Object.entries(value.roleModels).every(([role, profile]) =>
+        modelRoles.has(role) && validRoleProfile(profile))));
+}

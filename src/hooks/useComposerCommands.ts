@@ -1,7 +1,7 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { availableCatalogModels, roleModelConfig, normalizeModelThinkingLevels, updateRoleModelConfig } from "../modelConfig";
-import type { ThinkingLevel } from "../types";
+import type { PlanMode, ThinkingLevel } from "../types";
 import { providerAuth } from "../services/providerAuth";
 import { piExtensions } from "../services/piExtensions";
 import { ambientApi } from "../services/backend/ambient";
@@ -27,7 +27,6 @@ function scoreMatch(candidate: string, query: string): number {
 type CommandTarget = QueueOwner | { repository?: string };
 type CommandAddress = CommandTarget & CommandInvocation;
 type CommandSession = { address: CommandAddress; requests: ExtensionUIRequest[] };
-type StandaloneCommandState = { status: 'pending' | 'complete' | 'cancelled' | 'failed'; events: ExtensionUIRequest[]; error?: string };
 type CommandCatalog = { catalog: PiCommandCatalog; target: CommandTarget; draftId?: string };
 class CommandCatalogError extends Error {}
 type CommandCatalogState = { key: string; result?: CommandCatalog; loading: boolean; error: string };
@@ -56,7 +55,7 @@ async function cancelDialogs(address: CommandAddress, requests: ExtensionUIReque
 }
 
 export function useComposerCommands({ text, repository, runId, node, nodeSessionId, isMerger, liveOwner, planMode, conversationModel, extensionDraftIds, draftKey, setText }: {
-  text: string; repository?: string; runId?: string; node?: string; nodeSessionId?: string; isMerger: boolean; planMode?: string; conversationModel?: boolean;
+  text: string; repository?: string; runId?: string; node?: string; nodeSessionId?: string; isMerger: boolean; planMode?: PlanMode; conversationModel?: boolean;
   liveOwner?: QueueOwner | null;
   extensionDraftIds: Map<string, string>; draftKey: string;
   setText: (text: string) => void;
@@ -81,9 +80,8 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
   const settings = effectiveConfig ? roleModelConfig(effectiveConfig, role, context?.envOverrides)
     : { model: "", thinkingLevel: "low" as ThinkingLevel };
   const home = liveOwner === undefined && !runId && !node && Boolean(commandRepository);
-  const plannerWriteTools = context?.config.plannerWriteTools !== false;
   const [refreshRevision, setRefreshRevision] = useState(0);
-  const catalogKey = JSON.stringify([scopeKey, selectionRevision, settings.model, settings.thinkingLevel, plannerWriteTools, refreshRevision]);
+  const catalogKey = JSON.stringify([scopeKey, selectionRevision, settings.model, settings.thinkingLevel, refreshRevision]);
   const catalogIdentity = useRef(catalogKey);
   catalogIdentity.current = catalogKey;
   const [commandCatalog, setCommandCatalog] = useState<CommandCatalogState>({ key: catalogKey, loading: false, error: '' });
@@ -163,15 +161,15 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
         if (!liveOwner || !runId || liveOwner.runId !== runId || liveOwner.node !== node ||
             !(liveOwner.executionId ?? liveOwner.planningId)) throw new CommandCatalogError(t("会话已切换，请重试。"));
         const target = { ...liveOwner };
-        const catalog = await conversationApi.composerCommand<PiCommandCatalog>({ ...target, operation: "catalog" });
+        const catalog = await conversationApi.composerCommand({ ...target, operation: "catalog" });
         if (!isCommandCatalog(catalog) || "draftId" in catalog) throw new CommandCatalogError(t("扩展指令加载失败，请重试。"));
         return { catalog, target };
       }
       const activeDraftId = home ? extensionDraftIds.get(draftKey) : undefined;
       const sameDraft = () => current() && extensionDraftIds.get(draftKey) === activeDraftId;
-      const read = (draftId?: string) => conversationApi.extensionCommand<PiCommandCatalog & { draftExpired?: boolean; draftId?: string }>({
+      const read = (draftId?: string) => conversationApi.extensionCommand({
         repository: commandRepository, model: settings.model, operation: 'catalog', nodeScope: !!modelNode, mode: commandMode,
-        ...(home ? { home, draftId, plannerWriteTools, thinkingLevel: settings.thinkingLevel, refresh } : {}),
+        ...(home ? { home, draftId, thinkingLevel: settings.thinkingLevel, refresh } : {}),
       });
       let draftId = home ? activeDraftId ?? menuDraft.current : undefined;
       let catalog = await read(draftId);
@@ -185,7 +183,7 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
         draftId = undefined;
         catalog = await read();
       }
-      if (!isCommandCatalog(catalog)) throw new CommandCatalogError(t("扩展指令加载失败，请重试。"));
+      if (catalog?.draftExpired || !isCommandCatalog(catalog)) throw new CommandCatalogError(t("扩展指令加载失败，请重试。"));
       if (home && (!sameDraft() || (draftId && draftId !== catalog.draftId) ||
           (catalog.draftId && catalog.draftId !== catalog.instance))) {
         if (!draftId && catalog.draftId === catalog.instance) {
@@ -208,7 +206,7 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
     catalogRequest.current = { key: catalogKey, task };
     return task;
   }, [catalogKey, runId, node, modelNode, commandRepository, settings.model, settings.thinkingLevel,
-    draftKey, extensionDraftIds, home, commandMode, plannerWriteTools]);
+    draftKey, extensionDraftIds, home, commandMode]);
   const menu = argument ? "models" : slashQuery(text) !== undefined || loginQuery !== undefined ? "commands" : null;
   // An old slash left on screen during hand-off is not a new menu request.
   const submitting = !!scope.current.detach;
@@ -295,6 +293,9 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
     };
     const command = parseSlashCommand(text);
     if (!command || command.name.startsWith("skill:")) return "prompt";
+    // A draft may be editable before the writer is addressable. Never fall
+    // through to a standalone command, or rename/change models on a preview.
+    if (liveOwner === null) throw new CommandCatalogError(t("会话已切换，请重试。"));
     const ensureNoAttachment = () => {
       if (options?.hasAttachment) throw new Error(t("Pi 指令不能携带附件，请先移除附件。"));
     };
@@ -483,7 +484,7 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
         // An abandoned invocation keeps draining only its own dialogs. Join an
         // in-flight poll before the final drain of events preceding the ack.
         let polling: Promise<void> | null = null;
-        const poll = () => polling ??= conversationApi.composerCommand<ExtensionUIRequest[]>({ ...address, operation: "poll" })
+        const poll = () => polling ??= conversationApi.composerCommand({ ...address, operation: "poll" })
           .then(events => isActive() ? applyEvents(events) : cancelDialogs(address, events))
           .catch(() => { if (!isActive()) clearInterval(timer); }).finally(() => { polling = null; });
         const timer = setInterval(poll, 200);
@@ -515,7 +516,7 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
             ? { timeoutRunId: runId, timeoutNodeSessionId: modelNode ? nodeSessionId : undefined } : {}),
           draftId: resolved.draftId, text: commandText });
         while (isActive()) {
-          const state = await conversationApi.extensionCommand<StandaloneCommandState>({ ...address, operation: 'poll' });
+          const state = await conversationApi.extensionCommand({ ...address, operation: 'poll' });
           if (!isActive()) return "menu";
           applyEvents(state.events);
           if (state.status === 'failed') throw new Error(state.error);

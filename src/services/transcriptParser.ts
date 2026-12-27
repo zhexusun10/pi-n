@@ -1,7 +1,8 @@
+import { TRANSCRIPT } from "../../engine/contracts/execution.generated";
 import type { ImageAttachment, TranscriptItem } from "../types";
 import { utf8Bytes } from "../lib/BoundedLruCache";
 import { extensionErrorText } from "./extensionErrors";
-import { matchRequestedUserTurn, restoreLegacyPlannerMessage, type LegacyPlannerSteers, plannerMessageSteerId, plannerContentText, stripPlannerContext } from "./plannerText";
+import { plannerMessageSteerId, plannerContentText, stripPlannerContext } from "./plannerText";
 import { closeThinkingItems, finalizeThinkingItems, finishThinkingTags, updateThinkingItems, visitThinkingTagDelta, type ThinkingTagState } from "./thinkingTranscript";
 import { createCompactionTranscriptItem, extractCompactionInfo } from "./compactionEvent";
 import {
@@ -19,6 +20,8 @@ import { finalToolCallIds, findToolCallIndex, laterToolPhase, pruneToolPlacehold
 import { toolOutcome } from "./toolOutcome";
 import { settleInterruptedItems } from "./transcriptSettle";
 import { backfillAssistantText, lastMessagePartIndex, markAssistantReply, markFirstText } from "./transcriptUpdates";
+
+const RecordType = TRANSCRIPT.records;
 
 function imageContent(content: unknown): ImageAttachment[] | undefined {
   if (!Array.isArray(content)) return undefined;
@@ -56,19 +59,12 @@ function finalResponseText(text: string): string {
 export interface TranscriptParseOptions {
   showUserTurns: boolean;
   skipFirstUser: boolean;
-  /** Skip a user turn that appears at the start of an execution log before any
-   * assistant output, so a steer matching the opening task text never replays
-   * the execution's own opening prompt. */
-  skipLeadingUserTurn?: boolean;
-  /** When set, only these normalized user texts become transcript rows. Node
-   * transcripts use it to render steers inline without replaying the task and
-   * continuation turns that the conversation chrome already owns. */
-  userTurnTexts?: readonly string[];
+  /** Tasks and continuations are rendered outside an execution log.
+   * Imported session history and Planner logs also show untagged turns. */
+  onlyTaggedUserTurns?: boolean;
   /** Authoritative request IDs for steers rendered inline even if a Pi
    * extension or prompt template rewrites the user message text. */
   userTurnRequestIds?: readonly string[];
-  /** Confirmed legacy Planner deliveries for just this planning revision. */
-  legacyPlannerSteers?: LegacyPlannerSteers;
   /** Execution attempt owning tool calls parsed from this transcript. */
   executionId?: string;
 }
@@ -337,11 +333,8 @@ export function parseTranscriptChunkLines(
 
   const execution = options.executionId !== undefined || options.userTurnRequestIds !== undefined;
   // A full export can contain thousands of tagged users in a single log.
-  // Do not build either lookup on assistant-only streaming chunks.
+  // Do not build the lookup on assistant-only streaming chunks.
   let ids: Set<string> | undefined;
-  let texts: Set<string> | undefined;
-  const requestedText = (text: string) => matchRequestedUserTurn(text,
-    options.userTurnTexts && (texts ??= new Set(options.userTurnTexts)));
   const userCursor = (offset: unknown) => {
     const explicit = typeof offset === "number";
     const userTurnOffset = explicit ? offset : lineOffset;
@@ -350,24 +343,18 @@ export function parseTranscriptChunkLines(
 
   const pushSessionMessage = (
     message: any, entryId?: string, explicitOffset?: number, envelopeRawRange?: [number, number],
-    isLeadingFragment = false, entryTimestamp?: unknown,
+    entryTimestamp?: unknown,
   ) => {
     if (!message || typeof message !== "object") return;
     if (message.role === "user") {
       settleTurn();
-      if (!options.showUserTurns) return;
-      if (options.skipLeadingUserTurn && !state.seenFirstUser && !isLeadingFragment && currentItems.length === 0) {
-        state.seenFirstUser = true;
-        return;
-      }
-      const user = restoreLegacyPlannerMessage(message, options.legacyPlannerSteers);
-      const steerId = plannerMessageSteerId(user);
-      const rawText = stripPlannerContext(plannerContentText(user.content)).trim();
+      if (!options.showUserTurns || options.onlyTaggedUserTurns) return;
+      const steerId = plannerMessageSteerId(message);
+      const text = stripPlannerContext(plannerContentText(message.content)).trim();
       const id = entryId && (execution ? `session_user_${entryId}` : `session_user_${state.source}_${entryId}`);
       if (id && currentItems.some(item => item.id === id)) return;
-      const images = imageContent(user.content);
-      const text = requestedText(rawText);
-      if (text === null || (!text && !images)) return;
+      const images = imageContent(message.content);
+      if (!text && !images) return;
       const first = !state.seenFirstUser;
       state.seenFirstUser = true;
       if (first && options.skipFirstUser) return;
@@ -449,17 +436,17 @@ export function parseTranscriptChunkLines(
       // Final response is the terminal plain-text suffix of an execution, not
       // JSONL. Even valid JSON (including event-shaped examples) is Markdown
       // content here; only an explicit source boundary can resume event parsing.
-      if (state.inFinalResponse && event?.type !== "pi_n_planning_source") {
+      if (state.inFinalResponse && event?.type !== RecordType.Source) {
         appendFinalResponseLine(rawLine);
         continue;
       }
       parsedJson = true;
       if (!event || typeof event !== "object") continue;
-      if (state.leadingToolIds === undefined && (event.type === "message_start" || event.type === "message" ||
-          event.type === "agent_end" || event.type === "agent_settled" || event.type === "pi_n_process_started" ||
-          event.type === "pi_n_process_exited" || event.type === "pi_n_planning_source" ||
-          (event.type === "message_end" && event.message?.role !== "assistant"))) state.leadingToolIds = null;
-      if (event.type === "pi_n_planning_source") {
+      if (state.leadingToolIds === undefined && (event.type === RecordType.MessageStart || event.type === RecordType.InheritedMessage ||
+          event.type === RecordType.AgentEnded || event.type === RecordType.Settled || event.type === RecordType.ProcessStarted ||
+          event.type === RecordType.ProcessExited || event.type === RecordType.Source ||
+          (event.type === RecordType.MessageEnd && event.message?.role !== "assistant"))) state.leadingToolIds = null;
+      if (event.type === RecordType.Source) {
         resetThinkingTags();
         state.source = event.planningId || "planner";
         state.pendingUserStart = false;
@@ -477,42 +464,30 @@ export function parseTranscriptChunkLines(
       state.inFinalResponse = false;
       state.finalResponseSuppressed = false;
 
-      if ((event.type === "message_start" || event.type === "message_end") && event.message?.role === "user") {
+      if ((event.type === RecordType.MessageStart || event.type === RecordType.MessageEnd) && event.message?.role === "user") {
         settleTurn();
         if (!options.showUserTurns) continue;
         // As in execution_request_id, a Planner user is not evidence for
         // an execution, even if its transport ID names a real request.
         if (execution && Object.hasOwn(event.message, "piNPlannerSteerId")) continue;
         const messageId = event.message.id;
-        const user = restoreLegacyPlannerMessage(event.message, options.legacyPlannerSteers);
+        const user = event.message;
         const steerId = plannerMessageSteerId(user);
         // Only execution logs use the outer request ID as delivery evidence.
-        // A legacy Planner derived that field from arbitrary prompt text.
         const piNRequestId = execution && typeof event.piNRequestId === "string" && event.piNRequestId
           ? event.piNRequestId : undefined;
-        if (!piNRequestId && options.skipLeadingUserTurn && !state.seenFirstUser && !leadingFragment && currentItems.length === 0) {
-          if (event.type === "message_start") {
-            state.pendingUserStart = true;
-            if (messageId) state.userMessageStarts.add(messageId);
-          } else {
-            state.pendingUserStart = false;
-          }
-          state.seenFirstUser = true;
-          continue;
-        }
+        if (!piNRequestId && options.onlyTaggedUserTurns) continue;
         const content = user.content;
-        const rawDisplay = stripPlannerContext(plannerContentText(content)).trim();
-        if (event.type === "message_end") {
+        const display = stripPlannerContext(plannerContentText(content)).trim();
+        if (event.type === RecordType.MessageEnd) {
           if (state.pendingUserStart || (messageId && state.userMessageStarts.has(messageId))) {
             state.pendingUserStart = false;
             continue;
           }
         }
-        const matchedById = !!piNRequestId && (!options.userTurnRequestIds ||
-          (ids ??= new Set(options.userTurnRequestIds)).has(piNRequestId));
-        const display = piNRequestId ? (matchedById ? rawDisplay : null) : requestedText(rawDisplay);
-        if (display === null) continue;
-        if (event.type === "message_start") {
+        if (piNRequestId && options.userTurnRequestIds &&
+            !(ids ??= new Set(options.userTurnRequestIds)).has(piNRequestId)) continue;
+        if (event.type === RecordType.MessageStart) {
           state.pendingUserStart = true;
           if (messageId) state.userMessageStarts.add(messageId);
         }
@@ -520,47 +495,46 @@ export function parseTranscriptChunkLines(
         state.seenFirstUser = true;
         if (first && options.skipFirstUser) continue;
         const images = imageContent(content);
-        if (display.trim() || images || matchedById) currentItems.push({
+        if (display || images || piNRequestId) currentItems.push({
           id: piNRequestId ? `steer_${piNRequestId}` : steerId ? `msg-${steerId}` : execution && messageId ? `user_${messageId}` : rowId("user"),
           type: "text", role: "user", content: display, ...userCursor(event.piNByteOffset), steerRequestId: piNRequestId,
           ...(steerId && !execution ? { plannerSteerId: steerId } : {}),
-          ...(!execution && first && event.type === "message_end" ? { plannerUserEnd: true } : {}),
+          ...(!execution && first && event.type === RecordType.MessageEnd ? { plannerUserEnd: true } : {}),
           piMessageTimestamp: typeof event.message.timestamp === "number" ? event.message.timestamp : undefined,
           images, timestamp: parseTimestampMs(event.message.timestamp) || parseTimestampMs(event.timestamp),
         });
         continue;
       }
 
-      if (event.type === "extension_error") {
+      if (event.type === RecordType.ExtensionError) {
         currentItems.push({ id: rowId("extension_error"), type: "system", role: "assistant",
           content: extensionErrorText(event), isError: true, timestamp: Date.now() });
         continue;
       }
 
-      if (event.type === "message") {
+      if (event.type === RecordType.InheritedMessage) {
         if (!execution && event.message?.role === "user") state.pendingUserStart = false;
-        pushSessionMessage(event.message, event.id, event.piNByteOffset, parseRawRange(event.piNRawRange), leadingFragment, event.timestamp);
+        pushSessionMessage(event.message, event.id, event.piNByteOffset, parseRawRange(event.piNRawRange), event.timestamp);
         continue;
       }
 
-      if (event.type === "message_start" && event.message?.role === "assistant") {
+      if (event.type === RecordType.MessageStart && event.message?.role === "assistant") {
         resetThinkingTags();
         currentItems = closeThinkingItems(currentItems);
         state.assistantStartIndex = currentItems.length;
         continue;
       }
 
-      const thinkingEvent = event.assistantMessageEvent;
-      if (event.type === "message_update" && thinkingEvent?.type === "toolcall_start") {
+      const thinkingEvent = event[TRANSCRIPT.delta.body];
+      if (event.type === RecordType.MessageDelta && thinkingEvent?.type === "toolcall_start") {
         currentItems = closeThinkingItems(currentItems, state.assistantStartIndex);
         resetThinkingTags();
-        const tool = thinkingEvent.partial?.content?.[thinkingEvent.contentIndex];
-        addToolCall(thinkingEvent.id || tool?.id, thinkingEvent.toolName || tool?.name || "tool", thinkingEvent.arguments || tool?.arguments || {},
-          "running", !!(thinkingEvent.argsTruncated || tool?.argsTruncated), thinkingEvent.contentIndex, "generating");
+        addToolCall(thinkingEvent.id, thinkingEvent.toolName || "tool", {},
+          "running", false, thinkingEvent.contentIndex, "generating");
         continue;
       }
 
-      if (event.type === "message_update" && thinkingEvent?.type === "toolcall_end" && thinkingEvent.toolCall) {
+      if (event.type === RecordType.MessageDelta && thinkingEvent?.type === "toolcall_end" && thinkingEvent.toolCall) {
         currentItems = closeThinkingItems(currentItems, state.assistantStartIndex);
         resetThinkingTags();
         const tool = thinkingEvent.toolCall;
@@ -571,20 +545,20 @@ export function parseTranscriptChunkLines(
         continue;
       }
 
-      if (event.type === "message_update" &&
+      if (event.type === RecordType.MessageDelta &&
         ["thinking_start", "thinking_delta", "thinking_end"].includes(thinkingEvent?.type)) {
         const thinkId = rowId("think");
         currentItems = updateThinkingItems(currentItems, thinkingEvent, state.assistantStartIndex, thinkId);
         continue;
       }
 
-      if (event.type === "message_update" && thinkingEvent?.type === "text_delta") {
+      if (event.type === RecordType.MessageDelta && thinkingEvent?.type === "text_delta") {
         visitThinkingTagDelta(thinkingEvent.delta || "", state, appendAssistantPart);
         markFirstText(currentItems, state.assistantStartIndex, event.piNTiming);
         continue;
       }
 
-      if (event.type === "pi_n_bash_backgrounded") {
+      if (event.type === RecordType.JobDetached) {
         if (event.toolCallId) addToolCall(event.toolCallId, "bash", {}, "running", false, undefined, "executing",
           { restoreStart: true, delivery: "background" });
         continue;
@@ -593,7 +567,7 @@ export function parseTranscriptChunkLines(
       // A bounded tail can open in the middle of a long-running tool. Progress
       // still identifies its card even when the start is many megabytes earlier.
       // Do not accumulate cumulative partialResult snapshots as transcript rows.
-      if (event.type === "tool_execution_update") {
+      if (event.type === RecordType.ToolProgress) {
         addToolCall(event.toolCallId, event.toolName || "tool", event.args || {}, "running", !!event.argsTruncated, undefined, "executing", {
           parentToolCallId: event.parentToolCallId,
         });
@@ -601,7 +575,7 @@ export function parseTranscriptChunkLines(
       }
 
       // Tool execution start
-      if (event.type === "tool_execution_start") {
+      if (event.type === RecordType.ToolStarted) {
         if (!event.parentToolCallId) {
           currentItems = closeThinkingItems(currentItems);
           resetThinkingTags();
@@ -615,7 +589,7 @@ export function parseTranscriptChunkLines(
         continue;
       }
 
-      if (event.type === "tool_execution_end") {
+      if (event.type === RecordType.ToolOutcome) {
         settleToolCall(event.toolCallId, event.toolName || "tool", event.result, !!event.isError, event.durationMs, {
           parentToolCallId: event.parentToolCallId,
           fileEvidence: event,
@@ -628,7 +602,7 @@ export function parseTranscriptChunkLines(
       }
 
       // Message end
-      if (event.type === "message_end") {
+      if (event.type === RecordType.MessageEnd) {
         const message = event.message;
         finishThinkingTags(state, appendAssistantPart, message?.role === "assistant" ? message.content : undefined);
         currentItems = closeThinkingItems(currentItems, state.assistantStartIndex);
@@ -703,25 +677,25 @@ export function parseTranscriptChunkLines(
         continue;
       }
 
-      if (event.type === "usage" || (event.type === "entry_appended" && event.entry?.type === "usage")) {
-        const entry = event.type === "entry_appended" ? event.entry : event;
+      if (event.type === RecordType.InheritedUsage || (event.type === RecordType.Entry && event.entry?.type === "usage")) {
+        const entry = event.type === RecordType.Entry ? event.entry : event;
         const notice = collectCacheWarmNotice(noticeTracker, entry);
         if (notice) appendNotices([notice], entry.timestamp ?? event.timestamp);
         continue;
       }
 
-      if (event.type === "branch_summary") {
+      if (event.type === RecordType.BranchSummary) {
         resetNoticeCacheTracking(noticeTracker);
         continue;
       }
 
       // Auto- and manual-compaction: show "Compacting…" while in flight, and
       // emit a collapsible Compacted card once Pi finishes with a result.
-      if (event.type === "compaction_start") {
+      if (event.type === RecordType.Compacting) {
         state.compacting = true;
         continue;
       }
-      if (event.type === "compaction_end" || event.type === "compaction") {
+      if (event.type === RecordType.Compacted || event.type === RecordType.Compaction) {
         state.compacting = false;
         const compaction = extractCompactionInfo(event);
         if (compaction) {
@@ -744,19 +718,14 @@ export function parseTranscriptChunkLines(
         continue;
       }
 
-      // Session start or system info - kept in workspace details, not in chat transcript
-      if (event.type === "session") {
-        continue;
-      }
-
       // A restarted process cannot finish the previous process's background
       // jobs, even if a crash kept its exit marker out of the log.
-      if (event.type === "pi_n_process_started" || event.type === "pi_n_process_exited") {
+      if (event.type === RecordType.ProcessStarted || event.type === RecordType.ProcessExited) {
         state.compacting = false;
         settleTurn("execution");
         continue;
       }
-      if (event.type === "agent_end" || event.type === "agent_settled") {
+      if (event.type === RecordType.AgentEnded || event.type === RecordType.Settled) {
         settleTurn();
         continue;
       }

@@ -75,7 +75,7 @@ export const suites = {
         'markdown-code-copy.test.ts', 'markdown-image-stack.test.ts', 'math-markdown.test.ts', 'markdown-safety.test.ts',
         'transcript-coalescing.test.ts', 'transcript-compaction.test.ts', 'transcript-settle.test.ts',
         'attachment-card.test.ts', 'frontend-performance.test.ts', 'execution-time-took.test.ts',
-        'session-token-usage.test.ts', 'planner-acceptance.test.ts', 'updater.test.ts', 'autostart.test.ts', 'external-link.test.ts', 'context-menu-guard.test.ts',
+        'session-token-usage.test.ts', 'planner-launch.test.ts', 'updater.test.ts', 'autostart.test.ts', 'external-link.test.ts', 'context-menu-guard.test.ts',
         'file-drop.test.ts', 'completion-notifications.test.ts',
       ),
     ],
@@ -128,8 +128,7 @@ export const suites = {
     steps: [cargo('test', '--locked', '--no-default-features', '--features', 'fixture', '--lib', '--',
       'workspace_policy::planner_workspaces::', 'batch_workspace_tests::driver_dag_',
       'environment::tests::dag_', 'publication_driver::tests::dag_merger_',
-      'legacy_batch_checkpoint_replays_a_standalone_turn_before_retry',
-      'old_dag_checkpoints_require_replay',
+      'store::checkpoint::tests::',
       'runtime_pipeline_failure_kind', '--test-threads=2')],
   },
   'pi:host': {
@@ -147,7 +146,7 @@ export const suites = {
       nodeTests('adopt-pi.test.mjs', 'pi-baseline.test.mjs', 'agent-dir.test.mjs',
         'model-visibility.test.mjs', 'ensure-deps.test.mjs', 'dev.test.mjs',
         'planning-trajectory.test.mjs', 'pi-process-contract.test.mjs', 'acp.test.mjs', 'a2a.test.mjs'),
-      sourceTests('pi-compat.test.ts', 'provider-usage.test.ts', 'tool-dispatch.test.ts', 'tool-lifecycle.test.ts', 'tool-result-policy.test.ts',
+      sourceTests('pi-compat.test.ts', 'codemode-freeform.test.ts', 'provider-usage.test.ts', 'tool-dispatch.test.ts', 'tool-lifecycle.test.ts', 'tool-result-policy.test.ts',
         'global-extensions.test.ts', 'extension-commands.test.ts', 'search-credentials.test.ts', 'continuation-context.test.ts'),
       tsxTests('continuity-boundary.test.ts'),
     ],
@@ -274,12 +273,13 @@ export const suites = {
   },
   release: {
     description: 'Release launcher, updater manifest, signing, and workflow contracts; no archive build.',
-    steps: [nodeTests('release-launchers.test.mjs', 'desktop-updater-manifest.test.mjs', 'desktop-signing.test.mjs')],
+    steps: [nodeTests('release-perf.test.mjs', 'release-launchers.test.mjs', 'desktop-updater-manifest.test.mjs', 'desktop-signing.test.mjs')],
   },
   desktop: {
-    description: 'Tauri v2 desktop shell tests, legacy migration, sidecar lifecycle, signing, and packaging contracts.',
+    description: 'Tauri v2 desktop shell tests, sidecar lifecycle, signing, and packaging contracts.',
     steps: [
-      nodeTests('desktop-packaging.test.mjs', 'windows-upgrade-cleanup.test.mjs', 'desktop-updater-manifest.test.mjs', 'desktop-signing.test.mjs'),
+      nodeTests('native-acceptance.test.mjs', 'desktop-packaging.test.mjs', 'windows-upgrade-cleanup.test.mjs', 'desktop-updater-manifest.test.mjs', 'desktop-signing.test.mjs'),
+      productionBuild, // The real sidecar test must not silently use a stale or missing binary.
       desktopCargo('test'),
     ],
   },

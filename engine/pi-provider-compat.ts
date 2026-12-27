@@ -92,7 +92,9 @@ type CatalogReaders = {
     : never]: ModelRuntime[K];
 };
 
-export async function createPiNModelRuntime(options: RuntimeOptions = {}) {
+export type ModelStream = ModelRuntime['streamSimple'];
+
+export async function createPiNModelRuntime(options: RuntimeOptions = {}, adapt?: (stream: ModelStream) => ModelStream) {
   const agentDir = resolveAgentDir();
   const { promptCachePolicy } = await import('./model-visibility.mjs');
   const cachePolicy = promptCachePolicy(agentDir);
@@ -121,7 +123,8 @@ export async function createPiNModelRuntime(options: RuntimeOptions = {}) {
   } satisfies CatalogReaders);
 
   // Only at request time, once Pi has selected a physical model.
-  const streamSimple = runtime.streamSimple.bind(runtime);
+  const send = runtime.streamSimple.bind(runtime);
+  const streamSimple = adapt ? adapt(send) : send;
   runtime.streamSimple = (model, context, options) => streamSimple(cachePolicy(model), context, options);
   return runtime;
 }

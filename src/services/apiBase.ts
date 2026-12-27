@@ -1,4 +1,5 @@
 import { t } from "../i18n";
+import { nextObservation } from "./observationOrder";
 import { classifyBackendUrlError, DesktopBackendError } from "./apiErrors";
 import { getTauriInvoke, isTauriDesktop, isWindowsAutostart } from "./desktopPlatform";
 import { abortReason, awaitWithSignal, withRequestTimeout } from "./requestTimeout";
@@ -84,31 +85,26 @@ export function normalizeBackendBaseUrl(raw: unknown): string {
 const CONNECTING: DesktopBackendState = Object.freeze({ isDesktop: true, phase: "connecting", error: null, closed: false });
 const READY: DesktopBackendState = Object.freeze({ ...CONNECTING, phase: "ready" });
 
-// A new URL or a reconnect to the same port owns a new identity. A write
-// already issued under a previous epoch keeps its original operation token.
-export interface OperationSession {
+// A reconnect (including port reuse) starts a new observation sequence.
+// Resolving a URL alone tells us nothing about the instance behind it.
+export interface BackendInstance {
   readonly lifetime: AbortSignal;
-  readonly keys: Map<string, string>;
-  readonly reconnect: boolean;
-  issued: number;
+  readonly started: number;
   observed: number;
   epoch?: string;
-  pending?: Promise<void>;
 }
 
 interface BackendConnection {
-  readonly operations: OperationSession;
+  readonly instance: BackendInstance;
   readonly lifetime: AbortController;
   state: DesktopBackendState;
   resolution: null | Promise<void> | string | DesktopBackendError;
 }
 
-function newConnection(desktop: boolean, prior?: OperationSession): BackendConnection {
+function newConnection(desktop: boolean): BackendConnection {
   const lifetime = new AbortController();
-  const operations: OperationSession = {
-    lifetime: lifetime.signal, keys: prior?.keys ?? new Map(), reconnect: !!prior, issued: 0, observed: 0,
-  };
-  return { lifetime, operations, state: desktop ? CONNECTING : BROWSER_STATE, resolution: desktop ? null : "" };
+  const instance = { lifetime: lifetime.signal, started: nextObservation(), observed: 0 };
+  return { lifetime, instance, state: desktop ? CONNECTING : BROWSER_STATE, resolution: desktop ? null : "" };
 }
 
 let connection = newConnection(false);
@@ -136,7 +132,7 @@ export function subscribeDesktopBackendState(listener: () => void): () => void {
 /** Retire consumers synchronously, even when the next sidecar reuses the port. */
 export function invalidateBackendBaseUrl(reason?: DesktopBackendError): void {
   const previous = connection;
-  connection = newConnection(isTauriDesktop(), previous.operations);
+  connection = newConnection(isTauriDesktop());
   previous.lifetime.abort(reason);
   notifyStateChange(previous.state);
 }
@@ -149,7 +145,7 @@ function currentConnection(forceRefresh = false): BackendConnection {
   return connection;
 }
 
-export function getOperationSession(): OperationSession { return currentConnection().operations; }
+export function getBackendInstance(): Readonly<BackendInstance> { return currentConnection().instance; }
 
 export function getApiTransportSignal(): AbortSignal { return currentConnection().lifetime.signal; }
 
@@ -265,16 +261,16 @@ function disconnected(error: unknown): DesktopBackendError {
 }
 
 /** Keep the browser path synchronous. Only reads may retry, once, on a rotated port. */
-export function fetchApi(path: string, init?: RequestInit, options: { retrySafe?: boolean; beforeSend?: (session: OperationSession) => void } = {}): Promise<Response> {
+export function fetchApi(path: string, init?: RequestInit, options: { retrySafe?: boolean; beforeSend?: (instance: Readonly<BackendInstance>) => void } = {}): Promise<Response> {
   const signal = init?.signal ?? undefined;
   const send = async (baseUrl: string, owner: BackendConnection) => {
-    const order = ++owner.operations.issued;
+    const order = nextObservation();
     const response = await fetch(joinApiUrl(baseUrl, path), init);
     responseOwners.set(response, { lifetime: owner.lifetime.signal, order });
     return response;
   };
   return withBackend(async (baseUrl, owner) => {
-    options.beforeSend?.(owner.operations);
+    options.beforeSend?.(owner.instance);
     try {
       return await send(baseUrl, owner);
     } catch (error) {
@@ -294,6 +290,10 @@ export function fetchApi(path: string, init?: RequestInit, options: { retrySafe?
   }, signal);
 }
 
+export function responseStart(response: Response) {
+  return responseOwners.get(response)?.order;
+}
+
 /** A late response may still satisfy its caller, but cannot identify the current backend. */
 export function isCurrentApiResponse(response: Response): boolean {
   const owner = responseOwners.get(response);
@@ -302,12 +302,15 @@ export function isCurrentApiResponse(response: Response): boolean {
 
 /** A browser may reuse the same origin across a restart without an IPC
  * reconnect. An older in-flight read must not roll back a newer binding. */
-export function observeOperationEpoch(response: Response, epoch: string): void {
+export function observeBackendInstance(response: Response, epoch?: string): boolean {
   const owner = responseOwners.get(response);
-  const session = getOperationSession();
-  if (!owner || owner.lifetime !== session.lifetime || owner.order < session.observed) return;
-  session.observed = owner.order;
-  session.epoch = epoch;
+  const { instance } = currentConnection();
+  if (!owner || owner.lifetime !== instance.lifetime || owner.order < instance.observed) return false;
+  if (epoch) {
+    instance.observed = owner.order;
+    instance.epoch = epoch;
+  }
+  return true;
 }
 
 export function resetApiBaseForTest(): void {

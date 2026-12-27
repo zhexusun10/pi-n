@@ -12,12 +12,27 @@ fn blob(path: &Path) -> String {
         .unwrap()
         .to_string()
 }
-fn observed(paths: &[&Path], roots: &[(&str, &Path)]) -> RuntimeEvidence {
-    let raw: BTreeMap<_, _> = paths.iter().map(|path| (text(path), blob(path))).collect();
+fn probe(paths: &[&Path]) -> serde_json::Value {
+    let files: BTreeMap<_, _> = paths
+        .iter()
+        .map(|path| (text(&canonical(path).unwrap()), blob(path)))
+        .collect();
+    let references: BTreeMap<_, _> = paths
+        .iter()
+        .map(|path| (text(path), text(&canonical(path).unwrap())))
+        .collect();
+    serde_json::json!({"schema":1, "files":files, "references":references})
+}
+
+fn framed_probe(proof: &serde_json::Value) -> Vec<u8> {
     let mut framed = MARKER.to_vec();
-    framed.extend_from_slice(&serde_json::to_vec(&raw).unwrap());
-    framed.extend_from_slice(b"\0legacy ABI\n");
-    RuntimeEvidence::from_probe(&framed, roots).unwrap().0
+    framed.extend_from_slice(&serde_json::to_vec(proof).unwrap());
+    framed.push(0);
+    framed
+}
+
+fn observed(paths: &[&Path], roots: &[(&str, &Path)]) -> RuntimeEvidence {
+    RuntimeEvidence::from_probe(&framed_probe(&probe(paths)), roots).unwrap().0
 }
 
 #[test]
@@ -32,7 +47,7 @@ fn native_module_carriers_remain_required_byte_evidence() {
     crate::environment::controlled_output(create).unwrap();
     let roots = [("workspace", work.as_path())];
     let binding =
-        super::super::verify(&work, "workspace", "env", "venv", false, &roots, Some(3)).unwrap();
+        super::super::verify(&work, "workspace", "env", "venv", false, &roots).unwrap();
     let mut launch = crate::environment_automatic::resolve(&work, false)
         .unwrap()
         .0
@@ -43,7 +58,7 @@ fn native_module_carriers_remain_required_byte_evidence() {
     launch.path.insert(0, text(python.parent().unwrap()));
     launch.environment = Some(binding.clone());
     super::super::validate_launch(&work, &launch, false).unwrap();
-    let evidence = binding.runtime_evidence.as_ref().unwrap();
+    let evidence = &binding.runtime_evidence;
     let mut query = std::process::Command::new(&python);
     query.args([
         "-I",
@@ -70,7 +85,7 @@ print(json.dumps([str(pathlib.Path(p).resolve()) for p in files]))"#,
         matches!(file, RuntimeFile::External { path, .. } if crate::path_identity::same_path(Path::new(path), Path::new(&carriers[0])))
     ).unwrap().clone();
     let mut corrupted = binding;
-    let files = &mut corrupted.runtime_evidence.as_mut().unwrap().files;
+    let files = &mut corrupted.runtime_evidence.files;
     let file = files.iter_mut().find(|file| **file == carrier).unwrap();
     match file {
         RuntimeFile::External { blob, .. } | RuntimeFile::Root { blob, .. } => {
@@ -87,23 +102,25 @@ fn native_runtime_protocol_preserves_abi_bytes_and_rejects_missing_binding_evide
     let file = temp.path().join("native-input");
     fs::write(&file, "native bytes").unwrap();
     let mut output = b"startup output\n\xff".to_vec();
-    output.extend_from_slice(MARKER);
-    let proof = BTreeMap::from([(text(&file), blob(&file))]);
-    output.extend_from_slice(&serde_json::to_vec(&proof).unwrap());
-    output.push(0);
-    output.extend_from_slice(b"{\"abi\":\"old-output\"}\n");
-    let (_, old) = RuntimeEvidence::from_probe(&output, &[]).unwrap();
-    let expected = b"startup output\n\xff{\"abi\":\"old-output\"}\n";
-    assert_eq!(old, expected);
-    assert_eq!(
-        git2::Oid::hash_object(git2::ObjectType::Blob, &old).unwrap(),
-        git2::Oid::hash_object(git2::ObjectType::Blob, expected).unwrap()
-    );
+    let proof = probe(&[&file]);
+    output.extend(framed_probe(&proof));
+    output.extend_from_slice(b"{\"abi\":\"output\"}\n");
+    let (evidence, abi) = RuntimeEvidence::from_probe(&output, &[]).unwrap();
+    assert_eq!(abi, b"startup output\n\xff{\"abi\":\"output\"}\n");
+    assert!(RuntimeEvidence::from_probe(&framed_probe(&proof["files"]), &[]).is_err());
+    for schema in [0, 999] {
+        let mut unsupported = proof.clone();
+        unsupported["schema"] = schema.into();
+        let error = RuntimeEvidence::from_probe(&framed_probe(&unsupported), &[]).unwrap_err();
+        assert!(error.contains("Unsupported native runtime evidence schema"), "{error}");
+        let mut stored = serde_json::to_value(&evidence).unwrap();
+        stored["schema"] = schema.into();
+        let error = serde_json::from_value::<RuntimeEvidence>(stored).unwrap_err();
+        assert!(error.to_string().contains("Unsupported native runtime evidence schema"));
+    }
     let legacy = r#"{"kind":"venv","prefix":"env","abi":"0000000000000000000000000000000000000000","root":"workspace"}"#;
-    let binding: crate::environment_discovery::Binding = serde_json::from_str(legacy).unwrap();
-    assert!(binding.validate().is_err());
-    assert!(binding.runtime_evidence.is_none());
-    assert_eq!(serde_json::to_string(&binding).unwrap(), legacy);
+    let error = serde_json::from_str::<crate::environment_discovery::Binding>(legacy).unwrap_err();
+    assert!(error.to_string().contains("runtimeEvidence"));
     assert!(RuntimeEvidence::from_probe(b"no framed evidence", &[]).is_err());
 }
 
@@ -111,11 +128,11 @@ fn native_runtime_protocol_preserves_abi_bytes_and_rejects_missing_binding_evide
 fn native_runtime_metadata_rejects_invalid_root_traversal_schema_and_duplicates_without_reading_files(
 ) {
     for mut value in [
-        serde_json::json!({"schema":2,"files":[{"location":"external","path":"/not-read","blob":"0".repeat(40)}]}),
-        serde_json::json!({"schema":1,"files":[{"location":"root","root":"other","path":"env/x","blob":"0".repeat(40)}]}),
-        serde_json::json!({"schema":1,"files":[{"location":"root","root":"workspace","path":"../x","blob":"0".repeat(40)}]}),
-        serde_json::json!({"schema":1,"files":[{"location":"external","path":"relative-input","blob":"0".repeat(40)}]}),
-        serde_json::json!({"schema":1,"files":[{"location":"root","root":"state","path":"env/x","blob":"0".repeat(40)},
+        serde_json::json!({"schema":1,"selectors":[],"externalSelectors":[],"files":[{"location":"external","path":"/not-read","blob":"0".repeat(40)}]}),
+        serde_json::json!({"schema":1,"selectors":[],"externalSelectors":[],"files":[{"location":"root","root":"other","path":"env/x","blob":"0".repeat(40)}]}),
+        serde_json::json!({"schema":1,"selectors":[],"externalSelectors":[],"files":[{"location":"root","root":"workspace","path":"../x","blob":"0".repeat(40)}]}),
+        serde_json::json!({"schema":1,"selectors":[],"externalSelectors":[],"files":[{"location":"external","path":"relative-input","blob":"0".repeat(40)}]}),
+        serde_json::json!({"schema":1,"selectors":[],"externalSelectors":[],"files":[{"location":"root","root":"state","path":"env/x","blob":"0".repeat(40)},
             {"location":"root","root":"state","path":"env/x","blob":"0".repeat(40)}]}),
     ] {
         value["roots"] = serde_json::json!({
@@ -152,7 +169,7 @@ fn native_runtime_project_inputs_follow_coderef_and_are_checked_before_e_writes(
     assert!(evidence
         .preflight_prepared(&files, &version, "state", &roots)
         .unwrap_err()
-        .contains("missing after codeRef preparation"));
+        .contains("selector path is unavailable"));
     fs::write(&project, "different code bytes").unwrap();
     assert!(evidence
         .preflight_prepared(&files, &version, "state", &roots)
@@ -269,7 +286,7 @@ fn native_runtime_owned_bytes_come_from_e_while_excluded_cache_requires_matching
         .preflight(&files, &version, "workspace", &roots)
         .unwrap_err();
     assert!(
-        error.contains("cache input is missing") && error.contains("no captured bytes"),
+        error.contains("selector path is unavailable") && error.contains("native"),
         "{error}"
     );
     assert!(!owned.exists());
@@ -298,10 +315,7 @@ fn native_runtime_evidence_does_not_label_sibling_slot_files_as_external_host_to
     observed(&[&w_native, &s_native], &roots)
         .validate()
         .unwrap();
-    let raw = BTreeMap::from([(text(&other), blob(&other))]);
-    let mut framed = MARKER.to_vec();
-    framed.extend_from_slice(&serde_json::to_vec(&raw).unwrap());
-    framed.extend_from_slice(b"\0legacy ABI\n");
+    let framed = framed_probe(&probe(&[&other]));
     let error = RuntimeEvidence::from_probe(&framed, &roots).unwrap_err();
     assert!(
         error.contains("another managed slot") && error.contains("cannot be bound"),
@@ -401,11 +415,10 @@ fn native_runtime_startup_requires_file_evidence_and_rejects_sibling_inputs() {
         format!("import sys; sys.path.insert(0, {literal}); print('probe-startup-argc='+str(len(sys.argv)))\n"),
     )
     .unwrap();
-    assert!(super::super::verify(&work, "workspace", "env", "venv", false, &[], None).is_err());
     let measured =
-        super::super::verify(&work, "workspace", "env", "venv", false, &[], Some(2)).unwrap();
+        super::super::verify(&work, "workspace", "env", "venv", false, &[]).unwrap();
     let roots = [("workspace", work.as_path()), ("state", state.as_path())];
-    let error = super::super::verify(&work, "workspace", "env", "venv", false, &roots, Some(2))
+    let error = super::super::verify(&work, "workspace", "env", "venv", false, &roots)
         .unwrap_err();
     assert!(
         error.contains("another managed slot"),
@@ -418,10 +431,7 @@ fn native_runtime_startup_requires_file_evidence_and_rejects_sibling_inputs() {
         .launch;
     launch.entry = text(&python);
     launch.path.insert(0, text(python.parent().unwrap()));
-    let mut unsupported = measured;
-    unsupported.runtime_evidence = None;
-    launch.environment = Some(unsupported);
-    assert!(launch.validate().is_err());
+    launch.environment = Some(measured);
     let original = serde_json::to_vec(&launch).unwrap();
     assert!(super::super::validate_launch_with_state(&work, Some(&state), &launch, false).is_err());
     assert_eq!(serde_json::to_vec(&launch).unwrap(), original);
@@ -556,7 +566,7 @@ fn macos_case_and_unicode_aliases_pass_observation_and_preflight_while_symlinks_
         ),
     ]);
     let probe = serde_json::json!({
-        "schema": 3,
+        "schema":1,
         "files": raw_files,
         "references": refs,
     });

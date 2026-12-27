@@ -1,3 +1,4 @@
+import { routeFixtureApi } from "./ui-api.mjs";
 import assert from "node:assert/strict";
 import { fixtureFileChanges, fixtureExecutionPage } from "./current-api.mjs";
 import { registerUiFixtureServer } from "./ui-fixture-server.mjs";
@@ -44,7 +45,7 @@ export function registerFrontendAudit(file, { classicScrollbars = false } = {}) 
       else localStorage.removeItem("pi_n_auto_expand_cot_v1");
     }, { enabled: autoExpandCot });
     const errors = [];
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       if (await handler(route, command, body)) return;

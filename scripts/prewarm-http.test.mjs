@@ -1,5 +1,6 @@
 // Real production launcher/RPC with a loopback model only. No paid providers.
 import assert from 'node:assert/strict';
+import { apiPost } from './fixtures/api-post.ts';
 import { test } from 'node:test';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -63,8 +64,8 @@ test('NodeAgent refills during execution and model changes retain the unbound re
           completion_tokens: 1, total_tokens: 50001, prompt_tokens_details: { cached_tokens: metered.length === 1 ? 0 : 49000 } } } : {}) });
       const createGraph = value.model === 'planner' && !value.messages.some(message => message.role === 'tool');
       // The streamed home command also exercises a new plan with no workspace annotations.
-      const nodes = [{ id: 'A', task: 'Return completed', isolatedWorkspace: value.homeProbe ? undefined : false }];
-      if (scaled && !value.homeProbe) nodes.push({ id: 'B', task: 'Respond with completed', isolatedWorkspace: false });
+      const nodes = [{ id: 'A', task: 'Return completed' }];
+      if (scaled && !value.homeProbe) nodes.push({ id: 'B', task: 'Respond with completed' });
       const delta = createGraph ? { role: 'assistant', tool_calls: [{ index: 0, id: 'create-node', type: 'function',
         function: { name: 'edit_graph', arguments: JSON.stringify({ nodes }) } }] }
         : { role: 'assistant', content: 'Completed' };
@@ -133,8 +134,7 @@ test('NodeAgent refills during execution and model changes retain the unbound re
     backend.stderr.on('data', bytes => { diagnostics += bytes; });
     let spawnError;
     backend.on('error', error => { spawnError = error; });
-    const post = (command, body) => fetch(`http://127.0.0.1:${port}/api/${command}`, { method: 'POST',
-      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(60000) });
+    const post = (command, body) => apiPost(port, command, body, AbortSignal.timeout(60000));
     const api = async (command, body = {}) => {
       const response = await post(command, body);
       const payload = await response.json();
@@ -237,6 +237,8 @@ test('NodeAgent refills during execution and model changes retain the unbound re
       assert.equal(graphState.approved, false);
       assert.equal(typeof plannerReceivedAt, 'number');
       const [plan, toolResult] = graphRequests;
+      assert.doesNotMatch(JSON.stringify([plan.messages, plan.tools]), /isolatedWorkspace|isolated workspace|awaiting_integration/);
+      for (const name of ['write', 'edit']) assert.ok(plan.tools.some(t => t.function.name === name));
       assert.deepEqual(toolResult.messages.slice(0, plan.messages.length), plan.messages);
       assert.deepEqual(toolResult.tools, plan.tools);
       await until(() => diagnostics.includes('Graph node prewarm ready in '), 'No Graph node spare during planning');
@@ -291,7 +293,7 @@ test('NodeAgent refills during execution and model changes retain the unbound re
         let draftId, probe;
         for (let count = 1; count <= 3; count++) {
           const menu = await api('extension_command', { operation: 'catalog', repository: source, mode, home: true,
-            draftId, model, thinkingLevel: 'off', plannerWriteTools: false, refresh: count === 2 });
+            draftId, model, thinkingLevel: 'off', refresh: count === 2 });
           assert.ok(menu.commands.some(command => command.name === 'speed-test'));
           draftId ??= menu.draftId;
           assert.equal(menu.draftId, draftId);
@@ -309,7 +311,7 @@ test('NodeAgent refills during execution and model changes retain the unbound re
           assert.deepEqual(observed, probe);
         }
         assert.equal(requests.length, before, 'commands must not start a model turn');
-        const body = { mode, goal: 'Return Completed', extensionDraftId: draftId, config: { ...nextConfig, plannerWriteTools: false } };
+        const body = { mode, goal: 'Return Completed', extensionDraftId: draftId, config: nextConfig };
         const response = await post('plan_goal_stream', body);
         const frames = (await response.text()).split(/\r?\n/).filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
         const runId = frames[0]?.runId;

@@ -80,7 +80,7 @@ fn ambient_mixed_hook_can_review_the_turn_it_requested_without_reentry() {
         .unwrap();
     rt.jobs().unwrap();
     let (seq, _) = rt.store.provisional(&run, TURN).unwrap().unwrap();
-    seal_turn(&rt, false).unwrap();
+    seal_turn(&rt).unwrap();
     forward(&rt.store, &db, 32).unwrap();
     assert_eq!(
         pending(&db),
@@ -124,14 +124,14 @@ fn ambient_reentry_admits_new_turns_without_growing_lineage_or_replaying_receipt
             }
         };
         dispatch("run", path, || store.append(&mut state, input).unwrap());
-        seal(&store, root, &state, false).unwrap();
+        seal(&store, root, &state).unwrap();
         forward(&store, &db, 32).unwrap();
         forward(&store, &db, 32).unwrap();
         assert_eq!(
             pending(&db),
             [
+                (format!("pi:turn:run:{seq}"), "b".into()),
                 (format!("pi:turn:run:{seq}"), "repeat".into()),
-                (format!("turn:run:{seq}"), "b".into()),
             ]
         );
         let origin: String = db
@@ -214,7 +214,6 @@ fn ambient_corrupt_pending_receipts_are_safe_for_activity_and_external_ids() {
         )
         .unwrap();
     assert_eq!(clean, 3);
-    // Older versions could copy this damaged label to an existing receipt.
     db.execute(
         r#"UPDATE deliveries SET body='{"type":"' || CAST(x'FF' AS TEXT) || '"}'
         WHERE hook=?1 AND event='pi:turn:source:1'"#,
@@ -263,7 +262,7 @@ fn ambient_finishing_or_malformed_backlog_does_not_hide_other_hooks() {
     let ready = Uuid::new_v4().to_string();
     for (id, count) in [(&blocked, 32), (&ready, 1)] {
         db.execute(
-            "INSERT INTO hooks VALUES(?1,'p','repo','token','',NULL)",
+            "INSERT INTO hooks VALUES(?1,'p','repo','token',NULL)",
             [id],
         )
         .unwrap();
@@ -273,8 +272,8 @@ fn ambient_finishing_or_malformed_backlog_does_not_hide_other_hooks() {
             let event = format!("pi:turn:source:{n}");
             let body = json!({"id":event,"type":"pi:conversation.turn.ended","payload":{"runId":"source","status":"completed"}});
             db.execute(
-                "INSERT INTO internal_pending VALUES(?1,?2,?3,?4,'[]')",
-                params![id, event, encoded, body.to_string()],
+                "INSERT INTO internal_pending VALUES(?1,?2,?3,?4,?5)",
+                params![id, event, encoded, body.to_string(), json!(Origin::default()).to_string()],
             )
             .unwrap();
         }

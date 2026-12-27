@@ -46,11 +46,10 @@ pub(super) fn bind(runtime: &Runtime, job: &Job) {
 }
 
 pub(super) fn deliver(runtime: &Runtime, job: &Job) {
-    let prompt = engine::feedback_input::prompt(&job.task, job.feedback_delivery_id.as_deref());
-    deliver_text(runtime, job, &prompt);
+    deliver_text(runtime, job, &job.task, job.feedback_delivery_id.as_deref(), false);
 }
 
-fn deliver_text(runtime: &Runtime, job: &Job, text: &str) {
+fn deliver_text(runtime: &Runtime, job: &Job, text: &str, delivery: Option<&str>, conflicting: bool) {
     bind(runtime, job);
     let origin = job
         .resume_execution_id
@@ -68,8 +67,10 @@ fn deliver_text(runtime: &Runtime, job: &Job, text: &str) {
                 .ends_with(&suffix)
         })
         .unwrap();
-    let entry = serde_json::json!({"type":"message", "id":Uuid::new_v4().to_string(),
+    let mut entry = serde_json::json!({"type":"message", "id":Uuid::new_v4().to_string(),
         "message":{"role":"user", "content":[{"type":"text", "text":text}]}});
+    if let Some(id) = delivery { entry["message"]["piNFeedbackId"] = id.into(); }
+    if conflicting { entry["message"]["piNPlannerSteerId"] = Uuid::new_v4().to_string().into(); }
     writeln!(
         fs::OpenOptions::new().append(true).open(path).unwrap(),
         "{entry}"
@@ -83,12 +84,11 @@ fn feedback_delivery_image_normalization_survives_retry_and_restart() {
         let (_temp, mut runtime, _review, recheck) =
             ready_rechecks_with_images(Some(vec![image("screenshot")]));
         assert_eq!(recheck.images.as_ref().unwrap().len(), 1);
-        let prompt =
-            engine::feedback_input::prompt(&recheck.task, recheck.feedback_delivery_id.as_deref());
+        let prompt = &recheck.task;
         // Pinned Pi appends normalization hints to the user text before it is
         // stored, even though the original instruction was accepted unchanged.
         let normalized = format!("{prompt}\n\n[Image: original 3000x2000, displayed at 2000x1333. Multiply coordinates by 1.50 to map to original image.]");
-        deliver_text(&runtime, &recheck, &normalized);
+        deliver_text(&runtime, &recheck, &normalized, recheck.feedback_delivery_id.as_deref(), false);
         runtime
             .finish(
                 &recheck.execution,
@@ -115,19 +115,17 @@ fn feedback_delivery_image_normalization_survives_retry_and_restart() {
 
 #[test]
 fn feedback_delivery_rejects_missing_or_ambiguous_identity_without_resending() {
-    for mode in ["missing", "wrong", "ambiguous", "legacy"] {
+    for mode in ["missing", "wrong", "ambiguous", "missingBoundaryId"] {
         let (_temp, mut runtime, _review, recheck) = ready_rechecks();
-        let current =
-            engine::feedback_input::prompt(&recheck.task, recheck.feedback_delivery_id.as_deref());
-        let wrong =
-            engine::feedback_input::prompt(&recheck.task, Some(&Uuid::new_v4().to_string()));
-        let text = match mode {
-            "wrong" => wrong,
-            "ambiguous" => format!("{current}\n{wrong}"),
-            _ => recheck.task.clone(),
+        let wrong = Uuid::new_v4().to_string();
+        let delivery = match mode {
+            "wrong" => Some(wrong.as_str()),
+            "ambiguous" => recheck.feedback_delivery_id.as_deref(),
+            _ => None,
         };
-        deliver_text(&runtime, &recheck, &text);
-        if mode == "legacy" {
+        let text = format!("{}\n\n<pi-n-feedback-id>{}</pi-n-feedback-id>", recheck.task, recheck.execution.id);
+        deliver_text(&runtime, &recheck, &text, delivery, mode == "ambiguous");
+        if mode == "missingBoundaryId" {
             let receipt = runtime
                 .root
                 .join("sessions")
@@ -135,7 +133,7 @@ fn feedback_delivery_rejects_missing_or_ambiguous_identity_without_resending() {
                 .join("feedback-input.json");
             let mut boundary: serde_json::Value =
                 serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
-            boundary.as_object_mut().unwrap().remove("delivery_marker");
+            boundary.as_object_mut().unwrap().remove("delivery_id");
             fs::write(receipt, boundary.to_string()).unwrap();
         }
         runtime
@@ -145,7 +143,7 @@ fn feedback_delivery_rejects_missing_or_ambiguous_identity_without_resending() {
         let count = runtime.state.executions.len();
         let error = runtime.jobs().err().unwrap();
         assert!(
-            error.contains(if mode == "legacy" {
+            error.contains(if mode == "missingBoundaryId" {
                 "Invalid feedback delivery evidence"
             } else {
                 "differs from the recorded turn"
@@ -490,7 +488,7 @@ fn feedback_delivery_old_equal_identity_is_not_a_receipt_and_corrupt_evidence_fa
         .join(format!("test_{}.jsonl", review.execution.session_id));
     writeln!(fs::OpenOptions::new().append(true).open(source).unwrap(), "{}",
         serde_json::json!({"type":"message", "id":"historical", "message":{"role":"user",
-            "content":engine::feedback_input::prompt(&recheck.task, recheck.feedback_delivery_id.as_deref())}})).unwrap();
+            "content":recheck.task, "piNFeedbackId":recheck.feedback_delivery_id}})).unwrap();
     bind(&runtime, &recheck);
     runtime
         .finish(&recheck.execution, Err("not sent".into()))

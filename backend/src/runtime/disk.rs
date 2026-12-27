@@ -55,19 +55,12 @@ impl Drop for Lease {
 
 pub(super) struct Permit {
     checkout: Arc<Mutex<checkout::Checkout>>,
-    // The first source snapshot is shared, not one per concurrent checkout.
-    snapshot: Option<Arc<Lease>>,
-}
-
-impl Permit {
-    pub fn source_recorded(&mut self) {
-        self.snapshot = None;
-    }
 }
 
 pub(super) struct Budget {
     remaining: Lease,
-    snapshot: Option<Arc<Lease>>,
+    // One source reservation lasts through preflight and commit, not per Job.
+    _snapshot: Option<Lease>,
     costs: BTreeMap<String, u64>,
     pub limited: bool,
     reuse: reuse::Quotes,
@@ -267,10 +260,7 @@ impl Estimate {
         }
         let snapshot = snapshot.map(|(source, bytes)| {
             *held.entry(source.volume).or_default() += bytes;
-            Arc::new(Lease {
-                volume: source.volume,
-                bytes,
-            })
+            Lease { volume: source.volume, bytes }
         });
         let volume = checkout.volume;
         let bytes = if capacity < minimum {
@@ -284,7 +274,7 @@ impl Estimate {
         drop(held);
         Ok(Budget {
             remaining: Lease { volume, bytes },
-            snapshot,
+            _snapshot: snapshot,
             costs: self.costs.clone(),
             reuse: self.reuse.clone(),
             limited: requested > capacity,
@@ -314,22 +304,15 @@ impl Budget {
             });
         }
         self.remaining.bytes -= bytes;
-        if job.preserved_workspace.is_some() && !job.materialize_source {
+        if job.preserved_workspace.is_some() {
             return Ok(None);
         }
         // Even an expected in-place handoff may need recomposition after
         // validation. Give it a zero-byte ticket, not a bypass of the gate.
-        Ok(Some(Permit::new(
-            Lease {
-                volume: self.remaining.volume,
-                bytes,
-            },
-            if job.materialize_source {
-                self.snapshot.clone()
-            } else {
-                None
-            },
-        )))
+        Ok(Some(Permit::new(Lease {
+            volume: self.remaining.volume,
+            bytes,
+        })))
     }
 }
 
@@ -451,12 +434,12 @@ mod tests {
         let repository = crate::fixture::repository(root).unwrap();
         let config = serde_json::from_value(serde_json::json!({
             "repository": repository, "engine": crate::fixture::ENGINE, "model": "mock/test",
-            "isolateParallelNodes": true, "strictWorkspaceIsolation": strict, "maxParallel": 8,
+            "isolatedWorkspacesEnabled": true, "maxParallel": 8,
         }))
         .unwrap();
         let nodes = (0..count)
             .map(|i| Node {
-                isolated_workspace: None,
+                isolated_workspace: strict.then_some(true),
                 id: format!("n{i}"),
                 task: "work".into(),
             })
@@ -484,17 +467,21 @@ mod tests {
 
     #[cfg(feature = "fixture")]
     #[test]
-    fn adaptive_batch_keeps_isolation_across_cap_refill_pause_and_resume() {
+    fn private_dispatch_keeps_isolation_across_cap_refill_pause_and_resume() {
         let temp = tempfile::tempdir().unwrap();
-        let mut rt = run(temp.path(), false, 4);
+        let mut rt = run(temp.path(), true, 4);
         let volume = volume();
         let space = |bytes| TEST_SPACE.set(Some((volume, bytes)));
         space(HEADROOM + 3 * MIN_COPY); // one snapshot + two private copies
         let first = rt.jobs().unwrap();
         assert_eq!(first.len(), 2);
         assert!(first.iter().all(|job| !job.source_direct));
-        assert_eq!(rt.state.private_batch.len(), 4);
+        assert_eq!(rt.state.graph.nodes.iter().filter(|n| n.isolated_workspace == Some(true)).count(), 4);
         assert_eq!(rt.disk_permits.len(), 2);
+        // The preflight has sealed the source. The next free-space probe
+        // sees that snapshot on disk, plus two outstanding checkout leases.
+        assert_eq!(RESERVED.lock().unwrap()[&volume], 2 * MIN_COPY);
+        space(HEADROOM + 2 * MIN_COPY);
         assert!(
             rt.jobs().unwrap().is_empty(),
             "immediate refill must not spend reserved bytes twice"
@@ -509,7 +496,7 @@ mod tests {
         assert!(rt.jobs().unwrap().is_empty());
         assert!(rt.state.paused);
         assert_eq!(rt.state.executions.len(), 2);
-        assert_eq!(rt.state.private_batch.len(), 4);
+        assert_eq!(rt.state.graph.nodes.iter().filter(|n| n.isolated_workspace == Some(true)).count(), 4);
         space(HEADROOM + 3 * MIN_COPY);
         rt.pause(false).unwrap();
         let rest = rt.jobs().unwrap();
@@ -525,13 +512,13 @@ mod tests {
     #[test]
     fn prepared_releases_copy_budget_and_refill_uses_the_pinned_tree() {
         let temp = tempfile::tempdir().unwrap();
-        let mut rt = run(temp.path(), false, 4);
+        let mut rt = run(temp.path(), true, 4);
         let volume = volume();
         TEST_SPACE.set(Some((volume, HEADROOM + 2 * MIN_COPY)));
         let mut first = rt.jobs().unwrap();
         assert_eq!(first.len(), 1);
         let job = &mut first[0];
-        let head = rt.attach_job_source(job, &[]).unwrap();
+        let head = job.expected_source_head.clone();
         let source = rt.source_repository().unwrap().unwrap();
         fs::File::create(source.join("new-source-data"))
             .unwrap()
@@ -555,15 +542,15 @@ mod tests {
         assert!(rt.disk_permits.is_empty());
         let second = rt.jobs().unwrap();
         assert_eq!(second.len(), 1);
-        assert!(!second[0].source_direct && !second[0].materialize_source);
+        assert!(!second[0].source_direct);
+        assert_eq!(second[0].expected_source_head, job.expected_source_head);
         assert!(!rt.state.paused);
         TEST_SPACE.set(None);
     }
 
     #[cfg(feature = "fixture")]
     fn finish_parent(rt: &mut Runtime, size: u64) -> String {
-        let mut parent = rt.jobs().unwrap().remove(0);
-        rt.attach_job_source(&mut parent, &[]).unwrap();
+        let parent = rt.jobs().unwrap().remove(0);
         let root = rt.root.clone();
         let result = perform(
             &parent,
@@ -606,8 +593,7 @@ mod tests {
         let volume = volume();
         let space = |bytes| TEST_SPACE.set(Some((volume, bytes)));
         space(HEADROOM + 2 * MIN_COPY);
-        let mut job = rt.jobs().unwrap().remove(0);
-        rt.attach_job_source(&mut job, &[]).unwrap();
+        let job = rt.jobs().unwrap().remove(0);
         assert_eq!(RESERVED.lock().unwrap()[&volume], MIN_COPY);
 
         // An external writer consumed the checkout allowance after dispatch.
@@ -655,7 +641,7 @@ mod tests {
         rt.pause(false).unwrap();
         let retry = rt.jobs().unwrap().remove(0);
         assert_eq!(retry.execution.attempt, 2);
-        assert!(!retry.source_direct && !retry.materialize_source);
+        assert!(!retry.source_direct && !retry.expected_source_head.is_empty());
         assert_eq!(prepare(&mut rt, &retry).as_str(), "reached Prepared");
         assert!(rt.disk_permits.is_empty());
         assert!(!RESERVED.lock().unwrap().contains_key(&volume));
@@ -765,7 +751,7 @@ mod tests {
         let mut rt = run(temp.path(), true, 1);
         assert!(rt.jobs().unwrap().is_empty());
         let replay = rt.store.load(&rt.state.run_id).unwrap();
-        assert!(replay.paused && replay.executions.is_empty() && replay.private_batch.is_empty());
+        assert!(replay.paused && replay.executions.is_empty() && replay.batch_handoff.is_none());
         assert!(
             matches!(replay.events.last().unwrap().kind, EventKind::WorkspaceDiskPaused {
             required_bytes, available_bytes: Some(free), ..

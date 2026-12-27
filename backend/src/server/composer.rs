@@ -5,13 +5,11 @@ use crate::model::RecalledMessage;
 use serde_json::{json, Value};
 
 pub(super) fn models(body: &Value, service: &Arc<Service>) -> ApiResult<Value> {
-    let run: String = argument(body, "runId")?;
-    let node: Option<String> = argument(body, "node")?;
-    let role: String = argument(body, "role")?;
-    if !matches!(role.as_str(), "planner" | "nodeAgent") {
+    use crate::api_contract::ModelSelection;
+    let ModelSelection { run_id: run, node, role, settings: patch } = commands::decode_request(body)?;
+    if !ModelRole::accepts(&role) {
         return Err("Invalid model role".into());
     }
-    let patch: RoleModelConfig = argument(body, "settings")?;
     let mut runtime = service.runtime.lock()?;
     if runtime.state.run_id != run {
         return Err(ApiError::conflict("Run changed while selecting a model"));
@@ -108,8 +106,6 @@ pub(super) fn rename_command(body: &Value, command: RunCommand<'_>) -> ApiResult
 enum CommandOwner<'a> {
     Execution { node: &'a str, id: &'a str },
     Planner(&'a str),
-    // Only a pre-scope receipt can answer this request. Never a live address.
-    LegacyBatch(Option<&'a str>),
 }
 
 struct CommandScope<'a> {
@@ -135,14 +131,10 @@ impl<'a> CommandScope<'a> {
         let instance = field("instance")?;
         let execution = field("executionId")?;
         let planning = field("planningId")?;
-        let legacy = execution.is_none() && planning.is_none() && instance.is_none()
-            && body["operation"] == "withdraw" && body["queuedMessageId"].is_null();
-        // Old whole-queue Planner requests explicitly sent node: null.
-        let node = if legacy && body["node"].is_null() { None } else { field("node")? };
+        let node = field("node")?;
         let owner = match (node, execution, planning) {
             (Some(node), Some(id), None) => CommandOwner::Execution { node, id },
             (None, None, Some(id)) => CommandOwner::Planner(id),
-            (node, None, None) if legacy => CommandOwner::LegacyBatch(node),
             _ => return Err("Missing or inconsistent composer owner".into()),
         };
         Ok(Self { run, owner, instance })
@@ -162,7 +154,6 @@ impl<'a> CommandScope<'a> {
                 let rpc = live_planner(service, runtime, id)?.ok_or_else(ApiError::planner_inactive)?;
                 (DeliveryTarget::Planner(id), rpc.id, rpc.instance)
             }
-            CommandOwner::LegacyBatch(_) => return Err("Missing queue owner".into()),
         };
         if self.instance.is_some_and(|expected| expected != instance) {
             return Err(ApiError::conflict("Pi session changed; reopen the command menu"));
@@ -230,11 +221,12 @@ pub(super) fn command(body: &Value, service: &Arc<Service>) -> ApiResult<Value> 
     let commands = catalog.get_mut("commands").and_then(Value::as_array_mut)
         .ok_or_else(|| ApiError::internal("Invalid Pi command catalog"))?;
     commands.retain_mut(|command| {
+        if rpc::extension_name(command).is_none() { return false; }
         let Some(fields) = command.as_object_mut() else { return false };
         fields.retain(|key, value| {
             matches!(key.as_str(), "name" | "description" | "source") && value.is_string()
         });
-        fields.get("name").and_then(Value::as_str).is_some_and(|name| !rpc::blocked(name))
+        true
     });
     Ok(json!({"instance":live.instance, "commands":commands}))
 }
@@ -258,7 +250,6 @@ fn withdrawal_reply(
     match owner {
         CommandOwner::Execution { id, .. } => reply["executionId"] = id.into(),
         CommandOwner::Planner(id) => reply["planningId"] = id.into(),
-        CommandOwner::LegacyBatch(_) => {}
     }
     if action == QueueAction::RecoverStopped {
         reply["pending"] = false.into();
@@ -274,6 +265,9 @@ enum QueueAction {
     RecoverStopped,
 }
 
+pub(super) const QUEUE_SCOPE_FIELDS: &[&str] =
+    &["runId", "node", "executionId", "planningId", "queuedMessageId"];
+
 fn queue_action(
     body: &Value,
     service: &Arc<Service>,
@@ -282,17 +276,23 @@ fn queue_action(
 ) -> ApiResult<Value> {
     let run = request.run;
     let (node, requested_owner) = match request.owner {
-        CommandOwner::Execution { node, id } => (Some(node), Some(id)),
-        CommandOwner::Planner(id) => (None, Some(id)),
-        CommandOwner::LegacyBatch(node) => (node, None),
+        CommandOwner::Execution { node, id } => (Some(node), id),
+        CommandOwner::Planner(id) => (None, id),
     };
+    // An omitted selection explicitly means the whole queue. Reject malformed
+    // selectors before looking up a receipt, fencing a retry or touching Pi.
+    for (name, _) in commands::request_fields(body)? {
+        if !matches!(name, "operation" | "instance" | "requestId") && !QUEUE_SCOPE_FIELDS.contains(&name) {
+            return Err(ApiError::invalid(format!("Unknown queue field: {name}")));
+        }
+    }
     let selected: Option<String> = argument(body, "queuedMessageId")?;
     let send_now = action == QueueAction::Send;
     let stopped = if action == QueueAction::RecoverStopped {
         if selected.is_some() || node.is_none() {
             return Err("Recovery requires a node and the whole stopped execution".into());
         }
-        Some(requested_owner.ok_or("Missing execution identity")?)
+        Some(requested_owner)
     } else {
         None
     };
@@ -314,40 +314,36 @@ fn queue_action(
     let _guard = lock.lock()?;
     let same_withdrawal = |id: &str, selection: Option<&str>| {
         matches!(action, QueueAction::Withdraw | QueueAction::RecoverWithdrawal)
-            && requested_owner == Some(id)
+            && requested_owner == id
             && selected.as_deref() == selection
     };
-    let (through_sequence, pending) = {
+    let (intent, pending) = {
         let mut runtime = service.runtime.lock()?;
         if runtime.state.run_id != run {
             return Err(ApiError::conflict("Run changed while withdrawing messages"));
         }
-        for event in &runtime.state.events {
-            let EventKind::QueueWithdrawalRecorded {
-                request_id: id,
-                node: owner,
-                scope,
-                messages,
-            } = &event.kind else {
-                continue;
-            };
-            if id != &request_id {
-                continue;
+        let wrong_action = || ApiError::conflict(
+            "Withdrawal request ID belongs to another conversation or action",
+        );
+        let mut recorded = runtime.state.events.iter().filter_map(|event| match &event.kind {
+            EventKind::QueueWithdrawalRecorded { request_id: id, node, scope, messages }
+                if id == &request_id => Some((node, scope, messages)),
+            _ => None,
+        });
+        if let Some((owner, scope, messages)) = recorded.next() {
+            if recorded.next().is_some() {
+                return Err(unconfirmed_withdrawal("Conflicting withdrawal receipts"));
             }
             let same_action = match scope {
-                Some(WithdrawalScope::RecoverStopped { execution_id }) => {
+                WithdrawalScope::RecoverStopped { execution_id } => {
                     stopped == Some(execution_id.as_str())
                 }
-                Some(WithdrawalScope::Withdraw { owner_id, queued_message_id }) => {
+                WithdrawalScope::Withdraw { owner_id, queued_message_id } => {
                     same_withdrawal(owner_id, queued_message_id.as_deref())
                 }
-                // Pre-scope receipts cannot prove a selected message or attempt.
-                None => matches!(request.owner, CommandOwner::LegacyBatch(_)),
             };
             if owner.as_deref() != node || !same_action {
-                return Err(ApiError::conflict(
-                    "Withdrawal request ID belongs to another conversation or action",
-                ));
+                return Err(wrong_action());
             }
             // Do not replay a stopped draft into an edited or newer attempt.
             // The original receipt is sufficient for the payload, not ownership.
@@ -359,17 +355,14 @@ fn queue_action(
         }
         // A failed event transaction may have left a confirmed removal.
         // Recover only that response, even if this Pi process has exited.
-        if let Some(saved) = runtime.store.pending_withdrawal(run, &request_id).map_err(ApiError::internal)? {
+        if let Some(saved) = runtime.store.pending_withdrawal(run, &request_id).map_err(unconfirmed_withdrawal)? {
             if saved.node.as_deref() != node || !same_withdrawal(&saved.owner_id, saved.selected.as_deref()) {
-                return Err(ApiError::conflict(
-                    "Withdrawal request ID belongs to another conversation or action",
-                ));
+                return Err(wrong_action());
             }
-            let removed = saved.removed.ok_or_else(|| unconfirmed_withdrawal(
-                "Pi may have cleared this queue. Check the conversation before starting a new withdrawal.",
-            ))?;
+            let through = saved.through_sequence;
+            let removed = saved.verified(&runtime.state).map_err(unconfirmed_withdrawal)?;
             return finish_withdrawal(
-                body, &mut runtime, request.owner, request_id, selected, saved.through_sequence, removed,
+                body, &mut runtime, request.owner, request_id, selected, through, removed,
             );
         }
         if stopped.is_some() {
@@ -386,23 +379,20 @@ fn queue_action(
         }
         // Do not admit another input between the original queue boundary
         // and the write to Pi. Never hold the Run mutex while awaiting Pi.
-        let through = runtime.state.event_cursor();
-        if !send_now {
-            runtime.store.reserve_withdrawal(
-                run, &request_id, node, owner.id(), selected.as_deref(), through,
+        let intent = if send_now {
+            None
+        } else {
+            let intent = runtime.store.reserve_withdrawal(
+                run, &request_id, node, owner.id(), selected.as_deref(), runtime.state.event_cursor(),
             ).map_err(ApiError::internal)?;
             if action == QueueAction::RecoverWithdrawal {
-                // The lookup may overtake a delayed HTTP request. Fence that
-                // ID only after validating the live owner and selection. The
-                // original must never clear inputs queued after this lookup.
+                // A lookup can overtake a delayed write. Fence only a valid
+                // live owner and selection. Recovery never touches the pipe.
                 return Err(unconfirmed_withdrawal("No saved withdrawal result for this request"));
             }
-        }
-        let command = match selected.as_deref() {
-            Some(id) => crate::engine::mailbox::queue_action(id, send_now),
-            None => json!({"type":"clear_queue"}),
+            Some(intent)
         };
-        let pending = match rpc::start_request(&rpc_id, &instance, command) {
+        let pending = match rpc::start_queue_action(run, &rpc_id, &instance, selected.as_deref(), send_now) {
             Ok(pending) => pending,
             Err(error) => {
                 if !send_now {
@@ -411,9 +401,9 @@ fn queue_action(
                 return Err(ApiError::conflict(error));
             }
         };
-        (through, pending)
+        (intent, pending)
     };
-    if send_now {
+    let Some(intent) = intent else {
         let result = pending.wait()?;
         let runtime = service.runtime.lock()?;
         if runtime.state.run_id != run {
@@ -423,7 +413,7 @@ fn queue_action(
             return Err("Pi did not start the queued message".into());
         }
         return withdrawal_reply(body, &runtime.state, &[], request.owner, action);
-    }
+    };
     let result = pending.wait().map_err(unconfirmed_withdrawal)?;
     let cleared = if let Some(id) = &selected {
         if result["disposition"] != "handled" {
@@ -436,11 +426,15 @@ fn queue_action(
     let mut runtime = service.runtime.lock()?;
     // Save Pi's exact evidence before trying to update the projection. If
     // another Run was selected in the meantime, the original owner can retry.
-    runtime.store.confirm_withdrawal(run, &request_id, &cleared).map_err(unconfirmed_withdrawal)?;
     if runtime.state.run_id != run {
+        let original = runtime.store.load(run).map_err(unconfirmed_withdrawal)?;
+        runtime.store.confirm_withdrawal(intent, &original, cleared).map_err(unconfirmed_withdrawal)?;
         return Err(ApiError::conflict("Run changed while handling a queued message"));
     }
-    finish_withdrawal(body, &mut runtime, request.owner, request_id, selected, through_sequence, cleared)
+    let through = intent.through_sequence;
+    let removed = runtime.store.confirm_withdrawal(intent, &runtime.state, cleared)
+        .map_err(unconfirmed_withdrawal)?;
+    finish_withdrawal(body, &mut runtime, request.owner, request_id, selected, through, removed)
 }
 
 fn unconfirmed_withdrawal(message: impl Into<String>) -> ApiError {
@@ -454,20 +448,22 @@ fn finish_withdrawal(
     request_id: String,
     selected: Option<String>,
     through_sequence: i64,
-    cleared: Vec<RemovedInput>,
+    (cleared, seal): (Vec<RemovedInput>, crate::store::WithdrawalSeal),
 ) -> ApiResult<Value> {
     let (node, target) = match owner {
         CommandOwner::Execution { node, id } => (Some(node.to_owned()), DeliveryTarget::Execution(id)),
         CommandOwner::Planner(id) => (None, DeliveryTarget::Planner(id)),
-        CommandOwner::LegacyBatch(_) => return Err(ApiError::invalid("Missing queue owner")),
     };
     let scope = WithdrawalScope::Withdraw {
         owner_id: target.id().to_owned(),
         queued_message_id: selected,
     };
     let messages = record_withdrawal(
-        runtime, target, through_sequence, cleared, Some((request_id, node, scope)),
-    ).map_err(ApiError::internal)?;
+        runtime, target, through_sequence, cleared,
+        Some(WithdrawalReceipt { request_id, node, scope, seal: Some(&seal) }),
+    ).map_err(|error| {
+        if seal.proof_lost() { unconfirmed_withdrawal(error) } else { ApiError::internal(error) }
+    })?;
     withdrawal_reply(body, &runtime.state, &messages, owner, QueueAction::Withdraw)
 }
 
@@ -519,12 +515,12 @@ fn recover_stopped(
         DeliveryTarget::Execution(id),
         boundary.stopped,
         queued.into_iter().map(RemovedInput::Request).collect(),
-        Some((request_id, Some(node.to_owned()), scope)),
+        Some(WithdrawalReceipt { request_id, node: Some(node.to_owned()), scope, seal: None }),
     )?;
     withdrawal_reply(body, &runtime.state, &messages, request.owner, QueueAction::RecoverStopped)
 }
 
-fn canonical_queue_id(id: &str) -> bool {
+pub(super) fn canonical_queue_id(id: &str) -> bool {
     Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
 }
 
@@ -552,6 +548,15 @@ fn cleared_messages(mut result: Value) -> Result<Vec<RemovedInput>, String> {
         .collect())
 }
 
+struct WithdrawalReceipt<'a> {
+    request_id: String,
+    node: Option<String>,
+    scope: WithdrawalScope,
+    // Only a live Pi withdrawal consumes a pending proof. Stop recovery
+    // is already bound to the original execution's durable boundary.
+    seal: Option<&'a crate::store::WithdrawalSeal>,
+}
+
 // One commit for validated withdrawals, execution replay references and
 // the retry receipt. Never hold an RPC lease or await Pi in this path.
 fn record_withdrawal(
@@ -559,22 +564,28 @@ fn record_withdrawal(
     target: DeliveryTarget<&str>,
     through_sequence: i64,
     cleared: Vec<RemovedInput>,
-    receipt: Option<(String, Option<String>, WithdrawalScope)>,
+    receipt: Option<WithdrawalReceipt<'_>>,
 ) -> Result<Vec<RecalledMessage>, String> {
     let (mut kinds, messages) =
         runtime
             .state
             .deliveries()
             .withdraw(target, through_sequence, cleared);
-    if let Some((request_id, node, scope)) = receipt {
+    let proof = receipt.as_ref().and_then(|r| r.seal);
+    if let Some(WithdrawalReceipt { request_id, node, scope, .. }) = receipt {
         kinds.push(EventKind::QueueWithdrawalRecorded {
             request_id,
             node,
-            scope: Some(scope),
+            scope,
             messages: messages.clone(),
         });
     }
-    runtime.emit_outputs(kinds)?;
+    // Same Runtime batch boundary as RunCommand::commit, without an HTTP
+    // snapshot receipt. The typed event is the only replayable draft.
+    match proof {
+        Some(seal) => runtime.emit_withdrawal(kinds, seal)?,
+        None => runtime.emit_command(kinds, None)?,
+    }
     Ok(messages)
 }
 
@@ -588,10 +599,50 @@ pub(super) mod tests {
     #[cfg(feature = "fixture")]
     #[test]
     fn live_withdrawal_retry_after_receipt_failure_must_not_clear_later_input() {
+        use live::Fault::*;
         for selected in [false, true] {
-            for (save_proof, reopen) in [(true, false), (true, true), (false, true)] {
-                live::exercise_withdrawal_fault(selected, save_proof, reopen);
+            for fault in [Commit, Restart, Save, LostRpc, LostHttp, ExpiredAtCommit] {
+                live::exercise_withdrawal_fault(selected, fault);
             }
+        }
+    }
+
+    #[cfg(feature = "fixture")]
+    #[test]
+    fn live_withdrawal_commit_consumes_only_the_verified_proof_not_a_diagnostic() {
+        for selected in [false, true] {
+            for fault in [live::Fault::ReplacedAtCommit, live::Fault::MisleadingDiagnostic] {
+                live::exercise_withdrawal_fault(selected, fault);
+            }
+        }
+    }
+
+    #[cfg(feature = "fixture")]
+    #[test]
+    fn live_withdrawal_rejects_mismatched_rpc_evidence() {
+        for selected in [false, true] {
+            live::exercise_withdrawal_fault(selected, live::Fault::WrongCommand);
+        }
+        live::exercise_withdrawal_fault(false, live::Fault::Duplicate);
+        live::exercise_withdrawal_fault(false, live::Fault::NoInventory);
+    }
+
+    #[cfg(feature = "fixture")]
+    #[test]
+    fn live_withdrawal_rejects_conflicting_proof_after_restart() {
+        use live::Fault::*;
+        for selected in [false, true] {
+            for fault in [ChangedBody, Consumed, Expired, ChangedBoundary, Copied, Malformed, Unbound] {
+                live::exercise_withdrawal_fault(selected, fault);
+            }
+        }
+    }
+
+    #[cfg(feature = "fixture")]
+    #[test]
+    fn live_withdrawal_cannot_address_another_runs_rpc() {
+        for selected in [false, true] {
+            live::exercise_withdrawal_fault(selected, live::Fault::OtherRun);
         }
     }
 
@@ -607,7 +658,7 @@ pub(super) mod tests {
                     execution_id: (*execution).into(),
                     node: (*execution).into(),
                     instruction: if index == 1 { "original draft" } else { "same" }.into(),
-                    request_id: Some(ids[index].clone()),
+                    request_id: ids[index].clone(),
                     images: None,
                 })
                 .unwrap();
@@ -620,7 +671,7 @@ pub(super) mod tests {
                 execution_id: "worker".into(),
                 node: "worker".into(),
                 instruction: "same".into(),
-                request_id: Some(ids[3].clone()),
+                request_id: ids[3].clone(),
                 images: None,
             })
             .unwrap();
@@ -684,7 +735,7 @@ pub(super) mod tests {
                     execution_id: "worker".into(),
                     node: "worker".into(),
                     instruction: id.into(),
-                    request_id: Some(id.into()),
+                    request_id: id.into(),
                     images: None,
                 })
                 .unwrap();
@@ -751,7 +802,7 @@ pub(super) mod tests {
                         execution_id: if index == 3 { "unrelated" } else { target }.into(),
                         node: target.into(),
                         instruction: (*instruction).into(),
-                        request_id: Some(ids[index].clone()),
+                        request_id: ids[index].clone(),
                         images: Some(vec![crate::model::ImageAttachment {
                             r#type: "image".into(),
                             mime_type: "image/png".into(),
@@ -807,6 +858,25 @@ pub(super) mod tests {
         }
     }
 
+    fn record_live_removal(
+        runtime: &mut Runtime,
+        target: DeliveryTarget<&str>,
+        through: i64,
+        cleared: Vec<RemovedInput>,
+        receipt: (String, Option<String>, WithdrawalScope),
+    ) -> Result<Vec<RecalledMessage>, String> {
+        let (id, node, WithdrawalScope::Withdraw { owner_id, queued_message_id }) = &receipt else {
+            panic!("expected live withdrawal");
+        };
+        let intent = runtime.store.reserve_withdrawal(
+            &runtime.state.run_id, id, node.as_deref(), owner_id, queued_message_id.as_deref(), through,
+        )?;
+        let (cleared, seal) = runtime.store.confirm_withdrawal(intent, &runtime.state, cleared)?;
+        let (request_id, node, scope) = receipt;
+        record_withdrawal(runtime, target, through, cleared,
+            Some(WithdrawalReceipt { request_id, node, scope, seal: Some(&seal) }))
+    }
+
     #[test]
     fn planner_withdrawal_uses_identity_and_restores_original_text_and_images() {
         let temp = tempfile::tempdir().unwrap();
@@ -833,10 +903,10 @@ pub(super) mod tests {
         let through = runtime.state.events.last().unwrap().sequence;
         let request = Uuid::new_v4().to_string();
         let scope = WithdrawalScope::Withdraw { owner_id: "plan".into(), queued_message_id: None };
-        let removed = record_withdrawal(
+        let removed = record_live_removal(
             &mut runtime, DeliveryTarget::Planner("plan"), through,
             cleared_messages(json!({"messages":[{"requestId":ids[1], "text":"extension replaced the entire input"}]})).unwrap(),
-            Some((request.clone(), None, scope)),
+            (request.clone(), None, scope),
         ).unwrap();
         assert_eq!(removed[0].text, "same");
         assert_eq!(removed[0].images.as_ref().unwrap()[0].data, "image-data");
@@ -879,6 +949,8 @@ pub(super) mod tests {
             ("planningId", json!("next")), ("planningId", Value::Null),
             ("executionId", json!("plan")), ("node", json!("planner")),
             ("queuedMessageId", json!(ids[0])),
+            ("queuedMessageId", Value::Null),
+            ("queued_message_id", json!(ids[0])),
         ] {
             let mut other = body.clone();
             other[field] = value;
@@ -899,21 +971,21 @@ pub(super) mod tests {
                 execution_id: "old-attempt".into(),
                 node: "worker".into(),
                 instruction: "recall this".into(),
-                request_id: Some(message_id.clone()),
+                request_id: message_id.clone(),
                 images: None,
             })
             .unwrap();
         let events = runtime.state.events.clone();
-        record_withdrawal(
+        record_live_removal(
             &mut runtime,
             DeliveryTarget::Execution("old-attempt"),
             events.last().unwrap().sequence,
             cleared_messages(json!({"messages":[{"requestId":message_id,"text":"rewritten"}]}))
                 .unwrap(),
-            Some((id.clone(), Some("worker".into()), WithdrawalScope::Withdraw {
+            (id.clone(), Some("worker".into()), WithdrawalScope::Withdraw {
                 owner_id: "old-attempt".into(),
                 queued_message_id: None,
-            })),
+            }),
         )
         .unwrap();
         runtime
@@ -921,7 +993,7 @@ pub(super) mod tests {
                 execution_id: "new-attempt".into(),
                 node: "worker".into(),
                 instruction: "keep this queued".into(),
-                request_id: Some(Uuid::new_v4().to_string()),
+                request_id: Uuid::new_v4().to_string(),
                 images: None,
             })
             .unwrap();
@@ -1041,7 +1113,7 @@ pub(super) mod tests {
                 execution_id: e.id.clone(),
                 node: e.node.clone(),
                 instruction: "same".into(),
-                request_id: Some(id.clone()),
+                request_id: id.clone(),
                 images: Some(vec![ImageAttachment {
                     r#type: "image".into(),
                     mime_type: "image/png".into(),
@@ -1060,6 +1132,32 @@ pub(super) mod tests {
         (id, sequence)
     }
 
+    // A transport ID is only correlation. Only the body ID can replay a
+    // committed draft; a successful draining poll is not that draft.
+    fn queue_http(service: &Arc<Service>, body: &Value, lose_reply: bool) -> Option<Value> {
+        use std::{net::TcpStream, time::Duration};
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let mut socket = TcpStream::connect(addr).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let media = crate::api_contract::browser_api_media_type();
+        let body = body.to_string();
+        write!(socket, "POST /api/composer_command HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {media}\r\nX-Pi-N-Request-Id: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", Uuid::new_v4(), body.len()).unwrap();
+        let root = service.runtime.lock().unwrap().root.clone();
+        let request = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        handle_http_request(request, service, &root, addr.port());
+        if lose_reply {
+            drop(socket);
+            return None;
+        }
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(headers.lines().any(|header| header == "X-Pi-N-Replayed: 0"));
+        Some(serde_json::from_str::<Value>(body).unwrap()["result"].take())
+    }
+
     #[test]
     fn recover_stopped_waits_for_the_final_drain_and_replays_only_proven_direct_drafts() {
         let (_temp, service, e, body) = recovery_fixture("task");
@@ -1070,14 +1168,6 @@ pub(super) mod tests {
         let (unknown, _) = admit(&mut rt, &e, "uncertain", "");
         let (tagged, _) = admit(&mut rt, &e, "outside live preview", "queued");
         let (last, last_seq) = admit(&mut rt, &e, "last", "queued");
-        rt.emit(EventKind::Steered {
-            execution_id: e.id.clone(),
-            node: e.node.clone(),
-            instruction: "same".into(),
-            request_id: None,
-            images: None,
-        })
-        .unwrap();
         let run = rt.state.run_id.clone();
         drop(rt);
         assert!(control(
@@ -1095,6 +1185,7 @@ pub(super) mod tests {
         let count = stopped.events.len();
         for _ in 0..2 {
             assert_eq!(command(&body, &service).unwrap(), json!({"pending":true}));
+            assert_eq!(queue_http(&service, &body, false).unwrap(), json!({"pending":true}));
         }
         crate::process_control::clear_owner_stop(&crate::process_control::execution_owner(
             &run, &e.node, &e.id,
@@ -1130,6 +1221,7 @@ pub(super) mod tests {
 
         let result = command(&body, &service).unwrap();
         assert_eq!(result["pending"], false);
+        assert_eq!(queue_http(&service, &body, false).unwrap(), result);
         assert_eq!(result["executionId"], e.id);
         let messages = result["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 2);
@@ -1139,7 +1231,8 @@ pub(super) mod tests {
         }
         let mut rt = service.runtime.lock().unwrap();
         assert_eq!(result["snapshot"], snapshot_metadata(&rt.state).unwrap());
-        rt.state = rt.store.load(&run).unwrap();
+        let replay = rt.store.load(&run).unwrap();
+        rt.replace_state(replay).unwrap();
         assert_eq!(rt.state.withdrawn_steer_sequences(), BTreeSet::from([first_seq, last_seq]));
         let mut deliveries = rt.state.deliveries();
         use DeliveryStatus::*;
@@ -1188,10 +1281,10 @@ pub(super) mod tests {
         let receipt = (Uuid::new_v4().to_string(), Some(e.node.clone()), scope);
         rt.request_execution_stop(Some(&e.node)).unwrap();
         let live =
-            record_withdrawal(&mut rt, target, other_seq, vec![RemovedInput::Request(manual)], Some(receipt))
+            record_live_removal(&mut rt, target, other_seq, vec![RemovedInput::Request(manual)], receipt)
                 .unwrap();
         assert_eq!(live[0].images.as_ref().unwrap()[0].data, "live");
-        rt.finish(&e, Err("process killed".into())).unwrap();
+        rt.finish(&e, Err(ExecutionFailure::new(FailureKind::UserPaused, "process killed"))).unwrap();
         drop(rt);
         thread::scope(|scope| {
             let claims: Vec<_> = (0..2)
@@ -1264,7 +1357,7 @@ pub(super) mod tests {
                         serde_json::from_value(json!({
                             "type":"conversation_edited", "nodes":["worker"], "target":"worker",
                             "from_execution_id":e.id, "from_event_sequence":1, "first_turn":true,
-                            "instruction":"edited", "old_instruction":"same"
+                            "retained_steer_sequences":[], "instruction":"edited", "old_instruction":"same"
                         }))
                         .unwrap(),
                     )
@@ -1349,6 +1442,8 @@ pub(super) mod tests {
                 payload["failure_kind"] = json!(kind);
             } else {
                 payload.as_object_mut().unwrap().remove("failure_kind");
+                assert!(serde_json::from_value::<EventKind>(payload).is_err());
+                continue;
             }
             *terminal = serde_json::from_value(payload.clone()).unwrap();
             assert_eq!(serde_json::to_value(&*terminal).unwrap(), payload);
@@ -1377,7 +1472,7 @@ pub(super) mod tests {
             &service,
         )
         .unwrap();
-        service.runtime.lock().unwrap().finish(&node, Err("killed".into())).unwrap();
+        service.runtime.lock().unwrap().finish(&node, Err(ExecutionFailure::new(FailureKind::UserPaused, "killed"))).unwrap();
         body["executionId"] = json!(node.id);
         assert!(command(&body, &service).is_err(), "a Merger receipt cannot be a node receipt");
         body["requestId"] = json!(Uuid::new_v4());

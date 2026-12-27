@@ -83,7 +83,7 @@ impl Drop for Fixture {
 
 fn execution(id: &str, node: &str) -> Execution {
     serde_json::from_value(serde_json::json!({
-        "id": id, "node": node, "revision": 0, "attempt": 1, "sessionId": id,
+        "id": id, "node": node, "revision": 1, "attempt": 1, "sessionId": id,
         "worktree": "/repo", "before": "base", "after": null, "status": "running", "startedAt": 1,
         "completedAt": null
     }))
@@ -163,7 +163,7 @@ fn sidebar_order_stays_at_creation_order_when_appending_to_older_conversation() 
     .unwrap();
     fixture
         .store
-        .append(&mut first, EventKind::DraftEdited { graph, config, invalidated: None })
+        .append(&mut first, EventKind::DraftEdited { graph, config, invalidated: Some(vec![]) })
         .unwrap();
     let _second = fixture.create("second", "/repo", "Second");
     let yesterday = crate::model::now() - 86_400_000;
@@ -192,7 +192,6 @@ fn sidebar_order_stays_at_creation_order_when_appending_to_older_conversation() 
                 request_id: None,
                 images: None,
                 workspace: None,
-                shared_workspace: false,
                 source_direct: true,
             },
         )
@@ -227,7 +226,7 @@ fn sidebar_cache_refreshes_after_commits_from_another_store_and_deletion() {
             EventKind::DraftEdited {
                 graph: Graph::default(),
                 config,
-                invalidated: None,
+                invalidated: Some(vec![]),
             },
         )
         .unwrap();
@@ -256,7 +255,7 @@ fn sidebar_status_matches_reducer_including_standalone_mergers_and_dirty_nodes()
     .unwrap();
     let config = state.config.clone().unwrap();
     for kind in [
-        EventKind::DraftEdited { graph, config, invalidated: None },
+        EventKind::DraftEdited { graph, config, invalidated: Some(vec![]) },
         EventKind::Approved {
             base: "base".into(),
         },
@@ -314,7 +313,6 @@ fn sidebar_status_matches_reducer_including_standalone_mergers_and_dirty_nodes()
             request_id: None,
             images: None,
             workspace: None,
-            shared_workspace: false,
             source_direct: true,
         },
         EventKind::Paused { paused: true },
@@ -336,7 +334,7 @@ fn sidebar_image_only_followup_does_not_replace_a_running_turn() {
         "nodes":[{"id":"task", "task":"Work"}], "edges":[]
     })).unwrap();
     for kind in [
-        EventKind::DraftEdited { graph, config, invalidated: None },
+        EventKind::DraftEdited { graph, config, invalidated: Some(vec![]) },
         EventKind::Approved { base: "base".into() },
         EventKind::Started {
             execution: execution("live", "task"), message_sequences: Some(vec![]), fresh_restart: false,
@@ -352,7 +350,7 @@ fn sidebar_image_only_followup_does_not_replace_a_running_turn() {
             images: Some(vec![serde_json::from_value(serde_json::json!({
                 "mimeType":"image/png", "data":"A".repeat(len)
             })).unwrap()]),
-            workspace: None, shared_workspace: false, source_direct: true,
+            workspace: None, source_direct: true,
         }).unwrap();
         assert_eq!(state.phase, "running");
         fixture.check(&state);
@@ -372,7 +370,7 @@ fn sidebar_title_edits_use_the_canonical_reducer() {
     .unwrap();
     fixture
         .store
-        .append(&mut state, EventKind::DraftEdited { graph, config, invalidated: None })
+        .append(&mut state, EventKind::DraftEdited { graph, config, invalidated: Some(vec![]) })
         .unwrap();
     fixture
         .store
@@ -411,7 +409,7 @@ fn sidebar_title_edits_use_the_canonical_reducer() {
                     from_execution_id: "anchor".into(),
                     from_event_sequence: 1,
                     from_output_offset: Some(17),
-                    retained_steer_sequences: None,
+                    retained_steer_sequences: vec![],
                     old_instruction: "Original".into(),
                     first_turn,
                     selected_version: None,
@@ -433,7 +431,7 @@ fn sidebar_title_edits_use_the_canonical_reducer() {
                 selected_version: None,
                 from_message_timestamp: None,
                 from_occurrence: None,
-                planner_cut: None,
+                planner_cut: crate::model::PlannerCut::default().for_attempt("next"),
             },
         )
         .unwrap();
@@ -499,29 +497,44 @@ fn sidebar_summary_reflects_conversation_rename_without_changing_original_goal()
 }
 
 #[test]
-fn original_goal_survives_legacy_graph_replay_and_checkpoint_without_reentering_ir() {
+fn retired_draft_edits_and_workspace_requests_are_not_replayed() {
+    let draft = serde_json::json!({
+        "type":"draft_edited", "graph":{"nodes":[],"edges":[]},
+        "config":{"repository":"repo","model":"test/model"}
+    });
+    assert!(serde_json::from_value::<EventKind>(draft.clone()).is_err());
+    let mut current = draft;
+    current["invalidated"] = serde_json::json!([]);
+    assert!(serde_json::from_value::<EventKind>(current).is_ok());
+    for kind in ["workspace_isolation_requested", "planner_workspace_snapshotted"] {
+        assert!(serde_json::from_value::<EventKind>(serde_json::json!({"type":kind})).is_err());
+    }
+}
+
+#[test]
+fn original_goal_survives_graph_replay_and_checkpoint_without_reentering_ir() {
     let fixture = Fixture::new();
-    let mut state = fixture.create("legacy", "/repo", "Opening");
+    let mut state = fixture.create("revised", "/repo", "Opening");
     let config = state.config.clone().unwrap();
     let graph = serde_json::json!({
         "nodes": [{"id": "work", "task": "Revised", "isolatedWorkspace": false}], "edges": [],
     });
     fixture.store.append(&mut state, EventKind::DraftEdited {
-        graph: serde_json::from_value(graph.clone()).unwrap(), config, invalidated: None,
+        graph: serde_json::from_value(graph.clone()).unwrap(), config, invalidated: Some(vec![]),
     }).unwrap();
-    fixture.store.connection.execute(
-        "UPDATE events SET payload=json_remove(json_set(payload, '$.graph.originalGoal',
-         CASE WHEN kind='created' THEN 'Opening' ELSE 'Stale draft' END), '$.goal')
-         WHERE run_id='legacy'", [],
-    ).unwrap();
-    let loaded = fixture.store.load("legacy").unwrap();
+    let loaded = fixture.store.load("revised").unwrap();
     assert_eq!(loaded.original_goal, "Opening");
     assert_eq!(fixture.summaries()[0].title, "Opening");
-    assert_eq!(fixture.store.conversation_preview("legacy").unwrap().unwrap().first_prompt, "Opening");
+    assert_eq!(fixture.store.conversation_preview("revised").unwrap().unwrap().first_prompt, "Opening");
     fixture.store.save_checkpoint(&loaded, false);
-    let (_, checkpoint) = fixture.store.load_valid_checkpoint("legacy").unwrap();
+    let (_, checkpoint) = fixture.store.load_valid_checkpoint("revised").unwrap().unwrap();
     assert_eq!(checkpoint.original_goal, "Opening");
     assert_eq!(serde_json::json!(checkpoint.graph), graph);
+    fixture.store.connection.execute(
+        "UPDATE events SET payload=json_set(payload, '$.graph.originalGoal', 'Stale draft')
+         WHERE run_id='revised' AND kind='created'", [],
+    ).unwrap();
+    assert!(fixture.store.load("revised").is_err());
 }
 
 #[test]
@@ -537,7 +550,7 @@ fn sidebar_preview_uses_the_first_prompt_and_latest_event_time() {
             EventKind::DraftEdited {
                 graph: Graph::default(),
                 config,
-                invalidated: None,
+                invalidated: Some(vec![]),
             },
         )
         .unwrap();

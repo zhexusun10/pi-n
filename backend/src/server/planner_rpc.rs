@@ -40,13 +40,19 @@ pub(super) fn bound_server_port_value() -> Option<u16> {
 
 pub(super) type GraphPreviewCallback = Arc<dyn Fn(&Graph) + Send + Sync>;
 
+#[derive(Default)]
+pub(super) struct PlannerRpcOptions {
+    pub feedback_enabled: bool,
+    pub isolated_workspaces_enabled: bool,
+    pub background_review: bool,
+}
+
 struct ActivePlannerRpc {
     service: Arc<Service>,
     owner_run_id: String,
     revision_run_id: Option<String>,
     graph_path: PathBuf,
-    feedback_enabled: bool,
-    background_review: bool,
+    options: PlannerRpcOptions,
     on_graph_preview: Option<GraphPreviewCallback>,
     handled_edit: Arc<AtomicBool>,
     mutation_lock: Arc<RwLock<()>>,
@@ -108,8 +114,7 @@ pub(super) fn register_planner_rpc(
     owner_run_id: String,
     revision_run_id: Option<String>,
     graph_path: PathBuf,
-    feedback_enabled: bool,
-    background_review: bool,
+    options: PlannerRpcOptions,
     on_graph_preview: Option<GraphPreviewCallback>,
 ) -> Result<PlannerRpcGuard, String> {
     // 256 bits of CSPRNG entropy scoped strictly to this Planner turn.
@@ -121,8 +126,7 @@ pub(super) fn register_planner_rpc(
         owner_run_id,
         revision_run_id,
         graph_path,
-        feedback_enabled,
-        background_review,
+        options,
         on_graph_preview,
         handled_edit: handled_edit.clone(),
         mutation_lock: mutation_lock.clone(),
@@ -290,7 +294,9 @@ fn execute_read_graph(
     let status_of = |id: &str| statuses.get(id).map(String::as_str).unwrap_or("waiting");
     let project = |node: &Node, mut value: serde_json::Value| {
         value["status"] = status_of(&node.id).into();
-        value["isolatedWorkspace"] = node.isolated_workspace.unwrap_or(false).into();
+        if session.options.isolated_workspaces_enabled {
+            value["isolatedWorkspace"] = node.isolated_workspace.unwrap_or(false).into();
+        }
         value
     };
     if let Some(node) = selected_node {
@@ -301,7 +307,7 @@ fn execute_read_graph(
         .iter()
         .map(|node| project(node, serde_json::json!({ "id": node.id })))
         .collect();
-    let edges: Vec<serde_json::Value> = if session.feedback_enabled {
+    let edges: Vec<serde_json::Value> = if session.options.feedback_enabled {
         graph
             .edges
             .iter()
@@ -337,6 +343,11 @@ fn execute_edit_graph(
     session: &ActivePlannerRpc,
     patch: compiler::GraphPatch,
 ) -> Result<serde_json::Value, (u16, String)> {
+    if !session.options.isolated_workspaces_enabled
+        && patch.nodes.iter().any(|edit| edit.isolated_workspace.is_some())
+    {
+        return Err((400, "Unexpected node property.".into()));
+    }
     if patch.nodes.is_empty() && patch.edges.is_empty() {
         return Err((
             400,
@@ -372,7 +383,7 @@ fn execute_edit_graph(
     };
 
     let mut graph = previous_graph.clone();
-    let applied = match compiler::apply_graph_patch(&mut graph, &patch, session.feedback_enabled) {
+    let applied = match compiler::apply_graph_patch(&mut graph, &patch, session.options.feedback_enabled) {
         Ok(applied) => applied,
         Err(diagnostics) => {
             let existing_node_ids: Vec<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
@@ -415,7 +426,7 @@ fn execute_edit_graph(
     // reloads and snapshot polls see the exact committed candidate immediately.
     if let Ok(mut runtime) = session.service.runtime.lock() {
         if runtime.state.run_id == session.owner_run_id {
-            let emitted = if session.background_review {
+            let emitted = if session.options.background_review {
                 if runtime.state.review_graph.as_ref() != Some(&graph) {
                     runtime.emit(EventKind::PlannerReviewProgress {
                         graph: graph.clone(),
@@ -448,7 +459,7 @@ fn execute_edit_graph(
         .unwrap_or_default()
         .into_iter()
         .filter(|warning| {
-            warning.code != "W303" && (session.feedback_enabled || warning.code != "W302")
+            warning.code != "W303" && (session.options.feedback_enabled || warning.code != "W302")
         })
         .map(|warning| warning.message)
         .collect();
@@ -516,7 +527,7 @@ pub(super) fn handle_planner_rpc_request(
     };
 
     const MAX_PLANNER_RPC_BYTES: usize = 16 * 1024 * 1024;
-    let (_, body_res) = read_json_request_body(request.as_reader(), MAX_PLANNER_RPC_BYTES);
+    let body_res = read_json_request_body(request.as_reader(), MAX_PLANNER_RPC_BYTES);
     let body = match body_res {
         Ok(value) => value,
         Err(error) => {
@@ -621,16 +632,34 @@ mod tests {
             .unwrap();
             runtime.create(initial_graph.clone(), config).unwrap();
             runtime.set_route("graph").unwrap();
-            runtime.state.approved = true;
-            runtime.state.nodes.get_mut("a").unwrap().status = "completed".into();
-            runtime.state.nodes.get_mut("a").unwrap().head = Some("head-a".into());
-            runtime.state.nodes.get_mut("b").unwrap().status = "completed".into();
-            runtime.state.nodes.get_mut("b").unwrap().head = Some("head-b".into());
+            runtime.emit(EventKind::Approved { base: "base".into() }).unwrap();
+            // A slot head is not proof of delivery. Record each producer and
+            // publish only A, as a live Run would before B's handoff.
+            for node in ["a", "b"] {
+                let execution_id = format!("execution-{node}");
+                runtime.emit(EventKind::Started {
+                    execution: serde_json::from_value(serde_json::json!({
+                        "id":execution_id, "node":node, "attempt":1, "revision":1,
+                        "sessionId":node, "worktree":source, "before":"base",
+                        "status":"running", "startedAt":1
+                    })).unwrap(),
+                    message_sequences: None,
+                    fresh_restart: false,
+                }).unwrap();
+                runtime.emit(EventKind::Finished {
+                    execution_id, head: format!("head-{node}"),
+                    output: String::new(), output_bytes: 0, metrics: None,
+                }).unwrap();
+            }
+            runtime.emit(EventKind::PublicationStarted {
+                repository: source.to_string_lossy().into_owned(),
+                heads: vec!["head-a".into()],
+            }).unwrap();
+            runtime.emit(EventKind::PublicationCompleted { head: "head-a".into() }).unwrap();
             let independent = runtime.state.nodes.get_mut("independent").unwrap();
             independent.status = "failed".into();
+            independent.failure_kind = Some(crate::model::FailureKind::UserPaused);
             independent.error = Some("paused by user".into());
-            runtime.state.published_head = Some("head-a".into());
-            runtime.state.published_heads.push("head-a".into());
             runtime.state.run_id.clone()
         };
 
@@ -645,8 +674,11 @@ mod tests {
             run_id.clone(),
             Some(run_id.clone()),
             graph_path.clone(),
-            true,
-            false,
+            PlannerRpcOptions {
+                feedback_enabled: true,
+                isolated_workspaces_enabled: true,
+                background_review: false,
+            },
             Some(Arc::new(move |graph: &Graph| {
                 previews_clone.lock().unwrap().push(graph.clone());
             })),
@@ -790,7 +822,7 @@ mod tests {
         write_candidate_graph_atomic(&path, &graph).unwrap();
         let register = || {
             register_planner_rpc(
-                1421, service.clone(), run.clone(), None, path.clone(), false, false, None,
+                1421, service.clone(), run.clone(), None, path.clone(), PlannerRpcOptions::default(), None,
             ).unwrap()
         };
         let guard = register();
@@ -817,6 +849,11 @@ mod tests {
         assert!(service.runtime.lock().unwrap().state.preview_graph.is_none());
         let current = lookup_planner_rpc(next.token()).unwrap();
         assert!(execute_read_graph(&current, ReadGraphRequest::default()).is_ok());
+        let hidden_field = serde_json::from_value(serde_json::json!({
+            "nodes": [{"id":"private", "task":"test", "isolatedWorkspace":true}]
+        })).unwrap();
+        assert_eq!(execute_edit_graph(&current, hidden_field).unwrap_err().0, 400);
+        assert_eq!(read_candidate_graph(&path).unwrap(), graph);
     }
 
     #[test]
@@ -841,8 +878,7 @@ mod tests {
             String::new(),
             None,
             graph_path.clone(),
-            true,
-            false,
+            PlannerRpcOptions::default(),
             None,
         )
         .unwrap();
@@ -923,7 +959,7 @@ mod tests {
         );
         assert_eq!(status, 200);
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(parsed["nodes"], serde_json::json!([{ "id": "alpha", "status": "waiting", "isolatedWorkspace": false }]));
+        assert_eq!(parsed["nodes"], serde_json::json!([{ "id": "alpha", "status": "waiting" }]));
         let (status, body) = send(
             &[("Authorization", &auth_header)],
             r#"{"node_id":"alpha"}"#,
@@ -931,7 +967,7 @@ mod tests {
         );
         assert_eq!(status, 200);
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(parsed, serde_json::json!({ "ok": true, "status": "waiting", "task": "Build alpha", "isolatedWorkspace": false }));
+        assert_eq!(parsed, serde_json::json!({ "ok": true, "status": "waiting", "task": "Build alpha" }));
         let (status, _) = send(
             &[("Authorization", &auth_header)],
             r#"{"node_id":"missing"}"#,

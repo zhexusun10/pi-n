@@ -36,6 +36,13 @@ impl AmbientEnvironmentHint {
 }
 
 impl Binding {
+    pub(crate) fn same_interpreter(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.prefix == other.prefix
+            && self.root == other.root
+            && self.abi == other.abi
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
         environment::safe_relative(&self.prefix)?;
         if !matches!(self.kind.as_str(), "venv" | "conda")
@@ -44,14 +51,10 @@ impl Binding {
         {
             return Err("Invalid discovered native environment binding".into());
         }
-        if !matches!(self.root.as_deref(), Some("workspace" | "state")) {
-            return Err("Invalid or missing discovered native environment root".into());
+        if !matches!(self.root.as_str(), "workspace" | "state") {
+            return Err("Invalid discovered native environment root".into());
         }
-        self.runtime_evidence
-            .as_ref()
-            .ok_or("Bound native environment lacks runtime file evidence")?
-            .validate()?;
-        Ok(())
+        self.runtime_evidence.validate()
     }
 }
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -59,11 +62,8 @@ impl Binding {
 struct Context {
     schema: u32,
     workspace: String,
-    /// Backend-bound source, never chosen by tool argv. Absent in old receipts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<String>,
-    /// External process-state root for state-bound launches. Absent in old
-    /// receipts and for source-only policies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     state: Option<String>,
     generation: String,
@@ -81,7 +81,6 @@ struct Receipt {
     prefix: String,
     kind: String,
     created: bool,
-    /// Root that owns `prefix`; old receipts default to the policy root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root: Option<String>,
 }
@@ -186,29 +185,6 @@ fn root_for<'a>(roots: &[(&'static str, &'a Path)], label: &str) -> Result<&'a P
         .map(|(_, path)| *path)
         .ok_or_else(|| "Native environment root is unavailable".to_string())
 }
-pub(crate) fn binding_root_label(
-    launch: &LaunchConfig,
-    roots: &[(&'static str, &Path)],
-) -> &'static str {
-    launch
-        .environment
-        .as_ref()
-        .and_then(|binding| binding.root.as_deref())
-        .map(|root| {
-            if root == "workspace" {
-                "workspace"
-            } else {
-                "state"
-            }
-        })
-        .unwrap_or_else(|| {
-            if launch.state_bound() && roots.iter().any(|(label, _)| *label == "state") {
-                "state"
-            } else {
-                "workspace"
-            }
-        })
-}
 /// Resolve a prefix against each candidate root. A path inside one root that
 /// fails ownership (excluded scope, link escape) is a policy error; a path that
 /// does not belong to a root simply continues to the next candidate.
@@ -289,7 +265,7 @@ pub(crate) fn context_with_source(
     let file = session.join(format!("environment-observer-{generation}.json"));
     real_child_path(session, &file, true)?;
     let context = Context {
-        schema: 2,
+        schema: 1,
         workspace: text(&canonical(workspace)?),
         source: source.map(canonical).transpose()?.map(|path| text(&path)),
         state: state.map(canonical).transpose()?.map(|path| text(&path)),
@@ -628,8 +604,6 @@ fn conda_private_prefix(args: &[String], cwd: &Path) -> Option<PathBuf> {
                 return None;
             }
             // --prefix always names a filesystem path, including a bare leaf.
-            // Native relative arguments belong to this invocation's cwd, not
-            // the external state root used for legacy name-based provisioning.
             return Some(cwd.join(value));
         }
         index += 1;
@@ -662,7 +636,7 @@ fn launch_environment_differs(
         return false;
     };
     let roots = roots(workspace, state);
-    let Ok(root) = root_for(&roots, binding_root_label(launch, &roots)) else {
+    let Ok(root) = root_for(&roots, &binding.root) else {
         return false;
     };
     let expected = root.join(&binding.prefix);
@@ -755,7 +729,7 @@ pub fn tool(args: Vec<String>) -> Result<i32, String> {
     let file = PathBuf::from(&args[0]);
     let ctx: Context = serde_json::from_slice(&fs::read(&file).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    if ctx.schema != 2 {
+    if ctx.schema != 1 {
         return Err("Unsupported environment observer protocol".into());
     }
     Uuid::parse_str(&ctx.generation).map_err(|_| "Invalid environment observer generation")?;
@@ -1274,7 +1248,6 @@ fn build_sandboxed_verify_command(
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 fn verify(
     root: &Path,
     root_label: &str,
@@ -1282,7 +1255,6 @@ fn verify(
     expected_kind: &str,
     project_requirements: bool,
     root_paths: &[(&str, &Path)],
-    runtime_schema: Option<u32>,
 ) -> Result<Binding, String> {
     verify_with_boundaries(
         root,
@@ -1291,12 +1263,10 @@ fn verify(
         expected_kind,
         project_requirements,
         root_paths,
-        runtime_schema,
         &[],
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn verify_with_boundaries(
     root: &Path,
     root_label: &str,
@@ -1304,12 +1274,8 @@ fn verify_with_boundaries(
     expected_kind: &str,
     project_requirements: bool,
     root_paths: &[(&str, &Path)],
-    runtime_schema: Option<u32>,
     deny_reads: &[PathBuf],
 ) -> Result<Binding, String> {
-    if !matches!(runtime_schema, Some(1..=3)) {
-        return Err("Unsupported native runtime evidence schema".into());
-    }
     let path = root.join(prefix);
     let canonical_prefix = canonical(&path)?;
     owned(root, &canonical_prefix)?;
@@ -1354,14 +1320,11 @@ for spec in constraints:
    target=parts+(0,)*(3-len(parts)); ok={'==':version==target,'!=':version!=target,'>=':version>=target,'<=':version<=target,'>':version>target,'<':version<target}[op]
   if not ok: raise RuntimeError('Created native interpreter does not satisfy '+spec)
 import hashlib,_ssl,_hashlib
-record_files=False
-record_selectors=False
-selector_schema=2
 files=set(); references={}
 def observe_file(filename):
  path=pathlib.Path(filename); resolved=str(path.resolve())
  files.add(resolved)
- if record_selectors: references[str(path.absolute())]=resolved
+ references[str(path.absolute())]=resolved
 module_files=[]; builtin_native=False
 for module in [_ssl,_hashlib]:
  filename=getattr(module,'__file__',None)
@@ -1370,8 +1333,7 @@ for module in [_ssl,_hashlib]:
  else: raise RuntimeError('Native module has no verifiable code carrier: '+module.__name__)
 for filename in [sys.executable,getattr(sys,'_base_executable',sys.executable),*module_files,getattr(zlib,'__file__',None)]:
  if filename: observe_file(filename)
-# File-backed builds retain their exact legacy ABI inventory. Previously
-# unsupported built-in modules are covered by the executable or the actual
+# Built-in modules are covered by the executable or the actual
 # loaded libpython image, never a guessed sysconfig installation path.
 if builtin_native and sysconfig.get_config_var('Py_ENABLE_SHARED') and sys.platform!='win32':
  import ctypes
@@ -1403,37 +1365,20 @@ if sys.platform=='win32':
 digests={}; native_blobs={}
 for filename in sorted(files):
  digest=hashlib.sha256()
- if record_files:
-  size=pathlib.Path(filename).stat().st_size; seen=0
-  blob=hashlib.sha1(usedforsecurity=False)
-  blob.update(('blob '+str(size)+'\0').encode('ascii'))
+ size=pathlib.Path(filename).stat().st_size; seen=0
+ blob=hashlib.sha1(usedforsecurity=False)
+ blob.update(('blob '+str(size)+'\0').encode('ascii'))
  with open(filename,'rb') as stream:
   for chunk in iter(lambda:stream.read(1024*1024),b''):
    digest.update(chunk)
-   if record_files: blob.update(chunk); seen+=len(chunk)
- if record_files:
-  if seen!=size: raise RuntimeError('Native runtime file changed while observing bytes: '+filename)
-  native_blobs[filename]=blob.hexdigest()
+   blob.update(chunk); seen+=len(chunk)
+ if seen!=size: raise RuntimeError('Native runtime file changed while observing bytes: '+filename)
+ native_blobs[filename]=blob.hexdigest()
  digests[filename]=digest.hexdigest()
-if record_files:
- evidence={'schema':selector_schema,'files':native_blobs,'references':references} if record_selectors else native_blobs
- sys.stdout.write('\0PI_N_NATIVE_FILES\0'+json.dumps(evidence,sort_keys=True)+'\0')
+evidence={'schema':1,'files':native_blobs,'references':references}
+sys.stdout.write('\0PI_N_NATIVE_FILES\0'+json.dumps(evidence,sort_keys=True)+'\0')
 print(json.dumps({'version':sys.version,'abi':sysconfig.get_config_var('SOABI'),'platform':sysconfig.get_platform(),'machine':platform.machine(),'bits':struct.calcsize('P')*8,'openssl':ssl.OPENSSL_VERSION,'zlib':zlib.ZLIB_RUNTIME_VERSION,'nativeFiles':digests},sort_keys=True))
 "#;
-    // Keep the probe's argv/environment unchanged: ordinary .pth startup code
-    // can inspect sys.argv and its stdout is part of the recorded legacy ABI.
-    // Only backend-owned probe code switches the extra evidence output on.
-    let mut script = if runtime_schema.is_some() {
-        script.replacen("record_files=False", "record_files=True", 1)
-    } else {
-        script.to_string()
-    };
-    if matches!(runtime_schema, Some(2 | 3)) {
-        script = script.replacen("record_selectors=False", "record_selectors=True", 1);
-    }
-    if runtime_schema == Some(3) {
-        script = script.replacen("selector_schema=2", "selector_schema=3", 1);
-    }
     let mut command = build_sandboxed_verify_command(
         &python,
         deny_reads,
@@ -1443,7 +1388,7 @@ print(json.dumps({'version':sys.version,'abi':sysconfig.get_config_var('SOABI'),
             .collect::<Vec<_>>(),
     )?;
     command
-        .args(["-I", "-B", "-c", &script])
+        .args(["-I", "-B", "-c", script])
         .arg(native::host_path(root))
         .arg(&canonical_prefix)
         .arg(if project_requirements {
@@ -1469,9 +1414,7 @@ print(json.dumps({'version':sys.version,'abi':sysconfig.get_config_var('SOABI'),
     }
     command.env("PYTHONDONTWRITEBYTECODE", "1");
     let output = environment::controlled_output(command)?;
-    // Every bound launch supplies its recorded runtime evidence schema.
-    let (evidence, abi_output) = RuntimeEvidence::from_probe(&output, root_paths)?;
-    let runtime_evidence = Some(evidence);
+    let (runtime_evidence, abi_output) = RuntimeEvidence::from_probe(&output, root_paths)?;
     let abi = git2::Oid::hash_object(git2::ObjectType::Blob, &abi_output)
         .map_err(|e| e.to_string())?
         .to_string();
@@ -1479,7 +1422,7 @@ print(json.dumps({'version':sys.version,'abi':sysconfig.get_config_var('SOABI'),
         kind: expected_kind.into(),
         prefix: prefix.into(),
         abi,
-        root: Some(root_label.into()),
+        root: root_label.into(),
         runtime_evidence,
     })
 }
@@ -1513,34 +1456,21 @@ pub(crate) fn validate_launch_with_boundaries(
     if let Some(expected) = &launch.environment {
         expected.validate()?;
         let roots = roots(workspace, state);
-        let label = binding_root_label(launch, &roots).to_string();
-        let root = root_for(&roots, &label)?;
-        let mut actual = verify_with_boundaries(
+        let root = root_for(&roots, &expected.root)?;
+        let actual = verify_with_boundaries(
             root,
-            &label,
+            &expected.root,
             &expected.prefix,
             &expected.kind,
             project_requirements,
             &roots,
-            expected
-                .runtime_evidence
-                .as_ref()
-                .map(RuntimeEvidence::schema),
             deny_reads,
         )?;
-        if let Some(recorded) = &expected.runtime_evidence {
-            if !actual
-                .runtime_evidence
-                .as_ref()
-                .is_some_and(|current| current.same_runtime_files(recorded))
-            {
-                return Err("Bound native interpreter runtime file evidence changed; refusing unsafe startup".into());
-            }
-            // Selector paths constrain historical recovery, not an otherwise
-            // identical real startup. Do not rewrite the stored L in either case.
-            actual.runtime_evidence = Some(recorded.clone());
+        // The original selectors constrain recovery, not a fresh startup.
+        if !actual.runtime_evidence.same_runtime_files(&expected.runtime_evidence) {
+            return Err("Bound native interpreter runtime file evidence changed; refusing unsafe startup".into());
         }
-        if actual != *expected {
+        if !actual.same_interpreter(expected) {
             return Err(
                 "Bound native interpreter ABI/library bytes changed; refusing unsafe startup"
                     .into(),
@@ -1756,7 +1686,7 @@ pub(crate) fn resolve_for_policy_with_boundaries(
                             let observed = candidates
                                 .contains_key(&((*label).into(), relative.clone()))
                                 || launch.environment.as_ref().is_some_and(|binding| {
-                                    binding_root_label(launch, &roots) == *label
+                                    binding.root == *label
                                         && workspace::scope_contains_at(
                                             root,
                                             Path::new(&binding.prefix),
@@ -1795,7 +1725,7 @@ pub(crate) fn resolve_for_policy_with_boundaries(
         // damaged during this turn; unbinding is not permission to publish it.
         if let Some(binding) = &launch.environment {
             scopes.push(EnvironmentScope {
-                root: binding_root_label(launch, &roots).into(),
+                root: binding.root.clone(),
                 path: binding.prefix.clone(),
             });
         }
@@ -1820,7 +1750,6 @@ pub(crate) fn resolve_for_policy_with_boundaries(
             &kind,
             project_requirements,
             &roots,
-            Some(3),
             deny_reads,
         ) {
             Ok(binding) => binding,
@@ -1879,16 +1808,14 @@ pub(crate) fn resolve_for_policy_with_boundaries(
             scopes.dedup();
         }
     } else if let Some(binding) = &launch.environment {
-        let root_label = binding_root_label(launch, &roots).to_string();
-        let root = root_for(&roots, &root_label)?;
+        let root = root_for(&roots, &binding.root)?;
         match verify_with_boundaries(
             root,
-            &root_label,
+            &binding.root,
             &binding.prefix,
             &binding.kind,
             project_requirements,
             &roots,
-            Some(3),
             deny_reads,
         ) {
             Ok(verified) => next.environment = Some(verified),

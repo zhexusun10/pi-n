@@ -1,21 +1,12 @@
-import { jsonRequest } from "./apiClient";
-import { BROWSER_API_MEDIA_TYPE } from "./apiContract.generated";
-import { fetchApi, getCachedApiUrl } from "./apiBase";
-import type { TerminalExitEvent, TerminalOutputEvent, TerminalSessionInfo } from "./desktopTerminal";
+import { apiOperation, jsonRequest } from "./apiClient";
+import type { ApiResult } from "./apiTypes";
+import { acceptTerminalSession, type TerminalExitEvent, type TerminalOutputEvent, type TerminalSessionInfo } from "./terminalSession";
 
 type Handlers = {
   onOutput: (event: TerminalOutputEvent) => void;
   onExit: (event: TerminalExitEvent) => void;
 };
-interface OutputPage {
-  sessionId: string;
-  chunks: string[];
-  cursor: number;
-  truncated: boolean;
-  exited: boolean;
-  exitCode: number | null;
-  missing?: boolean;
-}
+type OutputPage = ApiResult<"terminal_stream">;
 
 // One private POST SSE stream per page, not one connection per terminal.
 const cursors = new Map<string, number>();
@@ -71,10 +62,7 @@ async function readStream(controller: AbortController) {
   }, 10_000);
   try {
     const sessions = Array.from(cursors, ([sessionId, cursor]) => ({ sessionId, cursor }));
-    const response = await fetchApi("/api/terminal_stream", {
-      method: "POST", headers: { "Content-Type": BROWSER_API_MEDIA_TYPE },
-      body: JSON.stringify({ sessions }), signal,
-    });
+    const response = await apiOperation("terminal_stream", { sessions }).send(signal);
     if (!response.ok || !response.body || !response.headers.get("content-type")?.includes("text/event-stream")) return;
     const reader = response.body.getReader();
     const cancel = () => { void reader.cancel().catch(() => {}); };
@@ -108,13 +96,10 @@ async function readStream(controller: AbortController) {
 }
 
 function closeOnPageHide() {
-  // A navigation cannot wait for promises. Use the existing JSON POST boundary
-  // and an idempotent close; the backend also expires abandoned sessions.
-  const url = getCachedApiUrl("/api/terminal_kill");
+  // sendBeacon cannot carry the operation headers. Keep the token-bound
+  // POST alive through navigation; the server expires abandoned sessions.
   for (const sessionId of cursors.keys()) {
-    if (url && typeof navigator.sendBeacon === "function") {
-      navigator.sendBeacon(url, new Blob([JSON.stringify({ sessionId })], { type: BROWSER_API_MEDIA_TYPE }));
-    }
+    void jsonRequest("terminal_kill", { sessionId }, { keepalive: true }).catch(() => {});
   }
 }
 
@@ -132,8 +117,8 @@ export function subscribeWebTerminalEvents(handlers: Handlers): () => void {
 }
 
 export async function createWebTerminal(workspacePath: string, cols?: number, rows?: number): Promise<TerminalSessionInfo> {
-  const info = await jsonRequest<TerminalSessionInfo>("terminal_create", { workspacePath, cols, rows });
-  if (!info?.sessionId || typeof info.sessionId !== "string") throw new Error("Invalid terminal session");
+  const info = await jsonRequest("terminal_create", { workspacePath, cols, rows });
+  await acceptTerminalSession(info, killWebTerminal);
   cursors.set(info.sessionId, 0);
   restartStream();
   return info;

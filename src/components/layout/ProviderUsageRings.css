@@ -12,19 +12,14 @@
 }
 
 .sidebar-usage-ring .provider-usage-low {
-  color: var(--status-danger);
-}
-
-/* Keep an empty or nearly empty ring visible even without a progress arc. */
-.provider-usage-low > circle:first-child {
-  opacity: .45;
+  stroke: var(--status-danger);
 }
 
 .provider-usage-row .provider-usage-low {
   color: var(--status-danger-strong);
 }
 
-/* Bridge the gap to the portalled panel so the pointer can reach Manage usage. */
+/* Bridge the gap to the portalled panel so the pointer can reach the actions. */
 .provider-usage-flyout {
   position: fixed;
   z-index: 9400;
@@ -46,7 +41,7 @@
 }
 
 .provider-usage-plan,
-.provider-usage-card > button {
+.provider-usage-actions button {
   padding: 11px 0;
 }
 
@@ -70,14 +65,26 @@
   color: var(--text-secondary);
 }
 
-.provider-usage-card > button {
-  display: block;
-  width: 100%;
-  text-align: left;
+.provider-usage-error {
+  color: var(--status-danger-strong);
+  overflow-wrap: anywhere;
+  margin: 7px 0;
+}
+
+.provider-usage-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  column-gap: 8px;
   border-top: var(--border-width) solid var(--border-default);
 }
 
-.provider-usage-card > button:hover {
+.provider-usage-actions button:only-child {
+  width: 100%;
+  text-align: left;
+}
+
+.provider-usage-actions button:hover {
   text-decoration: underline;
   text-underline-offset: 3px;
 }

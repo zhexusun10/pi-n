@@ -1,3 +1,5 @@
+import { runFixture, workerActivity } from "./fixtures/run-snapshot.ts";
+import { fixtureEpoch, routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import { fixtureExecutionPage, fixtureFileChanges } from "./fixtures/current-api.mjs";
 import test, { before, after } from "node:test";
@@ -41,7 +43,7 @@ for (const behavior of ["followUp", "steer"]) {
         localStorage.setItem("pi_n_streaming_behavior_v1", value);
         window.__TAURI_INTERNALS__ = { invoke: async () => location.origin };
       }, behavior);
-      await context.route("**/api/*", route => route.fulfill({ json: { result: {} } }));
+      await routeFixtureApi(context, route => route.fulfill({ json: { result: {} } }));
       const page = await fixturePage(context);
       await page.goto(`${origin}/__steer?mode=graph`);
       const input = page.locator(".pane-bottom-chat textarea").first();
@@ -56,9 +58,9 @@ for (const behavior of ["followUp", "steer"]) {
   });
 }
 
-function withdrawSnapshot(events) {
+function withdrawSnapshot(events, cursor) {
   return {
-    runId: "steer-run",
+    ...runFixture("steer-run", cursor, workerActivity),
     phase: "running",
     approved: true,
     paused: false,
@@ -67,8 +69,8 @@ function withdrawSnapshot(events) {
     originalGoal: "Original task", graph: { nodes: [{ id: "task", task: "Original task" }], edges: [] },
     config: null,
     plan: null,
-    nodes: { task: { status: "running", revision: 0, instruction: "", error: null } },
-    executions: [],
+    nodes: { task: { status: "running", revision: 1, instruction: "", error: null } },
+    executions: [{ id: "exec", node: "task", status: "running", completedAt: null }],
     events,
   };
 }
@@ -84,18 +86,30 @@ for (const mode of ["serial", "graph"]) {
     }, platform);
     let withdrawals = 0;
     let fail = false;
+    let failedRequest;
+    const lookups = [];
     let events = [];
-    const withdrawn = { type: "steers_withdrawn", sequence: 5, timestamp: 5, execution_id: "exec", message_sequences: [3] };
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const body = route.request().postDataJSON();
       if (body?.operation === "withdraw") {
         withdrawals++;
         assert.equal(body.runId, "steer-run");
         assert.equal(body.node, "task");
         assert.equal(body.executionId, "exec");
-        if (fail) return route.fulfill({ status: 500, json: { error: "Cannot withdraw" } });
+        if (fail) {
+          failedRequest = body;
+          return route.fulfill({ status: 500, json: { error: "Cannot withdraw" } });
+        }
         return route.fulfill({ json: { result: { executionId: "exec", messages: withdrawals === 1 ? [{ text: "SAME" }] : [],
-          snapshot: withdrawSnapshot([...events, withdrawn]) } } });
+          snapshot: withdrawSnapshot([...events, { type: "node_steer_status", sequence: 5, timestamp: 5,
+            execution_id: "exec", request_id: events[2].request_id, status: "withdrawn" }], 5) } } });
+      }
+      if (body?.operation === "recover_withdrawal") {
+        // The receipt lookup can report a conflict, never a second Pi action.
+        lookups.push(body);
+        assert.equal(route.request().headers()["x-pi-n-operation"], undefined);
+        return route.fulfill({ status: 409, json: { error: "Cannot withdraw",
+          errorInfo: { code: "CONFLICT", message: "Cannot withdraw", retryable: false } } });
       }
       return route.fulfill({ json: { result: {} } });
     });
@@ -136,6 +150,8 @@ for (const mode of ["serial", "graph"]) {
       fail = true;
       await input.press("Alt+q");
       await page.getByText("Cannot withdraw", { exact: true }).waitFor();
+      assert.equal(withdrawals, 3, "an uncertain withdrawal is never resubmitted");
+      assert.deepEqual(lookups, [{ ...failedRequest, operation: "recover_withdrawal" }]);
       await expect(input).toHaveValue("EXISTING DRAFT\n\nSAME");
       await expect(bubbles).toHaveCount(1);
       await input.fill("");
@@ -182,7 +198,7 @@ for (const mode of ["serial", "graph"]) {
       Object.defineProperty(navigator, "userAgentData", { value: { platform: "Windows" } });
       window.__TAURI_INTERNALS__ = { invoke: async () => location.origin };
     });
-    await context.route("**/api/*", route => route.fulfill({ json: { result: {} } }));
+    await routeFixtureApi(context, route => route.fulfill({ json: { result: {} } }));
     const page = await fixturePage(context);
     try {
       await page.goto(`${origin}/__steer?mode=${mode}`);
@@ -215,13 +231,15 @@ for (const mode of ["serial", "graph"]) {
     }, platform);
     const page = await fixturePage(context);
     const sent = [];
+    let cursor = 8; // Three queued steers and the priority draft each have a submission and a status.
     let events = [];
-    await context.route("**/api/composer_command", async route => {
+    await routeFixtureApi(context, async route => {
+      if (!route.request().url().endsWith("/composer_command")) return route.fallback();
       const { operation, queuedMessageId, node, runId } = route.request().postDataJSON();
       if (operation !== "send_queued") return route.fulfill({ json: { result: {} } });
       sent.push([queuedMessageId, node, runId]);
       await page.evaluate(id => window.steerAudit.consume("SAME", id), queuedMessageId);
-      return route.fulfill({ json: { result: { executionId: "exec", snapshot: withdrawSnapshot(events), messages: [] } } });
+      return route.fulfill({ json: { result: { executionId: "exec", snapshot: withdrawSnapshot(events, ++cursor), messages: [] } } });
     });
     try {
       await page.goto(`${origin}/__steer?mode=${mode}`);
@@ -256,18 +274,27 @@ for (const mode of ["serial", "graph"]) {
     const page = await fixturePage(context);
     const requests = [];
     let events = [];
-    await context.route("**/api/composer_command", async route => {
+    await routeFixtureApi(context, async route => {
+      if (!route.request().url().endsWith("/composer_command")) return route.fallback();
       const body = route.request().postDataJSON();
       assert.equal(body.executionId, "exec");
+      const headers = route.request().headers();
+      if (body.operation === "send_queued") {
+        assert.equal(headers["x-pi-n-operation"]?.split(":")[0], fixtureEpoch);
+      } else {
+        assert.equal(body.operation, "withdraw");
+        assert.equal(headers["x-pi-n-operation"], undefined, "withdrawal has its own business receipt");
+        assert.match(body.requestId, /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/);
+      }
       requests.push([body.operation, body.queuedMessageId, body.node]);
       const match = events.find(event => event.request_id === body.queuedMessageId);
       assert.ok(match, "actions must include the selected steer identity");
       if (body.operation === "send_queued") {
         await page.evaluate(id => window.steerAudit.consume("SAME", id), body.queuedMessageId);
       } else {
-        events = [...events, { type: "steers_withdrawn", sequence: 7, timestamp: 7, execution_id: "exec", message_sequences: [match.sequence] }];
+        events = [...events, { type: "node_steer_status", sequence: 7, timestamp: 7, execution_id: "exec", request_id: match.request_id, status: "withdrawn" }];
       }
-      return route.fulfill({ json: { result: { executionId: "exec", snapshot: withdrawSnapshot(events),
+      return route.fulfill({ json: { result: { executionId: "exec", snapshot: withdrawSnapshot(events, body.operation === "withdraw" ? 7 : 6),
         messages: body.operation === "withdraw" ? [{ text: "SAME" }] : [] } } });
     });
     try {
@@ -317,11 +344,11 @@ for (const mode of ["serial", "graph"]) {
     }, platform);
     const image = { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", name: "image.png" };
     let withdrawals = 0;
-    await context.route("**/api/*", route => {
+    await routeFixtureApi(context, route => {
       const body = route.request().postDataJSON();
       if (body?.operation === "withdraw") {
         withdrawals++;
-        return route.fulfill({ json: { result: { executionId: "exec", messages: [{ text: "inspect queued image", images: [image] }], snapshot: withdrawSnapshot([]) } } });
+        return route.fulfill({ json: { result: { executionId: "exec", messages: [{ text: "inspect queued image", images: [image] }], snapshot: withdrawSnapshot([], 5) } } });
       }
       return route.fulfill({ json: { result: {} } });
     });
@@ -364,7 +391,7 @@ for (const mode of ["serial", "graph"]) {
     const image = { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", name: "image.png" };
     let pending;
     let requests = 0;
-    await context.route("**/api/*", route => {
+    await routeFixtureApi(context, route => {
       if (route.request().postDataJSON()?.operation === "withdraw") { pending = route; requests++; return; }
       return route.fulfill({ json: { result: {} } });
     });
@@ -381,7 +408,7 @@ for (const mode of ["serial", "graph"]) {
       await expect(input).toHaveCount(0);
       await page.getByRole("button", { name: "Toggle view" }).click();
       await expect(input).toBeDisabled();
-      await pending.fulfill({ json: { result: { executionId: "exec", messages: [{ text: "recalled image", images: [image] }], snapshot: withdrawSnapshot([]) } } });
+      await pending.fulfill({ json: { result: { executionId: "exec", messages: [{ text: "recalled image", images: [image] }], snapshot: withdrawSnapshot([], 5) } } });
       await expect(input).toHaveValue("existing draft\n\nrecalled image");
       await expect(input).toBeEnabled();
       await expect(page.locator(".prompt-box-preview-img")).toHaveCount(1);
@@ -412,7 +439,7 @@ for (const mode of ["serial", "graph"]) {
   test(`${mode}: an unread steer follows output while its final page arrives after settlement`, { timeout: 30_000 }, async () => {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" });
     await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
-    await context.route("**/api/*", route => route.fulfill({ json: { result: {} } }));
+    await routeFixtureApi(context, route => route.fulfill({ json: { result: {} } }));
     const page = await fixturePage(context);
     const errors = [];
     let releaseTerminal;
@@ -454,7 +481,7 @@ for (const mode of ["serial", "graph"]) {
   test(`${mode}: a consumed steer renders once after a settled reload`, { timeout: 30_000 }, async () => {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" });
     await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
-    await context.route("**/api/*", route => route.fulfill({ json: { result: {} } }));
+    await routeFixtureApi(context, route => route.fulfill({ json: { result: {} } }));
     const page = await fixturePage(context);
     const errors = [];
     page.on("pageerror", error => errors.push(String(error)));
@@ -497,7 +524,7 @@ for (const mode of ["serial", "graph"]) {
 
   test(`${mode}: stopped history renders only the delivered steers after a resend`, { timeout: 30_000 }, async () => {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" });
-    await context.route("**/api/*", route => route.fulfill({ json: { result: {} } }));
+    await routeFixtureApi(context, route => route.fulfill({ json: { result: {} } }));
     const page = await fixturePage(context);
     try {
       await page.goto(`${origin}/__steer?mode=${mode}&stopped=true`);
@@ -513,7 +540,7 @@ for (const mode of ["serial", "graph"]) {
 
   test(`${mode}: Working stays in place as a steer is acknowledged and moves into the transcript`, { timeout: 30_000 }, async () => {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "no-preference" });
-    await context.route("**/api/*", route => route.fulfill({ json: { result: {} } }));
+    await routeFixtureApi(context, route => route.fulfill({ json: { result: {} } }));
     const page = await fixturePage(context);
     try {
       await page.goto(`${origin}/__steer?mode=${mode}`);
@@ -566,7 +593,7 @@ for (const mode of ["serial", "graph"]) {
   test(`${mode}: two identical queued steers hand off one at a time`, { timeout: 30_000 }, async () => {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" });
     await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
-    await context.route("**/api/*", route => route.fulfill({ json: { result: {} } }));
+    await routeFixtureApi(context, route => route.fulfill({ json: { result: {} } }));
     const page = await fixturePage(context);
     try {
       await page.goto(`${origin}/__steer?mode=${mode}`);
@@ -596,7 +623,7 @@ for (const mode of ["serial", "graph"]) {
     let data = Buffer.from(prefix + user("REPEAT") + assistant("OUTPUT BEFORE STEER"));
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" });
     await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.split("/").at(-1);
       if (command !== "get_execution_output") return route.fulfill({ json: { result: {} } });
       const body = route.request().postDataJSON();
@@ -636,7 +663,7 @@ for (const mode of ["serial", "graph"]) {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 1.5, reducedMotion: "reduce" });
     await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
     let uploadedToDisk = 0;
-    await context.route("**/api/*", route => {
+    await routeFixtureApi(context, route => {
       const command = new URL(route.request().url()).pathname.split("/").at(-1);
       if (command === "write_workspace_attachment") uploadedToDisk += 1;
       return route.fulfill({ json: { result: {} } });
@@ -730,7 +757,7 @@ for (const mode of ["serial", "graph"]) {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" });
     await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
     const externalPath = "/data/attachment-inputs/12345678-1234-1234-1234-123456789abc/evidence.txt";
-    await context.route("**/api/*", route => {
+    await routeFixtureApi(context, route => {
       const command = new URL(route.request().url()).pathname.split("/").at(-1);
       return route.fulfill({ json: { result: command === "write_workspace_attachment"
         ? { name: "evidence.txt", path: externalPath } : {} } });
@@ -802,7 +829,7 @@ test("queued steer shortcut hint shows Option on macOS and Alt on non-macOS plat
       Object.defineProperty(navigator, "platform", { value: platform, configurable: true });
       Object.defineProperty(navigator, "userAgentData", { value: { platform: userAgentPlatform }, configurable: true });
     }, item);
-    await context.route("**/api/*", route => route.fulfill({ json: { result: {} } }));
+    await routeFixtureApi(context, route => route.fulfill({ json: { result: {} } }));
     const page = await fixturePage(context);
     try {
       await page.goto(`${origin}/__steer?mode=serial`);

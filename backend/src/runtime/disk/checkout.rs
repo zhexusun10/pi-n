@@ -13,13 +13,12 @@ pub(super) struct Checkout {
 pub(in crate::runtime) struct Ticket(Weak<Mutex<Checkout>>);
 
 impl Permit {
-    pub(super) fn new(lease: Lease, snapshot: Option<Arc<Lease>>) -> Self {
+    pub(super) fn new(lease: Lease) -> Self {
         Self {
             checkout: Arc::new(Mutex::new(Checkout {
                 lease: Some(lease),
                 denied: None,
             })),
-            snapshot,
         }
     }
 

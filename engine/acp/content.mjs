@@ -6,7 +6,7 @@ import { bindDescendant } from '../tool-call-identity.ts';
 const text = value => ({ type: 'text', text: value });
 const image = ({ data, mimeType }) => ({ type: 'image', data, mimeType });
 
-export function promptContent(blocks, skills) {
+export function promptContent(blocks) {
   const parts = [], images = [];
   for (const block of blocks) {
     const resource = block.resource;
@@ -18,8 +18,7 @@ export function promptContent(blocks, skills) {
       images.push(image({ data: resource.blob, mimeType: resource.mimeType }));
     } else throw RequestError.invalidParams(undefined, 'Unsupported ACP attachment');
   }
-  const message = parts.join('\n').replace(/^\/?\$([^\s]+)(?=\s|$)/, (match, name) =>
-    skills.has(name) ? `/skill:${name}` : match);
+  const message = parts.join('\n');
   if (!message.trim() && !images.length) throw RequestError.invalidParams(undefined, 'Empty prompt');
   return { message, images };
 }
@@ -127,9 +126,11 @@ export class Turn {
   bgWaking = false;
   agentSettled = false;
   settledAborted = false;
+  toolFailed = false;
+  providerFailed = false;
 
   holdsBackground() {
-    const failed = this.settledAborted || this.last?.stopReason === 'error';
+    const failed = this.settledAborted || this.providerFailed || this.last?.stopReason === 'error';
     return this.bgWaking || (this.bgPending && !failed);
   }
 
@@ -150,7 +151,17 @@ export class Turn {
       this.maybeSettle();
       return;
     }
-    if (type === 'agent_start') this.agentSettled = false;
+    if (type === 'agent_start') {
+      this.agentSettled = false;
+      this.last = undefined;
+    }
+    if (type === 'error') this.providerFailed = true;
+    // A failed provider can end a turn without closing the streamed
+    // assistant message. Never reuse an earlier answer in that case.
+    if (type === 'turn_end' || type === 'agent_end') {
+      const final = type === 'turn_end' ? message : event.messages?.findLast(m => m.role === 'assistant');
+      if (final?.stopReason === 'error' || final?.stopReason === 'aborted') this.last = final;
+    }
     if (type === 'message_start' && message.role === 'assistant') {
       this.messageId = randomUUID();
       this.streamed.clear();
@@ -168,6 +179,7 @@ export class Turn {
       yield messageChunk(role, this.messageId, text(delta.delta));
     } else if (type === 'message_end' && message.role === 'assistant') {
       this.last = message;
+      this.providerFailed = false;
       for (const [index, block] of message.content.entries()) {
         if (!block || this.streamed.has(index)) continue;
         if (block.type === 'text') yield messageChunk('agent_message', this.messageId, text(block.text));
@@ -187,6 +199,10 @@ export class Turn {
     } else if (type === 'tool_execution_update') {
       yield toolResult(toolCallId, event.partialResult, 'in_progress');
     } else if (type === 'tool_execution_end') {
+      // An assistant block before the call (even with stopReason=stop)
+      // is not the answer to its result. Keep explicit truncation intact.
+      if (this.last?.stopReason === 'stop') this.last = undefined;
+      this.toolFailed ||= event.isError === true;
       yield toolResult(toolCallId, event.result, event.isError ? 'failed' : 'completed', this.calls.get(toolCallId));
       this.calls.delete(toolCallId);
     } else if (type === 'extension_ui_request' && event.method === 'notify') {

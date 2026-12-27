@@ -5,7 +5,7 @@ import { metadata } from "./metadata";
 export const transcriptApi = {
   ...createTranscriptQueries(metadata),
   getMergerPrompt: async (runId: string, executionId: string, signal?: AbortSignal): Promise<string> => {
-    const res = await metadata<{ runId: string; executionId: string; prompt: string }>(
+    const res = await metadata(
       "get_merger_prompt", { runId, executionId }, signal
     );
     return res.prompt;

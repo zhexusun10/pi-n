@@ -1,25 +1,5 @@
 use super::*;
 
-fn selected(paths: &[&Path], roots: &[(&str, &Path)]) -> RuntimeEvidence {
-    let files: BTreeMap<_, _> = paths
-        .iter()
-        .map(|path| (text(&canonical(path).unwrap()), blob(path)))
-        .collect();
-    let references: BTreeMap<_, _> = paths
-        .iter()
-        .map(|path| (text(path), text(&canonical(path).unwrap())))
-        .collect();
-    let raw = serde_json::json!({"schema":2,"files":files,"references":references});
-    let mut output = b"startup\n\xff".to_vec();
-    output.extend_from_slice(MARKER);
-    output.extend_from_slice(&serde_json::to_vec(&raw).unwrap());
-    output.extend_from_slice(b"\0old ABI\n");
-    let (evidence, abi) = RuntimeEvidence::from_probe(&output, roots).unwrap();
-    assert_eq!(abi, b"startup\n\xffold ABI\n");
-    assert_eq!(evidence.schema(), 2);
-    evidence
-}
-
 #[test]
 fn native_runtime_selectors_follow_external_chains_not_equal_replacement_bytes() {
     let temp = tempfile::tempdir().unwrap();
@@ -33,14 +13,7 @@ fn native_runtime_selectors_follow_external_chains_not_equal_replacement_bytes()
     let inner = temp.path().join("inner");
     crate::path_safety::directory_link(&a, &inner);
     crate::path_safety::directory_link(&inner, &outer);
-    let evidence = selected(&[&outer.join("native")], &[]);
-    let legacy = observed(&[&a.join("native")], &[]);
-    let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
-    assert!(!serde_json::to_value(&legacy)
-        .unwrap()
-        .as_object()
-        .unwrap()
-        .contains_key("selectors"));
+    let evidence = observed(&[&outer.join("native")], &[]);
     let files = Files::environment(&temp.path().join("store"), &[], &[]).unwrap();
     let version = uuid::Uuid::new_v4().to_string();
     files.capture_empty(&version).unwrap();
@@ -51,8 +24,6 @@ fn native_runtime_selectors_follow_external_chains_not_equal_replacement_bytes()
     assert!(check(&evidence)
         .unwrap_err()
         .contains("selector was redirected"));
-    check(&legacy).expect("schema 1 has no original-selector evidence; do not fabricate any");
-    assert_eq!(serde_json::to_vec(&legacy).unwrap(), legacy_bytes);
     assert_eq!(fs::read_to_string(a.join("native")).unwrap(), "equal bytes");
     // Equivalent intermediate aliases are allowed: the original selector still
     // selects the same canonical file. We do not freeze link spelling/topology.
@@ -67,18 +38,15 @@ fn native_runtime_selectors_follow_external_chains_not_equal_replacement_bytes()
 }
 
 #[test]
-fn native_runtime_selectors_leave_owned_links_without_requiring_missing_w_or_s() {
+fn native_runtime_selectors_require_captured_state_links_before_restore() {
     let temp = tempfile::tempdir().unwrap();
     let work = temp.path().join("W");
     let state = temp.path().join("S");
     let host = temp.path().join("host");
-    let replacement = temp.path().join("replacement");
-    for path in [&work, &state, &host, &replacement] {
+    for path in [&work, &state, &host] {
         fs::create_dir(path).unwrap();
     }
-    for path in [&host, &replacement] {
-        fs::write(path.join("native"), "equal bytes").unwrap();
-    }
+    fs::write(host.join("native"), "bytes").unwrap();
     let external = temp.path().join("external-selector");
     let work_alias = temp.path().join("W-alias");
     crate::path_safety::directory_link(&host, &external);
@@ -88,7 +56,7 @@ fn native_runtime_selectors_leave_owned_links_without_requiring_missing_w_or_s()
     }
     // This is a selector traversal fixture, not authority to snapshot an
     // external directory link as owned bytes. Only its external file is listed.
-    let evidence = selected(
+    let evidence = observed(
         &[
             &work_alias.join("prefix/native"),
             &state.join("prefix/native"),
@@ -103,15 +71,9 @@ fn native_runtime_selectors_leave_owned_links_without_requiring_missing_w_or_s()
         fs::remove_dir(root).unwrap();
     }
     let roots = BTreeMap::from([("workspace".into(), work), ("state".into(), state)]);
-    evidence
-        .preflight(&files, &version, "state", &roots)
-        .unwrap();
-    crate::path_safety::remove_directory_link(&external);
-    crate::path_safety::directory_link(&replacement, &external);
-    assert!(evidence
-        .preflight(&files, &version, "state", &roots)
-        .unwrap_err()
-        .contains("selector was redirected"));
+    // The external bytes still match, but no recorded state link can select them.
+    let error = evidence.preflight(&files, &version, "state", &roots).unwrap_err();
+    assert!(error.contains("no captured state path: state:prefix"), "{error}");
     assert!(roots.values().all(|root| !root.exists()));
     crate::path_safety::remove_directory_link(&work_alias);
     crate::path_safety::remove_directory_link(&external);
@@ -127,12 +89,7 @@ fn native_runtime_selectors_reject_a_target_redirected_after_the_probe() {
         fs::write(path.join("native"), "equal bytes").unwrap();
     }
     let recorded = text(&canonical(&a.join("native")).unwrap());
-    let proof = serde_json::json!({"schema":2,
-        "files":{recorded.clone():blob(&a.join("native"))},
-        "references":{recorded.clone():recorded}});
-    let mut output = MARKER.to_vec();
-    output.extend_from_slice(&serde_json::to_vec(&proof).unwrap());
-    output.extend_from_slice(b"\0old ABI\n");
+    let output = framed_probe(&probe(&[Path::new(&recorded)]));
     fs::rename(&a, temp.path().join("original-a")).unwrap();
     crate::path_safety::directory_link(&b, &a);
     assert!(RuntimeEvidence::from_probe(&output, &[])
@@ -154,7 +111,7 @@ fn native_runtime_selectors_follow_relative_owned_interpreter_links() {
     crate::path_safety::directory_link(&host, &alias);
     std::os::unix::fs::symlink("../../../selected-host/native", work.join("env/bin/python"))
         .unwrap();
-    let evidence = selected(&[&work.join("env/bin/python")], &[("workspace", &work)]);
+    let evidence = observed(&[&work.join("env/bin/python")], &[("workspace", &work)]);
     let files = Files::environment(&temp.path().join("store"), &[], &[]).unwrap();
     let version = uuid::Uuid::new_v4().to_string();
     files.capture_empty(&version).unwrap();
@@ -175,7 +132,7 @@ fn native_runtime_selector_metadata_is_bounded_complete_and_validated_without_io
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("native");
     fs::write(&path, "input").unwrap();
-    let evidence = selected(&[&path], &[]);
+    let evidence = observed(&[&path], &[]);
     let valid = serde_json::to_value(&evidence).unwrap();
     fs::remove_file(&path).unwrap();
     evidence.validate().unwrap(); // Metadata validation never resolves selectors.
@@ -189,17 +146,9 @@ fn native_runtime_selector_metadata_is_bounded_complete_and_validated_without_io
     ] {
         let mut value = valid.clone();
         value["selectors"] = invalid;
-        assert!(serde_json::from_value::<RuntimeEvidence>(value)
-            .unwrap()
-            .validate()
-            .is_err());
+        assert!(!serde_json::from_value::<RuntimeEvidence>(value)
+            .is_ok_and(|evidence| evidence.validate().is_ok()));
     }
-    let mut stale = valid.clone();
-    stale["schema"] = 1.into();
-    assert!(serde_json::from_value::<RuntimeEvidence>(stale)
-        .unwrap()
-        .validate()
-        .is_err());
     let mut huge = valid;
     huge["selectors"] = serde_json::json!(vec![selector; 129]);
     assert!(serde_json::from_value::<RuntimeEvidence>(huge)
@@ -209,7 +158,7 @@ fn native_runtime_selector_metadata_is_bounded_complete_and_validated_without_io
 }
 
 #[test]
-fn native_runtime_selector_schema_preserves_abi_and_schema_one_startup() {
+fn native_runtime_probe_records_current_selectors_without_rewriting_launch() {
     use std::process::Command;
     let temp = tempfile::tempdir().unwrap();
     let work = temp.path().join("W");
@@ -222,18 +171,9 @@ fn native_runtime_selector_schema_preserves_abi_and_schema_one_startup() {
         .arg(&prefix);
     crate::environment::controlled_output(create).unwrap();
     let roots = [("workspace", work.as_path())];
-    let mut bindings = Vec::new();
-    assert!(
-        super::super::super::verify(&work, "workspace", "env", "venv", false, &roots, None)
-            .is_err()
-    );
-    for schema in [Some(1), Some(2), Some(3)] {
-        bindings.push(
-            super::super::super::verify(&work, "workspace", "env", "venv", false, &roots, schema)
-                .unwrap(),
-        );
-    }
-    assert!(bindings.windows(2).all(|pair| pair[0].abi == pair[1].abi));
+    let binding =
+        super::super::super::verify(&work, "workspace", "env", "venv", false, &roots).unwrap();
+    assert_eq!(binding.runtime_evidence.schema, 1);
     let python = super::super::super::interpreter(&prefix, "venv");
     let mut launch = crate::environment_automatic::resolve(&work, false)
         .unwrap()
@@ -242,10 +182,8 @@ fn native_runtime_selector_schema_preserves_abi_and_schema_one_startup() {
         .launch;
     launch.entry = text(&python);
     launch.path.insert(0, text(python.parent().unwrap()));
-    for binding in bindings {
-        launch.environment = Some(binding);
-        let bytes = serde_json::to_vec(&launch).unwrap();
-        super::super::super::validate_launch(&work, &launch, false).unwrap();
-        assert_eq!(serde_json::to_vec(&launch).unwrap(), bytes);
-    }
+    launch.environment = Some(binding);
+    let bytes = serde_json::to_vec(&launch).unwrap();
+    super::super::super::validate_launch(&work, &launch, false).unwrap();
+    assert_eq!(serde_json::to_vec(&launch).unwrap(), bytes);
 }

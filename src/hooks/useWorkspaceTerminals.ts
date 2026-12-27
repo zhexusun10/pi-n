@@ -243,7 +243,7 @@ export function useWorkspaceTerminals(activeWorkspacePath: string) {
       sessionsRef.current.set(info.sessionId, entry);
       // Make this instance writable before xterm can respond to ConPTY startup output.
       patchEntry(entry, {
-        workspacePath: info.cwd || entry.workspacePath,
+        workspacePath: info.cwd,
         sessionId: info.sessionId,
         shell: info.shell,
         ptyBackend: info.ptyBackend,

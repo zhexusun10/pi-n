@@ -38,8 +38,9 @@ fn bounded<T: Send + 'static>(
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(rename = "LocalFileChanges")]
 pub(crate) struct LocalChanges {
     repository: PathBuf,
     branch: Option<String>,

@@ -1,0 +1,105 @@
+import assert from "node:assert/strict";
+import { BROWSER_API_MEDIA_TYPE } from "../../src/services/apiContract.generated.ts";
+import { executionFixture } from "./execution.ts";
+import { fixtureConfig } from "./run-snapshot.ts";
+
+export const fixtureEpoch = "12345678-1234-4234-8234-123456789abc";
+
+export const emptyMcpCatalog = { servers: [], errorCount: 0, autoEnableCodemode: true, needsManualDiscovery: false };
+
+export const missingRun = { status: 404, json: {
+  error: "Run not found", errorInfo: { status: 404, code: "RUN_NOT_FOUND", message: "Run not found", retryable: false },
+} };
+
+// Missing finish times in metadata mean null, not executionFixture's
+// completed-at-2 example (which makes a live composer read-only).
+const executionRow = row => executionFixture({ ...row, completedAt: row.completedAt ?? null });
+const summary = plan => plan && { roles: {}, totalPlanningDuration: 0, modelDuration: 0, ...plan };
+
+// Only expand display shorthand in opted-in Run/Home fixtures. Never supply
+// an owner, cursor, capabilities, outcome or activity from a route or row.
+// Invalid wire tests can send their raw JSON directly.
+export function fixtureSnapshot(snapshot) {
+  if (!snapshot || !Object.hasOwn(snapshot, "eventCursor")) return snapshot;
+  const { graph, nodes, executions, mergers, planning } = snapshot;
+  return {
+    base: "", feedbackCounts: {}, plan: null, approved: false, paused: false, originalGoal: "",
+    ...snapshot,
+    config: snapshot.config ? fixtureConfig(snapshot.config) : null,
+    graph: { ...graph, edges: graph.edges.map(edge => ({ feedback: false, ...edge })) },
+    nodes: Object.fromEntries(Object.entries(nodes).map(([name, node]) => [name, {
+      canResume: false, head: null, revision: 1, instruction: "", error: null, ...node,
+    }])),
+    executions: executions.map(executionRow), mergers: mergers?.map(executionRow),
+    planning: summary(planning),
+  };
+}
+
+export function completeFrame(snapshot) {
+  return JSON.stringify({ snapshot: fixtureSnapshot(snapshot) });
+}
+
+// Only a matching opaque base licenses an unchanged reply.
+export function fixturePoll(body, snapshot, version = "fixed") {
+  return { version, snapshot: body?.version === version ? null : snapshot, activity: [] };
+}
+
+export function fixtureTrace(snapshot) {
+  const { capabilities, eventCursor, activityFacts, canResume, canContinuePlanner,
+    turnOutcome, approvalSequence, ...trace } = snapshot;
+  return trace;
+}
+
+function fixtureResult(command, request, result) {
+  if (!result || typeof result !== "object") return result;
+  if (command === "get_planning") return summary(result);
+  if (command === "list_plannings" && Array.isArray(result)) return result.map(summary);
+  if (command === "history") {
+    const { detail, view } = request.postDataJSON();
+    if (view === "sidebar" && Object.hasOwn(result, "eventCursor")) {
+      return { runId: result.runId, firstPrompt: result.originalGoal, updatedAt: 1 };
+    }
+    // Trace export is raw history, NOT an actionable workbench observation.
+    if (!detail && !view) return fixtureTrace(result);
+  }
+  if (Object.hasOwn(result, "snapshot")) {
+    return {
+      ...(command === "snapshot_if_changed" || command === "snapshot" ? { activity: [] } : {}),
+      ...result, snapshot: fixtureSnapshot(result.snapshot),
+    };
+  }
+  return fixtureSnapshot(result);
+}
+
+// One synthetic sidecar per fixture. Keep probes separate from business
+// handlers (including stalled bootstrap and held stream replies).
+export function routeFixtureApi(target, handler) {
+  return target.route("**/api/*", route => {
+    const request = route.request();
+    const headers = request.headers();
+    const command = new URL(request.url()).pathname.slice(5);
+    const fulfill = options => route.fulfill({
+      ...options,
+      ...(options.json && Object.hasOwn(options.json, "result") && {
+        json: { ...options.json, result: fixtureResult(command, request, options.json.result) },
+      }),
+      headers: {
+        "x-pi-n-instance": fixtureEpoch,
+        ...(headers["x-pi-n-request-id"] && { "x-pi-n-request-id": headers["x-pi-n-request-id"] }),
+        ...options.headers,
+      },
+    });
+    if (command === "operation_epoch") {
+      assert.equal(request.method(), "POST");
+      assert.equal(headers["content-type"], BROWSER_API_MEDIA_TYPE);
+      assert.ok(headers["x-pi-n-request-id"]);
+      assert.equal(headers["x-pi-n-operation"], undefined);
+      assert.deepEqual(request.postDataJSON(), {});
+      return fulfill({ json: { result: null } });
+    }
+    return handler({
+      request: () => request, fulfill,
+      abort: route.abort.bind(route), continue: route.continue.bind(route), fallback: route.fallback.bind(route),
+    });
+  });
+}

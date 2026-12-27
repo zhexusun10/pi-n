@@ -1,46 +1,39 @@
 //! A ranked window belongs to one observation. Restrict it before quoting
 //! private work, then admit alternatives only under a limited disk budget.
 use crate::model::RunPhase;
-use super::{prioritize, Config, Decision, DispatchMode, Node, NodeState, Snapshot};
+use super::{prioritize, Decision, DispatchMode, Node, NodeState, Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Path {
     Wait,
     Dag,
-    Recorded {
-        publishing: bool,
-        current_only: bool,
-    },
+    Serial,
 }
 
 pub(crate) fn route(
     state: &Snapshot,
     mode: DispatchMode,
-    serial: bool,
     result_active: bool,
 ) -> Path {
-    let dag = !serial && state.planner_workspaces();
-    let current_only = mode == DispatchMode::CurrentPrivateBatch;
+    let serial = !state.planner_workspaces();
+    let publication_only = mode == DispatchMode::PublicationOnly;
     let publishing = publishing(state);
     if !state.approved
         || result_active
         || state.paused
         || matches!(state.phase, RunPhase::PublicationFailed | RunPhase::Completed)
-        || (publishing && state.stop_requested)
-        || (current_only
-            && ((!dag && state.private_batch.is_empty())
+        || (publishing && (serial || state.stop_requested))
+        || (publication_only
+            && (serial
                 || !state.scheduling_in_progress()
                 || state.stop_requested))
     {
         Path::Wait
-    } else if dag {
-        Path::Dag
+    } else if serial {
+        Path::Serial
     } else {
-        Path::Recorded {
-            publishing,
-            current_only,
-        }
+        Path::Dag
     }
 }
 
@@ -55,24 +48,19 @@ pub(crate) enum DispatchTarget {
     Private,
 }
 
-/// A historical group has a single binding. A DAG has one binding per
-/// candidate, including each lower-ranked alternative in the disk quote.
+/// Direct always uses source. Compile binds each candidate independently.
 pub(crate) enum Placement {
-    Recorded(DispatchTarget),
+    Serial,
     Dag(BTreeSet<String>),
 }
 
 impl Placement {
     pub fn target(&self, node: &str) -> DispatchTarget {
         match self {
-            Self::Recorded(target) => *target,
+            Self::Serial => DispatchTarget::Serial,
             Self::Dag(ids) if ids.contains(node) => DispatchTarget::Private,
             Self::Dag(_) => DispatchTarget::SharedSource,
         }
-    }
-
-    pub fn legacy_private(&self) -> bool {
-        matches!(self, Self::Recorded(DispatchTarget::Private))
     }
 }
 
@@ -119,7 +107,7 @@ pub(crate) fn admission_heads(
     }
     let mut heads = Vec::new();
     for (source, head) in pending_inputs(state, parents, node) {
-        if target == DispatchTarget::SharedSource && state.planner_workspaces() {
+        if target == DispatchTarget::SharedSource {
             return Err(
                 "Cannot start a shared consumer before its private inputs are published".into(),
             );
@@ -173,124 +161,14 @@ pub(crate) fn ordinary(node: &NodeState) -> bool {
         && node.edit_execution_id.is_none()
 }
 
-/// Placement and ownership facts are collected outside this module. In
-/// particular, recognizing a retained retry can require resolving a directory.
-#[derive(Default)]
-pub(crate) struct Recorded {
-    pub retained: BTreeSet<String>,
-    pub source_recovery: BTreeSet<String>,
-    pub during_publication: BTreeSet<String>,
-    pub pipeline: BTreeMap<String, bool>,
-    pub pipeline_enabled: bool,
-    pub first_layer: Option<Vec<String>>,
-}
-
-impl Recorded {
-    pub fn select(
-        self,
-        state: &Snapshot,
-        mut decision: Decision,
-        serial: bool,
-        current_only: bool,
-    ) -> Window {
-        let slots = decision.slots;
-        let ready = &mut decision.ready;
-        let publishing = publishing(state);
-        if publishing {
-            ready.retain(|node| self.during_publication.contains(&node.id));
-        } else if current_only {
-            ready.retain(|node| state.private_batch.contains(&node.id));
-        }
-        // A retained retry owns its original files before any new batch.
-        let retained = ready.iter().any(|node| self.retained.contains(&node.id));
-        if retained {
-            ready.retain(|node| self.retained.contains(&node.id));
-        }
-        let held = !state.private_batch.is_empty();
-        if !serial && !publishing && held {
-            // Unfinished cohorts can admit independent descendants. A
-            // completed one can postpone delivery only for a linear chain.
-            let forks = state
-                .config
-                .as_ref()
-                .is_some_and(Config::strict_isolation_enabled)
-                || state
-                    .private_batch
-                    .iter()
-                    .any(|id| state.nodes[id].status != "completed");
-            ready.retain(|node| {
-                state.private_batch.contains(&node.id)
-                    || retained
-                    || (self.pipeline_enabled
-                        && self
-                            .pipeline
-                            .get(&node.id)
-                            .is_some_and(|linear| forks || *linear))
-            });
-            if ready
-                .iter()
-                .any(|node| self.source_recovery.contains(&node.id))
-            {
-                ready.retain(|node| self.source_recovery.contains(&node.id));
-            }
-        } else if !serial && !publishing && !retained {
-            // Restrict to a single topology layer only if the layer itself
-            // still qualifies for isolation under the same worker cap.
-            if let Some(layer) = &self.first_layer {
-                let count = ready
-                    .iter()
-                    .filter(|node| layer.contains(&node.id))
-                    .take(slots)
-                    .count();
-                if state
-                    .config
-                    .as_ref()
-                    .is_some_and(|config| config.isolates_batch(count))
-                {
-                    ready.retain(|node| layer.contains(&node.id));
-                }
-            }
-        }
-        prioritize(state, ready, slots);
-        if !held || !self.pipeline_enabled || retained || slots == 0 {
-            decision.ready.truncate(slots);
-        }
-        let mut window = Window::ranked(decision);
-        window.alternatives.retain(|node| {
-            let candidate = &state.nodes[&node.id];
-            ordinary(candidate) && candidate.feedback_workspace.is_none()
-        });
-        window
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Completion {
-    Wait,
-    CheckDelivery,
-    Settle,
-}
-
-pub(crate) fn recorded_completion(
+pub(crate) fn serial_settled(
     state: &Snapshot,
     mode: DispatchMode,
     active: bool,
     pending: bool,
     dispatched: bool,
-) -> Completion {
-    if state.paused
-        || mode != DispatchMode::Normal
-        || publishing(state)
-        || pending
-        || !state.pending_feedback.is_empty()
-        || dispatched
-        || active
-        || matches!(state.phase, RunPhase::Completed | RunPhase::NeedsAttention)
-    {
-        Completion::Wait
-    } else if state.private_batch.is_empty() {
-        Completion::Settle
-    } else {
-        Completion::CheckDelivery
-    }
+) -> bool {
+    !state.paused && mode == DispatchMode::Normal && !publishing(state)
+        && !pending && state.pending_feedback.is_empty() && !dispatched && !active
+        && !matches!(state.phase, RunPhase::Completed | RunPhase::NeedsAttention)
 }

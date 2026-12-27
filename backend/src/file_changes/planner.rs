@@ -9,6 +9,22 @@ pub(crate) struct PlannerLog {
     pub(super) end: Option<u64>,
 }
 
+#[cfg(test)]
+#[test]
+fn planner_history_requires_a_recorded_turn_not_a_snapshot_label() {
+    let mut state = Snapshot { planning_id: Some("turn".into()), ..Snapshot::default() };
+    assert!(PlannerLog::for_run(&state).is_empty());
+    state.events.push(crate::model::Event {
+        sequence: 1, timestamp: 1,
+        kind: crate::model::EventKind::PlannerWorkspaceSelected {
+            planning: crate::model::PlanningSummary { planning_id: "turn".into(), ..Default::default() },
+        },
+    });
+    let logs = PlannerLog::for_run(&state);
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].id, "turn");
+}
+
 impl PlannerLog {
     pub(crate) fn for_run(state: &Snapshot) -> Vec<Self> {
         if state.plan_type.as_deref() == Some("serial") {
@@ -29,17 +45,7 @@ impl PlannerLog {
                 .and_then(|turn| turn.worktree.clone()),
             end,
         };
-        let mut logs: Vec<_> = branch
-            .logs()
-            .map(|(id, _, extent)| log(id, extent.limit()))
-            .collect();
-        // A partial/legacy snapshot may name a turn without its start event.
-        if let Some(id) = state.planning_id.as_deref().filter(|id| !id.is_empty()) {
-            if branch.planning_active(id) && !logs.iter().any(|item| item.id == id) {
-                logs.push(log(id, branch.end_offset(id)));
-            }
-        }
-        logs
+        branch.logs().map(|(id, _, extent)| log(id, extent.limit())).collect()
     }
 
     pub(crate) fn worktree<'a>(&'a self, repository: &'a str) -> &'a str {

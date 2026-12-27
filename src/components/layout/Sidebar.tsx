@@ -1457,7 +1457,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             <i className="sidebar-update-dot" aria-hidden="true" title={t("发现新版本")} />
           )}
         </button>
-        {!isCollapsed && <ProviderUsageRings runIndicators={runIndicators} />}
+        <ProviderUsageRings collapsed={isCollapsed} runIndicators={runIndicators} />
         <ThemeButton />
       </div>
 

@@ -27,7 +27,7 @@ impl Runtime {
         let mut targets = self.store.owned_cleanup_targets(&self.state.run_id)?;
         targets.retain(|target| matches!(target, crate::cleanup::Target::Workspace { .. }));
         // Queue before collecting/validating filesystem metadata. A temporarily
-        // unreadable legacy marker or linked root must not lose the retry.
+        // unreadable marker or linked root must not lose the retry.
         let manifest = crate::cleanup::Manifest {
             targets,
             sequence: Some(self.state.events.last().map_or(0, |event| event.sequence)),
@@ -313,19 +313,14 @@ impl Runtime {
             results.push(&descriptor.result);
             results.extend(descriptor.entries.iter().map(|entry| &entry.result));
         }
-        // The latest projection can replace prior result launches and Planner
-        // captures. Their append-only events still own the historical evidence.
+        // Historical launches still own evidence after a later result replaces them.
         for event in &self.state.events {
             match &event.kind {
                 EventKind::EnvironmentInitialized { result }
                 | EventKind::ExecutionInputRecorded { input: result, .. }
                 | EventKind::ExecutionResultRecorded { result, .. }
                 | EventKind::ResultExecutionStarted { input: result, .. }
-                | EventKind::ResultExecutionPrepared { input: result }
-                | EventKind::PlannerWorkspaceSnapshotted {
-                    result: Some(result),
-                    ..
-                } => {
+                | EventKind::ResultExecutionPrepared { input: result } => {
                     results.push(result);
                 }
                 EventKind::ResultPublished { descriptor }
@@ -370,20 +365,12 @@ impl Runtime {
     }
 
     fn next_private_batch_hot_slots(&self) -> usize {
-        let Some(config) = self.state.config.as_ref() else {
-            return 0;
-        };
-        let planned = self.state.planner_workspaces();
-        if !planned && !config.isolate_parallel_nodes {
-            return 0;
-        }
-        let ready: Vec<&str> = self
-            .state
+        self.state
             .graph
             .nodes
             .iter()
             .filter(|node| {
-                if planned && node.isolated_workspace != Some(true) {
+                if node.isolated_workspace != Some(true) {
                     return false;
                 }
                 let Some(state) = self.state.nodes.get(&node.id) else {
@@ -402,16 +389,7 @@ impl Runtime {
                             .is_some_and(|parent| parent.status == "completed")
                 })
             })
-            .map(|node| node.id.as_str())
-            .collect();
-        if planned || config.isolates_batch(ready.len()) {
-            ready.len()
-        } else {
-            ready
-                .iter()
-                .filter(|node| self.state.private_batch.iter().any(|member| member == **node))
-                .count()
-        }
+            .count()
     }
 
     fn retained_environment_layouts(&self) -> Result<BTreeSet<String>, String> {

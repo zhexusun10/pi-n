@@ -3,7 +3,7 @@ import type { Execution, PlanRouteType, RuntimeActivity, Snapshot } from "../../
 import type { GraphAction } from "../../../services/runControls";
 import { graphControls } from "../../../features/workbench/selectors/graphControls";
 import { isGraphScheduling } from "../../../lib/runPhase";
-import { permissionSource, runCapabilities } from "../../../lib/runCapabilities";
+import { runCapabilities } from "../../../lib/runCapabilities";
 import { activityStatusText, publicationActivityStatusText } from "./workbenchLabels";
 
 export interface WorkbenchControls {
@@ -22,13 +22,14 @@ interface ControlOptions extends WorkbenchControls {
   routeType: PlanRouteType;
   selectedNode?: { id: string };
   selectedState?: Snapshot["nodes"][string];
+  latestAttempt: boolean;
   selectedMerger?: Execution;
   publicationMergerSelected: boolean;
   isNodeMergerSelected: boolean;
   nodeMergerTarget: string;
 }
 
-export function useWorkbenchControls({ state, activity, routeType, selectedNode, selectedState, selectedMerger,
+export function useWorkbenchControls({ state, activity, routeType, selectedNode, selectedState, latestAttempt, selectedMerger,
   publicationMergerSelected, isNodeMergerSelected, nodeMergerTarget, active, isPlanning, locked,
   publishing, publicationFailed, onControl, onOpenApproval }: ControlOptions) {
   const controls = graphControls(state, isPlanning, active, publishing, publicationFailed);
@@ -61,7 +62,7 @@ export function useWorkbenchControls({ state, activity, routeType, selectedNode,
     (state.paused && (n.status === "waiting" || n.status === "dirty")));
   const hasOtherFailures = nodes.some(n => n.status === "failed" || n.status === "blocked");
   const canContinueNode = (node?: { canResume?: boolean }) =>
-    permissionSource(state) !== "revoked" && node?.canResume === true && !isPlanning && (!!projected || !publicationFailed) && controlPending === null;
+    !!projected && node?.canResume === true && !isPlanning && controlPending === null;
   const continueNode = (node: string) => canContinueNode(state.nodes[node]) && send("resume_node", node);
   const publicationStatus = state.publication?.status;
   const publicationMerging = graphPhase === "merging" || publicationStatus === "merging";
@@ -76,7 +77,7 @@ export function useWorkbenchControls({ state, activity, routeType, selectedNode,
 
   const canRetryPublication = controls.canRetryPublication && controlPending === null;
   const retryPublication = () => canRetryPublication && send("retry_publication");
-  const continueSelectedAgent = selectedMerger
+  const continueSelectedAgent = !latestAttempt ? undefined : selectedMerger
     ? publicationMergerSelected && canRetryPublication ? retryPublication
       : isNodeMergerSelected && selectedMerger.status === "failed" && canContinueNode(state.nodes[nodeMergerTarget])
         ? () => continueNode(nodeMergerTarget) : undefined
@@ -92,7 +93,7 @@ export function useWorkbenchControls({ state, activity, routeType, selectedNode,
   const footerStatusKey = activityStatus ? `activity:${activityStatus}`
     : publicationFailedNow ? "publication:failed"
       : publicationWorking ? `publication:${publicationMerging ? "merging" : "publishing"}`
-        : `phase:${graphPhase}:${state.reviewState?.status ?? ""}:${state.approved ? "approved" : "draft"}:${resumingPausedWork ? "resuming" : "stopped"}:${hasOtherFailures ? "failed" : "clean"}`;
+        : `phase:${graphPhase}:${state.approved ? "approved" : "draft"}:${resumingPausedWork ? "resuming" : "stopped"}:${hasOtherFailures ? "failed" : "clean"}`;
   const footerControlKey = publicationFailedNow ? "publication:failed"
     : graphPhase === "awaiting_approval" ? "approval" : state.approved && !publicationWorking ? "execution" : "none";
   return {
@@ -102,7 +103,7 @@ export function useWorkbenchControls({ state, activity, routeType, selectedNode,
       canRetryPublication, onRetryPublication: retryPublication, onOpenApproval,
       onReject: () => controls.canReject && onControl("reject"),
       onToggleExecution: () => controls.canToggle && send(controls.toggle) },
-    main: { completed, publicationWorking, hasCompletedPublication, canContinueNode, continueNode, canRetryPublication, retryPublication },
+    main: { completed, hasCompletedPublication, canContinueNode, continueNode, canRetryPublication, retryPublication },
     continueSelectedAgent, publicationWorkingLabel,
     // Standalone Merger and source follow-ups can run outside the running phase.
     working: projected?.live ?? (scheduling || graphPhase === "running" || publicationWorking ||

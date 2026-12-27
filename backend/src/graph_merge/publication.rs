@@ -1,6 +1,7 @@
 //! Git is an internal composition channel. Publication delivers files only:
 //! never import an object, move a ref, or replace the user's Git index.
 mod atomic_files;
+pub(super) mod journal;
 
 use super::compose_graph_scoped;
 use crate::{source_capture, source_error::SourceError};
@@ -151,6 +152,9 @@ const PRE_APPLY_RETRY_BACKOFFS: [Duration; 2] = [
 
 #[derive(Serialize, Deserialize)]
 struct Prepared {
+    // A valid installed OID copied with another preparation is not evidence
+    // for this Run's attempt, even when both used the same source input.
+    attempt: PathBuf,
     // Empty for a folder or an unborn branch. The latter still has a
     // source-branch journal entry, byte-exact index evidence and a lease.
     source_head: String,
@@ -270,7 +274,10 @@ fn source_index(repository: &Path) -> Result<PathBuf, String> {
 }
 
 fn original_index(journal: &Path) -> Result<Option<Vec<u8>>, String> {
-    if journal.join("index-missing").is_file() {
+    if let Some(marker) = read_optional(&journal.join("index-missing"))? {
+        if marker != b"absent\n" || journal.join("original-index").exists() {
+            return Err("Ambiguous publication source index evidence".into());
+        }
         return Ok(None);
     }
     read_optional(&journal.join("original-index"))?
@@ -540,13 +547,10 @@ fn publish_once(
     if !standard && options.expected_branch.is_some() {
         return Err("Source Git checkout is missing; restore it before publication".into());
     }
-    let journal = select_attempt(repository, &root, standard, exclusions)?;
+    let journal = select_attempt(repository, &root, heads, standard, exclusions)?;
     crate::path_safety::real_child_path(&root, &journal, false)?;
     let prepared_path = journal.join("prepared.json");
-    if prepared_path.exists() {
-        let prepared: Prepared =
-            serde_json::from_slice(&fs::read(prepared_path).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
+    if let Some(prepared) = journal::prepared(&journal)? {
         capture.complete();
         return deliver(
             repository,
@@ -560,7 +564,6 @@ fn publish_once(
             progress,
         );
     }
-    fs::create_dir_all(&journal).map_err(|e| e.to_string())?;
     let input_path = journal.join("input.json");
     let (source_head, input): (String, String) = if input_path.exists() {
         serde_json::from_slice(&fs::read(&input_path).map_err(|e| e.to_string())?)
@@ -589,6 +592,9 @@ fn publish_once(
             continue;
         }
         crate::path_safety::real_child_path(&root, &entry.path(), false)?;
+        if entry.path() != journal {
+            journal::check_binding(repository, &entry.path(), heads)?;
+        }
         if let Some(bytes) = read_optional(&entry.path().join("input.json"))? {
             let (_, owned): (String, String) =
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
@@ -691,6 +697,7 @@ fn publish_once(
         }
     };
     let prepared = Prepared {
+        attempt: journal.clone(),
         source_head,
         input,
         result,
@@ -790,25 +797,28 @@ fn compose_virtual_publication(
 fn select_attempt(
     repository: &Path,
     root: &Path,
+    heads: &[String],
     standard: bool,
     exclusions: &[String],
 ) -> Result<PathBuf, SourceError> {
     fs::create_dir_all(root).map_err(|e| e.to_string())?;
-    let latest = fs::read_dir(root)
-        .map_err(|e| e.to_string())?
-        .filter_map(Result::ok)
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-        .max()
-        .unwrap_or(0);
-    let current = root.join(format!("{latest:08}"));
-    crate::path_safety::real_child_path(root, &current, false)?;
+    let (latest, current) = journal::latest(root)?;
+    journal::bind(repository, &current, heads)?;
+    if current.join("completion.json").exists() {
+        return Err("Publication already reached the event commit boundary; verify the original delivery instead of repeating checkout".into());
+    }
     let next = || {
-        latest
-            .checked_add(1)
-            .map(|id| root.join(format!("{id:08}")))
-            .ok_or_else(|| SourceError::from("Too many publication attempts"))
+        let id = latest.checked_add(1).ok_or("Too many publication attempts")?;
+        let next = root.join(format!("{id:08}"));
+        journal::bind(repository, &next, heads)?;
+        Ok(next)
     };
     if !current.join("input.json").exists() {
+        if current.join("installed").exists() || current.join("applying").exists()
+            || current.join("prepared.json").exists()
+        {
+            return Err("Publication input evidence is missing; verify the checkout".into());
+        }
         return if current.join("original-index").exists()
             || current.join("source-branch").exists()
             || current.join("index-missing").exists()
@@ -818,11 +828,12 @@ fn select_attempt(
             Ok(current)
         };
     }
-    if let Some(bytes) = read_optional(&current.join("prepared.json"))? {
-        let prepared: Prepared = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if let Some(prepared) = journal::prepared(&current)? {
         if installed(&current, &prepared.result)? {
             return Ok(current);
         }
+    } else if current.join("applying").exists() || current.join("installed").exists() {
+        return Err("Publication preparation evidence is missing; verify the checkout".into());
     }
     if current.join("applying").exists() {
         return Ok(current);
@@ -846,6 +857,10 @@ fn select_attempt(
     }
 }
 
+// Disposable raw checkout only, not journal identity or recovery evidence.
+// Git for Windows also checks the expanded path during init.
+const RAW_CHECKOUT_GIT: &str = "raw.git";
+
 fn private_index_git_input(
     repository: &Path,
     index: &Path,
@@ -854,20 +869,22 @@ fn private_index_git_input(
 ) -> Result<String, String> {
     // Do not run source clean/smudge/EOL filters while delivering recorded
     // physical bytes, and do not mutate the shared snapshot repo's attributes.
-    let metadata = index
-        .parent()
-        .ok_or("Missing checkout journal")?
-        .join("raw-checkout.git");
-    let metadata_text = metadata.to_str().ok_or("Invalid checkout Git path")?;
-    let worktree = repository.to_str().ok_or("Invalid project path")?;
+    let journal = index.parent().ok_or("Missing checkout journal")?;
+    let metadata = journal.join(RAW_CHECKOUT_GIT);
+    crate::path_safety::real_child_path(journal, &metadata, false)?;
+    // Keep the explicit GIT_DIR short. All paths outside the journal must
+    // still refer to the original project and the same disposable index.
+    let worktree = std::path::absolute(repository).map_err(|e| e.to_string())?;
+    let worktree = worktree.to_str().ok_or("Invalid project path")?;
+    let index = std::path::absolute(index).map_err(|e| e.to_string())?;
     if !metadata.join("HEAD").is_file() {
         fs::create_dir_all(&metadata).map_err(|e| e.to_string())?;
         let format = repository_git(repository, &["rev-parse", "--show-object-format=storage"])?;
         git(
-            repository,
+            journal,
             &[
                 "--git-dir",
-                metadata_text,
+                RAW_CHECKOUT_GIT,
                 "--work-tree",
                 worktree,
                 "init",
@@ -894,9 +911,9 @@ fn private_index_git_input(
         .map_err(|e| e.to_string())?;
         workspace::raw_checkout_attributes(&metadata)?;
     }
-    let mut command = vec!["--git-dir", metadata_text, "--work-tree", worktree];
+    let mut command = vec!["--git-dir", RAW_CHECKOUT_GIT, "--work-tree", worktree];
     command.extend_from_slice(args);
-    let bytes = workspace::git_bytes(repository, &command, Some(index), input)?;
+    let bytes = workspace::git_bytes(journal, &command, Some(&index), input)?;
     String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
@@ -1084,6 +1101,9 @@ fn deliver(
     let marker = format!("Pi^n publication {}\n", journal.display());
     let pin = publication_pin(path, &prepared.result)?;
     if installed(journal, &prepared.result)? {
+        if options.expected_branch.is_some() {
+            verify_source(repository, journal, prepared, false, options.expected_branch)?;
+        }
         release_owned_lock(&lock_path, marker.as_bytes())?;
         record_delivery(repository, prepared, standard, &pin)?;
         verify_source_phase.complete();
@@ -1443,6 +1463,7 @@ mod tests {
         let (source_head, input) =
             capture_publication_input(&source, &journal, true, &[], &mut budget, None).unwrap();
         let prepared = Prepared {
+            attempt: journal.clone(),
             source_head,
             result: input.clone(),
             input,
@@ -1535,8 +1556,6 @@ mod tests {
             .join(&run_id)
             .join("publication-files-test");
 
-        // Simulate an interrupted first attempt after creating the empty
-        // publication workspace and its v4 metadata directory, before `git init`.
         fs::create_dir_all(&path).unwrap();
         let slot_digest = git2::Oid::hash_object(
             git2::ObjectType::Blob,
@@ -1551,8 +1570,8 @@ mod tests {
             .join(format!("{}.git", &slot_digest[..16]));
         fs::create_dir_all(&metadata).unwrap();
         fs::write(
-            metadata.join("workspace-layout-v4"),
-            b"project-git-separated-v4\n",
+            metadata.join("workspace-layout-v1"),
+            b"project-git-separated-v1\n",
         )
         .unwrap();
         assert!(!workspace::has_private_git(&path));

@@ -148,7 +148,6 @@ struct Materialization {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Entry {
     Directory {
-        #[serde(default)]
         mode: u32,
     },
     File {
@@ -364,7 +363,7 @@ impl Files {
             .ok_or_else(|| format!("Missing workspace file version {version}"))?;
         let value: Version =
             serde_json::from_slice(&fs::read(path).map_err(|error| error.to_string())?)
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| format!("Unsupported environment manifest {version}: {error}"))?;
         if value.schema != 1 {
             return Err("Unsupported environment snapshot schema".into());
         }
@@ -1040,7 +1039,6 @@ impl Files {
                 return self.validate_value(&value, &checked);
             }
         }
-        // Legacy composition still validates its recorded ancestry.
         self.validate_entries(&self.compose(versions)?, &checked)
     }
 
@@ -1223,8 +1221,6 @@ impl Files {
             if previous.rooted.is_some() {
                 return Err("Root-qualified environment snapshot cannot be used as a single-root predecessor".into());
             }
-            // A legacy predecessor cannot authorize deleting/traversing an
-            // omitted live link. Ancestor directories are removed only if empty.
             previous
                 .entries
                 .keys()

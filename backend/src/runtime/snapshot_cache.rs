@@ -114,7 +114,6 @@ impl ProjectionCache {
         state: &Snapshot,
         requested: &str,
         version: &str,
-        sparse: bool,
     ) -> Result<Option<SnapshotDelta>, String> {
         let Some(cursor) = self.output.get_mut() else {
             return Ok(None);
@@ -125,7 +124,7 @@ impl ProjectionCache {
         if base_version != requested {
             return Ok(None);
         }
-        let delta = cursor.delta(state, requested, version, sparse)?;
+        let delta = cursor.delta(state, requested, version)?;
         if let Some(patch) = &delta {
             Arc::make_mut(base).advance(patch);
             version.clone_into(base_version);
@@ -159,10 +158,9 @@ impl Runtime {
         &mut self,
         requested: &str,
         version: &str,
-        sparse: bool,
     ) -> Result<Option<SnapshotDelta>, String> {
         self.cache
-            .delta(&self.projection.state, requested, version, sparse)
+            .delta(&self.projection.state, requested, version)
     }
 
     pub fn touch(&mut self) {

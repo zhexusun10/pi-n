@@ -51,7 +51,7 @@ test("Code Mode copy uses the returned blocks and preserves literal report text"
     return codeModeOutput ? text.slice(...codeModeOutput) : text;
   };
   assert.equal(read(["report", output], 7), output);
-  assert.equal(read([header, output]), output, "older block-based result");
+  assert.equal(read([header, output]), header + "\n" + output, "only an explicit output range can omit body text");
   assert.equal(read([header], header.length), "");
   assert.equal(read([header], 0), header, "filter replaced the body with literal report text");
   assert.equal(read(["literal\nOutput:\n"]), "literal\nOutput:\n");
@@ -60,7 +60,7 @@ test("Code Mode copy uses the returned blocks and preserves literal report text"
 });
 
 test("background Code Mode hydration retains only the script body for copying", () => {
-  const prefix = "completed\n\nreport\n";
+  const prefix = "Script completed\nWall time 0.6 seconds\nOutput:\n\n";
   const output = "  你好🚀\n";
   const text = prefix + output + "\n\nFull output: path";
   const details = { backgroundStatus: "completed", piNOutputStart: prefix.length, piNOutputEnd: prefix.length + output.length };

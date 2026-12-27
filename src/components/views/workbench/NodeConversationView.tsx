@@ -104,16 +104,7 @@ export interface NodeConversationViewProps extends EditActions {
   handleAttemptCompacting: (execId: string, compacting: boolean) => void;
   effectiveCardsCollapsed: boolean;
   cardsTransition: CardsTransitionPhase;
-  handleInlineUserTurns: (
-    execId: string,
-    texts: string[],
-    complete: boolean,
-    turns: { text: string; offset?: number; requestId?: string }[],
-    end?: number,
-    start?: number,
-    steerOffsets?: Readonly<Record<string, number>>,
-    steerOffsetsAuthoritative?: boolean,
-  ) => void;
+  handleInlineUserTurns: NonNullable<React.ComponentProps<typeof ExecutionTranscript>["onInlineUserTurnsChange"]>;
   followUpQueue?: Array<{ id: string; text: string; node?: string; timestamp: number }>;
   onCancelFollowUp?: (id: string) => void;
   composerDrafts: ComposerDrafts;
@@ -279,9 +270,11 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
               confirmText: t("停止并修改"), danger: true, onConfirm: commit,
             }) : undefined}
           onSave={(value, edit) => edit.dispatch(intent => {
-            if (!taskEdit || taskEdit.runId !== intent.cursor?.runId) return false;
+            if (!taskEdit || taskEdit.runId !== intent.cursor?.runId ||
+                taskEdit.generation !== intent.cursor.generation) return false;
             const { runId, target, message, branchSequence } = taskEdit;
             if (target.kind === "unstarted") {
+              if (!branchSequence) return false;
               return onUpdateUnstartedNodeTask(runId, target.node, message.text, value, branchSequence);
             }
             return onEditMessageSubmit ? onEditMessageSubmit(message, value, intent) : false;

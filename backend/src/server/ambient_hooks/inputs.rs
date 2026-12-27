@@ -53,24 +53,13 @@ impl Input {
         Ok(())
     }
 
-    pub(super) fn verdict(
-        &self,
-        context: &trigger_script::Context<'_>,
-        timeout: Duration,
-    ) -> Result<String, String> {
-        match self {
-            Self::File { file } => read_file(context, file, output::Kind::Control),
-            Self::Command { program, args } => context.handler_command(program, args, timeout),
-        }
-    }
-
     fn read(
         &self,
         context: &trigger_script::Context<'_>,
         timeout: Duration,
     ) -> Result<String, String> {
         match self {
-            Self::File { file } => read_file(context, file, output::Kind::Text),
+            Self::File { file } => read_file(context, file),
             Self::Command { program, args } => context.output(program, args, timeout),
         }
     }
@@ -79,14 +68,13 @@ impl Input {
 fn read_file(
     context: &trigger_script::Context<'_>,
     file: &str,
-    kind: output::Kind,
 ) -> Result<String, String> {
     let path = Path::new(context.project).join(file);
     if !path.is_file() {
         return Err("Expected a regular file".into());
     }
     let reader = fs::File::open(path).map_err(|e| e.to_string())?;
-    output::capture(reader, context.directory, kind).map(|r| r.0)
+    output::capture(reader, context.directory, output::Kind::Text).map(|r| r.0)
 }
 
 /// Bound the combined command time, not just each individual process.
@@ -110,7 +98,7 @@ pub(super) fn resolver<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Definition, HookEvent};
+    use super::super::{test_definition, HookEvent};
     use super::*;
     use serde_json::json;
 
@@ -120,15 +108,15 @@ mod tests {
         let project = tmp.path().join("项目 A");
         fs::create_dir(&project).unwrap();
         let absolute = tmp.path().join("report.txt");
-        let definition: Definition = serde_json::from_value(json!({
-            "name":"Review", "wakeEvent":"ready", "matchFields":{},
+        let definition = test_definition(json!({
+            "name":"Review", "on":"ready", "prompt":{
             "inputs":{
                 "guide":{"file":"review rules.txt"}, "report":{"file":absolute},
                 "readout":{"program":"node","args":["-e", "const fs=require('fs'); const e=JSON.parse(fs.readFileSync(0,'utf8')); fs.appendFileSync('calls',e.id); process.stdout.write(e.payload.branch + ' {{inputs.guide}}')"]},
                 "unused":{"file":"does not exist"}
             },
-            "dynamicPrompt":"{{inputs.guide}}|{{inputs.readout}}|{{inputs.report}}|{{inputs.readout}}|{{event.id}}"
-        })).unwrap();
+            "text":"{{inputs.guide}}|{{inputs.readout}}|{{inputs.report}}|{{inputs.readout}}|{{event.id}}"
+        }}));
         definition.validate().unwrap(); // Files may not exist until delivery.
         let event: HookEvent = serde_json::from_value(
             json!({"id":"a", "type":"ready", "payload":{"branch":"{{inputs.unused}}"}}),
@@ -149,7 +137,7 @@ mod tests {
                 .unwrap();
             fs::write(project.join("review rules.txt"), guide).unwrap();
             let rendered = task
-                .finish(None, resolver(&definition.inputs, &context))
+                .finish(resolver(&definition.inputs, &context))
                 .unwrap();
             let cmd = "{{inputs.unused}} {{inputs.guide}}";
             assert_eq!(
@@ -178,7 +166,7 @@ process.stdout.write(p ? fs.readFileSync(p).subarray(0,Number(process.env.PI_N_S
             event: r#"{"id":"local","type":"conversation.turn.ended","payload":{}}"#,
             source_log: Some(&source),
         };
-        assert_eq!(local.run("extract.cjs")["stdout"], first);
+        assert_eq!(local.script_output("extract.cjs").unwrap(), first);
         let args = ["-e".to_owned(), command.to_owned()];
         assert_eq!(
             local.output("node", &args, Duration::from_secs(5)).unwrap(),
@@ -213,10 +201,8 @@ process.stdout.write(p ? fs.readFileSync(p).subarray(0,Number(process.env.PI_N_S
             "large":{"program":"node","args":["-e","process.stdout.write('z'.repeat(33000))"]}
         })).unwrap();
         assert!(serde_json::from_value::<Input>(json!({"file":"a","program":"node"})).is_err());
-        let definition: Definition = serde_json::from_value(json!({
-            "name":"Input", "wakeEvent":"test", "inputs":inputs, "dynamicPrompt":"{{inputs.unknown}}"
-        })).unwrap();
-        assert!(definition.validate().is_err());
+        let manifest = json!({"name":"Input","on":"test","prompt":{"inputs":inputs,"text":"{{inputs.unknown}}"}});
+        assert!(super::super::compact::parse(manifest.to_string().as_bytes(), None).is_err());
         let mut resolve = resolver(&inputs, &context);
         assert!(resolve("file").is_err());
         fs::write(dir.join("text"), [0xff]).unwrap();

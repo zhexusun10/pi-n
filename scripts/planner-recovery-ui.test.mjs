@@ -1,3 +1,5 @@
+import { fixturePoll, completeFrame, routeFixtureApi } from "./fixtures/ui-api.mjs";
+import { homeFixture, runFixture } from "./fixtures/run-snapshot.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fixtureSummaries, fixtureFileChanges } from "./fixtures/current-api.mjs";
@@ -5,16 +7,26 @@ import { registerFrontendAudit, deferred, waitFor, catalog } from "./fixtures/fr
 
 const { ui } = registerFrontendAudit(import.meta.url);
 
-for (const approved of [false, true]) {
-  test(`planner revision ${approved ? "preserves a paused runtime" : "hides approval without claiming execution"}`, { timeout: 30_000 }, async () => {
+for (const [approved, inFlight] of [[false, false], [false, true], [true, false]]) {
+  const race = inFlight ? " (in-flight conflict)" : "";
+  test(`planner revision ${approved ? "preserves a paused runtime" : "hides approval without claiming execution"}${race}`, { timeout: 30_000 }, async () => {
     const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-    const draft = { runId: "draft-run", config, planType: "graph",
+    const proposal = sequence => runFixture("draft-run", sequence, {
+      approvalSequence: sequence, allow: ["approve", "reject", "editGraph"],
+      turnOutcome: { status: "awaiting_approval", sequence },
+    });
+    const draft = { ...(approved ? runFixture("draft-run", 38, { allow: ["resume"] }) : proposal(38)), config, planType: "graph",
       originalGoal: "Draft goal", graph: { nodes: [{ id: "task", task: "Draft task" }], edges: [] },
-      nodes: { task: { status: "waiting", revision: 0, attempts: 0, instruction: "", error: null } },
-      plan: null, executions: [], events: [], approved, paused: approved,
+      nodes: { task: { status: "waiting", revision: 1, attempts: 0, instruction: "", error: null } },
+      plan: null, executions: [], events: [{ type: "created", sequence: 38, timestamp: 8 }], approved, paused: approved,
       phase: approved ? "paused" : "awaiting_approval", base: "", feedbackCounts: {} };
-    const empty = { ...draft, runId: "", config: null, approved: false, paused: false, phase: "draft",
-      originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {} };
+    const replaceDraft = (sequence, task) => {
+      draft.graph = { ...draft.graph, nodes: [{ ...draft.graph.nodes[0], task }] };
+      draft.events.push({ type: "draft_edited", sequence, timestamp: sequence - 30 });
+      Object.assign(draft, proposal(sequence));
+    };
+    const empty = homeFixture();
+
     const info = { path: "/a", name: "Alpha", branch: "main", head: "", clean: true };
     const gate = deferred();
     let requested = false, polls = 0, saved, approval, rejection;
@@ -32,7 +44,7 @@ for (const approved of [false, true]) {
         } }), { headers: response.headers });
       };
     });
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
       let result;
       switch (command) {
@@ -51,13 +63,15 @@ for (const approved of [false, true]) {
         case "pi_extensions": result = { globalDirectory: "mock", extensions: [] }; break;
         case "save_graph":
           saved = body;
-          if (body.draftSequence !== (draft.events.at(-1)?.sequence ?? 0)) {
+          if (inFlight && draft.approvalSequence === 39) replaceDraft(41, "Other editor");
+          if (body.draftSequence !== draft.approvalSequence) {
             const message = "Graph changed while editing; reopen the editor and review the current draft";
             await route.fulfill({ status: 409, json: { error: message, errorInfo: { code: "CONFLICT", message, retryable: false, requestId: "stale-editor" } } });
             return;
           }
           draft.graph = body.graph;
           draft.events = [{ type: "draft_edited", sequence: 42, timestamp: 12 }];
+          Object.assign(draft, proposal(42));
           result = draft;
           break;
         case "control":
@@ -66,25 +80,29 @@ for (const approved of [false, true]) {
             // Another editor wins the race after Reject was clicked.
             draft.graph = { ...draft.graph, nodes: [{ ...draft.graph.nodes[0], task: "Newer proposal" }] };
             draft.events.push({ type: "draft_edited", sequence: 44, timestamp: 14 });
+            Object.assign(draft, proposal(44));
             const message = "The plan changed; reload and review the current draft";
             await route.fulfill({ status: 409, json: { error: message, errorInfo: { code: "CONFLICT", message, retryable: false, requestId: "stale-reject" } } });
             return;
           }
           approval = body;
-          if (body.draftSequence !== draft.events.at(-1).sequence) {
+          if (inFlight && draft.approvalSequence === 42) replaceDraft(43, "Another edit");
+          if (body.draftSequence !== draft.approvalSequence) {
             const message = "The plan changed; reload and review the current draft";
             await route.fulfill({ status: 409, json: { error: message, errorInfo: { code: "CONFLICT", message, retryable: false, requestId: "stale" } } });
             return;
           }
-          result = { ...draft, approved: true, phase: "running" };
+          result = { ...draft, ...runFixture(draft.runId, 45, { active: true, live: true, scheduling: true }), approved: true, phase: "running" };
           break;
         case "plan_goal_stream":
           assert.equal(body.revisionRunId, draft.runId);
           requested = true;
           await gate.promise;
           if (!approved) draft.nodes.task.status = "dirty";
+          Object.assign(draft, approved ? runFixture(draft.runId, 39, { allow: ["resume"] }) : proposal(39));
+          draft.events.push({ type: "graph_revised", sequence: 39, timestamp: 9 });
           await route.fulfill({ contentType: "text/event-stream", body:
-            `event: complete\ndata: ${JSON.stringify({ snapshot: draft })}\n\n` });
+            `event: complete\ndata: ${completeFrame(draft)}\n\n` });
           return;
         default:
           errors.push(`Unexpected API: ${command}`);
@@ -130,13 +148,13 @@ for (const approved of [false, true]) {
         const save = page.getByRole("button", { name: "Validate and apply" });
         assert.equal(await save.isEnabled(), true);
         // A different client publishes a new revision while this editor is open.
-        draft.graph = { ...draft.graph, nodes: [{ ...draft.graph.nodes[0], task: "Other editor" }] };
-        draft.events = [{ type: "draft_edited", sequence: 41, timestamp: 11 }];
-        await page.locator('[data-node-id="task"] p').filter({ hasText: "Other editor" }).waitFor();
+        const other = page.locator('[data-node-id="task"] p').filter({ hasText: "Other editor" });
+        if (!inFlight) { replaceDraft(41, "Other editor"); await other.waitFor(); }
         await save.click();
-        await waitFor(() => !!saved);
-        assert.equal(saved.draftSequence, 0);
         await page.locator(".floating-error-text").filter({ hasText: "Graph changed while editing" }).waitFor();
+        if (inFlight) assert.equal(saved.draftSequence, 39);
+        else assert.equal(saved, undefined, "the editor already observed the new proposal");
+        await other.waitFor();
         assert.match(await editor.inputValue(), /My unsaved text/);
         await page.keyboard.press("Escape");
         await editor.waitFor({ state: "hidden" });
@@ -155,15 +173,16 @@ for (const approved of [false, true]) {
         const confirm = page.getByRole("button", { name: "Approve and start" });
         await confirm.waitFor();
         // The poll updates the task without changing the visible totals.
-        draft.graph = { ...draft.graph, nodes: [{ ...draft.graph.nodes[0], task: "Another edit" }] };
-        draft.events = [...draft.events, { type: "draft_edited", sequence: 43, timestamp: 13 }];
-        await page.locator(".node-task-content").getByText("Another edit", { exact: true }).waitFor();
+        const another = page.locator(".node-task-content").getByText("Another edit", { exact: true });
+        if (!inFlight) { replaceDraft(43, "Another edit"); await another.waitFor(); }
         await confirm.click();
-        await waitFor(() => !!approval);
-        assert.equal(approval.action, "approve");
-        assert.equal(approval.runId, draft.runId);
-        assert.equal(approval.draftSequence, 42);
         await confirm.waitFor({ state: "hidden" });
+        if (inFlight) {
+          assert.equal(approval.action, "approve");
+          assert.equal(approval.runId, draft.runId);
+          assert.equal(approval.draftSequence, 42);
+        } else assert.equal(approval, undefined, "the open dialog cannot approve the replacement");
+        await another.waitFor();
         await bottom.getByRole("button", { name: "Reject", exact: true }).click();
         await waitFor(() => !!rejection);
         assert.equal(rejection.runId, draft.runId);
@@ -171,7 +190,9 @@ for (const approved of [false, true]) {
         await page.locator(".node-task-content").getByText("Newer proposal", { exact: true }).waitFor();
         await bottom.getByRole("button", { name: "Approve", exact: true }).click();
         await confirm.click();
-        await waitFor(() => approval.draftSequence === 44);
+        await waitFor(() => approval?.draftSequence === 44);
+        assert.equal(approval.action, "approve");
+        assert.equal(approval.runId, draft.runId);
       } else await page.locator(".workbench.historical-settled").waitFor();
       assert.deepEqual(errors, []);
     } finally { gate.resolve(); await context.close(); }
@@ -180,16 +201,18 @@ for (const approved of [false, true]) {
 
 test("recovered planning polls activity before route discovery and opens the completed graph", { timeout: 45_000 }, async () => {
   const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
-    plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
+  const empty = homeFixture();
+
   const running = { planningId: "recovered-plan", runId: "recovered-run", repository: "/a", status: "running", planType: "undecided", createdAt: Date.now(),
     modelDuration: 0, totalPlanningDuration: 0, roles: { partition: {}, planner: {} } };
   const info = { path: "/a", name: "Alpha", branch: "main", head: "", clean: true };
-  const active = { ...empty, runId: running.runId, config, phase: "planning", planType: "undecided",
+  const active = { ...empty, ...runFixture(running.runId, 1, { active: true, live: true, activity: ["plannerRunning"] }), config, phase: "planning",
     planningId: running.planningId, planning: running };
   const bootstrap = { config, snapshot: active, runs: [active.runId], conversations: fixtureSummaries([active]), repositoryInfo: info, dataPath: "/mock" };
-  const completed = { ...empty, runId: "recovered-run", config, planType: "graph", phase: "awaiting_approval",
-    planningId: running.planningId, planning: { ...running, status: "success" },
+  const completed = { ...empty, ...runFixture("recovered-run", 2, { approvalSequence: 2,
+    turnOutcome: { status: "awaiting_approval", sequence: 2 } }), config, planType: "graph", phase: "awaiting_approval",
+    events: [{ type: "created", sequence: 2, timestamp: 2 }],
+    planningId: running.planningId, planning: { ...running, planType: "graph", status: "success" },
     originalGoal: "Recovered goal", graph: { nodes: [], edges: [] } };
   const line = event => JSON.stringify(event) + "\n";
   const first = line({ type: "message_start", message: { role: "user", content: [{ type: "text", text: "Recovered goal" }] } }) +
@@ -199,7 +222,7 @@ test("recovered planning polls activity before route discovery and opens the com
   const offsets = [], errors = [];
   const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     let result;
     switch (command) {
@@ -224,7 +247,7 @@ test("recovered planning polls activity before route discovery and opens the com
         result = completed; break;
       case "load_run": result = finished ? completed : active; break;
       case "history": case "snapshot": result = completed; break;
-      case "snapshot_if_changed": result = { version: "fixed", snapshot: null }; break;
+      case "snapshot_if_changed": result = fixturePoll(body, finished ? completed : active, finished ? "done" : "active"); break;
       case "provider_auth": result = catalog; break;
       case "list_files": result = { files: [] }; break;
       case "list_skills": result = { skills: [] }; break;
@@ -264,7 +287,7 @@ test("pure frontend refresh during active planning re-attaches silently without 
   const runningPlanning = { planningId: "active-plan", runId: "active-plan-run", repository: "/a", status: "running", createdAt: Date.now(),
     modelDuration: 0, totalPlanningDuration: 0, roles: { partition: {}, planner: {} } };
   const planningSnapshot = {
-    runId: "active-plan-run", config, planType: "undecided", phase: "planning",
+    ...runFixture("active-plan-run", 1, { active: true, live: true, activity: ["plannerRunning"] }), config, phase: "planning",
     planningId: runningPlanning.planningId, planning: runningPlanning,
     originalGoal: "Active refresh goal", graph: { nodes: [], edges: [] },
     nodes: {}, plan: null, executions: [], events: [], approved: false, paused: false, base: "", feedbackCounts: {},
@@ -286,7 +309,7 @@ test("pure frontend refresh during active planning re-attaches silently without 
       }
     }).observe(document, { childList: true, subtree: true });
   });
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     let result;
     switch (command) {
@@ -306,7 +329,7 @@ test("pure frontend refresh during active planning re-attaches silently without 
         break;
       }
       case "load_run": case "history": case "snapshot": result = planningSnapshot; break;
-      case "snapshot_if_changed": result = { version: "fixed", snapshot: null }; break;
+      case "snapshot_if_changed": result = fixturePoll(body, planningSnapshot); break;
       case "provider_auth": result = catalog; break;
       case "list_files": result = { files: [] }; break;
       case "list_skills": result = { skills: [] }; break;

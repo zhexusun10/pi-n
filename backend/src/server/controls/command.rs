@@ -13,10 +13,7 @@ pub(super) enum AfterCommit {
     Return,
     Drive,
     PlannerMarker,
-    Stop {
-        workers: Vec<(String, String)>,
-        whole_run: bool,
-    },
+    Stop(stop::Signals),
 }
 
 impl<'a> RunCommand<'a> {
@@ -55,9 +52,24 @@ impl<'a> RunCommand<'a> {
                 &runtime.state.run_id,
                 effect,
                 runtime.state.event_cursor(),
+                None,
             )?;
         }
         Ok(())
+    }
+
+    pub(super) fn planner_stop_intent(&mut self, runtime: &Runtime, planning: Uuid) -> ApiResult<()> {
+        let run = &runtime.state.run_id;
+        let cursor = runtime.state.event_cursor();
+        if let Some(guard) = &mut self.receipt {
+            guard.intent(&runtime.root, run, ExternalEffect::StopPlanner, cursor, Some(planning))
+        } else {
+            // Plain JSON and in-process callers have no query token, but
+            // crossing the external session boundary still requires intent.
+            ExternalEffect::StopPlanner.record_intent(
+                &runtime.root, &Uuid::new_v4().to_string(), run, cursor, Some(planning),
+            )
+        }
     }
 
     pub(super) fn commit(
@@ -114,18 +126,10 @@ impl<'a> RunCommand<'a> {
                     eprintln!("Planner edit saved; marker pending: {error}");
                 }
             }
-            AfterCommit::Stop { workers, whole_run } => {
-                // Keep the lock until the process snapshot is taken. Resume
-                // must not dispatch a new writer between the intent and stop.
-                let run = &runtime.state.run_id;
-                if whole_run {
-                    cancel_planning(self.service, run, StopScope::Run)?;
-                }
-                stop_workers(run, workers)?;
-                if whole_run {
-                    crate::engine::terminate_run(run);
-                }
-            }
+            // Hold the Run lock through signalling: a resume must not hand
+            // ownership to another writer. COMMIT, not signal delivery, is
+            // the acceptance boundary; no error below can reverse it.
+            AfterCommit::Stop(signals) => signals.send(self.service, &runtime.state.run_id),
             AfterCommit::Drive => {
                 let snapshot = runtime.state.clone();
                 drive_locked(self.service, runtime);
@@ -134,28 +138,6 @@ impl<'a> RunCommand<'a> {
             AfterCommit::Return => {}
         }
         Ok(runtime.state.clone())
-    }
-
-    pub(super) fn stop_workers(
-        self,
-        runtime: MutexGuard<'_, Runtime>,
-        mut events: Vec<EventKind>,
-        node: Option<&str>,
-        whole_run: bool,
-    ) -> ApiResult<Snapshot> {
-        let workers = runtime
-            .state
-            .executions
-            .iter()
-            .filter(|e| e.status == "running" && node.is_none_or(|node| e.node == node))
-            .map(|e| (e.node.clone(), e.id.clone()))
-            .collect::<Vec<_>>();
-        if !workers.is_empty() {
-            events.push(EventKind::ExecutionStopRequested {
-                execution_ids: workers.iter().map(|(_, id)| id.clone()).collect(),
-            });
-        }
-        self.publish(runtime, events, AfterCommit::Stop { workers, whole_run })
     }
 
     pub(in crate::server) fn rename(

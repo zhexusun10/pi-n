@@ -37,6 +37,26 @@ function project(messages: unknown[], continuation = true, sessionManager?: Host
   }
 }
 
+test('execution v1 refuses malformed controls and contradictory background facts', async () => {
+  const { decodeMailboxFrame } = await import('../engine/rpc-prompt.ts');
+  const { undeliveredJobs } = await import('../engine/job-events.ts');
+  const control = (body: string) => decodeMailboxFrame('\0pi-n-v1:' + body);
+  assert.throws(() => control('{"kind":"refresh","alien":true}'));
+  assert.throws(() => control('{"kind":"promote","binding":[]}'));
+  assert.throws(() => control('{"kind":"refresh","k\\u0069nd":"refresh"}'));
+  assert.throws(() => decodeMailboxFrame('\0pi-n-v2:{"kind":"refresh"}'));
+  const manager = SessionManager.inMemory();
+  const identity = { jobId: 'job', toolCallId: 'call', toolName: 'bash' };
+  manager.appendMessage({ role: 'toolResult', ...identity, timestamp: 1, isError: false,
+    content: [], details: { jobId: 'job', backgroundStatus: 'launched' } });
+  manager.appendCustomEntry('pi-n:background-result', { jobId: 'job', piNJobResult: {
+    type: 'pi_n_bash_result', ...identity, isError: false, durationMs: 5,
+    result: { content: [{ type: 'text', text: 'bad' }], details: {
+      backgroundStatus: 'completed', bashStatus: 'failed', exitCode: 12, truncation: { truncated: false } } },
+  } });
+  assert.equal(undeliveredJobs(manager).get('job')?.result, undefined);
+});
+
 test('cold context distinguishes lost and stopped jobs on the active branch without rewriting receipts', () => {
   const receipt = (jobId: string, toolName = 'codemode') => ({
     role: 'toolResult' as const, toolName, toolCallId: jobId + '-call', isError: false, timestamp: 10,
@@ -58,7 +78,8 @@ test('cold context distinguishes lost and stopped jobs on the active branch with
   const malformed = receipt('malformed', 'bash');
   manager.appendCustomEntry('pi-n:background-stop', { jobId: 'cancelled', piNJobResult: {
     type: 'pi_n_bash_result', toolName: 'bash', jobId: 'cancelled', toolCallId: cancelled.toolCallId,
-    result: { details: { bashStatus: 'cancelled', backgroundStatus: 'stopped' } },
+    isError: true, result: { content: [{ type: 'text', text: 'partial\n\nBackground command aborted' }],
+      details: { bashStatus: 'cancelled', backgroundStatus: 'stopped', truncation: { truncated: false } } },
   } });
   for (const launch of [bash, completed, stopped, cancelled, malformed]) manager.appendMessage(launch);
   const recovered = receipt('aborted-delivery', 'bash');
@@ -67,7 +88,7 @@ test('cold context distinguishes lost and stopped jobs on the active branch with
     const { jobId } = launch.details;
     manager.appendCustomEntry('pi-n:background-result', { jobId, piNJobResult: {
       type: 'pi_n_bash_result', jobId, toolName: launch.toolName, toolCallId: launch.toolCallId, isError: false,
-      result: { content: [{ type: 'text', text: 'reviewed output' }], details: { backgroundStatus: 'completed' } },
+      result: { content: [{ type: 'text', text: 'reviewed output' }], details: { backgroundStatus: 'completed', truncation: { truncated: false }, ...(launch.toolName === 'bash' ? { bashStatus: 'completed', exitCode: 0 } : { calls: [] }) } },
     } });
   }
   manager.appendCustomMessageEntry('codemode-background-result', 'success', false,
@@ -92,12 +113,12 @@ test('cold context distinguishes lost and stopped jobs on the active branch with
     assert.equal(restored.content[0].text, 'reviewed output');
     for (const result of [scriptResult, bashResult, invalid]) {
       assert.equal(result.isError, true);
-      assert.match(result.content[0].text, /interrupted.*unknown/i);
+      assert.equal(result.content[0].text, result.toolName === 'bash' ? 'Background command aborted' : 'Background script aborted');
       assert.doesNotMatch(result.content[0].text, /resumed automatically/i);
     }
     for (const result of [stop, cancel]) {
       assert.equal(result.isError, true);
-      assert.match(result.content[0].text, /stopped.*no completion notification/i);
+      assert.equal(result.content[0].text, result.toolName === 'bash' ? 'partial\n\nBackground command aborted' : 'Background script aborted');
     }
     assert.deepEqual(rest, unchanged);
     assert.deepEqual(manager.getEntries(), saved);
@@ -105,7 +126,7 @@ test('cold context distinguishes lost and stopped jobs on the active branch with
   assert.deepEqual(project([lost], true, {} as HostSessionManager), [lost], 'without branch data a receipt is left alone');
 });
 
-test('Planner continuation handles the private marker without adding a user prompt and repairs context', () => {
+test('Planner continuation repairs context without interpreting user text as a control', () => {
   const oldMode = process.env.PI_N_MODE;
   const oldContinuation = process.env.PI_N_CONTINUE_INTERRUPTED;
   try {
@@ -116,12 +137,8 @@ test('Planner continuation handles the private marker without adding a user prom
     workspacePolicy({ registerTool() {}, on(name: string, handler: (event: any) => any) {
       hooks.set(name, [...(hooks.get(name) ?? []), handler]);
     }, sendMessage(...args: any[]) { sent.push(args); } } as any);
-    const handler = hooks.get('input')![0];
-    assert.deepEqual(handler({ text: '__pi_n_continue_interrupted__' }), { action: 'handled' });
-    assert.equal(sent.length, 1);
-    assert.deepEqual(sent[0][0].content, []);
-    assert.equal(sent[0][0].display, false);
-    assert.equal(sent[0][1].triggerTurn, true);
+    assert.equal(hooks.has('input'), false);
+    assert.equal(sent.length, 0);
     let messages: any[] = [{ role: 'user', content: 'goal', piNPlannerSteerId: '00000000-0000-0000-0000-000000000000' }, toolCall, marker];
     for (const context of hooks.get('context') ?? []) messages = context({ messages })?.messages ?? messages;
     assert.deepEqual(messages, [{ role: 'user', content: 'goal' }, toolCall],
@@ -139,14 +156,14 @@ test('feedback delivery identity stays in history but not model context after im
   const image = { type: 'image', data: 'normalized-image', mimeType: 'image/png' };
   const text = `review screenshot${envelope}${hint}`;
   const stored = [
-    { role: 'user', content: [{ type: 'text', text }, image] },
+    { role: 'user', piNFeedbackId: id, content: [{ type: 'text', text }, image] },
     { role: 'user', content: `another turn${envelope}` },
     { role: 'assistant', stopReason: 'stop', content: text },
     { role: 'user', content: 'literal\n\n<pi-n-feedback-id>not-a-uuid</pi-n-feedback-id>' },
   ];
   const expected = [
-    { role: 'user', content: [{ type: 'text', text: `review screenshot${hint}` }, image] },
-    { role: 'user', content: 'another turn' },
+    { role: 'user', content: [{ type: 'text', text }, image] },
+    stored[1],
     stored[2], stored[3],
   ];
   for (const continuation of [false, true]) assert.deepEqual(project(stored, continuation), expected);

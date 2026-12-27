@@ -13,30 +13,34 @@ const defaults = { enabled: false, trustProject: false, idleMinutes: 5, maxWorke
 const settingsFile = () => join(resolveAgentDir(), 'acp.json');
 export const runtimeDir = () => join(resolveAgentDir(), 'acp-runtime');
 
-function validate(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value) ||
-      Object.keys(value).some(key => !Object.hasOwn(defaults, key)) ||
-      typeof value.enabled !== 'boolean' || typeof value.trustProject !== 'boolean' ||
-      ![0, 1, 5, 10, 15, 30].includes(value.idleMinutes) ||
-      !Number.isInteger(value.maxWorkers) || value.maxWorkers < 1 || value.maxWorkers > 8) {
-    throw new Error('Invalid ACP settings');
-  }
-  return value;
-}
+const valid = {
+  enabled: value => typeof value === 'boolean',
+  trustProject: value => typeof value === 'boolean',
+  idleMinutes: value => [0, 1, 5, 10, 15, 30].includes(value),
+  maxWorkers: value => Number.isInteger(value) && value >= 1 && value <= 8,
+};
 
 export function readAcpSettings() {
+  const settings = { ...defaults };
   try {
     const value = JSON.parse(readFileSync(settingsFile(), 'utf8').replace(/^\uFEFF/, ''));
-    return validate({ ...defaults, ...value });
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      for (const [key, accepts] of Object.entries(valid)) {
+        if (accepts(value[key])) settings[key] = value[key];
+      }
+    }
   } catch (error) {
-    if (error.code === 'ENOENT') return { ...defaults };
-    throw error;
+    if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
   }
+  return settings;
 }
 
 export function saveAcpSettings(change) {
   if (!change || typeof change !== 'object' || Array.isArray(change)) throw new Error('Invalid ACP settings change');
-  const settings = validate({ ...readAcpSettings(), ...change });
+  for (const [key, value] of Object.entries(change)) {
+    if (!Object.hasOwn(valid, key) || !valid[key](value)) throw new Error('Invalid ACP settings');
+  }
+  const settings = { ...readAcpSettings(), ...change };
   mkdirSync(resolveAgentDir(), { recursive: true, mode: 0o700 });
   writeJson(settingsFile(), settings);
   return settings;

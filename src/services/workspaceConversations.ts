@@ -1,5 +1,5 @@
 import type { ConversationSummary, ProjectItem, Snapshot } from "../types";
-import { isWindowsWorkspacePath, normalizeWorkspacePath } from "../utils/workspacePath";
+import { foldWindowsSpelling, isWindowsWorkspacePath, normalizeWorkspacePath } from "../utils/workspacePath";
 
 export { normalizeWorkspacePath };
 
@@ -100,11 +100,11 @@ export function selectWorkspaceProject(projects: readonly ProjectItem[], lastWor
 export function workspaceKey(path: string): string {
   const normalized = normalizeWorkspacePath(path);
   if (isWindowsWorkspacePath(normalized)) {
-    const key = normalized.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    const key = foldWindowsSpelling(normalized.replace(/\\/g, "/").replace(/\/+$/, ""));
     return /^[a-z]:$/.test(key) ? `${key}/` : key;
   }
-  // Older sidebar versions wrote drive-root keys without their separator.
-  if (/^[a-z]:$/i.test(normalized)) return `${normalized.toLowerCase()}/`;
+  // An unrecognized namespace must not acquire another owner by trimming it.
+  if (/^(?:\\\\|\/\/)/.test(normalized)) return normalized;
   return normalized.replace(/\/+$/, "") || (normalized.startsWith("/") ? "/" : "");
 }
 

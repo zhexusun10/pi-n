@@ -1,3 +1,4 @@
+import { runFixture } from "./run-snapshot.ts";
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { PromptBox } from "../../src/components/ui/chatgpt-prompt-input";
@@ -18,8 +19,11 @@ function Fixture() {
   const [showComposer, setShowComposer] = useState(true);
   const [mode, setMode] = useState<"graph" | "serial">("graph");
   const [config, setConfig] = useState({ ...defaultConfig, repository: "/project", model: "test/one" });
-  const [snapshot, setSnapshot] = useState<Snapshot>({ ...emptySnapshot, runId: params.has("run") ? "run-a" : "",
-    nodes: { a: { status: "running", revision: 1, head: null, instruction: "", error: null }, b: { status: "waiting", revision: 1, head: null, instruction: "", error: null } } });
+  const composerRun = (runId: string) => runFixture(runId, 1, { active: true, live: true, activity: ["nodeRunning"] });
+  const initial: Snapshot = { ...emptySnapshot,
+    nodes: { a: { status: "running", revision: 1, head: null, instruction: "", error: null }, b: { status: "waiting", revision: 1, head: null, instruction: "", error: null } } };
+  const [snapshot, setSnapshot] = useState<Snapshot>(() =>
+    params.has("run") ? { ...initial, ...composerRun("run-a") } : initial);
   const working = params.has("working");
   const [attempt, setAttempt] = useState("A");
   const [publication, setPublication] = useState(false);
@@ -49,7 +53,7 @@ function Fixture() {
       {working && <button onClick={() => setAttempt("B")}>Switch attempt</button>}
       {node === "merger" && <button onClick={() => setPublication(true)}>View publication</button>}
       {params.has("replace") && <button onClick={() => setValue("newer draft")}>Replace draft</button>}
-      <button onClick={() => setSnapshot(previous => ({ ...previous, runId: previous.runId === "run-a" ? "run-b" : "run-a" }))}>Switch run</button>
+      <button onClick={() => setSnapshot(previous => ({ ...previous, ...composerRun(previous.runId === "run-a" ? "run-b" : "run-a") }))}>Switch run</button>
       <button onClick={() => setConfig(previous => ({ ...previous, repository: previous.repository === "/project" ? "/other-project" : "/project" }))}>Switch project</button>
       <button onClick={() => { void piExtensions.setEnabled('fixture-extension', false); }}>Disable fixture extension</button>
       <button onClick={() => setShowComposer(previous => !previous)}>Toggle composer</button>

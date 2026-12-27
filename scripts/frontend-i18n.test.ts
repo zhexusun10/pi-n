@@ -160,29 +160,12 @@ test("execution graph plan warnings are localized without diagnostic code prefix
   const currentW303 = "W303: If <FEEDBACK> is sent from verify_final_branch_b to integrate_branch_b, these nodes will rerun: integrate_branch_b, verify_final_branch_b.";
   const currentZh = "若 verify_final_branch_b 向 integrate_branch_b 发送 <FEEDBACK>，这些节点将重跑：integrate_branch_b, verify_final_branch_b。";
   const currentEn = currentW303.replace(/^W303:\s*/, "");
-  const sessionSuffix = " integrate_branch_b resumes its own session on rework.";
-  for (const warning of [currentW303, currentEn, currentW303 + sessionSuffix, currentEn + sessionSuffix]) {
+  for (const warning of [currentW303, currentEn]) {
     assert.equal(localizePlanWarning(warning, "zh-CN"), currentZh);
     assert.equal(localizePlanWarning(warning, "en"), currentEn);
     assert.equal(localizeError(warning, "zh-CN"), currentZh);
     assert.equal(localizeError(warning, "en"), currentEn);
   }
-
-  const w303Raw =
-    "W303: If <FEEDBACK> from verify_final_branch_b to integrate_branch_b is applied, the target and dependency descendants will be invalidated: integrate_branch_b, verify_final_branch_b. Completed results must be recomputed; integrate_branch_b continues from its own conversation history. Nodes outside this set are unaffected.";
-  const w303Zh = localizePlanWarning(w303Raw, "zh-CN");
-  assert.equal(
-    w303Zh,
-    "若应用从 verify_final_branch_b 到 integrate_branch_b 的 <FEEDBACK>，目标节点及其依赖后代将被置为失效：integrate_branch_b, verify_final_branch_b。已完成的结果必须重新计算；integrate_branch_b 将基于自己的会话历史继续执行。该集合之外的节点不受影响。"
-  );
-  assert.ok(!w303Zh.includes("W303"));
-
-  const w303En = localizePlanWarning(w303Raw, "en");
-  assert.equal(
-    w303En,
-    "If <FEEDBACK> from verify_final_branch_b to integrate_branch_b is applied, the target and dependency descendants will be invalidated: integrate_branch_b, verify_final_branch_b. Completed results must be recomputed; integrate_branch_b continues from its own conversation history. Nodes outside this set are unaffected."
-  );
-  assert.ok(!w303En.includes("W303"));
 
   const w301Raw = "W301: Nodes first, second have identical task text; they may duplicate work. Confirm that this is intentional.";
   assert.equal(localizePlanWarning(w301Raw, "zh-CN"), "节点 first, second 包含相同的任务描述，可能存在重复工作。请确认这是否符合预期。");
@@ -195,15 +178,6 @@ test("execution graph plan warnings are localized without diagnostic code prefix
   // Unrecognized warning codes have their prefix stripped
   assert.equal(localizePlanWarning("W399: Generic warning text", "en"), "Generic warning text");
   assert.equal(localizePlanWarning("W399: Generic warning text", "zh-CN"), "Generic warning text");
-
-  // Retained warnings from older backends remain readable in both locales.
-  const legacyW303 = w303Raw.replace("continues from its own conversation history", "continues its conversation");
-  for (const warning of [w303Raw, legacyW303]) {
-    assert.equal(localizePlanWarning(warning, "zh-CN"), w303Zh);
-    assert.equal(localizePlanWarning(warning, "en"), w303En);
-    assert.equal(localizeError(warning, "zh-CN"), w303Zh);
-    assert.equal(localizeError(warning, "en"), w303En);
-  }
 });
 
 test("private checkout space errors identify the destination and required space", () => {

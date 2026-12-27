@@ -4,7 +4,8 @@ import type { AgentSession, ExtensionAPI, ExtensionContext } from './pi-compat.t
 import { appendToolUsage } from './tool-usage.ts';
 import { ForegroundJobs } from './foreground-jobs.ts';
 import { bindSteerTools, type SteerExecution } from './steer-tools.ts';
-import { jobResult, type Job, type JobEnd, type JobIdentity } from './job-events.ts';
+import { SESSION } from './contracts/execution.generated.ts';
+import { jobResult, launchId, type Job, type JobEnd, type StoppedJob } from './job-events.ts';
 
 type SessionJobRegistry = Readonly<Pick<SessionJobs, 'bind' | 'rpc' | 'admit' | 'foreground' | 'isCodemode' | 'list' | 'stop' | 'shutdown'>>;
 
@@ -23,6 +24,7 @@ export function mountSessionJobs(pi: ExtensionAPI, bridge: SessionJobBridge, wri
   if (bridge.jobs) return bridge.jobs;
   const jobs = new SessionJobs(pi, write);
   bridge.jobs = jobs;
+  pi.on('session_tree', (_, ctx) => jobs.rememberJobs(ctx));
   pi.on('session_shutdown', async () => {
     try { await jobs.shutdown(); }
     finally { if (bridge.jobs === jobs) bridge.reset(); }
@@ -87,7 +89,7 @@ export class SessionJobs {
     applies(): boolean;
     retain(): () => void;
     tools: ReturnType<typeof bindSteerTools>;
-    stopped: Map<string, JobIdentity>;
+    stopped: Map<string, StoppedJob>;
     unsubscribe(): void;
   };
   private readonly pending = new Map<string, Job>();
@@ -157,10 +159,10 @@ export class SessionJobs {
   // A quiet stop belongs to the conversation, not to an RPC binding. The
   // host keeps it across runner changes without indexing jobs by manager.
   static forSession(session: AgentSession, bound: () => JobExecution | undefined) {
-    const stopped = new Map<string, JobIdentity>();
+    const stopped = new Map<string, StoppedJob>();
     let current: SessionJobs | undefined;
     return {
-      get stopped(): ReadonlyMap<string, JobIdentity> { return stopped; },
+      get stopped(): ReadonlyMap<string, StoppedJob> { return stopped; },
       bind(jobs: SessionJobs) {
         if (current === jobs) return;
         if (jobs.#binding) throw new Error('Background jobs already belong to a runner.');
@@ -207,19 +209,33 @@ export class SessionJobs {
     };
   }
 
+  rememberJobs(ctx: ExtensionContext) {
+    // Read durable IDs, not the model projection: compaction can hide a
+    // receipt, and a nested Bash launch may only have a terminal record.
+    for (const entry of ctx.sessionManager.getBranch()) {
+      if (entry.type === 'message' && entry.message.role === 'toolResult') {
+        const id = launchId(entry.message);
+        if (id) this.foreground.remember(id);
+      } else if (entry.type === 'custom' && (entry.customType === SESSION.stop || entry.customType === SESSION.terminal)) {
+        const id = (entry.data as { jobId?: unknown } | undefined)?.jobId;
+        if (typeof id === 'string') this.foreground.remember(id);
+      }
+    }
+  }
+
   bind(ctx: ExtensionContext) {
+    this.rememberJobs(ctx);
     this.rpcMode = ctx.mode === 'rpc';
     // The previous RPC owner detaches itself once its last loop/job drains.
     // A new print/JSON turn must neither adopt nor cancel the old jobs.
     if (this.rpcMode && !this.#binding) bindRpcJobs(ctx, this);
   }
 
-  // An RPC wait belongs to a prepared model dispatch, never just to a tool
-  // name or provider ID. Only an explicit non-RPC launch can skip that slot.
+  // RPC waits require a prepared root or child dispatch, never just a call ID.
   admit(ctx: ExtensionContext, name: 'bash' | 'codemode', id: string, explicit: boolean) {
     const rpc = this.rpc;
     const owner = rpc && this.#binding?.registry === ctx?.modelRegistry ? this.#binding : undefined;
-    const handoff = owner?.tools.claim(name, id);
+    const handoff = owner?.tools.claim(name, id, explicit);
     if (handoff || (explicit && !rpc && ctx?.mode !== 'rpc')) {
       return { kind: 'job' as const, foreground: this.foreground, handoff };
     }
@@ -250,7 +266,7 @@ export class SessionJobs {
     const { frame, wire } = jobResult(id, job, end);
     // Pi may defer or discard a queued notification on interruption. Its
     // non-model custom entry is the sole durable result, even before a wake.
-    const type = end.kind === 'stopped' ? 'pi-n:background-stop' : 'pi-n:background-result';
+    const type = end.kind === 'stopped' ? SESSION.stop : SESSION.terminal;
     try { this.api.appendEntry(type, { jobId: id, piNJobResult: frame }); }
     catch (error) {
       // Do not release the last RPC lease before writing the result or
@@ -259,7 +275,9 @@ export class SessionJobs {
       console.warn('Could not record background result', error);
     }
     this.write(`${JSON.stringify(wire)}\n`);
-    if (end.kind === 'stopped') this.#binding?.stopped.set(id, { toolCallId: binding.raw, toolName: frame.toolName });
+    if (end.kind === 'stopped') this.#binding?.stopped.set(id, {
+      toolCallId: binding.raw, toolName: frame.toolName, text: frame.result.content[0].text,
+    });
     return frame;
   }
 

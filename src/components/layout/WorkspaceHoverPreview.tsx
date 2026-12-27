@@ -40,7 +40,6 @@ export function WorkspaceHoverPreview({ repository, activeBranch, ...anchor }: P
           <div className="workspace-branch-changes" aria-busy={pending}>
             {count === undefined
               ? failed ? t("无法加载本地变更。") : <span className="sidebar-skeleton-line" aria-hidden="true" />
-              : typeof count === "object" ? t("已暂存 {0} · 未暂存 {1}", count.staged, count.unstaged)
               : count === 1 ? t("1 个文件变更") : t("{0} 个文件变更", count)}
           </div>
         )}

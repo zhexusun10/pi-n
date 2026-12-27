@@ -406,9 +406,6 @@ fn write_profile(
         common_dirs.push(common);
     }
     if crate::workspace::is_standard_git(&repository) {
-        // Internal snapshots no longer live in the user's database. A linked
-        // source worktree's real external database still needs protection; fail
-        // closed if Git cannot resolve its common dir.
         common_dirs.push(crate::workspace::git(
             &repository,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],

@@ -3,7 +3,7 @@ import test from "node:test";
 import { PlannerGraphEditQueue, plannerEdgeEdits, plannerNodeEdits } from "../src/lib/plannerGraphEdits.ts";
 
 import { applyPlannerGraphEditsToState } from "../src/services/plannerStream.ts";
-import { emptySnapshot } from "../src/types.ts";
+import { emptySnapshot, type Snapshot } from "../src/types.ts";
 
 test("reasserting an existing node and edge preserves the candidate order", () => {
   const nodes = ["a", "b", "c"].map(id => ({ id, task: id }));
@@ -29,7 +29,7 @@ test("a node-only Planner patch reduces legacy dependencies just like edit_graph
 });
 
 test("Planner previews preserve, replace and clear isolation via explicit false", () => {
-  const update = (state: typeof emptySnapshot, node: Record<string, unknown>) =>
+  const update = (state: Snapshot, node: Record<string, unknown>) =>
     applyPlannerGraphEditsToState(state, plannerNodeEdits({ nodes: [{ id: "a", task: "A", ...node }] }), []);
   const initial = update({ ...emptySnapshot, originalGoal: "", graph: { nodes: [], edges: [] } }, { isolatedWorkspace: true });
   const edited = update(initial, { task: "A2" });
@@ -142,7 +142,7 @@ test("Planner graph preview failures and interrupted turns do not block successo
     { from: "b", to: "c", feedback: false, delete: false },
   ]);
   assert.deepEqual(queue.finish("tail-without-start", edge), [edge]);
-  assert.deepEqual(queue.finish(undefined, edge), [edge]);
+  assert.deepEqual(queue.finish(undefined, edge), []);
   queue.start("interrupted");
   queue.clear();
   assert.deepEqual(queue.finish("next-turn", edge), [edge]);

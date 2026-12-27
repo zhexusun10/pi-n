@@ -51,7 +51,11 @@ import {
 import { BUNDLED_PI_MANIFEST_FILE, lock as piBaselineLock, verifyBaseline } from './pi-baseline.mjs';
 import { corePackages, verifyPiDependencies } from './pi-dependencies.mjs';
 import { buildDesktopIconSvg, REQUIRED_DESKTOP_ICONS } from './desktop-icons.mjs';
-import { inflateSync } from 'node:zlib';
+import { brotliCompressSync, inflateSync } from 'node:zlib';
+import { checkExecutable, inventory, verifyEmbeddedFrontend, verifyFrontend } from './desktop-payload.mjs';
+import { admitPrivateCopy, smokeDesktopRuntime } from './desktop-runtime-smoke.mjs';
+import { checkUpdaterMembers, nsisMembers } from './desktop-unpack.mjs';
+import { compareResourceTrees, executionStatus, inspectRuntime, recheckPackages } from './verify-desktop-package.mjs';
 
 function tempDir(t) {
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-desktop-test-'));
@@ -456,6 +460,9 @@ test('desktop staging rejects Windows resources missing the ACP launcher or lazy
   for (const dir of [frontendDir, join(runtime, 'dist')]) {
     mkdirSync(dir);
     writeFileSync(join(dir, 'api-media-type.txt'), BROWSER_API_MEDIA_TYPE);
+    mkdirSync(join(dir, 'assets'));
+    writeFileSync(join(dir, 'index.html'), '<script type="module" src="/assets/client.js"></script>');
+    writeFileSync(join(dir, 'assets/client.js'), 'export default ' + JSON.stringify(BROWSER_API_MEDIA_TYPE));
   }
   mkdirSync(join(resourcesDir, 'node'));
   writeFileSync(join(resourcesDir, target.nodeRelPath), 'node');
@@ -481,6 +488,126 @@ test('desktop staging rejects Windows resources missing the ACP launcher or lazy
     assert.throws(verify, /frontend API contract/);
     writeFileSync(file, BROWSER_API_MEDIA_TYPE);
   }
+});
+
+test('final unpacked desktop rejects substituted runtime bytes, missing lazy SDK code and stale clients', t => {
+  const dir = tempDir(t);
+  const runtime = join(dir, 'runtime');
+  const dist = join(runtime, 'dist');
+  const target = DESKTOP_TARGETS['windows-x64'];
+  const version = assertVersionsSynced(root);
+  const old = BROWSER_API_MEDIA_TYPE.replace(/\.v\d+\./, '.v0.');
+  stageDesktopEngine(root, runtime);
+  mkdirSync(join(dist, 'assets'), { recursive: true });
+  mkdirSync(join(dir, 'node'));
+  const html = '<script type="module" src="/assets/client.js"></script>';
+  const client = join(dist, 'assets/client.js');
+  writeFileSync(join(dist, 'index.html'), html);
+  writeFileSync(join(dist, 'api-media-type.txt'), BROWSER_API_MEDIA_TYPE);
+  writeFileSync(client, JSON.stringify(BROWSER_API_MEDIA_TYPE));
+  writeFileSync(join(runtime, '.pi-n-desktop-stage.json'), JSON.stringify({
+    target: target.id, version, rustTriple: target.rustTriple, runtimeMode: 'bundled-desktop',
+    dependencyMode: 'runtime-only', nodeVersion: PINNED_NODE_VERSION,
+  }));
+  // Minimal PE headers exercise static rejection, never a substitute for a
+  // successful native launch. No real executable is run in this fixture.
+  const pe = (text, machine = 0x8664) => {
+    const bytes = Buffer.alloc(4096);
+    bytes.write('MZ');
+    bytes.writeUInt32LE(128, 60);
+    bytes.write('PE', 128);
+    bytes.writeUInt16LE(machine, 132);
+    bytes.writeUInt16LE(2, 150);
+    bytes.writeUInt16LE(0x20b, 152);
+    bytes.write(text, 512);
+    return bytes;
+  };
+  writeFileSync(join(dir, target.nodeRelPath), pe(PINNED_NODE_VERSION));
+  writeFileSync(join(runtime, 'pi-n-acp.exe'), pe('engine/entrypoint.mjs'));
+  writeFileSync(join(runtime, target.backendBinary), pe(BROWSER_API_MEDIA_TYPE));
+  const expected = inventory(dir);
+  const inspect = () => inspectRuntime(dir, inventory(dir), target, version);
+  assert.throws(inspect, /sealed desktop Pi/);
+  const fault = (name, replacement, reason) => {
+    const path = join(dir, name);
+    const original = readFileSync(path);
+    if (replacement) writeFileSync(path, replacement);
+    else rmSync(path);
+    assert.throws(() => compareResourceTrees(expected, inventory(dir)), error => error.message.includes(name));
+    if (reason) assert.throws(inspect, reason);
+    writeFileSync(path, original);
+  };
+  fault('runtime/dist/assets/client.js', JSON.stringify(old), /Stale frontend JS/);
+  fault('runtime/dist/api-media-type.txt', old, /Stale frontend API/);
+  fault('runtime/pi-n.exe', pe(old), /backend API revision/);
+  fault('node/node.exe', pe(PINNED_NODE_VERSION, 0xaa64), /wrong architecture/);
+  fault('runtime/pi-n-acp.exe', 'stub', /Invalid executable/);
+  fault('runtime/node_modules/@agentclientprotocol/sdk/dist/v1/unstable/acp.js', null, /Missing desktop implementation/);
+  fault('runtime/node_modules/@a2a-js/sdk/dist/client/index.js', null, /Missing desktop implementation/);
+  fault('runtime/node_modules/pi-trim/extensions/index.ts', null, /missing or outdated/);
+  fault('runtime/node_modules/pi-goal-rail/lib/completion.ts');
+  fault('runtime/engine/contracts/bundled-extensions.json', '{}', /Stale desktop runtime/);
+  fault('runtime/engine/entrypoint.mjs', 'same name, wrong bytes');
+
+  // Even a correct dist and current Cargo cache cannot excuse an old WebView.
+  verifyFrontend(dist);
+  const files = inventory(dist);
+  const build = join(dir, 'build');
+  const assets = join(build, 'pi-n-desktop-fixture/out/tauri-codegen-assets');
+  mkdirSync(assets, { recursive: true });
+  const streams = [...files.keys()].map((name, i) => {
+    const data = brotliCompressSync(readFileSync(join(dist, name)));
+    writeFileSync(join(assets, String(i)), data);
+    return data;
+  });
+  const shell = join(dir, 'shell');
+  writeFileSync(shell, Buffer.concat(streams));
+  verifyEmbeddedFrontend(shell, build, dist, files);
+  streams[[...files.keys()].indexOf('assets/client.js')] = brotliCompressSync(JSON.stringify(old));
+  writeFileSync(shell, Buffer.concat(streams));
+  assert.throws(() => verifyEmbeddedFrontend(shell, build, dist, files), /embedded Tauri asset/);
+});
+
+test('desktop unpack refuses path escapes, aliases, links and mismatched artifact receipts', t => {
+  const base = tempDir(t);
+  const listing = names => 'Type = Nsis\n----------\n' + ['pi-n-desktop.exe', ...names]
+    .map(name => 'Path = ' + name + '\nSize = 4\nAttributes = A\n').join('\n');
+  assert.equal(nsisMembers(listing(['$PLUGINSDIR/System.dll', 'runtime/file'])).length, 2);
+  for (const path of ['runtime/../foreign', 'node/C:abc', 'runtime/aux.txt', 'node/file.', 'runtime//x', '/escape']) {
+    assert.throws(() => nsisMembers(listing([path])), /Unsafe/);
+  }
+  assert.throws(() => nsisMembers(listing(['runtime/plugin', 'Runtime/PLUGIN'])), /Duplicate/);
+  assert.throws(() => checkUpdaterMembers('Pi.app/a', 'lrwxr-xr-x link -> outside', 'Pi.app'), /link/);
+  assert.throws(() => checkUpdaterMembers('Pi.app/../b', '-rw-r--r-- file', 'Pi.app'), /Unsafe/);
+  symlinkSync(tempDir(t), join(base, 'runtime'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(() => inventory(base), /link/);
+  const target = Object.values(DESKTOP_TARGETS).find(item => hostTargetMatches(item));
+  if (target) {
+    const receipt = join(base, 'receipt.json');
+    const artifact = join(base, 'replaced');
+    writeFileSync(artifact, 'replacement');
+    writeFileSync(receipt, JSON.stringify({ target: target.id, version: assertVersionsSynced(root),
+      mediaType: BROWSER_API_MEDIA_TYPE, artifacts: [{ kind: target.bundleKind, sha256: '0'.repeat(64) }] }));
+    assert.throws(() => recheckPackages(receipt, [artifact]), /differs from trusted/);
+  }
+});
+
+test('cross desktop execution remains pending and refuses to run the wrong Mach-O architecture', t => {
+  const cross = Object.values(DESKTOP_TARGETS).find(item => item.platform === 'darwin' && !hostTargetMatches(item));
+  assert.equal(executionStatus(cross, false), 'pending');
+  assert.throws(() => executionStatus(cross, true), /Native execution pending/);
+  assert.throws(() => smokeDesktopRuntime(cross), /requires/);
+  const proof = join(tempDir(t), 'cross.json');
+  writeFileSync(proof, JSON.stringify({ target: cross.id, version: assertVersionsSynced(),
+    mediaType: BROWSER_API_MEDIA_TYPE, artifacts: [{ kind: 'dmg' }] }));
+  assert.throws(() => recheckPackages(proof, ['not-executed.dmg']), /Native execution pending/);
+  const file = join(tempDir(t), 'node');
+  const header = Buffer.alloc(4096);
+  header.writeUInt32LE(0xfeedfacf);
+  header.writeUInt32LE(cross.arch === 'arm64' ? 0x1000007 : 0x100000c, 4);
+  header.writeUInt32LE(2, 12);
+  writeFileSync(file, header, { mode: 0o755 });
+  assert.throws(() => checkExecutable(file, cross), /wrong architecture/);
 });
 
 test('dereferenceSymlinksInPlace turns workspace directory and file symlinks into real bundleable copies', t => {
@@ -552,7 +679,10 @@ test('desktop exports preserve other targets and retire stale updater files', t 
   writeFileSync(join(out, 'notes.txt'), 'keep');
   exportDesktopArtifacts(out, { installerPath, updaterPath, signaturePath, names: arm });
   exportDesktopArtifacts(out, { installerPath, names: intel });
+  const verification = { artifacts: [{ sha256: sha256File(installerPath) }] };
   writeFileSync(installerPath, 'updated');
+  assert.throws(() => exportDesktopArtifacts(out, { installerPath, names: arm, verification }), /differs from verified/);
+  assert.equal(readFileSync(join(out, arm.installerName), 'utf8'), 'first');
   exportDesktopArtifacts(out, { installerPath, names: arm });
   assert.equal(readFileSync(join(out, 'notes.txt'), 'utf8'), 'keep');
   assert.equal(readFileSync(join(out, intel.installerName), 'utf8'), 'first');
@@ -818,6 +948,16 @@ test('stageLeanPiRuntime retains the Code Mode reference but omits development f
   assert.equal(sessionReplies[0].ok, true);
   assert.equal(sessionReplies[1].ok, true);
   assert.equal(sessionReplies[0].key, sessionReplies[1].key);
+  const publicFiles = inventory(outRoot);
+  assert.equal(admitPrivateCopy(sessionReplies, publicFiles, prepared), sessionReplies[0].key);
+  const stale = { ...sessionReplies[1], key: '0'.repeat(64) };
+  assert.throws(() => admitPrivateCopy([sessionReplies[0], stale], publicFiles, prepared), /Stale private/);
+  // A stale dependency can retain its manifest and even the same cache key.
+  const sdk = join(prepared, 'node_modules/@a2a-js/sdk/dist/client/index.js');
+  const original = readFileSync(sdk);
+  writeFileSync(sdk, 'throw new Error("never load the old cache")');
+  assert.throws(() => admitPrivateCopy(sessionReplies, publicFiles, prepared), /Private desktop cache changed/);
+  writeFileSync(sdk, original);
 
   // Tampering with the copied runtime by adding a pruned dev dependency must fail cache admission.
   mkdirSync(join(prepared, 'pi', 'node_modules', 'typescript'), { recursive: true });

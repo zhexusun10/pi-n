@@ -1,5 +1,6 @@
 // End-to-end HTTP regression: a second Run must not switch or stop the first.
 import assert from 'node:assert/strict';
+import { apiPost } from './fixtures/api-post.ts';
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, access, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -34,11 +35,7 @@ try {
   let diagnostics = '';
   backend.stderr.on('data', chunk => { diagnostics += chunk.toString(); });
   const api = async (command, body = {}) => {
-    const response = await fetch(`http://127.0.0.1:${port}/api/${command}`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...body, detail: 'metadata', compact: true }),
-      signal: AbortSignal.timeout(10000),
-    });
+    const response = await apiPost(port, command, { ...body, detail: 'metadata', compact: true }, AbortSignal.timeout(10000));
     const data = await response.json();
     if (!response.ok || data.error) throw new Error(data.error || String(response.status));
     return data.result;

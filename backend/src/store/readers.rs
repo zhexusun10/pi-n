@@ -58,7 +58,10 @@ impl ReaderPool {
         // Release the old WAL/SHM handles before opening a replacement DB.
         drop(retired);
         let store = match cached {
-            Some(store) => store,
+            Some(store) => {
+                super::require_identity(&store.connection)?;
+                store
+            }
             None => {
                 let store = Store::open_reader(&self.path)?;
                 if id.is_some() && db_file_id(&self.path) != id {
@@ -158,6 +161,18 @@ mod tests {
     }
 
     #[test]
+    fn reader_pool_does_not_reuse_a_connection_after_a_format_change() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("events.sqlite");
+        let writer = Store::open(&path).unwrap();
+        let pool = ReaderPool::new(path);
+        drop(pool.checkout().unwrap());
+        writer.connection.pragma_update(None, "user_version", 999).unwrap();
+        assert!(pool.checkout().is_err());
+        assert!(pool.idle.lock().unwrap().stores.is_empty());
+    }
+
+    #[test]
     fn reader_pool_discards_stale_files_and_never_recreates_a_missing_database() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("events.sqlite");
@@ -171,10 +186,16 @@ mod tests {
             pool.idle.lock().unwrap().stores[0].connection =
                 rusqlite::Connection::open_in_memory().unwrap();
         }
-        std::fs::rename(&path, root.path().join("old.sqlite")).unwrap();
+        std::fs::rename(&path, root.path().join("original.sqlite")).unwrap();
         assert!(pool.checkout().is_err());
         assert!(!path.exists());
         assert!(pool.idle.lock().unwrap().stores.is_empty());
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let file = root.path().join(format!("events.sqlite{suffix}"));
+            if file.exists() {
+                std::fs::rename(file, root.path().join(format!("original.sqlite{suffix}"))).unwrap();
+            }
+        }
         std::fs::write(&path, b"not a database").unwrap();
         assert!(pool.checkout().is_err());
         std::fs::remove_file(&path).unwrap();

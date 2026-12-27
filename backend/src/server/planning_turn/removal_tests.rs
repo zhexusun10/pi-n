@@ -19,8 +19,7 @@ fn config(root: &Path) -> Config {
     let repo = root.join("project");
     fs::create_dir_all(&repo).unwrap();
     serde_json::from_value(serde_json::json!({
-        "repository":repo, "model":"mock/model", "engine":"pi", "autoApprove":false,
-        "isolateParallelNodes":false
+        "repository":repo, "model":"mock/model", "engine":"pi", "autoApprove":false
     }))
     .unwrap()
 }
@@ -188,6 +187,48 @@ fn start(service: &Arc<Service>, config: &Config) -> (Lifecycle, Turn) {
     let admitted = admission::admit(&lifecycle, request).unwrap();
     let turn = preparation::prepare(&lifecycle, admitted).unwrap();
     (lifecycle, turn)
+}
+
+#[test]
+fn planner_workspace_option_is_frozen_and_wide_graphs_default_to_source() {
+    for enabled in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let service = primary(&temp.path().join("data"));
+        let mut cfg = config(temp.path());
+        cfg.max_parallel = 4;
+        cfg.isolated_workspaces_enabled = enabled;
+        service.runtime.lock().unwrap().save_default_config(&cfg).unwrap();
+        cfg.isolated_workspaces_enabled = !enabled; // stale client
+        let (mut lifecycle, turn) = start(&service, &cfg);
+        assert_eq!(turn.input.request.config.isolated_workspaces_enabled, enabled);
+        service.runtime.lock().unwrap().save_default_config(&cfg).unwrap();
+
+        // A stale candidate cannot override an opted-out Run.
+        let graph = Graph {
+            nodes: (0..4).map(|i| Node {
+                id: format!("n{i}"),
+                task: "work".into(),
+                isolated_workspace: (i == 0).then_some(true),
+            }).collect(),
+            edges: vec![],
+        };
+        let candidate = execution::Candidate { graph: graph.clone(), metrics: None };
+        let result = commit::commit(&mut lifecycle, &turn, candidate).unwrap();
+        let state = lifecycle.finish(Ok(result)).unwrap();
+        assert_eq!(state.config.unwrap().isolated_workspaces_enabled, enabled);
+        assert_eq!(state.graph.nodes[0].isolated_workspace, Some(enabled));
+        let mut rt = service.runtime.lock().unwrap();
+        rt.edit_draft_graph(graph, cfg.clone()).unwrap();
+        assert_eq!(rt.state.graph.nodes[0].isolated_workspace, Some(enabled));
+        rt.approve().unwrap();
+        let jobs = rt.jobs().unwrap();
+        assert_eq!(jobs.len(), 4);
+        for job in jobs {
+            let shared = !enabled || job.execution.node != "n0";
+            assert_eq!(job.source_direct, shared);
+            assert_eq!(Path::new(&job.execution.worktree) == Path::new(&cfg.repository), shared);
+        }
+    }
 }
 
 #[test]

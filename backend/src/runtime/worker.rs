@@ -192,7 +192,7 @@ fn perform_with_merger_inner(
             &early_exclusions,
         )?;
     }
-    let mut selected_environment = job.environment_input.clone();
+    let selected_environment = job.environment_input.as_ref();
     // A failed slot may still carry an environment scope that an older Merger
     // committed by mistake. Untrack it (keeping the live files) before any
     // discovery or tracked-file validation so a retry can reuse the composed
@@ -204,32 +204,26 @@ fn perform_with_merger_inner(
     }
     if job.history_edit {
         if let (Some(store), Some(input), Some(previous)) = (
-            &environments, &selected_environment, &job.previous_environment_launch,
+            &environments, selected_environment, &job.previous_environment_launch,
         ) {
             store.preflight_project_runtime_evidence(&repository, &job.execution.before, input)?;
             store.preflight_history_result(path, input, previous)?;
         }
     }
-    if preserve_failed_environment {
-        if let (Some(store), Some(input), Some(previous)) = (
-            &environments, &selected_environment, session.origin(),
-        ) {
-            let previous_input = input.clone();
-            selected_environment = Some(store.discover(
-                path,
-                &previous_input,
-                &root.join("sessions").join(previous),
-            )?);
+    let live_environment = match (&environments, selected_environment, session.origin()) {
+        (Some(store), Some(input), Some(previous)) if preserve_failed_environment => {
+            Some(store.discover(path, input, &root.join("sessions").join(previous))?)
         }
-    }
+        _ => selected_environment.map(Into::into),
+    };
     let mut exclusions = job
         .config
         .environment
         .as_ref()
         .map(|e| e.exclusions())
         .unwrap_or_default();
-    if let (Some(store), Some(input)) = (&environments, &selected_environment) {
-        exclusions = store.exclusions_at(path, &input.launch_ref)?;
+    if let (Some(store), Some(live)) = (&environments, &live_environment) {
+        exclusions = store.exclusions_at(path, live.launch_ref())?;
     }
     if let Some(store) = &environments {
         for source in &job.environment_sources {
@@ -243,15 +237,13 @@ fn perform_with_merger_inner(
             .environment
             .as_ref()
             .is_some_and(|policy| policy.best_effort)
-            && selected_environment
-                .as_ref()
-                .is_some_and(|selected| selected.layout.is_none())
+            && selected_environment.is_some_and(|selected| selected.layout.is_none())
             && reused
             && !incomplete_preparation
             && !preserve_failed_environment
         {
             if let Some(previous) = &job.environment_previous {
-                store.verify_view(path, &previous.launch_ref, &previous.environment_ref)?;
+                store.verify_view(path, previous)?;
             }
         }
     }
@@ -266,7 +258,7 @@ fn perform_with_merger_inner(
             .as_ref()
             .is_some_and(|input| input.additional_sources.is_empty())
         {
-            store.verify_view(path, &input.launch_ref, &input.environment_ref)?;
+            store.verify_view(path, input)?;
         }
     }
     let mut adopted_feedback_head: Option<String> = None;
@@ -341,33 +333,10 @@ fn perform_with_merger_inner(
     if !source_tree {
         crate::native::require_graph_execution()?;
     }
-    // Direct `perform` callers (fixtures, embedded use) may not have gone
-    // through the server worker's lazy materialization. Reuse the existing
-    // snapshot or create it once. Production workers already did this under
-    // the per-source lock and passed the commit in through the Job.
-    let materialized_base = if job.materialize_source && !source_tree {
-        Some(
-            collect_source_snapshot(&repository, &exclusions, job.expected_source_head.is_empty())
-                .map_err(crate::source_error::SourceError::into_message)?,
-        )
-    } else {
-        None
-    };
-    let expected_source_head = materialized_base
-        .as_deref()
-        .unwrap_or(&job.expected_source_head);
-    let source_based =
-        job.execution.before.is_empty() || job.execution.before == job.expected_source_head;
-    let pinned = job.history_edit || job.feedback_workspace.is_some();
-    let execution_before = if let Some(adopted) = &adopted_feedback_head {
-        adopted.as_str()
-    } else if (!pinned && source_based) || job.execution.before.is_empty() {
-        materialized_base
-            .as_deref()
-            .unwrap_or(&job.execution.before)
-    } else {
-        job.execution.before.as_str()
-    };
+    // The scheduler pins source before Started. A worker must never take
+    // another snapshot over that input or an edited conversation's anchor.
+    let expected_source_head = job.expected_source_head.as_str();
+    let execution_before = adopted_feedback_head.as_deref().unwrap_or(&job.execution.before);
     let parent_refs = if job.parent_heads.is_empty() && !job.batch_workspaces {
         parents
     } else {
@@ -524,12 +493,9 @@ fn perform_with_merger_inner(
         Some(
             store.prepare(
                 path,
-                selected_environment
-                    .as_ref()
-                    .ok_or("Missing managed environment input")?,
+                live_environment.ok_or("Missing managed environment input")?,
                 &job.execution.id,
                 &before,
-                vec![],
                 preserve_failed_environment,
                 job.history_edit || !reused || incomplete_preparation,
             )?,
@@ -541,7 +507,7 @@ fn perform_with_merger_inner(
     if let Some(source) = session.fork() {
         let source_dir = crate::session_branch::files::node_directory(root, &source.id)?;
         // Synthetic agents can omit Pi history, never substitute damaged evidence.
-        let synthetic = cfg!(feature = "fixture") && !job.history_edit && job.edit_seal.is_none()
+        let synthetic = cfg!(feature = "fixture") && !job.history_edit && job.writer_seal.is_none()
             && crate::session_branch::find_session_path(&source_dir, &source.session_id)?.is_none();
         if !synthetic {
             let access = crate::process_control::session_access(&job.execution.session_id)?;
@@ -554,13 +520,13 @@ fn perform_with_merger_inner(
                 &crate::session_branch::files::node_directory(root, &job.execution.id)?,
                 &job.execution.session_id,
                 path,
-                job.edit_seal.as_ref(),
+                job.writer_seal.as_ref(),
             )?;
         }
-    } else if let Some(seal) = &job.edit_seal {
+    } else if let Some(seal) = &job.writer_seal {
         // Preparation may be long. Recheck the admitted writer before
-        // handing the replacement to Pi, including for synthetic agents.
-        let owner = session.origin().ok_or("Missing edited Pi session")?;
+        // handing the replacement or replay to Pi, even for synthetic agents.
+        let owner = session.origin().ok_or("Missing pinned Pi session")?;
         crate::session_branch::verify_edited_session(
             &crate::session_branch::files::node_directory(root, owner)?,
             &job.execution.session_id,
@@ -582,16 +548,20 @@ fn perform_with_merger_inner(
     let mut execution_view = job.execution.clone();
     execution_view.input = environment_input.clone();
     let mut on_output = on_output;
-    let prompt = engine::feedback_input::prompt(&job.task, job.feedback_delivery_id.as_deref());
+    let task = match (input, job.feedback_delivery_id.as_deref()) {
+        (InputPlan::Continue, None) => engine::ExecutionInput::Continue,
+        (InputPlan::Continue, Some(_)) => return Err("Continuation cannot also deliver feedback".into()),
+        (_, Some(delivery_id)) => engine::ExecutionInput::Feedback { text: &job.task, delivery_id },
+        (_, None) => engine::ExecutionInput::Text { text: &job.task, literal_slash: job.literal_slash },
+    };
     let output = engine::execute(
         &job.run_id,
         &job.config,
         &execution_view,
-        engine::PiPrompt { text: &prompt, literal_slash: job.literal_slash },
+        task,
         job.feedback_source,
         job.agent_kind,
         session.origin(),
-        input == InputPlan::Continue,
         input == InputPlan::RecoverInitial,
         job.images.as_deref(),
         root,
@@ -640,7 +610,7 @@ fn perform_with_merger_inner(
                     session.origin().unwrap_or(&job.execution.id),
                 ),
             )?;
-            exclusions.extend(store.exclusions(&discovered.launch_ref)?);
+            exclusions.extend(store.exclusions_at(path, discovered.launch_ref())?);
             Ok(Some(discovered))
         } else {
             Ok(None)
@@ -685,9 +655,9 @@ fn perform_with_merger_inner(
         Ok(())
     })?;
     completion.run("environment", || {
-        if let (Some(store), Some(input)) = (&environments, &environment_result_input) {
-            store.prove_accelerator(&repository, path, input)?;
-            store.seal(path, input, &head, vec![])?;
+        if let (Some(store), Some(input)) = (&environments, environment_result_input) {
+            store.prove_accelerator(&repository, path, &input)?;
+            store.seal(path, input, &head)?;
         }
         Ok(())
     })?;

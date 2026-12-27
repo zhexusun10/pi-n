@@ -30,7 +30,7 @@ fn node_status_round_trips_current_values_and_rejects_retired_completion() {
 }
 
 #[test]
-fn corrupt_checkpoint_replays_current_completion_without_rewriting_evidence() {
+fn corrupt_checkpoint_is_reported_without_rewriting_completion_evidence() {
     let temp = TempDir::new().unwrap();
     let path = temp.path().join("events.sqlite");
     let store = Store::open(&path).unwrap();
@@ -101,12 +101,7 @@ fn corrupt_checkpoint_replays_current_completion_without_rewriting_evidence() {
             row.get(0)
         })
         .unwrap();
-    let restored = store.load("run").unwrap();
-    assert_eq!(restored.nodes["task"].status, "completed");
-    assert_eq!(
-        restored.nodes["task"].head.as_deref(),
-        Some("retained-head")
-    );
+    assert!(store.load("run").unwrap_err().contains("checkpoint"));
     assert_eq!(
         db.query_row("SELECT payload FROM checkpoints", [], |row| row
             .get::<_, String>(0))
@@ -120,4 +115,8 @@ fn corrupt_checkpoint_replays_current_completion_without_rewriting_evidence() {
         .unwrap(),
         events
     );
+    db.execute("DELETE FROM checkpoints", []).unwrap();
+    let restored = store.load("run").unwrap();
+    assert_eq!(restored.nodes["task"].status, "completed");
+    assert_eq!(restored.nodes["task"].head.as_deref(), Some("retained-head"));
 }

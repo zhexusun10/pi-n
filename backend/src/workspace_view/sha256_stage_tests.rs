@@ -8,12 +8,16 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_format("sha256")
+    }
+    fn with_format(format: &str) -> Self {
+        let format_arg = format!("--object-format={format}");
         crate::ensure_test_data_root();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("project");
         let metadata = temp.path().join("private-git");
         fs::create_dir(&root).unwrap();
-        workspace::git(&root, &["init", "-q", "--object-format=sha256"]).unwrap();
+        workspace::git(&root, &["init", "-q", &format_arg]).unwrap();
         fs::write(root.join("a.txt"), "before").unwrap();
         fs::write(root.join("b.txt"), "second").unwrap();
         workspace::git(&root, &["add", "a.txt", "b.txt"]).unwrap();
@@ -27,7 +31,7 @@ impl Fixture {
                 root.to_str().unwrap(),
                 "init",
                 "-q",
-                "--object-format=sha256",
+                &format_arg,
             ],
         )
         .unwrap();
@@ -140,6 +144,27 @@ fn batching_matches_legacy_tree_raw_bytes_paths_modes_and_links() {
     )
     .unwrap();
     assert_eq!(actual, raw);
+    assert_eq!(f.evidence(), before);
+}
+
+#[test]
+fn private_sha1_cli_rejects_swapped_blobs_before_index_replacement() {
+    let f = Fixture::with_format("sha1");
+    let before = f.evidence();
+    let index = fs::read(f.metadata.join("index")).unwrap();
+    fs::write(f.root.join("a.txt"), "changed").unwrap();
+    let error = stage_using(&f.root, &f.metadata, f.entries(), true, |input| {
+        let response = String::from_utf8(f.import(input)?).unwrap();
+        let mut ids: Vec<_> = response.lines().collect();
+        assert_eq!(ids.len(), 2);
+        ids.swap(0, 1);
+        Ok(ids.join("\n").into_bytes())
+    }).unwrap_err();
+    assert_eq!(error, SourceError::Failed("Invalid SHA-1 blob import response".into()));
+    assert_eq!(fs::read(f.metadata.join("index")).unwrap(), index);
+    stage_cli(&f.root, &f.metadata, f.entries(), true).unwrap();
+    assert_eq!(f.git(&["show", ":a.txt"]), "changed");
+    assert_eq!(f.git(&["show", ":b.txt"]), "second");
     assert_eq!(f.evidence(), before);
 }
 

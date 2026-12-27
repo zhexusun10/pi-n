@@ -2,16 +2,8 @@ import type { SessionContext, TokenUsage } from "../types";
 
 /** Pi reports uncached input separately from cache reads and cache writes. */
 export function consumedTokenCount(usage?: TokenUsage | null): number | undefined {
-  if (!usage) return undefined;
-  // Prefer the backend field when present and non-zero. A zero from an old
-  // checkpoint may only mean the field was absent, so validate the counters.
-  const consumed = usage.consumedTokens;
-  if (typeof consumed === "number" && Number.isSafeInteger(consumed) && consumed > 0) return consumed;
-  // A cache write is one-time new input; a cache read only reuses a prompt.
-  const cacheWrite = usage.cacheWrite ?? 0;
-  if (![usage.input, usage.output, cacheWrite].every(value => Number.isSafeInteger(value) && value >= 0)) return undefined;
-  const total = usage.input + usage.output + cacheWrite;
-  return Number.isSafeInteger(total) ? total : undefined;
+  const count = usage?.consumedTokens;
+  return typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : undefined;
 }
 
 export function formatTokenCount(value?: number): string {
@@ -66,7 +58,7 @@ export function sessionContext(
 /** Context recorded by one attempt. A session-level context always describes
  * its newest turn, so an older attempt must use this instead. */
 export function attemptSessionContext(
-  metrics?: { contextTokens?: number; contextPeak?: number; contextUsage?: SessionContext } | null,
+  metrics?: { contextTokens: number; contextPeak: number; contextUsage?: SessionContext } | null,
 ): SessionContext | undefined {
   const safe = (value?: number) => Number.isSafeInteger(value) && (value as number) >= 0
     ? value as number : undefined;
@@ -78,7 +70,7 @@ export function attemptSessionContext(
   }
   const tokens = safe(metrics?.contextTokens);
   const peak = safe(metrics?.contextPeak);
-  // Older checkpoints carry no context counters; do not invent a zero entry.
+  // A turn can end before Pi reports any context.
   if (!tokens && !peak) return undefined;
   return { tokens: tokens ?? 0, peak: Math.max(tokens ?? 0, peak ?? 0) };
 }
@@ -88,8 +80,8 @@ const knownCount = (value?: number): value is number =>
 
 /**
  * Pi's estimate of the retained session context, including trailing messages
- * and context edits. Older logs only have the last model call's usage. This is
- * not cumulative: each call re-reads the prefix. Zero or missing is unknown.
+ * and context edits. A missing window is not inferred from another model.
+ * This is not cumulative: each call re-reads the prefix.
  */
 export function formatContextUsed(context?: SessionContext | null): string {
   const tokens = context?.tokens;

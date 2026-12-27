@@ -340,18 +340,23 @@ pub(crate) fn equivalent_no_symlink_change(actual: &Path, recorded: &Path) -> bo
 /// resolves symlinks and fixes case/Unicode spelling on macOS. Missing leaf
 /// components are appended to the normalized longest existing ancestor.
 pub(crate) fn actual_path(path: &Path) -> Result<PathBuf, String> {
-    if let Some(actual) = actual_existing(path) {
-        return Ok(actual);
-    }
     let mut candidate = path.to_path_buf();
     let mut missing = Vec::new();
     loop {
         if let Some(actual) = actual_existing(&candidate) {
+            if !missing.is_empty() && !actual.is_dir() {
+                break;
+            }
             let mut result = actual;
             for name in missing.iter().rev() {
                 result.push(name);
             }
             return Ok(result);
+        }
+        // Never infer that an inaccessible component, or a dangling link,
+        // is a missing leaf of its parent.
+        if !matches!(fs::symlink_metadata(&candidate), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            break;
         }
         let Some(name) = candidate.file_name().map(OsStr::to_os_string) else {
             break;
@@ -413,13 +418,11 @@ pub(crate) fn path_key(path: &Path) -> String {
         .into_owned();
     #[cfg(windows)]
     {
-        let text = text
-            .strip_prefix(r"\\?\UNC\")
-            .map(|rest| format!(r"\\{rest}"))
-            .or_else(|| text.strip_prefix(r"\\?\").map(str::to_owned))
-            .unwrap_or(text);
-        let text = text.replace('/', "\\");
-        text.trim_end_matches('\\').to_ascii_lowercase()
+        // Opaque namespaces have no ordinary alias, even for a missing path.
+        let Some(plain) = pi_n_host::paths::ordinary_windows_path(&text) else {
+            return text;
+        };
+        plain.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
     }
     #[cfg(not(windows))]
     {
@@ -594,6 +597,15 @@ pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
     if left == right {
         return true;
     }
+    #[cfg(windows)]
+    match (left.canonicalize(), right.canonicalize()) {
+        // Windows directories can opt into case sensitivity. Do not let a
+        // folded history key override the filesystem for two live paths.
+        (Ok(a), Ok(b)) => return a == b,
+        (Err(a), Err(b)) if a.kind() == std::io::ErrorKind::NotFound
+            && b.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
     #[cfg(unix)]
     {
         if let (Ok(left), Ok(right)) = (fs::metadata(left), fs::metadata(right)) {
@@ -621,8 +633,11 @@ pub(crate) fn same_repository_binding(left: &str, right: &str) -> bool {
     if !left.is_absolute() || !right.is_absolute() {
         return false;
     }
-    if let (Ok(left), Ok(right)) = (left.canonicalize(), right.canonicalize()) {
-        return same_path(&left, &right);
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => return same_path(&left, &right),
+        (Err(a), Err(b)) if a.kind() == std::io::ErrorKind::NotFound
+            && b.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return false,
     }
     #[cfg(windows)]
     if let (Some(left), Some(right)) = (windows_repository_key(left), windows_repository_key(right))
@@ -666,44 +681,24 @@ pub(crate) fn windows_repository_key(path: &Path) -> Option<String> {
     {
         return None;
     }
-    // Archived bindings may point at a deleted final directory. Canonicalize
-    // the longest existing ancestor first so 8.3 aliases such as RUNNER~1
-    // still match the saved long path without guessing a missing component.
-    let probe = actual_path(path).unwrap_or_else(|_| path.to_path_buf());
-    let value = probe.to_str()?.replace('/', "\\").to_lowercase();
-    let value = if let Some(unc) = value.strip_prefix(r"\\?\unc\") {
-        format!(r"\\{unc}")
+    use pi_n_host::paths::ordinary_windows_path;
+    let plain = ordinary_windows_path(path.to_str()?)?;
+    // Archived drive bindings still recognize 8.3 aliases of an existing
+    // parent. UNC keys are lexical; never contact a share to build one.
+    let probe = if pi_n_host::paths::is_windows_drive_path(&plain) {
+        Some(actual_path(path).ok()?)
     } else {
-        value.strip_prefix(r"\\?\").unwrap_or(&value).to_owned()
+        None
     };
-    Some(value.trim_end_matches('\\').to_owned())
+    let value = match probe.as_ref() {
+        Some(path) => ordinary_windows_path(path.to_str()?)?,
+        None => plain,
+    };
+    Some(value.replace('/', "\\").trim_end_matches('\\').to_lowercase())
 }
 
-/// Encode an absolute, NUL-terminated path for raw Win32 filesystem calls.
-/// Unlike canonicalize, this does not follow the final symlink/junction (which
-/// may be dangling). Keep this native boundary separate from Node/Git paths.
 #[cfg(windows)]
-pub(crate) fn windows_api_path(path: &Path) -> Result<Vec<u16>, String> {
-    use std::{
-        os::windows::ffi::OsStrExt,
-        path::{Component, Prefix},
-    };
-    let absolute = std::path::absolute(path)
-        .map_err(|e| format!("Cannot prepare native Windows path {}: {e}", path.display()))?;
-    let (prefix, skip) = match absolute.components().next() {
-        Some(Component::Prefix(prefix)) => match prefix.kind() {
-            Prefix::Disk(_) => (r"\\?\", 0),
-            Prefix::UNC(..) => (r"\\?\UNC\", 2),
-            _ => ("", 0),
-        },
-        _ => ("", 0),
-    };
-    Ok(OsStr::new(prefix)
-        .encode_wide()
-        .chain(absolute.as_os_str().encode_wide().skip(skip))
-        .chain([0])
-        .collect())
-}
+pub(crate) use pi_n_host::paths::windows_api_path;
 
 /// Windows tools downstream (Node module loader, Git for Windows, Git Bash)
 /// receive ordinary, non-extended paths. Give the user an actionable failure
@@ -728,6 +723,24 @@ pub(crate) fn ensure_windows_path(_path: &Path, _label: &str) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_path_spellings_do_not_depend_on_the_test_host() {
+        use pi_n_host::paths::{host_path, msys_drive_path, ordinary_windows_path, windows_shell_path};
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../../scripts/fixtures/path-semantics.json"))
+                .unwrap();
+        for row in cases["paths"].as_array().unwrap() {
+            let input = row["input"].as_str().unwrap();
+            let plain = row["ordinary"].as_str();
+            assert_eq!(ordinary_windows_path(input).as_deref(), plain, "{input}");
+            let native = if cfg!(windows) { plain.unwrap_or(input) } else { input };
+            assert_eq!(host_path(Path::new(input)).as_os_str(), native, "{input}");
+            let git = msys_drive_path(input);
+            assert_eq!(git.as_deref().and_then(Path::to_str), row["git"].as_str(), "{input}");
+            assert_eq!(windows_shell_path(input).as_deref(), row["pi"].as_str(), "{input}");
+        }
+    }
 
     #[test]
     fn runtime_metadata_names_are_portable() {
@@ -858,6 +871,8 @@ mod tests {
         let existing = temp.path().canonicalize().unwrap();
         let missing = existing.join("not-created-yet");
         assert_eq!(actual_path(&missing).unwrap(), missing);
+        fs::write(&missing, b"file").unwrap();
+        assert!(actual_path(&missing.join("child")).is_err());
     }
 
     #[cfg(windows)]
@@ -898,6 +913,8 @@ mod tests {
             (r"\\server\share\file", r"\\?\UNC\server\share\file"),
             (r"\\?\C:\project\file", r"\\?\C:\project\file"),
             (r"\\?\UNC\server\share\file", r"\\?\UNC\server\share\file"),
+            (r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\file",
+             r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\file"),
         ] {
             let actual = windows_api_path(Path::new(input)).unwrap();
             assert_eq!(actual.last(), Some(&0));

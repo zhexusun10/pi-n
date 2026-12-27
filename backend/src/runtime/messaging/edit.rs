@@ -32,7 +32,7 @@ struct Cut {
     from_execution_id: String,
     from_event_sequence: i64,
     from_output_offset: Option<usize>,
-    retained_steer_sequences: Option<Vec<i64>>,
+    retained_steer_sequences: Vec<i64>,
     first_turn: bool,
 }
 
@@ -128,7 +128,7 @@ impl Runtime {
             }
             (cut, Some(branch))
         } else {
-            let evidence = self.edit_evidence(&source, &request)?;
+            let evidence = self.edit_evidence(&source)?;
             let row = evidence.select(&source, &request)?;
             let branch = self.prepare_edit_branch(&source, writer, &request, &evidence, row)?;
             let cut = evidence.cut(&self.state, &source, row, branch.as_ref())?;
@@ -179,7 +179,7 @@ impl Runtime {
                                 && e.session_id == selected.session_id
                         })
                         .ok_or(NOT_RETAINED)?;
-                    let (lookup_text, ..) = self.node_input_binding(&delivery.id).ok_or(NOT_RETAINED)?;
+                    let lookup_text = self.node_input_binding(&delivery.id).ok_or(NOT_RETAINED)?.text;
                     return Ok(Source { anchor: selected, delivery, lookup_text, task_only: true });
                 }
             }
@@ -195,7 +195,23 @@ impl Runtime {
                 return Ok(opening);
             }
         }
-        Ok(Source { anchor: selected, delivery: selected, lookup_text: request.old_text, task_only: false })
+        // The message still belongs to its first claim. Only its Pi lookup
+        // moves to the delivering retry, never a Steer's log cursor.
+        let mut delivery = selected;
+        if request.offset.is_none() && selected.status == "failed" {
+            if let Some(original) = self.node_input_binding(&selected.id)
+                .filter(|input| input.text.trim() == request.old_text.trim())
+            {
+                for (next, input) in self.input_replays(selected) {
+                    // A combined request cannot be edited as just one component.
+                    if !input.matches(original.text, original.images, original.literal_slash) {
+                        return Err(NOT_RETAINED.into());
+                    }
+                    delivery = next;
+                }
+            }
+        }
+        Ok(Source { anchor: selected, delivery, lookup_text: request.old_text, task_only: false })
     }
 
     /// The task card knows only the graph task. Recover the exact Pi user
@@ -207,39 +223,27 @@ impl Runtime {
             e.session_id == selected.session_id && (e.id == selected.id || !superseded.contains(&e.id))
         })?;
         let mut binding = self.node_input_binding(&first.id)?;
-        if binding.0 != task {
+        if binding.text != task {
             self.queued_task_opening(first, task, &[])?;
         }
         let mut delivery = first;
         let mut includes_selected = first.id == selected.id;
-        for next in attempts {
-            // Never jump over a branch cut to an equal input on a new turn.
-            if delivery.status != "failed"
-                || next.session_id != selected.session_id
-                || superseded.contains(&delivery.id)
-                || self.execution_has_session_activity(delivery)
-            {
-                break;
+        for (next, input) in self.input_replays(first) {
+            // A replay can also claim a newly queued suffix.
+            if !input.matches(binding.text, binding.images, binding.literal_slash) {
+                if input.literal_slash != binding.literal_slash {
+                    return None;
+                }
+                self.queued_task_opening(next, binding.text, binding.images.unwrap_or_default())?;
             }
-            let Some(next_binding) = self.node_input_binding(&next.id) else {
-                break;
-            };
-            // A retry only claims the newly queued suffix. Never match an
-            // arbitrary follow-up just because it starts with the same task.
-            if next_binding != binding
-                && (next_binding.2 != binding.2
-                    || self.queued_task_opening(next, binding.0, binding.1.unwrap_or_default()).is_none())
-            {
-                break;
-            }
-            binding = next_binding;
+            binding = input;
             delivery = next;
             includes_selected |= delivery.id == selected.id;
         }
-        (includes_selected && (first.id != delivery.id || binding.0 != task)).then_some(Source {
+        (includes_selected && (first.id != delivery.id || binding.text != task)).then_some(Source {
             anchor: first,
             delivery,
-            lookup_text: binding.0,
+            lookup_text: binding.text,
             task_only: true,
         })
     }
@@ -250,9 +254,9 @@ impl Runtime {
         prefix: &str,
         prior_images: &[ImageAttachment],
     ) -> Option<()> {
-        let (bound, images, _) = self.node_input_binding(&attempt.id)?;
-        let suffix = bound.strip_prefix(prefix)?.strip_prefix("\n\n")?;
-        let extra = images.unwrap_or_default().strip_prefix(prior_images)?;
+        let input = self.node_input_binding(&attempt.id)?;
+        let suffix = input.text.strip_prefix(prefix)?.strip_prefix("\n\n")?;
+        let extra = input.images.unwrap_or_default().strip_prefix(prior_images)?;
         let start = self.state.events.iter().rev().find(
             |event| matches!(&event.kind, EventKind::Started { execution, .. } if execution.id == attempt.id),
         )?;
@@ -347,7 +351,7 @@ impl Runtime {
             from_execution_id: request.execution_id.into(),
             from_event_sequence: edit.sequence,
             from_output_offset: None,
-            retained_steer_sequences: None,
+            retained_steer_sequences: vec![],
             first_turn: *first_turn,
         })
     }
@@ -368,38 +372,28 @@ impl Runtime {
         session_branch::execution_users(&output)
     }
 
-    fn edit_evidence<'a>(
-        &'a self,
-        source: &Source<'_>,
-        request: &EditRequest<'_>,
-    ) -> Result<TurnEvidence<'a>, String> {
+    fn edit_evidence<'a>(&'a self, source: &Source<'_>) -> Result<TurnEvidence<'a>, String> {
         let delivery = source.delivery;
         let events = &self.state.events;
-        let start = events.iter().position(|event| {
-            matches!(&event.kind, EventKind::Started { execution, .. } if execution.id == delivery.id)
-        }).ok_or("Missing execution start")?;
-        let claimed = match &events[start].kind {
+        let start_of = |id: &str| events.iter().position(|event| {
+            matches!(&event.kind, EventKind::Started { execution, .. } if execution.id == id)
+        }).ok_or("Missing execution start");
+        let start = start_of(&delivery.id)?;
+        let claim = if source.anchor.id == delivery.id { start } else { start_of(&source.anchor.id)? };
+        let claimed = match &events[claim].kind {
             EventKind::Started { message_sequences: Some(seqs), .. } => seqs.iter().copied().min(),
             _ => None,
         };
-        let directive = opening_directive(&events[..start], &delivery.node);
+        let directive = opening_directive(&events[..claim], &delivery.node);
 
         let superseded = &self.state.superseded_execution_ids;
         let retained = superseded.contains(&delivery.id);
-        let mut prior = retained.then(|| self.state.execution_branch());
+        let prior = retained.then(|| self.state.execution_branch());
         let end =
             prior.as_ref().map(|branch| branch.retained_end(&delivery.id).ok_or(NOT_RETAINED)).transpose()?;
         let users = self.edit_users(delivery, end)?;
-        let mut steers = Steers::collect(events, events[start].sequence, delivery, request);
-        if let Some(branch) = &mut prior {
-            // Resolve only the selected legacy prefix from its actual rows.
-            // An indexed cut, including an empty receipt set, is authoritative.
-            branch.resolve_legacy(|id, _| {
-                if id != delivery.id {
-                    return Default::default();
-                }
-                steers.sequences(&users).collect()
-            });
+        let mut steers = Steers::collect(events, events[start].sequence, delivery);
+        if let Some(branch) = &prior {
             let retired = superseded.iter().map(String::as_str).collect();
             steers.by_id.retain(|_, (seq, _)| branch.steer_active(&retired, &delivery.id, *seq));
         }
@@ -425,13 +419,20 @@ impl Runtime {
         // Never locate an unlogged failed follow-up by text in an earlier
         // delivery, even if the two attempts share a millisecond.
         if delivery.status == "failed" && row.is_none() {
-            if delivery.id != writer.id
-                || delivery.session_id != writer.session_id
-                || source.anchor.id != writer.id
+            if delivery.id != writer.id {
+                return Err("This attempt has no recorded user turn to edit. Send the revised text as a new message.".into());
+            }
+            if delivery.session_id != writer.session_id
                 || request.selected_version.is_some()
                 || !evidence.users.is_empty()
                 || self.state.stale_node_attempt(writer)
             {
+                return Err(NOT_RETAINED.into());
+            }
+            if let Some(seal) = self.input_failure(writer).and_then(ExecutionFailure::pending_writer_seal) {
+                return self.prepare_pending_input(source, evidence, seal).map(Some);
+            }
+            if source.anchor.id != writer.id {
                 return Err(NOT_RETAINED.into());
             }
             // A planned fork is neither a blank opening nor an in-place
@@ -450,7 +451,7 @@ impl Runtime {
             }
             let bound = self
                 .node_input_binding(&delivery.id)
-                .is_some_and(|(input, ..)| input.trim() == lookup_text.trim());
+                .is_some_and(|input| input.text.trim() == lookup_text.trim());
             let followup = evidence.directive.is_some_and(|e| {
                 matches!(&e.kind,
                 EventKind::Invalidated { instruction, .. } | EventKind::ConversationEdited { instruction, .. }
@@ -473,6 +474,43 @@ impl Runtime {
             return Err(NOT_RETAINED.into());
         }
         Ok(Some(branch))
+    }
+
+    /// Editing a pending input replaces its original claim, not a previous
+    /// equal-text Pi entry. A late append revokes this authority, just as it
+    /// does for retry. A batch cannot be replaced by one of its components.
+    fn prepare_pending_input(
+        &self,
+        source: &Source<'_>,
+        evidence: &TurnEvidence<'_>,
+        seal: &[u8; 20],
+    ) -> Result<UserBranch, String> {
+        let writer = source.delivery;
+        let state = &self.state;
+        let input = self.node_input_binding(&writer.id).ok_or(NOT_RETAINED)?;
+        if input.text.trim() != source.lookup_text.trim()
+            || !state.nodes[&writer.node].pending_messages.is_empty()
+            || !evidence.steers.by_id.is_empty()
+            || !self.prepared_input_unread(writer)?
+        {
+            return Err(NOT_RETAINED.into());
+        }
+        let first = match evidence.directive.map(|event| (&event.kind, event.sequence)) {
+            Some((EventKind::Invalidated { instruction, images, literal_slash, human: true, .. }, seq))
+                if evidence.claimed == Some(seq)
+                    && input.matches(instruction, images.as_deref(), *literal_slash) => false,
+            Some((EventKind::ConversationEdited { instruction, images, literal_slash, first_turn, .. }, _))
+                if evidence.claimed.is_none()
+                    && input.matches(instruction, images.as_deref(), *literal_slash) => *first_turn,
+            None if state.node_session_origin(writer).id == source.anchor.id
+                && state.events.iter().any(|event| matches!(&event.kind,
+                    EventKind::Started { execution, fresh_restart: true, .. }
+                        if execution.id == source.anchor.id)) => true,
+            _ => return Err(NOT_RETAINED.into()),
+        };
+        session_branch::prepare_pending_input_branch(
+            &self.node_session_directory(writer)?, &state.run_id, writer, seal, first,
+        )
     }
 
     /// This cut is in the Run only: one standalone directive was claimed
@@ -499,7 +537,8 @@ impl Runtime {
             || writer.pid.is_some()
             || writer.output_bytes != 0
             || self.store.log_bytes(&state.run_id, &writer.id)? != 0
-            || self.node_input_binding(&writer.id) != Some((instruction, images.as_deref(), *literal_slash))
+            || !self.node_input_binding(&writer.id)
+                .is_some_and(|input| input.matches(instruction, images.as_deref(), *literal_slash))
         {
             return Err(NOT_RETAINED.into());
         }
@@ -611,18 +650,11 @@ struct TurnEvidence<'a> {
 #[derive(Default)]
 struct Steers<'a> {
     by_id: BTreeMap<&'a str, (i64, &'a str)>,
-    anonymous: Vec<i64>,
 }
 
 impl<'a> Steers<'a> {
-    fn collect(
-        events: &'a [Event],
-        started: i64,
-        delivery: &Execution,
-        request: &EditRequest<'_>,
-    ) -> Self {
-        // Apply recalls (including anonymous sequence references) and reject
-        // duplicate IDs before selecting text or restricting the edit window.
+    fn collect(events: &'a [Event], started: i64, delivery: &Execution) -> Self {
+        // Apply receipts and reject duplicate IDs before restricting the edit window.
         let mut history = DeliveryHistory::default();
         history.read_target(events, DeliveryTarget::Execution(&delivery.id));
         let mut steers = Self::default();
@@ -633,11 +665,7 @@ impl<'a> Steers<'a> {
             if event.sequence <= started || node != &delivery.node {
                 continue;
             }
-            if let Some(id) = request_id {
-                steers.by_id.insert(id, (event.sequence, instruction));
-            } else if request.offset.is_none() && instruction.trim() == request.old_text.trim() {
-                steers.anonymous.push(event.sequence);
-            }
+            steers.by_id.insert(request_id, (event.sequence, instruction));
         }
         steers
     }
@@ -662,6 +690,15 @@ impl TurnEvidence<'_> {
             self.steers.by_id.get(id).is_some_and(|(_, text)| text.trim() == source.lookup_text.trim())
         })?;
         let tagged = row.and_then(|r| r.request_id.as_deref());
+        if source.anchor.id != source.delivery.id {
+            // The link identifies only the dispatched prompt. Never follow
+            // it to a later Steer or an equal turn found by scanning Pi.
+            if tagged.is_some() || row.map_or(source.delivery.status != "failed", |r| {
+                self.users.first().is_none_or(|first| first.offset != r.offset)
+            }) {
+                return Err(NOT_RETAINED.into());
+            }
+        }
         if (self.retained && row.is_none()) || tagged.is_some_and(|id| !self.steers.by_id.contains_key(id)) {
             return Err(NOT_RETAINED.into());
         }
@@ -670,7 +707,7 @@ impl TurnEvidence<'_> {
         if request.offset.is_none() && (source.task_only || tagged.is_none()) {
             let same_body =
                 self.steers.by_id.values().any(|(_, text)| text.trim() == request.old_text.trim());
-            if same_body || (source.task_only && !self.steers.anonymous.is_empty()) {
+            if same_body {
                 return Err(AMBIGUOUS.into());
             }
         }
@@ -701,20 +738,13 @@ impl TurnEvidence<'_> {
             self.started
         } else if edits_opening {
             opening.unwrap_or(self.started)
-        } else if row.is_none() && !self.steers.anonymous.is_empty() {
-            // Only a unique legacy submission with no competing identities
-            // may anchor invalidation. Its text cannot prove retention.
-            if self.steers.anonymous.len() != 1 || !self.steers.by_id.is_empty() {
-                return Err(AMBIGUOUS.into());
-            }
-            self.steers.anonymous[0]
         } else {
             // Submission order is not delivery order. Invalidate the whole
             // attempt and retain only receipts preceding the selected row.
             self.started
         };
         let from_output_offset = row.filter(|_| source.anchor.id == source.delivery.id).map(|r| r.offset);
-        let retained_steer_sequences = from_output_offset.map(|end| {
+        let retained_steer_sequences = from_output_offset.map_or_else(Vec::new, |end| {
             let before = self.users.partition_point(|row| row.offset < end);
             self.steers.sequences(&self.users[..before]).collect()
         });
@@ -777,7 +807,7 @@ impl EditPlan<'_> {
             images: self.request.images,
             literal_slash,
             writer_execution_id: self.forked.then_some(self.writer_id),
-            session_cut: branch.map(session_branch::PreparedBranch::into_node_cut),
+            session_cut: branch.map(|branch| branch.session_cut),
             from_execution_id: self.cut.from_execution_id,
             from_event_sequence: self.cut.from_event_sequence,
             from_output_offset: self.cut.from_output_offset,
@@ -785,7 +815,7 @@ impl EditPlan<'_> {
             old_instruction: self.request.old_text.into(),
             first_turn: self.cut.first_turn,
             selected_version: self.request.selected_version,
-            // This legacy field records turn intent, not physical placement.
+            // This field records turn intent, not physical placement.
             source_direct: self.intent == TurnIntent::Standalone,
         };
         commit(runtime, model.into_iter().chain([edit]).collect())?;

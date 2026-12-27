@@ -169,7 +169,7 @@ export function ComposerTools({ repository, runId, direct, allowHook, disabled, 
         })}
       </div>
     </div>}
-    {terminal && <ComposerActionButton visible={terminal.running && !showTerminal} type="button" transition={{ duration: 0.18, ease: "easeOut" }}
+    {terminal && <ComposerActionButton visible={terminal.running && !showTerminal} type="button" transition={{ duration: 0.25, ease: "easeOut" }}
       className={`prompt-box-icon-btn prompt-box-terminal-btn has-session${terminal.active ? " is-active" : ""}`}
       aria-label={terminalLabel} title={terminalLabel} aria-pressed={terminal.active}
       data-testid="composer-terminal-toggle" disabled={terminal.disabled}

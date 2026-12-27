@@ -1,67 +1,73 @@
 import { t } from "../i18n";
-import type { CapabilityReason, RunAction, RunCapabilities } from "../services/apiContract.generated";
+import type { RunAction } from "../services/apiContract.generated";
 import type { Snapshot } from "../types";
-import { currentDecision } from "../../engine/contracts/run-decision";
+import { currentDecision, validSequence, type RunView } from "../../engine/contracts/run-decision";
+import { RUN_ACTION_KEYS } from "../../engine/contracts/run-vocabulary.generated";
 
-export type CapabilityView = Partial<Pick<Snapshot, "runId" | "events" | "capabilities">>;
+export type CapabilityView = Partial<RunView> & Pick<Snapshot, "capabilities">;
 
-// An optimistic view can retain the same UI controls across a Run switch.
-// Only consume decisions belonging to this Run and at least its visible cursor.
 export function runCapabilities(view?: CapabilityView | null) {
-  return view && currentDecision(view, view.capabilities) ? view.capabilities : undefined;
+  return view && currentDecision(view) ? view.capabilities : undefined;
 }
 
-// Exhaustiveness here matters: a new wire action must be checked before it
-// can authorize a click. A partial projection may never grant legacy fallback.
-export const capabilityActions = {
-  approve: true, reject: true, pause: true, resume: true, retryPublication: true,
-  continuePlanner: true, editGraph: true, addManualNode: true, editPlanner: true,
-} satisfies Record<Exclude<keyof RunCapabilities, "runId" | "version" | "active" | "live" | "scheduling">, true>;
-
-// JSON from an older server has no capabilities key. Local revocation
-// explicitly sets it to undefined; structural sharing and object spread
-// retain the key, without minting a server decision or a synthetic version.
-export type PermissionSource = "legacy" | "current" | "revoked";
-export function permissionSource(view: CapabilityView): PermissionSource {
-  const permissions = runPermissions(view);
-  return !permissions ? "legacy" : permissions === revokedPermissions ? "revoked" : "current";
+export function permissionSource(view: CapabilityView) {
+  return runCapabilities(view) ? "current" : "revoked";
 }
 
-export function canDispatchFrom(source: PermissionSource, current: CapabilityView) {
-  const latest = permissionSource(current);
-  return source !== "revoked" && latest !== "revoked" && (source !== "current" || latest === "current");
+// A background acknowledgement can advance the durable Run while the
+// visible editor is held. Do not borrow that newer view to refresh a click.
+export function currentObservation(view: CapabilityView, durable?: CapabilityView) {
+  const current = runCapabilities(view);
+  return !!current && durable?.runId === current.runId && runCapabilities(durable)?.version === current.version;
+}
+
+// Capture scalars, not a pointer to the view (or its potentially huge log).
+// A visit is distinct even if it reopens exactly the same committed Run.
+export function captureDecision(view: CapabilityView, generation: number) {
+  const c = runCapabilities(view);
+  return c && { runId: c.runId, version: c.version, generation };
+}
+
+export type Decision = ReturnType<typeof captureDecision>;
+
+// Branch edits and addressed inputs can cross unrelated commits. Their
+// original branch/attempt is still checked under the backend Run lock.
+export function sameVisit(source: Decision, current: CapabilityView, generation: number) {
+  const c = runCapabilities(current);
+  return !!source && !!c && source.generation === generation && source.runId === c.runId &&
+    validSequence(source.version) && source.version <= c.version;
+}
+
+export function canDispatchFrom(source: Decision, current: CapabilityView, generation: number) {
+  return sameVisit(source, current, generation) && source?.version === current.eventCursor;
 }
 
 const revoked = { allowed: false, reason: "stale" } as const;
 export type ActionPermission = RunAction | typeof revoked;
-const revokedPermissions = Object.fromEntries(Object.keys(capabilityActions).map(key => [key, revoked])) as
-  Record<keyof typeof capabilityActions, typeof revoked>;
+const revokedPermissions = Object.fromEntries(RUN_ACTION_KEYS.map(key => [key, revoked])) as
+  Record<typeof RUN_ACTION_KEYS[number], typeof revoked>;
 
-// Only legacy views return undefined and may use local eligibility hints.
-// Display facts (live, active, scheduling) stay independent of this write gate.
 export function runPermissions(view: CapabilityView) {
-  if (!Object.hasOwn(view, "capabilities")) return;
   return runCapabilities(view) ?? revokedPermissions;
 }
 
-// Graph previews can reuse the current decision. A locally projected
-// lifecycle transition cannot inherit either the decision or legacy grants.
-export function optimisticProjection(previous: Snapshot, next: Snapshot, projected: boolean): Snapshot {
-  if (!next.runId && !next.capabilities) return next;
-  if (permissionSource(next) === "legacy" && !projected &&
-      (next.runId !== previous.runId || permissionSource(previous) === "legacy")) return next;
-  if (runCapabilities(next) && next.capabilities === runCapabilities(previous) &&
-    next.phase === previous.phase && next.paused === previous.paused && next.approved === previous.approved &&
-    next.planType === previous.planType && next.planningId === previous.planningId &&
-    next.planning === previous.planning && next.events === previous.events) return next;
+// Neither a graph-only overlay nor promotion to a durable id is an
+// observation. Even an unchanged cursor must not preserve old grants.
+export function optimisticProjection(_previous: Snapshot, next: Snapshot, _projected?: boolean) {
+  return revokeDecisions(next);
+}
+
+export function revokeDecisions(next: Snapshot): Snapshot {
   const nodes = Object.values(next.nodes).some(node => node.canResume)
     ? Object.fromEntries(Object.entries(next.nodes).map(([id, node]) =>
       [id, node.canResume ? { ...node, canResume: false } : node]))
     : next.nodes;
-  return { ...next, nodes, capabilities: undefined, activityFacts: undefined, approvalSequence: undefined,
-    canResume: false, canContinuePlanner: false, reviewState: undefined, turnOutcome: undefined };
+  return { ...next, nodes, eventCursor: undefined, capabilities: undefined, activityFacts: undefined, approvalSequence: undefined,
+    canResume: false, canContinuePlanner: false, turnOutcome: undefined };
 }
 
+const staleReason = () => t("操作资格已过期，请刷新后重试。");
+type DenialReason = NonNullable<RunAction["reason"]>;
 const explanations = {
   no_run: () => t("请先打开对话。"),
   not_draft: () => t("当前计划没有可用的草稿。"),
@@ -76,16 +82,9 @@ const explanations = {
   wrong_mode: () => t("当前对话模式不支持此操作。"),
   pending_edit: () => t("请先处理尚未完成的消息编辑。"),
   stopped: () => t("执行已停止。"),
-} satisfies Record<CapabilityReason, () => string>;
+} satisfies Record<DenialReason, () => string>;
 
 export function capabilityReason(action?: ActionPermission) {
-  if (action?.reason === "stale") return t("操作资格已过期，请刷新后重试。");
+  if (action?.reason === "stale") return staleReason();
   return action && !action.allowed && action.reason ? explanations[action.reason]() : undefined;
-}
-
-export function validRunAction(value: unknown): value is RunAction {
-  if (!value || typeof value !== "object" || !("allowed" in value)) return false;
-  const reason = "reason" in value ? value.reason : undefined;
-  return value.allowed === true ? reason === undefined :
-    value.allowed === false && typeof reason === "string" && Object.hasOwn(explanations, reason);
 }

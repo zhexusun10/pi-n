@@ -6,8 +6,7 @@ import en from "./ambientHook.en.txt?raw";
 
 export interface HookDestination {
   definitionPath: string;
-  statusPath: string;
-  checkCommand?: string;
+  checkCommand: string;
   scriptsDirectory: string;
   localData: string;
   dataRoot: string;
@@ -21,12 +20,12 @@ export interface HookDestination {
 export interface HookRun {
   runId: string;
   name: string;
-  /** Milliseconds since the epoch. Absent for writers and older sidecars. */
+  /** Milliseconds since the epoch. Absent for author-only conversations. */
   lastWakeAt?: number;
 }
 
 export interface HookActivity {
-  at: number | null;
+  at: number;
   status: "accepted" | "unknown" | "ignored" | "completed" | "submitted" | "failed";
   event: string | null;
   runId: string | null;
@@ -43,10 +42,9 @@ export interface HookListenerRuntime {
 }
 
 export interface HookArtifacts {
-  // Older sidecars only return files. Never infer activation from those paths.
-  id?: string;
+  id: string;
   name?: string | null;
-  status?: "inactive" | "pending" | "active" | "degraded" | "invalid" | "paused" | "finished";
+  status: "inactive" | "pending" | "active" | "invalid" | "paused" | "finished";
   error?: string | null;
   activity?: HookActivity[];
   listenerRuntime?: HookListenerRuntime[];
@@ -58,20 +56,18 @@ export interface HookArtifacts {
 
 export interface ProjectHook extends Pick<HookArtifacts, "name" | "error" | "listenerRuntime" | "activity"> {
   id: string;
-  status: Exclude<HookArtifacts["status"], "inactive" | undefined>;
+  status: Exclude<HookArtifacts["status"], "inactive">;
   authorRunId: string | null;
 }
 
 type HookDescription = { description: string; target?: string; continueCurrent?: boolean; separateWriter?: boolean };
 
 export function ambientHookPrompt(destination: HookDestination, form: HookDescription, language = locale) {
+  if (!destination.checkCommand) throw new Error("Unsupported Hook draft: missing check command");
   const chinese = language === "zh-CN";
   const fields: Record<string, string> = {
     DEFINITION: destination.definitionPath,
-    STATUS: destination.statusPath,
-    CHECK: destination.checkCommand
-      ? `${translate(language, "写完后运行以下命令检查配置，按错误提示修正并重查：")}\n${destination.checkCommand}`
-      : `${chinese ? "用 read 查看状态，未出现稍等再查，invalid 按 error 修正：" : "Read the status, retry if absent and fix any reported error: "}${destination.statusPath}`,
+    CHECK: `${translate(language, "写完后运行以下命令检查配置，按错误提示修正并重查：")}\n${destination.checkCommand}`,
     REFERENCE: destination.referenceDirectory,
     SCRIPTS: destination.scriptsDirectory,
     LOCAL: destination.localData,
@@ -80,7 +76,7 @@ export function ambientHookPrompt(destination: HookDestination, form: HookDescri
   // Use the backend's binding, never a later sidebar selection. One pass keeps
   // native paths and user text literal even when they look like placeholders.
   const body = (chinese ? zh : en).replace(/\r\n/g, "\n").trimEnd()
-    .replace(/@@(DEFINITION|STATUS|CHECK|REFERENCE|SCRIPTS|LOCAL|CURRENT)@@/g, (_, key: string) => fields[key]);
+    .replace(/@@(DEFINITION|CHECK|REFERENCE|SCRIPTS|LOCAL|CURRENT)@@/g, (_, key: string) => fields[key]);
   const colon = chinese ? "：" : ": ";
   const target = form.target ? `\n${translate(language, "目标对话")}${colon}${form.target}` : "";
   return HOOK_MESSAGE_PREFIX + form.description + target + HOOK_GUIDE_SEPARATOR + body;

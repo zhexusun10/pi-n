@@ -176,7 +176,7 @@ test("Code Mode copies the returned text without job notices or fallback source 
         async writeText(text) { window.copiedScript = text; },
       } });
     });
-    const prefix = "completed\n\nScript completed\nWall time 0.6 seconds\nOutput:\n\n";
+    const prefix = "Script completed\nWall time 0.6 seconds\nOutput:\n\n";
     const body = "  🟢\nOutput:\nFull output: literal\n";
     const result = prefix + body + "\n\nFull output: job.log";
     await openLiveTool(page, [{

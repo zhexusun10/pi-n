@@ -545,7 +545,7 @@ test("a DAG write-back routes only its shared readers through the Merger, includ
   state.events[1].consumers = [];
   assert.deepEqual(incoming(), ["a->b", "a->c", "a->later", "d->c"], "settlement leaves all dependencies intact");
   delete state.events[1].consumers;
-  assert.ok(incoming().includes("a->b"), "old DAG events still preserve private dependencies");
+  assert.deepEqual(incoming(), ["a->b", "a->c", "a->later", "d->c"], "absent evidence must not infer readers");
 });
 
 test("a single DAG write-back can serve readers at different topology depths", () => {
@@ -598,9 +598,9 @@ test("a revised dependency invalidates only the handoff reader that would create
   assert.ok(edges.some(edge => edge.source === "b" && edge.target === "d"));
 });
 
-test("a legacy batch handoff merger replaces delivered producers' downstream connections", () => {
+test("a recorded handoff merger replaces delivered producers' downstream connections", () => {
   const state = publicationMergerState();
-  state.batchHandoff = { recoveryExecutionIds: [] };
+  state.batchHandoff = { recoveryExecutionIds: [], consumers: ["b"] };
   state.phase = 'merging';
   state.nodes.b.status = 'waiting';
   state.nodes.b.head = null;
@@ -685,7 +685,7 @@ test('historical batch merger stays attached to its producers after publication 
   state.nodes.b.status = 'waiting';
   state.executions = [{ ...state.mergers![0], id: 'old-producer', node: 'a', after: 'ha' }];
   state.events = [
-    { sequence: 1, timestamp: 1, type: 'batch_handoff_requested' },
+    { sequence: 1, timestamp: 1, type: 'batch_handoff_requested', consumers: ['b'] },
     { sequence: 2, timestamp: 2, type: 'publication_started', heads: ['ha'] },
     { sequence: 3, timestamp: 3, type: 'merger_started', execution: { id: 'publish-merger', node: 'merger' } },
     { sequence: 4, timestamp: 4, type: 'merger_finished', execution_id: 'publish-merger' },
@@ -720,7 +720,7 @@ test('batch publication coalesces shared destinations and chains into node Merge
   for (const id of ['external', 'join', 'tail']) {
     state.nodes[id] = { status: 'waiting', revision: 1, head: null, instruction: '', error: null };
   }
-  state.batchHandoff = { recoveryExecutionIds: [] };
+  state.batchHandoff = { recoveryExecutionIds: [], consumers: ["join"] };
   state.publication = { repository: '/source', heads: ['ha', 'hb'], status: 'merging', head: null, error: null, startedAt: 1, completedAt: null };
   state.mergers!.push({ ...state.mergers![0], id: 'join-merger', node: 'merge:join', status: 'running' });
   const originalGraph = structuredClone(state.graph);
@@ -907,7 +907,7 @@ test("a flow only detours around a Merger row when the card blocks its path", ()
   state.graph.nodes.push(...["c", "d", "e", "f"].map(id => ({ id, task: id })));
   state.graph.edges.push({ from: "c", to: "d", feedback: false }, { from: "e", to: "f", feedback: false });
   state.plan!.executionBatches = [["a", "c", "e"], ["b", "d", "f"]];
-  state.batchHandoff = { recoveryExecutionIds: [] };
+  state.batchHandoff = { recoveryExecutionIds: [], consumers: ["b","f"] };
   state.publication = { repository: "/source", heads: ["ha", "he"], status: "merging", head: null, error: null, startedAt: 1, completedAt: null };
   const middleLink = () => projectGraph(state, "").edges.find(edge => edge.source === "c" && edge.target === "d")!;
   assert.equal(middleLink().data?.routeX, undefined, "the publication is in the left flow");
@@ -924,7 +924,7 @@ test('batch Merger centers on its producers rather than a wider unrelated layer'
   const state = publicationMergerState();
   state.graph.nodes.push(...['c', 'd', 'e'].map(name => ({ id: name, task: name })));
   state.plan!.executionBatches = [['a', 'b'], ['c', 'd', 'e']];
-  state.batchHandoff = { recoveryExecutionIds: [] };
+  state.batchHandoff = { recoveryExecutionIds: [], consumers: [] };
   state.publication = { repository: '/source', heads: ['ha'], status: 'merging', head: null, error: null, startedAt: 1, completedAt: null };
   const projected = projectGraph(state, '');
   const card = projected.nodes.find(node => node.id === 'merger:publication')!;

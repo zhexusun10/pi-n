@@ -1,11 +1,11 @@
-import { randomBytes } from 'node:crypto';
+import { randomInt } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import { stripVTControlCharacters } from 'node:util';
 import type { AgentToolResult } from './pi-compat.ts';
 import type { Handoff } from './steer-tools.ts';
 import { JobLog, jobLogPath } from './job-log.ts';
 import { ToolLifecycle, type LaunchPolicy } from './tool-lifecycle.ts';
-import { truncatedMarker as marker, type JobProgress, type ScriptJob, type ScriptResult } from './job-events.ts';
+import { abortText, operationAborted, type JobProgress, type ScriptJob, type ScriptResult } from './job-events.ts';
 import { bashFailure, decide, executionFacts, type ExecutionFacts, type ToolDecision } from './tool-outcome.ts';
 import { ResultCharge, type ToolUsageSink } from './tool-usage.ts';
 
@@ -15,11 +15,9 @@ type Launched = (id: string, call: Launch & { progress: JobProgress }, started: 
 type Output = {
   text: string;
   scriptOutputStart?: number;
-  /** Native body without presentation-only file links, before review. */
-  reviewText?: string;
   truncated?: boolean;
-  output?: string;
-  label?: string;
+  /** Add the final log location only after rechecking ownership. */
+  withLocation?(location: string): string;
 };
 export type CompletedOutput = {
   text: string;
@@ -39,11 +37,13 @@ interface ForegroundCall<T> extends Launch {
   signal?: AbortSignal;
   policy?: LaunchPolicy;
   capture?: JobLog;
-  execute(signal: AbortSignal, log?: Awaited<ReturnType<JobLog['open']>>): Promise<T>;
+  execute(signal: AbortSignal, closeWindow: () => void): Promise<T>;
   drain?(): Promise<void>;
   receipt(id: string, started: number, path?: string): T;
   result(value: T, execution: ExecutionFacts): Output;
   failure?(message: string): Output;
+  /** Output produced before cancellation, without the executor's status or log footer. */
+  partial?(): string | undefined;
 }
 
 interface Running {
@@ -55,51 +55,39 @@ interface Running {
   stop(source: 'job' | 'shutdown'): Promise<boolean>;
 }
 
-// Leave room within the 20 KiB notification limit for the envelope.
-const notificationBytes = 20000;
-const entities: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;' };
-const escapeXml = (text: string) => text.replace(/[&<>]/g, char => entities[char]);
-function notificationTail(clean: string, header = '', clipped = false) {
-  const prefix = escapeXml(header);
-  const budget = notificationBytes - Buffer.byteLength(prefix);
-  if (budget < 0) {
-    const text = '[Job details truncated]';
-    return { escaped: text, text, truncated: true };
-  }
-  // Escape only a tail large enough to fill the remaining budget. Never
-  // truncate a status or log path to make room for command output.
-  const end = clean.slice(-budget - 1);
-  const escaped = escapeXml(end);
-  let excess = Buffer.byteLength(escaped) - budget;
-  if (excess <= 0) return {
-    escaped: prefix + (clipped ? marker : '') + escaped,
-    text: header + (clipped ? marker : '') + clean,
-    truncated: clipped,
-  };
-  let offset = 0, rawOffset = 0;
-  for (const char of end) {
-    const encoded = entities[char] ?? char;
-    offset += encoded.length;
-    rawOffset += char.length;
-    excess -= Buffer.byteLength(encoded);
-    if (excess <= 0) break;
-  }
-  return { escaped: prefix + marker + escaped.slice(offset), text: header + marker + end.slice(rawOffset), truncated: true };
-}
-
 // One wait, one execution, and one terminal decision for explicit launches,
 // ordinary foreground calls and calls promoted by a steer.
 export class ForegroundJobs {
   private readonly jobs = new Map<string, Running>();
+  private readonly issued = new Set<string>();
   private readonly launched: Launched;
   private readonly completed: Completed;
   private closed = false;
   private readonly appendUsage?: ToolUsageSink;
+  private readonly draw: (min: number, limit: number) => number;
 
-  constructor(launched: Launched, completed: Completed, appendUsage?: ToolUsageSink) {
+  constructor(launched: Launched, completed: Completed, appendUsage?: ToolUsageSink, draw: ForegroundJobs['draw'] = randomInt) {
+    this.draw = draw;
     this.appendUsage = appendUsage;
     this.launched = launched;
     this.completed = completed;
+  }
+
+  // Both tools share /bg, even without the Bash plugin. An issued handle
+  // must never identify a different job after a stop, reload or branch switch.
+  remember(id: string) {
+    if (/^[1-9]\d{5}$/.test(id)) this.issued.add(id);
+  }
+
+  private nextId() {
+    const first = this.draw(100000, 1000000);
+    let candidate = first;
+    do {
+      const id = String(candidate);
+      if (!this.issued.has(id) && !this.jobs.has(id)) return id;
+      candidate = candidate === 999999 ? 100000 : candidate + 1;
+    } while (candidate !== first);
+    throw new Error('No background job IDs available in this session');
   }
 
   steer(pending?: WeakSet<Handoff['binding']>) {
@@ -137,12 +125,13 @@ export class ForegroundJobs {
     const kind = call.script ? 'codemode' : 'bash';
     const charge = new ResultCharge(kind, this.appendUsage);
     const progress: JobProgress = { charge };
-    const aborted = () => new Error(call.script ? 'Script aborted' : 'Command aborted');
+    let executing = false;
+    const aborted = () => new Error(executing ? abortText(kind, false, progress.partialOutput) : operationAborted);
     if (this.closed || call.signal?.aborted) throw aborted();
 
-    const id = randomBytes(8).toString('hex');
+    const id = this.nextId();
     const started = performance.now();
-    const publicPath = jobLogPath(kind, id);
+    const publicPath = jobLogPath(kind);
     const logs = call.capture ?? new JobLog(kind);
     const controller = new AbortController();
     const response = Promise.withResolvers<T>();
@@ -157,7 +146,8 @@ export class ForegroundJobs {
       controller.abort(source === 'caller' ? call.signal?.reason : undefined);
       if (explicit && launching) {
         charge.transfer();
-        response.reject(aborted());
+        // An executing adapter can still flush its partial output on abort.
+        if (!executing || !call.partial) response.reject(aborted());
       }
       return true;
     };
@@ -165,7 +155,7 @@ export class ForegroundJobs {
     const job: Running = {
       command: call.command, life, progress, binding: call.handoff?.binding,
       detach: (reason, queued) => {
-        if (reason === 'steer' && inSteerWindow) {
+        if (reason === 'steer' && (!executing || inSteerWindow)) {
           // Only unscoped requests have no queue entry to recheck at 500 ms.
           if (!queued) unscopedSteer = true;
           return;
@@ -177,6 +167,7 @@ export class ForegroundJobs {
         progress.outputPath = () => logs.currentPath();
         const receipt = call.receipt(id, started, progress.outputPath?.());
         charge.transfer();
+        this.remember(id);
         this.launched(id, { ...call, progress }, started);
         response.resolve(receipt);
       },
@@ -195,10 +186,6 @@ export class ForegroundJobs {
       let committed: ToolDecision | undefined;
       try {
         if (controller.signal.aborted) throw aborted();
-        // Scripts have no live stream. Reserve their log only if the wait
-        // actually transfers, not for an inline result in the launch window.
-        const stream = explicit && !call.script ? await logs.open(publicPath) : undefined;
-        if (controller.signal.aborted) throw aborted();
         // A steer can arrive before execution or during it. Share the explicit
         // launch window, measured once from startup, not from each message.
         if (explicit || inSteerWindow) {
@@ -209,7 +196,10 @@ export class ForegroundJobs {
         }
         let value: T | undefined;
         try {
-          value = await call.execute(controller.signal, stream);
+          executing = true;
+          const execution = call.execute(controller.signal, () => clearTimeout(timer));
+          if (unscopedSteer && !inSteerWindow) job.detach('steer');
+          value = await execution;
         } catch (error) { failed = { error }; }
         const route = life.settle();
         // Only inline return transfers Pi's spill to the caller. An aborted
@@ -220,7 +210,27 @@ export class ForegroundJobs {
         charge.observe(value?.usage);
         await call.drain?.();
         charge.observe(value?.usage);
-        if (route !== 'deliver') {
+        if (route === 'discard') {
+          // Only an interrupted execution can supply partial output. A stop
+          // during cleanup or review must not resurrect the discarded result.
+          const partial = call.partial?.();
+          if (partial && finalize) {
+            const raw = { content: [{ type: 'text' as const, text: partial }], isError: true,
+              details: call.script ? { calls: [] } : {}, usage: value?.usage };
+            const { result, decision } = await finalize(raw, controller.signal, { status: 'failed', exitCode: null });
+            charge.observe(result.usage);
+            if (decision.processing !== 'failed') {
+              const reviewed = resultText(result);
+              progress.partialOutput = reviewed;
+              // Private captures leave an empty public receipt. Only publish
+              // the reviewed text there, never the underlying raw stream.
+              if (reviewed && (call.script || !call.handoff?.liveBashOutput)) {
+                await logs.publish({ text: reviewed, changed: true });
+              }
+            }
+          } else if (partial) progress.partialOutput = partial;
+          inline = value;
+        } else if (route === 'inline') {
           inline = value;
         } else if (life.beginReview()) {
           const message = failed && (failed.error instanceof Error ? failed.error.message : String(failed.error));
@@ -233,8 +243,8 @@ export class ForegroundJobs {
           // Snapshot the native presentation before filters can mutate it.
           // Never restore original bytes after a replacement or rejection.
           const bash = !call.script && (value ? call.result(value, execution) : call.failure!(message!));
-          const preview = bash && bash.reviewText !== undefined
-            ? [{ type: 'text' as const, text: bash.reviewText }] : scriptPreview;
+          const preview = bash && bash.truncated
+            ? [{ type: 'text' as const, text: bash.text }] : scriptPreview;
           const review = preview ? { ...raw, content: preview } : raw;
           const original = resultText(review);
           const { result, decision } = finalize ? await finalize(review, controller.signal, execution) : {
@@ -251,8 +261,8 @@ export class ForegroundJobs {
             display.scriptOutputStart = (result.details as { piNOutputStart?: number })?.piNOutputStart;
           }
 
-          const log = await logs.publish({ text, changed, failed: !!failed });
-          deliver = await this.prepareDelivery(id, controller.signal, logs, !!call.script, decision, display, log);
+          await logs.publish({ text, changed });
+          deliver = () => this.deliver(id, logs, !!call.script, decision, display);
         }
       } catch (error) {
         failed = { error };
@@ -261,7 +271,7 @@ export class ForegroundJobs {
           const result = { content: [], details: {}, isError: true };
           // Presentation and log failures cannot overturn a committed review.
           const decision = committed ?? decide(progress.execution ?? executionFacts(kind, result, true), { result, failed: true });
-          deliver = await this.prepareDelivery(id, controller.signal, logs, !!call.script, decision,
+          deliver = () => this.deliver(id, logs, !!call.script, decision,
             { text: 'Could not capture background tool output.' });
         }
       } finally {
@@ -273,8 +283,9 @@ export class ForegroundJobs {
         charge.commit();
         if (terminal === 'deliver') deliver?.();
         else if (terminal === 'inline' || terminal === 'aborted') {
-          if (failed) response.reject(failed.error);
-          else if (terminal === 'aborted' && inline && !inline.isError) {
+          if (terminal === 'aborted' && explicit) response.reject(aborted());
+          else if (failed) response.reject(failed.error);
+          else if (terminal === 'aborted' && inline && (!inline.isError || call.script)) {
             // An executor can ignore cancellation and return success. Retain
             // charges for the caller without resurrecting its output.
             response.resolve({ ...inline, isError: true, structuredContent: undefined,
@@ -291,57 +302,19 @@ export class ForegroundJobs {
     return response.promise;
   }
 
-  private async prepareDelivery(id: string, signal: AbortSignal, logs: JobLog, script: boolean, decision: ToolDecision,
-    { text, truncated = false, output = text, label, scriptOutputStart = 0 }: Output, primary?: string) {
-    const { verdict: status, execution: { exitCode } } = decision;
-    // Output stays data inside the same envelope used for explicit jobs.
-    // Keep the tail (including failure status and any full-output path).
-    const code = exitCode === null ? '' : ` exit_code="${exitCode}"`;
+  // The producer owns the preview. Delivery only adds the verified log
+  // location and the job envelope, never a second output limit.
+  private deliver(id: string, logs: JobLog, script: boolean, decision: ToolDecision,
+    { text, truncated = false, withLocation, scriptOutputStart = 0 }: Output) {
+    const fullOutputPath = logs.publishedPath();
     const clean = (value: string) => stripVTControlCharacters(value).replace(/[\x00-\x08\x0b-\x1f]/g, '');
-    const body = clean(label ? output : text);
-    const detail = label ? clean(label) + '\n\n' : '';
-    const oversized = (header: string) => detail.length > notificationBytes ||
-      Buffer.byteLength(escapeXml(header + detail)) > notificationBytes;
-    // Save a complete copy before clipping an oversized notification. The
-    // final log identity is deliberately resolved after all asynchronous I/O.
-    if (!primary && !truncated && (oversized('') || notificationTail(body, detail).truncated)) {
-      await logs.saveOverflow(output);
-    }
-    if (signal.aborted) return;
-    return () => {
-      const fullOutputPath = logs.publishedPath();
-      const log = primary && fullOutputPath;
-      let header = log && !script ? `Full output: ${log}\n` : '';
-      let display = body;
-      if (detail) {
-        // Preserve the status and path even for an oversized exception.
-        if (oversized(header)) {
-          header += status + '\n\n';
-          display = detail + display;
-        } else header += detail;
-      }
-      const bodyEnd = display.length;
-      if (!log || script) {
-        display += fullOutputPath ? `\n\nFull output: ${fullOutputPath}` : '\n\nCould not save the full output.';
-      }
-      const tail = notificationTail(display, header, !script && !!log && truncated);
-      const prefix = script && (log || tail.truncated) ? `${status}\n\n` : '';
-      // XML escaping can clip the model notification even when the entire
-      // foreground preview still fits in the UI.
-      const preview = !script && !label && !truncated && Buffer.byteLength(display) <= notificationBytes - Buffer.byteLength(header)
-        ? display + (log ? `\n\nFull output: ${log}` : '') : prefix + tail.text;
-      // The notification may keep only a suffix of the reviewed output.
-      // Project its original boundaries into the preview, excluding our notices.
-      let scriptOutput: CompletedOutput['scriptOutput'];
-      if (script) {
-        const shift = preview.length - display.length;
-        const start = Math.max(prefix.length + (tail.truncated ? marker.length : 0), shift + scriptOutputStart);
-        scriptOutput = [start, Math.max(start, shift + bodyEnd)];
-      }
-      this.completed(id, `<background-result id="${id}" status="${status}"${code}>\n${prefix}${tail.escaped}\n</background-result>`, {
-        text: preview, fullOutputPath, scriptOutput,
-        decision, truncated: truncated || tail.truncated,
-      });
-    };
+    const location = fullOutputPath ? `Full output: ${fullOutputPath}` : 'Could not save the full output.';
+    let display = clean(withLocation ? withLocation(location) : text);
+    const bodyEnd = display.length;
+    if (truncated && !withLocation) display += '\n\n' + location;
+    this.completed(id, `<background-result id="${id}">\n${display}\n</background-result>`, {
+      text: display, fullOutputPath, decision, truncated,
+      scriptOutput: script ? [scriptOutputStart, bodyEnd] : undefined,
+    });
   }
 }

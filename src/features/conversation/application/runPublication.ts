@@ -1,7 +1,7 @@
 import { t } from "../../../i18n";
 import { CompletedWithoutResultError, hasUnknownOutcome } from "../../../services/apiErrors";
 import type { RunSnapshotStore } from "../../../services/runSnapshotStore";
-import { decisionVersion } from "../../../services/snapshotOrdering";
+import { projectionReadStart } from "../../../services/observationOrder";
 import { snapshotBelongsToWorkspace } from "../../../services/workspaceConversations";
 import type { Config, Snapshot } from "../../../types";
 import type { ConversationIndex } from "../conversationIndex";
@@ -44,7 +44,8 @@ interface ReceiptOptions {
  * the store and UI effects belong to the visible generation of the target. */
 export function createRunPublication(
   { snapshots, repository, recordRunToWorkspace }: {
-    snapshots: Pick<RunSnapshotStore, "commit" | "getView" | "isDeleted" | "selectLatest">;
+    snapshots: Pick<RunSnapshotStore, "capture" | "commit" | "getView" | "isDeleted" | "selectLatest"> &
+      { readonly connection?: AbortSignal };
     repository: string;
     recordRunToWorkspace: (runId: string, repository: string) => void;
   },
@@ -52,6 +53,10 @@ export function createRunPublication(
   hasPreview: () => boolean,
   runNavigation: { readonly pendingId: string | null },
 ) {
+  // A render-bound publisher also fences callers which have no separate
+  // dispatch timestamp (e.g. queued settings saves). Never date a response
+  // when it arrives: an equal-cursor poll may already have won.
+  const captured = snapshots.capture();
   const foreground = { snapshots, foregroundGeneration, runNavigation };
   const belongs = (snapshot: Snapshot) => snapshotBelongsToWorkspace(snapshot, repository);
 
@@ -64,23 +69,32 @@ export function createRunPublication(
     const target = { runId, generation: owner.generation };
     const select = ownsForegroundRun(foreground, owner) && belongs(snapshot);
     const holdDraft = (options.mode === "composer" || options.mode === "metadata") && hasPreview();
-    const version = decisionVersion(snapshot);
-    const fresh = (candidate: Snapshot) => belongs(candidate) && decisionVersion(candidate) >= version;
+    // A recovered creation has a separately validated read of the new Run.
+    // A plain write response still belongs to the original dispatch.
+    const readStart = create ? projectionReadStart(snapshot) : undefined;
+    const since = readStart ?? options.since ?? captured;
+    const connection = snapshots.connection;
     const published = snapshots.commit(snapshot, {
-      view: select ? "select" : "background", holdDraft, since: options.since,
+      view: select ? "select" : "background", holdDraft, since,
     });
-    // Creation can discover a newer background projection before its HTTP
-    // response. Select that projection without replacing its poll cursor.
-    const selected = select && (published || !!snapshots.selectLatest(runId, fresh, holdDraft));
-    if ((published || create) && options.mode !== "metadata" && !snapshots.isDeleted(runId) && snapshot.config?.repository) {
+    const selected = select && (published || (ownsForegroundRun(foreground, owner) &&
+      !!snapshots.selectLatest(snapshot, belongs, since, true)));
+    if ((published || (create && selected)) && options.mode !== "metadata" && !snapshots.isDeleted(runId) && snapshot.config?.repository) {
       recordRunToWorkspace(runId, snapshot.config.repository);
+    }
+    // If even the receipt read was superseded, retain the confirmed ID
+    // for a named refresh, never the stale projection or a second write.
+    if (readStart !== undefined && !published && !selected && !snapshots.isDeleted(runId) && belongs(snapshot)) {
+      return { status: "accepted", published: false, missingProjection: { runId }, current: () => undefined };
     }
     return {
       status: "accepted", published,
       current() {
-        if (!selected || !ownsForegroundRun(foreground, target)) return;
+        if (!selected || connection?.aborted || !ownsForegroundRun(foreground, target)) return;
         const view = snapshots.getView();
-        if (fresh(view)) return view;
+        // Only callers explicitly preserving a preview may consult that
+        // display-only view. It carries no decision for a follow-up command.
+        if ((view.eventCursor !== undefined || holdDraft) && belongs(view)) return view;
       },
     };
   };

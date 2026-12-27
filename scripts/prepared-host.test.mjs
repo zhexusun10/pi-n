@@ -11,11 +11,12 @@ import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { root } from './pi-baseline.mjs';
+import { HOST_BINDING } from '../engine/contracts/execution.generated.ts';
 
 const delay = ms => new Promise(completed => setTimeout(completed, ms));
-function host(role, cwd, env, nodeArgs = []) {
-  const child = spawn(process.execPath, [...nodeArgs, join(root, 'engine/entrypoint.mjs'), '--pi-n-prewarm', role], {
-    cwd, env, stdio: ['pipe', 'pipe', 'pipe'],
+function host(role, cwd, env, nodeArgs = [], installation = root) {
+  const child = spawn(process.execPath, [...nodeArgs, join(installation, 'engine/entrypoint.mjs'), '--pi-n-prewarm', role], {
+    cwd, env: { PI_N_EXECUTION_CONTRACT: HOST_BINDING, ...env }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   const events = [];
   let diagnostics = '';
@@ -53,6 +54,16 @@ function host(role, cwd, env, nodeArgs = []) {
   };
   return { child, events, request, wait, stop, get diagnostics() { return diagnostics; } };
 }
+
+for (const binding of [undefined, 'wrong']) test(`execution binding mismatch stops a spare before preparation or session creation (${binding})`, async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'pi-n-contract-'));
+  const value = host('node', cwd, { ...process.env, PI_N_MODE: 'node', PI_OFFLINE: '1',
+    PI_CODING_AGENT_DIR: join(cwd, 'agent'), PI_N_EXECUTION_CONTRACT: binding });
+  t.after(async () => { await value.stop(); await rm(cwd, { recursive: true, force: true }); });
+  await assert.rejects(value.request({ type: 'pi_n_prepare', role: 'node' }), /Unsupported Piⁿ execution contract/);
+  assert.deepEqual(value.events, []);
+  await assert.rejects(readFile(join(cwd, 'agent', 'sessions')), { code: 'ENOENT' });
+});
 
 // Cold verification and compile-cache seeding can take longer on hosted Windows.
 const cachePrimingTimeout = process.platform === 'win32' ? 90_000 : 30_000;
@@ -96,6 +107,137 @@ test('runtime cache priming creates no session and a new private temp can consum
     for (const [path, mode] of entries.reverse()) await chmod(path, mode);
     await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
   }
+});
+
+test('relocated extension manifest: cold and prepared /probe use only the pinned package and live opt-in', { timeout: 180000 }, async t => {
+  const { stageDesktopEngine, stageLeanPiRuntime } = await import('./desktop-stage.mjs');
+  const base = await mkdtemp(join(tmpdir(), 'pi-n-probe-'));
+  t.after(() => rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  const installation = join(base, '离线 # %');
+  const cwd = join(base, 'project');
+  const agent = join(base, 'agent');
+  const log = join(base, 'effects');
+  const json = async path => JSON.parse(await readFile(path, 'utf8'));
+  const save = (path, value) => writeFile(path, JSON.stringify(value));
+  for (const path of [cwd, agent, join(base, 'global')]) await mkdir(path);
+  const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: base, USERPROFILE: base,
+    TMPDIR: base, TMP: base, TEMP: base, PI_N_DATA_DIR: join(base, 'data'), PI_N_NATIVE_RUNTIME_PARENT: base,
+    PI_CODING_AGENT_DIR: agent, PI_N_GLOBAL_PI_AGENT_DIR: join(base, 'global'), PI_N_ISOLATED_PI_MODELS: '1',
+    PI_N_ISOLATED_PI_SEARCH: '1', PI_N_MODE: 'node', PI_OFFLINE: '1', PI_N_BASELINE_CONTEXT: randomUUID() };
+  await save(join(agent, 'models.json'), { providers: { fixture: {
+    baseUrl: 'http://127.0.0.1:1/v1', api: 'openai-completions', apiKey: 'fixture', models: [{ id: 'offline' }],
+  } } });
+  stageLeanPiRuntime({ destinationPiDir: join(installation, 'pi'), target: process });
+  stageDesktopEngine(root, installation);
+  const file = join(installation, 'engine/contracts/bundled-extensions.json');
+  const manifest = await json(file);
+  const name = 'pi-n-fixture-probe', id = 'npm:' + name, entry = 'lib/command.ts';
+  assert.ok(!Object.values(manifest.extensions).some(item => item.commands.includes('probe')));
+  manifest.extensions.probe = { id, name, entry, defaultEnabled: false, roles: ['direct'], commands: ['probe'] };
+  await save(file, manifest);
+  const pkg = join(installation, 'node_modules', name);
+  await mkdir(join(pkg, 'lib'), { recursive: true });
+  const release = async version => {
+    await save(join(pkg, 'package.json'), { name, version });
+    const project = await json(join(installation, 'package.json'));
+    const lock = await json(join(installation, 'package-lock.json'));
+    project.dependencies[name] = lock.packages[''].dependencies[name] = version;
+    lock.packages['node_modules/' + name] = { version };
+    await save(join(installation, 'package.json'), project);
+    await save(join(installation, 'package-lock.json'), lock);
+  };
+  await release('1.0.0');
+  await writeFile(log, '');
+  await writeFile(join(pkg, entry), `
+    import { appendFileSync } from 'node:fs';
+    const emit = value => appendFileSync(${JSON.stringify(log)}, value);
+    emit('I');
+    export default pi => {
+      emit('R');
+      pi.registerCommand('probe', { handler: async () => emit('C') });
+    };
+  `);
+  const effects = () => readFile(log, 'utf8');
+  const run = (args, options = {}) => execFileSync(process.execPath, args,
+    { env, cwd, encoding: 'utf8', timeout: 60000, ...options }).trim();
+  const prepare = join(installation, 'scripts/prepare-native-runtime.mjs');
+  const runtime = run([prepare]);
+  const key = (...args) => run([prepare, '--cache-key', ...args]);
+  const first = key();
+  assert.equal(key(runtime), first);
+  assert.equal(run([join(runtime, 'engine/entrypoint.mjs'), '--version']), '1.12.0');
+  const catalog = (enabled, dir = installation) => {
+    const body = enabled === undefined ? { operation: 'catalog' } : { operation: 'set_enabled', id, enabled };
+    const { result } = JSON.parse(run([join(dir, 'engine/extensions-host.ts')], { input: JSON.stringify({ version: 1, ...body }) }));
+    const rows = result.extensions.filter(item => item.id === id);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].path, join(dir, 'node_modules', name, entry));
+    return rows[0].enabled;
+  };
+  const advertised = () => JSON.parse(run(['--input-type=module', '-e', `
+    import { verifyRuntimeBaseline } from './scripts/pi-baseline.mjs';
+    verifyRuntimeBaseline();
+    const { discover } = await import('./engine/acp/catalog.mjs');
+    console.log(JSON.stringify((await discover(${JSON.stringify(cwd)}, false)).commands));
+  `], { cwd: installation })).filter(item => item.name === 'probe').length;
+  const cold = (dir = runtime, role = 'node') => {
+    const output = run([join(dir, 'engine/extension-command-worker.ts')], {
+      env: { ...env, PI_N_MODE: role, PI_N_COMMAND_PROJECT: '1' },
+      input: '{"type":"prompt","id":"probe","message":"/probe"}\n',
+    });
+    return JSON.parse(output.split('\n').find(line => line.includes('"id":"probe"')));
+  };
+  const warm = async enabled => {
+    const before = await effects();
+    const value = host('direct', cwd, env, [], runtime);
+    try {
+      assert.equal((await value.request({ type: 'pi_n_prepare', role: 'direct' })).success, true);
+      assert.equal(catalog(enabled), enabled, 'switch after prewarm');
+      assert.equal(advertised(), Number(enabled));
+      assert.equal(await effects(), before, 'neither discovery nor prewarm may evaluate the probe');
+      const bound = await value.request({ type: 'pi_n_bind', role: 'node', cwd,
+        args: ['--mode', 'rpc', '--no-approve', '--no-tools', '--no-context-files', '--session-dir', join(base, randomUUID()),
+          '--extension', join(runtime, 'node_modules', name, entry)],
+        environment: { PI_N_EXECUTION_CONTRACT: HOST_BINDING, PI_N_AGENT_KIND: 'serial', PI_N_MODE: 'node', PI_N_EXECUTION_KIND: 'source',
+          PI_N_SOURCE_ALIAS: cwd, PI_N_WORKSPACE_ROOT: cwd, PI_N_ORIGINAL_ROOT: cwd } });
+      assert.equal(bound.success, true, bound.error);
+      const reply = await value.request({ type: 'get_commands' });
+      assert.equal(reply.data.commands.filter(item => item.name === 'probe').length, Number(enabled));
+      if (enabled) {
+        const result = await value.request({ type: 'prompt', message: '/probe' });
+        assert.equal(result.data.disposition, 'handled');
+      }
+      const closed = once(value.child, 'close');
+      value.child.stdin.end();
+      assert.equal((await closed)[0], 0, value.diagnostics);
+    } finally { await value.stop(); }
+  };
+
+  assert.equal(catalog(), false);
+  assert.equal(advertised(), 0);
+  assert.match(cold().error, /Only registered extension commands/);
+  assert.equal(await effects(), '');
+  await warm(true);
+  assert.equal(await effects(), 'IRC');
+  assert.match(cold(runtime, 'planner').error, /Only registered extension commands/, 'Direct only');
+  assert.equal(cold().success, true);
+  assert.equal(await effects(), 'IRCIRC');
+  await warm(false);
+  assert.equal(await effects(), 'IRCIRC');
+  assert.equal(key(), first, 'switches do not churn shared code caches');
+  await release('1.0.1');
+  const upgraded = key();
+  assert.notEqual(upgraded, first);
+  manifest.extensions.probe.defaultEnabled = true;
+  await save(file, manifest);
+  const changed = key();
+  assert.notEqual(changed, upgraded);
+  assert.notEqual(changed, key(runtime), 'old private runtime must miss admission');
+  assert.equal(catalog(), false, 'explicit opt-out survives new default and package version');
+  assert.match(cold(installation).error, /Only registered extension commands/);
+  assert.equal(advertised(), 0);
+  assert.equal(await effects(), 'IRCIRC');
+  t.diagnostic(`/probe effects=IRCIRC (import/register/call), cache keys=${[first, upgraded, changed].map(k => k.slice(0, 12))}`);
 });
 
 test('Direct prepares transport code before binding without requiring a model or running extensions', { timeout: 45000 }, async () => {
@@ -161,7 +303,7 @@ test('prepared host loads the latest Pi overlay from the task binding', { timeou
     const reply = await value.request({ type: 'pi_n_bind', role: 'planner', cwd: source,
       args: ['--mode', 'rpc', '--no-tools', '--no-extensions', '--no-skills', '--no-approve',
         '--model', 'prepared-overlay/latest', '--session-dir', sessions],
-      environment: { PI_N_MODE: 'planner', PI_N_EXECUTION_KIND: 'source', PI_N_SOURCE_ALIAS: source,
+      environment: { PI_N_EXECUTION_CONTRACT: HOST_BINDING, PI_N_MODE: 'planner', PI_N_EXECUTION_KIND: 'source', PI_N_SOURCE_ALIAS: source,
         PI_N_WORKSPACE_ROOT: source, PI_N_ORIGINAL_ROOT: source, PI_CODING_AGENT_DIR: agent,
         PI_N_BASELINE_CONTEXT: 'prepared-test-context', PI_N_VERIFIED_BASELINE: null,
         PI_N_UPSTREAM_PI_MODELS: upstream } });
@@ -189,7 +331,7 @@ test('prepared host loads the latest Pi overlay from the task binding', { timeou
   }
 });
 
-test('prepared queue identities survive async input rewriting without recalling read turns', { timeout: 60000 }, async () => {
+test('prepared queue identities survive async input rewriting without recalling read turns', { timeout: 60000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'pi-n-queue-identity-'));
   const source = join(directory, 'source');
   const agent = join(directory, 'agent');
@@ -257,7 +399,7 @@ test('prepared queue identities survive async input rewriting without recalling 
     const bound = await value.request({ type: 'pi_n_bind', role: 'node', cwd: source,
       args: ['--mode', 'rpc', '--no-tools', '--no-extensions', '--no-skills', '--no-approve', '--extension', extension,
         '--model', 'queue-test/test', '--session-dir', sessions],
-      environment: { PI_N_MODE: 'node', PI_N_AGENT_KIND: 'serial', PI_N_EXECUTION_KIND: 'source', PI_N_SOURCE_ALIAS: source,
+      environment: { PI_N_EXECUTION_CONTRACT: HOST_BINDING, PI_N_MODE: 'node', PI_N_AGENT_KIND: 'serial', PI_N_EXECUTION_KIND: 'source', PI_N_SOURCE_ALIAS: source,
         PI_N_WORKSPACE_ROOT: source, PI_N_ORIGINAL_ROOT: source, PI_CODING_AGENT_DIR: agent,
         PI_N_PREVIOUS_AGENT_ENVIRONMENT_HINTS: 'python3=/usr/bin/python3' } });
     assert.equal(bound.success, true, bound.error);
@@ -285,6 +427,27 @@ test('prepared queue identities survive async input rewriting without recalling 
       'nested extension input must not inherit an ID or interpret literal marker-shaped content');
     assert.ok(ids.every(id => !JSON.stringify(requestBody).includes(id)), 'private identity never enters model context');
     assert.deepEqual((await value.request({ type: 'clear_queue' })).data.messages, []);
+    // Both inputs become "read first". Only an actual removal may return
+    // handled. Inspect B by draining it explicitly, never by retrying a batch.
+    for (const selected of [true, false]) {
+      const a = randomUUID(), b = randomUUID();
+      const withdraw = () => value.request({ type: 'prompt',
+        message: '\0pi-n-v1:' + JSON.stringify({ kind: 'withdraw', requestId: a }) });
+      assert.equal((await submit('A queued', a)).data.disposition, 'queued');
+      const removed = await (selected ? withdraw() : value.request({ type: 'clear_queue' }));
+      assert.equal(removed.success, true, removed.error);
+      assert.equal(removed.command, selected ? 'prompt' : 'clear_queue');
+      if (selected) assert.equal(removed.data.disposition, 'handled');
+      else assert.deepEqual(removed.data.messages, [{ requestId: a, text: 'read first', images: [] }]);
+      assert.equal((await submit('B queued', b)).data.disposition, 'queued');
+      const stale = await withdraw();
+      assert.equal(stale.success, false);
+      assert.match(stale.error, /no longer queued/);
+      const remaining = await value.request({ type: 'clear_queue' });
+      assert.deepEqual(remaining.data.messages, [{ requestId: b, text: 'read first', images: [] }]);
+      t.diagnostic(JSON.stringify({ selected, a, b, command: removed.command, proof: removed.data,
+        stale: stale.error, remaining: remaining.data.messages }));
+    }
     release();
     await value.wait(() => value.events.find(event => event.type === 'extension_ui_request' && event.message === 'settlement held'));
     const deferredId = randomUUID();
@@ -413,7 +576,7 @@ export default function(pi) {
     await assert.rejects(readFile(join(agent, 'sessions')), { code: 'ENOENT' });
     const checkBash = (body, background) => {
       const bash = body.tools.find(tool => tool.function.name === 'bash').function;
-      assert.match(bash.parameters.properties.timeout.description, /session/i);
+      assert.match(bash.parameters.properties.timeout.description, /default 120s/);
       assert.equal(Object.hasOwn(bash.parameters.properties, 'background'), background);
     };
     const sessionIds = [];
@@ -437,13 +600,14 @@ export default function(pi) {
         '--extension', join(root, 'backend/resources/planner.ts'));
       else args.push('--approve');
       const binding = { type: 'pi_n_bind', role, cwd: source, args, environment: {
-        PI_N_MODE: role, PI_N_EXECUTION_KIND: 'source', PI_N_SOURCE_ALIAS: source,
+        PI_N_EXECUTION_CONTRACT: HOST_BINDING, PI_N_MODE: role, PI_N_EXECUTION_KIND: 'source', PI_N_SOURCE_ALIAS: source,
         ...(role === 'node' ? { PI_N_AGENT_KIND: 'serial' } : { PI_N_AGENT_KIND: null }),
         PI_N_WORKSPACE_ROOT: source, PI_N_ORIGINAL_ROOT: source, PI_N_GRAPH_PATH: graph,
         PI_N_ACTIVE_RUN_ID: `run-${role}`, PI_N_NODE_EXECUTION_ID: `execution-${role}`,
         ...(role === 'planner' ? { PI_N_UNREMOVABLE_NODES: JSON.stringify(['published']) } : {}),
         PI_N_FEEDBACK_SOURCE: role === 'node' ? 'true' : null,
         PI_N_FEEDBACK_ENABLED: role === 'planner' ? 'false' : null,
+        PI_N_ISOLATED_WORKSPACES_ENABLED: role === 'planner' ? 'true' : null,
         ...(role === 'node' ? { PI_N_NODE_NAME: null, PI_N_CONTINUE_INTERRUPTED: 'false' } : {}),
         PI_N_COMPILER_PATH: join(target, `debug/pi-n${process.platform === 'win32' ? '.exe' : ''}`),
         PI_N_TRUSTED_GIT: process.env.PI_N_TRUSTED_GIT ?? 'git',
@@ -491,7 +655,9 @@ export default function(pi) {
         assert.ok(['node', 'edge'].every(tool => !tools.includes(tool)), 'retired mutation tools are not advertised');
         assert.ok(['ls', 'find', 'grep'].every(tool => !tools.includes(tool)));
         const edgeDescription = body.tools.find(tool => tool.function.name === 'edit_graph').function.description;
-        assert.match(edgeDescription, /Create, replace, or delete nodes and edges\./,
+        assert.match(system, /Nodes do not inherit this conversation\./);
+        assert.doesNotMatch(system, /after your planning turn ends/);
+        assert.match(edgeDescription, /Edits update the draft immediately and take effect after your planning turn ends\./,
           'Custom prompts still receive the tool contract through the normal provider declaration');
         assert.doesNotMatch(edgeDescription, /feedback|ignored|non-Git|drain|fork/i);
         const graphSchema = body.tools.find(tool => tool.function.name === 'edit_graph').function.parameters;
@@ -595,7 +761,7 @@ export default function(pi) {
       ...nodeBinding.environment,
       PI_N_AGENT_KIND: 'node',
       PI_N_NODE_EXECUTION_ID: 'source-direct-graph-node',
-      PI_N_ISOLATE_PARALLEL_NODES: 'false',
+      PI_N_ISOLATED_WORKSPACES_ENABLED: 'false',
       PI_N_FEEDBACK_SOURCE: null,
     } };
     const sourceNodeReply = await sourceNode.request(sourceNodeBinding);

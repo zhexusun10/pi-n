@@ -32,13 +32,6 @@ pub(super) struct Origin {
 
 impl Origin {
     fn from_queue(path: &str) -> Result<Self, String> {
-        // Older pending deliveries stored just the lineage array.
-        if path.starts_with('[') {
-            return Ok(Self {
-                lineage: serde_json::from_str(path).map_err(|e| e.to_string())?,
-                source_log: None,
-            });
-        }
         serde_json::from_str(path).map_err(|e| e.to_string())
     }
 }
@@ -62,8 +55,8 @@ pub(super) fn dispatch<T>(run: &str, path: Vec<String>, send: impl FnOnce() -> T
     send()
 }
 
-fn terminal(state: &Snapshot, planner_stop: bool) -> Option<(i64, &'static str)> {
-    let outcome = state.turn_outcome(&state.planner_projection(), state.activity_facts(), planner_stop);
+fn terminal(state: &Snapshot) -> Option<(i64, &'static str)> {
+    let outcome = state.turn_outcome(state.activity_facts());
     let status = match outcome.status {
         TurnStatus::Pending | TurnStatus::AwaitingApproval => return None,
         TurnStatus::Completed => "completed",
@@ -73,17 +66,12 @@ fn terminal(state: &Snapshot, planner_stop: bool) -> Option<(i64, &'static str)>
     Some((outcome.sequence?, status))
 }
 
-pub(in crate::server) fn seal_turn(rt: &Runtime, planner_stop: bool) -> Result<(), String> {
-    outbox::seal(&rt.store, &rt.root, &rt.state, planner_stop)
+pub(in crate::server) fn seal_turn(rt: &Runtime) -> Result<(), String> {
+    outbox::seal(&rt.store, &rt.root, &rt.state)
 }
 
 pub(super) fn needs_log(definition: &Definition) -> bool {
     definition.handler().is_some()
-        || definition.script_path().is_some()
-        || definition
-            .condition
-            .as_ref()
-            .is_some_and(wake::Condition::needs_log)
         || definition
             .inputs
             .values()
@@ -114,7 +102,7 @@ fn enqueue(
     seq: i64,
     seal: &outbox::Seal,
     subscriptions: Vec<(String, String)>,
-    mut ancestors: BTreeSet<String>,
+    ancestors: BTreeSet<String>,
 ) -> Result<bool, DeliveryError> {
     let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
@@ -128,53 +116,22 @@ fn enqueue(
     if advanced == 0 {
         return Ok(false);
     }
-    // Also consume unspent causes written by a previous backend version.
-    {
-        let mut stmt = tx
-            .prepare("SELECT path FROM internal_causes WHERE run=?1")
-            .map_err(|e| e.to_string())?;
-        for path in stmt
-            .query_map([run], |r| r.get::<_, String>(0))
-            .map_err(|e| e.to_string())?
-        {
-            ancestors.extend(
-                serde_json::from_str::<Vec<String>>(&path.map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?,
-            );
-        }
-    }
-    tx.execute("DELETE FROM internal_causes WHERE run=?1", [run])
-        .map_err(|e| e.to_string())?;
     let event = HookEvent {
-        id: format!("turn:{run}:{seq}"),
-        kind: EVENT.into(),
+        id: format!("pi:turn:{run}:{seq}"),
+        kind: format!("pi:{EVENT}"),
         payload: Map::from_iter([
             ("runId".into(), json!(run)),
             ("status".into(), json!(seal.status)),
         ]),
     };
-    let namespaced = std::cell::LazyCell::new(|| HookEvent {
-        id: format!("pi:{}", event.id),
-        kind: format!("pi:{EVENT}"),
-        payload: event.payload.clone(),
-    });
     let mut queued = false;
     for (id, encoded) in subscriptions {
         let active: ActiveHook = serde_json::from_str(&encoded)?;
-        let event = if active.definition.compact.is_some() {
-            &*namespaced
-        } else {
-            &event
-        };
         let repeated = ancestors.contains(&id);
-        let reentrant = active
-            .definition
-            .compact
-            .as_ref()
-            .is_some_and(|p| p.reentrant);
+        let reentrant = active.definition.compact.reentrant;
         if (repeated && !reentrant)
             || !same_repository_binding(&seal.repository, &active.repository)
-            || !active.definition.matches_event(event)
+            || !active.definition.matches_event(&event)
         {
             continue;
         }
@@ -211,13 +168,9 @@ pub(super) const INVALID_PENDING: &str = "Invalid queued Hook event";
 
 // Only the turn producer may attach an Origin. In particular, a mixed Hook's
 // external selectors must never accept a damaged internal queue entry.
-fn queued_turn(key: &str, event: &HookEvent, compact: bool) -> bool {
-    let (prefix, kind) = if compact {
-        ("pi:turn:", event.kind.strip_prefix("pi:"))
-    } else {
-        ("turn:", Some(event.kind.as_str()))
-    };
-    let Some((run, seq)) = key.strip_prefix(prefix).and_then(|s| s.rsplit_once(':')) else {
+fn queued_turn(key: &str, event: &HookEvent) -> bool {
+    let kind = event.kind.strip_prefix("pi:");
+    let Some((run, seq)) = key.strip_prefix("pi:turn:").and_then(|s| s.rsplit_once(':')) else {
         return false;
     };
     kind == Some(EVENT)
@@ -337,9 +290,8 @@ pub(super) fn drain(
                 let snapshot = std::str::from_utf8(&encoded).ok()?;
                 let active: ActiveHook = serde_json::from_str(snapshot).ok()?;
                 let body = HookEvent::decode(&body).ok()?;
-                let compact = active.definition.compact.is_some();
                 if !matches!(active.definition.source, Source::Internal {})
-                    || !queued_turn(event.as_deref()?, &body, compact)
+                    || !queued_turn(event.as_deref()?, &body)
                 {
                     return None;
                 }
@@ -394,13 +346,13 @@ pub(super) fn drain(
 mod tests {
     use super::*;
 
-    // Receiver-only tests exercise legacy stored definitions and causes.
     fn enqueue(
         root: &Path,
         repo: &str,
         state: &Snapshot,
         seq: i64,
         status: &str,
+        ancestors: &[&str],
     ) -> Result<(), String> {
         let db = database(root)?;
         let subscriptions = db.prepare("SELECT id,active_definition FROM file_hooks WHERE json_extract(active_definition,'$.definition.source.type')='internal'").unwrap()
@@ -413,7 +365,7 @@ mod tests {
             seq,
             &seal,
             subscriptions,
-            BTreeSet::new(),
+            ancestors.iter().map(|id| (*id).to_owned()).collect(),
         )
         .map_err(|e| format!("{e:?}"))?
         {
@@ -424,26 +376,18 @@ mod tests {
 
     #[test]
     fn ambient_internal_definition_requires_a_known_event() {
-        let mut manifest = json!({"name":"Log", "source":{"type":"internal"}, "matchFields":{}, "wakeEvent":"unknown", "triggerScript":"scripts/log.cjs"});
-        assert!(serde_json::from_value::<Definition>(manifest.clone())
-            .unwrap()
-            .validate()
-            .is_err());
-        for pattern in [json!(EVENT), json!("*"), json!(["conversation.*"])] {
-            manifest["wakeEvent"] = pattern;
-            assert!(serde_json::from_value::<Definition>(manifest.clone())
-                .unwrap()
-                .validate()
-                .is_ok());
+        let valid = |on| compact::parse(json!({"on":on,"handler":"log.cjs"}).to_string().as_bytes(), None).is_ok();
+        assert!(!valid(json!("pi:unknown")));
+        for pattern in [json!(format!("pi:{EVENT}")),json!("pi:*"),json!(["pi:conversation.*"])] {
+            assert!(valid(pattern));
         }
     }
 
     #[test]
     fn ambient_internal_rejects_impossible_filters_sources_and_payload_fields() {
-        let manifest = json!({"name":"Review", "source":{"type":"internal"}, "wakeEvent":"conversation.*",
-            "dynamicPrompt":"{{payload.runId}} {{payload.status}} {{payload}} {{event.payload}}"});
-        let valid =
-            |body| serde_json::from_value::<Definition>(body).is_ok_and(|d| d.validate().is_ok());
+        let manifest = json!({"name":"Review", "on":{"event":"pi:conversation.*"},
+            "prompt":"{{payload.runId}} {{payload.status}} {{payload}} {{event.payload}}"});
+        let valid = |body: Value| compact::parse(body.to_string().as_bytes(), None).is_ok();
         assert!(valid(manifest.clone()));
         for fields in [
             json!({"status":"completd"}),
@@ -453,12 +397,12 @@ mod tests {
             json!({"runId":42}),
         ] {
             let mut bad = manifest.clone();
-            bad["matchFields"] = fields;
+            bad["on"].as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
             assert!(!valid(bad.clone()), "{bad}");
         }
         for status in ["completed", "failed", "stopped"] {
             let mut ok = manifest.clone();
-            ok["matchFields"] = json!({"status":status, "runId":"source"});
+            ok["on"] = json!({"event":"pi:conversation.*","status":status,"runId":"source"});
             assert!(valid(ok));
         }
         for source in ["internal", "external"] {
@@ -467,10 +411,9 @@ mod tests {
             assert!(!valid(bad));
         }
         let mut nested = manifest;
-        nested["dynamicPrompt"] = json!("{{payload.revision.id}}");
+        nested["prompt"] = json!("{{payload.revision.id}}");
         assert!(!valid(nested.clone()));
-        nested["source"] = json!({"type":"external"});
-        nested["matchFields"] = json!({"revision":{"id":2}});
+        nested["on"] = json!({"event":"external","revision":{"id":2}});
         assert!(valid(nested));
     }
 
@@ -489,8 +432,9 @@ mod tests {
             ),
             ..Default::default()
         };
-        let active = json!({"repository":"project", "definition":{"name":"Review", "wakeEvent":EVENT,
-            "source":{"type":"internal"}, "dynamicPrompt":"Review"}});
+        let active = json!({"repository":"project", "definition":test_definition(json!({
+            "name":"Review","on":"pi:conversation.turn.ended","prompt":"Review"
+        }))});
         db.execute(
             "INSERT INTO file_hooks VALUES('review',?1)",
             [active.to_string()],
@@ -530,14 +474,14 @@ mod tests {
             dispatch("compile", vec!["review".into()], || {
                 store.append(&mut state, kind).unwrap();
             });
-            assert_eq!(terminal(&state, false), Some((seq, status)));
-            outbox::seal(&store, root.path(), &state, false).unwrap();
+            assert_eq!(terminal(&state), Some((seq, status)));
+            outbox::seal(&store, root.path(), &state).unwrap();
             outbox::forward(&store, &db, 32, |_| true).unwrap();
             assert_eq!(count(), 0);
         }
         // A later unrelated human turn still reaches the same Hook.
         store.append(&mut state, EventKind::Settled).unwrap();
-        outbox::seal(&store, root.path(), &state, false).unwrap();
+        outbox::seal(&store, root.path(), &state).unwrap();
         outbox::forward(&store, &db, 32, |_| true).unwrap();
         assert_eq!(count(), 1);
     }
@@ -559,7 +503,7 @@ mod tests {
             ("needs_attention", Some((4, "failed"))),
         ] {
             state.phase = phase.into();
-            assert_eq!(terminal(&state, false), expected);
+            assert_eq!(terminal(&state), expected);
         }
         state.events.push(crate::model::Event {
             sequence: 5,
@@ -569,7 +513,7 @@ mod tests {
             },
         });
         state.phase = "completed".into();
-        assert_eq!(terminal(&state, false), Some((4, "completed")));
+        assert_eq!(terminal(&state), Some((4, "completed")));
         state.events.push(crate::model::Event {
             sequence: 6,
             timestamp: 1,
@@ -577,8 +521,41 @@ mod tests {
                 planning: Default::default(),
             },
         });
-        assert_eq!(terminal(&state, false), Some((6, "failed")));
-        assert_eq!(terminal(&state, true), Some((6, "stopped")));
+        assert_eq!(terminal(&state), Some((6, "failed")));
+        state.events.push(Event {
+            sequence: 7,
+            timestamp: 1,
+            kind: EventKind::PlannerTurnAborted {
+                planning: PlanningSummary {
+                    planning_id: "stopped".into(), status: Some("failed".into()),
+                    stopped_by_user: true, ..Default::default()
+                },
+            },
+        });
+        assert_eq!(terminal(&state), Some((7, "stopped")));
+        assert_eq!(snapshot_metadata(&state).unwrap()["turnOutcome"]["status"], "stopped");
+
+        // A subsequent committed answer owns its own outcome.
+        state.run_id = "run".into();
+        apply(&mut state, &Event {
+            sequence: 8,
+            timestamp: 1,
+            kind: EventKind::GraphRevised {
+                graph: None,
+                planning_id: "reply".into(),
+                planning: PlanningSummary {
+                    planning_id: "reply".into(),
+                    status: Some("success".into()),
+                    run_id: Some("run".into()),
+                    ..Default::default()
+                },
+                invalidated: vec![],
+                source_head: None,
+            },
+        });
+        let wire = snapshot_metadata(&state).unwrap();
+        assert_eq!(wire["turnOutcome"]["notification"]["sequence"], 8);
+        assert_eq!(terminal(&state), Some((8, "completed")));
     }
 
     #[test]
@@ -586,8 +563,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let db = initialize_database(&root).unwrap();
-        let def = json!({"repository":"repo", "definition":{"source":{"type":"internal"},
-            "name":"Inspect", "wakeEvent":"conversation.*", "condition":"scripts/check.cjs", "dynamicPrompt":"{{condition.summary}}: {{payload}}"}});
+        let def = json!({"repository":"repo", "definition":test_definition(json!({
+            "name":"Inspect","on":"pi:conversation.*","handler":"scripts/check.cjs","prompt":"{{data.summary}}: {{payload}}"
+        }))});
         fs::create_dir_all(root.join("scripts")).unwrap();
         fs::write(
             root.join("scripts").join("check.cjs"),
@@ -596,7 +574,7 @@ const fs = require('node:fs');
 const event = JSON.parse(fs.readFileSync(0, 'utf8'));
 const bytes = fs.readFileSync(process.env.PI_N_SOURCE_LOG);
 const entry = JSON.parse(bytes.subarray(0, Number(process.env.PI_N_SOURCE_LOG_BYTES)));
-console.log(JSON.stringify({match:event.payload.status==='completed',summary:entry.text}));
+console.log(JSON.stringify({wake:event.payload.status==='completed',data:{summary:entry.text}}));
 "#,
         )
         .unwrap();
@@ -635,15 +613,15 @@ console.log(JSON.stringify({match:event.payload.status==='completed',summary:ent
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, first).unwrap();
         }
-        enqueue(&root, "repo", &state, 1, "completed").unwrap();
+        enqueue(&root, "repo", &state, 1, "completed", &[]).unwrap();
         state.plan_type = Some("serial".into());
-        enqueue(&root, "repo", &state, 2, "completed").unwrap();
+        enqueue(&root, "repo", &state, 2, "completed", &[]).unwrap();
         for (seq, path) in [(1, &planner), (2, &direct)] {
             fs::write(path, format!("{first}{first}")).unwrap();
             let (body, context): (String, String) = db
                 .query_row(
                     "SELECT body,path FROM internal_pending WHERE event=?1",
-                    [format!("turn:{}:{seq}", state.run_id)],
+                    [format!("pi:turn:{}:{seq}", state.run_id)],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .unwrap();
@@ -660,21 +638,10 @@ console.log(JSON.stringify({match:event.payload.status==='completed',summary:ent
                 event: &body,
                 source_log: origin.source_log.as_ref(),
             };
-            let verdict = active
-                .definition
-                .condition
-                .as_ref()
-                .unwrap()
-                .evaluate(&process)
-                .unwrap()
-                .unwrap();
-            let task = active
-                .definition
-                .prepare_wake("inspect", &root, &event, Some(&verdict))
-                .unwrap()
-                .unwrap();
+            let (decision, _) = compact::handle(&mut active.definition.clone(), "inspect", &event, &process).unwrap();
+            let compact::Decision::Wake(task) = decision else { panic!("expected wake") };
             assert_eq!(
-                task.finish(None, |_| unreachable!()).unwrap(),
+                task.finish(|_| unreachable!()).unwrap(),
                 format!("交付: {payload}")
             );
         }
@@ -720,8 +687,8 @@ console.log(JSON.stringify({match:event.payload.status==='completed',summary:ent
             )
             .unwrap();
         }
-        enqueue(&root, "repo", &state, 1, "completed").unwrap();
-        enqueue(&root, "repo", &state, 1, "completed").unwrap();
+        enqueue(&root, "repo", &state, 1, "completed", &[]).unwrap();
+        enqueue(&root, "repo", &state, 1, "completed", &[]).unwrap();
         assert_eq!(
             db.query_row("SELECT COUNT(*) FROM internal_pending", [], |r| r
                 .get::<_, i64>(0))
@@ -746,6 +713,25 @@ console.log(JSON.stringify({match:event.payload.status==='completed',summary:ent
     }
 
     #[test]
+    fn ambient_internal_receiver_leaves_unowned_rows_intact() {
+        let root = tempfile::tempdir().unwrap();
+        let db = initialize_database(root.path()).unwrap();
+        db.execute_batch(
+            "CREATE TABLE internal_causes(run TEXT, path TEXT);
+             INSERT INTO internal_causes VALUES('run','[]');",
+        ).unwrap();
+        let seal = outbox::Seal {
+            repository: "project".into(),
+            status: "completed".into(),
+            source_log: None,
+        };
+        super::enqueue(&db, "run", 1, &seal, vec![], BTreeSet::new()).unwrap();
+        let rows: i64 = db.query_row("SELECT count(*) FROM internal_causes WHERE run='run' AND path='[]'",
+            [], |row| row.get(0)).unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[test]
     fn ambient_internal_matches_owner_source_and_one_turn_at_a_time() {
         let root = tempfile::tempdir().unwrap();
         let db = initialize_database(root.path()).unwrap();
@@ -759,7 +745,11 @@ console.log(JSON.stringify({match:event.payload.status==='completed',summary:ent
             ),
             ("other", "elsewhere", json!({})),
         ] {
-            let def = json!({"repository":project,"definition":{"name":id,"source":{"type":"internal"},"wakeEvent":EVENT,"matchFields":filter,"dynamicPrompt":"Review"}});
+            let mut on = filter;
+            on["event"] = json!("pi:conversation.turn.ended");
+            let def = json!({"repository":project,"definition":test_definition(json!({
+                "name":id,"on":on,"prompt":"Review"
+            }))});
             db.execute(
                 "INSERT INTO file_hooks VALUES(?1,?2)",
                 params![id, def.to_string()],
@@ -770,35 +760,27 @@ console.log(JSON.stringify({match:event.payload.status==='completed',summary:ent
             let mut q = db
                 .prepare("SELECT hook FROM internal_pending WHERE event=?1 ORDER BY hook")
                 .unwrap();
-            q.query_map([format!("turn:target:{seq}")], |r| r.get::<_, String>(0))
+            q.query_map([format!("pi:turn:target:{seq}")], |r| r.get::<_, String>(0))
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap()
-        };
-        let bind = |path: Vec<String>| {
-            db.execute(
-                "INSERT INTO internal_causes VALUES('target',?1)",
-                [json!(path).to_string()],
-            )
-            .unwrap();
         };
         let target = Snapshot {
             run_id: "target".into(),
             ..Default::default()
         };
-        bind(vec!["a".into()]);
-        enqueue(root.path(), "project", &target, 3, "completed").unwrap();
+        enqueue(root.path(), "project", &target, 3, "completed", &["a"]).unwrap();
         assert_eq!(recipients(3), ["b"]);
         let work = inbox.take(std::time::Duration::ZERO);
         assert!(work.drain && work.ids.is_empty() && !work.all);
-        bind(vec!["a".into(), "b".into()]);
-        enqueue(root.path(), "project", &target, 3, "completed").unwrap();
-        enqueue(root.path(), "project", &target, 4, "completed").unwrap();
+        enqueue(root.path(), "project", &target, 3, "completed", &[]).unwrap();
+        assert_eq!(recipients(3), ["b"]);
+        enqueue(root.path(), "project", &target, 4, "completed", &["a", "b"]).unwrap();
         assert!(recipients(4).is_empty());
         assert!(!inbox.take(std::time::Duration::ZERO).drain);
-        enqueue(root.path(), "project", &target, 7, "completed").unwrap();
+        enqueue(root.path(), "project", &target, 7, "completed", &[]).unwrap();
         assert_eq!(recipients(7), ["a", "b"]);
-        enqueue(root.path(), "project", &target, 10, "failed").unwrap();
+        enqueue(root.path(), "project", &target, 10, "failed", &[]).unwrap();
         assert_eq!(recipients(10), ["a"]);
         let body: String = db
             .query_row("SELECT body FROM internal_pending LIMIT 1", [], |r| {
@@ -807,7 +789,7 @@ console.log(JSON.stringify({match:event.payload.status==='completed',summary:ent
             .unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&body).unwrap(),
-            json!({"id":"turn:target:3", "type":EVENT,"payload":{"runId":"target","status":"completed"}})
+            json!({"id":"pi:turn:target:3", "type":format!("pi:{EVENT}"),"payload":{"runId":"target","status":"completed"}})
         );
     }
 }

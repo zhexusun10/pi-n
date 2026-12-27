@@ -1,5 +1,6 @@
 //! Serve API requests, streams and frontend assets.
 use super::*;
+mod json;
 
 // Host is not an authentication mechanism, but an exact loopback authority
 // check prevents DNS rebinding from using a remote hostname to reach this API.
@@ -127,11 +128,13 @@ fn respond_api_json_bytes(
     let mut headers = vec![
         ("Cache-Control", "no-store"),
         ("Content-Type", "application/json"),
-        ("X-Pi-N-Events", "1"),
-        ("X-Pi-N-Instance", epoch),
         ("X-Pi-N-Request-Id", request_id),
         ("X-Pi-N-Replayed", if replayed { "1" } else { "0" }),
     ];
+    if !epoch.is_empty() {
+        headers.push(("X-Pi-N-Events", "1"));
+        headers.push(("X-Pi-N-Instance", epoch));
+    }
     if let Some(origin) = origin {
         headers.push(("Access-Control-Allow-Origin", origin));
         headers.push((
@@ -187,19 +190,15 @@ pub(super) fn respond_closed(request: tiny_http::Request, status: u16, headers: 
 pub(super) fn read_json_request_body(
     reader: impl std::io::Read,
     max_bytes: usize,
-) -> (Vec<u8>, Result<serde_json::Value, String>) {
+) -> Result<serde_json::Value, String> {
     let mut raw = Vec::new();
-    let parsed = reader
-        .take((max_bytes + 1) as u64)
+    reader.take((max_bytes + 1) as u64)
         .read_to_end(&mut raw)
-        .map_err(|e| e.to_string())
-        .and_then(|_| {
-            if raw.len() > max_bytes {
-                return Err("Request too large".into());
-            }
-            serde_json::from_slice::<serde_json::Value>(&raw).map_err(|e| e.to_string())
-        });
-    (raw, parsed)
+        .map_err(|e| e.to_string())?;
+    if raw.len() > max_bytes {
+        return Err("Request too large".into());
+    }
+    json::decode(&raw)
 }
 
 #[cfg(test)]
@@ -249,23 +248,15 @@ pub(super) fn handle_http_request_with_options(
         );
         return;
     }
-    let request_header = request
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv("X-Pi-N-Request-Id"));
-    let request_id = request_header
-        .map(|h| h.value.as_str())
-        .filter(|id| Uuid::parse_str(id).is_ok())
-        .map(str::to_owned)
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    // A UI command must never silently opt out of write recovery. Local
-    // script clients without a UI request ID may still dispatch directly.
-    let ui_request = request_header.is_some();
-    let operation_id = request
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv("X-Pi-N-Operation"))
-        .map(|h| h.value.as_str().to_owned());
+    let mut request_headers = request.headers().iter().filter(|h| h.field.equiv("X-Pi-N-Request-Id"));
+    let request_header = request_headers.next();
+    let correlation = request_header.map(|h| h.value.as_str())
+        .filter(|id| Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == *id));
+    let valid_correlation = correlation.is_some() && request_headers.next().is_none();
+    let request_id = correlation.map(str::to_owned).unwrap_or_else(|| Uuid::new_v4().to_string());
+    let mut tokens = request.headers().iter().filter(|h| h.field.equiv("X-Pi-N-Operation"));
+    let operation_id = tokens.next().map(|h| h.value.as_str().to_owned());
+    let duplicate_token = tokens.next().is_some();
     if request.method() == &tiny_http::Method::Options {
         let mut headers = vec![
             ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
@@ -290,11 +281,6 @@ pub(super) fn handle_http_request_with_options(
         return;
     }
     if let Some(command) = url.strip_prefix("/api/") {
-        let Ok(receipts) = receipt_owner(service) else {
-            respond_closed(request, 503, &[], b"Service unavailable");
-            return;
-        };
-        let epoch = receipts.epoch();
         if command == "events" && request.method() == &tiny_http::Method::Get {
             let cross_site = request.headers().iter().any(|h| {
                 h.field.equiv("Sec-Fetch-Site")
@@ -316,9 +302,13 @@ pub(super) fn handle_http_request_with_options(
             // Run long-lived `/api/events` SSE off the 32-thread short-request
             // pool (bounded by MAX_SSE_SUBSCRIBERS which evicts oldest clients)
             // so open EventSource tabs can never starve `stop`/`snapshot`.
+            let Ok(receipts) = receipt_owner(service) else {
+                respond_closed(request, 503, &[], b"Service unavailable");
+                return;
+            };
             let stream = subscribe_runtime_events();
             let origin = req_origin.clone();
-            let epoch = epoch.to_owned();
+            let epoch = receipts.epoch().to_owned();
             if thread::Builder::new()
                 .name("pi-n-sse-client".into())
                 .spawn(move || {
@@ -343,36 +333,85 @@ pub(super) fn handle_http_request_with_options(
             );
             return;
         }
-        // Local scripts can still send plain JSON. Browser POSTs have an
-        // Origin, and the app also marks requests crossing a dev proxy.
-        // Check every call before receipts, streaming or service selection.
-        let script_json = req_origin.is_none() && request_header.is_none()
-            && media_type.eq_ignore_ascii_case("application/json");
-        if !script_json && !media_type.eq_ignore_ascii_case(crate::api_contract::browser_api_media_type()) {
+        // Every client speaks the same protocol. Absence of Origin or identity
+        // headers never selects a different transport or exempts a write.
+        if !media_type.eq_ignore_ascii_case(crate::api_contract::browser_api_media_type()) {
             let error = ApiError::new(
                 ErrorCode::ProtocolMismatch,
                 "The app and backend use incompatible API versions. Restart the backend and reload the app.",
             );
             let (status, body) = api_transport::error_response(error, &request_id);
-            respond_api_json(request, status, &body, req_origin.as_deref(), &request_id, false, epoch);
+            // An incompatible page must not even discover a new receipt
+            // epoch on a reused port, much less reserve or replay a write.
+            respond_api_json(request, status, &body, req_origin.as_deref(), &request_id, false, "");
             return;
         }
-
-        const MAX_JSON_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 
         let endpoint = match commands::lookup(command) {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 let (status, body) = api_transport::error_response(error, &request_id);
-                respond_api_json(request, status, &body, req_origin.as_deref(), &request_id, false, epoch);
+                respond_api_json(request, status, &body, req_origin.as_deref(), &request_id, false, "");
                 return;
             }
+        };
+        // Apply the same policy before service selection, stream admission or
+        // receipt reservation. A missing UI marker never changes the channel.
+        use crate::api_contract::RequestIdentity;
+        let limit = if matches!(endpoint.handler, commands::Handler::TerminalStream) {
+            protocol::MAX_TERMINAL_STREAM_BYTES
+        } else {
+            protocol::MAX_REQUEST_BYTES
+        };
+        let parsed = read_json_request_body(request.as_reader(), limit);
+        let body = match parsed.and_then(|body| {
+            endpoint.validate_request(&body, |identity| {
+                match identity {
+                    RequestIdentity::ConnectionToken if operation_id.is_none() =>
+                        return Err("Missing operation identity for write".into()),
+                    RequestIdentity::Read | RequestIdentity::BusinessRequestId if operation_id.is_some() =>
+                        return Err("Unexpected operation token".into()),
+                    _ => {}
+                }
+                if duplicate_token || (identity != RequestIdentity::Read && !valid_correlation) {
+                    return Err("Missing or invalid request identity".into());
+                }
+                Ok(())
+            })?;
+            Ok(body)
+        }) {
+            Ok(body) => body,
+            Err(err) => {
+                let (status, body) = api_transport::error_response(ApiError::invalid(err), &request_id);
+                respond_api_json(request, status, &body, req_origin.as_deref(), &request_id, false, "");
+                return;
+            }
+        };
+        // Looking up the owner can attach a lazy registry. Reject malformed
+        // identity envelopes before that step, even on a cold connection.
+        let Ok(receipts) = receipt_owner(service) else {
+            respond_closed(request, 503, &[], b"Service unavailable");
+            return;
+        };
+        let epoch = receipts.epoch();
+        // Resolve once for both JSON and streaming writes. In particular,
+        // neither a stale token nor a replay may start Planner preflight
+        // (which can warm native resources and query the model catalog).
+        let mut receipt = if let Some(token) = &operation_id {
+            match receipts.begin(token, endpoint, &body, port, &request_id) {
+                api_transport::Begin::New(guard) => Some(guard),
+                api_transport::Begin::Reply(status, reply) => {
+                    respond_api_json(request, status, &reply, req_origin.as_deref(), &request_id, true, epoch);
+                    return;
+                }
+            }
+        } else {
+            None
         };
         if matches!(endpoint.handler, commands::Handler::TerminalStream) {
             // Session IDs stay in the JSON POST body, never in URLs or the
             // global runtime event broadcast. Stream writers own bounded slots.
-            let (_, parsed) = read_json_request_body(request.as_reader(), 4096);
-            let stream = match parsed.map_err(ApiError::invalid).and_then(terminal::subscribe) {
+            let stream = match terminal::subscribe(body) {
                 Ok(stream) => stream,
                 Err(error) => {
                     let (status, body) = api_transport::error_response(error, &request_id);
@@ -393,45 +432,20 @@ pub(super) fn handle_http_request_with_options(
             return;
         }
         if matches!(endpoint.handler, commands::Handler::PlanStream) {
-            let (_, body_res) =
-                read_json_request_body(request.as_reader(), MAX_JSON_REQUEST_BYTES);
-
-            let (receipt_body, turn) = match body_res.and_then(|body| {
-                if ui_request && operation_id.is_none() {
-                    return Err("Missing operation identity for planning".into());
-                }
-                let turn = TurnRequest::decode(&body)?;
-                Ok((body, turn))
+            let turn = match TurnRequest::decode(&body).and_then(|turn| {
+                validate_planning_preflight(&turn.config, Some(turn.target.mode()))?;
+                Ok(turn)
             }) {
-                Ok(parsed) => parsed,
+                Ok(turn) => turn,
                 Err(err) => {
-                    let (status, body) = api_transport::error_response(ApiError::invalid(err), &request_id);
-                    respond_api_json(
-                        request,
-                        status,
-                        &body,
-                        req_origin.as_deref(),
-                        &request_id,
-                        false,
-                        epoch,
-                    );
+                    let (status, reply) = api_transport::error_response(ApiError::invalid(err), &request_id);
+                    if let Some(receipt) = receipt {
+                        receipt.finish(status, &reply);
+                    }
+                    respond_api_json(request, status, &reply, req_origin.as_deref(), &request_id, false, epoch);
                     return;
                 }
             };
-
-            if let Err(err) = validate_planning_preflight(&turn.config, Some(turn.target.mode())) {
-                let (status, body) = api_transport::error_response(ApiError::invalid(err), &request_id);
-                respond_api_json(
-                    request,
-                    status,
-                    &body,
-                    req_origin.as_deref(),
-                    &request_id,
-                    false,
-                    epoch,
-                );
-                return;
-            }
 
             static ACTIVE_PLAN_STREAMS: std::sync::atomic::AtomicUsize =
                 std::sync::atomic::AtomicUsize::new(0);
@@ -452,37 +466,14 @@ pub(super) fn handle_http_request_with_options(
                     ApiError::new(ErrorCode::CapacityExceeded, "Too many concurrent planning streams"),
                     &request_id,
                 );
-                respond_api_json(
-                    request,
-                    status,
-                    &body,
-                    req_origin.as_deref(),
-                    &request_id,
-                    false,
-                    epoch,
-                );
+                if let Some(receipt) = receipt {
+                    receipt.finish(status, &body);
+                }
+                respond_api_json(request, status, &body, req_origin.as_deref(), &request_id, false, epoch);
                 return;
             }
             let plan_stream_slot = Arc::new(PlanStreamSlot);
-            let mut stream_receipt = if let Some(token) = &operation_id {
-                match receipts.begin(token, endpoint, &receipt_body, port, &request_id) {
-                    api_transport::Begin::New(guard) => Some(guard),
-                    api_transport::Begin::Reply(status, body) => {
-                        respond_api_json(
-                            request,
-                            status,
-                            &body,
-                            req_origin.as_deref(),
-                            &request_id,
-                            true,
-                            epoch,
-                        );
-                        return;
-                    }
-                }
-            } else {
-                None
-            };
+            let mut stream_receipt = receipt;
             let (tx, rx) = std::sync::mpsc::sync_channel(512);
             #[cfg(not(feature = "fixture"))]
             let mut home = None;
@@ -495,7 +486,7 @@ pub(super) fn handle_http_request_with_options(
                         Ok(owner)
                     })
                 }
-                TurnTarget::New { .. } => endpoint.service(service, &receipt_body),
+                TurnTarget::New { .. } => endpoint.service(service, &body),
                 target => service_for_run(service, target.run_id().expect("existing Run"), false),
             };
             let service_clone = match service_clone {
@@ -599,7 +590,7 @@ pub(super) fn handle_http_request_with_options(
                         let (status, mut body) = api_transport::error_response(err, &request_id);
                         if let Some(summary) = summary {
                             body["planningId"] = serde_json::json!(summary.planning_id);
-                            body["summary"] = serde_json::json!(summary);
+                            body["summary"] = serde_json::json!(crate::snapshot_view::planner_summary(&summary));
                         }
                         if let Some(receipt) = stream_receipt {
                             receipt.finish(status, &body);
@@ -635,13 +626,10 @@ pub(super) fn handle_http_request_with_options(
             return;
         }
 
-        let (raw_input, parsed) =
-            read_json_request_body(request.as_reader(), MAX_JSON_REQUEST_BYTES);
         // Raster previews keep the JSON-only POST/Host/Origin boundary. A model
         // <img src="/api/..."> cannot trigger a filesystem read via a GET.
-        let parsed = parsed.map_err(ApiError::invalid);
         if let commands::Handler::Image(read) = endpoint.handler {
-            let result = parsed.and_then(|body| read(&endpoint.service(service, &body)?, &body));
+            let result = endpoint.service(service, &body).and_then(|scoped| read(&scoped, &body));
             let (bytes, mime) = match result {
                 Ok(image) => image,
                 Err(error) => {
@@ -664,23 +652,8 @@ pub(super) fn handle_http_request_with_options(
             respond_closed(request, 200, &headers, &bytes);
             return;
         }
-        let mut receipt = None;
-        let mut replay = None;
-        let result = parsed.and_then(|body| {
-            if endpoint.needs_receipt(&body) {
-                if ui_request && operation_id.is_none() {
-                    return Err(ApiError::invalid("Missing operation identity for write"));
-                }
-                if let Some(token) = &operation_id {
-                    match receipts.begin(token, endpoint, &body, port, &request_id) {
-                        api_transport::Begin::New(guard) => receipt = Some(guard),
-                        api_transport::Begin::Reply(status, body) => {
-                            replay = Some((status, body));
-                            return Ok(serde_json::Value::Null);
-                        }
-                    }
-                }
-            }
+        let poll_version = if endpoint.is_poll() { body["version"].as_str().map(str::to_owned) } else { None };
+        let result = (|| {
             if let Some(snapshot) = endpoint.cold_read(service, &body)? {
                 return Ok(snapshot);
             }
@@ -692,23 +665,21 @@ pub(super) fn handle_http_request_with_options(
                 }
             })?;
             endpoint.dispatch_admitted(&scoped, body, receipt.as_mut())
-        });
-        let replayed = replay.is_some();
+        })();
         // Move the projection into its envelope. json! would serialize an
         // already-built Value into a second tree before encoding the response.
         let success = |value| (200, serde_json::Value::Object(serde_json::Map::from_iter([
             ("result".to_owned(), value),
         ])));
-        let (status, body) = replay.unwrap_or_else(|| match result {
+        let (status, body) = match result {
             Ok(value) => success(value),
             Err(error) => {
-                let input = std::str::from_utf8(&raw_input).unwrap_or_default();
-                match busy_snapshot_poll(endpoint.is_poll(), input, error.code) {
+                match busy_snapshot_poll(endpoint.is_poll(), poll_version.as_deref().unwrap_or_default(), error.code) {
                     Some(result) => success(result),
                     None => api_transport::error_response(error, &request_id),
                 }
             }
-        });
+        };
         let encode = (crate::trace_enabled() && matches!(command, "bootstrap" | "snapshot" | "snapshot_if_changed"))
             .then(std::time::Instant::now);
         let payload = body.to_string();
@@ -730,7 +701,7 @@ pub(super) fn handle_http_request_with_options(
             payload.as_bytes(),
             req_origin.as_deref(),
             &request_id,
-            replayed,
+            false,
             epoch,
         );
     } else {

@@ -9,7 +9,7 @@ import { workspaceKey } from "./workspaceConversations";
 
 export { fetchBranchUpstream } from "./workspaceGit";
 
-export type LocalCount = number | { staged: number; unstaged: number } | null;
+export type LocalCount = number | null;
 type Page = LocalFileChanges | null;
 type Entry = {
   controller: AbortController;
@@ -78,24 +78,6 @@ export function cachedLocalChanges(repository: string): Readonly<Pick<Entry, "pa
   return entry && !entry.signal.aborted ? entry : undefined;
 }
 
-function countFiles(changes: Page): LocalCount {
-  if (!changes) return null;
-  if (changes.totalFiles !== undefined) return changes.totalFiles;
-  const { staged, unstaged } = changes;
-  if (!staged.totalFiles || !unstaged.totalFiles) return staged.totalFiles + unstaged.totalFiles;
-  // Missing rows can overlap, so never infer a total from two partial lists.
-  if (staged.files.length < staged.totalFiles || unstaged.files.length < unstaged.totalFiles) {
-    return { staged: staged.totalFiles, unstaged: unstaged.totalFiles };
-  }
-  return new Set([...staged.files, ...unstaged.files].map(file => file.path)).size;
-}
-
-function sameCount(left: LocalCount, right: LocalCount) {
-  if (left === right) return true;
-  return !!left && !!right && typeof left === "object" && typeof right === "object" &&
-    left.staged === right.staged && left.unstaged === right.unstaged;
-}
-
 function firstPage(group: FileChangeSummary) {
   return group.files.length <= FILE_CHANGES_PAGE_SIZE ? group :
     { ...group, files: group.files.slice(0, FILE_CHANGES_PAGE_SIZE) };
@@ -145,17 +127,8 @@ export async function readLocalChangeCount(repository: string, signal: AbortSign
 }
 
 async function scanLocalCount(repository: string, scope: AbortSignal): Promise<LocalCount> {
-  let seq = ++nextRead;
-  const count = await repositoryApi.localChangeCount(repository, scope);
-  scope.throwIfAborted();
-  const legacy = count === undefined;
-  // On an older backend the fallback list starts after the status probe; a
-  // list read that started while the probe was pending is older than it.
-  if (legacy) seq = ++nextRead;
-  const result = legacy
-    // Older backend: read one bounded page without claiming the pane's handoff.
-    ? countFiles(await fileApi.getLocalFileChanges(repository, FILE_CHANGES_PAGE_SIZE, scope))
-    : count;
+  const seq = ++nextRead;
+  const result = await repositoryApi.localChangeCount(repository, scope);
   scope.throwIfAborted();
   const entry = cache.get(workspaceKey(repository));
   if (entry && !entry.signal.aborted) {
@@ -165,7 +138,7 @@ async function scanLocalCount(repository: string, scope: AbortSignal): Promise<L
     if (entry.pending && entry.pending.seq < seq) entry.pending = undefined;
     const cachedPage = entry.page;
     if (cachedPage !== undefined && entry.pageReadSeq < seq &&
-      (legacy || !sameCount(countFiles(cachedPage), result))) {
+      (cachedPage?.totalFiles ?? null) !== result) {
       if (result === null) {
         entry.page = null;
         entry.pageReadSeq = seq;

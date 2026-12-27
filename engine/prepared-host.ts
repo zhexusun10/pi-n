@@ -1,6 +1,7 @@
 // One-use process preparation. Do not construct a Pi session or run extension
 // factories until Rust supplies the actual Run's binding.
 import { isAbsolute } from 'node:path';
+import { verifyHostBinding } from './execution-host.ts';
 import sessionEnvironment from './session-environment.json' with { type: 'json' };
 import { applyDisabledProviders, resolveAgentDir } from './agent-dir.mjs';
 import { prepareHostExtensions } from './global-extensions.ts';
@@ -15,7 +16,7 @@ const roles = new Set(['planner', 'node']);
 const parentSessionEnvironment = [...sessionEnvironment.clearOnly, ...sessionEnvironment.task];
 const bindingEnvironment = new Set([
   ...sessionEnvironment.task,
-  'PI_N_MODE', 'PI_N_EXECUTION_KIND', 'PI_N_SOURCE_ALIAS', 'PI_N_SOURCE_CASE_INSENSITIVE',
+  'PI_N_EXECUTION_CONTRACT', 'PI_N_MODE', 'PI_N_EXECUTION_KIND', 'PI_N_SOURCE_ALIAS', 'PI_N_SOURCE_CASE_INSENSITIVE',
   'PI_N_WORKSPACE_ROOT', 'PI_N_ORIGINAL_ROOT', 'PI_CODING_AGENT_DIR', 'PI_N_TRUSTED_GIT',
   'PI_N_BASELINE_CONTEXT', 'PI_N_VERIFIED_BASELINE', 'PI_N_UPSTREAM_PI_MODELS', 'PYTHONDONTWRITEBYTECODE',
   'TMPDIR', 'TMP', 'TEMP', 'XDG_RUNTIME_DIR',
@@ -106,6 +107,7 @@ function validateBinding(value: any, role: string, cwd: string): asserts value i
     if (clearedEnvironment.has(key) && entry === null) continue;
     if (!bindingEnvironment.has(key) || typeof entry !== 'string' || entry.includes('\0')) throw new Error(`Unsupported task environment: ${key}`);
   }
+  verifyHostBinding(value.environment.PI_N_EXECUTION_CONTRACT);
   if (value.environment.PI_N_MODE !== role || value.environment.PI_N_EXECUTION_KIND !== 'source') throw new Error('Task role/source binding required');
   if (role === 'node' && !['serial', 'node'].includes(value.environment.PI_N_AGENT_KIND ?? '')) {
     throw new Error('Node agent identity required');

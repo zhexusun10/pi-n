@@ -11,7 +11,7 @@ import { translate } from "../src/i18n/index.ts";
 
 const usage: TokenUsage = {
   input: 12_000, output: 1_800, cacheRead: 4_000, cacheWrite: 200,
-  reasoning: 600, totalTokens: 18_000,
+  reasoning: 600, totalTokens: 18_000, consumedTokens: 14_000,
 };
 const render = (value?: TokenUsage | null, context?: SessionContext | null) =>
   renderToStaticMarkup(createElement(SessionTokenUsage, { usage: value, context }));
@@ -65,16 +65,13 @@ test("context window is the model capacity and current context is the full lates
   assert.equal(formatContextUsed(undefined), "—");
 });
 
-test("task total is uncached input plus cache writes plus output", () => {
-  assert.equal(consumedTokenCount({ ...usage, cacheRead: 999_999 }), 14_000);
-  assert.equal(consumedTokenCount({ ...usage, cacheWrite: 4_000 }), 17_800);
-});
-
-test("backend consumedTokens is preferred, with a fallback for legacy zeroes", () => {
+test("recorded consumption stays authoritative, including zero", () => {
   assert.equal(consumedTokenCount({ ...usage, consumedTokens: 20_000 }), 20_000);
-  assert.equal(consumedTokenCount({ ...usage, consumedTokens: 0 }), 14_000);
-  assert.equal(consumedTokenCount({ ...usage, consumedTokens: Number.NaN }), 14_000);
-  assert.equal(consumedTokenCount({ ...usage, consumedTokens: 20_000, input: Number.NaN }), 20_000);
+  assert.equal(consumedTokenCount({ ...usage, consumedTokens: 0 }), 0);
+  assert.equal(consumedTokenCount({ ...usage, consumedTokens: Number.NaN }), undefined);
+  assert.equal(consumedTokenCount({ input: 1, output: 2, cacheWrite: 3 } as TokenUsage), undefined);
+  const zero = { ...usage, consumedTokens: 0 };
+  assert.equal(addTokenUsage(zero, usage).consumedTokens, usage.consumedTokens);
 });
 
 test("missing usage remains unknown rather than implying a zero-token session", () => {
@@ -86,13 +83,13 @@ test("missing usage remains unknown rather than implying a zero-token session", 
 });
 
 test("reported zero counts remain visible as zero", () => {
-  const html = render({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0 }, { tokens: 0, peak: 0, window: 100_000 });
+  const html = render({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0, consumedTokens: 0 }, { tokens: 0, peak: 0, window: 100_000 });
   assert.deepEqual(rows(html), [
     ["Uncached Input: 0k", "Output: 0k"], ["Cached Input: 0k", "Output: 0k", "Hit Rate: 0%"], ["Context Used: — / 100k"],
   ]);
 });
 
-test("legacy partial usage keeps input and output without assuming a reasoning breakdown", () => {
+test("unreported counters are not displayed as measured zeroes", () => {
   assert.deepEqual(rows(render({ input: 1_200, output: 300 } as TokenUsage)), [
     ["Uncached Input: 1.2k", "Output: 0.3k"], ["Cached Input: —", "Output: —", "Hit Rate: —"], ["Context Used: —"],
   ]);
@@ -102,14 +99,13 @@ test("invalid counters never render NaN, infinity, negative or fractional token 
   for (const value of [Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
     assert.deepEqual(rows(render({ ...usage, output: value, reasoning: value }))[0], ["Uncached Input: 12k", "Output: —"]);
   }
-  for (const value of [Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5, Number.MAX_SAFE_INTEGER]) {
-    assert.equal(consumedTokenCount({ ...usage, input: value, output: 1 }), undefined);
-    assert.equal(consumedTokenCount({ ...usage, cacheWrite: value }), undefined);
+  for (const value of [Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(consumedTokenCount({ ...usage, consumedTokens: value }), undefined);
   }
 });
 
 test("cached percentage measures cache reads against all input, not output or cumulative tokens", () => {
-  const cached: TokenUsage = { input: 100, cacheRead: 900, cacheWrite: 0, output: 2_000, reasoning: 500, totalTokens: 3_000 };
+  const cached: TokenUsage = { input: 100, cacheRead: 900, cacheWrite: 0, output: 2_000, reasoning: 500, totalTokens: 3_000, consumedTokens: 2_100 };
   assert.equal(formatCacheHitRate(cached), "90%");
   const warming = { requests: 1, inputTokens: 50000, cacheRead: 49000, consumedTokens: 1001, totalTokens: 50001, costUsd: 0.035 };
   assert.equal(formatCacheHitRate({ ...cached, input: 51000, cacheRead: 49000, cacheWrite: 0, warming }), "0%");
@@ -182,11 +178,11 @@ const sessionUsage = (input: number, output: number): TokenUsage => ({
 });
 const attempt = (id: string, sessionId: string, startedAt: number, usage?: TokenUsage): Execution => executionFixture({
   id, node: "node", sessionId, startedAt, completedAt: startedAt + 1_000,
-  metrics: usage ? { durationSeconds: 1, assistantMessages: 1, tools: 0, toolErrors: 0, usage } : null,
+  metrics: usage ? { durationSeconds: 1, assistantMessages: 1, tools: 0, toolErrors: 0, contextTokens: 0, contextPeak: 0, usage } : null,
 });
 const plannerTurn = (planningId: string, sessionId: string, usage?: TokenUsage): PlanningSummary => ({
   planningId, roles: { planner: {
-    model: "planner/model", sessionId, durationSeconds: 1, assistantMessages: 1, tools: 0, toolErrors: 0, usage: usage as TokenUsage,
+    model: "planner/model", sessionId, durationSeconds: 1, assistantMessages: 1, tools: 0, toolErrors: 0, contextTokens: 0, contextPeak: 0, usage: usage as TokenUsage,
   } }, totalPlanningDuration: 1, modelDuration: 1,
 });
 
@@ -272,7 +268,7 @@ test("a failed Planner turn without a session never borrows a neighboring sessio
     assert.deepEqual(plannerSessionTiming(turns, { latestId: "failed" }), { startedAt: 4_000, priorDurationSeconds: 0 });
     assert.equal(plannerSessionUsageThrough(turns, "failed").usage, undefined);
     const zero = { ...failed, roles: { planner: { model: "", durationSeconds: 2,
-      assistantMessages: 0, tools: 0, toolErrors: 0, usage: sessionUsage(0, 0) } } };
+      assistantMessages: 0, tools: 0, toolErrors: 0, contextTokens: 0, contextPeak: 0, usage: sessionUsage(0, 0) } } };
     assert.equal(plannerSessionUsageThrough(turns.map(turn => turn === failed ? zero : turn), "failed").usage?.totalTokens, 0);
   }
 });
@@ -281,7 +277,7 @@ test("pending review/follow-up turn inherits the prior Planner session identity 
   const first = plannerTurn("turn-1", "planner-a", sessionUsage(40, 4));
   const pendingReview: PlanningSummary = {
     planningId: "review-2", totalPlanningDuration: 0, modelDuration: 0,
-    roles: { planner: { model: "", durationSeconds: 0, assistantMessages: 0, tools: 0, toolErrors: 0, usage: sessionUsage(0, 0) } },
+    roles: { planner: { model: "", durationSeconds: 0, assistantMessages: 0, tools: 0, toolErrors: 0, contextTokens: 0, contextPeak: 0, usage: sessionUsage(0, 0) } },
   };
   assert.equal(plannerResolvedSessionId([first, pendingReview], "review-2"), "planner-a");
   pendingReview.status = "running";
@@ -304,8 +300,8 @@ test("an unknowable usage prefix hides token rows but keeps a known context", ()
 test("attempt context is the attempt's own snapshot, not the session's newest", () => {
   assert.deepEqual(attemptSessionContext({ contextTokens: 8_000, contextPeak: 9_000 }), { tokens: 8_000, peak: 9_000 });
   assert.deepEqual(attemptSessionContext({ contextTokens: 0, contextPeak: 9_000 }), { tokens: 0, peak: 9_000 });
-  // Legacy attempts report no context counters; do not invent a zero reading.
-  for (const metrics of [null, undefined, {}, { contextTokens: 0, contextPeak: 0 }]) {
+  // A turn that ended before a model call has no context measurement.
+  for (const metrics of [null, undefined, { contextTokens: 0, contextPeak: 0 }]) {
     assert.equal(attemptSessionContext(metrics), undefined);
   }
 });

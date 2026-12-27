@@ -80,8 +80,7 @@ async function check() {
   const consumed = receipts.filter(e => e.status === 'consumed');
   assert.deepEqual(consumed.map(e => [e.request_id, e.user_turn_offset]),
     users.slice(1).map(row => [row.plannerSteerId, row.userTurnOffset]));
-  // Readers consume the resolved metadata, not the persisted edit delta.
-  for (const event of events) delete event.planner_cut;
+  assert.ok(events.find(event => event.type === 'planner_conversation_edited').planner_cut);
   const branch = plannerBranch(snapshot);
   assert.equal(branch.prefixes.get(planningId).request_id, edit);
   assert.deepEqual(branch.removedInputSequences, new Set([recalled, edit, suffix].map(id => deliveries.get(id).submission.sequence)));

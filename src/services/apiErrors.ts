@@ -124,11 +124,8 @@ export function responseError(body: unknown, httpStatus: number | undefined, req
   }
   const message = typeof raw?.message === 'string' ? raw.message :
     typeof envelope.error === 'string' ? envelope.error : t('后端请求失败 ({0})', status);
-  // Only pre-errorInfo backends use these two exact legacy sentinels. Never
-  // reinterpret a structured diagnostic, even if its code is absent.
-  const code = typeof raw?.code === 'string' ? raw.code :
-    !raw && message === 'Run not found' ? 'RUN_NOT_FOUND' :
-    !raw && message === 'Unknown command' ? 'UNKNOWN_COMMAND' : 'INVALID_REQUEST';
+  // Diagnostics are display text, never a protocol discriminator.
+  const code = typeof raw?.code === 'string' ? raw.code : 'INVALID_REQUEST';
   const displayMessage = code === 'OPERATION_IN_PROGRESS' ? t('操作仍在处理中，请稍后刷新查看结果。') :
     code === 'OPERATION_OUTCOME_UNKNOWN' ? t('操作结果尚未确认，请刷新检查后再重试。') :
     code === 'IDEMPOTENCY_CONFLICT' ? t('请求与先前提交的操作不一致，请刷新后再试。') :

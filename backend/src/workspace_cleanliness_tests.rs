@@ -112,7 +112,7 @@ fn workspace_is_the_project_tree_and_runtime_state_reclaims_outside_it() {
     let initial = store.initialize(&source).unwrap();
     let generation = uuid::Uuid::new_v4().to_string();
     store
-        .prepare(&target, &initial, &generation, &base, vec![], false, false)
+        .prepare(&target, &initial, &generation, &base, false, false)
         .unwrap();
 
     assert_eq!(

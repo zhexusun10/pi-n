@@ -19,17 +19,11 @@ pub(super) const MARKER: &[u8] = b"\0PI_N_NATIVE_FILES\0";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SelectorProbe {
+struct Probe {
+    #[serde(deserialize_with = "crate::environment_contract::deserialize_runtime_schema")]
     schema: u32,
     files: BTreeMap<String, String>,
     references: BTreeMap<String, String>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Probe {
-    Selectors(SelectorProbe),
-    Files(BTreeMap<String, String>),
 }
 
 fn text(path: &Path) -> String {
@@ -99,10 +93,13 @@ fn valid_relative(path: &str) -> bool {
 
 impl RuntimeEvidence {
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if !matches!(
-            (self.schema, &self.selectors, &self.external_selectors),
-            (1, None, None) | (2, Some(_), None) | (3, Some(_), Some(_))
-        ) || self.files.is_empty()
+        self.validate_files()?;
+        selectors::validate(&self.selectors, &self.files, &self.roots, true)?;
+        selectors::validate(&self.external_selectors, &self.files, &self.roots, false)
+    }
+
+    fn validate_files(&self) -> Result<(), String> {
+        if self.files.is_empty()
             || self.files.len() > 128
             || self.files.windows(2).any(|pair| pair[0] >= pair[1])
         {
@@ -141,24 +138,13 @@ impl RuntimeEvidence {
                 return Err("Invalid or duplicate native runtime byte evidence".into());
             }
         }
-        if let Some(selectors) = &self.selectors {
-            selectors::validate(selectors, &self.files, &self.roots, self.schema == 3)?;
-        }
-        if let Some(selectors) = &self.external_selectors {
-            selectors::validate(selectors, &self.files, &self.roots, false)?;
-        }
         Ok(())
-    }
-
-    pub(super) fn schema(&self) -> u32 {
-        self.schema
     }
 
     // Recovery selectors are not an extra business-launch compatibility gate.
     // Actual startup still remeasures the original ABI and all recorded files.
     pub(super) fn same_runtime_files(&self, other: &Self) -> bool {
-        self.schema == other.schema
-            && self.files == other.files
+        self.files == other.files
             && self.roots.len() == other.roots.len()
             && self.roots.iter().all(|(label, path)| {
                 other.roots.get(label).is_some_and(|other_path| {
@@ -181,15 +167,12 @@ impl RuntimeEvidence {
             .position(|byte| *byte == 0)
             .map(|offset| proof_start + offset)
             .ok_or("Incomplete native runtime byte evidence")?;
-        let probe: Probe = serde_json::from_slice(&output[proof_start..end])
-            .map_err(|error| format!("Invalid native runtime byte evidence: {error}"))?;
-        let (raw, references, schema) = match probe {
-            Probe::Files(files) => (files, None, 1),
-            Probe::Selectors(probe) if matches!(probe.schema, 2 | 3) => {
-                (probe.files, Some(probe.references), probe.schema)
-            }
-            _ => return Err("Unsupported native runtime probe schema".into()),
-        };
+        let Probe {
+            files: raw,
+            references,
+            schema,
+        } = serde_json::from_slice(&output[proof_start..end])
+            .map_err(|error| format!("Unsupported native runtime probe: {error}"))?;
         if raw.is_empty() || raw.len() > 128 {
             return Err("Native runtime input inventory is empty or exceeds its bound".into());
         }
@@ -255,7 +238,7 @@ impl RuntimeEvidence {
             let same_target = crate::path_identity::equivalent_no_symlink_change(&path, recorded);
             #[cfg(not(target_os = "macos"))]
             let same_target = text(&path) == text(recorded);
-            if references.is_some() && !same_target {
+            if !same_target {
                 return Err("Native runtime file target changed during observation".into());
             }
             let local = roots.iter().find_map(|(label, root)| {
@@ -281,38 +264,21 @@ impl RuntimeEvidence {
             .iter()
             .map(|(label, path)| ((*label).into(), text(path)))
             .collect();
-        // Validate file ownership independently before processing selectors.
-        // Schema 1 is kept byte-for-byte compatible, with no invented paths.
         let mut evidence = Self {
-            schema: 1,
+            schema,
             roots: layouts,
             files,
-            selectors: None,
-            external_selectors: None,
+            selectors: Vec::new(),
+            external_selectors: Vec::new(),
         };
-        evidence.validate()?;
-        if let Some(references) = references {
-            evidence.selectors = Some(selectors::observe(
-                &references,
-                &evidence.files,
-                &evidence.roots,
-                schema == 3,
-            )?);
-            evidence.schema = schema;
-            if schema == 3 {
-                // Keep the previously proven early external continuations even
-                // if an original reference now defers while crossing codeRef.
-                evidence.external_selectors = Some(selectors::observe(
-                    &references,
-                    &evidence.files,
-                    &evidence.roots,
-                    false,
-                )?);
-            }
-            evidence.validate()?;
-        }
-        // Preserve the EXACT legacy ABI stdout (including startup output and
-        // its trailing newline). Old Binding.abi and L hashes are not rewritten.
+        // Selector resolution indexes recorded roots. Validate ownership first.
+        evidence.validate_files()?;
+        evidence.selectors =
+            selectors::observe(&references, &evidence.files, &evidence.roots, true)?;
+        // External continuations can be verified even before codeRef is ready.
+        evidence.external_selectors =
+            selectors::observe(&references, &evidence.files, &evidence.roots, false)?;
+        // The evidence frame is separate from the interpreter's ABI output.
         let mut abi_output = output[..start].to_vec();
         abi_output.extend_from_slice(&output[end + 1..]);
         Ok((evidence, abi_output))
@@ -320,7 +286,7 @@ impl RuntimeEvidence {
 
     /// The recovery worker already knows the exact codeRef it will prepare.
     /// Check only observed project native bytes through graph Git, without
-    /// promoting them into E or inferring new evidence for old bindings.
+    /// promoting them into the managed environment snapshot.
     pub(crate) fn preflight_project_code(
         &self,
         files: &Files,
@@ -330,9 +296,6 @@ impl RuntimeEvidence {
         code_ref: &str,
     ) -> Result<(), String> {
         self.validate()?;
-        if self.schema < 3 {
-            return Ok(());
-        }
         let rooted: Vec<_> = self
             .files
             .iter()
@@ -389,20 +352,9 @@ impl RuntimeEvidence {
                 return Err(format!("Native runtime root layout differs for {label}: recorded {recorded}, current {}; no cross-root reconstruction is authorized; preserving current workspace/state", target.display()));
             }
         }
-        if let Some(selectors) = &self.selectors {
-            if self.schema == 3 {
-                let snapshot = files.runtime_paths(version, single_root, roots)?;
-                for selector in selectors
-                    .iter()
-                    .chain(self.external_selectors.iter().flatten())
-                {
-                    selector.preflight_projected(&self.roots, &snapshot, project_ready)?;
-                }
-            } else {
-                for selector in selectors {
-                    selector.preflight()?;
-                }
-            }
+        let snapshot = files.runtime_paths(version, single_root, roots)?;
+        for selector in self.selectors.iter().chain(&self.external_selectors) {
+            selector.preflight_projected(&self.roots, &snapshot, project_ready)?;
         }
         let rooted: Vec<_> = self
             .files

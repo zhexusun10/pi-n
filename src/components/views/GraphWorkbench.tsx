@@ -1,7 +1,7 @@
 import { openEditSession, type EditSession } from "../../features/conversation/application/editSession";
 import React, { useRef, useState, useEffect, useLayoutEffect, useCallback, useMemo } from "react";
 import { ChevronsDownUp, ChevronsUpDown, ChevronLeft } from "lucide-react";
-import { t } from "../../i18n";
+import { localizeError, t } from "../../i18n";
 import { runPermissions, permissionSource, capabilityReason } from "../../lib/runCapabilities";
 import { manualNodeControl } from "../../features/workbench/selectors/graphControls";
 import { PlannerEditRestriction } from "./ChatBubbles";
@@ -15,7 +15,7 @@ import type {
   ChatMessage, RuntimeActivity, OpenWorkspaceFileRequest, TranscriptItem,
 } from "../../types";
 import type { PlannerStreamState } from "../../services/plannerStream";
-import { planningErrorForDisplay } from "../../services/planningRecovery";
+import { plannerInputView, planningErrorForDisplay } from "../../services/planningRecovery";
 import { ComposerDrafts } from "../../services/composerDrafts";
 import { conversationCursor, executionDestination, plannerDestination } from "../../features/conversation/domain/composerTarget";
 import { executionWithdrawals, projectWithdrawnSteers } from "../../lib/pendingSteers";
@@ -64,6 +64,8 @@ interface GraphWorkbenchProps extends Omit<MessageActions, "onEditMessage">, Ste
   plannerStream: PlannerStreamState;
   streamingPlanner?: boolean;
   recoveredPlanning?: PlanningSummary | null;
+  generation?: number;
+  plannerBase?: Snapshot;
   onContinuePlanner?: () => boolean | void | Promise<boolean | void>;
   retryDirectApproval?: () => Promise<boolean>;
   revertedPlannerSteerIds?: ReadonlySet<string>;
@@ -95,7 +97,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     config, pendingRequest, isPlanning, plannerStream, failedPlanning, recoveredPlanning, localReview,
     publishing, publicationFailed, onRequestConfirmation, onOpenEditor, nodes, edges, nodeTypes, edgeTypes, tokens,
   } = props;
-  const revoked = permissionSource(sourceState) === "revoked";
+  const revoked = !!sourceState.runId && permissionSource(sourceState) === "revoked";
   const locked = props.locked || revoked;
   const composerDrafts = useMemo(() => props.composerDrafts ?? new ComposerDrafts(), [props.composerDrafts, sourceState.runId]);
   // Output-only snapshots retain the event array. Don't rebuild the filtered
@@ -166,12 +168,18 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   const creatingNode = editor.creatingNode && routeType === "graph";
   const conversationViewKey = creatingNode ? JSON.stringify([currentRunKey, "create-node"])
     : JSON.stringify([currentRunKey, "conversation", paneKey, nodeView ? "node" : "main"]);
+  const inputView = plannerInputView(sourceState, props.plannerBase, props.streamingPlanner ? plannerStream : undefined);
   const { showLivePlanner, readySavedPlannerViewKey, extendsReadyPlannerHistory, plannerQueue, ...planner } = usePlannerConversationState({
-    state, deliveries: index.planner, routeType, isPlanning, plannerStream, streamingPlanner: props.streamingPlanner, recoveredPlanning, failedPlanning, transcriptRunId,
+    state, inputView, deliveries: index.planner, routeType, isPlanning, plannerStream, streamingPlanner: props.streamingPlanner, recoveredPlanning, failedPlanning, transcriptRunId,
     provisionalRunIdRef, effectiveMessages, revertedPlannerSteerIds,
   });
-  const planningFailure = !isPlanning && failedPlanning
-    ? planningErrorForDisplay(failedPlanning.error || (failedPlanning.status === "failed" ? t("规划阶段异常中断") : "")) : "";
+  // A failed background turn belongs in its own transcript, not in the
+  // foreground plan failure banner for an already delivered graph.
+  const failure = !isPlanning && failedPlanning && !planner.reviewPlannerIds.has(failedPlanning.planningId)
+    ? planningErrorForDisplay(failedPlanning.error || (failedPlanning.status === "failed" ? t("规划阶段异常中断") : ""),
+      state.turnOutcome?.status === "stopped" && state.runId === failedPlanning.runId && state.planningId === failedPlanning.planningId) : "";
+
+  const planningFailure = failure && t("规划未通过：") + localizeError(failure);
 
   const [graphPane, setGraphPane] = useState({ collapsed: false, generation: 0 });
   const [changesPaneRunKey, setChangesPaneRunKey] = useState<string | null>(null);
@@ -254,12 +262,16 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     : routeType === "serial"
       ? executionDestination(state, index.stopped, "task", serial.serialNode?.id, serial.serialExecution)
       : plannerDestination(state.runId, plannerQueue);
+  const admittedInput = destination?.kind === "planner" && inputView && !!props.streamingPlanner;
+  // Keep typing while the stream waits for its committed owner. A null
+  // destination cannot submit, interrupt or address a queue.
+  const waitingForPlanner = props.streamingPlanner && isPlanning && routeType !== "serial" && destination === null;
   const captureSubmissionView = useStableCallback(() => ({
-    cursor: conversationCursor(sourceState, destination),
+    cursor: conversationCursor(admittedInput ? inputView : sourceState, destination, props.generation),
     follow: viewport.prepareSubmissionFollow(),
   }));
   const openEditor = useStableCallback((message: ChatMessage, kind: "body" | "task" = "body") =>
-    openEditSession(sourceState, routeType, message, destination, effectiveMessages[0]?.id, kind));
+    openEditSession(sourceState, routeType, message, destination, effectiveMessages[0]?.id, kind, undefined, props.generation));
   const openMessage = useStableCallback((message: ChatMessage) => props.onEditMessage?.(openEditor(message)));
   const messages: MessageActions = {
     editingMessage: props.editingMessage, onEditMessage: props.onEditMessage ? openMessage : undefined, onCancelEditMessage: props.onCancelEditMessage,
@@ -267,7 +279,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     onSwitchMessageVersion: props.onSwitchMessageVersion, onEditMessageSubmit: props.onEditMessageSubmit, onSendMessage: props.onSendMessage,
   };
   const steer = useSteerPresentation({
-    ...messages, state, index, withdrawals, locked,
+    ...messages, state, index, withdrawals, locked: locked && !admittedInput,
     selected: nodeView ? selected : "", selectedMerger: nodeView ? selectedMerger : undefined,
     composerDrafts, turns: routeType === "serial" ? serial.serialTurns : node.nodeTurns,
     destination, pendingPlannerSteers: planner.pendingPlannerSteers,
@@ -277,6 +289,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   });
   const controls = useWorkbenchControls({
     state: sourceState, activity, routeType, selectedNode, selectedState: node.selectedState, selectedMerger,
+    latestAttempt: node.execution?.id === node.attempts.at(-1)?.id,
     publicationMergerSelected: node.publicationMergerSelected, isNodeMergerSelected: node.isNodeMergerSelected,
     nodeMergerTarget, active: props.active, locked, isPlanning, publishing, publicationFailed,
     onControl: props.onControl, onOpenApproval: props.onOpenApproval,
@@ -349,7 +362,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
       <FilePreviewContext.Provider value={showReview}>
       <OpenEditorContext.Provider value={openEditor}>
       <SubmissionViewContext.Provider value={captureSubmissionView}>
-      <PlannerEditRestriction.Provider value={!nodeView && routeType === "graph" ? capabilityReason(runPermissions(sourceState)?.editPlanner) : undefined}>
+      <PlannerEditRestriction.Provider value={!nodeView && routeType === "graph" ? capabilityReason(runPermissions(sourceState).editPlanner) : undefined}>
       <TranscriptEditLocked.Provider value={locked && (nodeView || routeType === "serial")}>
       <section key={currentRunKey}
         className={`workbench ${isResizing ? "resizing" : ""} ${showRightPane ? "graph-mode" : "dialogue-only-mode"} ${hasGraphPane && graphPaneCollapsed ? "graph-collapsed" : ""} ${rightPaneClosing ? "right-pane-closing" : ""} ${narrowGraphVisible && showRightPane ? "narrow-graph-visible" : ""} ${isPlanning ? "planning-active" : "historical-settled"} ${viewport.wasLivePlanning ? "was-live-planning" : ""}`}
@@ -392,7 +405,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
               isMainViewCompacting={serial.isMainViewWorking && ((showLivePlanner && plannerStream.compacting) || plannerHistoryCompacting)}
               compactingAttempts={compactingAttempts} setPlannerHistoryCompacting={setPlannerHistoryCompacting}
               onPlannerQueueAction={steer.onPlannerQueueAction} planningFailure={planningFailure} showExecutionOverview={showExecutionOverview}
-              onContinuePlanner={props.onContinuePlanner} mainComposerDisabled={revoked || !!props.editingMessage || (locked && !isPlanning)} />
+              onContinuePlanner={props.onContinuePlanner} mainComposerDisabled={(revoked && !admittedInput && !waitingForPlanner) || !!props.editingMessage || (locked && !isPlanning)} />
           )}
         </div>
         {hasGraphPane && graphPaneCollapsed && (

@@ -20,7 +20,7 @@ fn prepared_worker(standard_git: bool) -> (TempDir, PathBuf, Runtime, Job) {
     fs::write(source.join(".gitignore"), "__pycache__/\nignored/\n").unwrap();
     runtime.approve().unwrap();
     let mut parent = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut parent);
+    assert_admitted_source(&mut runtime, &mut parent);
     let path = Path::new(&parent.execution.worktree);
     workspace::prepare(&source, path, &parent.execution.before, &[]).unwrap();
     fs::create_dir_all(path.join("branch_b/__pycache__")).unwrap();
@@ -291,10 +291,6 @@ fn check_unknown_failure_in_source_direct_followup(standard_git: bool) {
     let mut retry = runtime.jobs().unwrap().remove(0);
     assert!(retry.continuation);
     assert!(retry.source_direct);
-    assert!(
-        !retry.materialize_source,
-        "direct recovery must not recreate a shadow snapshot"
-    );
     assert!(retry.preserved_workspace.is_none());
     assert_eq!(Path::new(&retry.execution.worktree), source.as_path());
     assert_eq!(runtime.state.phase, "followup");
@@ -746,7 +742,7 @@ fn interrupted_fan_in_merger_handoff_continues_and_resolves_after_restart() {
     runtime.approve().unwrap();
     let mut branches = runtime.jobs().unwrap();
     for job in &mut branches {
-        attach(&mut runtime, job);
+        assert_admitted_source(&mut runtime, job);
         let path = Path::new(&job.execution.worktree);
         workspace::prepare(&source, path, &job.execution.before, &[]).unwrap();
         fs::write(
@@ -908,7 +904,7 @@ fn interrupted_mid_view_handoff_before_prepared_recovers_on_continue_after_resta
     let (temp, source, mut runtime) = setup(true, graph);
     runtime.approve().unwrap();
     let mut parent = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut parent);
+    assert_admitted_source(&mut runtime, &mut parent);
     let parent_path = PathBuf::from(&parent.execution.worktree);
     workspace::prepare(&source, &parent_path, &parent.execution.before, &[]).unwrap();
     fs::write(parent_path.join("parent.txt"), "from parent\n").unwrap();
@@ -994,7 +990,7 @@ fn interrupted_followup_before_session_fork_recovers_after_restart() {
     let (temp, source, mut runtime) = setup(true, graph);
     runtime.approve().unwrap();
     let mut first = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut first);
+    assert_admitted_source(&mut runtime, &mut first);
     let first_path = PathBuf::from(&first.execution.worktree);
     workspace::prepare(&source, &first_path, &first.execution.before, &[]).unwrap();
     let first_session_dir = runtime.root.join("sessions").join(&first.execution.id);
@@ -1044,7 +1040,6 @@ fn interrupted_followup_before_session_fork_recovers_after_restart() {
     second.execution.before = runtime.state.nodes["first"].head.clone().unwrap();
     second.task = "second".into();
     second.parent_heads = vec![second.execution.before.clone()];
-    second.materialize_source = false;
     second.execution.worktree = runtime
         .run_workspace_root()
         .join("second-terminal")

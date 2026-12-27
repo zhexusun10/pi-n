@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { RequestError } from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import { Session as BaseSession } from './session.mjs';
+import { turnError } from './result.mjs';
 import { replay } from './content.mjs';
 import { enabledSettings } from './runtime.mjs';
 
@@ -226,10 +227,9 @@ export class Session extends BaseSession {
         }
         await this.report({ state: 'running' });
         await this.update({ sessionUpdate: 'user_message', messageId, content: prompt });
-        result = this.cancelled ? { stopReason: 'cancelled' } : await this.run(prompt, input, { userMessageId: messageId });
+        result = this.cancelled ? { stopReason: 'cancelled' } : await this.run(input, { userMessageId: messageId });
       } catch (error) {
-        const code = error instanceof RequestError ? error.code : -32603;
-        result = { stopReason: 'error', error: { code, message: error.message } };
+        result = turnError(error);
       }
       if (!this.closed) await this.endCursor();
       if (this.cancelled) result = { stopReason: 'cancelled' };

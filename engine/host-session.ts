@@ -1,5 +1,6 @@
 // Only a host-created session enters this composition point. Its queues,
 // tool loops, retries and subscribers share the lifetime of the same session.
+import { openingAdmission } from './execution-host.ts';
 import { contentText, getPromptCacheTtlMs, type AgentSession, type AssistantMessage } from './pi-compat.ts';
 import { bindPiQueue, interceptLoadout, piNestedTools } from './pi-session-compat.ts';
 import { reasoningDrop } from './contracts/reasoning-notice.ts';
@@ -30,6 +31,8 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
   const jobs = SessionJobs.forSession(session, () => boundToolExecution(session));
   const queue = bindSessionQueue(session, { bindPiQueue, contentText }, {
     admission: startup.admission,
+    opening: openingAdmission(process.env.PI_N_MODE, process.env.PI_N_NODE_EXECUTION_ID,
+      process.env.PI_N_CONTINUE_INTERRUPTED === 'true'),
     transport: () => host.transport,
     run: work => runToolExecution(session, work),
     isRpc: () => !!toolExecution(session),

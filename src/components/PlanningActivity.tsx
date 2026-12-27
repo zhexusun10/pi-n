@@ -1,6 +1,6 @@
 import type { EditMessage } from "../features/conversation/application/submission";
 import { t, localizeError } from "../i18n";
-import type { ChatMessage, TranscriptItem } from "../types";
+import type { ChatMessage } from "../types";
 import type { TranscriptRestoreAnchor } from "../services/conversationScroll";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, memo, useMemo } from "react";
 import { flushSync } from "react-dom";
@@ -17,13 +17,13 @@ import { useAutoTranscriptHistory } from "../hooks/useAutoTranscriptHistory";
 import type { EditTranscriptUser } from "./TranscriptRow";
 import { VirtualizedTranscript } from "./VirtualizedTranscript";
 import { plannerOutputStartsAtActiveGoal } from "../lib/plannerOutput";
-import { appendTranscriptPage, coversTranscriptWindow, normalizeTranscriptProjection, prependTranscriptWindow, retainTranscriptCoverage, targetTranscriptProjection, validateTranscriptPrepend, windowFromPage, type TranscriptProjectionMode, type TranscriptWindow } from "../services/transcriptWindow";
+import { appendTranscriptPage, coversTranscriptWindow, normalizeTranscriptProjection, prependTranscriptWindow, retainTranscriptCoverage, targetTranscriptProjection, validateTranscriptPrepend, windowFromPage, type TranscriptWindow } from "../services/transcriptWindow";
 import { markTranscriptPrepend, markTranscriptPrependIfReading, olderPageFits, transcriptScrollParent } from "../services/transcriptScroll";
 import { INITIAL_TRANSCRIPT_BYTES, OLDER_TRANSCRIPT_BYTES, SUMMARY_INITIAL_TRANSCRIPT_BYTES, SUMMARY_OLDER_TRANSCRIPT_BYTES, transcriptAutoFillBudget, TRANSCRIPT_REVEAL_FALLBACK_MS } from "../services/transcriptPaging";
 import { utf8Bytes } from "../lib/BoundedLruCache";
 import { TranscriptHistoryStatus } from "./TranscriptHistoryStatus";
 import { registerLiveExpandPreparer, type CardsTransitionPhase } from "./ActivitySummaryRow";
-import { collectHydrationRanges, extractHydratedCardPatches, hydrationKeyForItem, isItemHydrated, type HydratedCardPatch } from "../services/cardHydration";
+import { useTranscriptHydration } from "../hooks/useTranscriptHydration";
 
 type Props = {
   transcript: PlanningTranscript;
@@ -79,15 +79,8 @@ export const PlanningActivity = memo(function PlanningActivity(props: Props) {
 function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange, showUserTurns = false,
   skipFirstUser = false, onUserResize, onEditUser, dividerSources,
   sourceUserFallbacks, rowHeights, restoreAnchor, onRestoreScroll, onCompactingChange, cardsCollapsed = false, cardsTransition = "idle", staged = false }: Props) {
-  const { runId, planningIds, key, receipts: plannerReceipts, activeLiveId } = transcript;
+  const { runId, planningIds, key, activeLiveId } = transcript;
   const running = !!activeLiveId;
-  const [fullRequested, setFullRequested] = useState(false);
-  const [cardsUnsupported, setCardsUnsupported] = useState(false);
-  const [hydratedCards, setHydratedCards] = useState<Map<string, HydratedCardPatch>>(() => new Map());
-  const [hydratingKeys, setHydratingKeys] = useState<Set<string>>(() => new Set());
-  const hydratedCardsRef = useRef(hydratedCards);
-  hydratedCardsRef.current = hydratedCards;
-  const hydratingKeysRef = useRef<Set<string>>(new Set());
   const [initialSegments] = useState(() => {
     const loaded = new Map<string, TranscriptWindow>();
     for (const id of planningIds) {
@@ -103,14 +96,11 @@ function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange,
   const hasSummarySegments = [...segments.current.values()].some(w => normalizeTranscriptProjection(w) === "summary");
   const hasProjectedSegments = [...segments.current.values()].some(w => Boolean(normalizeTranscriptProjection(w)));
   const hasFullLoaded = segments.current.size > 0 && !hasSummarySegments;
-  const useSummaryOnly = (Boolean(cardsCollapsed) || cardsTransition === "expanding") && !fullRequested && !hasFullLoaded;
+  const useSummaryOnly = (Boolean(cardsCollapsed) || cardsTransition === "expanding") && !hasFullLoaded;
   const targetProjectionFor = useCallback((planningId: string, existing?: TranscriptWindow) =>
     targetTranscriptProjection(existing, {
-      full: fullRequested, summary: useSummaryOnly, cards: planningId !== activeLiveId && !cardsUnsupported,
-    }), [fullRequested, useSummaryOnly, activeLiveId, cardsUnsupported]);
-  useEffect(() => {
-    if (!cardsCollapsed) setFullRequested(false);
-  }, [cardsCollapsed]);
+      summary: useSummaryOnly, cards: planningId !== activeLiveId,
+    }), [useSummaryOnly, activeLiveId]);
   const output = useMemo(() => transcript.compose(segments.current), [transcript, segmentVersion]);
   const [readKey, setReadKey] = useState<string | null>(null);
   const ready = !planningIds.length || segments.current.has(planningIds.at(-1)!) || readKey === key;
@@ -211,7 +201,6 @@ function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange,
       if (signal.aborted) return;
       const latestAfterAwait = segments.current.get(id);
       const pageProj = normalizeTranscriptProjection(page);
-      if (requestProjection === "cards" && pageProj !== "cards") setCardsUnsupported(true);
       // Discard stale older pages if this revision switched projection while awaiting.
       if (latestAfterAwait && (normalizeTranscriptProjection(latestAfterAwait) !== pageProj || (before && latestAfterAwait.start !== before.start))) {
         return true;
@@ -317,22 +306,17 @@ function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange,
       if (id === activeLiveId) return false;
       const seg = segments.current.get(id);
       if (!seg || seg.keepProjection || normalizeTranscriptProjection(seg) !== "summary") return false;
-      const proj: TranscriptProjectionMode | undefined = !cardsUnsupported ? "cards" : undefined;
-      return !transcript.cached(id, proj) && !transcript.cached(id);
+      return !transcript.cached(id, "cards") && !transcript.cached(id);
     });
     if (!targets.length) return;
     const abort = new AbortController();
     const signal = combineAbortSignals(abort.signal, lifetime.current);
     for (const id of targets) {
       const seg = segments.current.get(id)!;
-      const proj: TranscriptProjectionMode | undefined = !cardsUnsupported ? "cards" : undefined;
-      const limit = proj === "cards" ? SUMMARY_OLDER_TRANSCRIPT_BYTES : OLDER_TRANSCRIPT_BYTES;
-      void transcript.read(id, { signal, before: seg.end, limit, projection: proj })
+      void transcript.read(id, { signal, before: seg.end, limit: SUMMARY_OLDER_TRANSCRIPT_BYTES, projection: "cards" })
         .then(page => {
           if (signal.aborted) return;
           const win = windowFromPage(page, !page.running);
-          const actualProj = normalizeTranscriptProjection(win);
-          if (proj === "cards" && actualProj !== "cards") setCardsUnsupported(true);
           const latest = segments.current.get(id);
           if (normalizeTranscriptProjection(latest) !== "summary") return;
           const upgrade = retainTranscriptCoverage(win, latest);
@@ -342,7 +326,7 @@ function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange,
         .catch(() => { /* Best-effort transition prefetch. */ });
     }
     return () => abort.abort();
-  }, [cardsTransition, key, runId, activeLiveId, cardsUnsupported, lifetime, publish, upgradeLivePlanningSummaryToFull]);
+  }, [cardsTransition, key, runId, activeLiveId, lifetime, publish, upgradeLivePlanningSummaryToFull]);
 
   // Planner turns are separate logs. Without this, opening a reviewed Run
   // whose latest turn fills two viewports would mount only the review and hide
@@ -400,8 +384,6 @@ function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange,
     // A terminal summary and file EOF can race the writer's final flush even
     // when the first page already contained some output. Recheck the newest
     // freshly-read terminal window twice, then suspend again once it is stable.
-    // Keep the counter in a ref scoped to (key, retry, running) so falling back
-    // from an unsupported `cards` projection does not wipe pending rechecks.
     const terminalChecksScope = `${key}:${retry}:${running ? 1 : 0}`;
     if (terminalChecksRef.current.scope !== terminalChecksScope) {
       terminalChecksRef.current = { scope: terminalChecksScope, map: new Map() };
@@ -476,8 +458,6 @@ function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange,
             publish(planningId, next);
             continue;
           }
-          if (targetProj === "summary" && pageProj !== "summary") setFullRequested(true);
-          if (targetProj === "cards" && pageProj !== "cards") setCardsUnsupported(true);
           if (!currentSameMode) {
             const scroller = transcriptScrollParent(sectionRef.current);
             if (scroller) transcriptAutoFillBudget(scroller).charge(normalizeTranscriptProjection(next) ? utf8Bytes(next.text) : (next.end - next.start));
@@ -548,61 +528,14 @@ function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange,
     };
   }, [key, retry, running, activeLiveId, publish, lifetime, runId, targetProjectionFor, recordPage]);
 
-  const requestFullTranscript = useCallback(() => setFullRequested(true), []);
-
-  const hydrateItems = useStableCallback((targetItems: readonly TranscriptItem[]) => {
-    const signal = lifetime.current;
-    if (!signal || signal.aborted) return;
-    const byPlanning = new Map<string, { items: TranscriptItem[]; keys: string[] }>();
-    for (const item of targetItems) {
-      if (!item.bodyOmitted) continue;
-      const itemKey = hydrationKeyForItem(item);
-      if (!itemKey || isItemHydrated(item, hydratedCardsRef.current.get(itemKey)) || hydratingKeysRef.current.has(itemKey)) continue;
-      const planningId = item.source;
-      if (!planningId || !segments.current.has(planningId)) continue;
-      const group = byPlanning.get(planningId) ?? { items: [], keys: [] };
-      group.items.push(item);
-      group.keys.push(itemKey);
-      byPlanning.set(planningId, group);
-    }
-    if (!byPlanning.size) return;
-    for (const [planningId, group] of byPlanning) {
-      const ranges = collectHydrationRanges(group.items);
-      if (!ranges.length) {
-        setFullRequested(true);
-        continue;
-      }
-      for (const k of group.keys) hydratingKeysRef.current.add(k);
-      setHydratingKeys(new Set(hydratingKeysRef.current));
-      void transcript.hydrate(planningId, ranges, signal)
-        .then(page => {
-          if (signal.aborted) return;
-          if (page.projection !== "hydrated") {
-            setFullRequested(true);
-            return;
-          }
-          const patches = extractHydratedCardPatches(page.content, group.items, planningId);
-          if (patches.size > 0) {
-            setHydratedCards(prev => {
-              const next = new Map(prev);
-              for (const [k, v] of patches) next.set(k, { ...next.get(k), ...v });
-              return next;
-            });
-          }
-        })
-        .catch(() => {
-          if (!signal.aborted) setFullRequested(true);
-        })
-        .finally(() => {
-          for (const k of group.keys) hydratingKeysRef.current.delete(k);
-          if (!signal.aborted) setHydratingKeys(new Set(hydratingKeysRef.current));
-        });
-    }
-  });
+  const { hydratedCards, hydratingKeys, hydrateItems, hydrationError, retryHydration } =
+    useTranscriptHydration(lifetime, (id, ranges, signal) =>
+      id && segments.current.has(id) ? transcript.hydrate(id, ranges, signal) : undefined);
 
   const projectionTag = hasSummarySegments ? ":summary" : hasProjectedSegments ? ":cards" : "";
 
   return <section ref={sectionRef} className="planning-activity" aria-label={t("规划活动记录")} aria-busy={!initialReady}>
+    {hydrationError && <p role="alert">{localizeError(hydrationError)} <button type="button" onClick={retryHydration}>{t("重试")}</button></p>}
     {error && <p role="alert">{localizeError(error)} <button type="button" onClick={() => {
       if (failedOlder.current) { setError(""); void loadOlder(); }
       else setRetry(value => value + 1);
@@ -614,7 +547,7 @@ function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange,
     {ready && !error && !output && <p>{t("没有可用的规划输出。")}</p>}
     {output && <div className="planning-activity-output">
       <TranscriptCatchUp.Provider value={catchingUp}>
-      <VirtualizedTranscript key={runId} parseCacheKey={`${key}:planning${projectionTag}`} output={output} inline sourceOrder={planningIds} plannerReceipts={plannerReceipts}
+      <VirtualizedTranscript key={runId} parseCacheKey={`${key}:planning${projectionTag}`} output={output} inline sourceOrder={planningIds}
         olderSource={olderSource} onReachTop={hasOlder && !error && !holdingOlder ? () => {
           // Before reveal, virtual-row measurements can clamp the scroller up.
           // That is not a history request; only the bounded auto-fill owns reads
@@ -632,7 +565,6 @@ function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange,
         onCompactingChange={onCompactingChange}
         cardsCollapsed={cardsCollapsed}
         cardsTransition={cardsTransition}
-        onExpandSummary={hasProjectedSegments ? requestFullTranscript : undefined}
         hydratedCards={hydratedCards}
         hydratingKeys={hydratingKeys}
         onHydrateItems={hasProjectedSegments ? hydrateItems : undefined}

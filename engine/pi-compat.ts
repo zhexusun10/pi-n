@@ -25,7 +25,10 @@ export type {
 } from '../pi/packages/coding-agent/src/index.ts';
 
 export { obj } from '../pi/packages/schema/src/index.ts';
-export { type AssistantMessage, type NestedToolCalls, contentText, getPromptCacheTtlMs } from '../pi/packages/ai/src/index.ts';
+export {
+  type AssistantMessage, type NestedToolCalls, type Tool, contentText, getPromptCacheTtlMs,
+  getCurrentTools, normalizeContext, lazyStream,
+} from '../pi/packages/ai/src/index.ts';
 export type { AgentToolCall, AgentToolCallOutcome } from '../pi/packages/agent/src/index.ts';
 export { isMcpServerOverride, mcpNamespace } from '../pi/packages/mcp/src/index.ts';
 export { writeRawStdout } from '../pi/packages/coding-agent/src/core/output-guard.ts';

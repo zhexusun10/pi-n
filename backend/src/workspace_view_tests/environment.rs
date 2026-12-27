@@ -22,10 +22,10 @@ fn automatic_environment_never_owns_same_named_project_files() {
     let store =
         crate::environment::Environments::new(&temp.path().join("data"), run, &config).unwrap();
     let initial = store.initialize(&source).unwrap();
-    assert_eq!(initial.domain.contract, "native-workspace-v4");
+    assert_eq!(initial.domain.contract, "native-workspace-v1");
     let generation = uuid::Uuid::new_v4().to_string();
     let before = store
-        .prepare(&target, &initial, &generation, &base, vec![], false, false)
+        .prepare(&target, &initial, &generation, &base, false, false)
         .unwrap();
     let state = store.state_root(&target).unwrap();
     let launch = config.launch.expanded(&target);
@@ -53,13 +53,13 @@ fn automatic_environment_never_owns_same_named_project_files() {
     fs::write(state.join(".agent-home/config"), "inherited state").unwrap();
     fs::create_dir_all(state.join(".runtime-cache/npm")).unwrap();
     fs::write(state.join(".runtime-cache/npm/cache"), "rebuildable").unwrap();
-    let after = store.seal(&target, &before, &base, vec![]).unwrap();
+    let after = store.seal(&target, &before, &base).unwrap();
     store
-        .verify_view(&target, &after.launch_ref, &after.environment_ref)
+        .verify_view(&target, &after)
         .unwrap();
     fs::write(state.join(".runtime-cache/npm/cache"), "cache changed").unwrap();
     store
-        .verify_view(&target, &after.launch_ref, &after.environment_ref)
+        .verify_view(&target, &after)
         .unwrap();
     assert_eq!(
         bytes(&target.join(".venv/native")),
@@ -372,8 +372,6 @@ fn completed_view_check_tolerates_recorded_generated_artifacts() {
     );
     save(&record, &view).unwrap();
 
-    // The completed-view check must not fail on that difference alone, and
-    // in-memory filtering must never rewrite the durable legacy evidence.
     let recorded_bytes = bytes(&record.join("view.json"));
     let recorded_checksum = bytes(&record.join("checksum"));
     verify_result(&node, &source, &head).unwrap();

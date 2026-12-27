@@ -266,10 +266,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
   const [draftConfig, setDraftConfig] = useState(() => ({ ...config }));
   const [autoApprove, setAutoApprove] = useState(config.autoApprove ?? true);
   const [postTaskReview, setPostTaskReview] = useState(config.postTaskReview ?? true);
-  const [plannerWriteTools, setPlannerWriteTools] = useState(config.plannerWriteTools ?? true);
+  const [isolatedWorkspacesEnabled, setIsolatedWorkspacesEnabled] = useState(config.isolatedWorkspacesEnabled ?? false);
   const [maxParallelInput, setMaxParallelInput] = useState(() => String(normalizeMaxParallel(config.maxParallel)));
   const [maxFeedbackInput, setMaxFeedbackInput] = useState(() => String(normalizeMaxFeedback(config.maxFeedback)));
-  const [feedbackEnabled, setFeedbackEnabled] = useState(config.feedbackEnabled ?? true);
+  const [feedbackEnabled, setFeedbackEnabled] = useState(config.feedbackEnabled ?? false);
   // Display-only preference, but it follows the same contract as the other
   // toggles: staged here, committed only when the settings save is accepted.
   const [autoExpandCot, setAutoExpandCotDraft] = useState(() => autoExpandCotEnabled());
@@ -347,10 +347,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
     setDraftConfig({ ...config });
     setAutoApprove(config.autoApprove ?? true);
     setPostTaskReview(config.postTaskReview ?? true);
-    setPlannerWriteTools(config.plannerWriteTools ?? true);
+    setIsolatedWorkspacesEnabled(config.isolatedWorkspacesEnabled ?? false);
     setMaxParallelInput(String(normalizeMaxParallel(config.maxParallel)));
     setMaxFeedbackInput(String(normalizeMaxFeedback(config.maxFeedback)));
-    setFeedbackEnabled(config.feedbackEnabled ?? true);
+    setFeedbackEnabled(config.feedbackEnabled ?? false);
   }, [config]);
   const save = async () => {
     if (savingRef.current) return;
@@ -376,7 +376,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
     setMaxFeedbackInput(String(maxFeedback));
     try {
       const ok = await onSaveConfig({
-        ...normalizeModelThinkingLevels(draftConfig, catalog), autoApprove, postTaskReview, plannerWriteTools,
+        ...normalizeModelThinkingLevels(draftConfig, catalog), autoApprove, postTaskReview, isolatedWorkspacesEnabled,
         maxParallel, maxFeedback, feedbackEnabled,
       }, hideCompileDraft);
       if (ok === false) {
@@ -458,10 +458,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
       setDraftConfig({ ...config });
       setAutoApprove(config.autoApprove ?? true);
       setPostTaskReview(config.postTaskReview ?? true);
-      setPlannerWriteTools(config.plannerWriteTools ?? true);
+      setIsolatedWorkspacesEnabled(config.isolatedWorkspacesEnabled ?? false);
       setMaxParallelInput(String(normalizeMaxParallel(config.maxParallel)));
       setMaxFeedbackInput(String(normalizeMaxFeedback(config.maxFeedback)));
-      setFeedbackEnabled(config.feedbackEnabled ?? true);
+      setFeedbackEnabled(config.feedbackEnabled ?? false);
       setAutoExpandCotDraft(autoExpandCotEnabled());
       setHideCompileDraft(undefined);
       setExecutionOverviewDraft(executionOverviewPreference());
@@ -659,9 +659,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
       className="modal-backdrop subtle-backdrop"
       inert={!isPresent || undefined}
       style={!isPresent ? { pointerEvents: "none" } : undefined}
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && isPresent && !savingRef.current && pendingLanguage === null) onClose();
-      }}
     >
       {/* Light translucent veil only: a full-screen backdrop-filter forced the
           browser onto a slow compositing path and made even modal scrolling
@@ -753,21 +750,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
               </label>
               <label className="settings-toggle-row">
                 <span>
-                  <strong>{t("挂载 Planner write 和 edit 工具")}</strong>
-                  <small>{t("允许 Planner 直接编辑项目文件；关闭后仅负责只读分析与规划。")}</small>
+                  <strong>{t("独立工作区")}</strong>
+                  <small>{t("允许 Planner 为节点分配独立工作区。关闭后，所有节点共享源工作区。")}</small>
                 </span>
                 <input
                   type="checkbox"
-                  checked={plannerWriteTools}
+                  checked={isolatedWorkspacesEnabled}
                   disabled={saving}
-                  onChange={(event) => { markDirty(); setPlannerWriteTools(event.target.checked); }}
-                  aria-label={t("挂载 Planner write 和 edit 工具")}
+                  onChange={(event) => { markDirty(); setIsolatedWorkspacesEnabled(event.target.checked); }}
+                  aria-label={t("独立工作区")}
                 />
               </label>
               <label className="settings-toggle-row">
                 <span>
                   <strong>{t("启用 Feedback")}</strong>
-                  <small>{t("支持在执行图中添加反馈回路，让节点根据下游结果自动返工优化。")}</small>
+                  <small>{t("支持在执行图中添加反馈回路，让节点根据下游反馈优化。")}</small>
                 </span>
                 <input
                   type="checkbox"

@@ -33,8 +33,7 @@ function parseFileChangeItem(value: unknown, fallbackPath?: string): FileChangeI
   };
 }
 
-/** Read either compact rows or the original tool-local observations. Null
- * entries still count when deciding whether a write had a single observation. */
+/** Compact rows and raw observations describe paths, not who created them. */
 function parseObservation(event: unknown) {
   if (!event || typeof event !== "object") return undefined;
   const record = event as Record<string, unknown>;
@@ -51,7 +50,6 @@ function parseObservation(event: unknown) {
   return {
     applied: record.piNFileMutationApplied === true,
     items: entries?.filter(item => item !== undefined),
-    created: !incomplete && entries?.length === 1 && entries[0]?.status === "added",
   };
 }
 
@@ -68,9 +66,8 @@ export function settledFileActivity(
 
   let createdFile: boolean | undefined;
   if (kind === "write") {
-    // The tool's exclusive-create result takes precedence over sampled existence.
+    // Keep an explicit tool result across multiple frames of the same call.
     createdFile = typeof creationResult === "boolean" ? creationResult : item.createdFile;
-    if (createdFile === undefined && observation?.created) createdFile = true;
   }
   return { createdFile, fileChanges: observation?.items ?? item.fileChanges };
 }

@@ -33,10 +33,11 @@ mod host;
 mod timing;
 pub(crate) mod mailbox;
 mod file_evidence;
-pub(crate) mod feedback_input;
+pub use crate::execution_contract::ExecutionInput;
 mod output_buffer;
 mod source_write_gate;
 mod tool_output;
+mod pi_adapter;
 #[cfg(all(test, feature = "fixture"))]
 mod tool_outcome_contract;
 pub(crate) use tool_output::{project_background_end, project_session_read_image};
@@ -66,7 +67,7 @@ use resident::{
     retain_source_services, serial_linger_key, serial_selection, ParkedSerial,
 };
 mod request;
-pub use request::{AgentKind, PiModelConfig, PiPrompt, PiRequest, PiRole};
+pub use request::{AgentKind, PiModelConfig, PiRequest, PiRole};
 mod launch;
 pub use launch::run_pi;
 pub(crate) use launch::{run_pi_scoped, run_planner_turn};
@@ -102,6 +103,8 @@ pub(crate) struct AcpCompilePolicy {
 pub(crate) static ACP_COMPILE: OnceLock<AcpCompilePolicy> = OnceLock::new();
 
 struct PendingRpcReply {
+    // A queue mutation needs the matching Pi command as well as its pipe ID.
+    queue_command: Option<&'static str>,
     tx: Option<mpsc::Sender<Result<Value, String>>>,
     expires_at: Option<Instant>,
 }
@@ -164,6 +167,9 @@ struct NodeRpc {
     planning_id: Option<String>,
     revision_run_id: Option<String>,
     run_id: Option<String>,
+    // Execution IDs alone are not Run capabilities. Keep this independent
+    // of the Planner-only Run and revision fields used by role checks.
+    execution_run_id: Option<String>,
 }
 type RpcRegistry = HashMap<String, Arc<NodeRpc>>;
 static NODE_RPC: OnceLock<Mutex<RpcRegistry>> = OnceLock::new();
@@ -203,10 +209,22 @@ impl ExecutionRegistration {
     }
 }
 
-pub(crate) fn execution_registration(id: &str) -> Result<Option<ExecutionRegistration>, String> {
+// A copied history can name an execution whose pipe belongs to another
+// Run. Check its live binding before returning the immutable instance
+// used by every subsequent reservation (including abort and catalog).
+pub(crate) fn execution_in_run(run: &str, id: &str) -> Result<Option<ExecutionRegistration>, String> {
+    find_execution(id, |rpc| rpc.execution_run_id.as_deref() == Some(run))
+}
+
+#[cfg(test)]
+fn execution_registration(id: &str) -> Result<Option<ExecutionRegistration>, String> {
+    find_execution(id, |_| true)
+}
+
+fn find_execution(id: &str, accepts: impl FnOnce(&NodeRpc) -> bool) -> Result<Option<ExecutionRegistration>, String> {
     Ok(rpc_registry()?
         .get(id)
-        .filter(|rpc| rpc.is_execution(id))
+        .filter(|rpc| rpc.is_execution(id) && accepts(rpc))
         .map(|rpc| ExecutionRegistration { id: id.into(), instance: rpc.instance.clone() }))
 }
 
@@ -250,6 +268,7 @@ enum RpcTarget<'a> {
     Execution(&'a ExecutionRegistration),
     Planner(&'a PlannerRegistration),
     Session { id: &'a str, instance: &'a str },
+    Queue { run: &'a str, id: &'a str, instance: &'a str, command: &'static str },
 }
 
 impl RpcTarget<'_> {
@@ -257,7 +276,7 @@ impl RpcTarget<'_> {
         let (id, instance) = match self {
             Self::Execution(bound) => (bound.id.as_str(), bound.instance.as_str()),
             Self::Planner(bound) => (bound.id.as_str(), bound.instance.as_str()),
-            Self::Session { id, instance } => (id, instance),
+            Self::Session { id, instance } | Self::Queue { id, instance, .. } => (id, instance),
         };
         let Some(rpc) = registry.get(id) else {
             return Ok(None);
@@ -273,6 +292,10 @@ impl RpcTarget<'_> {
             Self::Planner(bound) => rpc.is_scoped_planner(id)
                 && bound.planning_id == rpc.planning_id
                 && bound.revision_run_id == rpc.revision_run_id,
+            Self::Queue { run, .. } => {
+                (rpc.is_execution(id) && rpc.execution_run_id.as_deref() == Some(run))
+                    || (rpc.is_scoped_planner(id) && rpc.run_id.as_deref() == Some(run))
+            }
             Self::Session { .. } => rpc.is_execution(id) || rpc.is_scoped_planner(id),
         };
         Ok(matches.then_some(rpc))
@@ -293,7 +316,11 @@ impl RpcTarget<'_> {
         let std::collections::hash_map::Entry::Vacant(entry) = pending.entry(id.clone()) else {
             return Err("Duplicate pending Pi command".into());
         };
-        entry.insert(PendingRpcReply { tx, expires_at: None });
+        let queue_command = match self {
+            Self::Queue { command, .. } => Some(command),
+            _ => None,
+        };
+        entry.insert(PendingRpcReply { queue_command, tx, expires_at: None });
         Ok(Some(RpcLease { rpc: Arc::downgrade(rpc), id }))
     }
 }
@@ -463,7 +490,7 @@ pub fn terminate_node(run_id: &str, node: &str) {
 /// Cancel only the active Planner turn. A stopped planning owner
 /// also rejects a process that reaches registration after the request.
 pub fn stop_planning(run_id: &str) -> Result<(), String> {
-    process_control::stop_owner(&process_control::planning_owner(run_id))
+    process_control::stop_attempt(&process_control::planning_owner(run_id))
 }
 
 pub fn clean_model_error(error: &str) -> String {
@@ -634,11 +661,10 @@ pub fn execute(
     run_id: &str,
     config: &Config,
     execution: &Execution,
-    task: PiPrompt<'_>,
+    task: ExecutionInput<'_>,
     feedback_source: bool,
     agent_kind: AgentKind,
     resume_execution_id: Option<&str>,
-    continuation: bool,
     initial_recovery: bool,
     images: Option<&[crate::model::ImageAttachment]>,
     root: &Path,
@@ -646,7 +672,11 @@ pub fn execute(
 ) -> Result<String, ExecutionFailure> {
     #[cfg(feature = "fixture")]
     if config.engine == crate::fixture::ENGINE {
-        return crate::fixture::execute(execution, task.text, feedback_source, on_output)
+        let text = match task {
+            ExecutionInput::Text { text, .. } | ExecutionInput::Feedback { text, .. } => text,
+            ExecutionInput::Continue => "",
+        };
+        return crate::fixture::execute(execution, text, feedback_source, on_output)
             .map_err(Into::into);
     }
     if agent_kind == AgentKind::Serial
@@ -661,11 +691,6 @@ pub fn execute(
             "Serial Agent requires its source project and cannot use a managed environment".into(),
         );
     }
-    let task = if continuation {
-        "__pi_n_continue_interrupted__".into()
-    } else {
-        task
-    };
     let session_dir = crate::session_branch::files::node_directory(
         root,
         resume_execution_id.unwrap_or(&execution.id),
@@ -715,7 +740,6 @@ pub fn execute(
                     ("PI_N_MODE", "node".into()),
                     ("PI_N_AGENT_KIND", agent_kind.as_str().into()),
                     ("PI_N_NODE_EXECUTION_ID", execution.id.clone()),
-                    ("PI_N_CONTINUE_INTERRUPTED", continuation.to_string()),
                     ("PI_N_FEEDBACK_SOURCE", feedback_source.to_string()),
                     ("PI_N_ENVIRONMENT_DATA", root.to_string_lossy().into()),
                 ];
@@ -805,7 +829,6 @@ pub fn repair_feedback_verdict(
             true,
             agent_kind,
             resume_execution_id,
-            false,
             false,
             None,
             root,

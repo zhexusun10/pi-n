@@ -23,13 +23,13 @@ impl Inputs {
         runtime: &Runtime,
         ready: &[Node],
         alternatives: &[Node],
-        planned_private: Option<&BTreeSet<String>>,
+        planned_private: &BTreeSet<String>,
     ) -> Self {
         let state = &runtime.state;
         let mut nodes = BTreeMap::new();
         let mut can_reuse = false;
         for node in ready.iter().chain(alternatives) {
-            if planned_private.is_some_and(|ids| !ids.contains(&node.id)) {
+            if !planned_private.contains(&node.id) {
                 continue;
             }
             let current = &state.nodes[&node.id];
@@ -37,7 +37,6 @@ impl Inputs {
             // need the scheduler's physical ownership checks first.
             can_reuse |= current.continuation
                 || current.human_instruction
-                || current.shared_workspace
                 || current.feedback_workspace.is_some()
                 || current.head.is_some();
             let heads = nodes.entry(node.id.clone()).or_insert_with(BTreeSet::new);

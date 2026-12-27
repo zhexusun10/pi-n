@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::workspace::collect_source_snapshot;
 use crate::{
     compiler::{compile, downstream},
     engine,
@@ -6,7 +8,7 @@ use crate::{
     source_capture::source_lock,
     store::Store,
     trace_enabled,
-    workspace::{self, collect_source_snapshot},
+    workspace,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,6 +21,7 @@ use uuid::Uuid;
 mod completion;
 mod context;
 mod creation;
+pub(crate) use creation::CreationError;
 mod recovery;
 mod deletion;
 mod source_binding;
@@ -49,18 +52,19 @@ mod feedback_continuation;
 mod workspace_policy;
 
 /// Confirmation is tied to the completed result the user actually reviewed.
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ManualNodeConfirmation {
     pub id: String,
     pub revision: usize,
     pub head: Option<String>,
-    pub execution_id: Option<String>,
+    pub execution_id: String,
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ManualNodeRequest {
+    #[ts(type = "GraphNode")]
     pub node: Node,
     pub from: Option<String>,
     pub to: Option<String>,
@@ -103,14 +107,11 @@ pub struct Job {
     /// recorded Git commit; normal project outputs are inherited through Git.
     pub copy_from_workspace: Option<String>,
     pub history_edit: bool,
-    /// Admission and the worker must both see the committed Pi edit marker.
-    edit_seal: Option<[u8; 20]>,
+    /// A replacement or replay must still see the writer whose tip was verified.
+    writer_seal: Option<[u8; 20]>,
     pub feedback_source: bool,
     /// Bound user turn whose delivery must be reconciled with Pi's session.
     pub feedback_delivery_id: Option<String>,
-    /// First private batch of a plain-directory Run or promoted shared Run:
-    /// capture the source before any preparation/handoff.
-    pub materialize_source: bool,
     /// Explicit source-native ownership: adaptive shared Graph work or a
     /// post-publication follow-up. No worktree, composition or result commit.
     pub source_direct: bool,
@@ -271,11 +272,12 @@ impl Runtime {
     fn open_with(root: &Path, load_selected: bool) -> Result<Self, String> {
         fs::create_dir_all(root).map_err(|error| error.to_string())?;
         let lock = Arc::new(acquire(root)?);
-        Self::open_primary_with_lease(root, load_selected, lock)
+        Self::open_primary_with_lease(root, root, load_selected, lock)
     }
 
     pub(crate) fn open_primary_with_lease(
         root: &Path,
+        settings_root: &Path,
         load_selected: bool,
         lock: Arc<RuntimeLock>,
     ) -> Result<Self, String> {
@@ -289,7 +291,7 @@ impl Runtime {
         } else {
             Snapshot::default()
         };
-        Self::from_projection(Arc::new(AppContext::new(root, lock, &store)), store, state)
+        Self::from_projection(Arc::new(AppContext::new(root, settings_root, lock, &store)), store, state)
     }
 
     fn from_projection(app: Arc<AppContext>, store: Store, state: Snapshot) -> Result<Self, String> {
@@ -354,11 +356,6 @@ impl Runtime {
 
     pub(crate) fn into_snapshot(self) -> Snapshot { self.projection.state }
 
-    pub(crate) fn executions_mut(&mut self) -> impl Iterator<Item = &mut Execution> {
-        let state = &mut self.projection.state;
-        state.executions.iter_mut().chain(&mut state.mergers)
-    }
-
     pub(crate) fn refresh_warm_usage(&mut self) -> Result<(), String> {
         self.projection.state.warm_usage = self.store.warm_usage(&self.state.run_id)?;
         self.refresh_run_metrics();
@@ -387,11 +384,15 @@ impl Runtime {
     }
 
     /// Only an absent settings file may use the caller's initial configuration.
-    /// A corrupt/unreadable file must not silently restore a stale opt-in.
-    pub(crate) fn feedback_enabled(&self, fallback: bool) -> Result<bool, String> {
-        self.app.settings.load()
-            .map(|config| config.map_or(fallback, |c| c.feedback_enabled))
-            .map_err(|error| format!("Cannot read Feedback setting: {error}"))
+    /// Invalid preferences default off; filesystem errors still block admission.
+    pub(crate) fn apply_graph_settings(&self, config: &mut Config) -> Result<(), String> {
+        if let Some(saved) = self.app.settings.load()
+            .map_err(|error| format!("Cannot read Compile settings: {error}"))?
+        {
+            config.feedback_enabled = saved.feedback_enabled;
+            config.isolated_workspaces_enabled = saved.isolated_workspaces_enabled;
+        }
+        Ok(())
     }
 
     /// All graph ingress paths gate new routes, not retained historical work.
@@ -527,18 +528,7 @@ impl Runtime {
             }
         }
         if let EventKind::Failed { node, execution_id: Some(id), error, output_bytes, .. } = &mut kind {
-            // A feedback stop can surface as an ordinary startup error. An
-            // unrelated provider failure is not evidence of interruption.
-            if error.kind().interrupted() || self.feedback_interrupts(node) {
-                error.input_pending = self.state.executions.iter().rev()
-                    .find(|execution| execution.id == *id)
-                    .is_some_and(|execution| {
-                        // A transient read error must not discard claims.
-                        // Admission rechecks before it can send anything.
-                        *output_bytes == execution.output_bytes
-                            && self.prepared_input_unread(execution).unwrap_or(true)
-                    });
-            }
+            self.settle_node_input(node, id, *output_bytes, error);
             // A late checkout denial and its scheduling barrier must replay
             // together. Do not replace a user pause or a publication lifecycle.
             if error.kind() == FailureKind::WorkspaceDisk && !self.state.paused
@@ -563,21 +553,30 @@ impl Runtime {
         events: Vec<EventKind>,
         receipt: Option<&crate::store::CommandReceipt>,
     ) -> Result<(), String> {
-        self.commit_batch_with_receipt(events, None, receipt)
+        self.commit_batch_with_options(events, None, crate::store::CommitOptions {
+            receipt, ..Default::default()
+        })
+    }
+
+    pub(crate) fn emit_withdrawal(
+        &mut self, events: Vec<EventKind>, seal: &crate::store::WithdrawalSeal,
+    ) -> Result<(), String> {
+        self.commit_batch_with_options(events, None, crate::store::CommitOptions {
+            withdrawal: Some(seal), ..Default::default()
+        })
     }
 
     fn commit_batch(&mut self, events: Vec<EventKind>, baselines: Option<&mut crate::file_changes::DeferredBaselines>) -> Result<(), String> {
-        self.commit_batch_with_receipt(events, baselines, None)
+        self.commit_batch_with_options(events, baselines, Default::default())
     }
 
-    fn commit_batch_with_receipt(
+    fn commit_batch_with_options(
         &mut self,
         events: Vec<EventKind>,
         baselines: Option<&mut crate::file_changes::DeferredBaselines>,
-        receipt: Option<&crate::store::CommandReceipt>,
+        options: crate::store::CommitOptions<'_>,
     ) -> Result<(), String> {
-        let options = crate::store::CommitOptions { receipt, select_run: false };
-        if events.is_empty() && receipt.is_none() {
+        if events.is_empty() && options.receipt.is_none() && options.withdrawal.is_none() {
             return Ok(());
         }
         if events.iter().all(|kind| matches!(kind, EventKind::Output { .. })) {
@@ -679,13 +678,6 @@ impl Runtime {
             if !self.disk_permits.is_empty() {
                 for event in events {
                     match &event.kind {
-                        EventKind::SourceSnapshotted { .. } => {
-                            // Free-space probes now see the committed snapshot.
-                            // Do not count it again until every checkout finishes.
-                            for permit in self.disk_permits.values_mut() {
-                                permit.source_recorded();
-                            }
-                        }
                         EventKind::Prepared { execution_id, .. }
                         | EventKind::Finished { execution_id, .. }
                         | EventKind::Failed { execution_id: Some(execution_id), .. } => {
@@ -746,40 +738,7 @@ impl Runtime {
     }
 
     pub(crate) fn is_serial(&self) -> bool {
-        self.state.plan_type.as_deref() == Some("serial")
-    }
-
-    fn uses_legacy_file_channel(&self) -> bool {
-        self.state.nodes.values().any(|node| {
-            node.result
-                .as_ref()
-                .is_some_and(|result| !result.resource_refs.is_empty())
-        }) || self.state.executions.iter().any(|execution| {
-            execution
-                .input
-                .as_ref()
-                .is_some_and(|result| !result.resource_refs.is_empty())
-                || execution
-                    .result
-                    .as_ref()
-                    .is_some_and(|result| !result.resource_refs.is_empty())
-        }) || self
-            .state
-            .published_result
-            .as_ref()
-            .is_some_and(|descriptor| !descriptor.result.resource_refs.is_empty())
-    }
-
-    fn legacy_file_channel_error(&self) -> String {
-        "Unsupported workspace file format; start a new Run".into()
-    }
-
-    pub(crate) fn require_current_file_contract(&self) -> Result<(), String> {
-        if self.uses_legacy_file_channel() {
-            Err(self.legacy_file_channel_error())
-        } else {
-            Ok(())
-        }
+        !self.state.planner_workspaces()
     }
 
     /// Approval stays immutable; later Planner writes/publications advance the

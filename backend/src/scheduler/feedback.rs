@@ -55,50 +55,24 @@ pub(super) fn held_nodes(
     let pending: BTreeSet<_> = pending_sources.iter().copied().chain(queued).collect();
     // Consumers of a pending review must not start on a stale verdict,
     // even if the target has no remaining feedback budget.
-    if state.planner_workspaces() {
-        if pending.is_empty() {
-            return BTreeSet::new();
-        }
-        // A possible future rejection is not a dependency. Only hold the
-        // affected subgraph once a verdict can actually invalidate it.
-        let rejected = state
-            .pending_feedback
-            .iter()
-            .filter(|item| !item.accepted)
-            .map(|item| item.from.as_str())
-            .chain(pending_sources.iter().copied())
-            .collect::<BTreeSet<_>>();
-        let targets = state.graph.edges.iter().filter(|edge| {
-            edge.feedback && rejected.contains(edge.from.as_str()) && budget_available(state, edge)
-        });
-        return children.reachable(
-            pending
-                .into_iter()
-                .chain(targets.map(|edge| edge.to.as_str())),
-        );
+    if pending.is_empty() {
+        return BTreeSet::new();
     }
-    let mut busy = children.reachable(pending.iter().copied());
-    // A private verdict can outlive its last running writer while an
-    // unrelated peer retries. Never refill its invalidated branch.
-    let held_targets: BTreeSet<_> = state
+    // A possible future rejection is not a dependency. Only hold the
+    // affected subgraph once a verdict can actually invalidate it.
+    let rejected = state
         .pending_feedback
         .iter()
         .filter(|item| !item.accepted)
-        .map(|item| item.to.as_str())
-        .collect();
-    let mut checked = BTreeSet::new();
-    for edge in state.graph.edges.iter().filter(|edge| edge.feedback) {
-        let unresolved = pending.contains(edge.from.as_str())
-            || state.nodes.get(&edge.from).is_some_and(|node| {
-                matches!(node.status.as_str(), "waiting" | "dirty" | "running")
-            });
-        // Check budgets per sender, but walk a shared target only once.
-        if unresolved && budget_available(state, edge) && checked.insert(&edge.to) {
-            let scope = children.reachable([edge.to.as_str()]);
-            if held_targets.contains(edge.to.as_str()) || scope_has_running(state, &scope) {
-                busy.extend(scope);
-            }
-        }
-    }
-    busy
+        .map(|item| item.from.as_str())
+        .chain(pending_sources.iter().copied())
+        .collect::<BTreeSet<_>>();
+    let targets = state.graph.edges.iter().filter(|edge| {
+        edge.feedback && rejected.contains(edge.from.as_str()) && budget_available(state, edge)
+    });
+    children.reachable(
+        pending
+            .into_iter()
+            .chain(targets.map(|edge| edge.to.as_str())),
+    )
 }

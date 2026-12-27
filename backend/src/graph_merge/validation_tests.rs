@@ -371,8 +371,9 @@ fn inline_merger_stop_records_the_cancelled_reservation_on_replay() {
             |event| {
                 if let EventKind::Output { execution_id, text } = &event {
                     if text.contains("waiting-for-stop") {
-                        process_control::stop_merger(execution_id)?;
+                        let stop = process_control::MergerStop::capture(execution_id)?.unwrap();
                         runtime.emit(EventKind::ExecutionStopRequested { execution_ids: vec![execution_id.clone()] })?;
+                        stop.signal()?;
                     }
                 }
                 runtime.emit(event)

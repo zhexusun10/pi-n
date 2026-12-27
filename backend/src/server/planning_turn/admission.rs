@@ -40,7 +40,6 @@ pub(super) struct Admitted {
     pub repository: PathBuf,
     pub source: Arc<Mutex<()>>,
     pub original_goal: String,
-    pub legacy_steers: crate::session_branch::LegacyPlannerSteers,
     pub original_graph: Option<Graph>,
     pub continuation: Option<RetainedDraft>,
     pub started: Instant,
@@ -48,22 +47,19 @@ pub(super) struct Admitted {
 }
 
 pub(super) fn admit(lifecycle: &Lifecycle, mut request: TurnRequest) -> ApiResult<Admitted> {
-    let (kind, original_graph, original_goal, legacy_steers, root, replacement_id) = {
+    let (kind, original_graph, original_goal, root, replacement_id) = {
         let runtime = lifecycle.service.runtime.lock()?;
         let (kind, graph) = bind_run(&runtime, &mut request)?;
         let replacement_id = bind_replacement(&runtime.state, &mut request)?;
         if replacement_id.is_some() {
             crate::session_branch::ensure_planner_marker(&runtime.root, &runtime.state)?;
         }
-        let (goal, receipts) = if kind == TurnKind::New {
-            (request.goal.clone(), Default::default())
+        let goal = if kind == TurnKind::New {
+            request.goal.clone()
         } else {
-            (
-                runtime.state.original_goal.clone(),
-                crate::session_branch::legacy_planner_steers(&runtime.state),
-            )
+            runtime.state.original_goal.clone()
         };
-        (kind, graph, goal, receipts, runtime.root.clone(), replacement_id)
+        (kind, graph, goal, runtime.root.clone(), replacement_id)
     };
     let started = Instant::now();
     let created_at = std::time::SystemTime::now()
@@ -87,9 +83,11 @@ pub(super) fn admit(lifecycle: &Lifecycle, mut request: TurnRequest) -> ApiResul
         if runtime.state.run_id != lifecycle.owner {
             return Err(ApiError::conflict("Run changed during graph revision"));
         }
-        let unstarted = matches!(validate_continuation(&runtime.state, &request, &id)?,
-            EventKind::PlannerReviewFinished { planning, .. }
-                if planning.review_unstarted && planning.acceptance.is_some());
+        let unstarted = match validate_continuation(&runtime.state, &request, &id)? {
+            PlannerContinuation::Review { unstarted, .. } if kind == TurnKind::Review => unstarted,
+            PlannerContinuation::Ordinary { .. } if kind != TurnKind::Review => false,
+            _ => return Err(ApiError::conflict("Planner continuation target changed")),
+        };
         retained_draft(&runtime, &repository, &id, &mut request, unstarted)?
     } else {
         None
@@ -102,7 +100,6 @@ pub(super) fn admit(lifecycle: &Lifecycle, mut request: TurnRequest) -> ApiResul
         repository,
         source,
         original_goal,
-        legacy_steers,
         original_graph,
         continuation,
         started,
@@ -135,10 +132,8 @@ fn bind_replacement(state: &Snapshot, request: &mut TurnRequest) -> ApiResult<Op
 }
 
 fn bind_run(runtime: &Runtime, request: &mut TurnRequest) -> ApiResult<(TurnKind, Option<Graph>)> {
-    request.config.clear_legacy_workspace_settings();
     let Some(run_id) = request.target.run_id() else {
-        request.config.feedback_enabled =
-            runtime.feedback_enabled(request.config.feedback_enabled)?;
+        runtime.apply_graph_settings(&mut request.config)?;
         return Ok((TurnKind::New, None));
     };
     let config = &request.config;
@@ -161,12 +156,15 @@ fn bind_run(runtime: &Runtime, request: &mut TurnRequest) -> ApiResult<(TurnKind
     let review = if let Some(id) = request.target.continuation() {
         // A failed review's draft has not been approved. Retrying it as an
         // ordinary revision would dispatch its changes on the old approval.
-        matches!(
-            validate_continuation(&runtime.state, request, id)?,
-            EventKind::PlannerReviewFinished { .. }
-        )
+        match validate_continuation(&runtime.state, request, id)? {
+            PlannerContinuation::Ordinary { .. } => false,
+            PlannerContinuation::Review { .. } => {
+                request.target.pin_review(runtime.state.event_cursor());
+                true
+            }
+        }
     } else {
-        request.target.is_review()
+        request.target.is_automatic_review()
     };
     let config = &mut request.config;
     let initial = !runtime.state.events.iter().any(|event| {
@@ -180,7 +178,7 @@ fn bind_run(runtime: &Runtime, request: &mut TurnRequest) -> ApiResult<(TurnKind
     if let Some(frozen) = runtime.state.config.as_ref() {
         config.feedback_enabled = frozen.feedback_enabled;
         config.post_task_review = frozen.post_task_review;
-        config.planner_write_tools = frozen.planner_write_tools;
+        config.isolated_workspaces_enabled = frozen.isolated_workspaces_enabled;
     }
     let kind = if initial {
         TurnKind::InitialRetry
@@ -196,28 +194,37 @@ fn validate_continuation<'a>(
     state: &'a Snapshot,
     request: &TurnRequest,
     id: &str,
-) -> ApiResult<&'a EventKind> {
-    if request.target.is_review()
-        || request
-            .images
-            .as_ref()
-            .is_some_and(|items| !items.is_empty())
-        || !state
-            .planning
-            .as_ref()
-            .is_some_and(|latest| latest.planning_id == id)
+) -> ApiResult<PlannerContinuation<'a>> {
+    let ineligible = || ApiError::from("The selected Planner turn is no longer eligible for continuation");
+    if request.target.run_id() != Some(&state.run_id)
+        || request.target.continuation() != Some(id)
+        || request.images.as_ref().is_some_and(|items| !items.is_empty())
     {
-        return Err("The selected Planner turn is no longer eligible for continuation".into());
+        return Err(ineligible());
     }
-    state.planner_projection().continuation.map_err(|reason| match reason {
-        ContinuationError::Ineligible => "The selected Planner turn is no longer eligible for continuation".into(),
+    let planner = state.planner_projection();
+    let continuation = planner.continuation.map_err(|reason| match reason {
         ContinuationError::MissingFailure => "The failed Planner turn is not recorded".into(),
         ContinuationError::Replaced => ApiError::conflict(
             "The graph changed after this Planner turn; its draft can no longer be resumed safely",
         ),
-        ContinuationError::PrivateWorkspace => "Cannot continue this Planner turn: the workspace policy now uses source. Its private workspace and history are retained; send a new Planner message to work in source.".into(),
         ContinuationError::MissingWorkspace => "Missing Planner workspace".into(),
-    })
+        _ => ineligible(),
+    })?;
+    let (target, review) = match continuation {
+        PlannerContinuation::Review { planning_id, .. } => (planning_id, true),
+        PlannerContinuation::Ordinary { planning_id } => (planning_id, false),
+    };
+    if target != id {
+        return Err(ineligible());
+    }
+    // Preserve the first observation through preflight, including Compile selection.
+    if let TurnTarget::ContinueReview { seen, .. } = &request.target {
+        if !review || !state.observed(&state.run_id, *seen) || !planner.review_current(*seen) {
+            return Err(ApiError::conflict("Review target changed. Reload before continuing."));
+        }
+    }
+    Ok(continuation)
 }
 
 fn retained_draft(
@@ -239,12 +246,8 @@ fn retained_draft(
             .as_ref()
             .ok_or("Missing Planner workspace")?,
     );
-    // Never silently replay a legacy private turn against source:
-    // its edits and draft may depend on unpublished files.
-    if previous.workspace_execution_id.is_some()
-        || !crate::path_identity::same_path(&workspace, repository)
-    {
-        return Err("Cannot continue this Planner turn: the workspace policy now uses source. Its private workspace and history are retained; send a new Planner message to work in source.".into());
+    if !crate::path_identity::same_path(&workspace, repository) {
+        return Err("Unsupported Planner workspace: expected the bound source project".into());
     }
     if !workspace.is_dir() {
         return Err("The retained Planner workspace is missing".into());
@@ -253,7 +256,7 @@ fn retained_draft(
     // or invalid draft. Rebind only after the new attempt is admitted.
     let saved = runtime.state.planner_edit_for_attempt(previous_id);
     let (session_dir, session) =
-        planner_session_for_workspace(root, repository, &workspace, &runtime.state).map_err(|e| {
+        planner_session_for_workspace(root, repository, &runtime.state).map_err(|e| {
             if saved.is_some() { uncertain_edit(e) } else { ApiError::from(e) }
         })?;
     // The durable failure proves this review never reached Pi. Validate
@@ -269,7 +272,7 @@ fn retained_draft(
     let edit = if let Some((edit, attempts)) = saved {
         let proof = crate::session_branch::PlannerEditDelivery::inspect(
             &session_dir, &runtime.state.run_id, &workspace,
-            edit.input.marker.as_ref().map(|(cut, _)| cut), edit.instruction,
+            edit.input.session_cut.as_ref(), edit.instruction,
             edit.input.images.as_deref().unwrap_or_default(),
         ).map_err(uncertain_edit)?;
         request.goal = edit.instruction.to_owned();
@@ -295,13 +298,7 @@ fn retained_draft(
         fs::read(session_dir.join(format!("graph-{previous_id}.json"))).map_err(|error| {
             ApiError::internal(format!("Cannot read retained Planner draft: {error}"))
         })?;
-    // Pre-migration drafts carried the opening message. Never copy it into a new IR.
-    let mut value: serde_json::Value = serde_json::from_slice(&graph)
-        .map_err(|error| ApiError::internal(format!("Invalid retained Planner draft: {error}")))?;
-    if let Some(object) = value.as_object_mut() {
-        object.remove("originalGoal");
-    }
-    let graph: Graph = serde_json::from_value(value)
+    let graph: Graph = serde_json::from_slice(&graph)
         .map_err(|error| ApiError::internal(format!("Invalid retained Planner draft: {error}")))?;
     let graph = serde_json::to_vec(&graph).map_err(ApiError::internal)?;
     Ok(Some(RetainedDraft { session_dir, graph, edit }))
@@ -396,7 +393,7 @@ fn planner_continuation_detects_graph_changes_from_opening_message_edits() {
                 from_execution_id: "attempt".into(),
                 from_event_sequence: 0,
                 from_output_offset: None,
-                retained_steer_sequences: None,
+                retained_steer_sequences: vec![],
                 old_instruction: "old task".into(),
                 first_turn,
                 selected_version: None,
@@ -410,7 +407,7 @@ fn planner_continuation_detects_graph_changes_from_opening_message_edits() {
                 selected_version: None,
                 from_message_timestamp: None,
                 from_occurrence: None,
-                planner_cut: None,
+                planner_cut: crate::model::PlannerCut::default().for_attempt("next"),
             },
         ] {
             state.events.push(Event {
@@ -427,4 +424,10 @@ fn planner_continuation_detects_graph_changes_from_opening_message_edits() {
             state.events.pop();
         }
     }
+
+    // Even a matching, eligible ordinary attempt cannot satisfy a pinned review.
+    let mut pinned = request;
+    pinned.target.pin_review(state.event_cursor());
+    let err = validate_continuation(&state, &pinned, &planning.planning_id).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
 }

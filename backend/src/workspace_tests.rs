@@ -1501,7 +1501,13 @@ fn reclaimed_slots_remove_only_current_owned_git_metadata_and_orphans() {
     let slot = run.join("slot");
     workspace::prepare(&source, &slot, &base, &[]).unwrap();
     let metadata = workspace::private_git_dir(&slot).unwrap();
-    assert!(metadata.join("workspace-layout-v4").is_file());
+    let marker = metadata.join("workspace-layout-v1");
+    let bytes = fs::read(&marker).unwrap();
+    fs::write(&marker, "foreign layout").unwrap();
+    assert!(!workspace::has_private_git(&slot));
+    assert!(workspace::remove_private_git(&slot).is_err());
+    assert_eq!(fs::read(&marker).unwrap(), b"foreign layout");
+    fs::write(&marker, bytes).unwrap();
     workspace::remove_private_git(&slot).unwrap();
     assert!(workspace::private_git_dir(&slot).is_none());
     let orphan = run.join("orphan");
@@ -1788,7 +1794,6 @@ fn prepare_recovers_from_incomplete_or_unborn_private_git_metadata() {
     workspace::git(&source, &["commit", "-qm", "base"]).unwrap();
     let base = workspace::snapshot_repository(&source).unwrap();
 
-    // 1. Interrupted right after allocate_private_git: only workspace-layout-v4 exists.
     let allocated_only = slot(&temp, "allocated-only");
     fs::create_dir_all(&allocated_only).unwrap();
     super::allocate_private_git(&allocated_only).unwrap();
@@ -1801,7 +1806,6 @@ fn prepare_recovers_from_incomplete_or_unborn_private_git_metadata() {
         "base"
     );
 
-    // 2. Interrupted right after git init: HEAD exists as an unborn branch without a commit.
     let unborn = slot(&temp, "unborn");
     fs::create_dir_all(&unborn).unwrap();
     super::allocate_private_git(&unborn).unwrap();
@@ -1811,7 +1815,6 @@ fn prepare_recovers_from_incomplete_or_unborn_private_git_metadata() {
     assert!(workspace::has_private_git(&unborn));
     assert_eq!(fs::read_to_string(unborn.join("keep.txt")).unwrap(), "base");
 
-    // 3. Unsupported legacy metadata (HEAD without workspace-layout-v4) is still refused.
     let legacy = slot(&temp, "legacy");
     fs::create_dir_all(&legacy).unwrap();
     let metadata = legacy

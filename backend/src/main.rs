@@ -6,6 +6,11 @@ fn main() {
         println!("{}", pi_n::api_contract::browser_api_media_type());
         return;
     }
+    // Standalone clients use the same offline registry as the generated app.
+    if std::env::args().nth(1).as_deref() == Some("--api-inventory") {
+        println!("{}", pi_n::api_contract::command_inventory());
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--pi-n-env-tool") {
         let status = match pi_n::environment_discovery::tool(std::env::args().skip(2).collect())
         {
@@ -93,12 +98,19 @@ fn main() {
     }
 
     let mut options = pi_n::server::ServerOptions::from_env();
-    for argument in std::env::args().skip(1) {
+    let mut arguments = std::env::args().skip(1);
+    while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--desktop-sidecar" => {
-                options.emit_ready = true;
-                options.shutdown_on_stdin_eof = true;
-                options.allow_desktop_origins = true;
+                let release = arguments.next();
+                let media_type = arguments.next();
+                options = pi_n::server::ServerOptions::desktop_sidecar(
+                    release.as_deref().unwrap_or_default(),
+                    media_type.as_deref().unwrap_or_default(),
+                ).unwrap_or_else(|error| {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                });
             }
             "--ready-protocol" => {
                 options.emit_ready = true;

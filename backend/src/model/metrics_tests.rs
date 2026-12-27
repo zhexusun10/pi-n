@@ -130,38 +130,14 @@ fn live_output_updates_session_usage_before_the_terminal_event() {
 }
 
 #[test]
-fn the_log_tail_reports_the_newest_prompt_for_legacy_metrics() {
-    // A tail fragment may begin mid-record; that line is simply skipped.
-    let tail = concat!(
-            "{\"type\":\"tool_execution_end\",\"isError\",\n",
-            "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input\":40,\"cacheRead\":1960,\"output\":10}}}",
-            "\n{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input\":0,\"output\":3}}}",
-            "\n{\"type\":\"pi_n_process_exited\",\"elapsedMs\":10}",
-            "\n[stderr] prefer the last real prompt\n",
-        );
-    assert_eq!(
-        parse_context_from_tail(tail),
-        Some(SessionContext {
-            tokens: 2_010,
-            peak: 2_010,
-            window: None
-        })
-    );
-    assert_eq!(parse_context_from_tail(""), None);
-    assert_eq!(parse_context_from_tail("not json\n{}"), None);
-}
-
-#[test]
-fn harness_settings_default_on_and_preserve_explicit_opt_outs() {
+fn harness_settings_preserve_defaults_and_explicit_choices() {
     let legacy: Config = serde_json::from_value(serde_json::json!({
         "repository": "repo", "model": "provider/model", "maxParallel": 1
     }))
     .unwrap();
     assert!(legacy.auto_approve);
-    assert!(legacy.planner_write_tools);
+    assert!(!legacy.isolated_workspaces_enabled);
     assert!(legacy.post_task_review);
-    assert!(legacy.isolate_parallel_nodes);
-    assert!(!legacy.strict_workspace_isolation);
     assert!(!legacy.feedback_enabled);
     let missing_defaults: Config = serde_json::from_value(serde_json::json!({
         "repository": "repo", "model": "provider/model"
@@ -186,17 +162,16 @@ fn harness_settings_default_on_and_preserve_explicit_opt_outs() {
     assert_eq!(normalize_max_feedback(99), 40);
     let disabled: Config = serde_json::from_value(serde_json::json!({
         "repository": "repo", "model": "provider/model", "maxParallel": 1,
-        "autoApprove": false, "plannerWriteTools": false,
-        "postTaskReview": false, "isolateParallelNodes": false, "strictWorkspaceIsolation": true,
+        "autoApprove": false, "isolatedWorkspacesEnabled": true,
+        "postTaskReview": false,
         "feedbackEnabled": true
     }))
     .unwrap();
     let restored: Config = serde_json::from_value(serde_json::to_value(disabled).unwrap()).unwrap();
     assert!(!restored.auto_approve);
-    assert!(!restored.planner_write_tools);
+    assert!(restored.isolated_workspaces_enabled);
+    assert!(serde_json::to_value(&restored).unwrap().get("plannerWriteTools").is_none());
     assert!(!restored.post_task_review);
-    assert!(!restored.isolate_parallel_nodes);
-    assert!(restored.strict_workspace_isolation);
     assert!(restored.feedback_enabled);
 }
 
@@ -279,6 +254,7 @@ fn planning_turn(id: &str, input: usize, messages: usize) -> PlanningSummary {
             usage: TokenUsage {
                 input,
                 total_tokens: input,
+                consumed_tokens: input,
                 ..Default::default()
             },
             ..Default::default()
@@ -382,6 +358,7 @@ fn session_execution(
                 input,
                 output,
                 total_tokens: input + output,
+                consumed_tokens: input + output,
                 ..Default::default()
             },
             context_tokens: context.0,
@@ -510,7 +487,6 @@ fn session_context_keeps_the_newer_turn_after_a_compaction() {
     let mut compacted = session_execution("compacted", "session-a", 100, 10, (12_000, 40_000));
     compacted.started_at = 3_000;
     compacted.completed_at = Some(4_000);
-    // A legacy attempt without context must not erase recorded sessions.
     let mut legacy = session_execution("legacy", "session-a", 50, 5, (0, 0));
     legacy.started_at = 5_000;
     legacy.completed_at = Some(6_000);
@@ -524,57 +500,25 @@ fn session_context_keeps_the_newer_turn_after_a_compaction() {
 }
 
 #[test]
-fn legacy_usage_backfills_consumed_tokens_once() {
-    let mut usage = TokenUsage {
-        input: 100,
-        output: 50,
-        cache_write: 10,
-        ..Default::default()
-    };
-    usage.backfill_consumed_tokens();
-    assert_eq!(usage.consumed_tokens, 160);
-    usage.backfill_consumed_tokens();
-    assert_eq!(usage.consumed_tokens, 160);
-
-    let mut explicit = TokenUsage {
-        input: 100,
-        output: 50,
-        cache_write: 10,
-        consumed_tokens: 999,
-        ..Default::default()
-    };
-    explicit.backfill_consumed_tokens();
-    assert_eq!(explicit.consumed_tokens, 999);
+fn persisted_metrics_require_measured_counters_including_zero() {
+    let current = serde_json::to_value(ExecutionMetrics::default()).unwrap();
+    assert_eq!(serde_json::from_value::<ExecutionMetrics>(current.clone()).unwrap(), ExecutionMetrics::default());
+    for (field, key) in [("", "contextTokens"), ("", "contextPeak"), ("", "usage"), ("/usage", "consumedTokens")] {
+        let mut incomplete = current.clone();
+        incomplete.pointer_mut(field).unwrap().as_object_mut().unwrap().remove(key).unwrap();
+        assert!(serde_json::from_value::<ExecutionMetrics>(incomplete).is_err(), "{key}");
+    }
 }
 
 #[test]
-fn snapshot_backfills_legacy_planning_consumed_tokens() {
-    let mut state = Snapshot::default();
-    let mut summary = planning_turn("legacy", 0, 1);
-    summary.roles.get_mut("planner").unwrap().usage = TokenUsage {
-        input: 100,
-        output: 50,
-        cache_write: 10,
-        total_tokens: 200,
-        ..Default::default()
-    };
-    state.planning = Some(summary.clone());
-    state.planning_turns.insert("legacy".into(), summary);
-
-    state.backfill_consumed_tokens();
-
-    assert_eq!(
-        state.planning.as_ref().unwrap().roles["planner"]
-            .usage
-            .consumed_tokens,
-        160
-    );
-    assert_eq!(
-        state.planning_turns["legacy"].roles["planner"]
-            .usage
-            .consumed_tokens,
-        160
-    );
+fn usage_derives_consumption_on_ingress_and_preserves_recorded_zero() {
+    let usage = TokenUsage::from_message_usage(&serde_json::json!({
+        "input":100, "output":50, "cacheWrite":10, "cacheRead":900
+    }));
+    assert_eq!(usage.consumed_tokens, 160);
+    let mut total = TokenUsage::default();
+    total.accumulate(&TokenUsage { consumed_tokens: 0, ..usage });
+    assert_eq!(total.consumed_tokens, 0);
 }
 
 #[test]
@@ -643,7 +587,7 @@ fn node_edit_replay_separates_the_cut_from_the_pending_writer() {
         "type":"conversation_edited", "sequence":sequence, "timestamp":1,
         "nodes":["node"], "target":"node", "instruction":"edited", "old_instruction":"old",
         "from_execution_id":"cut", "from_event_sequence":1, "from_output_offset":end,
-        "writer_execution_id":"writer", "first_turn":false
+        "writer_execution_id":"writer", "retained_steer_sequences":[], "first_turn":false
     });
     for (sequence, end) in [(10, 42), (11, 17)] {
         let mut event = edit(sequence, end);
@@ -691,7 +635,7 @@ fn node_edit_replay_separates_the_cut_from_the_pending_writer() {
 }
 
 #[test]
-fn node_edit_replay_defaults_legacy_events_to_the_cut_attempt() {
+fn same_session_edit_uses_the_cut_attempt_and_requires_a_retained_index() {
     let mut state = Snapshot {
         executions: ["first", "second", "third"]
             .map(|id| session_execution(id, "same", 0, 0, (0, 0)))
@@ -699,12 +643,14 @@ fn node_edit_replay_defaults_legacy_events_to_the_cut_attempt() {
         ..Snapshot::default()
     };
     state.nodes.insert("node".into(), NodeState::default());
-    let edit: Event = serde_json::from_value(serde_json::json!({
+    let mut payload = serde_json::json!({
         "type":"conversation_edited", "sequence":4, "timestamp":1,
         "nodes":["node"], "target":"node", "instruction":"edited", "old_instruction":"old",
         "from_execution_id":"second", "from_event_sequence":2, "first_turn":false
-    }))
-    .unwrap();
+    });
+    assert!(serde_json::from_value::<Event>(payload.clone()).is_err());
+    payload["retained_steer_sequences"] = serde_json::json!([]);
+    let edit: Event = serde_json::from_value(payload).unwrap();
     assert!(serde_json::to_value(&edit)
         .unwrap()
         .get("writer_execution_id")

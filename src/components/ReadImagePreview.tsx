@@ -37,10 +37,7 @@ function Preview({ image, file, scope }: {
 
   useEffect(() => {
     if (inline !== undefined || scope?.runId.startsWith("pending-")) return;
-    // Pi read paths are filesystem paths (Pi does not strip a leading @), so
-    // keep literal @, #, ? and % characters intact.
-    const path = file;
-    if (!scope?.runId || (!snapshot && !path)) {
+    if (!scope?.runId || !snapshot) {
       setLoaded(null);
       return;
     }
@@ -48,9 +45,7 @@ function Preview({ image, file, scope }: {
     const { signal } = abort;
     let url: string | undefined;
     void loadImage(signal, async () => {
-      const blob = snapshot
-        ? await imageApi.getReadImage(scope.runId, snapshot, signal)
-        : await imageApi.getWorkspaceImage(scope.runId, path, scope.executionId, signal);
+      const blob = await imageApi.getReadImage(scope.runId, snapshot, signal);
       signal.throwIfAborted();
       url = registerImageBlobUrl(URL.createObjectURL(blob), blob);
       await decodeImageUrl(url, signal);
@@ -67,7 +62,7 @@ function Preview({ image, file, scope }: {
         URL.revokeObjectURL(url);
       }
     };
-  }, [file, inline, scope, snapshot]);
+  }, [inline, scope, snapshot]);
 
   return <div className="read-image-preview">
     {src === null || (src && src === failedSrc) ? <span role="status">{t("无法加载图片")} · {file || name}</span>
@@ -76,7 +71,6 @@ function Preview({ image, file, scope }: {
         <button type="button" aria-label={t("图片预览")} onClick={() => setOpen(true)}>
           <img src={src} alt={name} onError={() => setFailedSrc(src)} />
         </button>
-        {image.kind === "workspace" && <span>{t("预览当前文件")}</span>}
         {open && <ImagePreviewModal images={[{ src, name, alt: name, workspacePath: file }]}
           index={0} onClose={() => setOpen(false)} />}
       </>}

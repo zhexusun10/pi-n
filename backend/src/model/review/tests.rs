@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{apply, Execution, NodeState, Verdict};
+use crate::model::{apply, Execution, NodeState};
 use crate::snapshot_view::snapshot_metadata;
 use serde_json::json;
 
@@ -11,7 +11,7 @@ fn execution(id: &str) -> Execution {
 }
 
 fn delivery() -> Snapshot {
-    Snapshot {
+    let mut state = Snapshot {
         run_id: "run".into(),
         lifecycle: crate::model::RunState::fixture("completed", true),
         config: Some(
@@ -32,7 +32,9 @@ fn delivery() -> Snapshot {
         .into(),
         executions: vec![execution("first")],
         ..Default::default()
-    }
+    };
+    append(&mut state, EventKind::Settled);
+    state
 }
 
 fn append(state: &mut Snapshot, kind: EventKind) {
@@ -61,7 +63,7 @@ fn plan() -> PlanningSummary {
 fn started() -> Snapshot {
     let mut state = delivery();
     let mut planning = plan();
-    planning.acceptance = Some(Acceptance::for_delivery(&state, "first"));
+    planning.review = Some(ReviewDelivery { execution_id: "first".into() });
     append(
         &mut state,
         EventKind::SharedWorkspaceReviewRequested {
@@ -76,26 +78,13 @@ fn terminal(scenario: &str) -> Snapshot {
     let mut state = started();
     let mut planning = state.planning.clone().unwrap();
     planning.status = Some("success".into());
-    let report = planning.acceptance.as_mut().unwrap();
-    report.items[0].verdict = Some(Verdict::Passed);
-    report.items[0].evidence = Some("Executed the check".into());
-    report.status = AcceptanceStatus::Passed;
     let approval_required = scenario == "approval";
     match scenario {
         "passed" => {}
         "approval" | "rework" => {
-            report.status = AcceptanceStatus::ChangesRequested;
-            report.items[0].verdict = Some(Verdict::Failed);
             state.nodes.get_mut("task").unwrap().status = "dirty".into();
         }
-        "missing" => report.items[0].evidence = None,
         "failed" => planning.fail("review interrupted"),
-        "legacy" | "legacy-failed" => {
-            planning.acceptance = None;
-            if scenario == "legacy-failed" {
-                planning.fail("legacy interruption");
-            }
-        }
         _ => panic!("unexpected scenario"),
     }
     append(
@@ -109,82 +98,76 @@ fn terminal(scenario: &str) -> Snapshot {
 }
 
 #[test]
-fn browser_scheduler_and_headless_share_the_delivery_contract() {
-    let mut disabled = delivery();
-    disabled.config.as_mut().unwrap().post_task_review = false;
-    let mut stale = terminal("passed");
-    append(
-        &mut stale,
-        EventKind::NodeTaskUpdated {
-            node: "task".into(),
-            task: "replacement".into(),
-        },
-    );
+fn reworking_the_delivered_node_keeps_the_approval_gate_and_never_reports_a_pass() {
+    let mut state = started();
+    let mut planning = state.planning.clone().unwrap();
+    planning.status = Some("success".into());
+    append(&mut state, EventKind::GraphRevised {
+        graph: None,
+        invalidated: vec!["task".into()],
+        planning_id: planning.planning_id.clone(),
+        planning: planning.clone(),
+        source_head: None,
+    });
+    append(&mut state, EventKind::PlannerReviewFinished { planning, approval_required: true });
+    assert_eq!(state.superseded_execution_ids, ["first"]);
+    let view = snapshot_metadata(&state).unwrap();
+    assert_eq!(view["turnOutcome"]["status"], "awaiting_approval");
+}
+
+#[test]
+fn delivery_stays_complete_before_during_and_after_a_background_turn() {
+    let original = snapshot_metadata(&delivery()).unwrap()["turnOutcome"].clone();
+    assert_eq!(original["status"], "completed");
+    for state in [delivery(), started(), terminal("passed"), terminal("failed")] {
+        let view = snapshot_metadata(&state).unwrap();
+        assert_eq!(view["turnOutcome"], original);
+        assert!(!state.can_resume());
+        assert!(view.get("reviewState").is_none());
+        assert!(view["planning"].get("acceptance").is_none());
+    }
     let mut next = terminal("failed");
     next.executions.push(execution("next"));
-    // A new delivery supersedes even a failed review with a retained draft.
-    append(
-        &mut next,
-        EventKind::PublicationCompleted { head: "new".into() },
-    );
-    let mut paused = terminal("failed");
-    append(&mut paused, EventKind::Paused { paused: true });
+    append(&mut next, EventKind::PublicationCompleted { head: "new".into() });
+    assert_eq!(next.review_target().unwrap().execution, "next");
+    assert!(next.planner_projection().continuation.is_err());
+}
 
-    for (state, status, retry, blocks, visible) in [
-        (delivery(), "pending", Some("resume"), true, false),
-        (disabled, "disabled", None, false, false),
-        (started(), "running", None, true, true),
-        (terminal("passed"), "passed", None, false, true),
-        (terminal("rework"), "changes_requested", None, true, true),
-        (terminal("approval"), "changes_requested", None, false, true),
-        (
-            terminal("failed"),
-            "unverified",
-            Some("continue_planner"),
-            true,
-            true,
-        ),
-        (terminal("missing"), "unverified", None, true, false),
-        (terminal("legacy"), "legacy", None, false, false),
-        (
-            terminal("legacy-failed"),
-            "unverified",
-            Some("continue_planner"),
-            true,
-            false,
-        ),
-        (paused, "unverified", None, true, true),
-        (stale, "stale", None, false, false),
-        (next, "pending", Some("resume"), true, false),
-    ] {
-        let recorded = state.planning.clone();
-        let browser = snapshot_metadata(&state).unwrap();
-        let model = state.planner_projection();
-        let review = &browser["reviewState"];
-        assert_eq!(review["status"], status, "{browser}");
-        assert_eq!(review["blocksCompletion"], blocks, "{browser}");
-        assert_eq!(model.completion_error().is_some(), blocks, "{browser}");
-        assert_eq!(review["retry"].as_str(), retry, "{browser}");
-        assert_eq!(
-            model.pending().is_some(),
-            retry == Some("resume"),
-            "{browser}"
-        );
-        assert_eq!(browser["canResume"], state.can_resume(), "{browser}");
-        assert_eq!(
-            browser["canContinuePlanner"],
-            retry == Some("continue_planner"),
-            "{browser}"
-        );
-        assert_eq!(
-            browser["planning"].get("acceptance").is_some(),
-            visible,
-            "{browser}"
-        );
-        if state.executions.len() == 2 {
-            assert_eq!(review["executionId"], "next");
+#[test]
+fn stale_or_incomplete_drafts_cannot_be_continued() {
+    for case in ["passed", "running", "pause", "stop", "superseded", "undelivered",
+        "republished", "workspace", "mismatched failure", "unversioned"] {
+        let mut state = match case {
+            "passed" => terminal(case),
+            "running" => started(),
+            "workspace" => {
+                let mut state = started();
+                let mut planning = state.planning.clone().unwrap();
+                planning.worktree = None;
+                planning.fail("interrupted");
+                append(&mut state, EventKind::PlannerReviewFinished {
+                    planning, approval_required: false,
+                });
+                state
+            }
+            _ => terminal("failed"),
+        };
+        match case {
+            "pause" => append(&mut state, EventKind::Paused { paused: true }),
+            "mismatched failure" => state.planning.as_mut().unwrap().worktree = Some("foreign".into()),
+            "unversioned" => state.events.last_mut().unwrap().sequence = i64::MAX,
+            "stop" => append(&mut state, EventKind::StopRequested),
+            "superseded" => state.superseded_execution_ids.push("first".into()),
+            "undelivered" => state.nodes.get_mut("task").unwrap().status = "dirty".into(),
+            "republished" => append(&mut state, EventKind::PublicationCompleted { head: "new".into() }),
+            _ => {}
         }
-        assert_eq!(state.planning, recorded, "projection must preserve history");
+        let wire = snapshot_metadata(&state).unwrap();
+        assert_eq!(wire["canContinuePlanner"], false, "{case}");
+        assert!(state.review_target().is_none(), "{case}");
+        if case == "pause" {
+            assert_eq!(wire["capabilities"]["resume"]["allowed"], true);
+        }
     }
 }
 
@@ -229,7 +212,7 @@ fn review_admission_pins_the_delivery_generation_even_when_the_execution_is_unch
     let mut state = delivery();
     let original = state.review_target().unwrap();
     let mut planning = plan();
-    planning.acceptance = Some(Acceptance::for_delivery(&state, "first"));
+    planning.review = Some(ReviewDelivery { execution_id: "first".into() });
     append(&mut state, passive_message());
     assert!(state.may_start_review(&planning, Some(&original)));
     assert!(!state.may_start_review(&planning, None));
@@ -247,7 +230,7 @@ fn review_admission_pins_the_delivery_generation_even_when_the_execution_is_unch
         assert!(!original.is_current(&newer));
         assert!(!newer.may_start_review(&planning, Some(&original)));
         let mut next = plan();
-        next.acceptance = Some(Acceptance::for_delivery(&newer, &fresh.execution));
+        next.review = Some(ReviewDelivery { execution_id: fresh.execution.clone() });
         assert!(newer.may_start_review(&next, Some(&fresh)));
     }
     let mut active = started();
@@ -261,6 +244,9 @@ fn review_admission_pins_the_delivery_generation_even_when_the_execution_is_unch
     assert!(!active.planner_projection().allows_commit(&admitted));
 
     let failed = terminal("failed");
+    let view = failed.planner_projection();
+    assert!(!view.review_current(failed.event_cursor() - 1));
+    assert!(view.review_current(failed.event_cursor()));
     planning.planning_id = "retry".into();
     assert!(!failed.may_start_review(&planning, None));
     planning.continued_from = Some("wrong".into());
@@ -281,9 +267,6 @@ fn turn_outcome_matches_review_recovery_and_never_reuses_a_previous_success() {
     append(&mut stopped, EventKind::StopRequested);
     let mut retry = terminal("failed");
     answer(&mut retry, "answer");
-    let mut later = retry.clone();
-    let request = later.planner_projection().recheck_request().unwrap();
-    append(&mut later, request);
     let mut replacement = terminal("passed");
     replacement.executions.push(execution("another"));
     append(
@@ -292,19 +275,16 @@ fn turn_outcome_matches_review_recovery_and_never_reuses_a_previous_success() {
     );
 
     for (mut state, expected) in [
-        (pending, "pending"),
+        (pending, "completed"),
         (disabled, "completed"),
-        (stopped, "stopped"),
-        (started(), "pending"),
+        (stopped, "pending"), // A Stop intent cannot certify process exit.
+        (started(), "completed"),
         (terminal("rework"), "pending"),
         (terminal("approval"), "awaiting_approval"),
         (terminal("passed"), "completed"),
-        (terminal("failed"), "failed"),
-        (terminal("missing"), "failed"),
-        (terminal("legacy"), "completed"),
-        (retry, "failed"),
-        (later, "pending"),
-        (replacement, "pending"),
+        (terminal("failed"), "completed"),
+        (retry, "completed"),
+        (replacement, "completed"),
     ] {
         let original = snapshot_metadata(&state).unwrap()["turnOutcome"].clone();
         assert_eq!(original["status"], expected);
@@ -326,7 +306,6 @@ fn ordinary_failed_planner_continuation_is_independent_of_graph_review() {
         ("failure", true),
         ("interruption", true),
         ("new graph", false),
-        ("private", false),
         ("missing workspace", false),
         ("different run", false),
         ("different attempt", false),
@@ -341,7 +320,6 @@ fn ordinary_failed_planner_continuation_is_independent_of_graph_review() {
         let mut planning = plan();
         planning.fail("try again");
         match scenario {
-            "private" => planning.workspace_execution_id = Some("private".into()),
             "missing workspace" => planning.worktree = None,
             "different run" => planning.run_id = Some("other".into()),
             "invalid id" => planning.planning_id = "../other".into(),
@@ -384,14 +362,14 @@ fn ordinary_failed_planner_continuation_is_independent_of_graph_review() {
 }
 
 #[test]
-fn reservations_require_an_unclaimed_current_delivery_and_its_own_checklist() {
+fn reservations_require_the_same_unclaimed_current_delivery() {
     let state = delivery();
     let target = state.review_target().unwrap();
     let mut summary = plan();
     assert!(!state.may_start_review(&summary, Some(&target)));
-    summary.acceptance = Some(Acceptance::for_delivery(&state, "another"));
+    summary.review = Some(ReviewDelivery { execution_id: "another".into() });
     assert!(!state.may_start_review(&summary, Some(&target)));
-    summary.acceptance = Some(Acceptance::for_delivery(&state, "first"));
+    summary.review = Some(ReviewDelivery { execution_id: "first".into() });
     assert!(state.may_start_review(&summary, Some(&target)));
     for scenario in [
         "serial",
@@ -425,41 +403,23 @@ fn reservations_require_an_unclaimed_current_delivery_and_its_own_checklist() {
 }
 
 #[test]
-fn legacy_claim_without_admission_keeps_the_delivery_recoverable() {
-    let mut state = delivery();
-    append(
-        &mut state,
-        EventKind::SharedWorkspaceReviewRequested {
-            execution_id: "first".into(),
-        },
-    );
-    let browser = snapshot_metadata(&state).unwrap();
-    assert_eq!(browser["reviewState"]["retry"], "resume");
-    assert_eq!(browser["canResume"], true);
-    assert!(state.review_target().is_some());
-    append(
-        &mut state,
-        EventKind::PlannerReviewStarted { planning: plan() },
-    );
-    assert!(state.review_target().is_none());
-    assert!(state.planner_projection().completion_error().is_some());
-    let mut done = plan();
-    done.status = Some("success".into());
-    append(
-        &mut state,
-        EventKind::PlannerReviewFinished {
-            planning: done,
-            approval_required: false,
-        },
-    );
-    assert_eq!(
-        snapshot_metadata(&state).unwrap()["reviewState"]["status"],
-        "legacy"
-    );
-    assert!(
-        state.review_target().is_none(),
-        "do not charge for a second review"
-    );
+fn review_events_require_only_the_delivery_identity() {
+    for kind in ["planner_review_started", "planner_review_finished"] {
+        let mut row = serde_json::json!({
+            "type":kind, "planning":plan(), "approval_required":false,
+        });
+        let error = serde_json::from_value::<EventKind>(row.clone()).unwrap_err();
+        assert!(error.to_string().contains("Unsupported Planner review"));
+        let mut obsolete = row.clone();
+        obsolete["planning"]["acceptance"] = json!({"executionId":"first","status":"passed","items":[]});
+        assert!(serde_json::from_value::<EventKind>(obsolete).is_err());
+
+        row["planning"]["review"] = json!({"executionId":"first"});
+        let event = serde_json::from_value::<EventKind>(row.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap()["planning"], row["planning"]);
+        row["planning"]["review"]["items"] = json!([]);
+        assert!(serde_json::from_value::<EventKind>(row).is_err());
+    }
 }
 
 fn answer(state: &mut Snapshot, id: &str) {
@@ -482,115 +442,17 @@ fn answer(state: &mut Snapshot, id: &str) {
 }
 
 #[test]
-fn answering_a_question_does_not_certify_an_unverified_delivery_or_reopen_a_passed_review() {
-    for scenario in ["failed", "legacy-failed", "missing", "passed", "legacy"] {
+fn a_followup_owns_its_answer_regardless_of_the_prior_review() {
+    for scenario in ["failed", "passed"] {
         let mut state = terminal(scenario);
         for id in ["answer", "later"] {
             answer(&mut state, id);
-            let model = state.planner_projection();
-            let owed = matches!(scenario, "failed" | "legacy-failed" | "missing");
-            assert_eq!(model.completion_error().is_some(), owed, "{scenario}");
-            assert_eq!(model.recheck_request().is_some(), owed, "{scenario}");
-            assert_eq!(state.can_resume(), owed, "{scenario}");
-            assert!(
-                state.review_target().is_none(),
-                "an answer cannot launch a new model"
-            );
-            let browser = snapshot_metadata(&state).unwrap();
-            assert_eq!(browser["planning"]["planningId"], id);
-            assert!(browser["planning"].get("acceptance").is_none());
-            if owed {
-                assert_eq!(browser["reviewState"]["status"], "unverified");
-                assert_eq!(browser["reviewState"]["planningId"], "audit");
-                assert_eq!(browser["reviewState"]["retry"], "resume");
-            }
-        }
-        if let Some(request) = state.planner_projection().recheck_request() {
-            let click = state.event_cursor();
-            append(&mut state, request);
-            assert!(
-                !RunDecision::Recovery(crate::model::RecoveryAction::Run).is_current(&state, click)
-            );
-            assert_eq!(state.planner_projection().pending(), Some("first"));
-            assert!(state.planner_projection().recheck_request().is_none());
-            assert!(state.review_target().is_some());
-        }
-    }
-}
-
-#[test]
-fn legacy_failure_after_an_answer_requires_the_same_review_claim_and_delivery() {
-    for scenario in [
-        "same",
-        "other claim",
-        "no claim",
-        "other attempt",
-        "other run",
-        "missing start",
-        "changed delivery",
-        "another review",
-        "conflicting report",
-    ] {
-        let mut state = delivery();
-        if scenario != "no claim" {
-            append(
-                &mut state,
-                EventKind::SharedWorkspaceReviewRequested {
-                    execution_id: if scenario == "other claim" {
-                        "other"
-                    } else {
-                        "first"
-                    }
-                    .into(),
-                },
-            );
-        }
-        if scenario == "changed delivery" {
-            append(
-                &mut state,
-                EventKind::PublicationCompleted { head: "new".into() },
-            );
-        }
-        if scenario == "another review" {
-            append(
-                &mut state,
-                EventKind::PlannerReviewStarted { planning: plan() },
-            );
-        }
-        if scenario != "missing start" {
-            let mut planning = plan();
-            if scenario == "other attempt" {
-                planning.planning_id = "previous".into();
-            }
-            append(&mut state, EventKind::PlannerReviewStarted { planning });
-        }
-        let mut planning = plan();
-        if scenario == "other run" {
-            planning.run_id = Some("foreign".into());
-        }
-        if scenario == "conflicting report" {
-            planning.acceptance = Some(Acceptance::for_delivery(&state, "other"));
-        }
-        planning.fail("interrupted legacy review");
-        append(
-            &mut state,
-            EventKind::PlannerReviewFinished {
-                planning,
-                approval_required: false,
-            },
-        );
-        answer(&mut state, "answer");
-        let projection = state.planner_projection();
-        assert_eq!(
-            projection.recheck_request().is_some(),
-            scenario == "same",
-            "{scenario}"
-        );
-        assert!(projection.acceptance.is_none());
-        assert!(projection.continuation.is_err());
-        if scenario == "same" {
-            assert!(projection.completion_error().is_some());
+            let view = snapshot_metadata(&state).unwrap();
+            assert_eq!(view["turnOutcome"]["status"], "completed");
+            assert_eq!(view["turnOutcome"]["notification"]["source"]["planningId"], id);
             assert!(state.review_target().is_none());
+            assert!(!state.can_resume());
+            assert!(state.planner_projection().continuation.is_err());
         }
     }
 }
@@ -647,7 +509,7 @@ fn review_index_live_checkpoint_tail_and_full_replay_share_the_same_ownership() 
     )
     .unwrap();
     let mut review = plan();
-    review.acceptance = Some(Acceptance::for_delivery(&state, "first"));
+    review.review = Some(ReviewDelivery { execution_id: "first".into() });
     db.append_batch(
         &mut state,
         vec![
@@ -660,10 +522,7 @@ fn review_index_live_checkpoint_tail_and_full_replay_share_the_same_ownership() 
         ],
     )
     .unwrap();
-    assert_eq!(
-        state.planner_projection().review.unwrap().status,
-        ReviewStatus::Running
-    );
+    assert!(state.planner_projection().allows_commit(&review));
     review.fail("interrupted");
     db.append(
         &mut state,
@@ -700,14 +559,13 @@ fn review_index_live_checkpoint_tail_and_full_replay_share_the_same_ownership() 
         },
     )
     .unwrap();
-    let request = state.planner_projection().recheck_request().unwrap();
-    db.append(&mut state, request).unwrap();
     let check = |current: &Snapshot| {
-        let projection = current.planner_projection();
-        assert_eq!(projection.pending(), Some("first"));
-        assert!(projection.acceptance.is_none());
-        assert!(projection.continuation.is_err());
-        assert!(current.review_target().is_some());
+        let view = snapshot_metadata(current).unwrap();
+        assert_eq!(view["turnOutcome"]["status"], "completed");
+        assert_eq!(view["turnOutcome"]["notification"]["source"]["planningId"], "response");
+        assert!(!current.run_projection().capabilities.resume.allowed);
+        assert!(current.planner_projection().continuation.is_err());
+        assert!(current.review_target().is_none());
     };
     check(&state);
     assert_eq!(
@@ -745,11 +603,8 @@ fn review_index_live_checkpoint_tail_and_full_replay_share_the_same_ownership() 
         for _ in 0..32 {
             check(&loaded);
         }
-        append(&mut loaded, PlannerReviewStarted { planning: plan() });
-        assert_eq!(
-            loaded.planner_projection().review.unwrap().status,
-            ReviewStatus::Running
-        );
+        append(&mut loaded, passive_message());
+        check(&loaded);
         assert_eq!(
             history::REPLAYED_EVENTS.get(),
             state.events.len(),
@@ -776,10 +631,7 @@ fn review_index_is_derived_after_deserialization_and_follows_manual_fixture_edit
             head: "later".into(),
         },
     });
-    assert_eq!(
-        restored.planner_projection().review.unwrap().status,
-        ReviewStatus::Stale
-    );
+    assert!(restored.planner_projection().continuation.is_err());
     append(
         &mut restored,
         EventKind::ConversationRenamed {
@@ -787,9 +639,6 @@ fn review_index_is_derived_after_deserialization_and_follows_manual_fixture_edit
         },
     );
     let visited = history::REPLAYED_EVENTS.get();
-    assert_eq!(
-        restored.planner_projection().review.unwrap().status,
-        ReviewStatus::Stale
-    );
+    assert!(restored.planner_projection().continuation.is_err());
     assert_eq!(history::REPLAYED_EVENTS.get(), visited);
 }

@@ -1,3 +1,5 @@
+import { homeFixture, runFixture, settledFixture } from "./fixtures/run-snapshot.ts";
+import { fixturePoll, routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import { fixtureSummaries, fixtureFileChanges } from "./fixtures/current-api.mjs";
 import { connectOrLaunchBrowser } from "./fixtures/ui-browser.mjs";
@@ -22,9 +24,9 @@ after(async () => {
 test("returning from node creation keeps Planner history scrollable and restores its reading position", { timeout: 60_000 }, async () => {
   const repository = "/mock/scroll";
   const config = { repository, model: "test/model", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const empty = { runId: "", originalGoal: "", graph: { nodes: [], edges: [] }, config: null, nodes: {}, executions: [], events: [],
-    approved: false, paused: false, phase: "draft", plan: null, base: "", feedbackCounts: {} };
-  const snapshot = { ...empty, runId: "scroll-graph", planningId: "scroll-plan", planType: "graph", config, approved: true, phase: "completed",
+  const empty = homeFixture();
+
+  const snapshot = { ...empty, ...runFixture("scroll-graph", 1, { allow: ["addManualNode"] }), planningId: "scroll-plan", planType: "graph", config, approved: true, phase: "completed",
     originalGoal: "Scroll test", graph: { nodes: [{ id: "worker", task: "Work" }], edges: [] },
     nodes: { worker: { status: "completed", revision: 1, head: "head", instruction: "", error: null } },
     events: [{ type: "created", sequence: 1, planning_id: "scroll-plan", timestamp: 1 }] };
@@ -41,7 +43,7 @@ test("returning from node creation keeps Planner history scrollable and restores
       localStorage.setItem("pi_n_language_v1", "en");
       localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Project", lastOpened: 1 }]));
     }, { repository });
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       let result;
@@ -49,7 +51,7 @@ test("returning from node creation keeps Planner history scrollable and restores
         case "bootstrap": result = { config, snapshot: empty, runs: [snapshot.runId], conversations: fixtureSummaries([snapshot]), repositoryInfo: { path: repository, name: "Project", branch: "main", head: "", clean: true }, dataPath: "/mock" }; break;
         case "get_file_changes": result = fixtureFileChanges(body); break;
         case "history": case "snapshot": case "load_run": result = snapshot; break;
-        case "snapshot_if_changed": result = { version: "1", snapshot: null }; break;
+        case "snapshot_if_changed": result = fixturePoll(body, snapshot, "1"); break;
         case "repository_status": result = { repository, valid: true, error: null }; break;
         case "detect_repository": result = { path: repository, name: "Project", branch: "main", head: "", clean: true }; break;
         case "list_plannings": result = []; break;
@@ -192,13 +194,19 @@ test("graph background menu creates nodes with explicit completed-result confirm
   const repository = "/mock/project";
   const config = { repository, model: "test/model", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, feedbackEnabled: true, autoApprove: false };
   const nodeState = (status = "completed") => ({ status, revision: 1, head: status === "completed" ? "head" : null, instruction: "", error: null });
-  const empty = { runId: "", originalGoal: "", graph: { nodes: [], edges: [] }, config: null, nodes: {}, executions: [], events: [],
-    approved: false, paused: false, phase: "draft", plan: null, base: "", feedbackCounts: {} };
-  let snapshot = { ...empty, runId: "graph-a", planType: "graph", config, approved: true, phase: "completed",
+  const empty = homeFixture();
+
+  const editingGraph = sequence => ({
+    ...runFixture("graph-a", sequence, {
+      active: true, live: true, scheduling: true, allow: ["addManualNode"],
+    }),
+    events: [...snapshot.events, { type: "graph_revised", sequence, timestamp: sequence }],
+  });
+  let snapshot = { ...empty, ...settledFixture("graph-a", 1, ["addManualNode"]), planType: "graph", config, approved: true, phase: "completed",
     originalGoal: "Example", graph: { nodes: ["up", "target", "child"].map(name => ({ id: name, task: `Task ${name}` })),
       edges: [{ from: "up", to: "target", feedback: false }, { from: "target", to: "child", feedback: false }] },
     nodes: { up: nodeState(), target: { ...nodeState(), head: "" }, child: nodeState() },
-    executions: ["initial", "repair", "retired"].map((id, index) => ({ id, node: "target", revision: 1,
+    executions: ["initial", "repair", "retired", "child-result"].map((id, index) => ({ id, node: id === "child-result" ? "child" : "target", revision: 1,
       status: "completed", attempt: index + 1, worktree: repository, sessionId: "target-session",
       before: "", after: "", startedAt: 10 - index, completedAt: 11 - index, output: "" })),
     supersededExecutionIds: ["retired"] };
@@ -215,7 +223,7 @@ test("graph background menu creates nodes with explicit completed-result confirm
       localStorage.setItem("pi_n_language_v1", "en");
       localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Project", lastOpened: 1 }]));
     }, { repository });
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       let result;
@@ -234,13 +242,13 @@ test("graph background menu creates nodes with explicit completed-result confirm
           taskEdits.push(body);
           if (taskEdits.length === 2) {
             // A poll updates an unrelated node while this edit is unresolved.
-            snapshot = { ...snapshot, graph: { ...snapshot.graph, nodes: snapshot.graph.nodes.map(node =>
+            snapshot = { ...snapshot, ...editingGraph(snapshot.eventCursor + 1), graph: { ...snapshot.graph, nodes: snapshot.graph.nodes.map(node =>
               node.id === 'child' ? { ...node, task: 'Polled child directive' } : node) } };
             await editGate.promise;
             await route.fulfill({ status: 409, json: { error: "Node has already started; reload before editing its task" } });
             return;
           }
-          snapshot = { ...snapshot, graph: { ...snapshot.graph, nodes: snapshot.graph.nodes.map(node =>
+          snapshot = { ...snapshot, ...editingGraph(snapshot.eventCursor + 1), graph: { ...snapshot.graph, nodes: snapshot.graph.nodes.map(node =>
             node.id === body.node ? { ...node, task: body.task } : node) } };
           result = snapshot;
           break;
@@ -257,7 +265,7 @@ test("graph background menu creates nodes with explicit completed-result confirm
           const edges = snapshot.graph.edges.filter(edge => feedback || !from || !to || edge.from !== from || edge.to !== to);
           if (from) edges.push({ from, to: node.id, feedback: false });
           if (to) edges.push({ from: node.id, to, feedback });
-          snapshot = { ...snapshot, phase: "running", graph: { ...snapshot.graph, nodes: [...snapshot.graph.nodes, node], edges },
+          snapshot = { ...snapshot, ...editingGraph(snapshot.eventCursor + 1), phase: "running", graph: { ...snapshot.graph, nodes: [...snapshot.graph.nodes, node], edges },
             nodes: { ...snapshot.nodes, [node.id]: nodeState("waiting") } };
           result = snapshot;
           break;
@@ -331,7 +339,7 @@ test("graph background menu creates nodes with explicit completed-result confirm
     assert.deepEqual(requests[1].request, { node: { id: "inserted", task: "Implement the new step" },
       from: "up", to: "target", feedback: false,
       confirmedCompleted: [{ id: "target", revision: 1, head: "", executionId: "repair" },
-        { id: "child", revision: 1, head: "head" }] });
+        { id: "child", revision: 1, head: "head", executionId: "child-result" }] });
 
     await openMenu();
     await page.getByRole("menuitem", { name: "New node" }).click();
@@ -365,13 +373,14 @@ test("graph background menu creates nodes with explicit completed-result confirm
     assert.deepEqual(requests[3].request.confirmedCompleted, []);
 
     await page.getByRole("heading", { name: "independent" }).waitFor();
+    const submittedCursor = snapshot.eventCursor;
     await page.getByRole("button", { name: "Edit task directive" }).click();
     await page.locator(".node-task-card textarea").fill("Updated independent work");
     await page.getByRole("button", { name: "Save changes" }).click();
     await page.locator(".node-task-card").getByText("Updated independent work", { exact: true }).waitFor();
     await page.getByRole("button", { name: "Edit task directive" }).waitFor();
     assert.deepEqual(taskEdits.map(({ runId, node, oldTask, task, branchSequence }) => ({ runId, node, oldTask, task, branchSequence })),
-      [{ runId: "graph-a", node: "independent", oldTask: "Independent work", task: "Updated independent work", branchSequence: snapshot.events.at(-1)?.sequence ?? 0 }]);
+      [{ runId: "graph-a", node: "independent", oldTask: "Independent work", task: "Updated independent work", branchSequence: submittedCursor }]);
     assert.equal(await page.locator('[data-run-id="graph-a"]').count(), 1);
     assert.equal(await page.locator('[data-run-id]').count(), 1, "editing a waiting node does not create a conversation");
     await page.getByRole("button", { name: "Edit task directive" }).click();
@@ -388,7 +397,7 @@ test("graph background menu creates nodes with explicit completed-result confirm
     await page.getByRole("button", { name: "Cancel edit" }).click();
     await page.locator(".floating-error-close").click();
 
-    snapshot = { ...snapshot, phase: "launching_result" };
+    snapshot = { ...snapshot, ...runFixture(snapshot.runId, snapshot.eventCursor + 1, { live: true, active: true }), phase: "launching_result" };
     await page.waitForFunction(() => document.querySelector(".approval-row")?.textContent?.includes("launching_result"));
     await openMenu();
     assert.equal(await page.getByRole("menuitem", { name: "New node" }).isDisabled(), true,

@@ -9,7 +9,9 @@ type Modes = Pick<Agent, 'steeringMode' | 'followUpMode'>;
 type Lane = ReturnType<Agent['peekQueuedMessages']>;
 type LaneName = 'steering' | 'followUp';
 export type UserMessage = Extract<Lane[number], { role: 'user' }>;
-export type QueueIdentity = { requestId: string; planner: boolean };
+export type QueueIdentity =
+  | { requestId: string; planner: boolean; feedbackId?: never }
+  | { feedbackId: string; requestId?: never; planner?: never };
 
 function modes(agent: Modes, steering: Modes['steeringMode'], followUp: Modes['followUpMode']) {
   if (agent.steeringMode !== steering) agent.steeringMode = steering;
@@ -92,10 +94,14 @@ export function bindQueueAccess(session: AgentSession, pi: PiQueue, policy: {
     index.delete(item);
     return identity;
   }
-  // Apply only our two reserved fields. Pi applies even frozen extension
+  // Apply only host-owned identity fields. Pi applies even frozen extension
   // replacements in place before notifying subscribers and persisting.
   function stamp(message: UserMessage, identity?: QueueIdentity) {
     Reflect.deleteProperty(message, 'piNRequestId');
+    if (!identity?.feedbackId) Reflect.deleteProperty(message, 'piNFeedbackId');
+    else if (!('piNFeedbackId' in message) || message.piNFeedbackId !== identity.feedbackId) {
+      Object.assign(message, { piNFeedbackId: identity.feedbackId });
+    }
     if (!identity?.planner) Reflect.deleteProperty(message, 'piNPlannerSteerId');
     else if (!('piNPlannerSteerId' in message) || message.piNPlannerSteerId !== identity.requestId) {
       Object.assign(message, { piNPlannerSteerId: identity.requestId });
@@ -117,7 +123,7 @@ export function bindQueueAccess(session: AgentSession, pi: PiQueue, policy: {
 
   function tracked(item: UserMessage) {
     // Reopening a branch restores untagged users by reference, without weak marks.
-    return reserved.has(item) || 'piNRequestId' in item || 'piNPlannerSteerId' in item ||
+    return reserved.has(item) || 'piNRequestId' in item || 'piNPlannerSteerId' in item || 'piNFeedbackId' in item ||
       (!Object.isFrozen(item) && agent.state.messages.includes(item));
   }
   // Keep the original (including Pi's queued-image registration) for its
@@ -243,7 +249,9 @@ export function bindQueueAccess(session: AgentSession, pi: PiQueue, policy: {
   }
 
   const clearQueue: AgentSession['clearQueue'] = () => {
-    if (!policy.admission.allowed()) return { steering: [], followUp: [], messages: [] };
+    // Preserve Pi's native shape on cancellation. Only an actual edit can
+    // issue the RPC removal inventory, including a confirmed empty one.
+    if (!policy.admission.allowed()) return { steering: [], followUp: [] };
     if (!policy.enabled()) return clear();
     const remove = (lane: Lane) => {
       const users = lane.filter(item => item.role === 'user');

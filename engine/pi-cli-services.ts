@@ -10,6 +10,7 @@ import {
 import { assertCurrentPiDirectories, createCliSettings, linkPiCli, resolvePiCliInput } from './pi-cli-compat.ts';
 import { claimDraft, getHostSessionManager } from './pi-history-compat.ts';
 import { createPiNModelRuntime, createProviderRuntime } from './pi-provider-compat.ts';
+import { withCodemodeFreeform } from './codemode-freeform.ts';
 import { bindHostSession, type HostBinding } from './host-session.ts';
 import type { CliDiscovery } from './global-extensions.ts';
 import { executionRetryPolicy } from './retry-policy.ts';
@@ -69,7 +70,8 @@ export async function createAgentSessionServices(options: CreateAgentSessionServ
   const additions = await launch.discover?.(context);
   // Pi keeps these SDK option arrays for the lifetime of this loader.
   // Explicit command-line resources retain their order on every refresh.
-  const explicitExtensions = loader?.additionalExtensionPaths ?? [];
+  const requested = loader?.additionalExtensionPaths ?? [];
+  const explicitExtensions = additions?.filterExplicit(requested) ?? requested;
   const explicitSkills = loader?.additionalSkillPaths ?? [];
   const extensions = [...explicitExtensions, ...(additions?.extensions ?? [])];
   const skills = [...explicitSkills, ...(additions?.skills ?? [])];
@@ -85,7 +87,7 @@ export async function createAgentSessionServices(options: CreateAgentSessionServ
   const [, { createServices }] = await preparePiCli();
   const modelRuntime = options.modelRuntime ?? await createPiNModelRuntime({
     authPath: join(agentDir, 'auth.json'), modelsPath: join(agentDir, 'models.json'), signal: options.modelRuntimeSignal,
-  });
+  }, withCodemodeFreeform);
   const services = await createServices({
     ...options, settingsManager, modelRuntime,
     resourceLoaderOptions: !additions ? loader : {
@@ -127,8 +129,8 @@ export async function createAgentSessionServices(options: CreateAgentSessionServ
 }
 
 export async function runPiCli(args: string[], {
-  discover, mailbox = false, bindCommands, draftDirectory, ...options
-}: MainOptions & Pick<CliOwner, 'bindCommands' | 'draftDirectory'> & { discover?: CliDiscovery; mailbox?: boolean } = {}) {
+  discover, transport = 'rpc', bindCommands, draftDirectory, ...options
+}: MainOptions & Pick<CliOwner, 'transport' | 'bindCommands' | 'draftDirectory'> & { discover?: CliDiscovery } = {}) {
   const input = resolvePiCliInput(args);
   // The CLI migrates global files and command directories before selecting
   // the session. Check project settings only for the selected, trusted cwd.
@@ -136,7 +138,7 @@ export async function runPiCli(args: string[], {
   const [{ setupCli }, { main }] = await preparePiCli();
   setupCli();
   const policy = { ...executionRetryPolicy };
-  const host: CliOwner = { transport: mailbox ? 'mailbox' : 'rpc', retries: true, bindCommands, draftDirectory };
+  const host: CliOwner = { transport, retries: true, bindCommands, draftDirectory };
   launches.set(policy, { discover, host });
   try {
     await main(args, { ...options, extensionFactories: [policy, ...(options.extensionFactories ?? [])] });
@@ -229,7 +231,7 @@ export async function runPiCommandCli(args: string[], discover: CliDiscovery,
   }
   try {
     await runPiCli(args, {
-      discover, mailbox: !!home, draftDirectory: home?.directory, bindCommands: bind, extensionFactories: [guard],
+      discover, transport: home ? 'mailbox' : 'rpc', draftDirectory: home?.directory, bindCommands: bind, extensionFactories: [guard],
     });
   } finally { release(); }
 }

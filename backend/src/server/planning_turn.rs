@@ -26,7 +26,6 @@ pub(super) use lifecycle::{
     active_planning_id, active_planning_ids, cancel_planning,
     check_planning_cancelled, PendingDraft, StopScope,
 };
-pub(super) use recovery::capture_planner_turn_workspaces;
 pub(super) use request::plan_opening;
 #[cfg(all(test, feature = "fixture"))]
 mod fixture_calls;
@@ -64,6 +63,7 @@ pub(super) fn review_after_delivery(service: &Arc<Service>, owner: &str) -> ApiR
             // to settle before considering its resulting delivery.
             return Ok(true);
         };
+        RunLifecycle::seal_turn(&runtime);
         lifecycle.review = Some(review);
         (lifecycle, config, runtime.review_output.unwrap_or(|_| {}))
     };
@@ -86,8 +86,7 @@ pub(super) fn review_after_delivery(service: &Arc<Service>, owner: &str) -> ApiR
     );
     if let Err((error, attempt)) = result {
         eprintln!("Post-task Planner review failed: {error}");
-        // An unadmitted delivery is still pending. Leave the loop even if
-        // storage was also unable to persist the pause.
+        // Never spin on a failed background launch.
         return Ok(attempt.is_some());
     }
     Ok(true)

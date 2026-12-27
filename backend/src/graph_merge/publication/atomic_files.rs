@@ -243,30 +243,20 @@ fn temporary_name_for_key(journal_key: &Path, relative: &str) -> String {
     format!(".pi-n-publish-{:016x}.tmp", hash.finish())
 }
 
-fn reserve_owners(
+fn reserve_owners<'a>(
     repository: &Path,
     journal: &Path,
     journal_key: &Path,
-    new: &BTreeMap<String, Entry>,
+    paths: impl IntoIterator<Item = &'a str>,
 ) -> Result<BTreeMap<String, String>, String> {
     let mut owners = load_owners(journal)?;
     let mut dirty = false;
-    for relative in new.keys() {
+    for relative in paths {
         let temp_name = temporary_name_for_key(journal_key, relative);
         if let Some(existing) = owners.get(&temp_name) {
             if existing != relative {
                 return Err("Publication temporary ownership does not match".into());
             }
-            continue;
-        }
-        // Adopt any legacy per-file `.owner` record from an older attempt.
-        let legacy_record = journal.join(&temp_name).with_extension("owner");
-        if let Some(bytes) = read_optional(&legacy_record)? {
-            if bytes != relative.as_bytes() {
-                return Err("Publication temporary ownership does not match".into());
-            }
-            owners.insert(temp_name, relative.clone());
-            dirty = true;
             continue;
         }
         let target = repository.join(relative);
@@ -289,7 +279,7 @@ fn reserve_owners(
                 }
             }
         }
-        owners.insert(temp_name, relative.clone());
+        owners.insert(temp_name, relative.to_owned());
         dirty = true;
     }
     if dirty {
@@ -602,6 +592,7 @@ pub(super) fn install_file(
 ) -> Result<(), SourceError> {
     let journal_key =
         crate::path_identity::actual_path(journal).unwrap_or_else(|_| journal.to_path_buf());
+    reserve_owners(repository, journal, &journal_key, [relative])?;
     install_file_with_tracked(
         repository,
         journal,
@@ -611,7 +602,6 @@ pub(super) fn install_file(
         mode,
         None,
         None,
-        false,
         None,
         before_rename,
     )
@@ -627,7 +617,6 @@ fn install_file_with_tracked(
     mode: &str,
     recorded_link: Option<&crate::workspace_symlinks::Link>,
     tracked: Option<&std::cell::OnceCell<BTreeSet<String>>>,
-    pre_reserved: bool,
     dirty_parents: Option<&mut BTreeSet<PathBuf>>,
     before_rename: &mut impl FnMut(&Path) -> Result<(), SourceError>,
 ) -> Result<(), SourceError> {
@@ -635,28 +624,6 @@ fn install_file_with_tracked(
     let target = repository.join(relative);
     let temp_name = temporary_name_for_key(journal_key, relative);
     let temporary = parent.join(&temp_name);
-    if !pre_reserved {
-        // Reserve ownership before creating a temporary. A predictable filename
-        // alone is not evidence that an existing file belongs to this publication.
-        let record = journal.join(&temp_name).with_extension("owner");
-        match read_optional(&record)? {
-            Some(bytes) if bytes == relative.as_bytes() => {}
-            Some(_) => return Err("Publication temporary ownership does not match".into()),
-            None => {
-                match fs::symlink_metadata(&temporary) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.to_string().into()),
-                    Ok(_) => {
-                        return Err(SourceError::Failed(format!(
-                            "Unowned publication temporary already exists: {}",
-                            temporary.display()
-                        )))
-                    }
-                }
-                save_once(&record, relative.as_bytes())?;
-            }
-        }
-    }
     // Never follow a temporary link; a stopped owned copy is disposable.
     if let Ok(metadata) = fs::symlink_metadata(&temporary) {
         if metadata.is_dir() && !crate::workspace_symlinks::is_link(&metadata) {
@@ -828,11 +795,7 @@ pub(super) fn cleanup_temporaries(
                 crate::path_safety::real_child_path(repository, parent, false),
                 Ok(Some(_))
             );
-        let owned = owners.get(&pending.temporary_name).map(String::as_str)
-            == Some(pending.relative.as_str())
-            || read_optional(&journal.join(&pending.temporary_name).with_extension("owner"))?
-                .as_deref()
-                == Some(pending.relative.as_bytes());
+        let owned = owners.get(&pending.temporary_name) == Some(&pending.relative);
         if parent_safe && owned && fs::symlink_metadata(&target).is_err() {
             let temporary = parent.join(&pending.temporary_name);
             if fs::symlink_metadata(&temporary).is_ok() && changed.contains(&pending.relative) {
@@ -871,9 +834,7 @@ pub(super) fn cleanup_temporaries(
             continue;
         }
         let temp_name = temporary_name_for_key(&journal_key, &relative);
-        let owned = owners.get(&temp_name).map(String::as_str) == Some(relative.as_str())
-            || read_optional(&journal.join(&temp_name).with_extension("owner"))?.as_deref()
-                == Some(relative.as_bytes());
+        let owned = owners.get(&temp_name).map(String::as_str) == Some(relative.as_str());
         if !owned {
             continue;
         }
@@ -1005,6 +966,12 @@ fn install_with(
     let changed = diff_paths(repository, input, result)?;
     let old = entries(repository, input, &changed)?;
     let new = entries(repository, result, &changed)?;
+    // Verify link evidence before staging or deleting any paths in the source tree.
+    let recorded_links = if new.values().any(|entry| entry.mode == "120000") {
+        crate::workspace_view::recorded_links(repository, result)?
+    } else {
+        BTreeMap::new()
+    };
     let case_insensitive = crate::path_identity::case_insensitive_volume(repository);
     let old_index = PublicationAliasIndex::new(&old, case_insensitive);
     let new_index = PublicationAliasIndex::new(&new, case_insensitive);
@@ -1086,16 +1053,10 @@ fn install_with(
             sync_directory(&parent)?;
         }
     }
-    // Reserve ownership for every changed result temporary in one synced
-    // manifest instead of creating and fsyncing a separate `.owner` per file.
+    // Reserve ownership for every changed result temporary before installing it.
     if !new.is_empty() {
-        reserve_owners(repository, journal, &journal_key, &new)?;
+        reserve_owners(repository, journal, &journal_key, new.keys().map(String::as_str))?;
     }
-    let recorded_links = if new.values().any(|entry| entry.mode == "120000") {
-        crate::workspace_view::recorded_links(repository, result)
-    } else {
-        BTreeMap::new()
-    };
     let mut dirty_installed_parents: BTreeSet<PathBuf> = BTreeSet::new();
     for relative in changed.iter().filter(|p| new.contains_key(*p)) {
         crate::process_control::check_current_owner_stop()?;
@@ -1117,7 +1078,6 @@ fn install_with(
             &new[relative].mode,
             recorded_links.get(relative),
             Some(&tracked_cell),
-            true,
             Some(&mut dirty_installed_parents),
             &mut |temporary| {
                 before_rename(temporary)?;
@@ -1140,8 +1100,6 @@ fn private_index_git(repository: &Path, index: &Path, args: &[&str]) -> Result<S
     private_index_git_input(repository, index, args, None)
 }
 
-// Synthetic full-index reference for the staging benchmark and disposable
-// index recovery tests. No runtime or maintenance path reads old Runs here.
 #[cfg(test)]
 fn stage_files(
     repository: &Path,
@@ -1331,7 +1289,7 @@ mod tests {
         install(&source, &journal, &input, &result).unwrap();
         assert!(!source.join("file.txt").exists());
         assert!(!journal.join("staging-index").exists());
-        assert!(!journal.join("raw-checkout.git").exists());
+        assert!(!journal.join(RAW_CHECKOUT_GIT).exists());
         assert!(journal.join("applying").is_file());
         assert_eq!(fs::read(source.join(".git/index")).unwrap(), index);
     }
@@ -1393,11 +1351,15 @@ mod tests {
         fs::write(node.join("file.txt"), "published").unwrap();
         let result = workspace::snapshot_node(&node, &source, "worker").unwrap();
         let temporary = temporary_path(&source, &journal, "file.txt");
+        // A per-file marker cannot grant ownership in the current journal.
+        let marker = journal.join(temporary.file_name().unwrap()).with_extension("owner");
+        fs::write(&marker, "file.txt").unwrap();
         fs::write(&temporary, "unrecorded work").unwrap();
         let error = install(&source, &journal, &input, &result).unwrap_err();
         assert!(matches!(&error, SourceError::Failed(message) if message.contains("Unowned publication temporary")), "{error}");
         cleanup_temporaries(&source, &journal, &input, &result).unwrap();
         assert_eq!(fs::read_to_string(&temporary).unwrap(), "unrecorded work");
+        assert_eq!(fs::read_to_string(marker).unwrap(), "file.txt");
         assert_eq!(
             fs::read_to_string(source.join("file.txt")).unwrap(),
             "original"
@@ -1447,7 +1409,6 @@ mod tests {
         fs::write(journal.join("original-index"), &original).unwrap();
         let source_lock = source.join(".git/index.lock");
         fs::write(&source_lock, "source lease").unwrap();
-        // A legacy/repair checkout may have populated a full cached index.
         stage_files(&source, &journal, &result, &["a.txt"]).unwrap();
         assert!(private_index_git(&source, &index, &["ls-files", "-z"])
             .unwrap()

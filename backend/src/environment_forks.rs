@@ -79,7 +79,7 @@ impl Environments {
             .iter()
             .map(|(_, input)| self.home_fork_candidate(input))
             .collect::<Result<Vec<_>, _>>()?;
-        // Only the selected frame is copied. Older non-HOME/legacy frames do
+        // Only the selected frame is copied. Earlier non-HOME frames do
         // not disqualify a proven newer frame whose ownership/bytes are safe.
         // Equal E refs cannot order different launches, however: all launches
         // on that same head must meet the unbound contract (hints may differ).

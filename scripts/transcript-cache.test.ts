@@ -51,7 +51,7 @@ test("parsed windows validate owner, source, exact bytes, cursor and parser opti
   assert.equal(readTranscriptParse("a:execution:e", "output", value.text, 1, options), undefined);
   assert.equal(readTranscriptParse("a:execution:e", "output", value.text, 0, { ...options, skipFirstUser: true }), undefined);
   assert.equal(readTranscriptParse("a:execution:e", "output", value.text, 0, { ...options, showUserTurns: true }), undefined);
-  assert.equal(readTranscriptParse("a:execution:e", "output", value.text, 0, { ...options, userTurnTexts: ["one", "two"] }), undefined);
+  assert.equal(readTranscriptParse("a:execution:e", "output", value.text, 0, { ...options, userTurnRequestIds: ["one", "two"] }), undefined);
   invalidateTranscriptParseCache();
 });
 
@@ -226,9 +226,11 @@ test("Planner revision boundaries use visible row indices after blank text is re
   assert.doesNotMatch(html, /data-transcript-id="text_first_/);
 });
 
+const instanceHeaders = { "x-pi-n-instance": "11111111-1111-4111-8111-111111111111" };
+
 test("successful delete and clear invalidate transcript caches", async () => {
   const original = globalThis.fetch;
-  globalThis.fetch = async () => new Response(JSON.stringify({ result: null }));
+  globalThis.fetch = async () => Response.json({ result: null }, { headers: instanceHeaders });
   try {
     executionTranscriptCache.set("deleted:one", { text: "a", offset: 1, complete: true });
     executionTranscriptCache.set("retained:two", { text: "b", offset: 1, complete: true });
@@ -255,11 +257,12 @@ test("workspace deletion invalidates every backend-owned conversation only after
   ];
   let reject = true;
   globalThis.fetch = async (url, init) => {
+    if (url === "/api/operation_epoch") return Response.json({ result: null }, { headers: instanceHeaders });
     assert.equal(url, "/api/delete_workspace");
     assert.equal(JSON.parse(String(init?.body)).repository, "/workspace");
     return reject
-      ? new Response(JSON.stringify({ error: "workspace is active" }), { status: 400 })
-      : new Response(JSON.stringify({ result: ["workspace-one", "workspace-two"] }));
+      ? Response.json({ error: "workspace is active" }, { status: 400, headers: instanceHeaders })
+      : Response.json({ result: ["workspace-one", "workspace-two"] }, { headers: instanceHeaders });
   };
   try {
     for (const run of ["workspace-one", "workspace-two", "unrelated"]) {
@@ -311,6 +314,7 @@ test("an unavailable Planner prefix cannot read, compose or re-cache the abandon
   const source = (...ends: (number | undefined)[]) => planningTranscript("cut-run", ["plan", "removed"], {
     livePlanningId: "plan", branch: plannerBranch(ends.map(end_offset => ({
       type: "planner_conversation_edited", old_instruction: "Repeat", planner_cut: {
+        replacement: { planning_id: "new", request_id: "edit-313" },
         removed_planning_ids: ["removed"], removed_input_sequences: [2],
         prefix: { planning_id: "plan", request_id: "queued", end_offset },
       },
@@ -360,6 +364,7 @@ test("Planner replay, handoff and summary agree on removed receipts without movi
     { type: "planner_steer_status", planning_id: "p", sequence: 2 * i + 2, timestamp: 30, request_id,
       status: ["failed", "withdrawn", "consumed", "consumed"][i] },
   ]), { type: "planner_conversation_edited", sequence: 9, timestamp: 40, planner_cut: {
+    replacement: { planning_id: "new", request_id: "edit-362" },
     removed_planning_ids: [], removed_input_sequences: [5], prefix: { planning_id: "p", end_offset: end },
   } }];
   const branch = plannerBranch(events);
@@ -385,7 +390,9 @@ test("Planner replay, handoff and summary agree on removed receipts without movi
 
 test("Planner prefix windows keep raw offsets across projections, paging, card hydration and cache reuse", async () => {
   const source = (end_offset: number) => planningTranscript("run", ["p1"], { livePlanningId: "p1", branch: plannerBranch([
-    { type: "planner_conversation_edited", planner_cut: { removed_planning_ids: [], removed_input_sequences: [],
+    { type: "planner_conversation_edited", planner_cut: {
+      replacement: { planning_id: "new", request_id: "edit-388" },
+      removed_planning_ids: [], removed_input_sequences: [],
       prefix: { planning_id: "p1", request_id: "edited", end_offset } } },
   ]) });
   const original = transcriptApi.getPlanningOutput;
@@ -789,7 +796,7 @@ test("only requested user turns render inline without replaying the task turn", 
   const output = [
     { type: "message", id: "task", message: { role: "user", content: [{ type: "text", text: "2" }] } },
     { type: "message", id: "a1", message: { role: "assistant", content: [{ type: "text", text: "exploring" }] } },
-    { type: "message", id: "steer", message: { role: "user", content: [{ type: "text", text: "你在尝试干嘛" }] } },
+    { type: "message_start", piNRequestId: "steer", message: { role: "user", content: [{ type: "text", text: "你在尝试干嘛" }] } },
     { type: "message", id: "a2", message: { role: "assistant", content: [{ type: "text", text: "answer" }] } },
   ].map(event => JSON.stringify(event)).join("\n") + "\n";
   const state: ParseTranscriptChunkState = {
@@ -799,7 +806,7 @@ test("only requested user turns render inline without replaying the task turn", 
     userMessageStarts: new Set(), compacting: false,
   };
   const items = parseTranscriptChunkLines(output.slice(0, -1).split("\n"), [], new Map(), state,
-    { showUserTurns: true, skipFirstUser: false, userTurnTexts: ["你在尝试干嘛"] }).currentItems;
+    { showUserTurns: true, skipFirstUser: false, onlyTaggedUserTurns: true, userTurnRequestIds: ["steer"] }).currentItems;
   assert.deepEqual(items.map(item => [item.role, item.content]), [
     ["assistant", "exploring"],
     ["user", "你在尝试干嘛"],

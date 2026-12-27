@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, readdirSyn
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve as resolvePath } from 'node:path';
 import { test } from 'node:test';
+import { HOST_BINDING } from '../engine/contracts/execution.generated.ts';
 import { root, lock } from './pi-baseline.mjs';
 
 // Exercise the same CLI and IPC entrypoints the Rust host launches, without
@@ -237,7 +238,7 @@ test('Settings IPC discovers extensions and persists removal/restoration without
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-async function withProviderAudit(provider, respond, check) {
+async function withProviderAudit(provider, respond, check, api = 'openai-completions') {
   const directory = mkdtempSync(join(tmpdir(), `pi-n-${provider}-`));
   const agent = join(directory, 'agent');
   const global = join(directory, 'global');
@@ -249,6 +250,11 @@ async function withProviderAudit(provider, respond, check) {
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk);
       requests.push(JSON.parse(Buffer.concat(chunks).toString()));
+      if (api === 'openai-responses') {
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        response.end(respond(requests).map(event => 'data: ' + JSON.stringify(event) + '\n\n').join(''));
+        return;
+      }
       const delta = { role: 'assistant', ...respond(requests) };
       const chunk = (delta, finish_reason) => ({ id: 'audit', object: 'chat.completion.chunk', created: 1, model: 'local',
         choices: [{ index: 0, delta, finish_reason }] });
@@ -269,7 +275,7 @@ async function withProviderAudit(provider, respond, check) {
         TMPDIR: directory, TEMP: directory, TMP: directory, PI_TIMEOUT_SETTINGS: join(agent, 'pi-timeout.json'),
         PI_BETTER_WEB_SEARCH_AUTH: join(agent, 'better-web-search-auth.json'),
         PI_BETTER_WEB_SEARCH_SETTINGS: join(agent, 'better-web-search-settings.json'),
-        PI_N_ISOLATED_PI_MODELS: '1', PI_N_MODE: role, PI_N_AGENT_KIND: agentKind, PI_N_EXECUTION_KIND: 'source', PI_OFFLINE: '1' },
+        PI_N_ISOLATED_PI_MODELS: '1', PI_N_EXECUTION_CONTRACT: HOST_BINDING, PI_N_MODE: role, PI_N_AGENT_KIND: agentKind, PI_N_EXECUTION_KIND: 'source', PI_OFFLINE: '1' },
     });
     let stderr = '';
     const events = [];
@@ -302,7 +308,7 @@ async function withProviderAudit(provider, respond, check) {
   try {
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
     writeFileSync(join(agent, 'models.json'), JSON.stringify({ providers: { [provider]: {
-      baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions', apiKey: 'local-audit-only',
+      baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api, apiKey: 'local-audit-only',
       models: [{ id: 'local', reasoning: false, input: ['text'], contextWindow: 128000, maxTokens: 4096,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
     } } }));
@@ -368,7 +374,7 @@ test('pi-trim transforms actual provider requests for every role without removin
         '--no-context-files', '--no-prompt-templates', '--no-themes', '--model', 'pi-trim-audit/local', '--thinking', 'off', '--approve'], {
         cwd: directory, stdio: ['pipe', 'pipe', 'pipe'],
         env: { ...process.env, PI_CODING_AGENT_DIR: agent, PI_N_GLOBAL_PI_AGENT_DIR: global,
-          PI_N_ISOLATED_PI_MODELS: '1', PI_N_MODE: 'node', PI_N_EXECUTION_KIND: 'source', PI_OFFLINE: '1' },
+          PI_N_ISOLATED_PI_MODELS: '1', PI_N_EXECUTION_CONTRACT: HOST_BINDING, PI_N_MODE: 'node', PI_N_EXECUTION_KIND: 'source', PI_OFFLINE: '1' },
       });
       let stderr = '';
       let sawDefaultNotify = false;
@@ -448,11 +454,10 @@ test('Direct and Compile expose web search up front while MCP uses Code Mode or 
     ]) {
       requests.length = 0;
       const autoEnableCodemode = mode === 'config-off' ? false : undefined;
-      const overrides = mode === 'harness-off' ? { 'pi-n:mcp-auto-codemode': false } : {};
-      const codeMode = mode === 'on' || mode === 'only' ? mode : undefined;
-      const useScript = mode === 'default' || !!codeMode;
+      const codeMode = mode === 'harness-off' ? 'off' : mode === 'on' || mode === 'only' ? mode : undefined;
+      const useScript = mode === 'default' || mode === 'on' || mode === 'only';
       writeFileSync(join(agent, 'mcp.json'), JSON.stringify({ mcpServers, autoEnableCodemode }));
-      writeFileSync(join(agent, 'extensions.json'), JSON.stringify({ overrides, codeMode }));
+      writeFileSync(join(agent, 'extensions.json'), JSON.stringify({ overrides: {}, codeMode }));
       const args = role === 'planner' ? ['--no-approve', '--exclude-tools', 'write,edit',
         '--system-prompt', join(root, 'backend/resources/prompts/planner.md'),
         '--extension', join(root, 'backend/resources/planner.ts')] : ['--approve'];
@@ -545,6 +550,31 @@ test('a transferred Direct history follows the Planner system prompt on first se
   });
 });
 
+test('the host CLI sends Only as raw JavaScript and replays the result on a third-party Responses route', { timeout: 30000 }, async () => {
+  const reply = requests => {
+    const item = requests.length === 1
+      ? { type: 'custom_tool_call', name: 'codemode', id: 'ctc_script', call_id: 'call_script', input: 'return 6 * 7;' }
+      : { type: 'message', id: 'msg_done', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] };
+    return [{ type: 'response.output_item.done', item, output_index: 0 },
+      { type: 'response.completed', response: { status: 'completed', output: [item] } }];
+  };
+  await withProviderAudit('script-wire', reply, async ({ agent, run, requests, serverErrors }) => {
+    writeFileSync(join(agent, 'extensions.json'), JSON.stringify({ codeMode: 'only', overrides: {} }));
+    await run('node', [], 'Run a calculation', 'serial');
+    assert.deepEqual(serverErrors, []);
+    assert.equal(requests.length, 2);
+    for (const request of requests) {
+      const script = request.tools.find(tool => tool.name === 'codemode');
+      assert.equal(script.type, 'custom');
+      assert.deepEqual(script.format, { type: 'text' });
+      assert.equal(request.parallel_tool_calls, false);
+    }
+    const output = requests[1].input.find(item => item.type === 'custom_tool_call_output');
+    assert.equal(output?.call_id, 'call_script');
+    assert.match(JSON.stringify(output.output), /42/);
+  }, 'openai-responses');
+});
+
 test('Code Mode stays with the session across process restarts and Harness changes', { timeout: 60000 }, async () => {
   await withProviderAudit('mode-audit', () => ({ content: 'done' }), async ({ directory, agent, run, requests }) => {
     const open = async (id, codeMode, prompt, modifier) => {
@@ -605,10 +635,17 @@ function checkStoppedJobs(entries, results) {
   }
 }
 
-function checkStoppedContext(requests, stopped, completed) {
+function checkLaunchReceipt(receipt, fullOutputPath, subject) {
+  assert.ok(receipt.includes(`Full output: ${fullOutputPath}`));
+  assert.equal(receipt.split('\n').at(-1), 'Continue independent work or end your turn. ' +
+    `You will be resumed automatically with the output when the ${subject} finishes.`);
+  assert.doesNotMatch(receipt, /Do not poll|start another copy/i);
+}
+
+function checkStoppedContext(requests, stopped, completed, expected) {
   const receipt = (index, call) => requests[index].messages.find(m => m.role === 'tool' && m.tool_call_id === call).content;
-  assert.match(receipt(1, stopped), /notified automatically/i);
-  assert.match(receipt(2, stopped), /stopped.*no completion notification/i);
+  assert.match(receipt(1, stopped), /resumed automatically/i);
+  assert.equal(receipt(2, stopped), expected);
   assert.equal(receipt(2, completed), receipt(1, completed), 'the other job keeps its original receipt');
 }
 
@@ -621,7 +658,7 @@ for (const launch of ['explicit', 'steer', 'reload']) test(launch === 'reload'
   const background = `// @options: {"background":${!steer},"timeout_ms":15000,"max_output_tokens":120}\n`;
   const respond = requests => {
     if (requests.length === 1) return { tool_calls: [
-      call('cancel', background + 'await tools.bash({command:"exec sleep 30", timeout:15})'),
+      call('cancel', background + 'text("script-ready"); await tools.bash({command:"exec sleep 30", timeout:15})'),
       call('script', (steer ? '' : background) + `const result = await tools.bash({command:"until test -f finish; do sleep 0.05; done; printf nested-ok", timeout:15});
         const timed = await tools.bash({command:"sleep 0.4; printf normal"}).then(r => r.output, e => e.message);
         const next = await tools.bash({command:"sleep 0.4; printf again; printf %030720d 1; exit 7", timeout:5});
@@ -727,10 +764,9 @@ for (const launch of ['explicit', 'steer', 'reload']) test(launch === 'reload'
         const { fullOutputPath, jobId } = receipt.result.details;
         const path = resolvePath(directory, fullOutputPath);
         assert.equal(dirname(path), sessionDir);
-        assert.equal(basename(path), `pi-codemode-${jobId}.log`);
-        assert.ok(receipt.result.content[0].text.includes(`Full output: ${fullOutputPath}`));
-        assert.equal(receipt.result.content[0].text.split('\n').at(-1), 'You will be notified automatically with the output when the script finishes.');
-        assert.doesNotMatch(receipt.result.content[0].text, /Do not poll|start another copy/i);
+        assert.match(jobId, /^[1-9]\d{5}$/);
+        assert.match(basename(path), /^pi-codemode-[a-f0-9]{16}\.log$/);
+        checkLaunchReceipt(receipt.result.content[0].text, fullOutputPath, 'script');
         assert.ok(events.some(e => e.method === 'notify' && e.message.includes(jobId) && e.message.includes(path)));
         if (receipt.toolCallId === 'script') {
           const content = readFileSync(path, 'utf8');
@@ -775,7 +811,7 @@ for (const launch of ['explicit', 'steer', 'reload']) test(launch === 'reload'
       assert.equal(notification.details.script, undefined, 'no parallel copy of script state');
       checkStoredResult(saved, notification, results[1]);
       assert.doesNotMatch(JSON.stringify(requests[2].messages), /piNJobResult|pi-n:background-stop/);
-      checkStoppedContext(requests, 'cancel', 'script');
+      checkStoppedContext(requests, 'cancel', 'script', 'script-ready\n\nBackground script aborted');
       assert.equal(settled, 2);
       assert.equal(requests.length, 4);
       assert.match(JSON.stringify(requests[2].messages), /script-nested-ok/);
@@ -802,7 +838,7 @@ for (const [scenario, name] of [
     requests.push(JSON.parse(Buffer.concat(chunks).toString()));
     const first = requests.length === 1;
     const delta = first ? { role: 'assistant', tool_calls: [
-      "printf 'inline-done Full output:'", 'exec sleep 30',
+      "printf 'inline-done Full output:'", 'printf partial; exec sleep 30',
       // Exercise both truncation paths. The extension saves the first
       // foreground log, and Pi's native output accumulator saves the second.
       "printf '%030000d' 1", "printf '%060000d' 2",
@@ -825,10 +861,9 @@ for (const [scenario, name] of [
       requests.length = 0;
       const padding = steer ? 130000 : 30000;
       delayedCommand = role === 'node' ? "printf 'job-done <&> Full output:'; exit 7" : `printf '%0${padding}d' 1; printf 'job-done <&> Full output:'`;
-      // The foreground plugin fits this output into its normal budget. XML
-      // escaping in the deferred model notification expands it past 20 KiB.
-      const escapedOutput = steer && role === 'node';
-      if (escapedOutput) delayedCommand = "printf '%06000d' 0 | tr 0 '&'; " + delayedCommand;
+      // Markup-heavy output must arrive verbatim, even after a steer.
+      const ampersands = steer && role === 'node' ? '&'.repeat(6000) : '';
+      if (ampersands) delayedCommand = "printf '%06000d' 0 | tr 0 '&'; " + delayedCommand;
       rmSync(join(directory, 'finish'), { force: true });
       const sessionDir = join(directory, role + '-session');
       mkdirSync(sessionDir);
@@ -836,7 +871,7 @@ for (const [scenario, name] of [
         '--no-context-files', '--no-skills', '--no-prompt-templates', '--model', 'background-audit/local'], {
         cwd: directory, timeout: 19000, env: { ...process.env, PI_CODING_AGENT_DIR: agent, TMPDIR: directory, TEMP: directory, TMP: directory,
           PI_TIMEOUT_SETTINGS: timeoutFile,
-          PI_N_GLOBAL_PI_AGENT_DIR: directory, PI_N_ISOLATED_PI_MODELS: '1', PI_N_MODE: role,
+          PI_N_GLOBAL_PI_AGENT_DIR: directory, PI_N_ISOLATED_PI_MODELS: '1', PI_N_EXECUTION_CONTRACT: HOST_BINDING, PI_N_MODE: role,
           PI_N_EXECUTION_KIND: 'source', PI_OFFLINE: '1', ...(role === 'node' ? { PI_N_AGENT_KIND: 'serial' } : {}) },
       });
       let stderr = '', settled = 0, steered = false, ready = false;
@@ -872,7 +907,7 @@ for (const [scenario, name] of [
         if (event.type === 'response' && event.id === 'reload') settleRpc(child, role);
         if (event.type === 'response' && event.id === 'timeout') prompt('list', '/bg');
         if (event.type === 'extension_ui_request' && event.method === 'notify') {
-          const stop = /^([a-f0-9]+): "exec sleep 30"/m.exec(event.message);
+          const stop = /^([1-9]\d{5}): "printf partial; exec sleep 30"/m.exec(event.message);
           if (settled && stop) prompt('stop', `/bg stop ${stop[1]}`);
         }
         if (event.type === 'response' && event.id === 'stop') writeFileSync(join(directory, 'finish'), '');
@@ -910,6 +945,7 @@ for (const [scenario, name] of [
       assert.deepEqual(jobs.flatMap(event => event.toolCallId ?? []).sort(), ['job-1', 'job-4']);
       const inline = events.find(event => event.type === 'tool_execution_end' && event.toolCallId === 'job-0');
       assert.equal(inline.result.details.bashStatus, 'completed');
+      assert.equal(inline.result.content[0].text, 'inline-done Full output:');
       assert.equal(inline.result.details.truncation.truncated, false);
       assert.equal(results.length, 2, 'only long jobs have a deferred display result');
       const [stopped, finished] = results;
@@ -920,19 +956,20 @@ for (const [scenario, name] of [
       assert.equal(finished.result.details.exitCode, role === 'node' ? 7 : 0);
       assert.equal(finished.result.details.bashStatus, role === 'node' ? 'failed' : 'completed');
       assert.equal(finished.isError, role === 'node');
-      assert.equal(finished.result.details.truncation.truncated, role === 'planner' || escapedOutput);
+      assert.equal(finished.result.details.truncation.truncated, role === 'planner');
       assert.match(finished.result.content[0].text, /job-done <&> Full output:/);
       assert.ok(finished.durationMs >= (steer ? 0 : 500));
       assert.ok(events.indexOf(finished) < events.indexOf(jobs.at(-2)));
       const receipts = events.filter(event => event.type === 'tool_execution_end' && event.result?.details?.jobId);
       assert.equal(receipts.length, 2);
       assert.ok(receipts.every(event => event.result.details.backgroundStatus === 'launched'));
-      // The child has exited. Both the inline and deferred commands keep
-      // their full logs, including the quiet job stopped via /bg.
+      // Only truncated or detached commands need logs.
+      assert.equal(inline.result.details.fullOutputPath, undefined);
+      assert.equal(inline.result.structuredContent.full_output_path, undefined);
       const logs = {
-        'job-0': 'inline-done Full output:', 'job-1': '',
+        'job-1': 'partial',
         'job-2': '1'.padStart(30000, '0'), 'job-3': '2'.padStart(60000, '0'),
-        'job-4': (steer ? 'ready' : '') + (escapedOutput ? '&'.repeat(6000) : '') +
+        'job-4': (steer ? 'ready' : '') + ampersands +
           (role === 'planner' ? '1'.padStart(padding, '0') : '') + 'job-done <&> Full output:',
       };
       for (const [id, output] of Object.entries(logs)) {
@@ -948,10 +985,7 @@ for (const [scenario, name] of [
       const completions = events.filter(event => event.type === 'message_end' && event.message.customType === 'bash-background-result');
       const delayed = receipts.find(event => event.toolCallId === 'job-4');
       const { fullOutputPath } = delayed.result.details;
-      const receipt = delayed.result.content[0].text;
-      assert.ok(receipt.includes(`Full output: ${fullOutputPath}`));
-      assert.equal(receipt.split('\n').at(-1), 'You will be notified automatically with the output when the command finishes.');
-      assert.doesNotMatch(receipt, /Do not poll|start another copy/i);
+      checkLaunchReceipt(delayed.result.content[0].text, fullOutputPath, 'command');
       assert.equal(delayed.result.structuredContent.full_output_path, fullOutputPath);
       assert.ok(events.some(e => e.method === 'notify' && e.message.includes(resolvePath(directory, fullOutputPath))));
       assert.equal(completions[0].message.details.fullOutputPath, resolvePath(directory, fullOutputPath));
@@ -962,19 +996,16 @@ for (const [scenario, name] of [
       assert.equal(launch.message.details.jobId, notification.details.jobId);
       assert.ok(saved.indexOf(launch) < saved.indexOf(notification));
       assert.equal(notification.details.jobId, delayed.result.details.jobId);
+      assert.match(notification.details.jobId, /^[1-9]\d{5}$/);
+      assert.ok(notification.content.startsWith(`<background-result id="${notification.details.jobId}">\n`));
+      if (role === 'node') {
+        const text = logs['job-4'] + '\n\nCommand exited with code 7';
+        assert.equal(notification.content, `<background-result id="${notification.details.jobId}">\n${text}\n</background-result>`);
+        assert.equal(finished.result.content[0].text, text);
+      }
       checkStoredResult(saved, notification, finished);
       assert.doesNotMatch(JSON.stringify(requests[2].messages), /piNJobResult/);
-      checkStoppedContext(requests, stopped.toolCallId, finished.toolCallId);
-      if (escapedOutput) {
-        const { content, details } = completions[0].message;
-        const raw = 'ready' + '&'.repeat(6000) + 'job-done <&> Full output:';
-        assert.ok(Buffer.byteLength(content) <= 20 * 1024);
-        assert.match(content, /\[Output truncated; showing tail\]\n&amp;/);
-        assert.ok(content.includes(`Full output: ${details.fullOutputPath}`));
-        assert.equal(dirname(details.fullOutputPath), sessionDir);
-        assert.deepEqual(readFileSync(details.fullOutputPath), Buffer.from(raw));
-        assert.ok(finished.result.content[0].text.startsWith(raw), 'the display keeps the original text');
-      }
+      checkStoppedContext(requests, stopped.toolCallId, finished.toolCallId, 'partial\n\nBackground command aborted');
       assert.deepEqual(readdirSync(directory).filter(name => name.startsWith('pi-bash-')), []);
       if (steer) {
         const inspection = events.findIndex(event => event.type === 'response' && event.id === 'inspect');
@@ -987,9 +1018,11 @@ for (const [scenario, name] of [
       assert.ok(events.some(event => event.type === 'response' && event.id === 'timeout' && event.success));
       assert.equal(JSON.parse(readFileSync(timeoutFile, 'utf8')).defaultTimeoutSeconds, role === 'node' ? null : 120);
       const bash = requests.map(request => request.tools.find(tool => tool.function.name === 'bash').function);
-      assert.match(bash[0].parameters.properties.timeout.description, /session/i);
-      assert.doesNotMatch(bash[0].parameters.properties.timeout.description, /\d+s|no default timeout/i);
-      assert.equal(JSON.stringify(bash[2]), JSON.stringify(bash[0]), 'changing /timeout must preserve the serialized Bash declaration on wake');
+      const timed = /default 120s for foreground commands, no default for background commands/;
+      const off = /no default timeout/;
+      assert.match(bash[0].parameters.properties.timeout.description, role === 'node' ? timed : off);
+      assert.match(bash[2].parameters.properties.timeout.description, role === 'node' ? off : timed);
+      assert.ok(bash[2].parameters.properties.background, 'changing the foreground timer keeps background jobs available');
       assert.ok(requests[1].messages.some(message => message.role === 'tool' && JSON.stringify(message.content).includes('inline-done')),
         'short commands return inline without acquiring a background lease');
       assert.match(JSON.stringify(requests[2].messages), /<background-result/);
@@ -1041,7 +1074,7 @@ test('bundled /goal rechecks a Direct or Planner task before settling', { timeou
         '--no-context-files', '--no-skills', '--no-prompt-templates', '--model', 'goal-audit/local',
         ...(role === 'planner' ? ['--system-prompt', 'Plan the work.'] : [])], {
         cwd: directory, timeout: 18000, env: { ...process.env, PI_CODING_AGENT_DIR: agent,
-          PI_N_GLOBAL_PI_AGENT_DIR: directory, PI_N_ISOLATED_PI_MODELS: '1', PI_N_MODE: role,
+          PI_N_GLOBAL_PI_AGENT_DIR: directory, PI_N_ISOLATED_PI_MODELS: '1', PI_N_EXECUTION_CONTRACT: HOST_BINDING, PI_N_MODE: role,
           PI_N_EXECUTION_KIND: 'source', PI_OFFLINE: '1', ...(role === 'node' ? { PI_N_AGENT_KIND: 'serial' } : {}) },
       });
       let stderr = '';
@@ -1107,7 +1140,7 @@ test('bundled continuity recovers capped provider turns only while selected for 
       ...(noExtensions ? ['--no-extensions'] : [])], {
       cwd: directory, stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, PI_CODING_AGENT_DIR: agent, PI_N_GLOBAL_PI_AGENT_DIR: global,
-        PI_N_ISOLATED_PI_MODELS: '1', PI_N_MODE: role, PI_N_EXECUTION_KIND: 'source', PI_OFFLINE: '1' },
+        PI_N_ISOLATED_PI_MODELS: '1', PI_N_EXECUTION_CONTRACT: HOST_BINDING, PI_N_MODE: role, PI_N_EXECUTION_KIND: 'source', PI_OFFLINE: '1' },
     });
     let stderr = '';
     const events = [];
@@ -1224,7 +1257,7 @@ test('manual continuation preserves tool history and uses Pi native missing-resu
         const child = spawn(process.execPath, [join(root, 'engine/entrypoint.mjs'), '--mode', 'rpc', '--no-context-files',
           '--no-skills', '--no-tools', '--model', 'context-audit/local', '--thinking', 'off', '--session-id', id, '--session-dir', sessions], {
           cwd: alias, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, PI_CODING_AGENT_DIR: agent,
-            PI_N_GLOBAL_PI_AGENT_DIR: global, PI_N_ISOLATED_PI_MODELS: '1', PI_N_MODE: role,
+            PI_N_GLOBAL_PI_AGENT_DIR: global, PI_N_ISOLATED_PI_MODELS: '1', PI_N_EXECUTION_CONTRACT: HOST_BINDING, PI_N_MODE: role,
             PI_N_EXECUTION_KIND: 'source', PI_N_CONTINUE_INTERRUPTED: 'true', PI_OFFLINE: '1' },
         });
         let stderr = ''; const seen = [];
@@ -1235,7 +1268,7 @@ test('manual continuation preserves tool history and uses Pi native missing-resu
         const timer = setTimeout(() => { child.kill(); reject(new Error(`${role} continuation timed out: ${stderr}`)); }, 20000);
         child.once('error', error => { clearTimeout(timer); lines.close(); reject(error); });
         child.once('close', code => { clearTimeout(timer); lines.close(); code === 0 ? resolve(seen) : reject(new Error(`${role} exited ${code}: ${stderr}`)); });
-        child.stdin.write(`${JSON.stringify({ id: 'continue', type: 'prompt', message: '__pi_n_continue_interrupted__' })}\n`);
+        child.stdin.write(`${JSON.stringify({ id: 'continue', type: 'prompt', message: '\0pi-n-v1:{"kind":"continue"}' })}\n`);
       });
       assert.ok(events.some(event => event.type === 'message_end' && event.message?.role === 'assistant' && event.message.stopReason === 'stop'));
       assert.equal(requests.length, index);
@@ -1244,7 +1277,7 @@ test('manual continuation preserves tool history and uses Pi native missing-resu
       assert.equal(messages.filter(message => message.role === 'user').length, 1,
         `${role} case ${index}: the original session must be loaded from the workspace alias`);
       assert.ok(serialized.includes('ORIGINAL_TASK_ONLY'));
-      assert.ok(!serialized.includes('__pi_n_continue_interrupted__'));
+      assert.ok(!serialized.includes('pi-n-v1:'));
       const retainedBatch = stopReason === 'toolUse';
       assert.equal(serialized.includes('No result provided'), retainedBatch && !complete,
         'only Pi supplies its native missing-result text');
@@ -1282,7 +1315,7 @@ test('a resumed Pi session honors a replacement model while retaining its conver
       '--no-skills', '--no-tools', '--model', model, '--thinking', 'off', '--session-id',
       '6816076a-c027-4f14-aa58-17f22416754c', '--session-dir', sessions], {
       cwd: directory, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, PI_CODING_AGENT_DIR: agent,
-        PI_N_GLOBAL_PI_AGENT_DIR: global, PI_N_ISOLATED_PI_MODELS: '1', PI_N_MODE: 'node',
+        PI_N_GLOBAL_PI_AGENT_DIR: global, PI_N_ISOLATED_PI_MODELS: '1', PI_N_EXECUTION_CONTRACT: HOST_BINDING, PI_N_MODE: 'node',
         PI_N_EXECUTION_KIND: 'source', PI_OFFLINE: '1' },
     });
     let stderr = '';

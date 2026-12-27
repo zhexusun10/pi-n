@@ -40,7 +40,7 @@ fn source_execution_alias_is_recognized() {
         .unwrap(),
     );
     let execution: crate::model::Execution = serde_json::from_value(serde_json::json!({
-        "id": "execution", "node": "task", "revision": 0, "attempt": 0,
+        "id": "execution", "node": "task", "revision": 1, "attempt": 0,
         "sessionId": "session", "worktree": alias.to_string_lossy(),
         "before": "", "after": null, "status": "running",
         "startedAt": 0, "completedAt": null
@@ -75,7 +75,7 @@ fn planner_revision_keeps_held_inputs_and_running_workspaces_stable() {
         let approval = runtime.state.base.clone();
         let mut roots = runtime.jobs().unwrap();
         for job in roots.iter_mut() {
-            attach(&mut runtime, job);
+            assert_admitted_source(&mut runtime, job);
         }
         let parent = roots
             .iter()
@@ -180,7 +180,7 @@ fn retained_private_followup_keeps_its_input_and_leaves_planner_source_writes_fo
         runtime.approve().unwrap();
         let first = runtime.jobs().unwrap().remove(0);
         let mut first = first;
-        attach(&mut runtime, &mut first);
+        assert_admitted_source(&mut runtime, &mut first);
         let path = Path::new(&first.execution.worktree);
         workspace::prepare(&source, path, &first.execution.before, &[]).unwrap();
         fs::write(path.join("node.txt"), "retained node result").unwrap();
@@ -205,7 +205,7 @@ fn retained_private_followup_keeps_its_input_and_leaves_planner_source_writes_fo
             .unwrap();
         runtime.intervene("task", "continue").unwrap();
         let mut job = runtime.jobs().unwrap().remove(0);
-        attach(&mut runtime, &mut job);
+        assert_admitted_source(&mut runtime, &mut job);
         assert_eq!(job.execution.before, node_head);
         assert_ne!(job.expected_source_head, node_head);
         let script = temp.path().join("node.sh");
@@ -656,7 +656,7 @@ fn removed_node_executions_stay_superseded_and_published_nodes_stay_unremovable_
     let jobs = runtime.jobs().unwrap();
     let mut alpha_exec = None;
     for mut job in jobs {
-        attach(&mut runtime, &mut job);
+        assert_admitted_source(&mut runtime, &mut job);
         let path = Path::new(&job.execution.worktree);
         workspace::prepare(&source, path, &job.execution.before, &[]).unwrap();
         fs::write(path.join(format!("{}.txt", job.execution.node)), &job.execution.node).unwrap();

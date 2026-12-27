@@ -77,7 +77,10 @@ function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => bool
   return {
     runner, registry, channel,
     promote: results.promote,
-    lookup: { binding, snapshot: nested.snapshot, dispatch: () => modelDispatch(registry, channel) },
+    lookup: {
+      binding, snapshot: nested.snapshot, dispatch: () => modelDispatch(registry, channel),
+      claimNestedBash: (id: string) => loopApplies(registry, channel) ? nested.claimBash(id) : undefined,
+    },
     project(event: AgentSessionEvent) {
       const projected = ids.project(event, nestedBinding(registry));
       if (projected.type === 'message_end' && projected.message.role === 'toolResult' && hasEditedBody(projected.message)) {

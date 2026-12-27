@@ -9,10 +9,7 @@ impl Environments {
         &self,
         launch: &LaunchConfig,
     ) -> Result<Option<Layouts>, String> {
-        if !self.config.discovery
-            || !self.config.launch.state_bound()
-            || launch.owned_scopes.is_none()
-        {
+        if !self.config.discovery || !self.config.launch.state_bound() {
             return Ok(None);
         }
         let mut scopes = BTreeMap::from([("state".to_string(), self.config.scopes.clone())]);
@@ -45,17 +42,19 @@ impl Environments {
 
     pub(super) fn snapshot_layouts(
         &self,
-        launch: &str,
-        version: &str,
+        result: &CompositeResult,
     ) -> Result<Option<Layouts>, String> {
-        let recorded = self.files.root_layouts(version)?;
-        if let Some(recorded) = &recorded {
-            let expected = self
-                .root_layouts_for_launch(&self.load_launch(launch)?)?
-                .ok_or("Root-qualified snapshot has no matching ownership contract")?;
-            if *recorded != expected {
-                return Err("Environment snapshot root/scope coverage differs from its recorded launch; refusing partial restoration".into());
-            }
+        let launch = self.load_launch(&result.launch_ref)?;
+        let recorded = self.files.root_layouts(&result.environment_ref)?;
+        // Initialization has no slot yet. Once materialized, a discovery
+        // snapshot must cover every root owned by its launch.
+        let expected = if result.layout.is_some() {
+            self.root_layouts_for_launch(&launch)?
+        } else {
+            None
+        };
+        if recorded != expected {
+            return Err("Unsupported environment snapshot: root/scope coverage differs from its recorded launch; refusing partial restoration".into());
         }
         Ok(recorded)
     }
@@ -116,56 +115,16 @@ impl Environments {
         previous: &str,
     ) -> Result<(), String> {
         self.validate_result_metadata(selected)?;
-        let Some(target) =
-            self.snapshot_layouts(&selected.launch_ref, &selected.environment_ref)?
-        else {
+        let Some(target) = self.snapshot_layouts(selected)? else {
             return self.validate_history_scopes_impl(path, &selected.launch_ref, previous);
         };
         let targets = path
             .map(|path| self.snapshot_target_paths(path, &target))
             .transpose()?;
         let before = self.load_launch(previous)?;
-        let Some(before) = self.root_layouts_for_launch(&before)? else {
-            // An explicit policy can use a current single-root L/E pair. Only
-            // the target's captured coverage authorizes restoration.
-            let label = self.scope_root(&before);
-            let owner_root = targets
-                .as_ref()
-                .and_then(|map| map.get(label))
-                .map(PathBuf::as_path);
-            let previous_root = match label {
-                "workspace" => path,
-                "state" => owner_root.or(Some(self.directory.as_path())),
-                _ => owner_root,
-            };
-            for scope in self.scope_paths_for_owner(previous_root, previous)? {
-                let in_caches = previous_root.map_or_else(
-                    || self.config.caches.contains(&scope),
-                    |root| {
-                        self.config.caches.iter().any(|cache| {
-                            workspace::scope_contains_at(root, Path::new(&scope), Path::new(cache))
-                                && workspace::scope_contains_at(
-                                    root,
-                                    Path::new(cache),
-                                    Path::new(&scope),
-                                )
-                        })
-                    },
-                );
-                if in_caches {
-                    continue;
-                }
-                if !target.get(label).is_some_and(|layout| {
-                    previous_root.map_or_else(
-                        || layout.covers(&scope),
-                        |root| layout.covers_at(root, &scope),
-                    )
-                }) {
-                    return Err(format!("Historical rollback lacks captured coverage for {label}:{scope}; refusing partial restoration"));
-                }
-            }
-            return Ok(());
-        };
+        let before = self
+            .root_layouts_for_launch(&before)?
+            .ok_or("Missing root-qualified environment ownership")?;
         for (label, layout) in before {
             let root_path = targets
                 .as_ref()
@@ -195,9 +154,7 @@ impl Environments {
     ) -> Result<(), String> {
         self.validate_history_result_at(path, selected, previous)?;
         self.preflight_runtime_evidence(path, selected)?;
-        if let Some(layouts) =
-            self.snapshot_layouts(&selected.launch_ref, &selected.environment_ref)?
-        {
+        if let Some(layouts) = self.snapshot_layouts(selected)? {
             if self.baseline()? != selected.domain {
                 return Err("Native baseline/domain changed; refusing unsafe historical environment restoration".into());
             }
@@ -232,12 +189,8 @@ impl Environments {
     ) -> Result<(), String> {
         self.validate_result_metadata(selected)?;
         let launch = self.load_launch(&selected.launch_ref)?;
-        if let Some(evidence) = launch
-            .environment
-            .as_ref()
-            .and_then(|binding| binding.runtime_evidence.as_ref())
-        {
-            evidence.preflight_project_code(
+        if let Some(binding) = &launch.environment {
+            binding.runtime_evidence.preflight_project_code(
                 &self.scoped_files(&selected.launch_ref)?,
                 &selected.environment_ref,
                 self.scope_root(&launch),
@@ -265,13 +218,10 @@ impl Environments {
     ) -> Result<(), String> {
         self.validate_result_metadata(selected)?;
         let launch = self.load_launch(&selected.launch_ref)?;
-        let Some(evidence) = launch
-            .environment
-            .as_ref()
-            .and_then(|binding| binding.runtime_evidence.as_ref())
-        else {
+        let Some(binding) = &launch.environment else {
             return Ok(());
         };
+        let evidence = &binding.runtime_evidence;
         if !selected
             .layout
             .as_deref()

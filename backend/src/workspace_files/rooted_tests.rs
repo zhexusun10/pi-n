@@ -587,6 +587,13 @@ fn snapshot_schema_and_root_coverage_are_integrity_protected() {
     let path = files.version_path(&version).unwrap();
     let original = fs::read(&path).unwrap();
     let mut value: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let directory = value.pointer_mut("/rooted/roots/workspace/entries/env").unwrap();
+    assert!(directory.as_object_mut().unwrap().remove("mode").is_some());
+    let incomplete = serde_json::to_vec(&value).unwrap();
+    fs::write(&path, &incomplete).unwrap();
+    assert!(files.validate_manifest(&version).unwrap_err().contains("missing field `mode`"));
+    assert_eq!(fs::read(&path).unwrap(), incomplete);
+    let mut value: serde_json::Value = serde_json::from_slice(&original).unwrap();
     value.as_object_mut().unwrap().remove("schema");
     let unsupported = serde_json::to_vec(&value).unwrap();
     fs::write(&path, &unsupported).unwrap();

@@ -64,7 +64,7 @@ fn snapshot_token(run: &str, exec: &Execution) -> CacheToken {
 // Tests that assert on warmed entries capture a retrying fence first instead.
 fn warm_run(state: &Snapshot, store: &crate::store::Store, root: Option<&Path>) {
     let fence = capture_fence(state, None);
-    warm_scoped_changes(state, store, root, None, &fence);
+    warm_scoped_changes(state, store, root, None, &fence).unwrap();
 }
 
 // The read-only hint is also best-effort under cache contention. Retry until it
@@ -308,7 +308,7 @@ fn scoped_warming_skips_other_executions_and_reader_cannot_write() {
     let reader = crate::store::Store::open_reader(&path).unwrap();
     let scope = Some(std::slice::from_ref(&first.id));
     let fence = capture_fence(&state, scope);
-    warm_scoped_changes(&state, &reader, None, scope, &fence);
+    warm_scoped_changes(&state, &reader, None, scope, &fence).unwrap();
     {
         let guard = cache().lock().unwrap();
         let scanned = guard
@@ -326,7 +326,7 @@ fn scoped_warming_skips_other_executions_and_reader_cannot_write() {
         );
     }
     let fence = capture_fence(&state, Some(&[]));
-    warm_scoped_changes(&state, &reader, None, Some(&[]), &fence);
+    warm_scoped_changes(&state, &reader, None, Some(&[]), &fence).unwrap();
     let warmed_second = cache()
         .lock()
         .unwrap()
@@ -484,6 +484,12 @@ fn empty_planner_warms_are_cached_and_live_writes_supersede_them() {
     let state = Snapshot {
         run_id: run.clone(),
         planning_id: Some(planning.clone()),
+        events: vec![crate::model::Event {
+            sequence: 1, timestamp: 1,
+            kind: crate::model::EventKind::PlannerWorkspaceSelected {
+                planning: crate::model::PlanningSummary { planning_id: planning.clone(), ..Default::default() },
+            },
+        }],
         ..Default::default()
     };
     warm_run(&state, &store, Some(temp.path()));

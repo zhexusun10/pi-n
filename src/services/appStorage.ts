@@ -1,4 +1,5 @@
-import { isPinDotColor, type Config, type PinDotColor, type PlanMode, type ProjectItem, type RoleModelConfig, type ThinkingLevel } from "../types";
+import { isPinDotColor, type Config, type PinDotColor, type PlanMode, type ProjectItem } from "../types";
+import { settingsFields } from "./configFields";
 import { normalizeWorkspacePath, normalizeWorkspaceRuns } from "./workspaceConversations";
 
 export const STORAGE_KEYS = {
@@ -40,9 +41,6 @@ type StoredJson = {
 };
 const record = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
-const thinkingLevels = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
-const isThinkingLevel = (value: unknown): value is ThinkingLevel => typeof value === "string" && thinkingLevels.has(value);
-
 function projects(value: unknown): ProjectItem[] | null {
   if (!Array.isArray(value)) return null;
   const items = value.flatMap(item => {
@@ -64,39 +62,12 @@ function projects(value: unknown): ProjectItem[] | null {
   return value.length && !items.length ? null : items;
 }
 
-function config(value: unknown): Partial<Config> | null {
-  if (!record(value)) return null;
-  const result: Partial<Config> = {};
-  for (const key of ["repository", "model"] as const) if (typeof value[key] === "string") result[key] = value[key];
-  if (isThinkingLevel(value.thinkingLevel)) result.thinkingLevel = value.thinkingLevel;
-  for (const key of ["maxParallel", "maxFeedback"] as const) {
-    if (typeof value[key] === "number" && Number.isFinite(value[key])) result[key] = value[key];
-  }
-  for (const key of ["autoApprove", "postTaskReview", "plannerWriteTools", "feedbackEnabled"] as const) {
-    if (typeof value[key] === "boolean") result[key] = value[key];
-  }
-  if (record(value.roleModels)) {
-    const roles: NonNullable<Config["roleModels"]> = {};
-    for (const role of ["planner", "nodeAgent"] as const) {
-      const model = value.roleModels[role];
-      if (!record(model) || typeof model.model !== "string") continue;
-      const settings: RoleModelConfig = { model: model.model };
-      if (isThinkingLevel(model.thinkingLevel)) settings.thinkingLevel = model.thinkingLevel;
-      roles[role] = settings;
-    }
-    result.roleModels = roles;
-  }
-  return result;
-}
-
 function stringLists(value: unknown): Record<string, string[]> | null {
   return record(value) ? Object.fromEntries(Object.entries(value)
     .flatMap(([owner, keys]) => Array.isArray(keys) ? [[owner, keys.filter(key => typeof key === "string")]] : [])) : null;
 }
 
-// Preserve both existing pins and the last quick-pin choice across palette changes.
 export function storedPinColor(value: unknown): PinDotColor | null {
-  if (value === "white" || value === "royal-blue") return "blue";
   return isPinDotColor(value) ? value : null;
 }
 
@@ -105,7 +76,7 @@ const decoders: { [K in keyof StoredJson]: (value: unknown) => StoredJson[K] | n
   pi_n_project_order: value => Array.isArray(value)
     ? [...new Set(value.filter((key): key is string => typeof key === "string" && key.length > 0))]
     : null,
-  pi_n_config: config,
+  pi_n_config: settingsFields,
   pi_n_workspace_runs: value => record(value) ? normalizeWorkspaceRuns(value) : null,
   pi_n_workspace_run_order: value => record(value) ? normalizeWorkspaceRuns(value) : null,
   pi_n_run_last_sent_at: value => record(value) ? Object.fromEntries(Object.entries(value)
@@ -133,7 +104,7 @@ export function readStorageString(key: string): string | null {
 }
 
 export function runStorageKey(key: string, dataPath: string): string {
-  return `pi-n-format-1:${dataPath}:${key}`;
+  return `pi-n-format-v1:${dataPath}:${key}`;
 }
 
 export function storageJsonKey(key: string): string {

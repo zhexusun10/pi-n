@@ -1,12 +1,13 @@
 // Production backend, real pinned Pi/tools/Git, deterministic local model.
 // Exercise the actual Merger launch path, including private platform boundaries.
 import assert from 'node:assert/strict';
+import { apiPost } from './fixtures/api-post.ts';
 import { test } from 'node:test';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, toNamespacedPath } from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -42,7 +43,7 @@ test('production Planner writes source directly and private nodes resolve fan-in
   // Exercise Windows' canonical extended prefix through the real HTTP/CLI path.
   // The post-task Planner review is a Planning turn accepted by its own harness;
   // the review would otherwise write the source out from under these assertions.
-  const config = (repository: string) => ({ repository: toNamespacedPath(repository), model: 'merger-test/native', thinkingLevel: 'off', maxParallel: 2, maxFeedback: 1, autoApprove: false, postTaskReview: false });
+  const config = (repository: string) => ({ repository: toNamespacedPath(repository), model: 'merger-test/native', thinkingLevel: 'off', maxParallel: 2, maxFeedback: 1, autoApprove: false, postTaskReview: false, isolatedWorkspacesEnabled: true });
   const modelServer = createServer(async (request, response) => {
     try {
       const chunks = [];
@@ -198,8 +199,7 @@ test('production Planner writes source directly and private nodes resolve fan-in
       { env, stdio: ['ignore', 'ignore', 'pipe'] });
     backend.stderr!.on('data', value => { diagnostics += value.toString(); });
     const api = async (command: string, body: any = {}) => {
-      const response = await fetch(`http://127.0.0.1:${port}/api/${command}`, { method: 'POST',
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(180000) });
+      const response = await apiPost(port, command, body, AbortSignal.timeout(180000));
       const payload = await response.json() as any;
       if (!response.ok || payload.error) throw new Error(`${payload.error || String(response.status)}\n${diagnostics}`);
       return payload.result;
@@ -207,9 +207,8 @@ test('production Planner writes source directly and private nodes resolve fan-in
     // Revisions use the same SSE endpoint as the frontend, not draft plan_goal.
     const revise = async (goal: string, runId: string, repository: string) => {
       try {
-        const response = await fetch(`http://127.0.0.1:${port}/api/plan_goal_stream`, { method: 'POST',
-          headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(180000),
-          body: JSON.stringify({ goal, mode: 'graph', revisionRunId: runId, config: config(repository) }) });
+        const response = await apiPost(port, 'plan_goal_stream',
+          { goal, mode: 'graph', revisionRunId: runId, config: config(repository) }, AbortSignal.timeout(180000));
         if (!response.ok) throw new Error((await response.json() as any).error || String(response.status));
         let snapshot: any;
         for (const frame of (await response.text()).split(/\r?\n\r?\n/)) {
@@ -225,9 +224,7 @@ test('production Planner writes source directly and private nodes resolve fan-in
       } catch (error) {
         let state: unknown = 'unavailable';
         try {
-          const response = await fetch(`http://127.0.0.1:${port}/api/snapshot`, { method: 'POST',
-            headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(2000),
-            body: JSON.stringify({ runId }) });
+          const response = await apiPost(port, 'snapshot', { runId }, AbortSignal.timeout(2000));
           state = await response.json();
         } catch (snapshotError) {
           state = String(snapshotError);
@@ -345,7 +342,7 @@ test('production Planner writes source directly and private nodes resolve fan-in
         if (kind === 'publication') {
           // The publication Merger accepts follow-ups after it settles, without
           // re-entering the publication lifecycle.
-          const continued = await api('control', { runId: state.runId, action: 'continue_merger',
+          const continued = await api('control', { runId: state.runId, action: 'continue_merger', requestId: randomUUID(),
             node: 'merger', executionId: merger.id, instruction: `${label} CONTINUE_PUBLICATION` });
           assert.equal(continued.mergers.length, 2);
           const followUp = await until(async () => {

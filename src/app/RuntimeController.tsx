@@ -35,7 +35,7 @@ export const RuntimeController = memo(function RuntimeController({
     if (enabled) return subscribeDesktopNotificationClicks(onOpenNotificationRun);
   }, [enabled, onOpenNotificationRun]);
   useRunCompletionNotifications({
-    store: snapshots, getRunLabel: id => index.getSnapshot().runLabels[id], activeWorkspaceKey: workspaceKey(repository),
+    store: snapshots, activeWorkspaceKey: workspaceKey(repository),
     completionNotifications, onOpenNotificationRun,
   });
 

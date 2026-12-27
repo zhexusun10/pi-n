@@ -11,7 +11,7 @@ import { isSafeInlineImageDataUrl, workspaceImagePath } from "./workspaceImages"
 // allowlist rather than trying to recognize executable markup with regexes.
 export function sanitizeHtml(html: string, fileLinks = false): string {
   const clean = sanitize(html, {
-    allowedTags: [...sanitize.defaults.allowedTags, "img", "details", "summary", "input"],
+    allowedTags: [...sanitize.defaults.allowedTags, "del", "img", "details", "summary", "input"],
     allowedAttributes: {
       a: ["href", "title", "target", "rel"],
       img: ["src", "alt", "title", "width", "height", "data-workspace-path", "loading", "decoding", "referrerpolicy"],
@@ -679,6 +679,22 @@ export function repairStreamingMarkdown(text: string): string {
   return preview === last ? normalized : normalized.slice(0, normalized.length - last.length) + preview;
 }
 
+// Suggested deletions can include the separator: "tasks~~, extra~~" or
+// "with ~~extra and ~~feedback". Keep the source intact for display and copy.
+function tokenizeAssistantDel(this: InstanceType<typeof marked.Tokenizer<string, string>>, src: string, maskedSrc: string, prevChar?: string) {
+  const del = marked.Tokenizer.prototype.del;
+  const token = del.call(this, src, maskedSrc, /^~~[,，]/.test(src) ? "" : prevChar);
+  if (token || !src.startsWith("~~")) return token;
+
+  // Only relax a trailing space for an otherwise unmatched pair. Use Marked's
+  // mask so code and escapes stay opaque, and don't steal a later valid opener.
+  const mask = maskedSrc.slice(-src.length);
+  const pair = /^~~[^~\n]*[^\s~] ~~(?=[\p{L}\p{N}])/u.exec(mask);
+  if (!pair || mask.includes("~~", pair[0].length)) return;
+  const space = pair[0].length - 3;
+  return del.call(this, src, mask.slice(0, space) + "a" + mask.slice(space + 1), prevChar);
+}
+
 function markdownOptions(literalHtml: boolean, fileLinks = false) {
   const options = { ...marked.defaults, gfm: true, breaks: true };
   if (!literalHtml) return options;
@@ -686,6 +702,7 @@ function markdownOptions(literalHtml: boolean, fileLinks = false) {
   // tokenizer whose lexer rules may not have been initialized yet.
   const tokenizer = new marked.Tokenizer(options);
   tokenizer.emStrong = tokenizeEmStrong;
+  tokenizer.del = tokenizeAssistantDel;
   tokenizer.url = tokenizeBareLink;
   tokenizer.html = tokenizer.tag = () => undefined;
   options.tokenizer = tokenizer;

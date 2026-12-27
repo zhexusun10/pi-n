@@ -53,26 +53,20 @@ if (process.env.PI_N_MODE === 'planner') {
   if (!fs.existsSync('first.txt')) throw Error('review ran before publication');
   emit({type:'message_start',message:{role:'user',content:[{type:'text',text:task}]}});
   emit({type:'message_end',message:{role:'user',content:[{type:'text',text:task}]}});
-  function report() {
-    const path = process.env.PI_N_GRAPH_PATH;
-    const { planningId, executionId, items } = JSON.parse(fs.readFileSync(path + '.requirements'));
-    const delivered = fs.existsSync('second.txt') && fs.readFileSync('second.txt','utf8') === 'continued';
-    const observations = items.map(({id}) => ({ id, verdict: delivered ? 'passed' : 'failed',
-      evidence: delivered ? 'Read second.txt: continued' : 'Missing second.txt. Added the second task.' }));
-    const receipt = { planningId, executionId, graph: JSON.parse(fs.readFileSync(path)), observations };
-    if (fs.existsSync('omit-evidence')) return;
-    if (fs.existsSync('stale-review')) receipt.executionId = 'another-execution';
-    if (fs.existsSync('stale-graph')) receipt.graph.nodes[0].task = 'changed';
-    if (fs.existsSync('unverified-review')) Object.assign(observations[0], {
-      verdict: 'unverified', evidence: 'The acceptance suite cannot run without its dependencies.',
-    });
-    fs.writeFileSync(path + '.verdicts', JSON.stringify(receipt));
+  if (fs.existsSync('second.txt')) {
+    if (fs.existsSync('interrupt-review')) throw Error('review interrupted');
+    say('Final reply');
+    process.exit(0);
   }
-  if (fs.existsSync('second.txt')) { report(); say('Final reply'); process.exit(0); }
   fs.writeFileSync('review.txt', 'fresh source');
   const graph = JSON.parse(fs.readFileSync(process.env.PI_N_GRAPH_PATH));
   if (!graph.nodes.some(node => node.id === 'second')) graph.nodes.push({id:'second',task:'second'});
-  if (fs.existsSync('parallel-review')) graph.nodes.push({id:'third',task:'second'}, {id:'fourth',task:'second'}, {id:'fifth',task:'second'});
+  if (fs.existsSync('parallel-review')) {
+    graph.nodes.push({id:'third',task:'second'}, {id:'fourth',task:'second'}, {id:'fifth',task:'second'});
+    if (process.env.PI_N_ISOLATED_WORKSPACES_ENABLED === 'true') {
+      for (const node of graph.nodes.slice(1)) node.isolatedWorkspace = true;
+    }
+  }
   fs.writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify(graph));
   emit({type:'tool_execution_end',toolName:'edit_graph',isError:false});
   if (fs.existsSync('fail-review')) throw Error('review failed deliberately');
@@ -80,7 +74,6 @@ if (process.env.PI_N_MODE === 'planner') {
   for (const node of graph.nodes.filter(node => node.id !== 'first')) graph.edges.push({from:'first',to:node.id,feedback:false});
   fs.writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify(graph));
   emit({type:'tool_execution_end',toolName:'edit_graph',isError:false});
-  report();
   say('A next step');
 } else {
   if (task.includes('second')) {
@@ -97,7 +90,7 @@ if (process.env.PI_N_MODE === 'planner') {
     let config: Config = serde_json::from_value(serde_json::json!({
         "repository": repo, "engine": "pi", "piCommand": "node", "piArgs": [script],
         "model": "mock/review", "thinkingLevel": "off", "maxParallel": 0,
-        "isolateParallelNodes": isolate, "postTaskReview": enabled, "autoApprove": auto
+        "isolatedWorkspacesEnabled": isolate, "postTaskReview": enabled, "autoApprove": auto
     }))
     .unwrap();
     let mut runtime = Runtime::open(&temp.path().join("runtime")).unwrap();
@@ -106,7 +99,7 @@ if (process.env.PI_N_MODE === 'planner') {
             "Original user goal".into(),
             Graph {
                 nodes: vec![Node {
-                    isolated_workspace: None,
+                    isolated_workspace: Some(false),
                     id: "first".into(),
                     task: "first".into(),
                 }],
@@ -138,7 +131,11 @@ fn after_review_graph_edits_preserve_results_until_inputs_change() {
         next.nodes.push(Node { isolated_workspace: None, id: "next".into(), task: "next".into() });
         next.edges.push(Edge { from: "first".into(), to: "next".into(), feedback: false });
         rt.revise_graph(next.clone(), Default::default()).unwrap();
-        rt.emit(EventKind::PlannerReviewFinished { planning: Default::default(), approval_required: true }).unwrap();
+        let review = Some(ReviewDelivery { execution_id: first.execution.id.clone() });
+        rt.emit(EventKind::PlannerReviewFinished {
+            planning: PlanningSummary { review, ..Default::default() },
+            approval_required: true,
+        }).unwrap();
         let config = rt.state.config.clone().unwrap();
         rt.edit_draft_graph(next.clone(), config.clone()).unwrap();
         assert_eq!(rt.state.nodes["first"].status, "completed");
@@ -246,7 +243,7 @@ fn shared_review_promotes_new_parallel_nodes_only_when_isolation_is_enabled() {
             Path::new(&completed.executions[0].worktree),
             &repo
         ));
-        assert_eq!(completed.isolated_workspaces, Some(isolate));
+        assert!(completed.graph.nodes[1..].iter().all(|n| n.isolated_workspace == Some(isolate)));
         for execution in &completed.executions[1..] {
             assert_eq!(
                 crate::path_identity::same_path(Path::new(&execution.worktree), &repo),
@@ -266,14 +263,7 @@ fn shared_review_promotes_new_parallel_nodes_only_when_isolation_is_enabled() {
             "continued"
         );
         let runtime = service.runtime.lock().unwrap();
-        assert_eq!(
-            runtime
-                .store
-                .load(&completed.run_id)
-                .unwrap()
-                .isolated_workspaces,
-            Some(isolate)
-        );
+        assert_eq!(runtime.store.load(&completed.run_id).unwrap().graph, completed.graph);
     }
 }
 
@@ -355,6 +345,7 @@ fn manual_node_to_completed_target_reruns_that_target_after_confirmation() {
             "request": { "node": { "id": "prerequisite", "task": "prerequisite" }, "from": null,
                 "to": "first", "feedback": false, "confirmedCompleted": [{
                     "id": "first", "revision": result.revision, "head": result.head,
+                    "executionId": before.executions.iter().rev().find(|e| e.node == "first").unwrap().id,
                 }] }
         }),
     )
@@ -452,8 +443,7 @@ fn continuation(auto: bool, followup_first: bool) {
         assert!(!pending.approved);
         assert_eq!(pending.nodes["first"].status, "completed");
         assert_eq!(pending.executions.len(), 1);
-        assert_eq!(pending.planning.as_ref().unwrap().acceptance.as_ref().unwrap().status,
-            AcceptanceStatus::ChangesRequested);
+        assert_eq!(snapshot_metadata(&pending).unwrap()["turnOutcome"]["status"], "awaiting_approval");
         let replay = service
             .runtime
             .lock()
@@ -479,14 +469,9 @@ fn continuation(auto: bool, followup_first: bool) {
                 == 2
     });
     assert_eq!(completed.executions.len(), 2);
-    let accepted = completed.planning.as_ref().unwrap().acceptance.as_ref().unwrap();
-    assert_eq!(accepted.status, AcceptanceStatus::Passed);
-    assert_eq!(accepted.execution_id, completed.executions.last().unwrap().id);
-    assert_eq!(accepted.items[0].text, "Original user goal");
-    assert_eq!(accepted.items[0].evidence.as_deref(), Some("Read second.txt: continued"));
-    assert_eq!(accepted.items.len(), if followup_first { 2 } else { 1 });
     let projected = snapshot_metadata(&completed).unwrap();
-    assert_eq!(projected["planning"]["acceptance"], serde_json::json!(accepted));
+    assert_eq!(projected["turnOutcome"]["status"], "completed");
+    assert!(projected["planning"].get("acceptance").is_none());
     let mut changed = completed.clone();
     let mut execution = changed.executions.last().unwrap().clone();
     execution.id = "later".into();
@@ -495,8 +480,8 @@ fn continuation(auto: bool, followup_first: bool) {
         timestamp: 10,
         kind: EventKind::Started { execution, message_sequences: None, fresh_restart: false },
     });
-    assert!(snapshot_metadata(&changed).unwrap()["planning"].get("acceptance").is_none());
-    assert_eq!(changed.planning.as_ref().unwrap().acceptance.as_ref(), Some(accepted));
+    assert!(!changed.planner_projection().allows_commit(changed.planning.as_ref().unwrap()));
+    assert_eq!(changed.planning, completed.planning);
     assert_eq!(
         fs::read_to_string(repo.join("second.txt")).unwrap(),
         "continued"
@@ -526,7 +511,7 @@ fn continuation(auto: bool, followup_first: bool) {
     }
     let runtime = service.runtime.lock().unwrap();
     let replay = runtime.store.load(&completed.run_id).unwrap();
-    assert_eq!(replay.planning.as_ref().unwrap().acceptance.as_ref(), Some(accepted));
+    assert_eq!(replay.planning, completed.planning);
     assert_eq!(
         replay
             .events
@@ -688,7 +673,7 @@ fn post_task_review_waits_for_the_planner_and_respects_a_newer_pause() {
 }
 
 #[test]
-fn post_task_review_can_resume_the_gap_between_delivery_and_claim_after_restart() {
+fn post_task_review_gap_after_restart_is_not_a_run_recovery() {
     let (temp, repo, service) = setup(true, true);
     let (run, finished, before) = {
         let mut runtime = service.runtime.lock().unwrap();
@@ -708,32 +693,21 @@ fn post_task_review_can_resume_the_gap_between_delivery_and_claim_after_restart(
         "opening must be read-only"
     );
     let browser = snapshot_metadata(&runtime.state).unwrap();
-    assert_eq!(browser["reviewState"]["status"], "pending");
-    assert_eq!(browser["reviewState"]["retry"], "resume");
-    assert_eq!(browser["reviewState"]["blocksCompletion"], true);
-    assert_eq!(browser["canResume"], true);
-    assert!(runtime.state.can_resume());
-    assert!(!temp.path().join("planner-tasks.jsonl").exists());
-    drop(runtime);
-    dispatch(&service, "control", serde_json::json!({
-        "runId":run, "action":"resume", "recoverySequence":before,
-    })).unwrap();
-    wait_for_driver_exit(&service);
-    let runtime = service.runtime.lock().unwrap();
-    let replay = runtime.store.load(&run).unwrap();
-    assert_eq!(replay.executions.len(), 1);
-    assert_eq!(replay.executions[0].id, finished);
-    assert_eq!(planner_tasks(&temp).len(), 1);
-    let browser = snapshot_metadata(&replay).unwrap();
-    assert_eq!(browser["reviewState"]["status"], "passed");
-    assert_eq!(browser["reviewState"]["blocksCompletion"], false);
+    assert_eq!(browser["turnOutcome"]["status"], "completed");
+    assert!(!runtime.state.can_resume());
     assert_eq!(browser["canResume"], false);
-    assert_eq!(browser["planning"]["acceptance"]["status"], "passed");
-    assert!(!RunDecision::Recovery(RecoveryAction::Run).is_current(&replay, before));
+    drop(runtime);
+    assert!(dispatch(&service, "control", serde_json::json!({
+        "runId":run, "action":"resume", "recoverySequence":before,
+    })).is_err());
+    let replay = service.runtime.lock().unwrap().store.load(&run).unwrap();
+    assert_eq!(replay.event_cursor(), before);
+    assert_eq!(replay.executions[0].id, finished);
+    assert!(!temp.path().join("planner-tasks.jsonl").exists());
 }
 
 #[test]
-fn post_task_review_interrupted_after_claim_stays_unverified_and_never_auto_retries() {
+fn post_task_review_interruption_keeps_the_delivery_and_never_auto_retries() {
     let (temp, repo, service) = setup(true, true);
     let mut runtime = service.runtime.lock().unwrap();
     let job = runtime.jobs().unwrap().remove(0);
@@ -746,25 +720,23 @@ fn post_task_review_interrupted_after_claim_stays_unverified_and_never_auto_retr
         planning_id: Uuid::new_v4().to_string(),
         run_id: Some(run.clone()),
         status: Some("running".into()),
-        acceptance: Some(runtime.review_requirements().unwrap()),
+        review: Some(ReviewDelivery { execution_id: target.execution.clone() }),
         ..Default::default()
     };
     assert!(runtime.start_review(planning, Some(&target)).unwrap());
     let live = snapshot_metadata(&runtime.state).unwrap();
-    assert_eq!(live["planning"]["acceptance"]["status"], "pending");
+    assert_eq!(live["turnOutcome"]["status"], "completed");
     *runtime = runtime.open_run(&run).unwrap();
     assert!(runtime.pending_review().is_none());
     let stored = runtime.store.load(&run).unwrap();
     let browser = snapshot_metadata(&stored).unwrap();
     assert_eq!(browser["planning"]["status"], "failed");
-    assert_eq!(browser["planning"]["acceptance"]["status"], "unverified");
-    assert_eq!(browser["reviewState"]["status"], "unverified");
-    assert_eq!(browser["reviewState"]["blocksCompletion"], true);
+    assert_eq!(browser["turnOutcome"], live["turnOutcome"]);
     assert!(!temp.path().join("planner-tasks.jsonl").exists());
 }
 
 #[test]
-fn post_task_review_failed_admission_preserves_delivery_for_an_explicit_retry() {
+fn post_task_review_failed_admission_never_pauses_or_retries_the_delivery() {
     let (temp, repo, service) = setup(true, false);
     fs::write(repo.join("release-review"), "go").unwrap();
     let (root, run) = {
@@ -780,35 +752,19 @@ fn post_task_review_failed_admission_preserves_delivery_for_an_explicit_retry() 
     wait_for_driver_exit(&service);
     let delivered = service.runtime.lock().unwrap().store.load(&run).unwrap();
     assert!(!delivered.events.iter().any(|event| matches!(event.kind,
-        EventKind::SharedWorkspaceReviewRequested { .. } | EventKind::PlannerReviewStarted { .. }
-    )), "a rejected admission must not consume the review");
-    assert_eq!(delivered.phase, "paused");
-    assert!(delivered.events.iter().any(|e| matches!(&e.kind,
-        EventKind::DispatchPaused { error } if error.contains("review storage unavailable")
+        EventKind::PlannerReviewStarted { .. } | EventKind::DispatchPaused { .. }
     )));
-    assert!(!temp.path().join("planner-tasks.jsonl").exists());
+    assert_eq!(delivered.phase, "completed");
+    assert_eq!(snapshot_metadata(&delivered).unwrap()["turnOutcome"]["status"], "completed");
     assert_eq!(fs::read_to_string(repo.join("first.txt")).unwrap(), "published");
-
     db.execute_batch("DROP TRIGGER reject_review").unwrap();
     recover_plannings(&service).unwrap();
-    {
-        let mut runtime = service.runtime.lock().unwrap();
-        *runtime = runtime.open_run(&run).unwrap();
-        assert!(runtime.state.paused);
-        runtime.pause(false).unwrap();
-    }
     drive(service.clone());
     wait_for_driver_exit(&service);
     let replay = service.runtime.lock().unwrap().store.load(&run).unwrap();
-    assert_eq!(replay.phase, "awaiting_approval");
     assert_eq!(replay.executions.len(), 1);
     assert_eq!(replay.executions[0].id, delivered.executions[0].id);
-    assert_eq!(planner_tasks(&temp).len(), 1);
-    assert_eq!(replay.events.windows(2).filter(|pair| matches!(
-        (&pair[0].kind, &pair[1].kind),
-        (EventKind::SharedWorkspaceReviewRequested { execution_id }, EventKind::PlannerReviewStarted { .. })
-            if execution_id == &delivered.executions[0].id
-    )).count(), 1);
+    assert!(!temp.path().join("planner-tasks.jsonl").exists());
 }
 
 #[test]
@@ -882,25 +838,28 @@ fn aborted_follow_up_revision_is_recorded_in_the_run_conversation() {
 }
 
 #[test]
-fn review_evidence_is_required_for_the_current_delivery_and_draft() {
-    for marker in ["omit-evidence", "stale-review", "stale-graph", "unverified-review"] {
-        let (temp, repo, service) = setup(true, true);
-        fs::write(repo.join(marker), "").unwrap();
-        fs::write(repo.join("second.txt"), "continued").unwrap();
-        drive(service.clone());
-        wait_for_driver_exit(&service);
-        let runtime = service.runtime.lock().unwrap();
-        let stored = runtime.store.load(&runtime.state.run_id).unwrap();
-        let summary = stored.planning.unwrap();
-        assert_eq!(summary.status.as_deref(), Some("failed"), "{marker}");
-        let review = summary.acceptance.unwrap();
-        assert_eq!(review.status, AcceptanceStatus::Unverified, "{marker}");
-        if marker == "unverified-review" {
-            assert!(review.items[0].evidence.as_deref().unwrap().contains("dependencies"));
-        }
-        assert_eq!(stored.executions.len(), 1);
-        assert_eq!(planner_tasks(&temp).len(), 1, "no automatic retry on {marker}");
-    }
+fn post_task_review_can_finish_with_a_plain_reply_and_the_normal_planner_prompt() {
+    let (temp, repo, service) = setup(true, true);
+    fs::write(repo.join("second.txt"), "continued").unwrap();
+    drive(service.clone());
+    wait_for_driver_exit(&service);
+    let runtime = service.runtime.lock().unwrap();
+    let stored = runtime.store.load(&runtime.state.run_id).unwrap();
+    assert_eq!(stored.planning.as_ref().unwrap().status.as_deref(), Some("success"));
+    assert_eq!(stored.executions.len(), 1);
+    assert_eq!(planner_tasks(&temp).len(), 1);
+    let prompt = runtime.root.join("planner-sessions").join(&stored.run_id).join("system-prompt.md");
+    let expected = planner_system_prompt(&bundled_planner_prompt(true), true).unwrap();
+    assert_eq!(fs::read_to_string(prompt).unwrap(), expected);
+    drop(runtime);
+
+    let planning = &snapshot_metadata(&stored).unwrap()["planning"];
+    let detail = dispatch(&service, "get_planning", serde_json::json!({
+        "planningId": planning["planningId"]
+    })).unwrap();
+    assert_eq!(&detail, planning);
+    let list = dispatch(&service, "list_plannings", serde_json::json!({})).unwrap();
+    assert_eq!(&list[0], planning);
 }
 
 #[test]
@@ -1027,7 +986,7 @@ fn post_task_review_approval_survives_repeated_continuation() {
 }
 
 #[test]
-fn post_task_review_approval_requires_confirmation_when_settings_are_unreadable() {
+fn post_task_review_uses_current_auto_approval_default_for_invalid_settings() {
     let (_temp, repo, service) = setup(true, true);
     let root = service.runtime.lock().unwrap().root.clone();
     fs::write(root.join("config.json"), "{").unwrap();
@@ -1036,11 +995,11 @@ fn post_task_review_approval_requires_confirmation_when_settings_are_unreadable(
     wait_for_driver_exit(&service);
     let runtime = service.runtime.lock().unwrap();
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
-    assert_eq!(replay.phase, "awaiting_approval");
-    assert!(!replay.approved);
+    assert_eq!(replay.approved, Config::default().auto_approve);
     assert_eq!(replay.nodes["first"].status, "completed");
-    assert_eq!(replay.nodes["second"].status, "waiting");
-    assert!(!repo.join("second.txt").exists());
+    assert_eq!(replay.nodes["second"].status, "completed");
+    assert!(repo.join("second.txt").exists());
+    assert_eq!(fs::read_to_string(root.join("config.json")).unwrap(), "{");
 }
 
 #[test]
@@ -1275,9 +1234,8 @@ fn post_task_review_planner_only_stop_survives_replay_without_pausing_the_run() 
         assert!(!state.stop_requested && !state.paused);
         assert!(state.planning.as_ref().unwrap().stopped_by_user);
         let view = snapshot_metadata(state).unwrap();
-        assert_eq!(view["reviewState"]["status"], "unverified");
-        assert_eq!(view["turnOutcome"]["status"], "stopped");
-        assert_eq!(view["reviewState"]["retry"], "continue_planner");
+        assert_eq!(view["turnOutcome"]["status"], "completed");
+        assert_eq!(view["turnOutcome"]["notification"]["source"]["executionId"], live.executions[0].id);
     }
 }
 
@@ -1288,6 +1246,7 @@ fn post_task_review_interruption_discards_candidate_and_never_retries_model() {
     let planning = PlanningSummary {
         planning_id: Uuid::new_v4().to_string(),
         status: Some("running".into()),
+        review: Some(ReviewDelivery { execution_id: "delivery".into() }),
         ..Default::default()
     };
     runtime
@@ -1320,9 +1279,9 @@ fn post_task_review_interruption_discards_candidate_and_never_retries_model() {
 #[test]
 fn transcript_projection_hides_the_synthetic_review_turn_everywhere() {
     for task in [
-        post_task_review_task(false),
-        post_task_review_task(true),
-        post_task_review_task(true).replace("the task of a node marked completed or awaiting_integration", "a completed node's task"),
+        post_task_review_task(None),
+        post_task_review_task(Some(SHARED_REWORK_NOTE)),
+        post_task_review_task(Some(PLANNER_REWORK_NOTE)),
     ] {
         for event_type in ["message_start", "message_end"] {
             let user_message = serde_json::json!({
@@ -1343,8 +1302,8 @@ fn transcript_projection_hides_the_synthetic_review_turn_everywhere() {
     let agent_end = serde_json::json!({
         "piNReceivedAt": 1000u64, "type": "agent_end", "willRetry": true,
         "messages": [
-            { "role": "user", "content": [{ "type": "text", "text": post_task_review_task(true) }] },
-            { "role": "user", "content": [{ "type": "text", "text": post_task_review_task(false) }] },
+            { "role": "user", "content": [{ "type": "text", "text": post_task_review_task(Some(PLANNER_REWORK_NOTE)) }] },
+            { "role": "user", "content": [{ "type": "text", "text": post_task_review_task(None) }] },
             { "role": "user", "content": [{ "type": "text", "text": "Follow up" }] },
             { "role": "assistant", "content": [], "stopReason": "error", "errorMessage": "Request timed out.",
               "usage": { "input": 0, "output": 0, "totalTokens": 0 } },
@@ -1534,9 +1493,9 @@ emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'tex
 }
 
 #[test]
-fn an_unverified_delivery_after_a_followup_needs_explicit_review_against_the_new_branch() {
+fn an_interrupted_review_does_not_change_a_followup_or_create_a_resume_action() {
     let (temp, repo, service) = setup(true, true);
-    fs::write(repo.join("omit-evidence"), "").unwrap();
+    fs::write(repo.join("interrupt-review"), "").unwrap();
     fs::write(repo.join("second.txt"), "continued").unwrap();
     drive(service.clone());
     wait_for_driver_exit(&service);
@@ -1552,7 +1511,7 @@ fn an_unverified_delivery_after_a_followup_needs_explicit_review_against_the_new
             rt.state.event_cursor(),
         )
     };
-    fs::remove_file(repo.join("omit-evidence")).unwrap();
+    fs::remove_file(repo.join("interrupt-review")).unwrap();
     fixture_graph("Follow up".into(), config)
         .revision(Some(run.clone()))
         .run(&service)
@@ -1563,8 +1522,10 @@ fn an_unverified_delivery_after_a_followup_needs_explicit_review_against_the_new
         let mut rt = service.runtime.lock().unwrap();
         *rt = rt.open_run(&run).unwrap();
         assert!(rt.pending_review().is_none());
-        assert!(rt.state.can_resume());
-        assert!(rt.state.planner_projection().completion_error().is_some());
+        assert!(!rt.state.can_resume());
+        let view = snapshot_metadata(&rt.state).unwrap();
+        assert_eq!(view["turnOutcome"]["status"], "completed");
+        assert_eq!(view["turnOutcome"]["notification"]["source"]["planningId"], view["planningId"]);
         rt.state.event_cursor()
     };
     let resume = |sequence| {
@@ -1577,50 +1538,26 @@ fn an_unverified_delivery_after_a_followup_needs_explicit_review_against_the_new
         )
     };
     assert_eq!(resume(first).unwrap_err().code, ErrorCode::Conflict);
-    resume(seen).unwrap();
-    wait_for_driver_exit(&service);
     assert_eq!(resume(seen).unwrap_err().code, ErrorCode::Conflict);
     let stored = service.runtime.lock().unwrap().store.load(&run).unwrap();
-    let review = stored
-        .planning
-        .as_ref()
-        .unwrap()
-        .acceptance
-        .as_ref()
-        .unwrap();
-    assert_eq!(review.status, AcceptanceStatus::Passed);
-    assert!(review.items.iter().any(|item| item.text == "Follow up"));
     assert_eq!(stored.executions.len(), 1);
-    assert_eq!(planner_tasks(&temp).len(), 3);
-    assert!(stored.planner_projection().completion_error().is_none());
+    assert_eq!(planner_tasks(&temp).len(), 2);
 }
 
 #[test]
-fn post_task_review_passive_message_preserves_the_verdict_and_retry_across_replay() {
+fn post_task_review_passive_message_preserves_delivery_and_draft_across_replay() {
     for verified in [false, true] {
         let (_temp, repo, service) = setup(true, true);
         if !verified {
-            fs::write(repo.join("omit-evidence"), "").unwrap();
+            fs::write(repo.join("interrupt-review"), "").unwrap();
         }
         fs::write(repo.join("second.txt"), "continued").unwrap();
         drive(service.clone());
         wait_for_driver_exit(&service);
         let before = service.runtime.lock().unwrap().state.clone();
         let original = snapshot_metadata(&before).unwrap();
-        let review = &original["reviewState"];
         assert_eq!(before.phase, "completed");
-        assert_eq!(
-            review["status"],
-            if verified { "passed" } else { "unverified" }
-        );
-        assert_eq!(
-            review["retry"].as_str(),
-            (!verified).then_some("continue_planner")
-        );
-        assert_eq!(
-            original["turnOutcome"]["status"],
-            if verified { "completed" } else { "failed" }
-        );
+        assert_eq!(original["turnOutcome"]["status"], "completed");
         let response = dispatch(
             &service,
             "control",
@@ -1642,7 +1579,6 @@ fn post_task_review_passive_message_preserves_the_verdict_and_retry_across_repla
             snapshot_metadata(&rt.state).unwrap(),
             snapshot_metadata(&after).unwrap(),
         ] {
-            assert_eq!(view["reviewState"], *review);
             assert_eq!(view["turnOutcome"], original["turnOutcome"]);
             assert_eq!(view["canContinuePlanner"], !verified);
             assert_eq!(
@@ -1650,9 +1586,5 @@ fn post_task_review_passive_message_preserves_the_verdict_and_retry_across_repla
                 !verified
             );
         }
-        assert_eq!(
-            after.planner_projection().completion_error().is_none(),
-            verified
-        );
     }
 }

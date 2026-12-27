@@ -9,23 +9,10 @@ pub(crate) const ACK_WINDOW: Duration = Duration::from_secs(10);
 // Pi owns prompt admission and the steer/followUp lanes. Its prompt RPC
 // carries an opaque string. Escape the reserved prefix at this boundary so
 // even an exact copy of a control frame is delivered as ordinary user text.
-const PREFIX: &str = "\0pi-n-v1:";
-
-#[derive(serde::Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
-pub(super) enum RpcFrame<'a> {
-    Text { text: &'a str, literal: bool },
-    Queue { text: &'a str, literal: bool, request_id: &'a str, planner: bool },
-    Withdraw { request_id: &'a str },
-    Send { request_id: &'a str },
-    #[cfg(not(feature = "fixture"))]
-    Refresh,
-    #[cfg(not(feature = "fixture"))]
-    Promote { binding: &'a Value },
-}
+use crate::execution_contract::{Command as RpcFrame, CONTROL_PREFIX as PREFIX, RESERVED};
 
 impl RpcFrame<'_> {
-    fn encode(&self) -> String {
+    pub(super) fn encode(&self) -> String {
         format!("{PREFIX}{}", serde_json::to_string(self).expect("serializable RPC frame"))
     }
 
@@ -43,8 +30,9 @@ pub(crate) fn receipt<'a>(
     user_turn_offset: Option<u64>,
 ) -> Option<(DeliveryKey<'a>, DeliveryEvidence<'a>)> {
     use DeliveryEvidence::*;
-    match frame["type"].as_str()? {
-        "response" if frame["command"] == "prompt" => {
+    use crate::transcript::Kind;
+    match crate::transcript::kind(frame) {
+        Kind::Admission if frame["command"] == "prompt" => {
             let key = target.request(frame["id"].as_str()?);
             let evidence = match frame["success"].as_bool()? {
                 false => Failed(frame["error"].as_str()),
@@ -57,7 +45,7 @@ pub(crate) fn receipt<'a>(
             };
             Some((key, evidence))
         }
-        "message_start" if frame["message"]["role"] == "user" => {
+        Kind::MessageStart if frame["message"]["role"] == "user" => {
             let id = frame["piNRequestId"].as_str()?;
             let planner_id = frame["message"].get("piNPlannerSteerId");
             match target {
@@ -149,12 +137,14 @@ pub(crate) fn queue_action(request_id: &str, send_now: bool) -> Value {
     frame.command()
 }
 
-pub(super) fn rpc_prompt(input: PiPrompt<'_>) -> std::borrow::Cow<'_, str> {
-    let PiPrompt { text, literal_slash: literal } = input;
-    if literal || text.starts_with(PREFIX) {
-        RpcFrame::Text { text, literal }.encode().into()
-    } else {
-        text.into()
+pub(super) fn rpc_prompt(input: ExecutionInput<'_>) -> std::borrow::Cow<'_, str> {
+    match input {
+        ExecutionInput::Text { text, literal_slash: false } if !text.starts_with(RESERVED) => text.into(),
+        ExecutionInput::Text { text, literal_slash } =>
+            RpcFrame::Text { text, literal: literal_slash }.encode().into(),
+        ExecutionInput::Feedback { text, delivery_id } =>
+            RpcFrame::Feedback { text, delivery_id }.encode().into(),
+        ExecutionInput::Continue => RpcFrame::Continue {}.encode().into(),
     }
 }
 
@@ -228,7 +218,7 @@ impl InputSlot {
     ) -> Reservation {
         let id = self.lease.id.as_ref();
         let message = match behavior {
-            None => rpc_prompt(PiPrompt { text: instruction, literal_slash: literal }),
+            None => rpc_prompt(ExecutionInput::Text { text: instruction, literal_slash: literal }),
             Some(_) => RpcFrame::Queue {
                 text: instruction,
                 literal,
@@ -264,6 +254,16 @@ impl Reservation {
 /// Exercise a process closing its pipe after reservation, without racing a child.
 #[cfg(all(test, feature = "fixture"))]
 pub(crate) fn closed_input(owner: String, planner_run: Option<String>) -> impl Drop {
+    closed_pipe(owner, planner_run, None)
+}
+
+#[cfg(all(test, feature = "fixture"))]
+pub(crate) fn closed_execution_input(owner: String, run: &str) -> impl Drop {
+    closed_pipe(owner, None, Some(run.to_owned()))
+}
+
+#[cfg(all(test, feature = "fixture"))]
+fn closed_pipe(owner: String, planner_run: Option<String>, execution_run_id: Option<String>) -> impl Drop {
     let (id, planning_id) = match &planner_run {
         Some(run) => (planner_rpc_id(run), Some(owner)),
         None => (owner, None),
@@ -276,6 +276,7 @@ pub(crate) fn closed_input(owner: String, planner_run: Option<String>) -> impl D
         planning_id,
         revision_run_id: None,
         run_id: planner_run,
+        execution_run_id,
     };
     assert!(rpc_registry().unwrap().insert(id.clone(), Arc::new(rpc)).is_none());
     NodeRpcGuard(id)
@@ -295,7 +296,7 @@ fn rpc_frames_escape_every_reserved_user_prefix_once() {
         assert_eq!(serde_json::from_str::<Value>(data).unwrap(),
             serde_json::json!({"kind": action, "requestId": request_id}));
     }
-    for body in [text, PREFIX, "\0pi-n-v1:invalid JSON"] {
+    for body in [text, PREFIX, "\0pi-n-v1:invalid JSON", "\0pi-n-v99:any"] {
         let escaped = rpc_prompt(body.into());
         let data = escaped.strip_prefix(PREFIX).unwrap();
         assert_eq!(serde_json::from_str::<Value>(data).unwrap(),

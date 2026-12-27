@@ -1,3 +1,5 @@
+import { homeFixture, runFixture } from "./fixtures/run-snapshot.ts";
+import { routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import zlib from "node:zlib";
 import { fixtureSummaries, fixtureFileChanges } from "./fixtures/current-api.mjs";
@@ -101,7 +103,7 @@ for (const reducedMotion of ["no-preference"]) {
     const repository = "/mock/project";
     const config = { repository, model: "test/model", maxParallel: 2, maxFeedback: 3, autoApprove: false };
     const makeSnapshot = (runId, names) => ({
-      runId, config, planType: "graph", phase: "completed", approved: true, paused: false,
+      ...runFixture(runId, 1), config, planType: "graph", phase: "completed", approved: true, paused: false,
       planningId: `plan-${runId}`,
       originalGoal: `Goal ${runId}`, graph: { nodes: names.map(name => ({ id: name, task: `Task ${name}` })),
         edges: names.slice(1).map((name, index) => ({ from: names[index], to: name, feedback: false })) },
@@ -120,7 +122,7 @@ for (const reducedMotion of ["no-preference"]) {
       const text = `TRANSCRIPT_${id}: ` + "Conversation text should wrap at its final width. 中文内容也不应在显示后重新换行。 ".repeat(16);
       return JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } }) + "\n";
     };
-    const empty = { ...makeSnapshot("", []), planningId: undefined, config: null, phase: "draft", approved: false };
+    const empty = homeFixture();
     const repositoryInfo = { path: repository, name: "Project", branch: "main", head: "", clean: true };
     const errors = [];
     let rejectNodeMessage = false;
@@ -133,12 +135,12 @@ for (const reducedMotion of ["no-preference"]) {
         localStorage.setItem("pi_n_workbench_split_ratio", "0.55");
         localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Project", lastOpened: 1 }]));
       }, { repository });
-      await context.route("**/api/*", async route => {
+      await routeFixtureApi(context, async route => {
         const command = new URL(route.request().url()).pathname.slice(5);
         const body = route.request().postDataJSON();
         let result;
         switch (command) {
-          case "bootstrap": case "save_config": result = { config, snapshot: empty, runs: Object.keys(snapshots), conversations: fixtureSummaries(Object.values(snapshots)), repositoryInfo, dataPath: "/mock/.pi-n" }; break;
+          case "bootstrap": case "save_config": result = { config, snapshot: body.runId ? snapshots[body.runId] : empty, runs: Object.keys(snapshots), conversations: fixtureSummaries(Object.values(snapshots)), repositoryInfo, dataPath: "/mock/.pi-n" }; break;
           case "get_file_changes": result = fixtureFileChanges(body); break;
           case "load_run": case "history": result = snapshots[body.runId] || empty; break;
           // Paint the previous view while metadata is in flight, as on a cold history read.
@@ -953,7 +955,7 @@ test("history Markdown images settle before first reveal and returning home stay
     `Gallery:\n\n![One](one.png)\n![Two](two.png)\n![Tall](tall.png)\n\nClosing notes.`;
   const content = JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } }) + "\n";
   const snapshot = {
-    runId: "img-run", config, planType: "serial", phase: "completed", approved: true, paused: false,
+    ...runFixture("img-run", 1), config, planType: "serial", phase: "completed", approved: true, paused: false,
     originalGoal: "Render chart", graph: { nodes: [{ id: "task", task: "Render chart" }], edges: [] },
     nodes: { task: { status: "completed" } },
     plan: null,
@@ -964,11 +966,8 @@ test("history Markdown images settle before first reveal and returning home stay
     }],
     events: [], base: "", feedbackCounts: {},
   };
-  const empty = {
-    runId: "", config: null, planType: "graph", phase: "draft", approved: false, paused: false,
-    originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, plan: null,
-    executions: [], events: [], base: "", feedbackCounts: {},
-  };
+  const empty = homeFixture();
+
   const repositoryInfo = { path: repository, name: "Project", branch: "main", head: "", clean: true };
   const errors = [];
   let context;
@@ -978,7 +977,7 @@ test("history Markdown images settle before first reveal and returning home stay
       localStorage.setItem("pi_n_language_v1", "en");
       localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Project", lastOpened: 1 }]));
     }, { repository });
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       if (command === "get_workspace_image") {
@@ -991,7 +990,7 @@ test("history Markdown images settle before first reveal and returning home stay
       let result;
       switch (command) {
         case "bootstrap": case "save_config":
-          result = { config, snapshot: empty, runs: ["img-run"], conversations: fixtureSummaries([snapshot]), repositoryInfo, dataPath: "/mock/.pi-n" }; break;
+          result = { config, snapshot: body.runId ? snapshot : empty, runs: ["img-run"], conversations: fixtureSummaries([snapshot]), repositoryInfo, dataPath: "/mock/.pi-n" }; break;
         case "get_file_changes": result = fixtureFileChanges(body); break;
         case "load_run": case "history": case "snapshot": result = body.runId === "img-run" ? snapshot : empty; break;
         case "snapshot_if_changed": result = { version: "1", snapshot: body.runId === "img-run" ? snapshot : null }; break;

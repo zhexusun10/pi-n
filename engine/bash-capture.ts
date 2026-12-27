@@ -5,7 +5,7 @@ import { Readable } from 'node:stream';
 import { finished } from 'node:stream/promises';
 import { followSpill, JobLog, trackLog, type LogSource, type TrackedLog } from './job-log.ts';
 
-export function writeChunk(stream: WriteStream, data: Buffer, source?: unknown) {
+function writeChunk(stream: WriteStream, data: Buffer, source?: unknown) {
   if (!stream.writable || stream.write(data) || !(source instanceof Readable)) return;
   source.pause();
   const resume = () => {

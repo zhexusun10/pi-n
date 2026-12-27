@@ -350,17 +350,17 @@ fn is_desktop_workspace(
             .iter()
             .any(|root| crate::path_identity::same_path(candidate, root));
     }
+    if platform != "windows" {
+        return roots.iter().any(|root| root == candidate);
+    }
     let normalize = |path: &Path| {
         let text = path.to_string_lossy();
-        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-        let text = text.replace('\\', "/");
-        let text = text.trim_end_matches('/').to_string();
-        // Windows path bindings may differ only in case and separators.
-        if platform == "windows" {
-            text.to_lowercase()
-        } else {
-            text
-        }
+        pi_n_host::paths::ordinary_windows_path(&text)
+            .as_deref()
+            .unwrap_or(&text)
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_lowercase()
     };
     let target = normalize(candidate);
     roots.iter().any(|root| normalize(root) == target)

@@ -1,3 +1,5 @@
+import { fixtureEpoch, missingRun } from "./fixtures/ui-api.mjs";
+import { completed, runFixture, settledFixture } from "./fixtures/run-snapshot.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { registerFrontendAudit, deferred, waitFor } from "./fixtures/frontend-audit-ui.mjs";
@@ -7,6 +9,11 @@ const { fixture: mount } = registerFrontendAudit(import.meta.url);
 // Every persisted Run in this fixture has one event. The first SSE open now
 // checks idle Runs too; matching watermarks must not add individual reads.
 const baseline = [{ sequence: 1, timestamp: 1, type: "created" }];
+const pollingRun = (runId, phase, cursor = 1) => ({
+  ...runFixture(runId, cursor, phase === "running" ? { active: true, live: true, scheduling: true }
+    : phase === "completed" ? { turnOutcome: completed(1) } : {}),
+  phase,
+});
 function fixture(name, handle, ...options) {
   return mount(name, async (route, command, body) => {
     if (command !== "conversation_revisions") return handle(route, command, body);
@@ -14,6 +21,62 @@ function fixture(name, handle, ...options) {
     return true;
   }, ...options);
 }
+
+test("first write probes once, hidden receipts advance the delta base and a broken decision forces one full read", { timeout: 30_000 }, async () => {
+  const runId = "hidden-cursor";
+  const state = cursor => ({
+    ...runFixture(runId, cursor, { allow: ["resume"] }), phase: "paused", paused: true,
+    events: baseline, graph: { nodes: [], edges: [] }, nodes: {}, executions: [],
+  });
+  const polls = [], requests = [];
+  const { context, page, errors } = await mount("timeTook", async (route, command, body) => {
+    const send = result => route.fulfill({ json: { result } });
+    if (command === "control") {
+      assert.deepEqual(body, { action: "pause", runId, detail: "metadata", compact: true });
+      await send(state(3));
+    } else if (command === "snapshot_if_changed") {
+      polls.push(body);
+      const version = "poll-" + polls.length;
+      if (polls.length === 1 || polls.length === 4) {
+        await send({ version, snapshot: state(polls.length === 1 ? 3 : 9), activity: [] });
+      } else {
+        const { eventCursor, capabilities } = state(7);
+        const invalid = polls.length === 3;
+        await send({ version, snapshot: null, activity: [], delta: {
+          baseVersion: body.version, version, afterSequence: 1, events: [],
+          set: invalid ? {} : { eventCursor, capabilities }, removed: invalid ? ["capabilities"] : [],
+        } });
+      }
+    } else return false;
+    return true;
+  });
+  try {
+    page.on("request", req => {
+      if (!req.url().includes("/api/")) return;
+      requests.push([new URL(req.url()).pathname.slice(5), req.headers()["x-pi-n-operation"]?.split(":")[0]]);
+    });
+    const observed = await page.evaluate(async runId => {
+      const { conversationApi } = await import("/src/services/backend/conversation.ts");
+      const { runQueries } = await import("/src/services/backend/runs.ts");
+      const paused = await conversationApi.control("pause", { runId });
+      const read = base => runQueries.snapshotIfChanged(base?.version ?? null, undefined, runId, base?.snapshot);
+      const first = await read();
+      const hidden = await read(first);
+      const refreshed = await read(hidden);
+      return [paused, hidden.snapshot, refreshed.snapshot].map(s => [
+        s.events.at(-1).sequence, s.eventCursor, s.capabilities.version,
+      ]);
+    }, runId);
+    assert.deepEqual(observed, [[1, 3, 3], [1, 7, 7], [1, 9, 9]]);
+    assert.deepEqual(polls.map(p => [p.runId, p.version, p.delta, p.executionUpdates]), [
+      [runId, null, false, undefined], [runId, "poll-1", true, undefined],
+      [runId, "poll-2", true, undefined], [runId, null, false, undefined],
+    ]);
+    assert.deepEqual(requests, [["operation_epoch", undefined], ["control", fixtureEpoch],
+      ...polls.map(() => ["snapshot_if_changed", undefined])]);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
 
 test("one unavailable Run cannot starve other polls, and a stale poll cannot overwrite an action with equal event sequence", { timeout: 30_000 }, async () => {
   let viewedRequests = 0, backgroundRequests = 0, oldReply = false;
@@ -24,8 +87,8 @@ test("one unavailable Run cannot starve other polls, and a stale poll cannot ove
       await route.fulfill({ status: 404, json: { error: "Run unavailable" } });
       return true;
     }
-    const make = goal => ({ runId: body.runId, config: { repository: "/a" }, phase: "running",
-      originalGoal: goal, graph: { nodes: [], edges: [] }, events: [], nodes: {}, executions: [], approved: false });
+    const make = goal => ({ ...pollingRun(body.runId, "running"), config: { repository: "/a" },
+      title: goal, graph: { nodes: [], edges: [] }, events: baseline, nodes: {}, executions: [], approved: false });
     if (body.runId === "background") backgroundRequests += 1;
     const request = body.runId === "view" ? ++viewedRequests : 0;
     // An action may immediately supersede the blocked read. A newer reply
@@ -65,7 +128,7 @@ for (const version of ["background-v2", "", "deleted-run", "wrong-run"]) {
           await route.fulfill({ json: { result: { version: "foreign-version", snapshot: { runId: "foreign-run" } } } });
           return true;
         }
-        await route.fulfill({ status: deleted ? 400 : 503, json: { error: deleted ? "Run not found" : "Temporary outage" } });
+        await route.fulfill(deleted ? missingRun : { status: 503, json: { error: "Temporary outage" } });
         return true;
       }
       // Keep the viewed phase stable: this case exercises a push, not an
@@ -73,8 +136,8 @@ for (const version of ["background-v2", "", "deleted-run", "wrong-run"]) {
       const phase = body.runId === "view" || (body.runId === "background" && backgroundReads > 2) ? "running" : "completed";
       const resultVersion = body.runId === "background" && backgroundReads > 2 ? version || "background-v2" : `${body.runId}-${backgroundReads}`;
       await route.fulfill({ json: { result: { version: resultVersion, snapshot: {
-        runId: body.runId, phase, config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
-        originalGoal: "Retained view", graph: { nodes: [], edges: [] },
+        ...pollingRun(body.runId, phase, body.runId === "background" && backgroundReads > 2 ? 2 : 1), config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
+        title: "Retained view", graph: { nodes: [], edges: [] },
       } } } });
       return true;
     });
@@ -112,9 +175,9 @@ for (const version of ["pending-version", ""]) {
       if (command !== "snapshot_if_changed") return false;
       if (body.runId === "background" && ++backgroundReads === 2) await gate.promise;
       await route.fulfill({ json: { result: { version: `current-${backgroundReads}`, snapshot: {
-        runId: body.runId, phase: body.runId === "view" ? "running" : "completed",
+        ...pollingRun(body.runId, body.runId === "view" ? "running" : "completed"),
         config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
-        originalGoal: "Resubscribed view", graph: { nodes: [], edges: [] },
+        title: "Resubscribed view", graph: { nodes: [], edges: [] },
       } } } });
       return true;
     });
@@ -150,13 +213,13 @@ for (const deletedRun of ["background", "view"]) {
     const { context, page, errors } = await fixture("polling", async (route, command, body) => {
       if (command !== "snapshot_if_changed") return false;
       if (body.runId === deletedRun && ++deletedReads > 1) {
-        await route.fulfill({ status: 400, json: { error: "Run not found" } });
+        await route.fulfill(missingRun);
         return true;
       }
       if (body.runId !== deletedRun) otherReads++;
       await route.fulfill({ json: { result: { version: "initial", snapshot: {
-        runId: body.runId, phase: "running", config: { repository: "/a" }, events: [], nodes: {}, executions: [],
-        originalGoal: "Active view", graph: { nodes: [], edges: [] },
+        ...pollingRun(body.runId, "running"), config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
+        title: "Active view", graph: { nodes: [], edges: [] },
       } } } });
       return true;
     });
@@ -192,8 +255,8 @@ test("a single background push refreshes only its Run without postponing other a
     const { runId } = body;
     reads.push(runId);
     await route.fulfill({ json: { result: { version: `read-${reads.length}`, snapshot: {
-      runId, phase: "running", config: { repository: "/a" }, events: [], nodes: {}, executions: [],
-      originalGoal: "Active", graph: { nodes: [], edges: [] },
+      ...pollingRun(runId, "running"), config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
+      title: "Active", graph: { nodes: [], edges: [] },
     } } } });
     return true;
   });
@@ -230,8 +293,10 @@ test("a missed background completion is caught on schedule across repeated foreg
     if (body.runId === "background") reads++;
     const phase = completed && body.runId === "background" ? "completed" : "running";
     await route.fulfill({ json: { result: { version: phase, snapshot: {
-      runId: body.runId, phase, config: { repository: "/a" }, events: [], nodes: {}, executions: [],
-      originalGoal: "Watchdog", graph: { nodes: [], edges: [] },
+      events: baseline, ...(phase === "running" ? pollingRun(body.runId, phase) : { ...settledFixture(body.runId, 2), phase }),
+      config: { repository: "/a" },
+      nodes: {}, executions: [],
+      title: "Watchdog", graph: { nodes: [], edges: [] },
     } } } }).catch(() => {});
     return true;
   }, "reduce", undefined, new Date("2026-01-01T00:00:00Z"));
@@ -276,9 +341,9 @@ test("background notification retries cannot starve foreground polling after SSE
     }
     if (body.runId === "view") viewedReads++;
     await route.fulfill({ json: { result: { version: `${body.runId}-${viewedReads}`, snapshot: {
-      runId: body.runId, phase: body.runId === "view" ? "running" : "completed",
+      ...pollingRun(body.runId, body.runId === "view" ? "running" : "completed"),
       config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
-      originalGoal: `Foreground ${viewedReads}`, graph: { nodes: [], edges: [] },
+      title: `Foreground ${viewedReads}`, graph: { nodes: [], edges: [] },
     } } } });
     return true;
   });
@@ -310,9 +375,9 @@ test("a slow background read leaves free slots for later pushes and sibling watc
       waiting = false;
     }
     await route.fulfill({ json: { result: { version: "read", snapshot: {
-      runId, phase: runId === "background" && !block ? "running" : "completed",
+      ...pollingRun(runId, runId === "background" && !block ? "running" : "completed", block || runId === "view" ? 2 : 1),
       config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
-      originalGoal: runId, graph: { nodes: [], edges: [] },
+      title: runId, graph: { nodes: [], edges: [] },
     } } } }).catch(() => {});
     return true;
   });
@@ -347,8 +412,8 @@ test("a burst of slow background invalidations cannot queue the foreground behin
     const held = slow && body.runId !== backgrounds.at(-1);
     if (held) { waiting++; await gate.promise; }
     await route.fulfill({ json: { result: { version: "current", snapshot: {
-      runId: body.runId, phase: "completed", config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
-      originalGoal: "Foreground first", graph: { nodes: [], edges: [] },
+      ...pollingRun(body.runId, "completed", body.runId === "view" ? 2 : 1), config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
+      title: "Foreground first", graph: { nodes: [], edges: [] },
     } } } });
     if (held) released++;
     return true;
@@ -391,12 +456,12 @@ test("an authoritative action wakes a suspended missing foreground Run without a
   const { context, page, errors } = await fixture("polling", async (route, command, body) => {
     if (command !== "snapshot_if_changed") return false;
     if (body.runId === "view" && ++reads === 1) {
-      await route.fulfill({ status: 404, json: { error: "Run not found" } });
+      await route.fulfill(missingRun);
       return true;
     }
     await route.fulfill({ json: { result: { version: "current", snapshot: {
-      runId: body.runId, phase: "running", config: { repository: "/a" }, events: [], nodes: {}, executions: [],
-      originalGoal: "Reactivated durable state", graph: { nodes: [], edges: [] },
+      ...pollingRun(body.runId, "running"), config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
+      title: "Reactivated durable state", graph: { nodes: [], edges: [] },
     } } } });
     return true;
   });
@@ -412,7 +477,7 @@ test("an authoritative action wakes a suspended missing foreground Run without a
 
 test("foreground phase changes do not abort and restart background invalidations", { timeout: 30_000 }, async () => {
   const gate = deferred();
-  let hold = false, backgroundReads = 0, phase = "running";
+  let hold = false, backgroundReads = 0, phase = "running", cursor = 1;
   const { context, page, errors } = await fixture("polling", async (route, command, body) => {
     if (command !== "snapshot_if_changed") return false;
     if (body.runId === "background") {
@@ -420,8 +485,8 @@ test("foreground phase changes do not abort and restart background invalidations
       if (hold) await gate.promise;
     }
     await route.fulfill({ json: { result: { version: "current", snapshot: {
-      runId: body.runId, phase: body.runId === "view" ? phase : "completed", config: { repository: "/a" },
-      events: baseline, nodes: {}, executions: [], originalGoal: "Phase changes", graph: { nodes: [], edges: [] },
+      ...pollingRun(body.runId, body.runId === "view" ? phase : "completed", body.runId === "view" ? cursor : 1), config: { repository: "/a" },
+      events: baseline, nodes: {}, executions: [], title: "Phase changes", graph: { nodes: [], edges: [] },
     } } } }).catch(() => {});
     return true;
   });
@@ -437,6 +502,7 @@ test("foreground phase changes do not abort and restart background invalidations
     });
     await waitFor(() => backgroundReads === 2);
     for (phase of ["paused", "completed", "running"]) {
+      cursor++;
       await page.evaluate(value => window.audit.setPollingPhase(value), phase);
       await page.waitForFunction(value => document.querySelector("[data-viewed-goal]")?.dataset.viewedPhase === value, phase);
       await page.waitForTimeout(200);
@@ -456,8 +522,8 @@ for (const connected of [false, true]) {
       if (body.runId === "view") viewedReads++;
       if (slow && backgrounds.includes(body.runId)) { waiting++; await gate.promise; }
       await route.fulfill({ json: { result: { version: "current", snapshot: {
-        runId: body.runId, phase: "running", config: { repository: "/a" }, events: [], nodes: {}, executions: [],
-        originalGoal: "Independent foreground", graph: { nodes: [], edges: [] },
+        ...pollingRun(body.runId, "running"), config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
+        title: "Independent foreground", graph: { nodes: [], edges: [] },
       } } } });
       return true;
     });
@@ -497,8 +563,8 @@ for (const busy of [false, true]) {
       }
       const version = body.runId === "background" && backgroundReads > 1 ? "durable-newer-version" : "initial-version";
       await route.fulfill({ json: { result: { version, snapshot: {
-        runId: body.runId, phase: body.runId === "view" ? "running" : "completed", config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
-        originalGoal: "Settled view", graph: { nodes: [], edges: [] },
+        ...pollingRun(body.runId, body.runId === "view" ? "running" : "completed"), config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
+        title: "Settled view", graph: { nodes: [], edges: [] },
       } } } });
       return true;
     });
@@ -527,8 +593,8 @@ test("a notification arriving during a read still triggers a second authoritativ
     if (body.runId === "background" && ++backgroundReads === 2) await gate.promise;
     const version = body.runId === "background" ? `background-${backgroundReads}` : "initial-view";
     await route.fulfill({ json: { result: { version, snapshot: {
-      runId: body.runId, phase: body.runId === "view" ? "running" : "completed", config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
-      originalGoal: "Notification fence", graph: { nodes: [], edges: [] },
+      ...pollingRun(body.runId, body.runId === "view" ? "running" : "completed"), config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
+      title: "Notification fence", graph: { nodes: [], edges: [] },
     } } } });
     return true;
   });

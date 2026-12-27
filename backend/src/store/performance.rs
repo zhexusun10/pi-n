@@ -6,7 +6,7 @@ fn attempt(id: &str, session: &str, started: u64) -> Execution {
     serde_json::from_value(serde_json::json!({
         "id": id, "sessionId": session, "node": "task", "attempt": 1,
         "revision": 1, "worktree": "", "before": "", "startedAt": started,
-        "status": "running", "metrics": {}
+        "status": "running", "metrics": ExecutionMetrics::default()
     })).unwrap()
 }
 
@@ -19,6 +19,16 @@ const MESSAGE: &str = concat!(
     "\n"
 );
 
+fn warm_charge(input: usize) -> TokenUsage {
+    TokenUsage {
+        input, total_tokens: input, consumed_tokens: input,
+        warming: Some(CacheWarming {
+            requests: 1, input_tokens: input, total_tokens: input, consumed_tokens: input, ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
 #[test]
 fn live_deltas_match_replay_for_resumed_parallel_and_warmed_sessions() {
     let store = Store::open(Path::new(":memory:")).unwrap();
@@ -28,10 +38,7 @@ fn live_deltas_match_replay_for_resumed_parallel_and_warmed_sessions() {
         mergers: vec![attempt("merge", "s", 2)],
         ..Default::default()
     };
-    state.warm_usage.insert("s".into(), TokenUsage {
-        input: 9, warming: Some(CacheWarming { requests: 1, ..Default::default() }),
-        ..Default::default()
-    });
+    state.warm_usage.insert("s".into(), warm_charge(9));
     state.rebuild_run_metrics();
     for (id, text) in [
         ("active", &MESSAGE[..33]), ("active", &MESSAGE[33..]),
@@ -63,10 +70,7 @@ fn mixed_live_batch_rebuilds_once_when_a_session_first_activates_a_charge() {
         executions: vec![attempt("active", "other", 3), unseen],
         ..Default::default()
     };
-    state.warm_usage.insert("resumed".into(), TokenUsage {
-        input: 8, warming: Some(CacheWarming { requests: 1, ..Default::default() }),
-        ..Default::default()
-    });
+    state.warm_usage.insert("resumed".into(), warm_charge(8));
     state.rebuild_run_metrics();
     for messages in 1..=2 {
         store.append_batch(&mut state, vec![output("active", MESSAGE), output("new", MESSAGE)]).unwrap();
@@ -78,7 +82,7 @@ fn mixed_live_batch_rebuilds_once_when_a_session_first_activates_a_charge() {
 }
 
 #[test]
-fn legacy_checkpoint_recovers_the_last_adaptive_diff_base_before_the_suffix() {
+fn unsupported_checkpoint_is_reported_and_preserved_across_reads_and_saves() {
     let mut store = Store::open(Path::new(":memory:")).unwrap();
     let mut state = Snapshot { run_id: "adaptive".into(), ..Default::default() };
     store.append_batch(&mut state, vec![
@@ -89,17 +93,20 @@ fn legacy_checkpoint_recovers_the_last_adaptive_diff_base_before_the_suffix() {
         },
         EventKind::Prepared { execution_id: "old".into(), head: "unrelated".into() },
     ]).unwrap();
-    let mut legacy = crate::snapshot_view::checkpoint_projection(&state);
-    legacy.as_object_mut().unwrap().remove("latestSourceBase");
-    let digest = git2::Oid::hash_object(git2::ObjectType::Blob, legacy.to_string().as_bytes()).unwrap();
-    legacy["checksum"] = serde_json::json!(digest.to_string());
+    let (current, _) = super::checkpoint::encode(&state).unwrap();
+    let incompatible = current.replacen(
+        &format!("\"formatVersion\":{}", crate::snapshot_view::CHECKPOINT_VERSION),
+        "\"formatVersion\":999", 1,
+    );
     store.connection.execute("INSERT OR REPLACE INTO checkpoints VALUES('adaptive',?1,?2)",
-        params![state.events.last().unwrap().sequence, legacy.to_string()]).unwrap();
-    assert!(store.load_valid_checkpoint("adaptive").is_some());
-    assert_eq!(store.load("adaptive").unwrap().latest_source_base, "latest");
-    assert_eq!(store.load_for_retention("adaptive").unwrap().0.latest_source_base, "latest");
-    store.append(&mut state, EventKind::SourceSnapshotted { head: "later".into() }).unwrap();
-    assert_eq!(store.load("adaptive").unwrap().latest_source_base, "later");
+        params![state.events.last().unwrap().sequence, &incompatible]).unwrap();
+    assert!(store.load("adaptive").unwrap_err().contains("Unsupported checkpoint format 999"));
+    assert!(store.load_for_retention("adaptive").unwrap_err().contains("Unsupported checkpoint format 999"));
+    store.save_checkpoint(&state, false);
+    let saved: String = store.connection.query_row(
+        "SELECT payload FROM checkpoints WHERE run_id='adaptive'", [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(saved, incompatible);
 }
 
 #[test]
@@ -149,7 +156,7 @@ fn checkpoints_skip_only_recoverable_bytes_and_retry_after_failure() {
     let batch = |first: &str| std::iter::once(output("live", first))
         .chain((1..CHECKPOINT_INTERVAL).map(|_| output("live", " "))).collect();
     store.append_batch(&mut state, batch("bytes\n")).unwrap();
-    assert!(store.load_valid_checkpoint("checkpoint").is_some());
+    assert!(store.load_valid_checkpoint("checkpoint").unwrap().is_some());
     store.append_batch(&mut state, batch("more\n")).unwrap();
     let writes = |store: &Store| store.connection.query_row("SELECT count(*) FROM writes", [], |r| r.get::<_, i64>(0)).unwrap();
     assert_eq!(writes(&store), 0);

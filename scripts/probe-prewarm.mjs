@@ -10,6 +10,7 @@ import { performance } from 'node:perf_hooks';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
+import { HOST_BINDING } from '../engine/contracts/execution.generated.ts';
 import { root, source, verifyBaseline } from './pi-baseline.mjs';
 import { verifyPiDependencies } from './pi-dependencies.mjs';
 
@@ -49,7 +50,7 @@ async function sample(kind, index) {
   const started = performance.now();
   const child = spawn(process.execPath, args, {
     cwd: repository, detached: process.platform !== 'win32',
-    env: { ...process.env, PI_CODING_AGENT_DIR: agent, PI_N_ISOLATED_PI_MODELS: '1',
+    env: { ...process.env, PI_N_EXECUTION_CONTRACT: HOST_BINDING, PI_CODING_AGENT_DIR: agent, PI_N_ISOLATED_PI_MODELS: '1',
       PI_N_RUNTIME_CACHE_DIR: undefined, PI_N_BASELINE_CONTEXT: undefined, PI_N_VERIFIED_BASELINE: undefined,
       PI_OFFLINE: '1', PI_N_GLOBAL_PI_AGENT_DIR: join(own, 'global-agent'), PI_N_MODE: role,
       ...(serial ? { PI_N_AGENT_KIND: 'serial', PI_N_ACTIVE_RUN_ID: `probe-${kind}-${index}` } : {}),
@@ -100,7 +101,7 @@ async function sample(kind, index) {
       preparationMs = performance.now() - started;
       taskStarted = performance.now();
       await probe('bind', { type: 'pi_n_bind', role, cwd: repository, args: taskArgs,
-        environment: { PI_N_MODE: role, PI_N_AGENT_KIND: 'serial', PI_N_EXECUTION_KIND: 'source',
+        environment: { PI_N_EXECUTION_CONTRACT: HOST_BINDING, PI_N_MODE: role, PI_N_AGENT_KIND: 'serial', PI_N_EXECUTION_KIND: 'source',
           PI_N_SOURCE_ALIAS: repository, PI_N_WORKSPACE_ROOT: repository, PI_N_ORIGINAL_ROOT: repository,
           PI_N_ACTIVE_RUN_ID: `probe-${kind}-${index}` } });
     } else if (kind === 'session') {

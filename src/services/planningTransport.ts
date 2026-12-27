@@ -1,4 +1,4 @@
-import type { PlannerRequest } from './apiContract.generated';
+import type { ApiRequest } from './apiTypes';
 import { t } from '../i18n';
 import { isCurrentApiResponse, probeDesktopBackendError } from './apiBase';
 import { apiOperation, recoverOperationResponse, type PendingAdmission } from './apiClient';
@@ -9,7 +9,7 @@ import { sseFrames } from './sseFrames';
 
 /** One streaming write. Only a lost transport can switch to receipt reads;
  * a consumer returning or throwing closes the iterator, never retries the POST. */
-export function postPlanningStream(body: PlannerRequest, signal: AbortSignal | undefined, pending: PendingAdmission) {
+export function postPlanningStream(body: ApiRequest<'plan_goal_stream'>, signal: AbortSignal | undefined, pending: PendingAdmission) {
   const operation = apiOperation('plan_goal_stream', body);
   const { requestId } = operation;
   const idleMs = 45_000;

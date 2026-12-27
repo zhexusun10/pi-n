@@ -3,12 +3,11 @@
 use crate::model::{Event, EventKind, Execution, Snapshot};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::borrow::Cow;
 use ts_rs::TS;
 
+#[cfg(test)]
 mod metrics;
 mod output_cursor;
-use metrics::browser_run_metrics;
 pub(crate) use output_cursor::{BrowserBase, OutputCursor};
 
 #[derive(Serialize, TS)]
@@ -31,6 +30,9 @@ pub(crate) struct ExecutionMetadata<'a> {
     #[ts(type = "unknown")]
     result: &'a Option<crate::environment::CompositeResult>,
     status: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, inline)]
+    failure_kind: Option<crate::model::FailureKind>,
     #[ts(type = "number")]
     started_at: u64,
     #[ts(type = "number | null")]
@@ -64,6 +66,7 @@ fn execution_metadata_with_status<'a>(
         input: &execution.input,
         result: &execution.result,
         status,
+        failure_kind: None,
         started_at: execution.started_at,
         completed_at: execution.completed_at,
         output: "",
@@ -78,8 +81,20 @@ fn execution_metadata_with_status<'a>(
     }
 }
 
-fn execution_metadata(execution: &Execution) -> ExecutionMetadata<'_> {
-    execution_metadata_with_status(execution, &execution.status)
+fn execution_metadata<'a>(
+    execution: &'a Execution,
+    failures: &std::collections::HashMap<&str, crate::model::FailureKind>,
+) -> ExecutionMetadata<'a> {
+    let failure = (execution.status == "failed").then(||
+        failures.get(execution.id.as_str()).copied().unwrap_or(crate::model::FailureKind::Unknown));
+    let status = if failure.is_some_and(crate::model::FailureKind::interrupted) {
+        "paused"
+    } else {
+        &execution.status
+    };
+    let mut row = execution_metadata_with_status(execution, status);
+    row.failure_kind = failure;
+    row
 }
 
 #[derive(Serialize, TS)]
@@ -107,9 +122,6 @@ pub(crate) struct PlanningSummaryView<'a> {
     #[ts(optional)]
     worktree: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    workspace_execution_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(type = "PlanRouteType", optional)]
     plan_type: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -121,20 +133,18 @@ pub(crate) struct PlanningSummaryView<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     continued_from: Option<&'a str>,
-    // Only the current summary carries these fields. Borrow the applicable
-    // report instead of cloning it for every historical event.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    workspace_explicit: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     literal_slash: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    acceptance: Option<&'a crate::model::Acceptance>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    goal_images: Option<&'a [String]>,
+}
+
+/// The wire summary excludes delivery bindings and recovery flags owned by
+/// the runtime, including on direct Planner reads and streaming failures.
+pub(crate) fn planner_summary(summary: &crate::model::PlanningSummary) -> PlanningSummaryView<'_> {
+    PlanningSummaryView {
+        literal_slash: summary.literal_slash.then_some(true),
+        ..planning_summary_view(summary, true)
+    }
 }
 
 fn planning_summary_view<'a>(
@@ -151,15 +161,11 @@ fn planning_summary_view<'a>(
         created_at: summary.created_at,
         repository: summary.repository.as_deref(),
         worktree: summary.worktree.as_deref(),
-        workspace_execution_id: summary.workspace_execution_id.as_deref(),
         plan_type: summary.plan_type.as_deref(),
         goal: include_goal.then(|| summary.goal.as_deref()).flatten(),
         run_id: summary.run_id.as_deref(),
         continued_from: summary.continued_from.as_deref(),
-        workspace_explicit: None,
         literal_slash: None,
-        acceptance: None,
-        goal_images: None,
     }
 }
 
@@ -169,7 +175,6 @@ struct PendingNodeMessageView<'a> {
     sequence: i64,
     instruction: &'a str,
     source_direct: bool,
-    shared_workspace: bool,
 }
 
 #[derive(Serialize)]
@@ -199,12 +204,9 @@ struct NodeStateView<'a> {
     model_config: Option<&'a crate::model::RoleModelConfig>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     model_override: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    model_retry: Option<bool>,
     continuation: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     source_direct_recovery: bool,
-    shared_workspace: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     baseline_head: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -214,6 +216,8 @@ struct NodeStateView<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<&'a crate::environment::CompositeResult>,
     error: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_kind: Option<crate::model::FailureKind>,
     can_resume: bool,
 }
 
@@ -244,23 +248,21 @@ fn metadata_event(event: &Event, include_planning_goal: bool) -> Value {
         // claim its sequence, without downloading or re-uploading images.
         EventKind::PlannerConversationEdited {
             literal_slash, old_instruction, instruction, first_turn, selected_version,
-            from_message_timestamp, from_occurrence, planner_cut: Some(cut),
-        } if cut.replacement.is_some() => {
+            from_message_timestamp, from_occurrence, planner_cut,
+        } => {
+            let mut cut = json!(planner_cut.cut);
+            cut["replacement"] = json!({
+                "request_id": planner_cut.replacement.request_id,
+                "planning_id": planner_cut.replacement.planning_id,
+            });
             let mut value = json!({
                 "type": "planner_conversation_edited", "sequence": seq, "timestamp": ts,
-                "request_id": cut.replacement.as_ref().map(|input| &input.request_id),
                 "literal_slash": literal_slash, "first_turn": first_turn,
                 "old_instruction": old_instruction, "instruction": instruction,
                 "selected_version": selected_version, "from_message_timestamp": from_message_timestamp,
                 "from_occurrence": from_occurrence,
-                "planner_cut": {
-                    "removed_planning_ids": cut.removed_planning_ids,
-                    "removed_input_sequences": cut.removed_input_sequences,
-                }
+                "planner_cut": cut,
             });
-            if let Some(prefix) = &cut.prefix {
-                value["planner_cut"]["prefix"] = json!(prefix);
-            }
             value.as_object_mut().unwrap().retain(|_, v| !v.is_null());
             value
         }
@@ -341,7 +343,7 @@ fn metadata_event(event: &Event, include_planning_goal: bool) -> Value {
             Value::Object(obj)
         }
         EventKind::DraftEdited { invalidated, .. } => json!({
-            "type": "draft_edited", "invalidated": invalidated.as_deref().unwrap_or_default(),
+            "type": "draft_edited", "invalidated": invalidated,
             "sequence": seq, "timestamp": ts,
         }),
         EventKind::GraphRevised {
@@ -451,25 +453,6 @@ fn metadata_event(event: &Event, include_planning_goal: bool) -> Value {
             "type": "result_execution_finished",
             "sequence": seq, "timestamp": ts,
         }),
-        EventKind::PlannerWorkspaceSnapshotted {
-            execution_id,
-            head,
-            invalidated,
-            detached,
-            ..
-        } => {
-            let mut obj = serde_json::Map::new();
-            obj.insert("type".into(), json!("planner_workspace_snapshotted"));
-            obj.insert("execution_id".into(), json!(execution_id));
-            obj.insert("head".into(), json!(head));
-            obj.insert("invalidated".into(), json!(invalidated));
-            if *detached {
-                obj.insert("detached".into(), json!(true));
-            }
-            obj.insert("sequence".into(), json!(seq));
-            obj.insert("timestamp".into(), json!(ts));
-            Value::Object(obj)
-        }
         EventKind::NodeModelOverrideUpdated { node, .. } => json!({
             "type": "node_model_override_updated",
             "node": node,
@@ -512,6 +495,8 @@ fn metadata_event(event: &Event, include_planning_goal: bool) -> Value {
     }
 }
 
+pub(crate) const CHECKPOINT_VERSION: u32 = 1;
+
 /// Borrow the durable projection directly. Only nodes can contain attachment
 /// blobs; the store can substitute their encoded representation independently.
 pub(crate) struct Checkpoint<'a, N> {
@@ -523,7 +508,7 @@ struct Attempts<'a>(&'a [Execution]);
 
 impl Serialize for Attempts<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().map(execution_metadata))
+        serializer.collect_seq(self.0.iter().map(|e| execution_metadata_with_status(e, &e.status)))
     }
 }
 
@@ -532,16 +517,8 @@ impl<N: Serialize> Serialize for Checkpoint<'_, N> {
         use serde::ser::SerializeMap;
         let state = self.state;
         let mut map = serializer.serialize_map(None)?;
-        let dag = state.planner_workspaces();
-        map.serialize_entry("formatVersion", &if dag { 3 } else { 1 })?;
-        // Keep this next to the version, even when empty. The v1 fast reader
-        // distinguishes an indexed batch run from a pre-index checkpoint.
+        map.serialize_entry("formatVersion", &CHECKPOINT_VERSION)?;
         map.serialize_entry("standaloneExecutionIds", &state.standalone_execution_ids)?;
-        if dag {
-            map.serialize_entry("dependencyScheduling", &dag)?;
-        }
-        map.serialize_entry("privateBatch", &state.private_batch)?;
-        map.serialize_entry("privatePipeline", &state.private_pipeline)?;
         map.serialize_entry("isolatedWorkspaces", &state.isolated_workspaces)?;
         map.serialize_entry("batchHandoff", &state.batch_handoff)?;
         map.serialize_entry("runId", &state.run_id)?;
@@ -571,9 +548,7 @@ impl<N: Serialize> Serialize for Checkpoint<'_, N> {
         map.serialize_entry("sourceBranch", &state.source_branch)?;
         map.serialize_entry("publishedHead", &state.published_head)?;
         map.serialize_entry("publishedHeads", &state.published_heads)?;
-        if dag {
-            map.serialize_entry("feedbackDependencies", &state.feedback_dependencies)?;
-        }
+        map.serialize_entry("feedbackDependencies", &state.feedback_dependencies)?;
         map.serialize_entry("feedbackCounts", &state.feedback_counts)?;
         map.serialize_entry("pendingFeedback", &state.pending_feedback)?;
         map.serialize_entry("reviewGraph", &state.review_graph)?;
@@ -592,24 +567,52 @@ pub(crate) fn checkpoint_projection(state: &Snapshot) -> Value {
     serde_json::to_value(Checkpoint { state, nodes: &state.nodes }).unwrap()
 }
 
+/// The decision cursor is the last event in *this* observation, not the
+/// visible suffix, a later database watermark or the opaque poll version.
+/// Empty Home uses cursor zero and the model's denied no_run actions.
+#[derive(Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+struct Decisions<'a> {
+    #[ts(type = "number")]
+    event_cursor: i64,
+    activity_facts: crate::model::RunActivityFacts,
+    capabilities: crate::capabilities::RunCapabilities<'a>,
+    turn_outcome: crate::model::TurnOutcome<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number", optional)]
+    approval_sequence: Option<i64>,
+    can_resume: bool,
+    can_continue_planner: bool,
+}
+
+impl<'a> Decisions<'a> {
+    fn capture(state: &'a Snapshot, view: crate::capabilities::RunProjection<'a>) -> Self {
+        Self {
+            event_cursor: state.event_cursor(),
+            activity_facts: view.activity,
+            turn_outcome: state.turn_outcome(view.activity),
+            approval_sequence: view.approval_sequence,
+            can_resume: view.can_resume,
+            can_continue_planner: view.capabilities.continue_planner.allowed,
+            capabilities: view.capabilities,
+        }
+    }
+}
+
 #[derive(Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "Snapshot")]
 pub(crate) struct SnapshotProjection<'a> {
     run_id: &'a str,
     original_goal: &'a str,
-    #[ts(optional)]
-    activity_facts: Option<crate::model::RunActivityFacts>,
-    #[ts(optional)]
-    capabilities: Option<crate::capabilities::RunCapabilities<'a>>,
+    #[serde(flatten)]
+    decisions: Decisions<'a>,
     #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<&'a str>,
     #[ts(optional = nullable)]
     isolated_workspaces: Option<bool>,
-    #[ts(optional)]
-    private_batch: Option<&'a Vec<String>>,
-    #[ts(type = "{ recoveryExecutionIds: string[]; consumers?: string[] } | null", optional)]
+    #[ts(type = "{ recoveryExecutionIds: string[]; consumers: string[] } | null", optional)]
     batch_handoff: Option<&'a crate::model::BatchHandoff>,
     #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -642,19 +645,7 @@ pub(crate) struct SnapshotProjection<'a> {
     #[ts(optional)]
     delivery_facts: Option<crate::model::DeliveryFacts>,
     approved: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(type = "number", optional)]
-    approval_sequence: Option<i64>,
     paused: bool,
-    #[ts(optional)]
-    can_resume: Option<bool>,
-    #[ts(optional)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    review_state: Option<crate::model::ReviewState<'a>>,
-    #[ts(optional)]
-    turn_outcome: Option<crate::model::TurnOutcome>,
-    #[ts(optional)]
-    can_continue_planner: Option<bool>,
     phase: crate::model::RunPhase,
     base: &'a str,
     #[ts(type = "Record<string, number>")]
@@ -668,7 +659,7 @@ pub(crate) struct SnapshotProjection<'a> {
     #[ts(type = "{ status: string } | null", optional)]
     result_execution: Option<&'a crate::model::ResultExecution>,
     #[ts(type = "RunMetrics | null", optional)]
-    run_metrics: Option<Cow<'a, crate::model::RunMetrics>>,
+    run_metrics: Option<&'a crate::model::RunMetrics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(type = "'serial' | 'graph'", optional)]
     plan_type: Option<&'a str>,
@@ -683,20 +674,68 @@ pub(crate) struct SnapshotProjection<'a> {
     stop_requested: Option<bool>,
 }
 
+/// Full reads retain the unabridged event payloads, output and workspace
+/// evidence used by local tools. Never persist these browser decisions, or
+/// derive them by decoding a checkpoint (which has no event prefix).
+pub(crate) fn snapshot_wire(state: &Snapshot, metadata: bool) -> Result<Value, String> {
+    if metadata {
+        return snapshot_metadata(state);
+    }
+    #[derive(Serialize)]
+    struct Full<'a> {
+        #[serde(flatten)]
+        state: &'a Snapshot,
+        #[serde(flatten)]
+        decisions: Decisions<'a>,
+    }
+    let mut view = state.run_projection();
+    let resumable = std::mem::take(&mut view.resumable);
+    let mut full = serde_json::to_value(Full {
+        state,
+        decisions: Decisions::capture(state, view),
+    }).map_err(|e| e.to_string())?;
+    for (name, node) in &state.nodes {
+        let row = &mut full["nodes"][name];
+        row["canResume"] = resumable.contains(name).into();
+        if let Some(kind) = node.failure() {
+            row["failureKind"] = json!(kind);
+        }
+    }
+    let failures = state.events.iter().filter_map(execution_failure).collect();
+    for (key, items) in [("executions", &state.executions), ("mergers", &state.mergers)] {
+        let rows = full[key].as_array_mut().ok_or("Missing execution collection")?;
+        for (row, execution) in rows.iter_mut().zip(items) {
+            let mut projected = execution_metadata(execution, &failures);
+            // Full diagnostic reads retain the raw status and inline log.
+            // Use the wire serializer for the remaining fields, including
+            // absent PID/metrics and historical typed failure evidence.
+            projected.status = &execution.status;
+            let output = row["output"].take();
+            *row = serde_json::to_value(projected).map_err(|e| e.to_string())?;
+            row["output"] = output;
+        }
+    }
+    Ok(full)
+}
+
+fn execution_failure(event: &Event) -> Option<(&str, crate::model::FailureKind)> {
+    match &event.kind {
+        EventKind::Failed { execution_id: Some(id), error, .. }
+        | EventKind::MergerFailed { execution_id: id, error, .. } => Some((id.as_str(), error.kind())),
+        _ => None,
+    }
+}
+
 pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
-    // Keep one goal per attempt, without moving it past a legacy edit
-    // that needs it to identify the abandoned suffix.
+    // Keep only the latest goal per attempt.
+    let mut failures = std::collections::HashMap::new();
     let mut goals = std::collections::HashMap::new();
-    let mut legacy_edit = 0;
     for event in &state.events {
-        if matches!(event.kind, EventKind::PlannerConversationEdited { planner_cut: None, .. }) {
-            legacy_edit = event.sequence;
+        if let Some((id, kind)) = execution_failure(event) {
+            failures.insert(id, kind);
         }
         if let Some(plan) = event.planning_summary().filter(|p| p.goal.is_some()) {
-            let sequence = goals.entry(plan.planning_id.as_str()).or_insert(event.sequence);
-            if *sequence > legacy_edit {
-                *sequence = event.sequence;
-            }
+            goals.insert(plan.planning_id.as_str(), event.sequence);
         }
     }
     let mut deliveries = crate::model::DeliveryHistory::default();
@@ -748,11 +787,7 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
             }
         });
     }
-    let planner = state.planner_projection();
-    let (can_resume, resumable) = state.recovery_hints_for(&planner);
-    let activity = state.activity_facts();
-    let approval_sequence = state.approval_sequence();
-    let capabilities = state.capabilities(activity, &planner, can_resume, approval_sequence);
+    let view = state.run_projection();
     // Persist failure events as recorded; expose user interruptions as a
     // distinct UI state. Ordinary provider errors stay failed.
     let running_merge_targets: std::collections::BTreeSet<&str> = state
@@ -760,19 +795,6 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
         .iter()
         .filter(|merger| merger.status == "running")
         .filter_map(|merger| merger.node.strip_prefix("merge:"))
-        .collect();
-    let interrupted: std::collections::BTreeSet<&str> = state
-        .events
-        .iter()
-        .filter_map(|event| match &event.kind {
-            EventKind::Failed {
-                execution_id: Some(id),
-                error,
-                ..
-            } if error.kind().interrupted() => Some(id.as_str()),
-            _ => None,
-        })
-        .chain(state.execution_stop_requests.iter().map(String::as_str))
         .collect();
     let nodes = state
         .nodes
@@ -794,17 +816,14 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
                         sequence: msg.sequence,
                         instruction: &msg.instruction,
                         source_direct: msg.source_direct,
-                        shared_workspace: msg.shared_workspace,
                     })
                     .collect(),
                 edit_execution_id: node.edit_execution_id.as_deref(),
                 human_instruction: node.human_instruction,
                 model_config: node.model_config.as_ref(),
                 model_override: node.model_override,
-                model_retry: node.model_retry,
                 continuation: node.continuation,
                 source_direct_recovery: node.source_direct_recovery,
-                shared_workspace: node.shared_workspace,
                 baseline_head: node.baseline_head.as_deref(),
                 feedback_workspace: node.feedback_workspace.as_ref(),
                 feedback_continuation: node.feedback_continuation.as_ref().map(|fc| {
@@ -819,7 +838,8 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
                 }),
                 result: node.result.as_ref(),
                 error: node.error.as_deref(),
-                can_resume: resumable.contains(name),
+                failure_kind: node.failure(),
+                can_resume: view.resumable.contains(name),
             };
             (name.as_str(), view)
         })
@@ -827,19 +847,9 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
     let executions = state
         .executions
         .iter()
-        .map(|execution| {
-            let status = if execution.status == "failed"
-                && interrupted.contains(execution.id.as_str())
-            {
-                "paused"
-            } else {
-                execution.status.as_str()
-            };
-            execution_metadata_with_status(execution, status)
-        })
+        .map(|execution| execution_metadata(execution, &failures))
         .collect();
     let compiled_override_plan: Option<crate::model::Plan>;
-    let mut refilled_draft;
     let (effective_graph, effective_plan) = if let Some(graph) = &state.review_graph {
         compiled_override_plan = crate::compiler::compile(graph, false).ok();
         (graph, compiled_override_plan.as_ref())
@@ -853,32 +863,18 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
         // keeps the committed graph; a commit, failure or abort clears it.
         compiled_override_plan = crate::compiler::compile(graph, false).ok();
         (graph, compiled_override_plan.as_ref())
-    } else if state.dependency_scheduling && !state.graph.planner_workspaces() {
-        // Older re-filled drafts can lack every per-node choice. Show the
-        // browser the DAG default without rewriting the recorded graph.
-        refilled_draft = state.graph.clone();
-        refilled_draft.normalize_workspaces(true);
-        (&refilled_draft, state.plan.as_ref())
     } else {
         (&state.graph, state.plan.as_ref())
     };
-    let planning = state.planning.as_ref().map(|summary| PlanningSummaryView {
-        workspace_explicit: summary.workspace_explicit.then_some(true),
-        literal_slash: summary.literal_slash.then_some(true),
-        acceptance: planner.acceptance,
-        goal_images: (!summary.goal_images.is_empty()).then_some(summary.goal_images.as_slice()),
-        ..planning_summary_view(summary, true)
-    });
+    let planning = state.current_planning().map(planner_summary);
     serde_json::to_value(SnapshotProjection {
         run_id: &state.run_id,
         original_goal: &state.original_goal,
-        activity_facts: Some(activity),
-        capabilities: Some(capabilities),
+        decisions: Decisions::capture(state, view),
         title: state.title.as_deref(),
         isolated_workspaces: state.isolated_workspaces,
-        private_batch: Some(&state.private_batch),
         batch_handoff: state.batch_handoff.as_ref(),
-        planning_id: state.planning_id.as_deref(),
+        planning_id: state.current_planning_id(),
         planning,
         graph: effective_graph,
         config: &state.config,
@@ -886,7 +882,7 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
         plan: effective_plan,
         nodes,
         executions,
-        mergers: Some(state.mergers.iter().map(execution_metadata).collect()),
+        mergers: Some(state.mergers.iter().map(|e| execution_metadata(e, &failures)).collect()),
         superseded_execution_ids: Some(&state.superseded_execution_ids),
         publication: state.publication.as_ref(),
         events,
@@ -894,12 +890,7 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
         execution_history: Some(branch.executions.facts(state)),
         delivery_facts: Some(deliveries.facts()),
         approved: state.approved,
-        approval_sequence,
         paused: state.paused,
-        can_resume: Some(can_resume),
-        review_state: planner.review,
-        turn_outcome: Some(state.turn_outcome(&planner, activity, false)),
-        can_continue_planner: Some(planner.continuation.is_ok()),
         phase: state.phase,
         base: &state.base,
         feedback_counts: &state.feedback_counts,
@@ -907,7 +898,7 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
         environment_baseline: &state.environment_baseline,
         published_result: &state.published_result,
         result_execution: state.result_execution.as_ref(),
-        run_metrics: browser_run_metrics(state),
+        run_metrics: state.run_metrics.as_ref(),
         plan_type: state.plan_type.as_deref(),
         // File changes are read on demand through `get_file_changes`: a
         // build-heavy Run can hold tens of thousands of paths, and the first
@@ -1040,6 +1031,7 @@ mod tests {
     #[test]
     fn indexed_recovery_preserves_preparation_session_and_merger_failure_evidence() {
         let mut state = Snapshot {
+            run_id: "recovery".into(),
             lifecycle: crate::model::RunState::fixture("needs_attention", true),
             ..Default::default()
         };
@@ -1079,7 +1071,7 @@ mod tests {
         assert!(!state.node_has_own_blocked_failure("task"));
         assert!(state.resumable_nodes().is_empty());
         state.events.push(Event {
-            sequence: 0,
+            sequence: 1,
             timestamp: 0,
             kind: EventKind::MergerFailed {
                 execution_id: "merge-attempt".into(),
@@ -1096,7 +1088,7 @@ mod tests {
         assert!(!state.node_has_own_blocked_failure("task"));
         state.mergers[0].revision = 1;
         state.events.push(Event {
-            sequence: 1,
+            sequence: 2,
             timestamp: 1,
             kind: EventKind::Prepared {
                 execution_id: "attempt".into(),
@@ -1107,7 +1099,7 @@ mod tests {
         assert!(state.resumable_nodes().is_empty());
         // Session-open failures remain preparation-only even after Prepared.
         state.events.push(Event {
-            sequence: 2,
+            sequence: 3,
             timestamp: 2,
             kind: EventKind::Failed {
                 node: "task".into(),
@@ -1121,7 +1113,7 @@ mod tests {
         assert!(state.resumable_nodes().contains("task"));
         // Only the newest failure explains the current preparation state.
         state.events.push(Event {
-            sequence: 3,
+            sequence: 4,
             timestamp: 3,
             kind: EventKind::Failed {
                 node: "task".into(),
@@ -1223,7 +1215,7 @@ mod tests {
         state.executions.push(crate::model::Execution {
             id: "exec".into(),
             node: "worker".into(),
-            revision: 0,
+            revision: 1,
             attempt: 1,
             session_id: "session".into(),
             worktree: "/repo".into(),
@@ -1409,6 +1401,7 @@ mod tests {
             timestamp: 42,
             kind: EventKind::NodeInputBound {
                 execution_id: "worker".into(),
+                replay_of: None,
                 session_bytes: None,
                 instruction: "complete recovery input".into(),
                 literal_slash: false,
@@ -1636,8 +1629,6 @@ mod tests {
         };
         for enabled in [false, true] {
             planning.literal_slash = enabled;
-            planning.workspace_explicit = enabled;
-            planning.goal_images = if enabled { vec!["input.png".into()] } else { vec![] };
             let state = Snapshot {
                 run_id: "owner".into(),
                 planning_id: Some("turn".into()),
@@ -1647,7 +1638,7 @@ mod tests {
             let current = snapshot_metadata(&state).unwrap();
             assert_eq!(current["planning"], serde_json::to_value(&planning).unwrap());
             let historical = serde_json::to_value(planning_summary_view(&planning, false)).unwrap();
-            for key in ["workspaceExplicit", "literalSlash", "goalImages", "goal", "acceptance"] {
+            for key in ["literalSlash", "goal"] {
                 assert!(historical.get(key).is_none(), "redundant {key}");
             }
             assert_eq!(historical["continuedFrom"], "interrupted");

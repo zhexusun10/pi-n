@@ -93,6 +93,21 @@ pub fn start_request(
     PendingRequest::start(RpcTarget::Session { id, instance }, command, None)
 }
 
+pub(crate) fn start_queue_action(
+    run: &str,
+    id: &str,
+    instance: &str,
+    selected: Option<&str>,
+    send_now: bool,
+) -> Result<PendingRequest, String> {
+    let (command, frame) = match selected {
+        Some(id) => ("prompt", mailbox::queue_action(id, send_now)),
+        None if !send_now => ("clear_queue", serde_json::json!({"type":"clear_queue"})),
+        None => return Err("Missing queued message ID".into()),
+    };
+    PendingRequest::start(RpcTarget::Queue { run, id, instance, command }, frame, None)
+}
+
 /// One UI-capable invocation owns a process until its real RPC acknowledgement.
 /// Timeouts remove HTTP waiters, but cannot authorize a concurrent invocation.
 /// The reader independently retires ownership when Pi eventually responds.
@@ -170,6 +185,12 @@ pub fn blocked(name: &str) -> bool {
     )
 }
 
+/// Catalog display and dispatch must agree about command ownership.
+pub(crate) fn extension_name(item: &Value) -> Option<&str> {
+    let name = item.get("name")?.as_str()?;
+    (item.get("source")? == "extension" && !name.is_empty() && !blocked(name)).then_some(name)
+}
+
 pub fn command_request(text: &str, commands: &Value) -> Result<Value, String> {
     let text = text.trim();
     let (name, args) = text
@@ -187,11 +208,7 @@ pub fn command_request(text: &str, commands: &Value) -> Result<Value, String> {
         "copy" => Ok(serde_json::json!({"type":"get_last_assistant_text"})),
         _ if commands["commands"]
             .as_array()
-            .is_some_and(|items| items.iter().any(|item| {
-                // Legacy catalogs omit source. Templates and skills are prompts,
-                // never a substitute for an extension lost during a reload.
-                item["name"] == name && item.get("source").is_none_or(|source| source == "extension")
-            })) =>
+            .is_some_and(|items| items.iter().any(|item| extension_name(item) == Some(name))) =>
         {
             // Pi splits extension names on a literal space, not arbitrary
             // whitespace. Preserve multiline arguments after that separator.
@@ -352,7 +369,7 @@ print(json.dumps({'type':'extension_error','extensionPath':'background-extension
 print(json.dumps({'type':'tool_execution_start'}), flush=True)
 cmd = json.loads(sys.stdin.readline())
 assert cmd['type'] == 'get_commands'
-print(json.dumps({'type':'response','id':cmd['id'],'command':'get_commands','success':True,'data':{'commands':[{'name':'extension'}]}}), flush=True)
+print(json.dumps({'type':'response','id':cmd['id'],'command':'get_commands','success':True,'data':{'commands':[{'name':'extension','source':'extension'}]}}), flush=True)
 cmd = json.loads(sys.stdin.readline())
 assert cmd['message'] == '/extension'
 print(json.dumps({'type':'extension_ui_request','id':'dialog','method':'input','title':'Secret'}), flush=True)
@@ -473,7 +490,7 @@ sys.stdin.read()
         );
         let compact = command_request(
             "/compact keep tests",
-            &serde_json::json!({"commands":[{"name":"compact"}]}),
+            &serde_json::json!({"commands":[{"name":"compact","source":"extension"}]}),
         )
         .unwrap();
         assert_eq!(
@@ -531,10 +548,14 @@ sys.stdin.read()
 
     #[test]
     fn composer_commands_are_allowlisted_and_preserve_arguments() {
-        let commands = serde_json::json!({"commands":[{"name":"extension"},{"name":"mcp"},{"name":"tree"},{"name":"compact","source":"extension"}]});
+        let commands = serde_json::json!({"commands":[
+            {"name":"extension","source":"extension"}, {"name":"mcp","source":"extension"},
+            {"name":"tree","source":"extension"}, {"name":"compact","source":"extension"},
+            {"name":"no-source"}, {"name":"null-source","source":null}
+        ]});
         for name in [
             "quit", "new", "tree", "fork", "clone", "resume", "model", "thinking", "name", "help",
-            "missing",
+            "missing", "no-source", "null-source",
         ] {
             assert!(command_request(&format!("/{name}"), &commands).is_err());
         }

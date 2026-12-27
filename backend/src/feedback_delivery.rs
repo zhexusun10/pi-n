@@ -6,12 +6,14 @@ use crate::session_branch::{self, files};
 use std::io::{Seek, Write};
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct InputBoundary {
+    format: u16,
     execution_id: String,
     session_execution_id: String,
     session_id: String,
     cursor: u64,
-    delivery_marker: String,
+    delivery_id: String,
 }
 
 fn receipt(root: &Path, id: &str) -> Result<(PathBuf, Option<fs::File>), String> {
@@ -66,11 +68,12 @@ pub(in crate::runtime) fn record_feedback_input(root: &Path, job: &Job) -> Resul
         None => 0,
     };
     let boundary = InputBoundary {
+        format: crate::session_metadata::VERSION,
         execution_id: job.execution.id.clone(),
         session_execution_id: origin.into(),
         session_id: job.execution.session_id.clone(),
         cursor,
-        delivery_marker: id.clone(),
+        delivery_id: id.clone(),
     };
     fs::create_dir_all(path.parent().unwrap()).map_err(|error| error.to_string())?;
     let temporary = path.with_extension(format!("{}.pending", Uuid::new_v4()));
@@ -151,10 +154,13 @@ pub(super) fn feedback_input_delivered(
     };
     let boundary: InputBoundary = serde_json::from_reader(receipt)
         .map_err(|error| format!("Invalid feedback delivery evidence: {error}"))?;
+    if boundary.format != crate::session_metadata::VERSION {
+        return Err("Unsupported feedback delivery evidence format".into());
+    }
     if boundary.execution_id != id
         || boundary.session_id != started.session_id
         || boundary.session_execution_id != origin.id
-        || boundary.delivery_marker != id
+        || boundary.delivery_id != id
     {
         return Err("Feedback delivery evidence belongs to another execution".into());
     }
@@ -190,12 +196,9 @@ pub(super) fn feedback_input_delivered(
         if entry.role() != Some("user") {
             continue;
         }
-        let text = entry.user_text();
-        // Pi may normalize attachments and text; the envelope identifies the turn.
-        let delivered = text.as_deref().is_some_and(|text| {
-            engine::feedback_input::identifies(text, &boundary.delivery_marker)
-        });
-        if delivered {
+        // Only the first new user entry at the pinned cursor is eligible.
+        // Its body, image hints and extension edits carry no authority.
+        if entry.feedback_id() == Some(boundary.delivery_id.as_str()) {
             return Ok(true);
         }
         return Err("Feedback input differs from the recorded turn; refusing to resend an ambiguous message".into());

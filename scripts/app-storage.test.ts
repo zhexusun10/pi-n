@@ -132,13 +132,9 @@ test("stored projects discard corrupt entries but preserve explicit empty lists 
 
 test("valid stored settings and workspace identities survive decoding unchanged", () => withStorage(values => {
   const settings = { repository: "/repo", model: "test/default", thinkingLevel: "high", maxParallel: 4, maxFeedback: 3,
-    feedbackEnabled: false, autoApprove: false, postTaskReview: true, plannerWriteTools: false,
+    feedbackEnabled: false, autoApprove: false, postTaskReview: true, isolatedWorkspacesEnabled: true,
     roleModels: { planner: { model: "test/planner", thinkingLevel: "off" }, nodeAgent: { model: "test/node" } } };
   writeStorageJson(STORAGE_KEYS.config, settings);
-  assert.deepEqual(readStorageJson(STORAGE_KEYS.config), settings);
-  values.set(storageJsonKey(STORAGE_KEYS.config), JSON.stringify({
-    ...settings, isolateParallelNodes: false, strictWorkspaceIsolation: true,
-  }));
   assert.deepEqual(readStorageJson(STORAGE_KEYS.config), settings);
   const project = { id: "retained-card-id", path: "/repo", name: "Repo", branch: "main", clean: true, isShadow: false, lastOpened: 100 };
   values.set(STORAGE_KEYS.projects, JSON.stringify([project]));
@@ -169,19 +165,31 @@ test("stored conversation indexes reject invalid shapes and retain only renderab
   assert.deepEqual(readStorageJson(STORAGE_KEYS.runLabels), { run: "New title" });
 }));
 
-test("retired pin colors migrate to Blue without unpinning conversations", () => withStorage(values => {
+test("retired settings and incompatible model preferences cannot override defaults", () => withStorage(values => {
+  const key = storageJsonKey(STORAGE_KEYS.config);
+  assert.match(key, /^pi-n-format-v1:/);
+  values.set(key.replace("format-v1:", "format-v0:"), JSON.stringify({ feedbackEnabled: true }));
+  assert.equal(readStorageJson(STORAGE_KEYS.config), null);
+  values.set(key, JSON.stringify({ model: "unqualified", maxParallel: -3, maxFeedback: 2.5,
+    autoApprove: false, roleModels: { planner: { model: "old/" }, nodeAgent: { model: "provider/model" } } }));
+  assert.deepEqual(readStorageJson(STORAGE_KEYS.config), {
+    autoApprove: false, roleModels: { nodeAgent: { model: "provider/model" } },
+  });
+}));
+
+test("unsupported pin colors are ignored", () => withStorage(values => {
   values.set(storageJsonKey(STORAGE_KEYS.pinnedRuns), JSON.stringify({
     black: "black", white: "white", royal: "royal-blue", blue: "blue", invalid: "unsupported", "pending-old": "white",
   }));
   assert.deepEqual(readStorageJson(STORAGE_KEYS.pinnedRuns), {
-    black: "black", white: "blue", royal: "blue", blue: "blue",
+    black: "black", blue: "blue",
   });
 }));
 
 test("browser hint and custom order keys canonicalize at the same storage boundary", () => withStorage(() => {
   for (const key of [STORAGE_KEYS.workspaceRuns, STORAGE_KEYS.workspaceRunOrder] as const) {
     writeStorageJson(key, {
-      "\\\\?\\UNC\\Server\\Share": ["a", "b"], "//SERVER/share/": ["b", "c"], "c:": ["root", "pending-1"],
+      "\\\\?\\UNC\\Server\\Share": ["a", "b"], "//SERVER/share/": ["b", "c"], "c:/": ["root", "pending-1"],
     });
     const expected = { "//server/share": ["a", "b", "c"], "c:/": ["root"] };
     const decoded = readStorageJson(key);

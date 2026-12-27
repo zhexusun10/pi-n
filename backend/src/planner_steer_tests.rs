@@ -192,7 +192,7 @@ fn closed_input_persists_role_scoped_failures_before_answering_and_replaying_ret
     };
     {
         let _planner = closed_input(owner.clone(), Some(run.clone()));
-        let _worker = closed_input(owner.clone(), None);
+        let _worker = crate::engine::mailbox::closed_execution_input(owner.clone(), &run);
         let snapshot = send("steer_planner").unwrap();
         assert_eq!(planner.failure(&snapshot), Some("Node RPC input closed"));
         assert_eq!(execution.status(&snapshot), None);
@@ -483,7 +483,7 @@ fn delivery_identity_sdk_branch_contract() {
         runtime.emit(EventKind::PlanningFailed { planning }).unwrap();
     }
     let log = fs::read_to_string(attempt.join("planner.jsonl")).unwrap();
-    let rows = crate::session_branch::planner_user_frames(log.as_bytes(), &Default::default()).unwrap();
+    let rows = crate::session_branch::planner_user_frames(log.as_bytes()).unwrap();
     assert_eq!(
         rows.iter().map(|row| row.user.request_id.as_ref()).collect::<Vec<_>>(),
         [None, Some(steer), Some(follow), Some(edit), Some(suffix)]

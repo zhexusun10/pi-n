@@ -1,5 +1,4 @@
 import type { ComposerDrafts } from "./composerDrafts";
-import { decodeDraftTexts } from "./draftStorage";
 import { workspaceKey } from "./workspaceConversations";
 
 export const LANDING_GOAL_STORAGE_KEY = "pi_n_landing_goal_drafts";
@@ -11,54 +10,18 @@ export function landingDraftKey(repository?: string): string {
 const storageKey = (key: string) => `${LANDING_GOAL_STORAGE_KEY}:${key}`;
 const unbound = landingDraftKey();
 
-// Splitting the legacy record is best-effort. Near quota, the next copy may
-// not fit even though shortening or deleting the original would succeed.
-function draftStore(storage?: Storage, migrate = true) {
-  const store = storage ?? localStorage;
-  const raw = store.getItem(LANDING_GOAL_STORAGE_KEY);
-  const legacy = raw === null ? null : decodeDraftTexts(raw);
-  const persistLegacy = () => {
-    if (legacy && Object.keys(legacy).length) store.setItem(LANDING_GOAL_STORAGE_KEY, JSON.stringify(legacy));
-    else store.removeItem(LANDING_GOAL_STORAGE_KEY);
-  };
-  if (legacy && migrate) {
-    const entries = Object.entries(legacy);
-    for (const [key, value] of entries) {
-      if (value.trim() && store.getItem(storageKey(key)) === null) {
-        try { store.setItem(storageKey(key), value); }
-        catch { continue; } // Leave this entry editable in place.
-      }
-      // A separate key always wins, including after a partial migration.
-      delete legacy[key];
-    }
-    if (!entries.length || Object.keys(legacy).length < entries.length) persistLegacy();
-  }
+function draftStore(storage: Storage = localStorage) {
   return {
     get(key: string) {
-      return store.getItem(storageKey(key)) ?? (legacy && Object.hasOwn(legacy, key) ? legacy[key] : null);
+      return storage.getItem(storageKey(key));
     },
     write(key: string, text: string | null, claimUnbound = false) {
-      const inherited = claimUnbound && legacy && Object.hasOwn(legacy, unbound);
-      if (legacy && (Object.hasOwn(legacy, key) || inherited)) {
-        if (inherited) delete legacy[unbound];
-        if (text === null) delete legacy[key];
-        else legacy[key] = text;
-        persistLegacy();
-      } else if (text === null) store.removeItem(storageKey(key));
-      else store.setItem(storageKey(key), text);
-      if (claimUnbound && !inherited) store.removeItem(storageKey(unbound));
+      if (text === null) storage.removeItem(storageKey(key));
+      else storage.setItem(storageKey(key), text);
+      if (claimUnbound) storage.removeItem(storageKey(unbound));
     },
     restore(key: string, text: string) {
-      if (this.get(key) !== null) return;
-      // A raw multiline draft can be much smaller than its JSON encoding.
-      // Only fall back to the old map if a separate key would exceed quota.
-      try { store.setItem(storageKey(key), text); }
-      catch {
-        if (legacy) {
-          legacy[key] = text;
-          persistLegacy();
-        }
-      }
+      if (this.get(key) === null) this.write(key, text);
     },
   };
 }
@@ -69,7 +32,7 @@ type DraftText = { text: string; saved: string; inherited?: boolean };
 type LocalDrafts = Map<string, DraftText>;
 
 function projectText(key: string, storage?: Storage): string {
-  try { return draftStore(storage, false).get(key) ?? ""; }
+  try { return draftStore(storage).get(key) ?? ""; }
   catch { return ""; }
 }
 
@@ -147,9 +110,7 @@ export function takeLandingDraft(repository: string | undefined, draft: string |
     if (!claimed) return;
     claimed = false;
     try {
-      // Keep the space released by the claim for the rollback. Splitting
-      // another project's text now could consume it in extra key prefixes.
-      draftStore(storage, false).restore(key, text);
+      draftStore(storage).restore(key, text);
     } catch { /* The composer still owns its in-memory text. */ }
   };
 }

@@ -684,9 +684,11 @@ test('release preflight checks the tag before Pi checkout or npm installation', 
   mkdirSync(join(dir, 'src-tauri'));
   mkdirSync(join(dir, 'src/services'), { recursive: true });
   const contract = 'src/services/apiContract.generated.ts';
+  mkdirSync(join(dir, 'engine/contracts'), { recursive: true });
   for (const path of [
     'scripts/release-version.mjs', 'scripts/desktop-updater-manifest.mjs', 'scripts/sha256-file.mjs',
-    'package.json', 'src-tauri/tauri.conf.json', 'src-tauri/Cargo.toml', contract,
+    'package.json', 'src-tauri/tauri.conf.json', 'src-tauri/Cargo.toml', 'api-contract.lock', contract,
+    'execution-contract.lock', 'engine/contracts/execution.generated.ts',
   ]) {
     copyFileSync(join(root, path), join(dir, path));
   }
@@ -697,11 +699,23 @@ test('release preflight checks the tag before Pi checkout or npm installation', 
   const mismatch = check(`v${version}-different`);
   assert.equal(mismatch.status, 1);
   assert.match(mismatch.stderr, /does not match synced desktop version/);
+  // A product-only release must not change the wire binding.
+  for (const path of ['package.json', 'src-tauri/tauri.conf.json', 'src-tauri/Cargo.toml']) {
+    const file = join(dir, path);
+    writeFileSync(file, readFileSync(file, 'utf8').replace(version, '90.0.0'));
+  }
+  const next = check('v90.0.0');
+  assert.equal(next.status, 0, next.stderr);
+  const execution = join(dir, 'execution-contract.lock');
+  const approved = readFileSync(execution, 'utf8');
+  writeFileSync(execution, approved.replace('transcript.v1.', 'transcript.v2.'));
+  assert.match(check('v90.0.0').stderr, /Execution contract mismatch/);
+  writeFileSync(execution, approved);
   const api = join(dir, contract);
-  writeFileSync(api, readFileSync(api, 'utf8').replace(`.${version}+json`, '.0.0.0-stale+json'));
-  const stale = check(`v${version}`);
+  writeFileSync(api, readFileSync(api, 'utf8').replace(/\.[a-f0-9]{64}\+json/, '.' + '0'.repeat(64) + '+json'));
+  const stale = check('v90.0.0');
   assert.equal(stale.status, 1);
-  assert.match(stale.stderr, /Browser API version mismatch.*npm run api:generate/);
+  assert.match(stale.stderr, /Browser API contract mismatch.*npm run api:generate/);
   writeFileSync(join(dir, 'src-tauri/tauri.conf.json'), '{}');
   const drift = check(`v${version}`);
   assert.equal(drift.status, 1);

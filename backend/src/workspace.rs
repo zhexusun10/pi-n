@@ -60,10 +60,11 @@ pub(crate) use shadow_gc::{
     prune_shadow_agent_views_locked, prune_shadow_run_refs_for_source_with_retention,
     prune_shadow_unreachable_for_source_with_retention,
 };
+#[cfg(test)]
+pub(crate) use snapshot::collect_source_snapshot;
 pub(crate) use snapshot::{
-    collect_run_source, collect_source_snapshot, commit_summary_record, live_tree_scoped,
+    collect_run_source, commit_summary_record, live_tree_scoped,
     recover_snapshot_readiness, RunSource, SourceBinding,
-    snapshot_detached_planner_scoped,
     snapshot_merger_scoped, snapshot_node_scoped, snapshot_repository_scoped,
     SNAPSHOT_COMMIT_MESSAGE,
 };
@@ -83,7 +84,7 @@ pub use discovery::{detect, inspect_directory, pick_folder, pick_repository, Pic
 #[cfg(test)]
 use slot_git::graph_metadata_name;
 use slot_git::{allocate_private_git, private_slot_layout, SlotGitGuard};
-pub(crate) use slot_git::{has_private_git, private_git_dir, reclaim_orphan_git_metadata, remove_private_git, MergerGitView};
+pub(crate) use slot_git::{check_private_slot, has_private_git, private_git_dir, reclaim_orphan_git_metadata, remove_private_git, MergerGitView};
 use shadow::{bridge_plain_snapshot, capture_shadow_repo, ensure_graph_metadata, ensure_shadow_metadata, missing_shadow_error,
     rollback_shadow_head, MISSING_SHADOW_ERROR, STALE_SHADOW_ERROR};
 pub use shadow::{materialize_shadow_repo, remove_shadow_repo, shadow_repo_dir, shadow_repo_if_exists};
@@ -117,19 +118,6 @@ pub(crate) fn host_ref_lock(repository: &Path) -> Result<Arc<Mutex<()>>, String>
 /// `git add` no longer blocks node completion.
 pub(crate) fn host_index_lock(repository: &Path) -> Result<Arc<Mutex<()>>, String> {
     HOST_INDEX_LOCKS.get(PathBuf::from(crate::path_identity::path_key(repository)))
-}
-
-pub(crate) fn legacy_source_branch(repository: &Path, snapshot: &str) -> Result<Option<String>, String> {
-    let git = is_standard_git(repository);
-    if !git && !crate::workspace_view::has_record(repository, snapshot) {
-        return Ok(None);
-    }
-    let branch = crate::workspace_view::recorded_source_branch(repository, snapshot)
-        .map_err(|error| format!("Cannot verify the original checkout; refusing publication: {error}"))?;
-    if git != branch.is_some() {
-        return Err("Source checkout type changed; restore the original project before continuing".into());
-    }
-    Ok(branch)
 }
 
 /// Full symbolic name (also for unborn branches) or HEAD for a detached
@@ -353,8 +341,6 @@ mod status_filter_tests {
         let other = filtered_status_for(raw, root, &exclusions, false);
         assert!(other.contains("!! ._late"), "{other}");
         assert!(other.contains("!! nested/.DS_Store"), "{other}");
-        // This legacy status helper reports ignored host metadata only; private
-        // project views enumerate ordinary ignored files in repository_status.
         assert!(!other.contains("node_modules"), "{other}");
         assert!(!other.contains("managed/._cache"), "{other}");
         assert!(other.contains("?? ._new"), "{other}");

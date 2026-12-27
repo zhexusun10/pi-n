@@ -6,14 +6,11 @@ mod edit;
 
 impl Runtime {
     fn node_recovery_events(&self, scope: RecoveryScope) -> Vec<EventKind> {
-        let mut roots = if scope == RecoveryScope::InterruptedOnly {
+        let roots = if scope == RecoveryScope::InterruptedOnly {
             self.state.interrupted_nodes()
         } else {
-            self.state.failed_retry_nodes()
+            self.state.recovery_roots()
         };
-        if scope == RecoveryScope::AllFailed {
-            roots.extend(self.state.preparation_failed_nodes());
-        }
         self.recovery_events(roots, scope == RecoveryScope::AllFailed, false)
     }
 
@@ -28,8 +25,6 @@ impl Runtime {
         if roots.is_empty() {
             return Vec::new();
         }
-        // Older Runs may already have failed after a settings save made while
-        // the writer was active. Retarget the roots before changing their state.
         let mut events: Vec<_> = self.failed_node_models_event(Some(&roots)).into_iter().collect();
         // Recovery follows the failed execution's input, not the directory
         // it used. Standalone turns do not reopen their old graph branches.
@@ -90,7 +85,7 @@ impl Runtime {
     }
 
     pub(crate) fn resume_node_events(&self, node: &str) -> Result<Vec<EventKind>, String> {
-        if !self.state.can_resume_node(node) {
+        if !self.state.can_resume_node(node) || !self.state.retry_workspace_available(node) {
             return Err("This node cannot be continued while it is running, blocked by another node, or the Run is paused".into());
         }
         if self.state.paused_direct_task() {
@@ -296,10 +291,6 @@ impl Runtime {
             return Err("No previous node session to continue; revise the plan instead".into());
         }
         let standalone = self.validate_node_turn(node, true)? == TurnIntent::Standalone;
-        // Only legacy graphs can transfer a terminal's lineage back to a parent.
-        let shared_workspace = !standalone
-            && !self.state.planner_workspaces()
-            && self.terminal_workspace_for(node).is_some();
         self.sync_failed_node_models(Some(&[node.to_string()]))?;
         self.emit(EventKind::Invalidated {
             nodes: vec![node.into()],
@@ -310,7 +301,6 @@ impl Runtime {
             request_id,
             images,
             workspace: None,
-            shared_workspace,
             source_direct: standalone,
         })
     }
@@ -346,35 +336,6 @@ impl Runtime {
             selected_version,
             None,
         )
-    }
-
-    /// Only callers that proved the previous input was unstarted may use this
-    /// binding. Started/Prepared by themselves are not consumption receipts.
-    pub(super) fn bound_node_input(
-        &self,
-        previous: &Execution,
-    ) -> Option<(String, Option<Vec<ImageAttachment>>, bool)> {
-        let (text, images, literal) = self.node_input_binding(&previous.id)?;
-        Some((text.to_owned(), images.map(|items| items.to_vec()), literal))
-    }
-
-    fn node_input_binding(&self, id: &str) -> Option<(&str, Option<&[ImageAttachment]>, bool)> {
-        self.state
-            .events
-            .iter()
-            .rev()
-            .find_map(|event| match &event.kind {
-                EventKind::NodeInputBound {
-                    execution_id,
-                    instruction,
-                    images,
-                    literal_slash,
-                    ..
-                } if execution_id == id => {
-                    Some((instruction.as_str(), images.as_deref(), *literal_slash))
-                }
-                _ => None,
-            })
     }
 
     /// A node's instruction slot outlives the turn that used it. Once dispatched,
@@ -452,7 +413,6 @@ impl Runtime {
         if !self.state.nodes.contains_key(node) {
             return Err("Select a node".into());
         }
-        self.require_current_file_contract()?;
         if self.batch_workspaces() && self.state.message_intent(node) == TurnIntent::Standalone {
             return Ok(TurnIntent::Standalone);
         }
@@ -477,12 +437,8 @@ impl Runtime {
             &self.root,
             self.state.config.as_ref().ok_or("Missing config")?,
         )?;
-        let private = if self.state.planner_workspaces() {
-            self.state.graph.nodes.iter().find(|n| n.id == node)
-                .is_some_and(|n| self.dag_private_workspace(n))
-        } else {
-            self.batch_workspaces() && !self.shared_source_workspace()
-        };
+        let private = self.batch_workspaces() && self.state.graph.nodes.iter()
+            .find(|n| n.id == node).is_some_and(|n| self.dag_private_workspace(n));
         if private && !workspace::is_standard_git(&repository) {
             // Explicit node updates must not be blocked by live user edits;
             // they only require the recorded source snapshot to still exist.
@@ -492,35 +448,31 @@ impl Runtime {
     }
 
     pub fn resolved(&mut self, node: &str) -> Result<(), String> {
-        let events = self.resolution_events(node)?;
+        let resolve = self.prepare_resolution(node)?;
+        let events = resolve()?;
         self.emit_outputs(events)
     }
 
-    pub(crate) fn resolution_events(&self, node: &str) -> Result<Vec<EventKind>, String> {
-        self.require_current_file_contract()?;
+    // The caller can record external intent after logical admission but
+    // before touching Git. The borrow pins this exact writer and Run.
+    pub(crate) fn prepare_resolution(
+        &self, node: &str,
+    ) -> Result<impl FnOnce() -> Result<Vec<EventKind>, String> + '_, &'static str> {
+        let execution = self.state.resolution_target(node)?;
+        Ok(move || self.resolution_events(execution))
+    }
+
+    fn resolution_events(&self, execution: &Execution) -> Result<Vec<EventKind>, String> {
+        let node = execution.node.as_str();
         let repository = resolve_repository(
             &self.root,
             self.state.config.as_ref().ok_or("Missing config")?,
         )?;
-        if self.active()
-            || self.state.nodes.get(node).map(|node| node.status.as_str()) != Some("blocked")
-        {
-            return Err("Pause first and select a blocked node".into());
-        }
-        let execution = self
-            .state
-            .executions
-            .iter()
-            .rev()
-            .find(|execution| execution.node == node)
-            .filter(|execution| {
-                execution.status == "failed" && !self.state.stale_node_attempt(execution)
-            })
-            .ok_or("No current failed workspace to resolve")?;
         let path = Path::new(&execution.worktree);
         if Self::same_workspace_path(path, &repository) {
             return Err("Source-native nodes have no private Git composition to resolve; retry the node instead".into());
         }
+        workspace::check_private_slot(path)?;
         // Even a recorded preparation head may still be an ancestor in a
         // reused slot. Check ownership before staging any manual edits.
         if self
@@ -529,26 +481,20 @@ impl Runtime {
         {
             return Err("Cannot resolve workspace: its private directory was reassigned".into());
         }
-        // Lazy source materialization updates the worker's Job before the
-        // durable Prepared event. A composition failure can therefore retain an
-        // empty `before`; the owned slot's pinned base is its recovery evidence.
-        // Never substitute that ref for a nonempty recorded preparation head.
-        let base = if execution.before.is_empty() {
-            if !workspace::has_private_git(path) {
-                return Err("Cannot resolve workspace: its private preparation evidence is missing".into());
-            }
-            workspace::git(path, &["rev-parse", "--verify", "refs/pi-n/base^{commit}"]).map_err(
-                |error| {
-                    format!(
-                        "Cannot resolve workspace without its recorded preparation base: {error}"
-                    )
-                },
-            )?
-        } else {
-            execution.before.clone()
-        };
-        // Reject missing/discarded history before staging or committing a repair.
-        workspace::verify_prepared_ancestor(path, &base)?;
+        // Started already pins a source commit. It proves neither that this
+        // slot was materialized nor that its private Git survived. Check both
+        // the checkout's pin and the durable (possibly later Prepared) head
+        // before importing a manual resolution. Neither replaces the other.
+        if execution.before.is_empty() || !workspace::has_private_git(path) {
+            return Err("Cannot resolve workspace without its private preparation base".into());
+        }
+        let pinned = workspace::git(path, &["rev-parse", "--verify", "refs/pi-n/base^{commit}"])
+            .map_err(|error| format!("Cannot verify private preparation base: {error}"))?;
+        let base = &execution.before;
+        workspace::verify_prepared_ancestor(path, base)?;
+        if &pinned != base {
+            workspace::verify_prepared_ancestor(path, &pinned)?;
+        }
         let exclusions = self.exclusions()?;
         if crate::workspace_view::is_bound(path) {
             crate::graph_merge::finish_project_resolution(path, &exclusions)?;
@@ -562,7 +508,7 @@ impl Runtime {
         }
         let config = self.state.config.as_ref().ok_or("Missing config")?;
         let repository = resolve_repository(&self.root, config)?;
-        workspace::verify_prepared_ancestor(path, &base)?;
+        workspace::verify_prepared_ancestor(path, base)?;
         let head = workspace::snapshot_node_scoped(
             path,
             &repository,

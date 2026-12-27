@@ -9,7 +9,6 @@ impl Runtime {
     }
 
     pub(crate) fn approval_events(&self) -> Result<Vec<EventKind>, String> {
-        self.require_current_file_contract()?;
         if !self.state.approvable_draft() {
             return Err("Only a compiled, unapproved graph can be approved".into());
         }
@@ -41,24 +40,25 @@ impl Runtime {
         Ok(events)
     }
 
+    fn normalize_revision_workspaces(&self, graph: &mut Graph) {
+        let enabled = self.state.config.as_ref().is_some_and(|c| c.isolated_workspaces_enabled);
+        graph.normalize_workspaces(enabled);
+    }
+
     pub fn edit_draft_graph(&mut self, graph: Graph, config: Config) -> Result<(), String> {
         let event = self.draft_event(graph, config)?;
         self.emit(event)
     }
 
     pub(crate) fn draft_event(&self, mut graph: Graph, mut config: Config) -> Result<EventKind, String> {
-        self.require_current_file_contract()?;
-        graph.normalize_workspaces(self.state.planner_workspaces());
+        self.normalize_revision_workspaces(&mut graph);
         if !self.state.editable_draft() {
             return Err("Only an unapproved graph draft can be edited in place".into());
         }
         let previous = self.state.config.as_ref().ok_or("Missing config")?;
         config.feedback_enabled = previous.feedback_enabled;
         config.post_task_review = previous.post_task_review;
-        config.planner_write_tools = previous.planner_write_tools;
-        // Editing an old draft must not import the caller's retired toggles.
-        config.isolate_parallel_nodes = previous.isolate_parallel_nodes;
-        config.strict_workspace_isolation = previous.strict_workspace_isolation;
+        config.isolated_workspaces_enabled = previous.isolated_workspaces_enabled;
         Self::validate_feedback_additions(
             &graph,
             Some(&self.state.graph),
@@ -110,11 +110,10 @@ impl Runtime {
         planning_id: String,
         planning: PlanningSummary,
     ) -> Result<(), String> {
-        self.require_current_file_contract()?;
         if self.state.approved {
             return self.revise_graph(graph, planning);
         }
-        graph.normalize_workspaces(self.state.planner_workspaces());
+        self.normalize_revision_workspaces(&mut graph);
         self.validate_feedback_revision(&graph)?;
         resolve_repository(
             &self.root,
@@ -150,7 +149,6 @@ impl Runtime {
         old_task: &str,
         task: &str,
     ) -> Result<Vec<EventKind>, String> {
-        self.require_current_file_contract()?;
         if self.state.run_id.is_empty() || self.is_serial() {
             return Err("Node task edits require an existing Graph run".into());
         }
@@ -218,7 +216,6 @@ impl Runtime {
     }
 
     pub(crate) fn manual_node_event(&self, mut request: ManualNodeRequest) -> Result<EventKind, String> {
-        self.require_current_file_contract()?;
         if let Some(blocker) = self.state.manual_node_blocker() {
             return Err(blocker.into());
         }
@@ -251,6 +248,7 @@ impl Runtime {
             });
         }
         graph.nodes.push(request.node);
+        self.normalize_revision_workspaces(&mut graph);
         // Share the compiler's canonical transitive reduction so both direct
         // edge splits and multi-hop indirect paths prune redundant dependencies
         // instead of rejecting with E209.
@@ -308,23 +306,15 @@ impl Runtime {
             return Ok(());
         }
         let confirmed: BTreeMap<_, _> = confirmations.iter().map(|c| (c.id.as_str(), c)).collect();
-        // A shared repair can produce different files with the same revision
-        // and empty head. Only accept an older client's id-less confirmation
-        // when those fields identify at most one result, including retired ones.
+        // A shared repair can have the same revision and empty head as a
+        // previous result. Bind confirmation to the last non-retired writer.
         let superseded: BTreeSet<_> = self.state.superseded_execution_ids.iter().collect();
         let mut attempts = BTreeMap::new();
         for execution in &self.state.executions {
-            if execution.status != "completed" || !scope.contains(&execution.node) {
-                continue;
-            }
-            let (latest, matches) = attempts.entry(&execution.node).or_insert((None, 0));
-            if !superseded.contains(&execution.id) {
-                *latest = Some(&execution.id);
-            }
-            if self.state.nodes.get(&execution.node).is_some_and(|node| {
-                execution.revision == node.revision && execution.after == node.head
-            }) {
-                *matches += 1;
+            if execution.status == "completed" && scope.contains(&execution.node)
+                && !superseded.contains(&execution.id)
+            {
+                attempts.insert(&execution.node, &execution.id);
             }
         }
         for name in scope {
@@ -336,13 +326,9 @@ impl Runtime {
             else {
                 continue;
             };
-            let (latest, matches) = attempts.get(name).copied().unwrap_or_default();
             if !confirmed.get(name.as_str()).is_some_and(|c| {
-                c.revision == node.revision
-                    && c.head == node.head
-                    && c.execution_id
-                        .as_ref()
-                        .map_or(matches <= 1, |id| latest == Some(id))
+                c.revision == node.revision && c.head == node.head
+                    && attempts.get(name).copied() == Some(&c.execution_id)
             }) {
                 return Err("Completed results changed or require confirmation; review the graph and confirm again".into());
             }
@@ -411,8 +397,7 @@ impl Runtime {
                             state.result.as_ref().is_some_and(|result| result.generation == entry.generation)
                         });
                         let head = entry.map(|result| &result.code_ref)
-                            .or_else(|| latest.get(node.id.as_str()).and_then(|attempt| attempt.after.as_ref()))
-                            .or(state.head.as_ref()); // Legacy snapshot without attempt evidence.
+                            .or_else(|| latest.get(node.id.as_str()).and_then(|attempt| attempt.after.as_ref()));
                         if head.is_some_and(|head| {
                             head.is_empty() // Direct source writer.
                                 || published.contains(head)
@@ -581,17 +566,16 @@ impl Runtime {
 
     /// Apply a planner revision without discarding unrelated work. The caller
     /// must wait for any affected in-flight execution before replacing the graph.
-    pub fn revise_graph(&mut self, graph: Graph, mut planning: PlanningSummary) -> Result<(), String> {
-        self.commit_graph_revision(graph, &mut planning, None)
+    pub fn revise_graph(&mut self, graph: Graph, planning: PlanningSummary) -> Result<(), String> {
+        self.commit_graph_revision(graph, &planning, None)
     }
 
     pub(crate) fn commit_graph_revision(
         &mut self,
         mut graph: Graph,
-        planning: &mut PlanningSummary,
+        planning: &PlanningSummary,
         review_auto_approve: Option<bool>,
     ) -> Result<(), String> {
-        self.require_current_file_contract()?;
         if self.result_writer_active() {
             return Err("Wait for the published result to finish before revising the graph".into());
         }
@@ -607,7 +591,7 @@ impl Runtime {
             &self.root,
             self.state.config.as_ref().ok_or("Missing config")?,
         )?;
-        graph.normalize_workspaces(self.state.planner_workspaces());
+        self.normalize_revision_workspaces(&mut graph);
         self.validate_feedback_revision(&graph)?;
         compile(&graph, true)
             .map_err(|errors| serde_json::to_string(&errors).unwrap_or_default())?;
@@ -624,8 +608,6 @@ impl Runtime {
                 delta.affected.contains(&node.id)
                     || self.state.nodes.get(&node.id).is_none_or(|state| state.status != "completed")
             });
-            planning.acceptance.as_mut().ok_or("Missing review requirements")?
-                .finish(&self.state, rework)?;
             Some(EventKind::PlannerReviewFinished {
                 planning: planning.clone(),
                 approval_required: !auto_approve && rework,
@@ -722,7 +704,6 @@ impl Runtime {
 
     /// A model change saved while an attempt was running must take effect if
     /// that attempt later fails, but never alter a live or completed writer.
-    /// Reconciliation also repairs Runs saved by older backends before retry.
     pub(super) fn sync_failed_node_models(
         &mut self,
         only: Option<&[String]>,

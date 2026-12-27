@@ -1,13 +1,14 @@
 // Isolate the bundled search plugin's credential and TUI adapters from the SDK.
 import { extensionLoaderModules, getAgentDir, type ExtensionFactory } from './pi-compat.ts';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+import { bundled } from './extension-manifest.mjs';
 import { readSearchPreferences, withPiNSearchPreferences, withInheritedSearchCredentials } from './search-credentials.mjs';
 
 export async function loadBundledSearchModules() {
   // Reuse Pi's loader and SDK modules for the one bundled compatibility shim.
   const [{ createJiti }, { VIRTUAL_MODULES }] = await extensionLoaderModules();
-  const credentialPath = fileURLToPath(new URL('../node_modules/pi-better-web-search/lib/credentials.ts', import.meta.url));
-  const preferencesPath = fileURLToPath(new URL('../node_modules/pi-better-web-search/lib/preferences.ts', import.meta.url));
+  const credentialPath = join(bundled.search.directory, 'lib/credentials.ts');
+  const preferencesPath = join(bundled.search.directory, 'lib/preferences.ts');
   const loader = createJiti(import.meta.url, { moduleCache: false, virtualModules: VIRTUAL_MODULES, tsconfigPaths: true });
   const local = await loader.import<typeof import('../node_modules/pi-better-web-search/lib/credentials.ts')>(credentialPath);
   const credentials = withInheritedSearchCredentials(local);
@@ -23,7 +24,7 @@ export async function loadBundledSearchModules() {
 
 export async function loadBundledWebSearch() {
   const { loader, searchLoader } = await loadBundledSearchModules();
-  const secretInputPath = fileURLToPath(new URL('../node_modules/pi-better-web-search/lib/secret-input.ts', import.meta.url));
+  const secretInputPath = join(bundled.search.directory, 'lib/secret-input.ts');
   const originalSecretInput = await loader.import<Record<string, any>>(secretInputPath);
   const secretInput = {
     ...originalSecretInput,
@@ -41,7 +42,7 @@ export async function loadBundledWebSearch() {
   // user extensions keep their own imports and credential implementations.
   const jiti = searchLoader({ './secret-input.ts': secretInput });
   const factory = await jiti.import<ExtensionFactory>(
-    fileURLToPath(new URL('../node_modules/pi-better-web-search/extensions/index.ts', import.meta.url)), { default: true });
+    bundled.search.path, { default: true });
   // Allow /pi-better-web-search login|logout|status inside Pi^n's trusted
   // local RPC UI by bridging the TUI-only guard to the masked UI input prompt.
   return (pi: any) => {

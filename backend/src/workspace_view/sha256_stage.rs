@@ -1,4 +1,5 @@
-//! Bounded raw-blob import for SHA-256 repositories (unsupported by libgit2).
+//! Bounded raw-blob import for graph databases libgit2 cannot open:
+//! SHA-256 repositories and long Windows private slots.
 use super::{Entry, SourceError};
 use crate::workspace;
 use std::{
@@ -11,13 +12,15 @@ use std::{
 const SMALL_BLOB_LIMIT: u64 = 1024 * 1024;
 const BATCH_BYTES: usize = 8 * 1024 * 1024;
 const BATCH_ENTRIES: usize = 128;
-const CHANGED: &str = "Project changed while capturing SHA-256 bytes";
+const CHANGED: &str = "Project changed while capturing Git blob bytes";
 
 struct Pending {
     name: String,
     mode: &'static str,
     // Links retain their already inspected target bytes, just as before.
     file_check: Option<(PathBuf, String)>,
+    // In a SHA-1 slot the importer must produce the exact scanned identity.
+    expected: Option<String>,
 }
 
 #[derive(Default)]
@@ -58,13 +61,17 @@ impl Batch {
         let text = std::str::from_utf8(&output).map_err(|e| e.to_string())?;
         let ids: Vec<_> = text.lines().collect();
         if ids.len() != self.pending.len()
-            || ids.iter().any(|id| {
-                id.len() != 64
+            || self.pending.iter().zip(&ids).any(|(item, id)| {
+                item.expected.as_deref().map_or(id.len() != 64, |expected| *id != expected)
                     || !id.bytes().all(|b| b.is_ascii_hexdigit())
                     || id.bytes().all(|b| b == b'0')
             })
         {
-            return Err("Invalid SHA-256 blob import response".into());
+            return Err(if self.pending[0].expected.is_some() {
+                "Invalid SHA-1 blob import response"
+            } else {
+                "Invalid SHA-256 blob import response"
+            }.into());
         }
         for (item, oid) in self.pending.iter().zip(ids) {
             // Keep the original post-write content reread. The exact bytes
@@ -147,10 +154,11 @@ fn read_small(display_name: &str, file: &Path, blob: &str) -> Result<Option<Vec<
     Ok(Some(bytes))
 }
 
-pub(super) fn stage(
+pub(super) fn stage_cli(
     path: &Path,
     metadata: &Path,
     entries: BTreeMap<String, Entry>,
+    sha1: bool,
 ) -> Result<(), SourceError> {
     let args = [
         "--git-dir",
@@ -161,15 +169,31 @@ pub(super) fn stage(
         "--quiet",
         "--done",
     ];
-    stage_with(path, metadata, entries, |input| {
+    stage_using(path, metadata, entries, sha1, |input| {
         workspace::git_bytes(path, &args, None, Some(input))
     })
 }
 
+#[cfg(test)]
+fn stage(path: &Path, metadata: &Path, entries: BTreeMap<String, Entry>) -> Result<(), SourceError> {
+    stage_cli(path, metadata, entries, false)
+}
+
+#[cfg(test)]
 fn stage_with(
     path: &Path,
     metadata: &Path,
     entries: BTreeMap<String, Entry>,
+    import: impl FnMut(&[u8]) -> Result<Vec<u8>, String>,
+) -> Result<(), SourceError> {
+    stage_using(path, metadata, entries, false, import)
+}
+
+fn stage_using(
+    path: &Path,
+    metadata: &Path,
+    entries: BTreeMap<String, Entry>,
+    sha1: bool,
     mut import: impl FnMut(&[u8]) -> Result<Vec<u8>, String>,
 ) -> Result<(), SourceError> {
     let prefix = [
@@ -223,6 +247,9 @@ fn stage_with(
                     let mut args = prefix.to_vec();
                     args.extend(["hash-object", "-w", "--no-filters", "--", file_text]);
                     let oid = workspace::git(path, &args)?;
+                    if sha1 && oid != blob {
+                        return Err(SourceError::Changed(format!("Project changed while capturing {name}")));
+                    }
                     verify_file(&name, &file, &blob)?;
                     crate::workspace_git_index::append_index_info(&mut index, mode, &oid, &name);
                     continue;
@@ -231,12 +258,17 @@ fn stage_with(
                     Pending {
                         name,
                         mode,
+                        expected: sha1.then(|| blob.clone()),
                         file_check: Some((file, blob)),
                     },
                     bytes,
                 )
             }
             Entry::Link { target, .. } => {
+                let expected = sha1.then(|| {
+                    git2::Oid::hash_object(git2::ObjectType::Blob, target.value.as_bytes())
+                        .map(|id| id.to_string()).map_err(|e| e.to_string())
+                }).transpose()?;
                 if !batchable || target.value.len() as u64 > SMALL_BLOB_LIMIT {
                     batch.flush(&mut index, &mut import)?;
                     let mut args = prefix.to_vec();
@@ -244,6 +276,9 @@ fn stage_with(
                     let oid =
                         workspace::git_bytes(path, &args, None, Some(target.value.as_bytes()))?;
                     let oid = String::from_utf8(oid).map_err(|e| e.to_string())?;
+                    if expected.as_deref().is_some_and(|id| id != oid.trim()) {
+                        return Err("Wrong private link blob identity".into());
+                    }
                     crate::workspace_git_index::append_index_info(
                         &mut index,
                         "120000",
@@ -256,6 +291,7 @@ fn stage_with(
                     Pending {
                         name,
                         mode: "120000",
+                        expected,
                         file_check: None,
                     },
                     target.value.into_bytes(),

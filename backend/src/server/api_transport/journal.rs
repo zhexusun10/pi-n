@@ -5,8 +5,8 @@ use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-// Only the type and observed cursor of an external action survive a lost
-// response. The action's body cannot be reconstructed or resubmitted here.
+// Only identity, action type and observed cursor survive a lost response.
+// The action's body cannot be reconstructed or resubmitted here.
 #[derive(Serialize, Deserialize)]
 pub(in crate::server) enum ExternalEffect {
     DeliverInput,
@@ -27,6 +27,8 @@ enum Evidence {
         run: Uuid,
         effect: ExternalEffect,
         cursor: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        planning: Option<Uuid>,
     },
     Admitted {
         run: Uuid,
@@ -121,25 +123,22 @@ impl Evidence {
     }
 }
 
-pub(super) fn intent(
-    root: &Path,
-    token: &str,
-    run: &str,
-    effect: ExternalEffect,
-    cursor: i64,
-) -> Result<(), ApiError> {
-    let run = Uuid::parse_str(run).map_err(|_| ApiError::invalid("Invalid command Run"))?;
-    if !(Evidence::Intent {
-        run,
-        effect,
-        cursor,
-    })
-    .save(root, token, now_ms(), None)
-    .map_err(ApiError::internal)?
-    {
-        return Err(ApiError::run_not_found());
+impl ExternalEffect {
+    pub(in crate::server) fn record_intent(
+        self,
+        root: &Path,
+        token: &str,
+        run: &str,
+        cursor: i64,
+        planning: Option<Uuid>,
+    ) -> Result<(), ApiError> {
+        let run = Uuid::parse_str(run).map_err(|_| ApiError::invalid("Invalid command Run"))?;
+        let evidence = Evidence::Intent { run, effect: self, cursor, planning };
+        if !evidence.save(root, token, now_ms(), None).map_err(ApiError::internal)? {
+            return Err(ApiError::run_not_found());
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 pub(super) fn snapshot(
@@ -164,6 +163,7 @@ pub(super) fn snapshot(
             token: token.to_owned(),
             run: run.to_owned(),
             payload,
+            committed: Default::default(),
             retention_ms: RETENTION_MS,
             capacity: MAX_RECEIPTS,
         },
@@ -245,7 +245,7 @@ mod tests {
         let (status, mut error) =
             error_response(ApiError::conflict("secret diagnostic"), "secret request");
         error["summary"] = json!({"runId": run, "planningId": planning, "prompt": "secret"});
-        Evidence::finished(compact_outcome(status, &error))
+        Evidence::finished(compact_outcome(None, status, &error))
             .save(root, &token, now + 10, None)
             .unwrap();
         assert!(!store

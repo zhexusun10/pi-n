@@ -1,5 +1,4 @@
 import type { PlannerCut, PlannerPrefix, Snapshot } from "../types";
-import { stripLeadingAttachmentPrefix } from "../utils/attachmentPath";
 
 export type PlannerEvent = {
   type?: string;
@@ -35,7 +34,7 @@ function plannerAttemptId(event: PlannerEvent) {
 type Attempt = {
   id: string; index: number; sequence?: number; timestamp?: number; createdAt?: number;
   goal?: string; review?: boolean; opening?: boolean; continuation?: boolean; committed?: boolean; hasLog?: boolean;
-  replacementIndex?: number; legacyEnd?: number;
+  replacementIndex?: number;
 };
 
 export function reviewPlanningIds(events: readonly PlannerEvent[], branch = plannerBranch(events)) {
@@ -111,26 +110,14 @@ export function plannerHistoryIds(options: {
  * out of the replayed conversation.
  */
 export interface PlannerEdit {
-  old_instruction?: string;
+  cut: PlannerCut;
   nextPlanningId?: string;
-  cut?: PlannerCut;
-  /** Only pre-cursor edits left unresolved by the server need a row search. */
-  unresolved?: boolean;
-  /** True when the edit replaced the conversation's opening goal. */
-  firstTurn?: boolean;
-  /** Planning IDs known from durable event goals to be abandoned by this edit. */
-  abandonedPlanningIds?: string[];
-  /** Pi timestamp of the abandoned user turn; replayed rows carry it too. */
-  fromMessageTimestamp?: number;
-  /** Position among equal-text user turns of the whole session tree. */
-  fromOccurrence?: number;
 }
 
 export interface PlannerBranch {
   readonly projected?: boolean;
   readonly edits: readonly PlannerEdit[];
   readonly attempts: ReadonlyMap<string, Readonly<Attempt>>;
-  readonly unresolvedAt?: number;
   readonly removedPlanningIds: ReadonlySet<string>;
   readonly removedInputSequences: ReadonlySet<number>;
   /** Zero can also be a certified boundary. Keep unavailable distinct. */
@@ -142,11 +129,7 @@ export function plannerInputActive(branch: PlannerBranch, event: PlannerEvent) {
   if (event.sequence !== undefined && branch.removedInputSequences.has(event.sequence)) return false;
   // Exact sequence decisions include late submissions reusing retired labels.
   if (branch.projected && event.sequence !== undefined) return true;
-  if (!event.planning_id || !branch.removedPlanningIds.has(event.planning_id)) return true;
-  // A legacy opening edit retired prior submissions, not every future use
-  // of that label. The old log itself remains unavailable.
-  const end = branch.attempts.get(event.planning_id)?.legacyEnd;
-  return event.type === "planner_steer_submitted" && end !== undefined && event.sequence !== undefined && event.sequence > end;
+  return !event.planning_id || !branch.removedPlanningIds.has(event.planning_id);
 }
 
 /** Only an uncut log (or the original trace) has no upper bound. A cut
@@ -156,16 +139,8 @@ export function plannerLogEnd(branch: PlannerBranch | undefined, id: string): nu
   return branch?.prefixes.get(id)?.end_offset;
 }
 
-/** A pre-cut inline edit needs raw log rows to resolve. Notifications
- * cannot open those logs as complete answers while replay is unresolved. */
 export function completePlannerAnswer(branch: PlannerBranch, id: string) {
-  return plannerLogEnd(branch, id) === undefined &&
-    (branch.unresolvedAt === undefined || (branch.attempts.get(id)?.index ?? -1) > branch.unresolvedAt);
-}
-
-/** Only Runs predating recorded cuts need row-level reconstruction. */
-export function plannerReplayEdits(branch?: PlannerBranch): PlannerEdit[] {
-  return branch?.edits.filter(edit => edit.unresolved ?? (!edit.cut && !edit.abandonedPlanningIds && !edit.firstTurn)) ?? [];
+  return plannerLogEnd(branch, id) === undefined;
 }
 
 function emptyBranch(edits: readonly PlannerEdit[], facts?: Snapshot["plannerHistory"]) {
@@ -174,19 +149,16 @@ function emptyBranch(edits: readonly PlannerEdit[], facts?: Snapshot["plannerHis
     removedInputSequences: new Set(facts?.removedInputSequences),
     prefixes: new Map<string, PlannerPrefix & { end_offset: number; unavailable: boolean }>(),
     replacements: new Map<string, { instruction: string; sequence?: number }>(),
-    attempts: new Map<string, Attempt>(), unresolvedAt: undefined as number | undefined,
+    attempts: new Map<string, Attempt>(),
   };
 }
 
 type Branch = ReturnType<typeof emptyBranch>;
 
-/** Only older sidecars and standalone event arrays need local cut resolution.
- * A later cut can shorten a prefix but cannot reopen discarded bytes. */
+/** Standalone event arrays carry explicit cuts. A later cut cannot reopen discarded bytes. */
 function applyCut(branch: Branch, cut: PlannerCut) {
   for (const id of cut.removed_planning_ids) {
     branch.removedPlanningIds.add(id);
-    const attempt = branch.attempts.get(id);
-    if (attempt) delete attempt.legacyEnd;
     branch.prefixes.delete(id);
     const sequence = branch.replacements.get(id)?.sequence;
     if (sequence !== undefined) branch.removedInputSequences.add(sequence);
@@ -205,63 +177,17 @@ function applyCut(branch: Branch, cut: PlannerCut) {
 
 export function plannerBranchFromEdits(edits: readonly PlannerEdit[]): PlannerBranch {
   const branch = emptyBranch(edits);
-  for (const { cut } of edits) if (cut) applyCut(branch, cut);
+  for (const { cut } of edits) applyCut(branch, cut);
   return branch;
 }
 
-// Pre-cut events can identify a unique follow-up, never an inline receipt
-// by text. Leave ambiguous edits to the loaded Pi rows and their timestamps.
-function legacyEdit(events: readonly PlannerEvent[], index: number, edit: PlannerEdit, branch: Branch) {
-  let start = 0;
-  if (!edit.firstTurn) {
-    if (edit.old_instruction === undefined) return;
-    const target = stripLeadingAttachmentPrefix(edit.old_instruction);
-    const owners = new Map<number, Attempt>();
-    for (const attempt of branch.attempts.values()) owners.set(attempt.replacementIndex ?? attempt.index, attempt);
-    let match: number | undefined;
-    for (let i = 0; i < index; i++) {
-      const event = events[i];
-      const attempt = owners.get(i);
-      if (attempt && (attempt.opening || attempt.review || attempt.continuation || branch.removedPlanningIds.has(attempt.id))) continue;
-      const replacement = event.type === "planner_conversation_edited";
-      if (replacement && (event.first_turn || !plannerInputActive(branch, event))) continue;
-      const goal = replacement ? event.instruction : attempt?.goal;
-      if (goal === undefined || (goal !== edit.old_instruction && (!target || stripLeadingAttachmentPrefix(goal) !== target))) continue;
-      const startTime = attempt?.createdAt ?? (replacement ? event.timestamp : undefined);
-      if (startTime !== undefined && edit.fromMessageTimestamp !== undefined && startTime > edit.fromMessageTimestamp) continue;
-      if (match !== undefined) return;
-      match = i;
-    }
-    if (match === undefined) return;
-    start = match;
-  }
-  const ids: string[] = [];
-  for (const attempt of branch.attempts.values()) {
-    if (attempt.index < start || branch.removedPlanningIds.has(attempt.id)) continue;
-    ids.push(attempt.id);
-  }
-  const removed: number[] = [];
-  for (let i = start; i < index; i++) {
-    const { sequence, type, planning_id } = events[i];
-    if (sequence === undefined) continue;
-    if (type === "planner_conversation_edited" || (edit.firstTurn && type === "conversation_branched") ||
-        (type === "planner_steer_submitted" &&
-        (edit.firstTurn || (planning_id && (branch.attempts.get(planning_id)?.index ?? -1) >= start)))) removed.push(sequence);
-  }
-  applyCut(branch, { removed_planning_ids: ids, removed_input_sequences: removed });
-  if (edit.firstTurn) {
-    for (const id of ids) branch.attempts.get(id)!.legacyEnd = events[index].sequence;
-  } else edit.abandonedPlanningIds = ids;
-}
-
-/** Bind replacements at first sight of an attempt, in event order. A late
- * summary must not claim a pending edit. Metrics and trace keep all attempts. */
+/** Only a reserved attempt can claim the edited input. A different attempt
+ * may appear first, for example when recovery appends a late summary. */
 export function plannerBranch(source: readonly PlannerEvent[] | Pick<Snapshot, "events" | "plannerHistory">): PlannerBranch {
   const events = "events" in source ? source.events : source;
   const facts = "events" in source ? source.plannerHistory : undefined;
   const edits: PlannerEdit[] = [];
   const branch = emptyBranch(edits, facts);
-  const unresolved = new Set(facts?.unresolvedEdits);
   const replacements = new Map(facts?.replacements.map(row => [row.sequence, row.planningId]));
   const bound = new Map<string, number>();
   for (const prefix of facts?.prefixes ?? []) {
@@ -269,35 +195,27 @@ export function plannerBranch(source: readonly PlannerEvent[] | Pick<Snapshot, "
       ...prefix, end_offset: prefix.end_offset ?? 0, unavailable: prefix.end_offset === undefined,
     });
   }
-  let pending: number | undefined;
+  let pending: { index: number; id: string } | undefined;
   let opening: number | undefined;
   for (const [index, event] of events.entries()) {
     if (event.type === "planner_conversation_edited") {
-      const edit: PlannerEdit = { old_instruction: event.old_instruction };
-      if (event.first_turn) {
-        edit.firstTurn = true;
-        opening = index;
+      if (!event.planner_cut?.replacement?.planning_id || !event.planner_cut.replacement.request_id) {
+        throw new Error("Unsupported Planner edit: missing branch cut or replacement");
       }
-      if (event.from_message_timestamp !== undefined) edit.fromMessageTimestamp = event.from_message_timestamp;
-      if (event.from_occurrence !== undefined) edit.fromOccurrence = event.from_occurrence;
+      const edit: PlannerEdit = { cut: event.planner_cut };
+      if (event.first_turn) opening = index;
       if (facts) {
-        edit.cut = event.planner_cut;
-        edit.unresolved = event.sequence !== undefined && unresolved.has(event.sequence);
-        if (edit.unresolved) branch.unresolvedAt = index;
         const id = event.sequence === undefined ? undefined : replacements.get(event.sequence);
         if (id) {
+          if (id !== edit.cut.replacement.planning_id) throw new Error("Inconsistent Planner replacement");
           edit.nextPlanningId = id;
           bound.set(id, index);
         }
-      } else if (event.planner_cut) {
-        edit.cut = event.planner_cut;
-        applyCut(branch, event.planner_cut);
       } else {
-        legacyEdit(events, index, edit, branch);
-        if (!edit.firstTurn && !edit.abandonedPlanningIds) branch.unresolvedAt = index;
+        applyCut(branch, event.planner_cut);
       }
       edits.push(edit);
-      if (!facts) pending = index;
+      if (!facts) pending = { index, id: edit.cut.replacement.planning_id };
       continue;
     }
     // A new message after a failed initial attempt also starts with
@@ -311,7 +229,9 @@ export function plannerBranch(source: readonly PlannerEvent[] | Pick<Snapshot, "
     if (!attempt) {
       attempt = { id, index, sequence: event.sequence, timestamp: event.timestamp };
       branch.attempts.set(id, attempt);
-      const replacement = facts ? bound.get(id) : !review && !branch.removedPlanningIds.has(id) ? pending : undefined;
+      const replacement = facts ? bound.get(id) :
+        pending?.id === id && !review && !branch.removedPlanningIds.has(id) &&
+        plannerInputActive(branch, events[pending.index]) ? pending.index : undefined;
       if (replacement !== undefined) {
         if (!facts) edits.at(-1)!.nextPlanningId = id;
         const { instruction, sequence } = events[replacement];
@@ -321,7 +241,7 @@ export function plannerBranch(source: readonly PlannerEvent[] | Pick<Snapshot, "
           branch.replacements.set(id, { instruction, sequence });
         }
       }
-      if (!branch.removedPlanningIds.has(id)) pending = undefined;
+      if (pending?.id === id) pending = undefined;
     }
     if (review) attempt.review = true;
     if ((attempt.replacementIndex ?? index) === opening) attempt.opening = true;
@@ -336,14 +256,6 @@ export function plannerBranch(source: readonly PlannerEvent[] | Pick<Snapshot, "
   }
   for (const [id, { sequence }] of branch.replacements) {
     if (!plannerInputActive(branch, { planning_id: id, sequence })) branch.replacements.delete(id);
-  }
-  // If another cut retired a legacy replacement, its successor is still
-  // outside the window where a legacy text match can prune history.
-  let resume: string | undefined;
-  for (let i = edits.length - 1; i >= 0; i--) {
-    const edit = edits[i];
-    if (edit.nextPlanningId && !branch.removedPlanningIds.has(edit.nextPlanningId)) resume = edit.nextPlanningId;
-    if (!edit.cut) edit.nextPlanningId = resume;
   }
   return branch;
 }

@@ -1,3 +1,5 @@
+import { completed, homeFixture, planningActivity, runFixture, settledFixture, workerActivity } from "./fixtures/run-snapshot.ts";
+import { fixturePoll, fixtureSnapshot, routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fixtureSummaries, fixtureFileChanges, fixtureExecutionPage } from "./fixtures/current-api.mjs";
@@ -10,15 +12,15 @@ test("node follow-ups keep records expanded and completed nodes continue instead
   const execution = attempt => ({ id: `record-${attempt}`, node: "task", status: "completed", revision: attempt, attempt,
     sessionId: "same-session", worktree: "/a", before: "", after: "", startedAt: attempt * 1000, completedAt: attempt * 1000 + 1,
     output: JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: `Agent response ${attempt}` }] } }) + "\n" });
-  let current = { runId: "record-run", config, planType: "graph", approved: true, paused: false, phase: "completed",
+  let current = { ...runFixture("record-run", 1), config, planType: "graph", approved: true, paused: false, phase: "completed",
     originalGoal: "Continue the node", graph: { nodes: [{ id: "task", task: "Original task" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, instruction: "", error: null } },
     executions: [execution(1)], plan: null, events: [], base: "", feedbackCounts: {} };
-  const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [] };
+  const empty = homeFixture();
   const gates = [deferred(), deferred()], controls = [], errors = [];
   const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     let result;
     switch (command) {
@@ -27,7 +29,7 @@ test("node follow-ups keep records expanded and completed nodes continue instead
       case "get_execution_output": result = fixtureExecutionPage(body, [current]); break;
       case "extension_command": result = { instance: "standalone", commands: [] }; break;
       case "load_run": case "history": case "snapshot": result = current; break;
-      case "snapshot_if_changed": result = { version: "fixed", snapshot: null }; break;
+      case "snapshot_if_changed": result = fixturePoll(body, current); break;
       case "repository_status": result = { repository: body.repository, valid: true, error: null }; break;
       case "list_plannings": result = []; break;
       case "list_files": result = { files: [] }; break;
@@ -42,7 +44,7 @@ test("node follow-ups keep records expanded and completed nodes continue instead
         assert.equal(body.runId, current.runId);
         await gates[index].promise;
         const next = execution(index + 2), sequence = current.events.length + 1;
-        current = { ...current, nodes: { task: { ...current.nodes.task, revision: next.revision, instruction: body.instruction } },
+        current = { ...current, ...runFixture(current.runId, sequence + 1), nodes: { task: { ...current.nodes.task, revision: next.revision, instruction: body.instruction } },
           executions: [...current.executions, next], events: [...current.events,
             { type: "invalidated", sequence, timestamp: next.startedAt, target: "task", nodes: ["task"], human: true, request_id: body.requestId, instruction: body.instruction },
             { type: "started", sequence: sequence + 1, timestamp: next.startedAt, execution: next, message_sequences: [sequence] }] };
@@ -128,18 +130,20 @@ for (const [planType, publicationPhase] of [["graph", null], ["serial", null], [
     const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 1, maxFeedback: 0, autoApprove: false };
     const output = text => JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } }) + "\n";
     const first = { id: "queue-first", node: "task", status: publicationPhase ? "paused" : "completed", revision: 1, attempt: 1, sessionId: "same-session", worktree: publicationPhase ? "/private/task" : "/a", before: "", after: "", startedAt: 1, completedAt: 2, output: output("Initial queue result") };
-    let current = { runId: "queue-run", config, planType, approved: true, paused: false, phase: publicationPhase ?? "completed",
+    const publishing = { active: true, live: true, activity: ["publishing"] };
+    const executing = publicationPhase ? { ...workerActivity, activity: [...workerActivity.activity, "publishing"] } : workerActivity;
+    let current = { ...runFixture("queue-run", 1, publicationPhase ? publishing : {}), config, planType, approved: true, paused: false, phase: publicationPhase ?? "completed",
       ...(publicationPhase ? { publication: { repository: "/a", heads: ["other-node-head"], status: publicationPhase, startedAt: 3 } } : {}),
       originalGoal: "Queue goal", graph: { nodes: [{ id: "task", task: "Queue task" }], edges: [] },
       nodes: { task: { status: first.status, revision: 1, head: "", instruction: "", error: null, pendingMessages: [] } },
       executions: [first], plan: null,
       events: [{ type: "started", sequence: 1, timestamp: 1, execution: first, message_sequences: [] }],
       base: "", feedbackCounts: {} };
-    const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [] };
+    const empty = homeFixture();
     const actions = [], errors = [];
     const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
     await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
       let result;
       switch (command) {
@@ -160,12 +164,12 @@ for (const [planType, publicationPhase] of [["graph", null], ["serial", null], [
           const sequence = current.events.length + 1;
           if (body.action === "intervene") {
             const event = { type: "invalidated", sequence, timestamp: sequence + 2, target: "task", nodes: ["task"], human: true, request_id: body.requestId, instruction: body.instruction };
-            current = { ...current, phase: publicationPhase ?? "running", events: [...current.events, event],
+            current = { ...current, ...runFixture(current.runId, sequence, publicationPhase ? publishing : { active: true, live: true }), phase: publicationPhase ?? "running", events: [...current.events, event],
               nodes: { task: { ...current.nodes.task, status: "dirty", pendingMessages: [...current.nodes.task.pendingMessages, { sequence, instruction: body.instruction }] } } };
           } else {
             assert.equal(body.action, "steer");
             assert.equal(body.executionId, "queue-batch");
-            current = { ...current, events: [...current.events, { type: "steered", sequence, timestamp: sequence + 2,
+            current = { ...current, ...runFixture(current.runId, sequence + 1, executing), events: [...current.events, { type: "steered", sequence, timestamp: sequence + 2,
               node: "task", execution_id: body.executionId, request_id: body.requestId, instruction: body.instruction },
               { type: "node_steer_status", sequence: sequence + 1, timestamp: sequence + 3,
                 execution_id: body.executionId, request_id: body.requestId, status: "queued" }] };
@@ -206,7 +210,7 @@ for (const [planType, publicationPhase] of [["graph", null], ["serial", null], [
       assert.equal(current.nodes.task.pendingMessages.length, 2);
       assert.equal(await page.getByText("Repeated queued instruction", { exact: true }).count(), 2);
       const batch = { ...first, id: "queue-batch", attempt: 2, revision: 2, status: "running", startedAt: 10, completedAt: null, output: output("Combined batch response") };
-      current = { ...current, executions: [...current.executions, batch],
+      current = { ...current, ...runFixture(current.runId, 4, executing), executions: [...current.executions, batch],
         nodes: { task: { ...current.nodes.task, status: "running", pendingMessages: [] } },
         events: [...current.events, { type: "started", sequence: 4, timestamp: 10, execution: batch, message_sequences: [2, 3] }] };
       await page.getByText("Combined batch response", { exact: true }).waitFor();
@@ -254,23 +258,24 @@ for (const planType of ["graph", "serial"]) {
     const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 1, maxFeedback: 0, autoApprove: false };
     const attachment = '@"/data/attachment-inputs/00000000-0000-4000-8000-000000000001/notes file.txt"';
     const instruction = `Consumed ${attachment} steer`;
+    const earlierId = "633a2dd2-26d9-41e3-9082-8aa63452de21";
     const output = (role, text, piNRequestId) => JSON.stringify({ type: piNRequestId ? "message_start" : "message_end",
       piNRequestId, message: { role, content: [{ type: "text", text }] } }) + "\n";
     const live = { id: "steer-live", node: "task", status: "running", revision: 1, attempt: 1, sessionId: "s", worktree: "/a", before: "", after: null, startedAt: 1, completedAt: null,
-      output: output("assistant", "Original agent response") + output("user", instruction) + output("assistant", "Earlier steer reply") +
+      output: output("assistant", "Original agent response") + output("user", instruction, earlierId) + output("assistant", "Earlier steer reply") +
         JSON.stringify({ type: "tool_execution_start", toolCallId: "retained-tool", toolName: "bash", args: { command: "echo retained" } }) + "\n" +
         JSON.stringify({ type: "tool_execution_end", toolCallId: "retained-tool", toolName: "bash", result: { content: [{ type: "text", text: "Retained tool output" }] } }) + "\n" };
-    let current = { runId: "edit-steer-run", config, planType, approved: true, paused: false, phase: "running",
+    let current = { ...runFixture("edit-steer-run", 2, workerActivity), config, planType, approved: true, paused: false, phase: "running",
       originalGoal: "Original goal", graph: { nodes: [{ id: "task", task: "Original task" }], edges: [] },
       nodes: { task: { status: "running", revision: 1, head: "", instruction: "", error: null, pendingMessages: [] } },
       executions: [live], plan: null, events: [{ type: "started", sequence: 1, timestamp: 1, execution: live, message_sequences: [] },
-        { type: "steered", sequence: 2, timestamp: 2, node: "task", execution_id: live.id, instruction }],
+        { type: "steered", sequence: 2, timestamp: 2, node: "task", execution_id: live.id, request_id: earlierId, instruction }],
       base: "", feedbackCounts: {} };
-    const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [] };
+    const empty = homeFixture();
     const gate = deferred(), editGate = deferred(), controls = [], edits = [], errors = [];
     const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
     await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
       let result;
       switch (command) {
@@ -299,7 +304,7 @@ for (const planType of ["graph", "serial"]) {
           controls.push(body);
           assert.equal(body.action, "steer");
           await gate.promise;
-          current = { ...current, events: [...current.events, { type: "steered", sequence: 3, timestamp: 3,
+          current = { ...current, ...runFixture(current.runId, 4, workerActivity), events: [...current.events, { type: "steered", sequence: 3, timestamp: 3,
             node: "task", execution_id: live.id, request_id: body.requestId, instruction: body.instruction },
             { type: "node_steer_status", sequence: 4, timestamp: 4, execution_id: live.id, request_id: body.requestId, status: "queued" }] };
           result = current; break;
@@ -312,10 +317,10 @@ for (const planType of ["graph", "serial"]) {
           const sequence = current.events.length + 1;
           const replacement = { ...live, id: `steer-edited-${edits.length}`, attempt: edits.length, startedAt: sequence + 1,
             output: output("assistant", edits.length === 2 ? "Edited steer response" : "Edited earlier response") };
-          current = { ...current, supersededExecutionIds: current.executions.map(item => item.id),
+          current = { ...current, ...runFixture(current.runId, sequence + 1, workerActivity), supersededExecutionIds: current.executions.map(item => item.id),
             executions: [...current.executions.map(item => ({ ...item, status: "paused", completedAt: sequence, outputBytes: Buffer.byteLength(item.output) })), replacement],
             events: [...current.events,
-              { type: "conversation_edited", sequence, timestamp: sequence, target: "task", nodes: ["task"], instruction: body.instruction,
+              { type: "conversation_edited", retained_steer_sequences: edits.length === 2 ? [2] : [], sequence, timestamp: sequence, target: "task", nodes: ["task"], instruction: body.instruction,
                 old_instruction: body.oldText, from_execution_id: live.id, from_event_sequence: 1, from_output_offset: body.userTurnOffset, first_turn: false },
               { type: "started", sequence: sequence + 1, timestamp: sequence + 1, execution: replacement, message_sequences: [] }] };
           result = current; break;
@@ -346,7 +351,7 @@ for (const planType of ["graph", "serial"]) {
       gate.resolve();
       await page.waitForFunction(() => !document.querySelector(".pane-bottom-chat textarea")?.disabled);
       const { requestId } = controls[0];
-      current = { ...current, executions: [{ ...live, output: live.output + output("user", instruction, requestId) + output("assistant", "Steer reply") }],
+      current = { ...current, ...runFixture(current.runId, 5, workerActivity), executions: [{ ...live, output: live.output + output("user", instruction, requestId) + output("assistant", "Steer reply") }],
         events: [...current.events, { type: "node_steer_status", sequence: 5, timestamp: 5, execution_id: live.id, request_id: requestId, status: "consumed" }] };
       const rows = page.locator('[data-execution-id="steer-live"] .chat-message-row.user', { hasText: "Consumed steer" });
       const inline = rows.last();
@@ -414,22 +419,26 @@ for (const planType of ["graph", "serial"]) {
 
 // Hold each write until the test supplies the server's receipt. In particular
 // a successful Stop, terminal drain and delivery evidence are independent.
-async function stopFixture(t, { direct = false, nodes = ["task"], merger, behavior } = {}) {
+async function stopFixture(t, { direct = false, nodes = ["task"], merger, behavior, canPause = false } = {}) {
   const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 3, maxFeedback: 0, autoApprove: false };
   const attempt = (node, id) => ({ id, node, status: "running", revision: 1, attempt: 1, sessionId: id,
     worktree: "/a", before: "", after: null, startedAt: 1, completedAt: null, output: "" });
-  const current = { runId: "pause-steer-run", config, planType: direct ? "serial" : "graph", approved: true, paused: false, phase: "running",
+  const current = { ...runFixture("pause-steer-run", 1, {
+    ...workerActivity, allow: canPause ? ["pause"] : [],
+    activity: merger ? [...workerActivity.activity, "mergerRunning"] : workerActivity.activity,
+  }), config, planType: direct ? "serial" : "graph", approved: true, paused: false, phase: "running",
     originalGoal: "Pause steer goal", graph: { nodes: nodes.map(id => ({ id, task: "Task " + id })), edges: [] },
     nodes: Object.fromEntries(nodes.map(id => [id, { status: "running", revision: 1, head: "", instruction: "", error: null, pendingMessages: [] }])),
     executions: nodes.map(node => attempt(node, "exec-" + node)), mergers: merger ? [attempt(merger, "merge-exec")] : [],
     plan: null, events: [], base: "", feedbackCounts: {} };
-  const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] },
-    nodes: {}, executions: [], mergers: [], events: [] };
-  const other = { ...empty, runId: "other", config, planType: "graph", phase: "completed", originalGoal: "Another Run" };
+  const empty = homeFixture();
+
+  const other = { ...empty, ...settledFixture("other", 1), config, planType: "graph", phase: "completed", originalGoal: "Another Run" };
   const event = (type, fields) => {
     const sequence = current.events.length + 1;
     const entry = { type, sequence, timestamp: sequence, ...fields };
     current.events.push(entry);
+    current.eventCursor = current.capabilities.version = sequence;
     return entry;
   };
   for (const execution of current.executions) event("started", { execution: { ...execution }, message_sequences: [] });
@@ -443,14 +452,21 @@ async function stopFixture(t, { direct = false, nodes = ["task"], merger, behavi
   const stopped = (...workers) => {
     if (workers.length === current.executions.length && !merger) Object.assign(current, { paused: true, phase: "paused" });
     event("execution_stop_requested", { execution_ids: workers.map(item => item.id) });
+    if (canPause) Object.assign(current, runFixture(current.runId, current.eventCursor, workerActivity));
     return current;
   };
   const withdraw = (execution, ...messages) => {
-    Object.assign(execution, { status: "failed", completedAt: 12 });
+    Object.assign(execution, { status: "failed", failureKind: "user_paused", completedAt: 12 });
     if (!merger) current.nodes[execution.node].status = "paused";
     event(merger ? "merger_failed" : "failed", { execution_id: execution.id, node: execution.node, error: "Execution paused by user" });
     for (const message of messages) receipt(message, "withdrawn");
     event("steers_withdrawn", { execution_id: execution.id, message_sequences: messages.map(m => m.sequence) });
+    if (merger) {
+      // The task workers remain live after only the Merger exits.
+      Object.assign(current, runFixture(current.runId, current.eventCursor, workerActivity));
+    } else if (current.executions.every(worker => worker.status !== "running")) {
+      Object.assign(current, runFixture(current.runId, current.eventCursor));
+    }
     return { pending: false, executionId: execution.id, snapshot: current,
       messages: messages.map(({ instruction, images }) => ({ text: instruction, images })) };
   };
@@ -459,7 +475,7 @@ async function stopFixture(t, { direct = false, nodes = ["task"], merger, behavi
   t.after(() => context.close());
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
   if (behavior) await context.addInitScript(value => localStorage.setItem("pi_n_streaming_behavior_v1", value), behavior);
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     let result;
     switch (command) {
@@ -467,7 +483,7 @@ async function stopFixture(t, { direct = false, nodes = ["task"], merger, behavi
       case "get_file_changes": result = fixtureFileChanges(body); break;
       case "extension_command": result = { instance: "standalone", commands: [] }; break;
       case "load_run": case "history": case "snapshot": result = body.runId === other.runId ? other : current; break;
-      case "snapshot_if_changed": result = { version: "fixed", snapshot: null }; break;
+      case "snapshot_if_changed": result = fixturePoll(body, body.runId === other.runId ? other : current); break;
       case "repository_status": result = { repository: body.repository, valid: true, error: null }; break;
       case "list_plannings": result = []; break;
       case "list_files": result = { files: [] }; break;
@@ -528,23 +544,34 @@ async function holdConversion(page) {
 
 function watchAttempts(page, current) {
   return page.route("**/api/snapshot_if_changed", route =>
-    route.fulfill({ json: { result: { version: String(current.events.length), snapshot: current } } }));
+    route.fulfill({ json: { result: { version: String(current.events.length), activity: [], snapshot: fixtureSnapshot(current) } } }));
 }
 
-test("an image edit cannot resume a later pause observed during conversion", { timeout: 35_000 }, async t => {
+for (const initiallyPaused of [false, true])
+test(`an image edit cannot resume a later pause observed during conversion (initially paused: ${initiallyPaused})`, { timeout: 35_000 }, async t => {
   const { current, page, open, event, controls, errors } = await stopFixture(t, { direct: true });
   const [first] = current.executions;
   Object.assign(first, { status: "completed", completedAt: 2, after: "" });
   current.nodes.task.status = "completed";
   current.phase = "completed";
   event("finished", { execution_id: first.id, head: "" });
-  const seen = event("settled").sequence;
+  const settled = event("settled").sequence;
+  if (initiallyPaused) {
+    current.paused = true;
+    current.phase = "paused";
+    event("paused", { paused: true });
+  }
+  const seen = current.eventCursor;
+  Object.assign(current, runFixture(current.runId, seen, initiallyPaused ? { allow: ["resume"] } : { turnOutcome: completed(settled) }));
+  const edits = [];
   await watchAttempts(page, current);
   await page.route("**/api/edit_node", async route => {
     const edit = route.request().postDataJSON();
+    edits.push(edit);
+    current.originalGoal = current.graph.nodes[0].task = edit.instruction;
     event("conversation_edited", { target: "task", nodes: ["task"], first_turn: true,
       instruction: edit.instruction, from_execution_id: first.id, images: edit.images });
-    await route.fulfill({ json: { result: current } });
+    await route.fulfill({ json: { result: fixtureSnapshot(current) } });
   });
   await open();
   await page.locator(".chat-user-message-card-wrapper").first().hover();
@@ -566,8 +593,19 @@ test("an image edit cannot resume a later pause observed during conversion", { t
   Object.assign(current.nodes.task, { status: "dirty", canResume: true });
   event("invalidated", { nodes: ["task"], target: "task", human: true, instruction: "Another turn" });
   event("paused", { paused: true });
+  Object.assign(current, runFixture(current.runId, current.eventCursor, { canResume: true, allow: ["resume"] }));
   await page.getByRole("button", { name: "Continue this agent (without adding a message)" }).waitFor();
   await page.evaluate(() => window.convert());
+  await waitFor(() => edits.length === 1);
+  assert.equal(edits[0].branchSequence, seen);
+  assert.deepEqual(edits[0].images, [proof]);
+  if (!initiallyPaused) {
+    await editor.waitFor({ state: "hidden" });
+    await page.getByText("Edit with an image", { exact: true }).first().waitFor();
+    assert.deepEqual(controls, [], "a later pause cannot grant a new resume");
+    assert.deepEqual(errors, []);
+    return;
+  }
   await waitFor(() => controls.length === 1);
   assert.equal(controls[0].body.action, "resume_after_intervention");
   assert.equal(controls[0].body.recoverySequence, seen);
@@ -592,7 +630,7 @@ test("navigation retires conversion before the retained Home composer can launch
   await open();
   await waitFor(() => !!pending);
   await page.evaluate(() => window.convert());
-  await pending.fulfill({ json: { result: current } });
+  await pending.fulfill({ json: { result: fixtureSnapshot(current) } });
   await composer.fill("Direct draft");
   await page.getByRole("button", { name: "New conversation", exact: true }).click();
   await home.waitFor();
@@ -602,8 +640,8 @@ test("navigation retires conversion before the retained Home composer can launch
   assert.deepEqual(errors, []);
 });
 
-for (const direct of [true, false]) for (const interrupt of [false, true]) {
-  test(`${direct ? "Direct" : "Node"} ${interrupt ? "interrupt" : "ordinary"} steer pins its click through conversion and dispatch`, { timeout: 45_000 }, async t => {
+for (const direct of [true, false]) for (const interrupt of [false, true]) for (const inFlight of [false, true]) {
+  test(`${direct ? "Direct" : "Node"} ${interrupt ? "interrupt" : "ordinary"} steer pins its click through conversion and dispatch (${inFlight ? "in flight" : "before dispatch"})`, { timeout: 45_000 }, async t => {
     // The real task and the Merger share a wire name, never an execution.
     const node = direct ? "task" : "merge:task";
     const { current, page, open, composer, draft, event, controls, recoveries, errors } =
@@ -643,10 +681,22 @@ for (const direct of [true, false]) for (const interrupt of [false, true]) {
       await page.locator(`[data-execution-id="${id}"]`).waitFor({ state: "attached" });
       return next;
     };
-    const b = await replace(a, "worker-B");
     assert.equal(controls.length, 0);
+    if (!inFlight) {
+      await replace(a, "worker-B");
+      await page.evaluate(() => window.convert());
+      await page.getByRole("alert").filter({ hasText: "This action is out of date" }).waitFor();
+      await draft(original);
+      assert.equal(await preview.count(), 1);
+      assert.equal(await page.locator(".chat-message-queue-btn").count(), 0);
+      assert.deepEqual(controls, []);
+      assert.deepEqual(recoveries, []);
+      assert.deepEqual(errors, []);
+      return;
+    }
     await page.evaluate(() => window.convert());
     await waitFor(() => controls.length === 1);
+    const b = await replace(a, "worker-B");
     await checkPending();
     const [first] = controls;
     assert.match(first.body.requestId, /^[0-9a-f-]{36}$/);
@@ -779,8 +829,8 @@ test("a lost steer response returns only a proven rejection to the exact submitt
   assert.deepEqual(errors, []);
 });
 
-for (const merger of [false, true]) {
-  test(`a live ${merger ? "Merger" : "Direct"} click cannot become a continuation when the writer settles`, { timeout: 30_000 }, async t => {
+for (const merger of [false, true]) for (const inFlight of [false, true]) {
+  test(`a live ${merger ? "Merger" : "Direct"} click cannot become a continuation when the writer settles (${inFlight ? "in flight" : "before dispatch"})`, { timeout: 30_000 }, async t => {
     const { current, page, open, composer, draft, event, controls, errors } = await stopFixture(t, merger
       ? { nodes: ["task", "merge:task"], merger: "merge:task" } : { direct: true });
     const [a] = merger ? current.mergers : current.executions;
@@ -791,20 +841,32 @@ for (const merger of [false, true]) {
     const preview = await holdImageRead(page);
     await composer.press("Control+Enter");
     await page.waitForFunction(() => !!window.convert);
+    if (inFlight) {
+      await page.evaluate(() => window.convert());
+      await waitFor(() => controls.length === 1);
+    }
     Object.assign(a, { status: "failed", completedAt: 12 });
     if (!merger) current.nodes[a.node].status = "failed";
     event(merger ? "merger_failed" : "failed", { execution_id: a.id, node: a.node, error: "settled" });
+    Object.assign(current, runFixture(current.runId, current.eventCursor, merger ? workerActivity : {
+      turnOutcome: { status: "failed", sequence: current.eventCursor },
+    }));
     await page.locator('.pane-bottom-chat textarea[placeholder="Type..."]').waitFor();
-    await page.evaluate(() => window.convert());
-    await waitFor(() => controls.length === 1);
-    const [send] = controls;
-    assert.deepEqual([send.body.action, send.body.node, send.body.executionId], ["interrupt_steer", a.node, a.id]);
-    await send.route.fulfill({ status: 409, json: { error: "Writer settled" } });
+    if (inFlight) {
+      const [send] = controls;
+      assert.deepEqual([send.body.action, send.body.node, send.body.executionId], ["interrupt_steer", a.node, a.id]);
+      await send.route.fulfill({ status: 409, json: { error: "Writer settled" } });
+      await page.getByRole("alert").filter({ hasText: "Writer settled" }).waitFor();
+    } else {
+      await page.evaluate(() => window.convert());
+      await page.getByRole("alert").filter({ hasText: "This action is out of date" }).waitFor();
+      assert.deepEqual(controls, []);
+    }
     await draft("For the live writer");
     assert.equal(await preview.count(), 1);
     await composer.press("Enter");
-    await waitFor(() => controls.length === 2);
-    const next = controls[1];
+    await waitFor(() => controls.length === (inFlight ? 2 : 1));
+    const next = controls.at(-1);
     assert.deepEqual([next.body.action, next.body.node, next.body.executionId],
       [merger ? "continue_merger" : "intervene", a.node, merger ? a.id : undefined]);
     assert.equal(next.body.streamingBehavior, undefined);
@@ -836,11 +898,14 @@ for (const planner of [false, true]) {
       const planning = { runId: current.runId, planningId: "revision", status: "running", roles: {}, planType: "graph", createdAt: 3 };
       Object.assign(current, { planningId: planning.planningId, planning });
       event("planner_workspace_selected", { planning });
+      Object.assign(current, runFixture(current.runId, current.eventCursor, { ...planningActivity,
+        activity: [...workerActivity.activity, "plannerRunning"] }));
     } else {
       const next = { ...a, id: "next", status: "running", startedAt: 3, completedAt: null };
       current.executions.push(next);
       current.nodes[a.node].status = "running";
       event("started", { execution: next, message_sequences: [] });
+      Object.assign(current, runFixture(current.runId, current.eventCursor, workerActivity));
     }
     await page.locator('.pane-bottom-chat textarea[placeholder="Steer..."]').waitFor();
     await page.evaluate(() => window.convert());
@@ -959,7 +1024,7 @@ test("Direct Stop rejection leaves the queue alone; a delayed receipt follows it
 
 test("topology Pause confirms only workers with queue input and never writes into Planner", { timeout: 45_000 }, async t => {
   const { current, page, open, composer, draft, steer, stopped, withdraw, controls, recoveries, errors } =
-    await stopFixture(t, { nodes: ["task", "merger", "empty"] });
+    await stopFixture(t, { canPause: true, nodes: ["task", "merger", "empty"] });
   const [a, b, empty] = current.executions;
   const one = steer(a, "one"), two = steer(b, "two");
   await open();
@@ -1015,27 +1080,34 @@ test("Merger Stop uses its literal wire node and original attempt composer, not 
 
 test("a partially loaded transcript never rolls back a repeated consumed steer", { timeout: 45_000 }, async () => {
   const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 1, maxFeedback: 0, autoApprove: false };
-  const line = (role, text) => JSON.stringify({ type: "message_end", message: { role, content: [{ type: "text", text }] } }) + "\n";
-  const output = line("assistant", "Opening answer") + line("user", "again") +
+  const firstId = "933d5d05-4039-41d6-9ae6-e4cb5713d831";
+  const lastId = "a51ea1a8-95ac-4b1f-a822-143da6caeafc";
+  const line = (role, text, piNRequestId) => JSON.stringify({ type: piNRequestId ? "message_start" : "message_end",
+    piNRequestId, message: { role, content: [{ type: "text", text }] } }) + "\n";
+  const output = line("assistant", "Opening answer") + line("user", "again", firstId) +
     // Keep the tail boundary between identical turns without laying out 750k unbroken glyphs.
     ["first", "second", "third"].map(index => JSON.stringify({ type: "message_end", padding: "x".repeat(250_000),
       message: { role: "assistant", content: [{ type: "text", text: `${index} ${"Line of history.\n\n".repeat(60)}` }] },
     }) + "\n").join("") +
-    line("user", "again") + line("assistant", "Tail visible reply");
+    line("user", "again", lastId) + line("assistant", "Tail visible reply");
   const bytes = Buffer.from(output);
+  const steerOffsets = {
+    [firstId]: bytes.indexOf(line("user", "again", firstId)),
+    [lastId]: bytes.indexOf(line("user", "again", lastId)),
+  };
   const live = { id: "live-exec", node: "task", status: "running", revision: 1, attempt: 1, sessionId: "s", worktree: "/a", before: "", after: null, startedAt: 1, completedAt: null, output: "", outputBytes: bytes.length };
-  let current = { runId: "tail-steer-run", config, planType: "graph", approved: true, paused: false, phase: "running",
+  let current = { ...runFixture("tail-steer-run", 3, workerActivity), deliveryFacts: { withdrawnSequences: [], queueOwners: [] }, config, planType: "graph", approved: true, paused: false, phase: "running",
     originalGoal: "Tail steer goal", graph: { nodes: [{ id: "task", task: "Tail steer task" }], edges: [] },
     nodes: { task: { status: "running", revision: 1, head: "", instruction: "", error: null, pendingMessages: [] } },
     executions: [live], plan: null, base: "", feedbackCounts: {},
     events: [{ type: "started", sequence: 1, timestamp: 1, execution: live, message_sequences: [] },
-      { type: "steered", sequence: 2, timestamp: 2, node: "task", execution_id: live.id, instruction: "again" },
-      { type: "steered", sequence: 3, timestamp: 3, node: "task", execution_id: live.id, instruction: "again" }] };
-  const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [], events: [] };
+      { type: "steered", sequence: 2, timestamp: 2, node: "task", execution_id: live.id, request_id: firstId, instruction: "again" },
+      { type: "steered", sequence: 3, timestamp: 3, node: "task", execution_id: live.id, request_id: lastId, instruction: "again" }] };
+  const empty = homeFixture();
   const actions = [], errors = [];
   const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     let result;
     switch (command) {
@@ -1052,18 +1124,19 @@ test("a partially loaded transcript never rolls back a repeated consumed steer",
       case "pi_extensions": result = { globalDirectory: "mock", extensions: [] }; break;
       case "get_execution_output": {
         // The initial read is a tail page that starts after the first identical
-        // user turn, so the window cannot prove it was consumed.
+        // user turn. Its ID remains indexed outside the visible page.
         const end = Math.min(body.endOffset ?? bytes.length, bytes.length);
         const next = body.tail ? Math.min(body.before ?? end, end) : Math.min(end, body.offset + (body.limit ?? 262144));
         const start = body.tail ? Math.max(0, next - (body.limit ?? 262144)) : body.offset;
         result = { runId: current.runId, executionId: live.id, content: bytes.subarray(start, next).toString(),
-          startOffset: start, nextOffset: next, totalBytes: end, complete: next === end, status: current.executions[0].status };
+          startOffset: start, nextOffset: next, totalBytes: end, complete: next === end, status: current.executions[0].status,
+          steerOffsets, steerOffsetsAuthoritative: true };
         break;
       }
       case "control":
         actions.push({ action: body.action, node: body.node });
         if (body.action === "stop") {
-          current = { ...current, paused: true, phase: "paused",
+          current = { ...current, ...runFixture(current.runId, 4), paused: true, phase: "paused",
             nodes: { task: { ...current.nodes.task, status: "paused" } },
             executions: [{ ...live, status: "paused", completedAt: 5 }] };
         }
@@ -1082,8 +1155,9 @@ test("a partially loaded transcript never rolls back a repeated consumed steer",
     await page.waitForTimeout(200);
     assert.equal(await page.locator('[data-execution-id="live-exec"] .chat-message-row.user', { hasText: "again" }).count(), 1,
       "the tail page renders the one consumed turn it loaded");
-    assert.equal(await page.locator('.chat-message-row.user.planner-follow-up', { hasText: "again" }).count(), 0,
-      "a repeated turn already inline does not grow a duplicate card");
+    const outside = page.locator('.chat-message-row.user.planner-follow-up', { hasText: "again" });
+    assert.equal(await outside.count(), 1, "only the earlier request outside the window keeps its card");
+    assert.equal(await outside.locator(".queued-steer-message").count(), 0, "a consumed turn is not queued");
     await page.getByRole("button", { name: "Click to interrupt execution", exact: true }).click();
     await page.waitForTimeout(300);
     assert.equal(await page.locator(".pane-bottom-chat textarea").inputValue(), "",
@@ -1097,12 +1171,12 @@ test("late node sends and edits cannot overwrite another workspace or its compos
   const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
   const base = { plan: null, events: [], approved: true, paused: false, phase: "completed", base: "", feedbackCounts: {} };
   const snapshots = {
-    a: { ...base, runId: "a", config, planType: "serial", originalGoal: "Alpha original", graph: { nodes: [{ id: "task", task: "Alpha original" }], edges: [] },
-      nodes: { task: { status: "completed", revision: 0, head: null, instruction: "", error: null } },
-      executions: [{ id: "exec-a", node: "task", status: "completed", revision: 0, attempt: 1, sessionId: "s", worktree: "/a", before: "", after: "", output: "", startedAt: 1, completedAt: 2 }] },
-    b: { ...base, runId: "b", config: { ...config, repository: "/b" }, planType: "graph", originalGoal: "Beta original", graph: { nodes: [], edges: [] }, nodes: {}, executions: [] },
+    a: { ...base, ...settledFixture("a", 1), config, planType: "serial", originalGoal: "Alpha original", graph: { nodes: [{ id: "task", task: "Alpha original" }], edges: [] },
+      nodes: { task: { status: "completed", revision: 1, head: null, instruction: "", error: null } },
+      executions: [{ id: "exec-a", node: "task", status: "completed", revision: 1, attempt: 1, sessionId: "s", worktree: "/a", before: "", after: "", output: "", startedAt: 1, completedAt: 2 }] },
+    b: { ...base, ...settledFixture("b", 1), config: { ...config, repository: "/b" }, planType: "graph", originalGoal: "Beta original", graph: { nodes: [], edges: [] }, nodes: {}, executions: [] },
   };
-  const empty = { ...snapshots.b, runId: "", originalGoal: "", graph: { nodes: [], edges: [] }, approved: false, phase: "draft", config: null };
+  const empty = homeFixture();
   const info = path => ({ path, name: path === "/a" ? "Alpha" : "Beta", branch: "main", head: "", clean: true });
   const bootstrap = { config, snapshot: empty, runs: ["a", "b"], conversations: fixtureSummaries(Object.values(snapshots)), repositoryInfo: info("/a"), dataPath: "/mock" };
   const sendGate = deferred(), editGate = deferred();
@@ -1116,7 +1190,7 @@ test("late node sends and edits cannot overwrite another workspace or its compos
       { path: "/b", id: "/b", name: "Beta", branch: "main", clean: true, lastOpened: 1 },
     ]));
   });
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     let result;
     switch (command) {
@@ -1125,7 +1199,7 @@ test("late node sends and edits cannot overwrite another workspace or its compos
       case "get_execution_output": result = fixtureExecutionPage(body, Object.values(snapshots)); break;
       case "extension_command": result = { instance: "standalone", commands: [] }; break;
       case "load_run": case "snapshot": case "history": result = snapshots[body.runId]; break;
-      case "snapshot_if_changed": result = { version: "fixed", snapshot: null }; break;
+      case "snapshot_if_changed": result = fixturePoll(body, snapshots[body.runId]); break;
       case "detect_repository": result = info(body.path || body.repository); break;
       case "repository_status": result = { repository: body.repository, valid: true, error: null }; break;
       case "list_plannings": result = []; break;
@@ -1137,14 +1211,14 @@ test("late node sends and edits cannot overwrite another workspace or its compos
         assert.equal(body.runId, "a");
         if (controls === 1) { await route.fulfill({ status: 400, json: { error: "Intervention rejected" } }); return; }
         await sendGate.promise;
-        result = { ...snapshots.a, phase: "running" };
+        result = { ...snapshots.a, ...runFixture("a", 2, { active: true, live: true }), phase: "running" };
         sendReplied = true;
         break;
       case "edit_node":
         edits += 1;
         assert.equal(body.runId, "a");
         await editGate.promise;
-        result = { ...snapshots.a, originalGoal: "Edited Alpha", graph: snapshots.a.graph, phase: "running" };
+        result = { ...snapshots.a, ...runFixture("a", 2, { active: true, live: true }), originalGoal: "Edited Alpha", graph: snapshots.a.graph, phase: "running" };
         editReplied = true;
         break;
       default:
@@ -1230,12 +1304,11 @@ for (const scenario of ["publication", "node", "failed-handoff"]) {
       id: "task-exec-1", node: "task", revision: 1, attempt: 1, sessionId: "task-session",
       worktree: "/a", before: "base", after: "task-head", status: "completed", startedAt: 0, completedAt: 1, output: output("Task done"),
     };
-    const empty = {
-      runId: "", config, planType: "graph", phase: "", approved: false, paused: false, base: "",
-      originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [], mergers: [], events: [], feedbackCounts: {},
-    };
+    const empty = homeFixture();
+
+    const mergerActivity = { active: true, live: true, activity: ["mergerRunning"] };
     let current = {
-      runId: `${kind}-merger-order-run`, config, planType: "graph",
+      ...runFixture(`${kind}-merger-order-run`, 4, { turnOutcome: { status: "failed", sequence: 4 } }), config, planType: "graph",
       phase: kind === "publication" ? "publication_failed" : "needs_attention",
       approved: true, paused: handoff, base: "base",
       originalGoal: "Resolve conflicts", graph: { nodes: [{ id: "task", task: "Do task" }], edges: [] },
@@ -1255,7 +1328,7 @@ for (const scenario of ["publication", "node", "failed-handoff"]) {
     const continueGate = deferred();
     const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
     await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
       let result;
       switch (command) {
@@ -1269,11 +1342,12 @@ for (const scenario of ["publication", "node", "failed-handoff"]) {
         case "list_files": result = { files: [] }; break;
         case "list_skills": result = { skills: [] }; break;
         case "get_merger_prompt": result = { prompt: "Merge the completed work." }; break;
+        case "operation_status": result = { state: "unknown" }; break;
         case "composer_command": {
           assert.equal(body.operation, "withdraw");
           const queued = current.events.findLast(event => event.type === "steered" && event.instruction === "Edited merger instruction");
           assert.ok(queued?.request_id);
-          current = { ...current, events: [...current.events,
+          current = { ...current, ...runFixture(current.runId, current.eventCursor + 2, mergerActivity), events: [...current.events,
             { type: "node_steer_status", sequence: current.events.length + 1, timestamp: 13,
               execution_id: queued.execution_id, request_id: queued.request_id, status: "withdrawn" },
             { type: "steers_withdrawn", sequence: current.events.length + 2,
@@ -1302,18 +1376,16 @@ for (const scenario of ["publication", "node", "failed-handoff"]) {
             };
             current = {
               // Starting a repair leaves the failed publication paused until retry_publication.
-              ...current, phase: handoff ? "publication_failed" : "running",
+              ...current, ...runFixture(current.runId, sequence + 1, mergerActivity), phase: handoff ? "publication_failed" : "running",
               mergers: [...current.mergers, second],
               events: [
                 ...current.events,
                 { type: "merger_started", sequence, timestamp: 10, execution: second },
-                { sequence: sequence + 1, timestamp: 11, node: mergerNode, execution_id: second.id, instruction: body.instruction,
-                  ...(kind === "publication" && !handoff ? { type: "steered" } : {
-                    type: "merger_continued", previous_execution_id: first.id, request_id: body.requestId,
-                  }) },
+                { type: "merger_continued", sequence: sequence + 1, timestamp: 11, node: mergerNode,
+                  execution_id: second.id, instruction: body.instruction, previous_execution_id: first.id, request_id: body.requestId },
               ],
             };
-            // Exercise both the legacy reply and a lost reply after a durable opening.
+            // A lost reply must not duplicate a durable opening.
             if (kind === "node") return route.abort("connectionreset");
           } else {
             assert.equal(body.action, "steer");
@@ -1322,7 +1394,7 @@ for (const scenario of ["publication", "node", "failed-handoff"]) {
             const consumed = `${JSON.stringify({ type: "message_start", piNRequestId: body.requestId,
               message: { role: "user", content: [{ type: "text", text: body.instruction }] } })}\n`;
             current = {
-              ...current,
+              ...current, ...runFixture(current.runId, sequence + 1, mergerActivity),
               mergers: current.mergers.map(merger => merger.id === body.executionId && body.instruction === "Steer running continuation"
                 ? { ...merger, output: merger.output + consumed } : merger),
               events: [...current.events, { type: "steered", sequence, timestamp: 12, node: mergerNode, execution_id: body.executionId,

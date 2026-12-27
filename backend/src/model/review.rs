@@ -1,57 +1,33 @@
 //! Resolve the current Planner attempt and review from one immutable Run.
 //! No filesystem probes, graph compilation, goal reconstruction or event writes.
 //! Delivery order is dispatch order, even when workers finish out of order.
-use super::{
-    Acceptance, AcceptanceStatus, Event, EventKind, PlanningSummary, RunDecision, RunPhase,
-    Snapshot,
-};
+use super::{Event, EventKind, PlanningSummary, RunDecision, RunPhase, Snapshot};
 mod history;
 pub use history::ReviewHistory;
-use history::{Finish, Owner};
-use serde::Serialize;
-use ts_rs::TS;
+use history::Owner;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ReviewStatus {
-    Disabled,
-    Legacy,
-    Stale,
-    Running,
-    #[serde(untagged)]
-    Report(AcceptanceStatus),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ReviewRetry {
-    Resume,
-    ContinuePlanner,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ReviewState<'a> {
-    pub status: ReviewStatus,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub execution_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub planning_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub retry: Option<ReviewRetry>,
-    pub blocks_completion: bool,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewDelivery {
+    #[serde(deserialize_with = "super::delivery_identity")]
+    pub execution_id: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ContinuationError {
     Ineligible,
+    NoVersion,
     MissingFailure,
     Replaced,
-    PrivateWorkspace,
     MissingWorkspace,
+}
+
+/// Only a durable failed review can authorize starting without a Pi draft.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlannerContinuation<'a> {
+    Ordinary { planning_id: &'a str },
+    Review { planning_id: &'a str, failed_at: i64, unstarted: bool },
 }
 
 /// A read-only decision. A later pause or a different delivery invalidates
@@ -65,8 +41,8 @@ pub(crate) struct ReviewTarget {
 
 impl ReviewTarget {
     fn matches(&self, state: &Snapshot, projection: &PlannerProjection<'_>) -> bool {
-        self.run == state.run_id
-            && projection.pending() == Some(self.execution.as_str())
+        state.observed(&self.run, self.seen)
+            && projection.automatic() == Some(self.execution.as_str())
             && projection.delivery.is_some_and(|d| d.generation == self.generation)
             && RunDecision::Scheduling.is_current(state, self.seen)
     }
@@ -86,49 +62,25 @@ struct Delivery<'a> {
     claimed: bool,
 }
 
-/// A continuation belongs to the failed attempt. A scheduling Resume instead
-/// releases a delivery for which no Planner has yet been admitted.
+/// Authorization for Planner operations only. Delivery and user-turn
+/// outcomes do not depend on a background Planner attempt.
 pub(crate) struct PlannerProjection<'a> {
-    pub review: Option<ReviewState<'a>>,
-    pub acceptance: Option<&'a Acceptance>,
-    pub continuation: Result<&'a EventKind, ContinuationError>,
+    pub continuation: Result<PlannerContinuation<'a>, ContinuationError>,
     delivery: Option<Delivery<'a>>,
-    can_commit: bool,
-    failure: Option<&'a str>,
+    active: Option<&'a PlanningSummary>,
 }
 
 impl<'a> PlannerProjection<'a> {
-    /// ACP/A2A wait for review as well as delivery. A blocked verdict
-    /// must never fall through to success on the strength of Run phase.
-    pub(crate) fn completion_error(&self) -> Option<&'a str> {
-        self.failure.or_else(|| {
-            self.review
-                .filter(|state| state.blocks_completion)
-                .map(|_| "Piⁿ Planner has not verified this delivery")
-        })
+    fn automatic(&self) -> Option<&'a str> {
+        self.delivery.filter(|d| !d.claimed).map(|d| d.execution)
     }
 
-    pub(crate) fn pending(&self) -> Option<&'a str> {
-        self.review
-            .filter(|r| r.status == ReviewStatus::Report(AcceptanceStatus::Pending))?
-            .execution_id
-    }
-
-    pub(crate) fn can_resume_review(&self) -> bool {
-        self.review
-            .is_some_and(|review| review.retry == Some(ReviewRetry::Resume))
-    }
-
-    /// A new question has superseded the failed draft. Only an explicit
-    /// Continue can request a fresh review, never a passive read or driver wake.
-    pub(crate) fn recheck_request(&self) -> Option<EventKind> {
-        let review = self.review?;
-        if !self.can_resume_review() || self.pending().is_some() {
-            return None;
-        }
-        Some(EventKind::PlannerReviewRetryRequested {
-            execution_id: review.execution_id?.to_owned(),
-        })
+    /// Pin both the delivery generation and, for Continue, the failed
+    /// attempt. Seeing the delivery alone does not authorize a later draft.
+    pub(crate) fn review_current(&self, seen: i64) -> bool {
+        self.delivery.is_some_and(|delivery| delivery.generation <= seen)
+            && !matches!(self.continuation,
+                Ok(PlannerContinuation::Review { failed_at, .. }) if failed_at > seen)
     }
 
     pub(crate) fn delivery_id(&self) -> Option<&'a str> {
@@ -136,37 +88,21 @@ impl<'a> PlannerProjection<'a> {
     }
 
     pub(crate) fn allows_commit(&self, planning: &PlanningSummary) -> bool {
-        self.can_commit
-            && self.review.is_some_and(|current| {
-                current.planning_id == Some(&planning.planning_id)
-                    && planning
-                        .acceptance
-                        .as_ref()
-                        .is_some_and(|a| current.execution_id == Some(&a.execution_id))
-            })
+        self.active.is_some_and(|owner| {
+            owner.planning_id == planning.planning_id && owner.review == planning.review
+                && owner.run_id == planning.run_id
+        })
     }
 }
 
 impl PlanningSummary {
-    fn review_outcome(&self) -> ReviewStatus {
-        use AcceptanceStatus::*;
-        match (&self.acceptance, self.status.as_deref()) {
-            (Some(report), Some("success"))
-                if matches!(report.status, Passed | ChangesRequested) && report.complete() =>
-            {
-                ReviewStatus::Report(report.status)
-            }
-            (None, Some("success")) => ReviewStatus::Legacy,
-            _ => ReviewStatus::Report(Unverified),
-        }
+    fn review_execution(&self) -> Option<&str> {
+        self.review.as_ref().map(|delivery| delivery.execution_id.as_str())
     }
 
     pub(crate) fn fail(&mut self, message: impl Into<String>) {
         self.status = Some("failed".into());
         self.error = Some(message.into());
-        if let Some(report) = &mut self.acceptance {
-            report.status = AcceptanceStatus::Unverified;
-        }
     }
 
     pub(crate) fn valid_id(id: &str) -> bool {
@@ -179,6 +115,10 @@ impl PlanningSummary {
 }
 
 impl Snapshot {
+    pub(super) fn all_nodes_completed(&self) -> bool {
+        self.nodes.values().all(|node| node.status == "completed")
+    }
+
     pub(crate) fn result_writer_active(&self) -> bool {
         self.phase == RunPhase::LaunchingResult
             || self
@@ -193,7 +133,8 @@ impl Snapshot {
         if self.result_writer_active() {
             return Some("Wait for the published result to finish before revising the graph");
         }
-        (self.run_id != owner
+        (owner.trim().is_empty()
+            || self.run_id != owner
             || self.plan_type.as_deref() != Some("graph")
             || self.config.is_none()
             || self.phase.owns_publication())
@@ -202,7 +143,7 @@ impl Snapshot {
 
     pub(crate) fn review_target(&self) -> Option<ReviewTarget> {
         let projection = self.planner_projection();
-        let execution = projection.pending()?;
+        let execution = projection.automatic()?;
         Some(ReviewTarget {
             run: self.run_id.clone(),
             execution: execution.to_owned(),
@@ -217,11 +158,10 @@ impl Snapshot {
         automatic: Option<&ReviewTarget>,
     ) -> bool {
         let projection = self.planner_projection();
-        if planning.run_id.as_deref() != Some(self.run_id.as_str())
-            || !planning.acceptance.as_ref().is_some_and(|a| {
-                a.status == AcceptanceStatus::Pending
-                    && projection.delivery_id() == Some(a.execution_id.as_str())
-            })
+        if !self.has_version() || !PlanningSummary::valid_id(&planning.planning_id)
+            || planning.run_id.as_deref() != Some(self.run_id.as_str())
+            || planning.status.as_deref() != Some("running")
+            || planning.review_execution().is_none_or(|id| Some(id) != projection.delivery_id())
         {
             return false;
         }
@@ -230,221 +170,74 @@ impl Snapshot {
         match (automatic, planning.continued_from.as_deref()) {
             (Some(target), None) => target.matches(self, &projection),
             (None, Some(id)) => matches!(projection.continuation,
-                Ok(EventKind::PlannerReviewFinished { planning, .. }) if planning.planning_id == id),
+                Ok(PlannerContinuation::Review { planning_id, .. }) if planning_id == id),
             _ => false,
         }
     }
 
+    /// Keep late summaries in trace and accounting. A rejected replay
+    /// record cannot turn a closed attempt back into a live Planner or
+    /// replace its verdict (even when it reuses the same ID).
+    pub(crate) fn current_planning(&self) -> Option<&PlanningSummary> {
+        let positions = self.review_history.read(&self.events);
+        if positions.turn.late_planner {
+            return positions.turn.planner.and_then(|i| self.events[i].planning_summary());
+        }
+        self.planning.as_ref()
+    }
+
+    pub(crate) fn current_planning_id(&self) -> Option<&str> {
+        if self.review_history.read(&self.events).turn.late_planner {
+            return self.current_planning().map(|p| p.planning_id.as_str());
+        }
+        self.planning_id.as_deref()
+    }
+
     pub(crate) fn planner_projection(&self) -> PlannerProjection<'_> {
-        use AcceptanceStatus::*;
-        use ReviewStatus::*;
-        let plan = self.planning.as_ref();
-        let failed = plan.filter(|p| p.status.as_deref() == Some("failed"));
-        let mut result = PlannerProjection {
-            review: None,
-            acceptance: None,
-            delivery: None,
-            can_commit: false,
-            continuation: Err(ContinuationError::Ineligible),
-            failure: failed.map(|p| p.error.as_deref().unwrap_or("Piⁿ Planner review failed")),
-        };
-        let report = plan.and_then(|p| p.acceptance.as_ref());
+        use ContinuationError::*;
+        let plan = self.current_planning();
+        let mut continuation = plan.filter(|p| p.status.as_deref() == Some("failed"))
+            .ok_or(Ineligible).and_then(|failed| self.planner_continuation(failed));
         let reviewing = self.review_graph.is_some();
-        let completed = self.phase == RunPhase::Completed;
-        // No history scan on a regular live execution or foreground draft.
-        if self.plan_type.as_deref() == Some("serial")
-            || (!completed && !reviewing && report.is_none() && failed.is_none())
-        {
-            return result;
-        }
-        if let Some(failed) = failed {
-            result.continuation = self.planner_continuation(failed);
-        }
-
-        let latest = self.review_delivery();
-        if completed {
-            result.delivery = latest;
-        }
-        let owner = plan.and_then(|p| Some((p, self.review_owner(p)?)));
-        let automatic = self
-            .config
-            .as_ref()
-            .is_some_and(|config| config.post_task_review);
-        // A successful answer can replace the visible Planner turn without
-        // delivering anything new. Keep the prior verdict separate from the
-        // new answer and never lend the next turn the old review's evidence.
-        if automatic && owner.is_none() && report.is_none() && failed.is_none() {
-            if let Some(id) = result.delivery_id() {
-                if let Some(review) = self.unverified_after_followup(id) {
-                    result.review = Some(review);
-                    return result;
-                }
-            }
-        }
-        let mut execution_id = report.map(|a| a.execution_id.as_str());
-        let mut planning_id = plan.map(|p| p.planning_id.as_str());
-        let pending = automatic
-            && completed
-            && latest.is_some_and(|delivery| {
-                // Historical review events may predate the separate claim.
-                let covered = owner.is_some() && execution_id.is_none_or(|claimed| claimed == delivery.execution);
-                !covered && !delivery.claimed
-            });
-        let status = if pending {
-            execution_id = result.delivery_id();
-            planning_id = None;
-            result.failure = None;
-            result.continuation = Err(ContinuationError::Replaced);
-            Report(Pending)
-        } else if let Some((plan, event)) = owner {
-            match &event.kind {
-                EventKind::PlannerReviewStarted { .. } if reviewing => {
-                    result.acceptance = report.filter(|a| a.status == Pending);
-                    result.can_commit = result.acceptance.is_some()
-                        && latest.is_some_and(|delivery| {
-                            execution_id == Some(delivery.execution) && delivery.generation <= event.sequence
-                        })
+        let delivery = self.review_delivery();
+        let active = plan.filter(|p| {
+            reviewing && p.status.as_deref() == Some("running")
+                && self.review_owner(p).is_some_and(|event| {
+                    matches!(event.kind, EventKind::PlannerReviewStarted { .. })
+                        && delivery.is_some_and(|d| p.review_execution() == Some(d.execution)
+                            && d.generation <= event.sequence)
                         && RunDecision::Scheduling.is_current(self, event.sequence)
-                        && RunDecision::PlannerContinuation.is_current(self, event.sequence);
-                    Running
-                }
-                EventKind::PlannerReviewFinished { .. } => {
-                    let status = plan.review_outcome();
-                    result.acceptance = report.filter(|a| status == Report(a.status));
-                    status
-                }
-                _ => Stale,
-            }
-        } else if report.is_some()
-            || matches!(
-                result.continuation,
-                Ok(EventKind::PlannerReviewFinished { .. })
-            )
-        {
-            result.failure = None;
-            Stale
-        } else if !automatic && self.config.is_some() && completed {
-            planning_id = None;
-            Disabled
-        } else {
-            return result;
-        };
-
-        let review_retry = matches!(
-            result.continuation,
-            Ok(EventKind::PlannerReviewFinished { .. })
-        );
-        let retry = match status {
-            Report(Pending) => Some(ReviewRetry::Resume),
-            Report(Unverified)
-                if review_retry
-                    && result.delivery.is_some()
-                    && execution_id.is_none_or(|id| result.delivery_id() == Some(id)) =>
-            {
-                Some(ReviewRetry::ContinuePlanner)
-            }
-            _ => None,
-        };
-        if review_retry && retry != Some(ReviewRetry::ContinuePlanner) {
-            result.continuation = Err(ContinuationError::Replaced);
-        }
-        let blocks_completion = match status {
-            Report(Pending | Unverified) | Running => true,
-            Report(ChangesRequested) => !self.awaiting_approval(),
-            Report(Passed) | Legacy | Stale | Disabled => false,
-        };
-        result.review = Some(ReviewState {
-            status,
-            execution_id,
-            planning_id,
-            retry,
-            blocks_completion,
+                        && RunDecision::PlannerContinuation.is_current(self, event.sequence)
+                })
         });
-        result
-    }
-
-    fn unverified_after_followup<'a>(&'a self, delivery: &'a str) -> Option<ReviewState<'a>> {
-        let current = self.planning.as_ref()?;
-        if current.status.as_deref() != Some("success")
-            || self.planning_id.as_deref() != Some(current.planning_id.as_str())
+        // A manual continuation can only reopen the exact interrupted draft.
+        // It is never a Run recovery action, nor inherited by another answer.
+        let available = delivery.filter(|_| !reviewing && self.has_version()
+            && !self.activity_facts().planner_running && !self.result_writer_active());
+        if matches!(continuation, Ok(PlannerContinuation::Review { .. }))
+            && !plan.is_some_and(|p| {
+                available.is_some_and(|d| p.review_execution() == Some(d.execution))
+                    && self.review_owner(p).is_some_and(|event|
+                        matches!(event.kind, EventKind::PlannerReviewFinished { .. }))
+            })
         {
-            return None;
+            continuation = Err(Replaced);
         }
-        let Owner::Answered {
-            finish,
-            answer,
-            retry,
-        } = self.review_history.read(&self.events).owner
-        else {
-            return None;
-        };
-        if !matches!(&self.events[answer].kind,
-            EventKind::GraphRevised { planning_id, .. } if planning_id == &current.planning_id)
-        {
-            return None;
-        }
-        let EventKind::PlannerReviewFinished { planning, .. } = &self.events[finish.event].kind
-        else {
-            return None;
-        };
-        if planning.review_outcome() != ReviewStatus::Report(AcceptanceStatus::Unverified)
-            || !self.review_matches_delivery(finish, planning, delivery)
-        {
-            return None;
-        }
-        let requested = retry.is_some_and(|index| {
-            matches!(&self.events[index].kind,
-            EventKind::PlannerReviewRetryRequested { execution_id } if execution_id == delivery)
-        });
-        Some(ReviewState {
-            status: ReviewStatus::Report(if requested {
-                AcceptanceStatus::Pending
-            } else {
-                AcceptanceStatus::Unverified
-            }),
-            execution_id: Some(delivery),
-            planning_id: (!requested).then_some(&planning.planning_id),
-            retry: Some(ReviewRetry::Resume),
-            blocks_completion: true,
-        })
-    }
-
-    fn review_matches_delivery(
-        &self,
-        finish: Finish,
-        review: &PlanningSummary,
-        delivery: &str,
-    ) -> bool {
-        let same_run =
-            |turn: &PlanningSummary| turn.run_id.as_deref().is_none_or(|id| id == self.run_id);
-        if !same_run(review) {
-            return false;
-        }
-        if let Some(report) = &review.acceptance {
-            return report.execution_id == delivery;
-        }
-        let Some((claim, start)) = finish.legacy else {
-            return false;
-        };
-        review.status.as_deref() == Some("failed")
-            && !review.planning_id.is_empty()
-            && matches!(&self.events[claim].kind, EventKind::SharedWorkspaceReviewRequested { execution_id }
-                if execution_id == delivery)
-            && matches!(&self.events[start].kind, EventKind::PlannerReviewStarted { planning }
-                if planning.planning_id == review.planning_id && same_run(planning)
-                    && planning.acceptance.as_ref().is_none_or(|a| a.execution_id == delivery))
+        PlannerProjection { continuation, delivery: available, active }
     }
 
     /// Determine which delivery a new or admitted review may refer to.
     /// A standalone follow-up has no automatic graph review of its own.
     fn review_delivery(&self) -> Option<Delivery<'_>> {
-        if (self.phase != RunPhase::Completed && self.review_graph.is_none())
+        if self.plan_type.as_deref() != Some("graph")
+            || !self.config.as_ref().is_some_and(|config| config.post_task_review)
+            || (self.phase != RunPhase::Completed && self.review_graph.is_none())
             || !self.approved
             || self.paused
             || self.stop_requested
             || self.activity_facts().has_active_executions()
             || !self.pending_feedback.is_empty()
-            || !self.nodes.values().all(|node| node.status == "completed")
+            || !self.all_nodes_completed()
             || self.pending_planner_edit().is_some()
         {
             return None;
@@ -459,7 +252,6 @@ impl Snapshot {
                     && !self.superseded_execution_ids.contains(&execution.id)
             })?;
         let history = self.review_history.read(&self.events);
-        // A legacy reservation without an admitted Planner is provisional.
         // Removing a later dispatch must not re-charge a retained predecessor.
         let claimed = history.admitted_claim.is_some_and(|position| {
             matches!(&self.events[position].kind, EventKind::SharedWorkspaceReviewRequested { execution_id }
@@ -469,9 +261,9 @@ impl Snapshot {
     }
 
     /// A later dispatch, edit or write-back retires only the projection.
-    /// The durable report remains available in the original event.
+    /// The original turn remains in the event log.
     fn review_owner(&self, summary: &PlanningSummary) -> Option<&Event> {
-        if self.planning_id.as_deref() != Some(&summary.planning_id)
+        if self.current_planning_id() != Some(&summary.planning_id)
             || summary
                 .run_id
                 .as_ref()
@@ -481,26 +273,15 @@ impl Snapshot {
         }
         let index = match self.review_history.read(&self.events).owner {
             Owner::Started(index) => index,
-            Owner::Finished(finish) => finish.event,
+            Owner::Finished(index) => index,
             _ => return None,
         };
         let event = &self.events[index];
         let planning = event.planning_summary()?;
-        if planning.planning_id != summary.planning_id || planning.acceptance != summary.acceptance
+        if planning.planning_id != summary.planning_id || planning.review != summary.review
+            || planning.run_id != summary.run_id || planning.status != summary.status
         {
             return None;
-        }
-        if let Some(a) = &planning.acceptance {
-            if !self
-                .executions
-                .iter()
-                .rev()
-                .any(|e| e.id == a.execution_id && e.status == "completed")
-                || (a.status == AcceptanceStatus::Passed
-                    && self.superseded_execution_ids.contains(&a.execution_id))
-            {
-                return None;
-            }
         }
         Some(event)
     }
@@ -508,8 +289,14 @@ impl Snapshot {
     fn planner_continuation(
         &self,
         summary: &PlanningSummary,
-    ) -> Result<&EventKind, ContinuationError> {
+    ) -> Result<PlannerContinuation<'_>, ContinuationError> {
         use ContinuationError::*;
+        if !self.has_version() {
+            return Err(NoVersion);
+        }
+        if self.review_history.read(&self.events).turn.late_planner {
+            return Err(Replaced);
+        }
         if !PlanningSummary::valid_id(&summary.planning_id)
             || summary.plan_type.as_deref() != Some("graph")
             || self.run_id.is_empty()
@@ -528,21 +315,30 @@ impl Snapshot {
             .filter(|event| {
                 event.planning_summary().is_some_and(|p| {
                     p.planning_id == summary.planning_id && p.status.as_deref() == Some("failed")
+                        && p.run_id == summary.run_id && p.worktree == summary.worktree
+                        && p.review == summary.review
                 })
             })
             .ok_or(MissingFailure)?;
         if self.pending_planner_edit().is_some()
+            || self.review_history.read(&self.events).turn.retired.contains(&summary.planning_id)
             || !RunDecision::PlannerContinuation.is_current(self, failure.sequence)
         {
             return Err(Replaced);
         }
-        if summary.workspace_execution_id.is_some() {
-            return Err(PrivateWorkspace);
-        }
         if summary.worktree.as_deref().is_none_or(str::is_empty) {
             return Err(MissingWorkspace);
         }
-        Ok(&failure.kind)
+        match &failure.kind {
+            EventKind::PlannerReviewFinished { planning, .. } => Ok(PlannerContinuation::Review {
+                planning_id: &planning.planning_id,
+                failed_at: failure.sequence,
+                unstarted: planning.review_unstarted,
+            }),
+            EventKind::PlanningFailed { planning } | EventKind::PlannerTurnAborted { planning } =>
+                Ok(PlannerContinuation::Ordinary { planning_id: &planning.planning_id }),
+            _ => Err(MissingFailure),
+        }
     }
 }
 

@@ -7,7 +7,6 @@ import type { RunSnapshotStore } from "../services/runSnapshotStore";
 import type { ConfirmModalState } from "../components/modals/ConfirmModal";
 import type { Config } from "../types";
 import { editableGraphDraft } from "../services/snapshotOrdering";
-import { graphWorkState } from "../lib/runPhase";
 import { capabilityReason, runPermissions } from "../lib/runCapabilities";
 import { workspaceKey } from "../services/workspaceConversations";
 
@@ -78,7 +77,7 @@ export const ModalHost = memo(function ModalHost({
   // should not rerender as execution output arrives behind them.
   const state = useSyncExternalStore(snapshots.subscribeView, () =>
     modal === "editor" || modal === "approval" ? snapshots.getView() : null);
-  const edit = state?.runId ? runPermissions(state)?.editGraph : undefined;
+  const edit = state && state.runId !== "" ? runPermissions(state).editGraph : undefined;
   const currentRepoPath = workspaceKey(config.repository);
   const close = () => setModal(null);
   return (
@@ -91,7 +90,7 @@ export const ModalHost = memo(function ModalHost({
         {modal === "editor" && state && (
           <EditorModal key={`editor-modal-${state.runId || currentRepoPath}`} isOpen onClose={close}
             initialGraph={state.graph} draft={editableGraphDraft(state)} busy={busy}
-            active={edit ? !edit.allowed : graphWorkState(state).active} disabledReason={capabilityReason(edit)}
+            active={!!edit && !edit.allowed} disabledReason={capabilityReason(edit)}
             onSave={onSaveGraph} onError={setError} />
         )}
         {modal === "approval" && state && (

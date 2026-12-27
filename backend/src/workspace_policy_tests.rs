@@ -47,10 +47,46 @@ fn graph(names: &[&str], edges: &[(&str, &str)]) -> Graph {
     }
 }
 
-fn adaptive(git: bool, plan: Graph, isolate: bool, limit: usize) -> (TempDir, PathBuf, Runtime) {
+fn planned(names: &[&str], private: &[&str], edges: &[(&str, &str)]) -> Graph {
+    let mut graph = graph(names, edges);
+    for node in &mut graph.nodes {
+        node.isolated_workspace = Some(private.contains(&node.id.as_str()));
+    }
+    graph
+}
+
+/// A single reader of all these results needs one complete write-back.
+#[cfg(feature = "fixture")]
+fn with_shared_join(mut plan: Graph, parents: &[&str]) -> Graph {
+    plan.nodes.push(Node {
+        id: "reader".into(),
+        task: "verify all outputs".into(),
+        isolated_workspace: Some(false),
+    });
+    plan.edges.extend(parents.iter().map(|&from| Edge {
+        from: from.into(), to: "reader".into(), feedback: false,
+    }));
+    plan
+}
+
+#[cfg(feature = "fixture")]
+fn finish_reader(runtime: &mut Runtime) {
+    let readers = runtime.jobs().unwrap();
+    assert_eq!(readers.len(), 1);
+    assert_eq!(readers[0].execution.node, "reader");
+    finish_shared(runtime, &readers[0], "verified");
+}
+
+fn private_graph(names: &[&str], edges: &[(&str, &str)]) -> Graph {
+    planned(names, names, edges)
+}
+
+// The Run switch permits private nodes; it never supplies their placement.
+// Leave omitted choices to the same normalization as a real Compile Run.
+fn adaptive(git: bool, plan: Graph, allow_private: bool, limit: usize) -> (TempDir, PathBuf, Runtime) {
     // Let dispatch create the first snapshot only if a private node needs it.
     let (temp, source, mut runtime, mut config) = runtime_fixture(git, &plan);
-    config.isolate_parallel_nodes = isolate;
+    config.isolated_workspaces_enabled = allow_private;
     config.max_parallel = limit;
     runtime.create(plan, config).unwrap();
     runtime.set_route("graph").unwrap();
@@ -68,7 +104,7 @@ fn finish_shared(runtime: &mut Runtime, job: &Job, output: &str) {
 #[cfg(feature = "fixture")]
 fn prepare_private(runtime: &mut Runtime, job: &mut Job) {
     assert!(!job.source_direct);
-    attach(runtime, job);
+    assert_admitted_source(runtime, job);
     let root = runtime.root.clone();
     let result = perform_with_merger(
         job,
@@ -106,6 +142,19 @@ fn finish_private(runtime: &mut Runtime, job: &Job, file: &str, output: &str) {
     runtime
         .finish(&job.execution, Ok((head, output.into())))
         .unwrap();
+}
+
+/// Check the receipt before Git composition. A file check alone cannot detect
+/// an extra pinned head whose tree is already contained in another result.
+#[cfg(feature = "fixture")]
+fn assert_delivery(runtime: &Runtime, producers: &[&str], consumers: &[&str]) {
+    assert_eq!(runtime.state.phase, "publishing");
+    let expected: BTreeSet<_> = producers.iter()
+        .map(|id| runtime.state.latest_attempt(id).unwrap().after.clone().unwrap())
+        .collect();
+    let publication = runtime.state.publication.as_ref().unwrap();
+    assert_eq!(publication.heads, expected.into_iter().collect::<Vec<_>>());
+    assert_eq!(runtime.state.batch_handoff.as_ref().unwrap().consumers, consumers);
 }
 
 /// Exercise the same recoverable publication boundary as the server, without

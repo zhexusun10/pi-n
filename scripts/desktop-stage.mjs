@@ -3,6 +3,8 @@
 // desktop bundling (macOS arm64/x64 and Windows x64).
 import { execFileSync } from 'node:child_process';
 import { BROWSER_API_MEDIA_TYPE } from '../src/services/apiContract.generated.ts';
+import { declarations, privatePackages } from '../engine/extension-manifest.mjs';
+import { checkMember, compareInventory, inventory, under, verifyFrontend } from './desktop-payload.mjs';
 import { sha256File } from './sha256-file.mjs';
 import {
   chmodSync,
@@ -108,21 +110,26 @@ export function usesExplicitTarget(target, env) {
   return !hostTargetMatches(target) || Boolean(env.CARGO_BUILD_TARGET?.trim());
 }
 
-function backendMediaType(binary) {
+export function acpBinary(target) {
+  return target.platform === 'win32' ? 'pi-n-acp.exe' : 'pi-n-acp';
+}
+
+export function backendMediaType(binary, { env = {}, cwd = dirname(binary), version } = {}) {
   try {
-    return execFileSync(binary, ['--browser-api-media-type'], {
+    const api = JSON.parse(execFileSync(binary, ['--api-inventory'], {
+      env: { SystemRoot: process.env.SystemRoot, ...env }, cwd,
       encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
-    }).trim();
+    }));
+    if (!version || api.applicationVersion !== version) throw new Error('Backend release mismatch');
+    return api.browserMediaType;
   } catch (cause) {
     throw new Error(`Cannot verify the API contract of ${binary}. Rebuild without --skip-build.`, { cause });
   }
 }
 
-export function verifyStagedDesktopResources(
-  target,
-  version,
-  { resourcesDir = join(root, 'src-tauri', 'resources'), frontendDir = join(root, 'dist'), probe = backendMediaType } = {},
-) {
+// The extracted layout uses the same metadata/pin checks, never a fallback
+// to dist/, a staged executable or a dependency outside the package.
+export function verifyDesktopLayout(target, version, resourcesDir) {
   const runtimeDir = join(resourcesDir, 'runtime');
   const metadataPath = join(runtimeDir, '.pi-n-desktop-stage.json');
   if (!existsSync(metadataPath)) {
@@ -149,7 +156,7 @@ export function verifyStagedDesktopResources(
   for (const required of [
     join(runtimeDir, 'engine', 'entrypoint.mjs'),
     join(runtimeDir, target.backendBinary),
-    join(runtimeDir, target.platform === 'win32' ? 'pi-n-acp.exe' : 'pi-n-acp'),
+    join(runtimeDir, acpBinary(target)),
     ...[...bundledExtensionNames, ...acpPackages].map(name =>
       join(runtimeDir, 'node_modules', name, 'package.json')),
     join(resourcesDir, target.nodeRelPath),
@@ -160,15 +167,52 @@ export function verifyStagedDesktopResources(
       );
     }
   }
-  // The release version can stay constant over several wire revisions.
-  // Check the actual build outputs, including when a stage or build was reused.
-  for (const dist of [frontendDir, join(runtimeDir, 'dist')]) {
-    const marker = join(dist, 'api-media-type.txt');
-    if (!existsSync(marker) || readFileSync(marker, 'utf8').trim() !== BROWSER_API_MEDIA_TYPE) {
-      throw new Error(`Stale frontend API contract in ${dist}. Rebuild with npm run desktop:stage.`);
+  // Reuse requires the same declaration and package pins even for two
+  // builds with identical desktop and wire versions. Never run staged code.
+  for (const file of ['engine/contracts/bundled-extensions.json', 'engine/extension-manifest.mjs',
+    'engine/pi-lock.json', 'package.json', 'package-lock.json']) {
+    if (!readFileSync(join(runtimeDir, file)).equals(readFileSync(join(root, file)))) {
+      throw new Error(`Stale desktop runtime: ${file}. Re-run desktop:stage.`);
     }
   }
-  if (hostTargetMatches(target) && probe(join(runtimeDir, target.backendBinary)) !== BROWSER_API_MEDIA_TYPE) {
+  verifyBundledExtensions(runtimeDir, { publicLauncher: true });
+  // A lazy transport may not be touched by --version or --t3-config.
+  // Validate the pinned packages' actual ESM exports even on a cross build.
+  const nonempty = path => {
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat?.isFile() || !stat.size) throw new Error('Missing desktop implementation: ' + path);
+  };
+  for (const item of declarations) {
+    nonempty(join(runtimeDir, item.npm ? 'node_modules/' + item.name : 'engine', item.entry));
+  }
+  for (const name of [...privatePackages, ...acpPackages]) {
+    const dir = join(runtimeDir, 'node_modules', name);
+    const { exports } = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+    if (!exports?.['.']) throw new Error('Missing desktop package exports: ' + name);
+    for (const value of Object.values(exports)) {
+      const entry = typeof value === 'string' ? value : value.import ?? value.default;
+      if (typeof entry !== 'string' || entry.includes('*')) continue;
+      const file = entry.replace(/^\.\//, '');
+      checkMember(file);
+      nonempty(join(dir, file));
+    }
+  }
+  return metadata;
+}
+
+export function verifyStagedDesktopResources(
+  target,
+  version,
+  { resourcesDir = join(root, 'src-tauri', 'resources'), frontendDir = join(root, 'dist'), probe = backendMediaType } = {},
+) {
+  const files = inventory(resourcesDir);
+  const metadata = verifyDesktopLayout(target, version, resourcesDir);
+  const frontend = inventory(frontendDir);
+  verifyFrontend(frontendDir, frontend);
+  const staged = under(files, 'runtime/dist/');
+  verifyFrontend(join(resourcesDir, 'runtime/dist'), staged);
+  compareInventory(frontend, staged, 'Staged frontend');
+  if (hostTargetMatches(target) && probe(join(resourcesDir, 'runtime', target.backendBinary), { version }) !== BROWSER_API_MEDIA_TYPE) {
     throw new Error('Incompatible desktop backend API contract. Rebuild without --skip-build.');
   }
   return metadata;
@@ -547,56 +591,34 @@ export function stageLeanPiRuntime({
   };
 }
 
-export function verifyStagedRuntimeWithNode(nodePath, stagedRuntime, env = process.env) {
-  const cleanEnv = { ...env, NODE_OPTIONS: '', NODE_PATH: '' };
-  for (const key of [
-    'PI_N_BASELINE_CONTEXT',
-    'PI_N_VERIFIED_BASELINE',
-    'PI_N_INSTALLATION_ROOT',
-    'PI_N_TRUSTED_NODE',
-    'PI_N_TRUSTED_GIT',
-  ]) {
-    delete cleanEnv[key];
-  }
-  execFileSync(nodePath, [join(stagedRuntime, 'scripts', 'pi-baseline.mjs'), 'verify'], {
-    env: cleanEnv,
-    stdio: 'inherit',
-  });
-  const cacheKey = execFileSync(
-    nodePath,
-    [join(stagedRuntime, 'scripts', 'prepare-native-runtime.mjs'), '--cache-key'],
-    {
-      env: cleanEnv,
-      encoding: 'utf8',
-    },
-  ).trim();
-  if (!/^[a-f0-9]{64}$/.test(cacheKey)) {
-    throw new Error(`Unexpected staged runtime cache key: ${cacheKey}`);
-  }
+export function probeEnvironment(base) {
+  const home = join(base, 'home');
+  const tmp = join(base, 'tmp');
+  const cwd = join(base, 'project');
+  for (const dir of [home, tmp, cwd]) mkdirSync(dir);
+  const env = {
+    SystemRoot: process.env.SystemRoot, PATH: '', HOME: home, USERPROFILE: home,
+    APPDATA: home, LOCALAPPDATA: home, TEMP: tmp, TMP: tmp, TMPDIR: tmp,
+    NODE_OPTIONS: '--no-global-search-paths', NODE_PATH: '',
+    PI_N_DATA_DIR: join(base, 'data'), PI_N_NATIVE_RUNTIME_PARENT: join(base, 'private'),
+    PI_N_RUNTIME_CACHE_DIR: join(base, 'cache'), PI_N_BASELINE_CONTEXT: 'desktop-smoke',
+    PI_CODING_AGENT_DIR: join(home, 'agent'), PI_N_GLOBAL_PI_AGENT_DIR: join(home, 'global'),
+    PI_N_ISOLATED_PI_MODELS: '1', PI_N_ISOLATED_PI_SEARCH: '1', PI_OFFLINE: '1',
+  };
+  return { env, cwd, encoding: 'utf8', timeout: 120000, windowsHide: true };
+}
+
+export function verifyStagedRuntimeWithNode(nodePath, stagedRuntime) {
   const probeDir = mkdtempSync(join(tmpdir(), 'pi-n-stage-probe-'));
   try {
-    const version = execFileSync(
-      nodePath,
-      [join(stagedRuntime, 'engine', 'entrypoint.mjs'), '--version'],
-      {
-        cwd: probeDir,
-        encoding: 'utf8',
-        env: {
-          ...cleanEnv,
-          HOME: probeDir,
-          USERPROFILE: probeDir,
-          PI_CODING_AGENT_DIR: join(probeDir, 'agent'),
-          PI_N_GLOBAL_PI_AGENT_DIR: join(probeDir, 'global'),
-          PI_N_ISOLATED_PI_MODELS: '1',
-          PI_OFFLINE: '1',
-        },
-        timeout: 60000,
-      },
-    ).trim();
+    const options = probeEnvironment(probeDir);
+    const run = (script, arg) => execFileSync(nodePath, [join(stagedRuntime, script), arg], options).trim();
+    run('scripts/pi-baseline.mjs', 'verify');
+    const cacheKey = run('scripts/prepare-native-runtime.mjs', '--cache-key');
+    if (!/^[a-f0-9]{64}$/.test(cacheKey)) throw new Error('Unexpected staged runtime cache key: ' + cacheKey);
+    const version = run('engine/entrypoint.mjs', '--version');
     if (version !== piBaselineLock.packageVersion) {
-      throw new Error(
-        `Staged engine/entrypoint.mjs reported version "${version}", expected "${piBaselineLock.packageVersion}"`,
-      );
+      throw new Error(`Staged engine reported version "${version}", expected "${piBaselineLock.packageVersion}"`);
     }
     return { cacheKey, version };
   } finally {
@@ -613,6 +635,56 @@ export function backendReleaseBinary(target, env = process.env, installationRoot
   // Match buildBackendRelease. A previous explicit-target build may have
   // left a backend with an incompatible wire protocol in the other directory.
   return usesExplicitTarget(target, env) ? triplePath : hostPath;
+}
+
+function verifyDesktopSources() {
+  verifyBundledExtensions(root, { publicLauncher: true });
+  verifyBaseline({ installationRoot: root });
+  verifyPiDependencies(root);
+}
+
+// Capture before invoking Tauri. A reused stage has no authority to vouch
+// for itself: rebuild the expected data trees offline and compare every file
+// before probing a binary. Cargo target selection is shared with the builder.
+export function desktopBuildInputs(target, version, { env = process.env, fresh, explicitNodeBinary } = {}) {
+  const resourcesDir = join(root, 'src-tauri/resources');
+  const files = inventory(resourcesDir);
+  const cargoDir = dirname(backendReleaseBinary(target, env));
+  for (const name of [target.backendBinary, acpBinary(target)]) {
+    if (sha256File(join(cargoDir, name)) !== files.get('runtime/' + name)) {
+      throw new Error('Desktop resource differs from selected Cargo output: ' + name);
+    }
+  }
+  if (fresh) {
+    compareInventory(fresh, files, 'Desktop stage changed before packaging');
+  } else {
+    verifyDesktopSources();
+    const temp = mkdtempSync(join(tmpdir(), 'pin-reuse-'));
+    try {
+      const runtime = join(temp, 'runtime');
+      stageDesktopEngine(root, runtime);
+      stageLeanPiRuntime({ destinationPiDir: join(runtime, 'pi'), target });
+      const expected = inventory(temp);
+      for (const [name, hash] of inventory(join(root, 'dist'))) expected.set('runtime/dist/' + name, hash);
+      for (const name of [target.backendBinary, acpBinary(target), '.pi-n-desktop-stage.json']) {
+        expected.set('runtime/' + name, files.get('runtime/' + name));
+      }
+      let node = explicitNodeBinary;
+      if (!node) {
+        const archive = join(root, '.tmp/desktop-node-cache', target.nodeArchive);
+        if (sha256File(archive) !== target.nodeSha256) throw new Error('Unverified Node archive; restage before building');
+        node = join(temp, target.nodeRelPath);
+        extractNodeBinary(archive, target, node);
+      }
+      expected.set(target.nodeRelPath, sha256File(node));
+      compareInventory(expected, files, 'Reused desktop stage');
+      verifyStagedDesktopResources(target, version);
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  }
+  compareInventory(inventory(join(root, 'dist')), under(files, 'runtime/dist/'), 'Desktop build frontend');
+  return files;
 }
 
 async function downloadFile(url, destination) {
@@ -723,7 +795,7 @@ async function stageBundledNode(target, resourcesDir, { explicitNodeBinary, cach
     const probe = execFileSync(
       destinationFile,
       ['-p', 'JSON.stringify({version: process.versions.node, platform: process.platform, arch: process.arch})'],
-      { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '', NODE_PATH: '' } },
+      { encoding: 'utf8', timeout: 15000, env: { SystemRoot: process.env.SystemRoot, PATH: '' } },
     ).trim();
     const parsed = JSON.parse(probe);
     stagedNodeVersion = assertMinimumNodeVersion(parsed.version);
@@ -819,7 +891,7 @@ export async function stageDesktopResources({
     throw new Error('Frontend build output dist/index.html is missing.');
   }
 
-  const acpName = target.platform === 'win32' ? 'pi-n-acp.exe' : 'pi-n-acp';
+  const acpName = acpBinary(target);
   const backendBin = backendReleaseBinary(target, env, root);
   if (!skipBuild || !existsSync(backendBin) || !existsSync(join(dirname(backendBin), acpName))) {
     buildBackendRelease(target, env);
@@ -828,10 +900,7 @@ export async function stageDesktopResources({
     throw new Error(`Compiled backend binary not found at ${backendBin}`);
   }
 
-  // Verify source repository integrity before staging desktop resources.
-  verifyBundledExtensions(root);
-  verifyBaseline({ installationRoot: root });
-  verifyPiDependencies(root);
+  verifyDesktopSources();
 
   const stagingTemp = mkdtempSync(join(tmpdir(), 'pi-n-desktop-stage-'));
   try {
@@ -891,16 +960,17 @@ export async function stageDesktopResources({
     // Verify the relocated staged runtime using the bundled Node executable on host builds.
     if (hostTargetMatches(target)) {
       console.log('[desktop:stage] Verifying staged runtime with bundled Node...');
-      verifyStagedRuntimeWithNode(nodePath, stagedRuntime, env);
+      verifyStagedRuntimeWithNode(nodePath, stagedRuntime);
       const launcher = join(stagedRuntime, acpName);
       const probe = JSON.parse(execFileSync(launcher, ['--t3-config'], {
-        cwd: stagingTemp, encoding: 'utf8', timeout: 15000, env: { ...env, NODE_OPTIONS: '', NODE_PATH: '', PATH: '' },
+        ...probeEnvironment(stagingTemp), timeout: 15000,
       })).providerInstances['pi-n'].config;
       if (resolve(probe.commandPath) !== realpathSync(launcher) || probe.commandArgs.length !== 0) {
         throw new Error('Staged ACP launcher did not resolve its own installation');
       }
     }
 
+    const files = inventory(stagedRoot);
     const runtimeStats = measureDirectory(stagedRuntime);
     const nodeStats = measureDirectory(join(stagedRoot, 'node'));
     const formatMb = bytes => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -920,6 +990,7 @@ export async function stageDesktopResources({
     );
     return {
       target,
+      files,
       resourcesDir,
       runtimeDir: join(resourcesDir, 'runtime'),
       nodePath: join(resourcesDir, target.nodeRelPath),

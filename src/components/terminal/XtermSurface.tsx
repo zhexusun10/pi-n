@@ -110,9 +110,8 @@ export const XtermSurface: React.FC<XtermSurfaceProps> = ({
   const onResizeRef = useRef(onResize);
   onResizeRef.current = onResize;
   const lastSizeRef = useRef<{ cols: number; rows: number } | null>(null);
-  // Use the server's PTY, not the browser's OS. The native fallback also
-  // configures startup output before terminal_create returns (older hosts
-  // may omit ptyBackend).
+  // Only a pending native tab needs initial options before terminal_create
+  // returns. An admitted session always supplies its host's PTY backend.
   const conpty = ptyBackend === "conpty" || (ptyBackend === undefined && isWindowsTauriDesktop());
   const conptyRef = useRef(conpty);
   conptyRef.current = conpty;

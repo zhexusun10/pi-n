@@ -29,7 +29,6 @@ export interface WorkspaceChangesViewModel {
   isLoaded: boolean;
   refreshVersion: number;
   loadingMore: boolean;
-  remoteExhausted: boolean;
   refresh: () => void;
   loadMore: () => Promise<void>;
 }
@@ -98,16 +97,6 @@ function sameProjection(a: LoadedSummary, b: LoadedSummary) {
     Boolean(a.summary.isRunning) === Boolean(b.summary.isRunning) && a.summary.activeFilePath === b.summary.activeFilePath;
 }
 
-async function checkedPage(readPage: ReadPage, offset: number, limit: number) {
-  const page = await readPage(offset, limit);
-  const { files, totalFiles } = page.summary;
-  if ((page.offset !== undefined && page.offset !== offset) ||
-      (page.orderVersion !== undefined && files.length !== Math.min(limit, Math.max(0, totalFiles - offset)))) {
-    throw new Error("Invalid file-change page");
-  }
-  return page;
-}
-
 async function readSummaryPrefix(readPage: ReadPage, limit: number): Promise<LoadedSummary> {
   const files: FileChangeSummary["files"] = [];
   const paths = new Set<string>();
@@ -115,7 +104,7 @@ async function readSummaryPrefix(readPage: ReadPage, limit: number): Promise<Loa
   while (true) {
     const offset = files.length;
     const chunkLimit = Math.min(MAX_BACKEND_PAGE_LIMIT, limit - offset);
-    const page = await checkedPage(readPage, offset, chunkLimit);
+    const page = await readPage(offset, chunkLimit);
     first ??= page;
     const { orderVersion, summary } = page;
     if (!sameProjection(first, page)) {
@@ -139,12 +128,11 @@ function matchesSlice(current: LoadedSummary, page: LoadedSummary, offset: numbe
 
 async function appendSummaryPage(readPage: ReadPage, current: LoadedSummary, offset: number): Promise<LoadedSummary> {
   const limit = offset + FILE_CHANGES_PAGE_SIZE;
-  if (current.orderVersion === undefined) return readSummaryPrefix(readPage, limit);
   // Keep first-page fingerprints fresh (including same-count edits) without
   // re-reading the middle. The new tail and bounded head can be read together.
   const headLimit = Math.min(FILE_CHANGES_PAGE_SIZE, offset);
   const [head, tail] = await Promise.all([
-    checkedPage(readPage, 0, headLimit), checkedPage(readPage, offset, FILE_CHANGES_PAGE_SIZE),
+    readPage(0, headLimit), readPage(offset, FILE_CHANGES_PAGE_SIZE),
   ]);
   if (!matchesSlice(current, head, 0) || !sameProjection(current, head) || !sameProjection(head, tail)) {
     return readSummaryPrefix(readPage, limit);
@@ -180,7 +168,6 @@ export function useWorkspaceChanges({
   const refreshOffsetRef = useRef(0);
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [remoteExhausted, setRemoteExhausted] = useState(false);
   const loadedLimitRef = useRef(FILE_CHANGES_PAGE_SIZE);
   const pageGenerationRef = useRef(0);
   const loadMoreAbortRef = useRef<AbortController | null>(null);
@@ -211,7 +198,6 @@ export function useWorkspaceChanges({
     publishedRef.current = null;
     pageGenerationRef.current += 1;
     setLoadingMore(false);
-    setRemoteExhausted(false);
     wasRunningSummaryRef.current = false;
     return () => {
       loadMoreAbortRef.current?.abort();
@@ -256,10 +242,10 @@ export function useWorkspaceChanges({
         let nextOffset = 0;
         // On an unchanged live projection, sweep one bounded slice per tick.
         // Reopen and settlement still refresh every loaded row immediately.
-        if (!forced && isWorking && current?.key === scopeKey && current.orderVersion !== undefined && current.summary.files.length) {
+        if (!forced && isWorking && current?.key === scopeKey && current.summary.files.length) {
           const length = current.summary.files.length;
           const offset = refreshOffsetRef.current < length ? refreshOffsetRef.current : 0;
-          const page = await checkedPage(readPage, offset, Math.min(MAX_BACKEND_PAGE_LIMIT, length - offset));
+          const page = await readPage(offset, Math.min(MAX_BACKEND_PAGE_LIMIT, length - offset));
           if (matchesSlice(current, page, offset) && !(current.summary.isRunning && !page.summary.isRunning)) {
             const slice = page.summary.files;
             const unchanged = slice.every((file, i) => sameRow(file, current.summary.files[offset + i]));
@@ -315,14 +301,13 @@ export function useWorkspaceChanges({
   const refresh = useCallback(() => {
     invalidateFileDiffCache(runId || undefined);
     setRefreshVersion(version => version + 1);
-    setRemoteExhausted(false);
     if (!runId || runId.startsWith("pending-") || emptyScope) return;
     forceRefreshRef.current = true;
     poller.current?.wake();
   }, [runId, emptyScope]);
 
   const loadMore = useCallback(async () => {
-    if (!runId || runId.startsWith("pending-") || emptyScope || loadMoreAbortRef.current || remoteExhausted) return;
+    if (!runId || runId.startsWith("pending-") || emptyScope || loadMoreAbortRef.current) return;
     const latest = publishedRef.current;
     const current = latest?.key === scopeKey ? latest : undefined;
     const previous = current?.summary ?? getCachedFileChangeSummary(scopeKey) ?? emptyFileChangeSummary;
@@ -339,9 +324,7 @@ export function useWorkspaceChanges({
       const loaded = current ? await appendSummaryPage(readPage, current, offset)
         : await readSummaryPrefix(readPage, offset + FILE_CHANGES_PAGE_SIZE);
       if (abort.signal.aborted) return;
-      const { summary, orderVersion } = loaded;
-      setRemoteExhausted(orderVersion === undefined && summary.files.length <= offset &&
-        summary.totalFiles > summary.files.length);
+      const { summary } = loaded;
       loadedLimitRef.current = Math.max(loadedLimitRef.current, summary.files.length);
       publishSummary(loaded);
     } catch {
@@ -352,7 +335,7 @@ export function useWorkspaceChanges({
         setLoadingMore(false);
       }
     }
-  }, [emptyScope, publishSummary, remoteExhausted, runId, scopeKey, scopedIds]);
+  }, [emptyScope, publishSummary, runId, scopeKey, scopedIds]);
 
   return useMemo(() => {
     const cachedSummary = !emptyScope ? getCachedFileChangeSummary(scopeKey) : undefined;
@@ -364,7 +347,6 @@ export function useWorkspaceChanges({
       isLoaded: !runId || runId.startsWith("pending-") || emptyScope || effectiveSummary !== undefined,
       refreshVersion,
       loadingMore,
-      remoteExhausted,
       refresh,
       loadMore,
     };
@@ -375,7 +357,6 @@ export function useWorkspaceChanges({
     loadingMore,
     refresh,
     refreshVersion,
-    remoteExhausted,
     runId,
     scopeKey,
   ]);

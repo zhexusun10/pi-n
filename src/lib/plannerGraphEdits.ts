@@ -1,6 +1,3 @@
-// Live topology preview for accepted edit_graph batches. Match Pi's argument
-// preparation and primitive coercions without accepting retired tool shapes.
-
 export interface PlannerNodeEdit {
   id: string;
   task?: string;
@@ -73,8 +70,8 @@ export class PlannerGraphEditQueue {
   }
 
   finish(id: string | undefined, result: PlannerGraphResult): PlannerGraphResult[] {
-    // Historical/tail events may not have a start or a reliable call identity.
-    if (!id) return [result];
+    // A partial page can omit the start, but never infer an edit from a tool name.
+    if (!id) return [];
     // A buffered result has already consumed its arguments even if an older
     // call is still running. A duplicate end must not overwrite it.
     if (this.completed.has(id) || this.pending.get(id) !== undefined) return [];

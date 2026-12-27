@@ -8,9 +8,15 @@ engine/pi-dependencies/package.json text eol=lf
 engine/pi-dependencies/package-lock.json text eol=lf
 *.sh text eol=lf
 
+# The shell and backend embed the same reviewed protocol binding.
+api-contract.lock text eol=lf
+execution-contract.lock text eol=lf
+engine/contracts/execution.generated.ts text eol=lf
 # The Rust API exporter compares the generated TypeScript byte for byte.
+engine/contracts/run-vocabulary.generated.ts text eol=lf
 src/services/apiContract.generated.ts text eol=lf
 src/lib/runPhases.generated.ts text eol=lf
+src/lib/transcriptLimits.generated.ts text eol=lf
 
 # The offline Ambient Hook comparison hashes these renderer inputs verbatim.
 src/services/ambientHook.ts text eol=lf

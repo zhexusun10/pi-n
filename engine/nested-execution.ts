@@ -4,8 +4,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AgentSessionEvent, AgentToolCall, ExtensionToolContext } from './pi-compat.ts';
 import type { PiNestedTools } from './pi-session-compat.ts';
-import type { CallBinding, ToolCallIds } from './tool-call-identity.ts';
-import type { bindToolResults } from './tool-result-policy.ts';
+import { bindDescendant, type CallBinding, type ToolCallIds } from './tool-call-identity.ts';
+import type { bindToolResults, Promote } from './tool-result-policy.ts';
 import { bindNestedCall, nestedBinding } from './tool-scope.ts';
 import { appendToolUsage } from './tool-usage.ts';
 
@@ -13,6 +13,7 @@ type ResultMessage = Extract<Extract<AgentSessionEvent, { type: 'message_start' 
 
 type Ledger = { binding: CallBinding; recorder: ReturnType<PiNestedTools['recorder']>; committed?: 'codemode' | 'nested' };
 type Parent = { id: string; ledger: Ledger; next: number; permit?: { held: boolean } };
+type Child = Parent & { bash?: { context: Parameters<Promote>[1]; parent: string } };
 
 // A session has one FIFO for exclusive child tools. Descendants of the
 // current holder inherit the permit instead of waiting on their own parent.
@@ -20,7 +21,7 @@ export function bindNestedExecution(pi: PiNestedTools, ids: ToolCallIds,
   results: Pick<ReturnType<typeof bindToolResults>, 'nested' | 'finish'>, applies: () => boolean) {
   const { emit } = pi;
   const roots = new WeakMap<CallBinding, Parent>();
-  const scope = new AsyncLocalStorage<Parent>();
+  const scope = new AsyncLocalStorage<Child>();
   let queue = Promise.resolve();
   function root(binding: CallBinding) {
     let parent = roots.get(binding);
@@ -41,7 +42,7 @@ export function bindNestedExecution(pi: PiNestedTools, ids: ToolCallIds,
       const record = ledger.recorder.start(toolCall);
       const identity = { toolCallId: id, toolName: name, parentToolCallId };
       await emit({ type: 'tool_execution_start', ...identity, args: toolCall.arguments });
-      const child = { id, ledger, next: 1, permit: parent.permit };
+      const child: Child = { id, ledger, next: 1, permit: parent.permit };
       let release: (() => void) | undefined;
       if (!child.permit?.held && pi.sequential(ctx, name)) {
         const previous = queue;
@@ -55,13 +56,22 @@ export function bindNestedExecution(pi: PiNestedTools, ids: ToolCallIds,
       }
       const execute = () => pi.execute(ctx, toolCall, parentToolCallId, {
         signal: signal ?? parentSignal,
+        onPrepared: name === 'bash' ? context => {
+          const { args } = context;
+          if (args && typeof args === 'object' && 'background' in args && args.background === true) {
+            child.bash = { context, parent: parentToolCallId };
+          }
+        } : undefined,
         afterToolCall: results.nested(name, parentToolCallId),
         onUpdate: partialResult => {
           onUpdate?.(partialResult);
           return emit({ type: 'tool_execution_update', ...identity, args: toolCall.arguments, partialResult });
         },
       });
-      const outcome = await scope.run(child, execute).finally(release);
+      const outcome = await scope.run(child, execute).finally(() => {
+        child.bash = undefined;
+        release?.();
+      });
       results.finish(outcome);
       const { toolCall: _, ...end } = outcome;
       ledger.recorder.finish(record, end.isError, end.isError ? pi.contentText(end.result.content) : '');
@@ -84,6 +94,15 @@ export function bindNestedExecution(pi: PiNestedTools, ids: ToolCallIds,
     return children(ctx, parent, signal);
   });
   return {
+    // Child calls never occupy Pi's pending model slots. Only their own
+    // validated dispatch can transfer the wait, under the original root ID.
+    claimBash(id: string) {
+      const child = scope.getStore();
+      if (!child?.bash || child.id !== id) return;
+      const slot = child.bash;
+      child.bash = undefined;
+      return { ...slot, binding: { raw: id, id: bindDescendant(child.ledger.binding, id) } };
+    },
     commit(message: ResultMessage) {
       const ledger = roots.get(ids.binding(message.toolCallId))?.ledger;
       if (!ledger || ledger.committed) return;

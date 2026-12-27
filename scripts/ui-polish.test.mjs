@@ -1,3 +1,5 @@
+import { homeFixture } from "./fixtures/run-snapshot.ts";
+import { routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import test, { before, after } from "node:test";
 import { mkdir } from "node:fs/promises";
@@ -60,11 +62,11 @@ for (const language of ["en", "zh-CN"]) {
   test(`home and settings stay usable at desktop and phone sizes (${language})`, { timeout: 90_000 }, async () => {
     const repository = "/mock/interface-project";
     const config = { repository, model: "test/model", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-    const snapshot = { runId: "", config: null, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] },
-      nodes: {}, executions: [], events: [], mergers: [], plan: null, approved: false, paused: false, base: "", feedbackCounts: {} };
+    const snapshot = homeFixture();
+
     const results = {
       bootstrap: { config, snapshot, runs: [], conversations: [], repositoryInfo: { path: repository, name: "Interface project", branch: "main", clean: true, head: "" }, dataPath: "/mock", envOverrides: {} },
-      snapshot, snapshot_if_changed: { version: "fixed", snapshot: null }, list_plannings: [],
+      snapshot, snapshot_if_changed: { version: "fixed", snapshot, activity: [] }, list_plannings: [],
       repository_status: { repository, valid: true, error: null }, list_files: { files: [] }, list_skills: { skills: [] },
       provider_auth: { providers: [{ id: "test", name: "Test", methods: [], configured: true }], warning: null,
         models: [{ provider: "test", id: "model", name: "Model", api: "mock", available: true, contextWindow: 1000, thinkingLevels: ["off"], thinkingLevelFallbacks: {} }] },
@@ -81,7 +83,7 @@ for (const language of ["en", "zh-CN"]) {
         localStorage.setItem("pi_n_language_v1", language);
         localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Interface project", lastOpened: 1 }]));
       }, { repository, language });
-      await context.route("**/api/*", async route => {
+      await routeFixtureApi(context, async route => {
         const command = new URL(route.request().url()).pathname.slice(5);
         if (!(command in results)) errors.push(`Unexpected API: ${command}`);
         await route.fulfill({ json: { result: results[command] ?? null } });
@@ -101,24 +103,23 @@ for (const language of ["en", "zh-CN"]) {
       });
       assert.equal(homeModelPlacement, true, "home model selector sits to the left of the mode buttons");
 
+      // Responsive defaults measured on 1f4b585 (266–475px), not the
+      // previous 280–500px rail or a user-resized preference.
       for (const [width, height, expectedSidebarWidth] of [
-        [5120, 1440, 500], [3840, 1600, 500], [3440, 1440, 469], [2560, 1440, 400],
-        [1920, 1080, 350], [1680, 1050, 330], [1512, 982, 316], [1440, 900, 310],
-        [1300, 768, 298], [1280, 768, 297], [1100, 768, 282], [1024, 768, 280],
-        [961, 768, 280], [960, 768, 280],
-        [768, 600, 280], [390, 844], [320, 568], [900, 420, 280],
+        [5120, 1440, 475], [3840, 1600, 475], [3440, 1440, 445], [2560, 1440, 380],
+        [1920, 1080, 333], [1680, 1050, 314], [1512, 982, 300], [1440, 900, 295],
+        [1300, 768, 283], [1280, 768, 282], [1100, 768, 268], [1024, 768, 266],
+        [961, 768, 266], [960, 768, 266],
+        [768, 600, 266], [390, 844, 0], [320, 568, 0], [900, 420, 266],
       ]) {
         await page.setViewportSize({ width, height });
         await expectHomeLayout(page);
-        if (expectedSidebarWidth !== undefined) {
-          // Wait for the sidebar width transition across viewport changes.
-          await expect.poll(() => page.locator(".sidebar").evaluate(el => Math.round(el.getBoundingClientRect().width)), {
-            message: `expanded sidebar resolves to ${expectedSidebarWidth}px at ${width}x${height}`,
-          }).toBe(expectedSidebarWidth);
-          if (width < 1024) {
-            const composerWidth = await page.locator(".landing-screen .prompt-box-container").evaluate(el => el.getBoundingClientRect().width);
-            assert.ok(composerWidth < 680, `composer narrows instead of sidebar at ${width}px: ${composerWidth}`);
-          }
+        await expect.poll(() => page.locator(".sidebar").evaluate(el => Math.round(el.getBoundingClientRect().width)), {
+          message: `sidebar resolves to ${expectedSidebarWidth}px at ${width}x${height}`,
+        }).toBe(expectedSidebarWidth);
+        if (width < 1024) {
+          const composerWidth = await page.locator(".landing-screen .prompt-box-container").evaluate(el => el.getBoundingClientRect().width);
+          assert.ok(composerWidth < 680, `composer narrows instead of sidebar at ${width}px: ${composerWidth}`);
         }
         if (process.env.PI_N_UI_SCREENSHOTS) {
           await mkdir(process.env.PI_N_UI_SCREENSHOTS, { recursive: true });

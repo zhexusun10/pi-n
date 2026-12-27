@@ -1,3 +1,5 @@
+import { TRANSCRIPT } from "../../../../engine/contracts/execution.generated";
+import { revokeDecisions } from "../../../lib/runCapabilities";
 import type { PlanStreamEvent, PlannerAgentEvent, Snapshot } from "../../../types";
 import { PlannerGraphEditQueue, plannerEdgeEdits, plannerNodeEdits } from "../../../lib/plannerGraphEdits";
 import { closeThinkingItems, finishThinkingTags, visitThinkingTagDelta, type ThinkingTagState } from "../../../services/thinkingTranscript";
@@ -13,6 +15,8 @@ import {
 } from "../../../services/plannerStream";
 
 type Update<T> = (previous: T) => T;
+const RecordType = TRANSCRIPT.records;
+
 type PreviewEvent = Extract<PlanStreamEvent, { type: "planner" | "graph_preview" }>;
 interface TurnEffects {
   stream?: Update<PlannerStreamState>;
@@ -28,8 +32,6 @@ function planning(previous: PlannerStreamState): PlannerStreamState {
  * be batched; they never read from the mutable cursor of a later event. */
 export function createPlannerTurn() {
   const pending = new Map<string, Record<string, unknown>>();
-  // Anonymous legacy calls may pair by name, never with an identified call.
-  const toolKey = (id?: string, name?: string) => id ? `id:${id}` : `name:${name}`;
   const edits = new PlannerGraphEditQueue();
   const tags: ThinkingTagState = { inTagThinking: false };
   let authoritative = false;
@@ -44,12 +46,12 @@ export function createPlannerTurn() {
 
   function consume(event: PlannerAgentEvent | undefined, previewAllowed: boolean): TurnEffects {
     switch (event?.type) {
-      case "extension_error":
+      case RecordType.ExtensionError:
         return { immediate: true, stream: prev => applyPlannerExtensionError(prev, event) };
-      case "agent_end":
-      case "agent_settled":
+      case RecordType.AgentEnded:
+      case RecordType.Settled:
         return afterText(settlePlannerTurn);
-      case "message_start": {
+      case RecordType.MessageStart: {
         const message = event.message;
         if (message?.role === "user") {
           const id = plannerMessageSteerId(message);
@@ -62,16 +64,14 @@ export function createPlannerTurn() {
         }
         break;
       }
-      case "message_update": {
-        const update = event.assistantMessageEvent;
+      case RecordType.MessageDelta: {
+        const update = event[TRANSCRIPT.delta.body];
         switch (update?.type) {
           case "toolcall_start":
           case "toolcall_end": {
             if (update.type === "toolcall_end") {
               const part = update.toolCall;
-              const id = update.id || part?.id;
-              const name = update.toolName || part?.name;
-              if (id || name) pending.set(toolKey(id, name), update.arguments ?? part?.arguments ?? {});
+              if (part?.id) pending.set(part.id, part.arguments ?? {});
             }
             return { immediate: true, stream: prev => applyPlannerToolCallUpdate(prev, update) };
           }
@@ -98,7 +98,7 @@ export function createPlannerTurn() {
         }
         break;
       }
-      case "message_end": {
+      case RecordType.MessageEnd: {
         if (event.message?.role === "assistant") {
           return afterText(prev => applyPlannerAssistantMessageEnd(prev, event.message, event.piNReceivedAt ?? event.timestamp,
             event.piNTiming), event.message.content);
@@ -109,7 +109,7 @@ export function createPlannerTurn() {
         if (message?.role === "toolResult" && typeof message.toolCallId === "string" && message.toolCallId &&
             (message.piNResultBody || (Array.isArray(message.content) && message.content.some(part => part?.type === "image")))) {
           const toolCallId = message.toolCallId;
-          const args = pending.get(toolKey(toolCallId)) ?? {};
+          const args = pending.get(toolCallId) ?? {};
           return { immediate: true, stream: prev => {
             const call = prev.tools.find(item => item.toolCallId === toolCallId);
             if (!message.piNResultBody && call && call.status !== "running") return prev;
@@ -123,21 +123,20 @@ export function createPlannerTurn() {
         }
         break;
       }
-      case "pi_n_bash_backgrounded":
+      case RecordType.JobDetached:
         return { immediate: true, stream: prev => applyPlannerToolExecutionStart(prev, { ...event, toolName: "bash" }) };
-      case "tool_execution_start": {
-        if (event.args) pending.set(toolKey(event.toolCallId, event.toolName), event.args);
+      case RecordType.ToolStarted: {
+        if (event.toolCallId && event.args) pending.set(event.toolCallId, event.args);
         if (event.toolName === "edit_graph" && !authoritative) edits.start(event.toolCallId);
         return { immediate: true, stream: prev => applyPlannerToolExecutionStart(prev, event) };
       }
-      case "tool_execution_end": {
+      case RecordType.ToolOutcome: {
         const { toolName, toolCallId } = event;
         // Only edits need a verdict before the stream update can resolve
         // a missing/generic tool name against the existing card.
         const outcome = toolName === "edit_graph" ? toolOutcome(event) : undefined;
-        const key = toolKey(toolCallId, toolName);
-        const args = event.args ?? pending.get(key) ?? {};
-        pending.delete(key);
+        const args = event.args ?? (toolCallId ? pending.get(toolCallId) : undefined) ?? {};
+        if (toolCallId) pending.delete(toolCallId);
         const effects: TurnEffects = { immediate: true,
           stream: prev => applyPlannerToolExecutionEnd(prev, event, args, outcome) };
         // Tool cards settle immediately. Only topology changes wait for earlier
@@ -152,11 +151,11 @@ export function createPlannerTurn() {
           (state, batch) => applyPlannerGraphEditsToState(state, batch.nodes, batch.edges), prev);
         return effects;
       }
-      case "compaction_start":
-      case "compaction_end":
-      case "compaction":
+      case RecordType.Compacting:
+      case RecordType.Compacted:
+      case RecordType.Compaction:
         return { stream: prev => applyPlannerCompaction(prev, event) };
-      case "entry_appended":
+      case RecordType.Entry:
         if (event.entry?.type === "usage") return { stream: prev => applyPlannerEntryAppended(prev, event) };
         break;
     }
@@ -168,7 +167,7 @@ export function createPlannerTurn() {
       if (!event.graph) return {};
       authoritative = true;
       edits.clear();
-      return previewAllowed ? { preview: prev => ({ ...prev, graph: event.graph, plan: null }) } : {};
+      return previewAllowed ? { preview: prev => ({ ...revokeDecisions(prev), graph: event.graph, plan: null }) } : {};
     }
     const { stream, ...effects } = consume(event.event, previewAllowed);
     return { ...effects, stream: stream ? prev => stream(planning(prev)) : planning };

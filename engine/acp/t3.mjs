@@ -3,8 +3,8 @@
 import { randomUUID } from 'node:crypto';
 import { linkSync, lstatSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, join } from 'node:path';
-import { entrypoint, readAcpSettings, t3Config } from './settings.mjs';
+import { isAbsolute, join } from 'node:path';
+import { readAcpSettings, t3Config } from './settings.mjs';
 import { renameWithRetry } from '../atomic-file.mjs';
 import { samePath } from '../path-identity.mjs';
 
@@ -16,11 +16,10 @@ function sameProvider(instance, target) {
   const { commandPath, commandArgs = [] } = instance.config;
   if (typeof commandPath !== 'string' || !Array.isArray(commandArgs)) return false;
   const args = commandArgs.at(-1) === '--trust-project' ? commandArgs.slice(0, -1) : commandArgs;
-  // Respect a manually chosen ID, environment, permissions, color and disabled
-  // state. Older desktop builds used the bundled Node and two arguments.
-  if (!args.length) return !target.commandArgs.length && samePath(commandPath, target.commandPath);
-  return args.length === 2 && typeof args[0] === 'string' && samePath(args[0], entrypoint)
-    && args[1] === 'acp' && /^node(?:\.exe)?$/i.test(basename(commandPath));
+  // Compare only the current installation's launch command, not the user's
+  // choice of instance ID, permissions, color or enabled state.
+  return samePath(commandPath, target.commandPath) && args.length === target.commandArgs.length &&
+    args.every((arg, index) => arg === target.commandArgs[index]);
 }
 
 function snapshot(path) {

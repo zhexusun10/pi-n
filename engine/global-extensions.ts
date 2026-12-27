@@ -5,16 +5,16 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { renameWithRetry } from './atomic-file.mjs';
 import { isCaseInsensitive, pathKey, toHostInput } from './path-identity.mjs';
-import { fileURLToPath } from 'node:url';
 import { discoveryExtensions, type CodeMode } from './codemode-discovery.ts';
-import { bundledGoalRail } from './goal.ts';
+import { bundled, declarations as bundledExtensions, extensionRevision } from './extension-manifest.mjs';
 import { parsePiArgs, SettingsManager, type InlineExtension } from './pi-compat.ts';
 import { assertCurrentPiDirectories, resolveInstalledPackages, resolvePiCliInput } from './pi-cli-compat.ts';
 import { assertCurrentPiSettings } from './pi-storage-compat.ts';
-import { createBashTimeoutBridge, loadBundledSimpleTimeout, type BashTimeoutBridge } from './bash-timeout.ts';
+import { createBashTimeoutBridge, loadBundledSimpleTimeout } from './bash-timeout.ts';
 import { composerCommandsExtension, rpcQueueExtension } from './rpc-extensions.ts';
 import { loadBundledWebSearch } from './web-search.ts';
-import { fastId, readExtensionPreferences } from './extension-preferences.mjs';
+import { continuity } from './continuity.ts';
+import { enabledFor, fastId, readExtensionPreferences } from './extension-preferences.mjs';
 import { hasConfiguredDedicatedSearchApiInDir, publicConsentInDir } from './search-credentials.mjs';
 import workspacePolicy, { createWorkspacePolicy } from './prompt-extension.ts';
 
@@ -22,36 +22,27 @@ import workspacePolicy, { createWorkspacePolicy } from './prompt-extension.ts';
 // through jiti would load its relative SDK dependency graph a second time.
 // Import only code here: the factory captures task paths/role after binding.
 export const workspacePolicyName = 'pi-n-workspace-policy';
-export const simpleTimeoutName = 'pi-simple-timeout';
+export const simpleTimeoutName = bundled.timeout.name;
 
 export const mcpAutoCodemodeId = 'pi-n:mcp-auto-codemode';
 export const openaiCodeModeOnlyId = 'pi-n:openai-codemode-only';
+const loadedRevision = extensionRevision();
+function checkRevision() {
+  if (extensionRevision() !== loadedRevision) throw new Error('Pi runtime changed; restart Piⁿ');
+}
 const builtins = ['llama.cpp', 'codemode', 'tool-search', 'mcp'];
-export const trimId = 'npm:pi-trim';
-export const bundledTrim = fileURLToPath(new URL('../node_modules/pi-trim/extensions/index.ts', import.meta.url));
-export const continuityId = 'npm:pi-continuity';
-export const bundledContinuity = fileURLToPath(new URL('../node_modules/pi-continuity/extensions/index.ts', import.meta.url));
-export const goalRailId = 'npm:pi-goal-rail';
-export { bundledGoalRail };
-export const simpleTimeoutId = 'npm:pi-simple-timeout';
-export const bundledSimpleTimeout = fileURLToPath(new URL('../node_modules/pi-simple-timeout/extensions/index.ts', import.meta.url));
-export const webSearchId = 'npm:pi-better-web-search';
-export const bundledWebSearch = fileURLToPath(new URL('../node_modules/pi-better-web-search/extensions/index.ts', import.meta.url));
-export const webSearchExtension: InlineExtension = {
-  name: 'pi-better-web-search', factory: async pi => { await (await loadBundledWebSearch())(pi); },
-};
+// Keep the named adapter/test API, not a second registration list.
+export const { id: trimId, path: bundledTrim } = bundled.trim;
+export const { id: continuityId, path: bundledContinuity } = bundled.continuity;
+export const continuityPath = 'builtin:' + bundled.continuity.name;
+export const { id: goalRailId, path: bundledGoalRail } = bundled.goal;
+export const { id: simpleTimeoutId, path: bundledSimpleTimeout } = bundled.timeout;
+export const { id: webSearchId, path: bundledWebSearch } = bundled.search;
+export const bundledFast = bundled.fast.path;
 export { fastId };
-export const bundledFast = fileURLToPath(new URL('./fast.ts', import.meta.url));
-// Only trim is mandatory. Fast is opt-in even when a global copy was enabled.
-const bundledExtensions = [
-  { id: trimId, name: 'pi-trim', path: bundledTrim, required: true, defaultEnabled: true },
-  { id: continuityId, name: 'pi-continuity', path: bundledContinuity, required: false, defaultEnabled: true },
-  { id: goalRailId, name: 'pi-goal-rail', path: bundledGoalRail, required: false, defaultEnabled: true },
-  { id: simpleTimeoutId, name: 'pi-simple-timeout', path: bundledSimpleTimeout, required: false, defaultEnabled: true },
-  { id: webSearchId, name: 'pi-better-web-search', path: bundledWebSearch, required: false, defaultEnabled: true },
-  { id: fastId, name: 'pi-n-fast', path: bundledFast, required: false, defaultEnabled: false },
-];
-const bundledDefault = (id: string) => bundledExtensions.find(extension => extension.id === id)?.defaultEnabled ?? true;
+export const webSearchExtension: InlineExtension = {
+  name: bundled.search.name, factory: async pi => { await (await loadBundledWebSearch())(pi); },
+};
 export const globalAgentDir = () => {
   const path = toHostInput(process.env.PI_N_GLOBAL_PI_AGENT_DIR || join(homedir(), '.pi', 'agent'));
   return resolve(path === '~' || /^~[\\/]/.test(path) ? homedir() + path.slice(1) : path);
@@ -84,13 +75,14 @@ function discoveryIndex() {
   };
   let bundledPaths: Set<string> | undefined;
   function isBundled(resource: { path: string; metadata: { source: string; scope: string; baseDir?: string; packageRoot?: string } }) {
-    if (resource.path.startsWith('builtin:')) return false;
+    if (resource.path.startsWith('builtin:')) return resource.path === continuityPath;
     const { scope, baseDir, source, packageRoot } = resource.metadata;
     if (bundledExtensions.some(extension => source === extension.id || source.startsWith(`${extension.id}@`))) return true;
     // The standalone user extension also registers /fast. Leave its settings intact for Pi.
     if (scope === 'user' && baseDir && keyCase(basename(resource.path), resource.path) === 'openai-fast.ts' &&
       identity(resource.path) === identity(join(baseDir, 'extensions', 'openai-fast.ts'))) return true;
-    bundledPaths ??= new Set(bundledExtensions.map(extension => identity(extension.path)));
+    bundledPaths ??= new Set(bundledExtensions.flatMap(item =>
+      item.npm ? [identity(item.path), identity(item.directory)] : [identity(item.path)]));
     if (bundledPaths.has(identity(resource.path))) return true;
     if (!packageRoot) return false;
     const name = readPackageJsonName(packageRoot, pkgCache);
@@ -157,31 +149,11 @@ interface ExtensionState {
   webSearch?: { keenablePublic?: boolean };
 }
 function readExtensionState(directory: string): ExtensionState {
-  const parsed = readExtensionPreferences(directory);
-  const value = parsed?.overrides;
-  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.values(value).some(v => typeof v !== 'boolean')) {
-    throw new Error('Invalid Pi^n extensions.json');
-  }
-  if (Object.hasOwn(value, trimId)) throw new Error('Unsupported pi-trim override; pi-trim is required');
-  let webSearch: { keenablePublic?: boolean } | undefined;
-  if (parsed.webSearch !== undefined) {
-    if (!parsed.webSearch || typeof parsed.webSearch !== 'object' || Array.isArray(parsed.webSearch)) {
-      throw new Error('Invalid Pi^n extensions.json');
-    }
-    if (parsed.webSearch.keenablePublic !== undefined && typeof parsed.webSearch.keenablePublic !== 'boolean') {
-      throw new Error('Invalid Pi^n extensions.json');
-    }
-    if (parsed.webSearch.keenablePublic !== undefined) webSearch = { keenablePublic: parsed.webSearch.keenablePublic };
-  }
-  const fastScope = parsed.fastScope;
-  if (fastScope !== undefined && fastScope !== 'session' && fastScope !== 'global') {
-    throw new Error('Invalid Pi^n Fast scope');
-  }
-  if (parsed.codeMode !== undefined && !isCodeMode(parsed.codeMode)) throw new Error('Invalid Pi^n Code Mode');
-  return { overrides: value, fastScope, webSearch, codeMode: parsed.codeMode };
+  checkRevision();
+  return readExtensionPreferences(directory);
 }
 function resolveCodeMode(state: ExtensionState): CodeMode {
-  return state.codeMode ?? (getOverride(state.overrides, mcpAutoCodemodeId) === false ? 'off' : 'auto');
+  return state.codeMode ?? 'auto';
 }
 function openaiCodeModeOnly(state: ExtensionState) {
   return getOverride(state.overrides, openaiCodeModeOnlyId) ?? true;
@@ -228,9 +200,10 @@ export async function extensionCatalog(directory: string) {
   const state = persisted.overrides;
   const resources = await resolveGlobal();
   const { identity, isBundled, pkgCache } = discoveryIndex();
-  const extensions: PiExtension[] = bundledExtensions.map(({ defaultEnabled, ...extension }) => ({ ...extension, source: extension.id,
-    ...(extension.id === fastId ? { fastScope: persisted.fastScope ?? 'session' } : {}),
-    enabled: extension.required || (getOverride(state, extension.id) ?? defaultEnabled), bundled: true }));
+  const extensions: PiExtension[] = bundledExtensions.map(item => ({
+    id: item.id, name: item.name, path: item.path, required: item.required, source: item.id,
+    ...(item.id === fastId ? { fastScope: persisted.fastScope ?? 'session' } : {}),
+    enabled: enabledFor(item, state), bundled: true }));
   const seen = new Set(extensions.map(extension => extension.id));
   for (const resource of resources.extensions) {
     if (resource.path.startsWith('builtin:') || isBundled(resource)) continue;
@@ -242,11 +215,11 @@ export async function extensionCatalog(directory: string) {
   }
   const globalDirectory = globalAgentDir();
   const codeMode = resolveCodeMode(persisted);
-  const webSearchEnabled = getOverride(state, webSearchId) ?? bundledDefault(webSearchId);
+  const webSearchEnabled = enabledFor(bundled.search, state);
   return {
     globalDirectory,
+    extensionRevision: loadedRevision,
     codeMode,
-    mcpAutoCodemode: codeMode !== 'off',
     openaiCodeModeOnly: openaiCodeModeOnly(persisted),
     extensions,
     webSearch: {
@@ -267,10 +240,16 @@ export async function setExtensionEnabled(
     throw new Error('Unknown Pi extension');
   }
   const persisted = readExtensionState(directory);
-  if (options?.codeMode !== undefined && (id !== mcpAutoCodemodeId || !isCodeMode(options.codeMode)
-    || enabled !== (options.codeMode !== 'off'))) throw new Error('Invalid Pi^n Code Mode');
-  if (id === mcpAutoCodemodeId) persisted.codeMode = options?.codeMode ?? (enabled ? 'auto' : 'off');
-  persisted.overrides[id] = enabled;
+  if (id === mcpAutoCodemodeId) {
+    if (!isCodeMode(options?.codeMode) || enabled !== (options.codeMode !== 'off')) {
+      throw new Error('Invalid Pi^n Code Mode');
+    }
+    persisted.codeMode = options.codeMode;
+    delete persisted.overrides[id];
+  } else {
+    if (options?.codeMode !== undefined) throw new Error('Invalid Pi^n Code Mode');
+    persisted.overrides[id] = enabled;
+  }
   if (id === fastId) {
     // Configure can save a scope before Add. A plain Remove clears the global default.
     const scope = options?.fastScope ?? (enabled ? persisted.fastScope ?? 'session' : undefined);
@@ -301,13 +280,12 @@ export async function prepareHostExtensions(directory: string, role: string) {
   let preferences: ExtensionState;
   try { preferences = readExtensionState(directory); } catch { return undefined; }
   const state = preferences.overrides;
-  const enabled = (id: string) => getOverride(state, id) ?? bundledDefault(id);
   // Planner owns Bash even before tool registration. A node acquires it
   // through its workspace policy; Serial leaves Bash to the timeout adapter.
   const bridge = createBashTimeoutBridge(role);
   const [search, timeout] = await Promise.all([
-    enabled(webSearchId) ? prepareBundled(webSearchExtension.name, loadBundledWebSearch).catch(() => undefined) : undefined,
-    enabled(simpleTimeoutId)
+    enabledFor(bundled.search, state, role) ? prepareBundled(webSearchExtension.name, loadBundledWebSearch).catch(() => undefined) : undefined,
+    enabledFor(bundled.timeout, state, role)
       ? prepareBundled(simpleTimeoutName, () => loadBundledSimpleTimeout(bridge)).catch(() => undefined) : undefined,
   ]);
   return { role, search, timeout, bridge };
@@ -319,6 +297,7 @@ export type CliResourceContext = { cwd: string; settingsManager: SettingsManager
 export type ResourcePaths = { extensions: string[]; skills: string[] };
 export type CliDiscovery = (context: CliResourceContext) => Promise<ResourcePaths & {
   extensionFactories: InlineExtension[];
+  filterExplicit(paths: string[]): string[];
   refreshPaths(live: CliResourceContext): Promise<ResourcePaths>;
 }>;
 
@@ -358,12 +337,9 @@ export async function executionResources(input: string[], defaultDirectory: stri
     directory, projectTrusted: parsed.projectTrustOverride ?? false,
     discoverExtensions: workspace && extensions, discoverSkills: workspace && !parsed.noSkills,
     builtinCodeMode: codeMode === 'auto', builtinMcp: !parsed.noMcp,
-    continuity: extensions && (workspace || role === 'merger'),
-    // Idle commands use Direct's policy. Compile nodes and Merger never run goals.
-    goals: extensions && (boundRole === 'planner' || boundRole === 'direct'),
+    role: boundRole ?? '', extensions,
   };
-  const simpleTimeoutEnabled = extensions && (workspace || role === 'merger')
-    && (getOverride(state, simpleTimeoutId) ?? bundledDefault(simpleTimeoutId));
+  const simpleTimeoutEnabled = enabledFor(bundled.timeout, state, selection.role, extensions);
   // A home Planner installs the workspace bash tool only at Run admission.
   // Keep its timeout settings on the bridge even before that host exists.
   const bridge = prepared?.bridge ?? createBashTimeoutBridge(foregroundOnly ? 'foreground' : boundRole);
@@ -388,7 +364,7 @@ export async function executionResources(input: string[], defaultDirectory: stri
         extensionFactories.push(a2aExtension(directory, discovery.bindDelegation));
       }
     }
-    if (getOverride(state, webSearchId) ?? bundledDefault(webSearchId)) {
+    if (enabledFor(bundled.search, state, selection.role, extensions)) {
       extensionFactories.push(prepared?.search ?? webSearchExtension);
     }
     if (selection.builtinCodeMode) {
@@ -409,13 +385,35 @@ export async function executionResources(input: string[], defaultDirectory: stri
     });
   }
 
+  // Keep continuity in its original path order (before /goal), including
+  // on reload. Pi only runs this factory when resourcePaths selects it.
+  if (extensions && bundled.continuity.roles.includes(selection.role)) {
+    extensionFactories.push({ name: bundled.continuity.name, builtin: true, factory: continuity });
+  }
+
   // Pi retains the selected factories for this loader. A trust decision or a
   // reload rescans files and overrides without constructing another set of
   // clients, script policies or Bash bridges from a different Harness choice.
   const paths = await resourcePaths(selection, state, context);
   return {
     ...paths, extensionFactories,
-    refreshPaths: (live = context) => resourcePaths(selection, readExtensionState(directory).overrides, live),
+    // Pi has resolved the CLI paths. An explicit reference to the managed
+    // copy cannot bypass Remove or register the raw package beside its adapter.
+    filterExplicit(paths: string[]) {
+      if (!paths.length) return paths;
+      const { isBundled } = discoveryIndex();
+      return paths.filter(path => !isBundled({ path, metadata: { source: path, scope: 'cli' } }));
+    },
+    refreshPaths: async (live = context) => {
+      const next = readExtensionState(directory);
+      // Pi keeps the original inline factories and their Bash bridge. Never
+      // reload an obsolete factory after its grant has changed.
+      if ([bundled.search, bundled.timeout].some(item =>
+        enabledFor(item, state, selection.role, extensions) !== enabledFor(item, next.overrides, selection.role, extensions))) {
+        throw new Error('Pi extension factories changed; restart the session');
+      }
+      return resourcePaths(selection, next.overrides, live);
+    },
   };
 }
 
@@ -423,7 +421,7 @@ type ResourceSelection = {
   directory: string; projectTrusted: boolean;
   discoverExtensions: boolean; discoverSkills: boolean;
   builtinCodeMode: boolean; builtinMcp: boolean;
-  continuity: boolean; goals: boolean;
+  role: string; extensions: boolean;
 };
 
 async function resourcePaths(selection: ResourceSelection, state: ExtensionState['overrides'],
@@ -530,15 +528,13 @@ async function resourcePaths(selection: ResourceSelection, state: ExtensionState
         }
       }
     }
-    if (discoverExtensions && (getOverride(state, fastId) ?? bundledDefault(fastId))) {
-      extensions.push(bundledFast);
+  }
+  // Factories above own their adapters. Required trim remains last even
+  // with --no-extensions. Reload derives paths from the live overrides.
+  for (const item of bundledExtensions) {
+    if (!item.factory && !item.required && enabledFor(item, state, selection.role, selection.extensions)) {
+      extensions.push(item === bundled.continuity ? continuityPath : item.path);
     }
-  }
-  if (selection.continuity && (getOverride(state, continuityId) ?? bundledDefault(continuityId))) {
-    extensions.push(bundledContinuity);
-  }
-  if (selection.goals && (getOverride(state, goalRailId) ?? bundledDefault(goalRailId))) {
-    extensions.push(bundledGoalRail);
   }
   extensions.push(bundledTrim);
   return { extensions, skills };

@@ -74,16 +74,18 @@
 - **[Coding Agents Harness Tax](https://arena.ai/blog/coding-agents-harness-tax)** *（Arena.ai, 2026）* 在 SWE-bench Lite 与 Terminal-Bench 2.0 上评测了 Claude Code、Codex CLI 与 Pi 的 21 组模型–Harness 组合：Claude Code 的平均初始上下文超过 Pi 的 **10×**，在任务成功率基本持平的前提下成本高达 Pi 的 **1.5–2.0×**；在 12 组 Anthropic/OpenAI 对比中，非原生 Harness 在 **9 组**里取得了更高成功率（例如 GPT-5.6 Sol 在 Terminal-Bench 2.0 上用 Pi 达到 **83.3% vs. Codex 78.9%**，而成本仅约一半）。
 - **[Finding the Right Fit: Model-Harness Interactions across Agent Tasks](https://arxiv.org/html/2610.00917v1)** *（Li et al., arXiv:2610.00917, 2026）* 在 TUA-Bench、ALE-CLI 与 Terminal-Bench 4 上评测了 66 组配置：GPT-6 Astra 凭借 **Pi 的极简框架**拿下 ALE-CLI 与 Terminal-Bench 4 最高分——两项均超越原生 Codex（`+2.15` 与 `+4.76` 分），并在 Terminal-Bench 4 上以**不到 1/4 的单任务成本**（`$4.66` vs. `$19.94`）反超 DeepSeek Harness（`60.32%` vs. `52.38%`）。
 
-**但 Pi 是一个极简运行时，而不是能直接开箱即用的产品。** Pi 仓库有着极其克制的边界——任何不属于最简 Agent Loop 的能力都不进入核心源码。这让 Pi 保持纯净，却也在真实工程中留下了四处高频痛点：
+**但 Pi 是一个极简运行时，而不是能直接开箱即用的产品。** Pi 仓库有着极其克制的边界——任何不属于最简 Agent Loop 的能力都不进入核心源码。这让 Pi 保持纯净，却也在真实工程中留下了五个高频痛点：
 
 - **缺少开箱即用的 `web_search`** — 真实开发离不开查最新文档、RFC 与 API 变更，但裸 Pi 出厂不带联网搜索工具。
 - **Loop 边界的鲁棒性隐患** — 裸 Pi 的 `bash` 没有默认超时。[Li et al. (§5.1)](https://arxiv.org/html/2610.00917v1#S5.SS1) 记录了 **34 次 Pi 运行**静默挂在最后一条命令上，直到任务超时。模型拿不到 tool result，就连自我修复的机会也没有。触及 output limit 或流式断连时，同样需要在会话边界恢复执行。
+- **长任务阻塞对话** — 原生 Pi 执行 Bash 命令或 Code Mode 脚本时，模型必须等任务结束才能处理新指令。即使手动将命令放到后台，Pi 也不会在任务完成时自动把结果交给模型。
 - **冗余的上下文开销** — Pi 默认系统提示词里的 tool section 重复了工具 Schema 中已有的 description，还附带 Pi 自身的文档索引。进入多轮执行后，反复回填的构建日志和测试输出又会迅速挤占上下文。
 - **缺少开箱即用的工作台体验** — 内联 Diff、过程折叠阅读、停靠终端、多工作区管理与零配置安装包，都需要开发者自己拼装。
 
 我们非常认同 Pi 守住极简内核的克制——**也正是这份克制，催生了 Pi<sup>n</sup>。** 与其在 System Prompt 里反复提醒模型「记得给命令设超时」，我们更愿意给 `bash` 一个 `120s` 的默认值。**能在 Runtime 解决的问题，就不必让模型每一轮都为它花 Token。**
 
 - **五款插件默认启用** — `pi-trim` 精简系统提示词，`pi-simple-timeout` 和 `pi-continuity` 负责命令超时与中断续跑，`pi-better-web-search` 提供联网检索。使用 `/goal` 时，`pi-goal-rail` 会在模型首次声明完成后，驱动它按原始目标逐项复查。
+- **[Bash 和 Code Mode 异步执行](#code-mode)** — Pi<sup>n</sup> 让任务在后台继续运行，模型可以同时处理新指令。任务完成后，结果自动送回原对话，无需模型反复查询进度。
 - **原生桌面端，开箱即用** — macOS / Windows 安装包内置 Rust 后端、Pi 和私有 Node.js `22.19.0`，并按需提供便携 Git。当前源码锁定 Pi `1.12.0`，已发布的安装包仍使用各自发布时的 Pi 版本。沿用 Pi 的 OAuth / API Key、`models.json`、MCP、Skills 与外部扩展。Linux 提供免编译浏览器发布包。
 - **[用 T3 Code 远程编程](docs/t3-code.md)** — Piⁿ 支持 **ACP v1 和 v2 预览版**，在运行 T3 Code 服务的电脑上接入 Piⁿ 后，就能从其他设备远程使用 **Direct** 和 **Compile**，无需保持 Piⁿ 工作台打开。
 - **[A2A 双向接入](docs/a2a.md#中文)** — 在 Direct、Planner 和图节点中用 `a2a` 工具调用已配置的 Agent，或单独启动带身份验证的 A2A 1.0 服务，让其他 Agent 调用 Piⁿ。Direct 会公开可用工具名并允许令牌持有人使用工具。默认关闭，在 **设置 → 集成** 打开「启用 A2A 接入」查看配置路径和启动命令。
@@ -121,17 +123,38 @@
 - **Prompt Cache 可观测性** — 展开 **会话信息** 查看上下文占用、缓存读写量和命中率。前台请求的命中率与后台缓存刷新开销分开统计。
 - **Steer / Queue** — 默认 **Steer** 在下一次模型调用前注入补充指令，**Queue** 等当前轮最终回复后再发送。`Option+S` / `Alt+S` 立即打断并发送，`Option+Q` / `Alt+Q` 撤回未读消息。可在 **Settings → UI** 切换默认行为。
 
-### Code Mode
+<a name="code-mode"></a>
 
-模型可以用一段 JavaScript [串联多次工具调用](docs/user-guide.md#code-mode)。
+### Code Mode：后台执行与按需查询工具
 
-我们在模型的执行轨迹中发现，即使提示词已经给出了某个工具的完整定义，模型有时仍会花好几轮调用 `api()` 搜索这个工具。原因在于 Pi 原生提示词中的 `Before first use`（首次使用前）有歧义，容易让模型误以为必须先搜索才能调用工具。Pi<sup>n</sup> 将其改为 `To discover tools`（需要查找工具时），明确已知工具可以直接调用。
+以下改进适用于所有支持 Pi 内置 Code Mode 的模型：
 
-Pi 默认不支持在后台运行 Code Mode 脚本，Pi<sup>n</sup> 增加了这项功能。
+- **后台执行。** 模型可以主动在后台运行脚本。你用 Steer 追加指令时，Pi<sup>n</sup> 也能把正在运行的脚本转到后台，无需中断或重启。脚本完成后，Pi<sup>n</sup> 自动送回结果，必要时唤醒空闲的模型。
+- **按需查询工具。** Pi 的提示词容易让模型误以为首次调用工具前必须先查询用法。Pi<sup>n</sup> 明确告诉模型：已知用法的工具可以直接调用，只有缺少信息时才需要查询。这样可以减少不必要的模型请求。
 
-用 Steer 追加指令时，运行超过 500 毫秒还没结束的脚本会转到后台。模型无需等脚本结束就能处理新指令，带来类似 Codex 的实时插入体验。
+#### OpenAI Responses：精简工具声明
 
-用 `/bg` 查看任务，或用 `/bg stop <id>` 停止指定任务。
+Pi 和 Codex CLI 都会向 GPT-6.3 Astra 发送一段描述脚本输入格式的 Lark 语法。Pi<sup>n</sup> 在「仅 Code Mode」下优先使用自由文本输入（Freeform Text），省去这段声明，同时保留 Pi 的参数检查、沙箱隔离和工具权限。
+
+在 GPT-6.3 Astra 的对照测试中，模型生成的脚本完全相同，**工具声明从原生 Pi 的 230 降至 139 tokens（−39.6%）**。
+
+<details>
+<summary>查看 Pi、Codex CLI 和 Piⁿ 的差异与实测条件</summary>
+
+| GPT-6.3 Astra | Pi 1.12.0 | Codex CLI 0.180.0 | Pi<sup>n</sup> |
+|---|---|---|---|
+| 脚本输入格式 | Lark Grammar | Lark Grammar | **Freeform Text** |
+| 顶层并行工具调用 | 默认允许 | 关闭（Responses Lite） | 关闭 |
+| 脚本内部并行 | 支持 | 支持 | 支持 |
+| 长任务处理 | 前台等待 | `exec` 让出控制权后用 `wait` 获取结果 | **后台执行，完成时自动通知** |
+
+**用量实测。** 在 GPT-6.3 Astra（`low`）的两次真实 API 请求中，我们使用相同的精简提示和工具描述，只改变输入格式。两次均未命中缓存，输出均为 18 tokens。省下的 91 个输入 Token 仅指相对原生 Pi 的工具声明差额，不代表完整任务成本或相对 Codex CLI 的降幅。
+
+**并行与兼容性。** 我们用本地模拟接口检查了 Codex CLI 的实际请求。与 [Codex CLI 的 Responses Lite 策略](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/client.rs#L1525)一致，Pi<sup>n</sup> 请求每次回复最多调用一次顶层工具，脚本内部仍能用 `Promise.allSettled()` 并行操作。网关若明确拒绝 `parallel_tool_calls: false`，只省略该参数；若拒绝 Freeform，则回退到 Pi 的 Grammar 或 JSON 格式。
+
+</details>
+
+首条消息使用 `openai` 或 `openai-codex` 模型的新会话默认启用「仅 Code Mode」。使用兼容 Responses 接口的第三方模型时，可在 **设置 → Harness** 手动选择「仅 Code Mode」以启用同样的协议优化。[Code Mode 设置与后台任务 →](docs/user-guide.md#code-mode)
 
 <p align="center">
   <picture>
@@ -156,7 +179,7 @@ Pi 默认不支持在后台运行 Code Mode 脚本，Pi<sup>n</sup> 增加了这
 
 ### Codex 和 Claude 的实时套餐额度
 
-侧栏底部实时显示套餐剩余额度。带菱形的单环表示每周额度；双环的外环表示每周额度，内环表示 5 小时额度。悬停或轻点圆环即可查看剩余百分比和重置时间。可在 **设置 → UI** 中分别开关 Codex 和 Claude 的额度环。
+侧栏底部实时显示套餐剩余额度。Codex 额度环中央是菱形。有两种限额时，上弧表示 5 小时额度，下弧表示每周额度；只有每周限额时，整环表示每周额度。Claude 的内环表示 5 小时额度，外环表示每周额度。悬停或轻点圆环即可查看剩余百分比和重置时间。可在 **设置 → UI** 中分别开关 Codex 和 Claude 的额度环。
 
 <p align="center">
   <picture>
@@ -270,7 +293,7 @@ Pi 默认不支持在后台运行 Code Mode 脚本，Pi<sup>n</sup> 增加了这
 1. **节点任务可独立理解** — 依赖边传递工作区成果，不传递对话。[默认 Planner](backend/resources/prompts/planner.md) 会把关键决策、具体做法和检查方法写进任务。负责集成或验收的节点还会拿到预期的端到端行为，知道各部分实现不一致时该以什么为准。[查看示例](docs/user-guide.md#what-a-node-receives)。
 2. **No Supervisor in the Execution Loop（执行循环零主管）** — Planner 编译出执行图后即彻底退出调度循环，没有居中传话、反复总结或消耗 Token 的“主管 LLM”。
 3. **Deterministic（全链路确定性）** — 依赖解析、有界并发（2–40 并发）、按节点分配工作区（独立工作区使用 macOS Seatbelt / Linux `bubblewrap` 沙箱）、重试、失效重算与按需写回全部由确定性 Rust 状态机驱动。
-4. **自主闭环与有界反馈** — **Auto Approve** 与 **任务后 Planner 复盘** 默认开启，交付后自动审查仓库并推进后续迭代；**Feedback** 也默认开启，测试或审查节点可在预算内要求上游节点返工。
+4. **自主闭环与有界反馈** — **Auto Approve** 与 **任务后 Planner 复盘** 默认开启，交付后自动审查仓库并推进后续迭代；**Feedback** 默认关闭，开启后支持在执行图中添加反馈回路，让节点根据下游反馈优化。
 5. **节点级恢复** — 独立工作区内，单个节点失败或暂停时，无依赖关系的分支继续执行。重试复用原会话和工作区。共享节点需要的上游成果按需写回，不必等待无关的独立分支。[恢复与重试 →](docs/user-guide.md#recover-without-starting-over)
 6. **拒绝预定义“角色扮演”** — 每个节点都是全能力的通用 Pi Coding Agent，专业化完全源于任务目标与继承的代码状态。
 
@@ -281,7 +304,7 @@ Pi 默认不支持在后台运行 Code Mode 脚本，Pi<sup>n</sup> 增加了这
 | **最佳场景** | 日常编码、Bug 修复、强耦合线性改动 | 多条独立工作流并行（数据库 + API + 前端 + Worker + E2E） |
 | **Coding Agent** | 单个增强版 Pi Agent（+ 默认插件） | 多节点执行图（DAG + 可选有界反馈） |
 | **规划与审批** | 立即执行 | 编译执行图；默认开启自动批准与任务后 Planner 复盘 |
-| **工作区策略** | 直接操作源项目 | 由 Planner 为每个节点选择共享源目录或独立工作区。 |
+| **工作区策略** | 直接操作源项目 | 默认所有节点共享源工作区。开启「独立工作区」后，Planner 可为每个节点选择工作区。 |
 | **调度引擎** | 顺序执行 | Rust 依赖感知、有界并发调度（2–40 并发） |
 
 > **提示：** 可在 **Settings → Compile模式设置** 中调整反馈预算或关闭 **启用 Feedback**。
@@ -337,10 +360,9 @@ Hook 卡片支持查看最近活动、修改规则、暂停与恢复。一次性
 无需单独安装 Node.js、npm、Rust 或 Git——桌面端已内置编译好的 Rust 后端、锁定 Pi 运行时、内置插件与私有 Node.js `22.19.0`，若本机缺少可用 Git 将在首次启动自动下载并校验便携版 Git。
 
 <details>
-<summary>数据目录、旧版无感迁移与签名应用内更新</summary>
+<summary>数据目录与签名应用内更新</summary>
 
 - **数据存储：** 桌面端运行数据保存在系统应用数据目录（macOS 为 `~/Library/Application Support/io.github.zhexusun10.pi-n/data`，Windows 为 `%APPDATA%\io.github.zhexusun10.pi-n\data`），模型凭据共享 `~/.pi-n/pi-agent`。
-- **无感迁移：** 首次启动若检测到旧版 `.pi-n` 目录（或 `PI_N_LEGACY_DATA_DIR`），会在独占锁保护下原子复制并完整保留原目录。
 - **应用内更新：** 已签名发布版本可在 **Settings → 应用更新** 中完成签名校验并自动更新（macOS 原地替换并重启；Windows 交由已签名 NSIS 安装程序完成）。
 
 </details>

@@ -1,4 +1,5 @@
 import { expect } from "@playwright/test";
+import { fixtureFileChanges } from "./current-api.mjs";
 import { registerUiFixtureServer } from "./ui-fixture-server.mjs";
 
 export async function expectClosed(page, trigger) {
@@ -68,7 +69,7 @@ export function registerWorkspaceChanges(file) {
           await route.fulfill({ status: 503, json: { error: "temporary read failure" } });
           return;
         }
-        await route.fulfill({ json: { result: { ...result, executionIds: body.executionIds ?? null } } });
+        await route.fulfill({ json: { result: fixtureFileChanges(body, result.summary) } });
         return;
       }
       if (command === "get_file_diff") {
@@ -90,8 +91,7 @@ export function registerWorkspaceChanges(file) {
       if (command === "get_file_changes") {
         const body = route.request().postDataJSON();
         const summary = await page.evaluate(() => window.changesAudit.summary);
-        await route.fulfill({ json: { result: { runId: body.runId, executionId: null,
-          executionIds: body.executionIds ?? null, summary } } });
+        await route.fulfill({ json: { result: fixtureFileChanges(body, summary) } });
         return;
       }
       const defaults = { list_files: { files: [] }, list_skills: { skills: [] }, get_merger_prompt: { prompt: "Resolve the conflict." } };

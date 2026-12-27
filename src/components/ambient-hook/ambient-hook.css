@@ -173,7 +173,6 @@
 .ambient-hook-status[data-status="active"] { background: var(--status-success-subtle); color: var(--status-success-strong); }
 .ambient-hook-status[data-status="active"] i { background: var(--status-success); }
 .ambient-hook-status[data-status="invalid"] { background: var(--status-danger-subtle); color: var(--status-danger-strong); }
-.ambient-hook-status[data-status="degraded"] { background: var(--status-warning-subtle); color: var(--status-warning-text); }
 .ambient-hook-status[data-status="pending"] { background: var(--brand-subtle); color: var(--brand-active); }
 .ambient-hook-overview > :nth-child(2) { font-size: 12px; line-height: 18px; color: var(--text-secondary); margin-top: 4px; overflow-wrap: anywhere; }
 .ambient-hook-overview p.ambient-hook-problem, .ambient-hook-receipt[data-outcome="failed"] span { color: var(--status-danger-strong); }

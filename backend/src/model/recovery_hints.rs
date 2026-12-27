@@ -10,6 +10,8 @@ struct RecoveryIndex<'a> {
     running: BTreeSet<&'a str>,
     own_blocks: BTreeSet<&'a str>,
     managed_preparation: BTreeSet<&'a str>,
+    failed: BTreeSet<&'a str>,
+    interrupted: BTreeSet<&'a str>,
 }
 
 enum BlockOrigin<'a> {
@@ -40,7 +42,7 @@ impl<'a> FailureHistory<'a> {
                 && state
                     .nodes
                     .get(name)
-                    .is_some_and(|node| merger.revision == 0 || merger.revision == node.revision)
+                    .is_some_and(|node| merger.revision == node.revision)
             {
                 mergers.insert(merger.id.as_str(), name);
             }
@@ -48,9 +50,9 @@ impl<'a> FailureHistory<'a> {
         let mut prepared = BTreeSet::new();
         let mut failures = BTreeMap::new();
         let mut blocks = BTreeMap::new();
-        let mut previous: Option<&EventKind> = None;
-        for event in &state.events {
-            match &event.kind {
+        let positions = state.review_history.read(&state.events);
+        for &i in &positions.recovery {
+            match &state.events[i].kind {
                 EventKind::Started { execution, .. } => {
                     blocks.remove(execution.node.as_str());
                 }
@@ -73,7 +75,7 @@ impl<'a> FailureHistory<'a> {
                         execution_id: Some(id),
                         error: failure,
                         ..
-                    }) = previous
+                    }) = state.events[..i].last().map(|e| &e.kind)
                     {
                         if owner == node && error.kind() != FailureKind::UpstreamBlocked {
                             blocks.insert(
@@ -94,7 +96,6 @@ impl<'a> FailureHistory<'a> {
                 }
                 _ => {}
             }
-            previous = Some(&event.kind);
         }
         Self {
             prepared,
@@ -142,6 +143,8 @@ impl<'a> RecoveryIndex<'a> {
             .as_ref()
             .is_some_and(|config| config.environment.is_some());
         let mut own_blocks = BTreeSet::new();
+        let mut failed = BTreeSet::new();
+        let mut interrupted = BTreeSet::new();
         // Admission failures have no Started/Failed pair. Do not attribute
         // them to an older attempt (which might even have completed).
         let mut managed_preparation: BTreeSet<_> = state
@@ -165,7 +168,11 @@ impl<'a> RecoveryIndex<'a> {
             if managed && preparation && node.status == "failed" {
                 managed_preparation.insert(name);
             }
-            if node.status != "blocked" {
+            if node.status == "failed" {
+                failed.insert(name);
+                if node.is_user_paused() {
+                    interrupted.insert(name);
+                }
                 continue;
             }
             let own = match history.blocks.get(name) {
@@ -180,6 +187,9 @@ impl<'a> RecoveryIndex<'a> {
             };
             if own {
                 own_blocks.insert(name);
+                if history.failures.get(execution.id.as_str()).is_some_and(|kind| kind.interrupted()) {
+                    interrupted.insert(name);
+                }
             }
         }
         Self {
@@ -188,11 +198,66 @@ impl<'a> RecoveryIndex<'a> {
             running,
             own_blocks,
             managed_preparation,
+            failed,
+            interrupted,
         }
+    }
+
+    fn roots(&self) -> BTreeSet<String> {
+        self.failed.iter().chain(&self.own_blocks).chain(&self.managed_preparation)
+            .map(|name| (*name).to_owned()).collect()
     }
 }
 
 impl Snapshot {
+    fn retry_workspace_clear(
+        &self, name: &str, previous: Option<&Execution>, latest: Option<&Execution>,
+        check: WorkspaceCheck,
+    ) -> bool {
+        (!self.phase.publishing()
+            || previous.is_some_and(|e| self.retry_beside_publication(e, check)))
+            && !self.mergers.iter().filter(|m| m.status == "running").any(|merger| {
+                (!self.planner_workspaces() && self.isolated_workspaces != Some(true))
+                    || merger.node.strip_prefix("merge:") == Some(name)
+                    || latest.is_some_and(|execution| check.same(
+                        std::path::Path::new(&execution.worktree),
+                        std::path::Path::new(&merger.worktree),
+                    ))
+            })
+    }
+
+    pub(crate) fn retry_workspace_available(&self, name: &str) -> bool {
+        self.retry_workspace_clear(name, self.latest_attempt(name),
+            self.executions.iter().rev().find(|e| e.node == name), WorkspaceCheck::Physical)
+    }
+
+    /// Check the recorded owner before reserving any irreversible Git work.
+    /// Physical ownership and the sealed base are still checked at use.
+    pub(crate) fn resolution_target(&self, name: &str) -> Result<&Execution, &'static str> {
+        let activity = self.activity_facts();
+        if !self.has_version() || !self.approved || activity.planner_running
+            // A failed publication has no writer. Its pinned heads stay
+            // frozen while a different private conflict is resolved.
+            || activity.has_active_executions() || activity.publishing
+            || self.result_writer_active() || self.pending_planner_edit().is_some()
+            || !self.nodes.get(name).is_some_and(|n| {
+                n.status == "blocked" && !n.dependency_blocked() && !n.admission_blocked()
+            })
+        {
+            return Err("Pause first and select a blocked node");
+        }
+        let execution = self.executions.iter().rev().find(|e| e.node == name)
+            .filter(|e| e.status == "failed" && !self.stale_node_attempt(e))
+            .ok_or("No current failed workspace to resolve")?;
+        let history = FailureHistory::new(self);
+        match history.blocks.get(name) {
+            Some(BlockOrigin::Attempt { id, .. }) if *id == execution.id
+                && history.failures.get(id) == Some(&FailureKind::WorkspaceConflict) => Ok(execution),
+            Some(BlockOrigin::Merger) if self.node_has_own_blocked_failure(name) => Ok(execution),
+            _ => Err("No recorded workspace conflict for this attempt"),
+        }
+    }
+
     pub fn node_has_own_blocked_failure(&self, name: &str) -> bool {
         self.nodes
             .get(name)
@@ -212,6 +277,18 @@ impl Snapshot {
         }
     }
 
+    pub fn interrupted_nodes(&self) -> Vec<String> {
+        RecoveryIndex::new(self).interrupted.into_iter().map(str::to_owned).collect()
+    }
+
+    pub fn failed_retry_nodes(&self) -> Vec<String> {
+        RecoveryIndex::new(self).failed.into_iter().map(str::to_owned).collect()
+    }
+
+    pub(crate) fn recovery_roots(&self) -> Vec<String> {
+        RecoveryIndex::new(self).roots().into_iter().collect()
+    }
+
     pub fn preparation_failed_nodes(&self) -> Vec<String> {
         let index = RecoveryIndex::new(self);
         index
@@ -222,9 +299,16 @@ impl Snapshot {
     }
 }
 
-pub(super) fn project(state: &Snapshot, planner: &super::PlannerProjection<'_>) -> (bool, BTreeSet<String>) {
+pub(super) fn project(
+    state: &Snapshot, activity: RunActivityFacts,
+) -> (bool, BTreeSet<String>) {
+    if !state.has_version() || state.result_writer_active() || state.pending_planner_edit().is_some()
+        || activity.planner_running || state.phase == RunPhase::Planning
+    {
+        return (false, BTreeSet::new());
+    }
     if state.phase == RunPhase::Completed {
-        return (planner.can_resume_review(), BTreeSet::new());
+        return (false, BTreeSet::new());
     }
     if state.paused_direct_task() {
         return (true, BTreeSet::from(["task".into()]));
@@ -241,31 +325,13 @@ pub(super) fn project(state: &Snapshot, planner: &super::PlannerProjection<'_>) 
         return (false, BTreeSet::new());
     }
     let index = RecoveryIndex::new(state);
-    let candidates: BTreeSet<_> = state
-        .nodes
-        .iter()
-        .filter_map(|(name, node)| {
-            (node.admission_blocked()
-                || (node.status == "failed"
-                    && index
-                        .active
-                        .get(name.as_str())
-                        .is_some_and(|e| e.status == "failed"))
-                || index.own_blocks.contains(name.as_str()))
-            .then(|| name.clone())
-        })
-        .collect();
+    let candidates = index.roots();
     let can_resume = state.recovery_is_idle() && !candidates.is_empty();
     if candidates.is_empty() || (state.paused && state.graph.nodes.len() != 1) {
         return (can_resume, BTreeSet::new());
     }
     let children = crate::compiler::DependencyIndex::children(&state.graph);
     let unready = state.unready_graph_inputs(&children);
-    let mergers: Vec<_> = state
-        .mergers
-        .iter()
-        .filter(|merger| merger.status == "running")
-        .collect();
     let nodes = candidates
         .into_iter()
         .filter(|name| {
@@ -280,17 +346,8 @@ pub(super) fn project(state: &Snapshot, planner: &super::PlannerProjection<'_>) 
                         || node.pending_intent() == TurnIntent::Standalone,
                         |e| state.is_standalone(e),
                     ))
-                && (!publishing || previous.is_some_and(|e| state.retry_during_publication(e)))
-                && !mergers.iter().any(|merger| {
-                    (!dag && state.isolated_workspaces != Some(true))
-                        || merger.node == format!("merge:{name}")
-                        || index.latest.get(name.as_str()).is_some_and(|execution| {
-                            crate::path_identity::same_path(
-                                std::path::Path::new(&execution.worktree),
-                                std::path::Path::new(&merger.worktree),
-                            )
-                        })
-                })
+                && state.retry_workspace_clear(name, previous.copied(),
+                    index.latest.get(name.as_str()).copied(), WorkspaceCheck::Recorded)
         })
         .collect();
     (can_resume, nodes)

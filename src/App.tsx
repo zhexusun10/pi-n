@@ -192,8 +192,8 @@ export default function App() {
     setModal("search");
   });
 
-  const approve = useStableCallback(() => graph.control("approve"));
-  const saveGraph = useStableCallback(graph.save);
+  const approve = () => graph.control("approve");
+  const saveGraph = graph.save;
   const saveConfig = useStableCallback(settingsActions.handleSaveConfig);
 
   const desktopTitlebar = useDesktopTitlebar();
@@ -449,6 +449,8 @@ export default function App() {
                   <ConversationBranches.Provider value={branches}>
                   <Workbench
                     key={session.workbenchKey}
+                    generation={foregroundGeneration.current}
+                    plannerBase={isPlanning ? snapshots.latest(state.runId) : undefined}
                     state={state}
                     transcriptRunId={planner.transcriptRunId}
                     composerDrafts={session.composerDrafts}

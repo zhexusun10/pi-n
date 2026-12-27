@@ -95,8 +95,8 @@ export function useSelectedNodeState(options: UseSelectedNodeStateParams) {
     : null;
   const nodeTurns = useMemo(() => selectedNode ? projectTurns<NodeTurn>(
     { id: `turn-0-${selectedNode.id}`, isInitial: true, executions: [] }, nodeMessages, attempts,
-    (message, executions) => ({ id: message.id, isInitial: false, userMessage: message, executions }), isMerger,
-  ) : [], [selectedNode?.id, isMerger, attempts, nodeMessages]);
+    (message, executions) => ({ id: message.id, isInitial: false, userMessage: message, executions }),
+  ) : [], [selectedNode?.id, attempts, nodeMessages]);
   // A Merger has its own process, independent of the node's preparation cycle.
   const readyForDispatch = state.approved && !!selectedNode &&
     nodeDependenciesCompleted(state.graph, state.nodes, selectedNode.id);

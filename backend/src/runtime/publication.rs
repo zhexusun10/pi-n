@@ -53,10 +53,80 @@ impl Runtime {
                 }),
             })?;
         }
-        if self.state.phase.publishing() {
-            self.emit(EventKind::PublicationFailed { error: "Publication interrupted. Results and any pending merge are preserved; retry publication to verify and continue.".into() })?;
+        // If the original transaction won, the journal may already be
+        // retired. Only an immediately adjacent final handoff can still owe
+        // settlement. Never infer it from a historical published_head.
+        if self.state.phase == RunPhase::Running
+            && self.can_settle_delivery(&[])
+            && matches!(self.state.events.last().map(|event| &event.kind),
+                Some(EventKind::PublicationCompleted { head })
+                    if self.state.publication.as_ref().and_then(|p| p.head.as_ref()) == Some(head))
+        {
+            self.commit_recovered_publication(vec![EventKind::Settled])?;
+        } else if self.state.phase.publishing() {
+            match self.recovered_delivery_events() {
+                Ok(events) => self.commit_recovered_publication(events)?,
+                Err(reason) => self.emit(EventKind::PublicationFailed {
+                    error: format!("Publication interrupted; installation unknown. Manually verify the original branch, HEAD, index and files before retrying. {reason}"),
+                })?,
+            }
         }
         Ok(())
+    }
+
+    /// The scheduler freezes the exact inputs before launching the worker.
+    /// A later attempt can reuse the same heads, but not this completion.
+    pub(crate) fn publication_start(
+        &self,
+        run: &str,
+        publication: &crate::model::Publication,
+    ) -> Result<i64, String> {
+        let start = self.state.events.iter().rev().find(|event| matches!(
+            event.kind,
+            EventKind::PublicationStarted { .. } | EventKind::PublicationCompleted { .. }
+                | EventKind::PublicationFailed { .. }
+        )).ok_or("Missing publication start")?;
+        if self.state.run_id != run || !self.state.phase.publishing() || start.sequence <= 0
+            || start.timestamp != publication.started_at || publication.heads.is_empty()
+            || !matches!(&start.kind, EventKind::PublicationStarted { repository, heads }
+                if heads == &publication.heads && repository == &publication.repository)
+            || self.state.publication.as_ref().is_none_or(|current|
+                current.heads != publication.heads || current.repository != publication.repository
+                    || current.started_at != start.timestamp)
+        {
+            return Err("Stale publication worker cannot complete another receipt".into());
+        }
+        Ok(start.sequence)
+    }
+
+    fn recovered_delivery_events(&self) -> Result<Vec<EventKind>, String> {
+        let publication = self.state.publication.as_ref().ok_or("Missing publication")?;
+        let repository = Path::new(&publication.repository);
+        if self.state.phase != RunPhase::Publishing || self.is_serial()
+            || self.state.config.as_ref().is_none_or(|config|
+                !crate::path_identity::same_repository_binding(&config.repository, &publication.repository))
+        {
+            return Err("Missing original publication target".into());
+        }
+        let run = &self.state.run_id;
+        let start = self.publication_start(run, publication)?;
+        let delivery = crate::graph_merge::RunDelivery::new(&self.root, run, start, publication)?;
+        let branch = self.source_binding().ok_or("Missing original source binding")?.resolve(repository)?;
+        let head = delivery.verify(publication, branch.as_deref())?;
+        let mut events = vec![EventKind::PublicationCompleted { head }];
+        // Handoff normally returns control to the scheduler. Only settle a
+        // covered final batch; never start a successor or undo a Stop.
+        if self.state.batch_handoff.is_some() && self.can_settle_delivery(&publication.heads) {
+            events.push(EventKind::Settled);
+        }
+        Ok(events)
+    }
+
+    fn can_settle_delivery(&self, heads: &[String]) -> bool {
+        let activity = self.state.activity_facts();
+        self.state.approved && !self.state.paused && !self.state.stop_requested
+            && self.state.preview_graph.is_none() && !activity.planner_running
+            && !activity.has_active_executions() && self.state.results_covered_by(heads)
     }
 
     /// A failed DAG write-back can still have disjoint private workers. Retry
@@ -72,7 +142,6 @@ impl Runtime {
     }
 
     pub(crate) fn publication_retry_events(&self) -> Result<Vec<EventKind>, String> {
-        self.require_current_file_contract()?;
         // An invalidated attempt may still be draining after its node left
         // the running state. Check live executions, not only node statuses.
         if self.state.activity_facts().has_active_executions()
@@ -132,7 +201,6 @@ impl Runtime {
     /// Publication must never merge over a live writer, even when environment
     /// metadata cannot produce a launchable descriptor.
     pub(crate) fn publication_live_writer(&self) -> Result<Option<String>, String> {
-        self.require_current_file_contract()?;
         if self.state.config.is_none() {
             return Err("Missing config".into());
         }
@@ -156,7 +224,6 @@ impl Runtime {
     /// Metadata-only reservation. All native scans and code preparation can run
     /// outside the actor, including independent terminal result publication.
     pub(crate) fn publication_environment_input(&self) -> Result<Option<PublicationJob>, String> {
-        self.require_current_file_contract()?;
         if self.state.batch_handoff.is_some()
             && !self.state.results_covered_by(
                 self.state.publication.as_ref().map_or(&[], |p| p.heads.as_slice()),
@@ -316,8 +383,7 @@ impl PublicationJob {
                     expected,
                     &exclusions,
                 )?;
-                self.store
-                    .verify_view(path, &selected.launch_ref, &selected.environment_ref)?;
+                self.store.verify_view(path, selected)?;
                 if !workspace::repository_status(path, &exclusions)?.is_empty() {
                     return Err("Published code view changed outside its writer lease".into());
                 }
@@ -340,7 +406,6 @@ impl PublicationJob {
                     selected,
                     &Uuid::new_v4().to_string(),
                     &code,
-                    vec![],
                     false,
                     true,
                 )
@@ -351,11 +416,9 @@ impl PublicationJob {
             // the code reference so the entries agree with `published_head`.
             let result = crate::environment::CompositeResult {
                 code_ref: head.to_string(),
-                resource_refs: vec![],
                 ..selected.clone()
             };
-            self.store
-                .verify_view(path, &result.launch_ref, &result.environment_ref)?;
+            self.store.verify_view(path, &result)?;
             self.store
                 .validate_launch(path, &self.store.load_launch(&result.launch_ref)?)?;
             entries.push(crate::environment::ResultEntry {
@@ -390,7 +453,6 @@ impl PublicationJob {
                     )?;
                 }
             }
-            descriptor.schema = 2;
             descriptor.default_entry = equivalent.then(|| first.name.clone());
             descriptor.entries = entries;
         }

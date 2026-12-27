@@ -1,7 +1,7 @@
 //! Pi^n Tauri v2 desktop shell.
 //!
-//! Owns the existing Rust `pi-n` backend as a child process, runs
-//! preserve-first legacy-data migration into `app_data_dir()/data`, exposes the
+//! Owns the Rust `pi-n` backend as a child process using the desktop
+//! `app_data_dir()/data` store, exposes the
 //! narrow `backend_url` IPC command, wires the Tauri v2 autostart + updater +
 //! process relaunch plugins, and shuts down the backend cleanly on exit.
 #[cfg(target_os = "macos")]
@@ -9,7 +9,6 @@ pub mod macos_notifications;
 #[cfg(target_os = "macos")]
 pub mod macos_window;
 pub mod managed_git;
-pub mod migration;
 pub mod paths;
 pub use pi_n_host::runtime_lock;
 pub mod sidecar;

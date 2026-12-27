@@ -3,8 +3,6 @@ use super::*;
 
 fn shadow_repo_path_for(resolved: &Path) -> PathBuf {
     let mut hasher = DefaultHasher::new();
-    // Keep the historical hash input stable: changing it would orphan
-    // existing shadow repositories and their snapshots.
     resolved.to_string_lossy().hash(&mut hasher);
     let hash = hasher.finish();
     let name = resolved
@@ -29,19 +27,7 @@ fn shadow_repo_path_for(resolved: &Path) -> PathBuf {
 pub fn shadow_repo_dir(target: &Path) -> Result<PathBuf, String> {
     let canonical = canonical_workspace_path(target)?;
     #[cfg(target_os = "macos")]
-    {
-        let actual =
-            crate::path_identity::actual_path(&canonical).unwrap_or_else(|_| canonical.clone());
-        let preferred = shadow_repo_path_for(&actual);
-        if actual != canonical && !checked_shadow_directory(&preferred)? {
-            let legacy = shadow_repo_path_for(&canonical);
-            if checked_shadow_directory(&legacy)? {
-                return Ok(legacy);
-            }
-        }
-        return Ok(preferred);
-    }
-    #[cfg(not(target_os = "macos"))]
+    let canonical = crate::path_identity::actual_path(&canonical).map_err(|e| e.to_string())?;
     Ok(shadow_repo_path_for(&canonical))
 }
 

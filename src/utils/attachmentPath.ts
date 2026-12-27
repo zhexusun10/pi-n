@@ -90,8 +90,7 @@ export function stripManagedAttachmentMentions(text: string): string {
   return result.trim();
 }
 
-/** Extract any leading attachment prefix (`<file>...</file>` and/or managed `@<path>`)
- * so editing a saved user message preserves its attached files. */
+/** Preserve managed attachment mentions when editing a user message. */
 export function extractLeadingAttachmentPrefix(text: string): string {
   let cursor = 0;
   let matched = false;
@@ -100,12 +99,6 @@ export function extractLeadingAttachmentPrefix(text: string): string {
     const ws = rest.match(/^\s+/);
     if (ws) {
       cursor += ws[0].length;
-      continue;
-    }
-    const xml = rest.match(/^<file name="[^"]+">[\s\S]*?<\/file>\s*/);
-    if (xml) {
-      matched = true;
-      cursor += xml[0].length;
       continue;
     }
     const mention = rest.match(/^@(?:"((?:[^"\\\r\n]|\\.)*)"|(\S+))/);
@@ -124,7 +117,7 @@ export function extractLeadingAttachmentPrefix(text: string): string {
   return matched ? text.slice(0, cursor) : "";
 }
 
-/** Strip any leading attachment prefix (`<file>` tags and/or managed `@<path>`). */
+/** Remove the managed attachment prefix for display. */
 export function stripLeadingAttachmentPrefix(text: string): string {
   const prefix = extractLeadingAttachmentPrefix(text);
   return prefix ? text.slice(prefix.length).trim() : text.trim();

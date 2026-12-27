@@ -5,7 +5,6 @@ pub(super) struct Turn {
     pub input: Admitted,
     pub directory: PathBuf,
     pub running: PlanningSummary,
-    pub workspace_selected: bool,
     pub dispatched: bool,
 }
 
@@ -47,7 +46,7 @@ pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn>
         )
         .map_err(ApiError::internal)?;
     }
-    let mut record = serde_json::json!({
+    let record = serde_json::json!({
         "formatVersion": 1,
         // A copied review draft is provisional until PlannerReviewStarted.
         // Recovery must not expose a rejected start as a foreground revision.
@@ -63,13 +62,6 @@ pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn>
         "continuePlanningId": request.target.continuation(),
         "continuationInitial": input.kind == TurnKind::InitialRetry
     });
-    // Only previous versions wrote queue envelopes into Pi's user text.
-    // Reuse the turn record so even long histories need no new file or
-    // unbounded environment variable. A fresh Run has no previous receipts.
-    if !input.legacy_steers.is_empty() {
-        record["legacyPlannerSteers"] =
-            serde_json::to_value(&input.legacy_steers).map_err(ApiError::internal)?;
-    }
     fs::write(
         directory.join("request.json"),
         serde_json::to_vec(&record).map_err(ApiError::internal)?,
@@ -102,9 +94,10 @@ pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn>
             .insert("planner".into(), PlanningRoleMetrics::default());
     }
     if input.kind == TurnKind::Review {
-        running.acceptance = Some(lifecycle.service.runtime.lock()?.review_requirements()?);
-    } else if request.target.mode() == "graph" {
-        running.goal_images = Acceptance::image_names(request.images.as_deref());
+        let runtime = lifecycle.service.runtime.lock()?;
+        let execution = runtime.state.planner_projection().delivery_id()
+            .ok_or("No graph delivery to review")?;
+        running.review = Some(ReviewDelivery { execution_id: execution.to_owned() });
     }
     write_planning_summary(&directory, &running).map_err(ApiError::internal)?;
     publish(lifecycle, &input, &running)?;
@@ -113,7 +106,6 @@ pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn>
         input,
         directory,
         running,
-        workspace_selected: false,
         dispatched: false,
     })
 }
@@ -196,7 +188,7 @@ pub(super) struct PlannerSession {
 }
 
 impl Turn {
-    pub fn select_workspace(&mut self, lifecycle: &Lifecycle) -> ApiResult<()> {
+    pub fn select_workspace(&self, lifecycle: &Lifecycle) -> ApiResult<()> {
         lifecycle.check_cancelled()?;
         fs::write(
             self.directory.join("planner-workspace"),
@@ -210,14 +202,13 @@ impl Turn {
         runtime.emit(EventKind::PlannerWorkspaceSelected {
             planning: self.running.clone(),
         })?;
-        self.workspace_selected = true;
         Ok(())
     }
 
     pub fn task(&self, lifecycle: &Lifecycle) -> ApiResult<String> {
         let request = &self.input.request;
         if self.input.continues_context() {
-            return Ok("__pi_n_continue_interrupted__".into());
+            return Ok(String::new());
         }
         let owner = &lifecycle.owner;
         let mut goal = request.goal.clone();
@@ -248,7 +239,7 @@ impl Turn {
         let include_rework_note =
             planner_rework_note_pending(&runtime.state, request.target.run_id());
         let task = if self.input.kind == TurnKind::Review {
-            post_task_review_task(include_rework_note)
+            post_task_review_task(include_rework_note.then(|| planner_rework_note(&runtime.state)))
         } else if include_rework_note {
             planner_followup_prompt_text(&goal, &runtime.state, true)
         } else {
@@ -269,7 +260,7 @@ impl Turn {
             if runtime.state.run_id != id {
                 return Err(ApiError::conflict("Run changed during Planner preparation"));
             }
-            planner_session_for_workspace(&self.input.root, repository, repository, &runtime.state)?
+            planner_session_for_workspace(&self.input.root, repository, &runtime.state)?
         };
         // Admission and launch straddle a published attempt. Do not reuse
         // an earlier path check, or silently replace a lost continuation.
@@ -282,7 +273,6 @@ impl Turn {
                 validate_planner_continuation_history(&mut session)
                     .map_err(|error| format!("Cannot resume Planner session: {error}"))?;
             }
-            crate::session_branch::rebind_header(session, repository)?;
         } else if self.input.continues_context() {
             return Err("Cannot continue: the Planner session is missing".into());
         }

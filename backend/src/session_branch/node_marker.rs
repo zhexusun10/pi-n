@@ -21,8 +21,7 @@ impl<'a> NodeMarker<'a> {
                 session_cut: Some(cut),
                 ..
             }) => cut,
-            // Legacy edits predate transfers. An explicit fork cannot
-            // represent a failed start with no conversation to verify.
+            // A fork always has an existing writer session and must prove its cut.
             Some(EventKind::ConversationEdited {
                 writer_execution_id: Some(_),
                 ..
@@ -61,8 +60,7 @@ impl<'a> NodeMarker<'a> {
     }
 
     fn complete(&self, directory: &Path) -> Result<(), String> {
-        let marker = self.cut.marker.as_deref().ok_or(CHANGED)?;
-        edit_tree::ensure_marker(directory, &self.writer.session_id, self.cut, marker)
+        edit_tree::ensure_marker(directory, &self.writer.session_id, self.cut)
     }
 
     fn verify(&self, directory: &Path) -> Result<Session, String> {
@@ -92,10 +90,8 @@ impl<'a> NodeMarker<'a> {
     /// bytes recheck the exact pending cut against the durable projection.
     /// Callers hold the session gate through this operation.
     pub(crate) fn open_locked(&self, directory: &Path) -> Result<Session, String> {
-        match self.verify(directory) {
-            Ok(session) => return Ok(session),
-            Err(error) if self.cut.marker.is_none() => return Err(error),
-            Err(_) => {}
+        if let Ok(session) = self.verify(directory) {
+            return Ok(session);
         }
         let root = files::managed_root(directory).ok_or(CHANGED)?;
         let current =

@@ -15,6 +15,7 @@ import {
 import { convertResponsesTools } from "../pi/packages/ai/src/api/openai-responses-shared.ts";
 import { validateToolArguments, type JsonObject, type TextContent } from "../pi/packages/ai/src/index.ts";
 import { runToolCall, type AgentToolResult } from "../pi/packages/agent/src/index.ts";
+import { emptySnapshot } from "../src/types.ts";
 import { plannerNodeEdits, plannerEdgeEdits } from "../src/lib/plannerGraphEdits.ts";
 import { applyPlannerNodeEditsToState, applyPlannerEdgeEditsToState, applyPlannerGraphEditsToState } from "../src/services/plannerStream.ts";
 
@@ -169,6 +170,35 @@ try {
     return loaded;
   }
   const context = toolContext("planner-test");
+  // Private workspace selection is a separate, turn-scoped capability.
+  for (const isolated of [undefined, "true", "false"]) {
+    if (isolated === undefined) delete process.env.PI_N_ISOLATED_WORKSPACES_ENABLED;
+    else process.env.PI_N_ISOLATED_WORKSPACES_ENABLED = isolated;
+    process.env.PI_N_FEEDBACK_ENABLED = "true";
+    const loaded = await loadExtensions([join(source, "backend/resources/planner.ts")], repository);
+    assert.deepEqual(loaded.errors, []);
+    const tools = loaded.extensions[0].tools;
+    const edit = tools.get("edit_graph")!.definition;
+    const read = tools.get("read_graph")!.definition;
+    assert.match(edit.description, /feedback/);
+    if (isolated === "true") {
+      assert.match(JSON.stringify(read.outputSchema), /isolatedWorkspace/);
+      assert.match(edit.description, /isolatedWorkspace/);
+      continue;
+    }
+    assert.match(read.description, /Returns edges and each node's id and status by default\./);
+    assert.doesNotMatch(JSON.stringify([read, edit]), /isolated|awaiting_integration|integrated|completed workspace/i);
+    const args = { nodes: [{ id: "a", task: "Work", isolatedWorkspace: true }] };
+    assert.throws(() => validateToolArguments(edit, { type: "toolCall", id: "private", name: "edit_graph", arguments: args }), /isolatedWorkspace/);
+    await assert.rejects(edit.execute("private", args, undefined, undefined, context), /Unexpected node property/);
+    writeFileSync(process.env.PI_N_GRAPH_PATH!, JSON.stringify({ ...args, edges: [] }));
+    for (const input of [{}, { node_id: "a" }]) {
+      const result = await read.execute("shared", input, undefined, undefined, context);
+      assert.doesNotMatch(JSON.stringify(result), /isolatedWorkspace/);
+      assert.ok(Value.Check(read.outputSchema!, result.structuredContent));
+    }
+  }
+  process.env.PI_N_ISOLATED_WORKSPACES_ENABLED = "true";
   // Opt-in is independent of the retry budget. Recreate the extension in both
   // directions, as cold and prepared Planner launches do for each turn.
   for (const enabled of [undefined, "true", "false", "true", undefined]) {
@@ -319,7 +349,7 @@ try {
   const edgeDescription = editTool.description;
   assert.match(edgeDescription, /Only one edge per ordered pair/);
   assert.match(edgeDescription, /For dependencies, `to` waits for `from` to finish/);
-  assert.match(edgeDescription, /Create, replace, or delete nodes and edges\./);
+  assert.match(edgeDescription, /Create, replace, or delete nodes and edges in the draft graph\./);
   assert.doesNotMatch(edgeDescription, /By default|Multiple dependencies'|directed edges|Output is truncated|Separate calls apply/i);
   assert.match(edgeDescription, /the `from` node can optionally send a feedback message to the `to` node, which must be an ancestor of the `from` node/);
   assert.match(edgeDescription, /Each feedback source has at most one target/);
@@ -394,11 +424,12 @@ try {
   assert.doesNotMatch(readWire.description, /truncat|full snapshot|full output/i,
     "Overflow guidance belongs to truncated results, not the standing tool description");
   assert.doesNotMatch(bundledPrompt, /read_graph|in_source/, "Graph inspection belongs to the tool description, not the system prompt");
-  assert.ok(bundledPrompt.includes("An isolated workspace is initialized from a source snapshot and merges the workspaces of its completed upstream dependencies; dependency edges only pass workspaces, not node ids, tasks, or conversations."));
+  assert.ok(bundledPrompt.includes("Dependency edges only pass workspaces, not node ids, tasks, or conversations. Nodes run either in the shared source workspace or in an isolated workspace that starts from a source snapshot and merges the workspaces of its completed upstream dependencies."));
   assert.match(bundledPrompt, /Choose shared or isolated workspaces per node based on the trade-off between live visibility and isolation from concurrent changes\./);
   assert.doesNotMatch(bundledPrompt, /isolatedWorkspace|forces shared|forces private/);
   assert.match(nodeDescription("isolatedWorkspace"), /true for an isolated workspace, false to share the source workspace\./);
   assert.match(bundledPrompt, /The harness integrates completed isolated workspaces back into the source workspace and resolves conflicts across nodes\./);
+  assert.match(readWire.description, /Read the draft graph you have planned as JSON\./);
   assert.match(readWire.description, /Returns edges and each node's id, status and isolatedWorkspace by default/);
   assert.match(readWire.description, /Use node_id to read one node with its full task instead/);
   assert.match(readWire.description, /waiting \(for dispatch or dependencies\)/);
@@ -988,7 +1019,7 @@ try {
     writeFileSync(process.env.PI_N_GRAPH_PATH!, JSON.stringify(coercionBase));
     assert.equal(graphResult(await preparedCall("edit_graph", raw)).applied, true);
     const preview = applyPlannerEdgeEditsToState(applyPlannerNodeEditsToState(
-      { graph: coercionBase, plan: null } as any, plannerNodeEdits(raw)), plannerEdgeEdits(raw));
+      { ...emptySnapshot, graph: coercionBase }, plannerNodeEdits(raw)), plannerEdgeEdits(raw));
     assert.deepEqual(preview.graph, readGraph(), `Raw preview diverged from Pi's accepted edit: ${JSON.stringify(raw)}`);
   }
   writeFileSync(process.env.PI_N_GRAPH_PATH!, emptyCandidate);
@@ -1204,6 +1235,7 @@ try {
   assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH, "utf8"), publishedBefore);
   // Single-step preview reducer matches planner.ts order (edge deletes -> node edits -> edge upserts -> prune).
   const basePreview = {
+    ...emptySnapshot,
     graph: {
       nodes: [{ id: "a", task: "A" }, { id: "b", task: "B" }],
       edges: [{ from: "a", to: "b", feedback: false }],
@@ -1446,7 +1478,7 @@ fn main() {
   ]);
   assert.ok(Date.now() - pruneStart < 5000, "Fanout redundant-edge pruning stays fast");
   const fanoutPreview = applyPlannerEdgeEditsToState(
-    { graph: fanoutGraph, plan: null } as any,
+    { ...emptySnapshot, graph: fanoutGraph },
     [{ from: "n0", to: "n1", feedback: false, delete: false }],
   );
   assert.deepEqual(fanoutPreview.graph, readGraph());
@@ -1456,7 +1488,7 @@ fn main() {
   };
   const previewStart = Date.now();
   const hugePreview = applyPlannerEdgeEditsToState(
-    { graph: hugeFanout, plan: null } as any,
+    { ...emptySnapshot, graph: hugeFanout },
     [{ from: "n0", to: "n1", feedback: false, delete: false }],
   );
   assert.ok(Date.now() - previewStart < 500, "Large fanout preview pruning stays fast");

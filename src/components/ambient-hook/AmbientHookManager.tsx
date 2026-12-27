@@ -22,7 +22,7 @@ const slide = { duration: 0.24, ease: [0.22, 1, 0.36, 1] } as const;
 type WriteState = "pausing" | "deleting" | "deleted" | "pauseFailed" | "deleteFailed" | "deleteBusy";
 
 function needsAttention(hook: ProjectHook) {
-  return hook.status === "invalid" || hook.status === "degraded" ||
+  return hook.status === "invalid" ||
     (hook.status === "active" && (hook.activity?.[0]?.status === "failed" || hook.listenerRuntime?.some(listenerWarning)));
 }
 
@@ -222,7 +222,7 @@ export default function AmbientHookManager({ repository, onClose }: { repository
                         : <span>{open ? `ID · ${id}` : paused ? t("已停止接收新事件。") : t("暂无触发记录")}</span>}
                     </span>
                   </button>
-                  {(paused || status === "active" || status === "degraded" || pausing) &&
+                  {(paused || status === "active" || pausing) &&
                     <button type="button" className="hook-manager-pause" aria-busy={pausing} disabled={failed || busy}
                       aria-description={paused ? t("恢复接收新事件") : t("停止接收新事件，不中断已开始的任务")}
                       onClick={() => void togglePause(hook)}>

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { defaultConfig, emptySnapshot, type Snapshot } from "../src/types.ts";
+import { defaultConfig, emptySnapshot, type Snapshot, type WireSnapshot } from "../src/types.ts";
 import { jsonRequest } from "../src/services/apiClient.ts";
 import { graphApi } from "../src/services/backend/graph.ts";
 import { resetApiBaseForTest } from "../src/services/apiBase.ts";
@@ -9,38 +9,43 @@ import { RunSnapshotStore } from "../src/services/runSnapshotStore.ts";
 import { createRunPublication } from "../src/features/conversation/application/runPublication.ts";
 import { createForeground } from "../src/features/conversation/application/foreground.ts";
 import { captureGraphCommands, createGraphExecutor, type GraphCommand } from "../src/features/planner/application/graphCommands.ts";
-import { runCapabilitiesFixture } from "./fixtures/run-capabilities.ts";
+import { runFixture, workerActivity } from "./fixtures/run-snapshot.ts";
+import { RUN_ACTION_KEYS } from "../engine/contracts/run-vocabulary.generated.ts";
+import { graphDraft, recoveryTarget } from "../engine/contracts/run-decision.ts";
+import { createRunControl, directStopTarget, openingStop } from "../src/services/runControls.ts";
+import { revokeDecisions } from "../src/lib/runCapabilities.ts";
 import { executionFixture } from "./fixtures/execution.ts";
 
 const repository = "/repo";
 const allow = { allowed: true };
-function draft(runId: string): Snapshot {
+function draft(runId: string): WireSnapshot {
   return {
-    ...emptySnapshot, runId, config: { ...defaultConfig, repository }, phase: "awaiting_approval",
-    planType: "graph", approvalSequence: 1, graph: { nodes: [{ id: "task", task: "work" }], edges: [] },
-    nodes: { task: { status: "waiting", revision: 1, head: null, instruction: "", error: null } },
+    ...emptySnapshot, config: { ...defaultConfig, repository }, phase: "awaiting_approval",
+    planType: "graph", graph: { nodes: [{ id: "task", task: "work" }], edges: [] },
+    nodes: { task: { status: "waiting", revision: 1, head: null, instruction: "", error: null, canResume: false } },
     events: [{ type: "created", sequence: 1, timestamp: 1 }],
-    capabilities: runCapabilitiesFixture(runId, 1, { approve: allow, reject: allow, editGraph: allow, addManualNode: allow }),
+    ...runFixture(runId, 1, { approvalSequence: 1, allow: ["approve", "reject", "editGraph", "addManualNode"],
+      turnOutcome: { status: "awaiting_approval", sequence: 1 } }),
   };
 }
 
 function running(runId: string) {
   const initial = draft(runId);
-  const approved: Snapshot = {
-    ...initial, approved: true, phase: "running", approvalSequence: undefined,
+  const approved: WireSnapshot = {
+    ...initial, approved: true, phase: "running",
     events: [...initial.events, { type: "approved", sequence: 2, timestamp: 2 }],
-    capabilities: runCapabilitiesFixture(runId, 2, { live: true, active: true, scheduling: true, pause: allow }),
+    ...runFixture(runId, 2, { live: true, active: true, scheduling: true, allow: ["pause"] }),
   };
   const execution = executionFixture({ node: "task", status: "running", completedAt: null });
-  const started: Snapshot = {
+  const started: WireSnapshot = {
     ...approved, nodes: { task: { ...initial.nodes.task, status: "running" } }, executions: [execution],
     events: [...approved.events, { type: "started", sequence: 3, timestamp: 3, execution }],
-    capabilities: { ...approved.capabilities!, version: 3 },
+    ...runFixture(runId, 3, { ...workerActivity, scheduling: true, allow: ["pause"] }),
   };
   return { approved, started };
 }
 
-function operation(action: GraphCommand["action"] = "approve", initial = draft("R")) {
+function operation(action: GraphCommand["action"] = "approve", initial: Snapshot = draft("R")) {
   const snapshots = new RunSnapshotStore(initial);
   const runNavigation = { pendingId: null as string | null };
   const errors: string[] = [], indexed: string[] = [], stops: Snapshot[] = [], bodies: unknown[] = [];
@@ -66,16 +71,138 @@ function operation(action: GraphCommand["action"] = "approve", initial = draft("
       case "save_graph":
       case "update_unstarted_node_task":
       case "add_manual_node":
-        return { owner: capture.owner, action, send: () => send({ action }) };
+        return { owner: capture.owner, action, node: "task", send: () => send({ action }) };
       case "approve": return capture.review!;
       default: return capture.prepare(action)!;
     }
   };
-  const poll = (snapshot: Snapshot) => snapshots.finishPoll(snapshots.beginPoll(snapshot.runId)!,
+  const poll = (snapshot: WireSnapshot) => snapshots.finishPoll(snapshots.beginPoll(snapshot.runId)!,
     { snapshot, version: "poll", activity: [] });
   const result = executor.execute(command());
   return { snapshots, runNavigation, foreground, sent: sent.promise, reply, result, errors, indexed, stops, bodies, poll };
 }
+
+test("two windows keep their own draft even when the same Run returns to approval", async () => {
+  const original = draft("R");
+  const newer = { ...original, ...runFixture("R", 9, { approvalSequence: 6, allow: ["approve", "reject", "editGraph"] }),
+    events: [...original.events, { type: "draft_edited", sequence: 6, timestamp: 2 }] };
+  const first = operation("approve", original);
+  // An approval preflight yields before dispatch; the second window replaces
+  // this draft, not just the hidden cursor.
+  first.poll(newer);
+  assert.equal((await first.result).status, "skipped");
+  assert.deepEqual(first.bodies, []);
+  const second = operation("approve", newer);
+  await second.sent;
+  assert.deepEqual(second.bodies, [{ action: "approve", runId: "R", draftSequence: 6 }]);
+  second.reply.reject(new CompletedWithoutResultError());
+  assert.equal((await second.result).status, "accepted");
+  assert.equal(second.bodies.length, 1);
+});
+
+test("hidden progress never refreshes recovery authority or changes the reviewed draft", async () => {
+  const original = draft("R");
+  const hidden = { ...original, eventCursor: 8, capabilities: { ...original.capabilities, version: 8 } };
+  const approval = operation("approve", original);
+  approval.poll(hidden);
+  await approval.sent;
+  assert.deepEqual(approval.bodies, [{ action: "approve", runId: "R", draftSequence: 1 }]);
+  approval.reply.resolve(hidden);
+  assert.equal((await approval.result).status, "accepted");
+
+  const paused = { ...running("R").approved, ...runFixture("R", 7, { allow: ["resume"] }),
+    paused: true, phase: "paused" as const };
+  const retry = operation("resume", paused);
+  retry.poll({ ...paused, ...runFixture("R", 8, { allow: ["resume"] }) });
+  assert.equal((await retry.result).status, "skipped");
+  assert.deepEqual(retry.bodies, []);
+  assert.deepEqual(recoveryTarget(paused), { runId: "R", recoverySequence: 7 });
+});
+
+test("a background decision can invalidate but never upgrade a visible approval", async () => {
+  const fx = operation();
+  const since = fx.snapshots.capture();
+  assert.ok(fx.snapshots.commit(running("R").approved, { view: "background", since }));
+  assert.equal(fx.snapshots.getView().approved, false);
+  assert.equal((await fx.result).status, "skipped");
+  assert.deepEqual(fx.bodies, []);
+});
+
+test("returning to an identical Run cannot revive a control awaiting dispatch", async () => {
+  const fx = operation();
+  fx.foreground.retire();
+  fx.snapshots.commit(draft("other"), { view: "select" });
+  fx.foreground.retire();
+  fx.snapshots.commit(draft("R"), { view: "select" });
+  assert.equal((await fx.result).status, "skipped");
+  assert.deepEqual(fx.bodies, []);
+});
+
+test("missing or malformed decisions fail closed in both scripts and UI, even after spreads", () => {
+  const initial = draft("R");
+  const valid = { ...initial, eventCursor: 12, capabilities: { ...initial.capabilities, version: 12 } };
+  for (const key of ["capabilities", "activityFacts", "turnOutcome", "eventCursor", "canResume", "canContinuePlanner",
+    "approvalSequence", "approved", "paused", "phase", ...RUN_ACTION_KEYS, "scheduling", "live", "active"]) {
+    const view = structuredClone(valid);
+    assert.ok(Reflect.deleteProperty(Object.hasOwn(view, key) ? view : view.capabilities, key));
+    assert.throws(() => graphDraft(view), /draft/);
+    assert.throws(() => recoveryTarget(view), /decision/);
+    const click = captureGraphCommands({ ...view }, "graph", "task", 0, repository);
+    assert.equal(click.review, undefined, key);
+    assert.equal(click.prepare("resolve"), undefined, key);
+  }
+  for (const view of [revokeDecisions(valid), { ...valid, eventCursor: 11 }, { ...valid, eventCursor: 13 },
+    { ...valid, approvalSequence: 2 }, { ...valid, runId: "pending-12" }]) {
+    assert.throws(() => graphDraft(view));
+    assert.throws(() => recoveryTarget(view));
+  }
+  const preview = revokeDecisions(valid);
+  assert.equal(preview.eventCursor, undefined);
+  assert.equal(preview.turnOutcome, undefined);
+  assert.equal(preview.activityFacts, undefined);
+  assert.equal(valid.capabilities.approve.allowed, true);
+});
+
+test("cancel, Stop and recovery reject missing ownership or target before transport", async () => {
+  const bodies: unknown[] = [];
+  const control = createRunControl(async body => { bodies.push(body); return draft("R"); });
+  await assert.rejects(control("cancel", { runId: "" }), /identity/);
+  await assert.rejects(control("stop_planner", { runId: "R", planningId: "" }), /target/);
+  await assert.rejects(control("stop", { runId: "R", node: "task", executionId: "" }), /target/);
+  await assert.rejects(control("stop_merger", { runId: "R", node: "merge:task", executionId: "" }), /target/);
+  // A malformed address must not lose its target when serialized and become a Run-wide Stop.
+  for (const fields of [{ executionId: "" }, { executionId: undefined }, { node: "", executionId: "id" },
+    { directStartIndex: -1, directStartSequence: 3 }, { directStartIndex: 1, directStartSequence: 0 },
+    { directStartIndex: 1, directStartSequence: NaN }, { directStartIndex: 0, directStartSequence: 0, executionId: "id" }]) {
+    await assert.rejects(control("stop", { runId: "R", ...fields } as never), /target/);
+  }
+  await assert.rejects(control("stop_merger", { runId: "R", node: "", executionId: "id" }), /target/);
+  await assert.rejects(control("approve", { runId: "R", draftSequence: 0 }), /draft/);
+  await assert.rejects(control("resume", { runId: "R", recoverySequence: Number.NaN }), /recovery/);
+  assert.deepEqual(bodies, []);
+  await control("cancel", { runId: "R" });
+  assert.deepEqual(bodies, [{ runId: "R", action: "cancel" }]);
+});
+
+test("Compile waits for review; Direct start cancellation never borrows the next attempt", () => {
+  const graph = draft("R");
+  const direct = { ...graph, planType: "serial" as const };
+  assert.equal(captureGraphCommands(graph, "serial", "", 0, repository).direct, undefined);
+  assert.equal(captureGraphCommands(direct, "graph", "", 0, repository).review, undefined);
+  assert.equal(captureGraphCommands(direct, "serial", "", 0, repository).direct?.draftSequence, 1);
+  assert.equal(directStopTarget(revokeDecisions(direct)), undefined);
+  assert.equal(directStopTarget(graph), undefined);
+  assert.equal(openingStop("serial", { runId: "pending-1" }), undefined);
+  assert.equal(openingStop("graph", { runId: "R" }), undefined);
+  assert.deepEqual(openingStop("serial", { runId: "R" }),
+    { action: "stop", fields: { runId: "R", directStartIndex: 0, directStartSequence: 0 } });
+  assert.deepEqual(openingStop("graph", { runId: "R", planningId: "P" }),
+    { action: "stop_planner", fields: { runId: "R", planningId: "P" } });
+  const { approved, started } = running("R");
+  assert.deepEqual(directStopTarget({ ...approved, planType: "serial" }),
+    { directStartIndex: 0, directStartSequence: 2 });
+  assert.deepEqual(directStopTarget({ ...started, planType: "serial" }), { executionId: started.executions[0].id });
+});
 
 for (const pollFirst of [false, true]) {
   test(`approve succeeds when Started arrives ${pollFirst ? "before" : "after"} the acknowledgement`, async () => {
@@ -220,6 +347,76 @@ for (const confirmed of [true, false]) {
   });
 }
 
+for (const scenario of ["active", "navigated", "deleted", "newer poll", "retired read"] as const) {
+  test(`desktop recovered graph creation belongs to the projection read (${scenario})`, async t => {
+    const host = globalThis as typeof globalThis & { __TAURI_INTERNALS__?: { invoke: () => Promise<string> } };
+    const previous = host.__TAURI_INTERNALS__;
+    host.__TAURI_INTERNALS__ = { invoke: async () => "http://127.0.0.1:1421" };
+    resetApiBaseForTest();
+    t.after(() => { host.__TAURI_INTERNALS__ = previous; resetApiBaseForTest(); });
+    const epoch = "11111111-1111-4111-8111-111111111111";
+    const created = draft("created"), indexed: string[] = [], requests: string[] = [];
+    const snapshots = new RunSnapshotStore(emptySnapshot);
+    const connection = snapshots.connection;
+    const runNavigation = { pendingId: null };
+    const foreground = createForeground(() => {}, () => {}, () => {});
+    const publishRunReceipt = createRunPublication({ snapshots, repository, recordRunToWorkspace: id => indexed.push(id) },
+      foreground.foregroundGeneration, () => false, runNavigation);
+    const { owner } = captureGraphCommands(emptySnapshot, "graph", "", 0, repository, connection);
+    const { execute } = createGraphExecutor({ ...foreground, runNavigation, snapshots, publishRunReceipt,
+      async requireRepository() {}, control: async () => assert.fail(), recoverStopped: () => assert.fail() });
+    let token: string | null = null;
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      const command = url.split("/").at(-1)!;
+      requests.push(command);
+      const body = JSON.parse(String(init.body));
+      if (command === "operation_epoch") return responseWithEpoch(null);
+      if (command === "save_graph") {
+        token = new Headers(init.headers).get("X-Pi-N-Operation");
+        throw new TypeError("lost creation response");
+      }
+      if (command === "operation_status") {
+        assert.ok(token && body.operationId === token);
+        return responseWithEpoch({ state: "completed", operationId: token,
+          outcome: { status: 200, runId: created.runId, projection: "snapshot" } });
+      }
+      assert.equal(command, "snapshot");
+      assert.equal(body.runId, created.runId);
+      if (scenario === "navigated") {
+        foreground.retire();
+        snapshots.commit(draft("other"), { view: "select" });
+      }
+      if (scenario === "deleted") snapshots.remove(created.runId);
+      if (scenario === "newer poll") {
+        snapshots.finishPoll(snapshots.beginPoll(created.runId)!, {
+          snapshot: { ...created, title: "newer" }, version: "poll", activity: [],
+        });
+      }
+      if (scenario === "retired read") resetApiBaseForTest();
+      return responseWithEpoch(created);
+    });
+    function responseWithEpoch(result: unknown) {
+      return Response.json({ result }, { headers: { "x-pi-n-instance": epoch } });
+    }
+    const result = await execute({ action: "create_graph", owner,
+      send: () => graphApi.saveGraph(created.graph, created.config!) });
+    assert.deepEqual(requests, ["operation_epoch", "save_graph", "operation_status", "snapshot"]);
+    assert.equal(connection.aborted, true);
+    assert.equal(result.status, "accepted");
+    const stale = scenario === "deleted" || scenario === "retired read";
+    assert.deepEqual(indexed, stale ? [] : [created.runId]);
+    assert.equal(result.missingProjection?.runId, scenario === "retired read" ? created.runId : undefined);
+    assert.equal(snapshots.latest(created.runId)?.runId, stale ? undefined : created.runId);
+    assert.equal(snapshots.getView().runId, stale ? "" : scenario === "navigated" ? "other" : created.runId);
+    assert.equal(result.current()?.runId, stale || scenario === "navigated" ? undefined : created.runId);
+    if (scenario === "newer poll") {
+      assert.equal(result.published, false);
+      assert.equal(result.current()?.title, "newer");
+      assert.equal(snapshots.status(created.runId).version, "poll");
+    }
+  });
+}
+
 test("only validated new graph receipts identify a Run after a failed projection read", async t => {
   resetApiBaseForTest();
   t.after(resetApiBaseForTest);
@@ -243,7 +440,7 @@ test("only validated new graph receipts identify a Run after a failed projection
     reads.push(body.runId);
     return Response.json({ error: "read unavailable" }, { status: 503 });
   });
-  await jsonRequest("bootstrap");
+  await jsonRequest("bootstrap", {});
   const template = draft("source");
   for (let i = 0; i < 5; i++) {
     const target = i === 4 ? { runId: "source", draftSequence: 1 } : undefined;

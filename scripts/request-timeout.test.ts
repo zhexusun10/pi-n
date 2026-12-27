@@ -5,8 +5,8 @@ import { createUuid } from "../src/lib/uuid.ts";
 import { fileApi } from "../src/services/backend/files.ts";
 import { historyApi } from "../src/services/backend/history.ts";
 import { settingsApi } from "../src/services/backend/settings.ts";
-import { emptySnapshot } from "../src/types.ts";
-import { emptyFileChangeSummary } from "../src/services/fileChanges.ts";
+import { wireSnapshot } from "./fixtures/wire-snapshot.ts";
+import { fixtureFileChanges, fixtureFileChangeSummary } from "./fixtures/current-api.mjs";
 
 const response = (result: unknown) => new Response(JSON.stringify({ result }));
 
@@ -61,8 +61,8 @@ test("timed-out history leaves the deduplication map and bootstrap does not retr
     assert.equal(historyApi.history("timeout-history"), history);
     const rejected = assert.rejects(history, RequestTimeoutError);
     context.mock.timers.tick(15_000); await rejected;
-    globalThis.fetch = async () => { calls++; return response(emptySnapshot); };
-    assert.deepEqual(await historyApi.history("timeout-history"), emptySnapshot);
+    globalThis.fetch = async () => { calls++; return response(wireSnapshot("timeout-history")); };
+    assert.deepEqual(await historyApi.history("timeout-history"), wireSnapshot("timeout-history"));
     assert.equal(calls, 2);
     globalThis.fetch = async () => { calls++; return new Promise<Response>(() => {}); };
     const bootstrap = settingsApi.bootstrap();
@@ -93,8 +93,7 @@ test("file change reads are bounded and carry an explicit empty or multi-executi
     globalThis.fetch = async (_url, init) => {
       const body = JSON.parse(String(init?.body));
       bodies.push(body);
-      return response({ runId: body.runId, executionId: body.executionId ?? null,
-        executionIds: body.executionIds ?? null, summary: emptyFileChangeSummary });
+      return response(fixtureFileChanges(body));
     };
     await fileApi.getFileChanges("changes-run", []);
     assert.deepEqual(bodies[1].executionIds, []);
@@ -104,10 +103,11 @@ test("file change reads are bounded and carry an explicit empty or multi-executi
   } finally { globalThis.fetch = original; }
 });
 
-test("older backends cannot leak a run aggregate into an execution scope", async () => {
+test("a run aggregate cannot leak into an execution scope", async () => {
   const original = globalThis.fetch;
   try {
-    globalThis.fetch = async () => response({ runId: "changes-run", executionId: null, summary: emptyFileChangeSummary });
+    globalThis.fetch = async () => response(fixtureFileChanges({ runId: "changes-run" }));
+    await fileApi.getFileChanges("changes-run");
     await assert.rejects(fileApi.getFileChanges("changes-run", []));
     await assert.rejects(fileApi.getFileChanges("changes-run", ["first"]));
   } finally { globalThis.fetch = original; }
@@ -121,9 +121,12 @@ test("malformed file-change responses are rejected before they reach component s
       { ...item, nodes: 1 }, { ...item, nodes: [null] },
       { ...item, executionIds: "execution" }, { ...item, oldPath: {} },
       { ...item, additions: -1 }, { ...item, deletions: "0" },
-    ].map(file => ({ runId: "changes-run", executionId: null, executionIds: null,
-      summary: { ...emptyFileChangeSummary, files: [file], totalFiles: 1, modifiedCount: 1 } }));
-    for (const result of [null, {}, { runId: "changes-run", executionId: null, executionIds: null }, ...malformedFiles]) {
+    ];
+    const page = fixtureFileChanges({ runId: "changes-run" }, fixtureFileChangeSummary([item]));
+    globalThis.fetch = async () => response(page);
+    await fileApi.getFileChanges("changes-run");
+    for (const result of [null, {}, { ...page, offset: 1 }, { ...page, limit: 0 }, { ...page, orderVersion: "" },
+      ...malformedFiles.map(file => ({ ...page, summary: { ...page.summary, files: [file] } }))]) {
       globalThis.fetch = async () => response(result);
       await assert.rejects(fileApi.getFileChanges("changes-run"), /Invalid file changes response/);
     }

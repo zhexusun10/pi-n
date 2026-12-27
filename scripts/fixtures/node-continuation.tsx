@@ -2,9 +2,9 @@ import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { GraphWorkbench } from "../../src/components/views/GraphWorkbench";
 import { executionFixture } from "./execution";
-import { runCapabilitiesFixture } from "./run-capabilities";
+import { runFixture, workerActivity } from "./run-snapshot.ts";
 import { workbenchDefaults } from "./workbench";
-import { defaultConfig, emptySnapshot, type Snapshot } from "../../src/types";
+import { defaultConfig, emptySnapshot, type WireSnapshot } from "../../src/types";
 import { tokens } from "../../src/tokens";
 import "../../src/styles.css";
 import "../../src/styles-workbench.css";
@@ -34,29 +34,47 @@ function Fixture() {
     : calls.some(call => call === "resume" || call === "resume_node:task")
       ? [{ kind: "workspace_prepare", nodes: ["task"] }] : [];
   const status = finalizing ? "running" : completed ? "completed" : "failed";
-  const state: Snapshot = { ...emptySnapshot, runId: "resume-run", config,
-    phase: finalizing ? "running" : completed ? "completed" : "needs_attention", approved: true, canResume: !finalizing && !completed,
+  const retryPlanner = planner && !params.has("private");
+  const state: WireSnapshot = { ...emptySnapshot, ...runFixture("resume-run", 9, finalizing ? workerActivity :
+    completed ? { turnOutcome: { status: "completed", sequence: 9 } } : {
+      canResume: !planner, canContinuePlanner: retryPlanner, turnOutcome: { status: "failed", sequence: 9 },
+      allow: retryPlanner ? ["continuePlanner"] : mode === "graph" ? ["resume"] : [],
+    }), config,
+    events: [{ type: finalizing ? "started" : completed ? "finished" : planner ? "planning_failed" : "failed",
+      sequence: 9, timestamp: 2, execution_id: planner ? undefined : "exec" }],
+    phase: finalizing ? "running" : completed ? "completed" : "needs_attention", approved: true,
     planType: graph ? "graph" : "serial", originalGoal: "Original task", graph: { nodes: [{ id: "task", task: "Original task" }], edges: [] },
-    ...(planner ? { planning: { planningId: "failed-planner", runId: "resume-run", planType: "graph", status: "failed", error: "failed",
+    ...(planner ? { planningId: "failed-planner", planning: { planningId: "failed-planner", runId: "resume-run", planType: "graph", status: "failed", error: "failed",
       roles: {}, totalPlanningDuration: 0, modelDuration: 0,
-      repository: "/mock", worktree: params.get("private") === "path" ? "/private" : "/mock",
-      workspaceExecutionId: params.get("private") === "id" ? "exec" : undefined } } : {}),
-    nodes: { task: { status, canResume: !finalizing && !completed, revision: 0, head: null, instruction: "", error: status === "failed" ? "failure" : null } },
-    executions: [executionFixture({ id: "exec", node: "task", status, revision: 0, attempt: 1, output: "", startedAt: 1,
+      repository: "/mock", worktree: params.has("private") ? "/private" : "/mock" } } : {}),
+    nodes: { task: { status, canResume: !finalizing && !completed, revision: 1, head: null, instruction: "", error: status === "failed" ? "failure" : null } },
+    executions: [executionFixture({ id: "exec", node: "task", status, revision: 1, attempt: 1, output: "", startedAt: 1,
       completedAt: finalizing ? null : 2, sessionId: "session", worktree: "/mock", before: "", after: "" })] };
   const duringWriteback = mode === "graph" && params.has("writeback");
   if (duringWriteback) {
     state.phase = "publishing";
+    Object.assign(state, runFixture(state.runId, 10, { live: true, active: true, activity: ["publishing"] }));
     state.canResume = false;
     state.nodes.task.canResume = params.get("writeback") === "disjoint";
     state.graph.nodes[0].isolatedWorkspace = true;
     state.executions[0].worktree = "/private/task";
-    state.batchHandoff = { recoveryExecutionIds: [] };
+    state.batchHandoff = { recoveryExecutionIds: [], consumers: [] };
     state.publication = { repository: "/mock", heads: ["head"], status: "publishing",
       head: null, error: null, startedAt: 3, completedAt: null };
   }
   if (mergerMode) {
     const publicationFailed = publicationMerger && mergerStatus === "failed";
+    Object.assign(state, runFixture(state.runId, 10, {
+      live: mergerRunning || !!writer, active: mergerRunning || !!writer,
+      activity: writer ? ["executionRunning", "nodeRunning"] :
+        mergerRunning ? (publicationMerger ? ["mergerRunning", "publishing"] : ["mergerRunning"]) : [],
+      allow: publicationFailed && (!writer || writer === "private") ? ["retryPublication"] :
+        nodeMerger && paused && !mergerRunning ? ["resume"] : [],
+      turnOutcome: writer || mergerRunning ? { status: "pending" } :
+        { status: mergerStatus === "failed" ? "failed" : "completed", sequence: 10 },
+    }));
+    state.events = [{ type: mergerRunning ? "merger_started" : mergerStatus === "failed" ? "merger_failed" : "merger_finished",
+      sequence: 10, timestamp: 2, execution_id: "merger-execution" }];
     state.phase = publicationMerger ? (mergerRunning ? "merging" : publicationFailed ? "publication_failed" : "completed")
       : mergerRunning ? "running" : paused ? "paused" : "needs_attention";
     state.paused = paused;
@@ -66,19 +84,15 @@ function Fixture() {
     state.executions[0].status = nodeMerger ? "failed" : "completed";
     if (nodeMerger && paused) {
       state.graph.nodes.push({ id: "sibling", task: "Completed independent task" });
-      state.nodes.sibling = { status: "completed", revision: 0, head: null, instruction: "", error: null };
+      state.nodes.sibling = { status: "completed", canResume: false, revision: 1, head: null, instruction: "", error: null };
     }
     state.mergers = [{ ...state.executions[0], id: "merger-execution", node: publicationMerger ? "merger" : "merge:task",
       status: mergerStatus, sessionId: "merger-session", completedAt: mergerRunning ? null : 2 }];
     if (writer) {
-      if (!params.has("legacy")) state.capabilities = runCapabilitiesFixture(state.runId, 9, {
-        active: true, live: true,
-        retryPublication: publicationFailed && writer === "private" ? { allowed: true } : { allowed: false, reason: "running" },
-      });
-      state.batchHandoff = { recoveryExecutionIds: [] };
+      state.batchHandoff = { recoveryExecutionIds: [], consumers: [] };
       state.graph.nodes[0].isolatedWorkspace = true;
       state.graph.nodes.push({ id: "worker", task: "Live worker", isolatedWorkspace: writer !== "shared" });
-      state.nodes.worker = { status: "running", revision: 0, head: null, instruction: "", error: null };
+      state.nodes.worker = { status: "running", canResume: false, revision: 1, head: null, instruction: "", error: null };
       state.executions[0].worktree = "/private/input";
       state.executions[0].after = "head";
       state.executions.push({ ...state.executions[0], id: "live", node: "worker", status: "running",
@@ -90,8 +104,10 @@ function Fixture() {
     };
   }
   const selected = mode === "publication-main" || planner ? "" : publicationMerger ? "merger:publication" : nodeMerger ? "merger:task" : graph ? "task" : "";
+  const { capabilities, eventCursor, canResume, canContinuePlanner, activityFacts, turnOutcome, approvalSequence,
+    ...preview } = state;
   return <><output data-testid="calls">{calls.join("|")}</output>
-    <div style={{ height: 800, display: "flex" }}><GraphWorkbench {...workbenchDefaults} state={state} activity={activity} routeType={graph ? "graph" : "serial"}
+    <div style={{ height: 800, display: "flex" }}><GraphWorkbench {...workbenchDefaults} state={params.has("legacy") ? preview : state} activity={activity} routeType={graph ? "graph" : "serial"}
       selected={selected} selectedMergerId={mergerMode && mode !== "publication-main" ? "merger-execution" : ""}
       effectiveMessages={[{ id: "initial", role: "user", text: "Original task" }]} isPlanning={false}
       onSendMessage={text => { setCalls(previous => [...previous, `send:${text}`]); return true; }}

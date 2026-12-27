@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { RunNotFoundError } from "../src/services/apiErrors.ts";
+import { resetApiBaseForTest } from "../src/services/apiBase.ts";
+import { wireSnapshot } from "./fixtures/wire-snapshot.ts";
+import { CompletedWithoutResultError, RunNotFoundError } from "../src/services/apiErrors.ts";
 import { attachmentApi } from "../src/services/backend/attachments.ts";
 import { workspaceCatalog } from "../src/services/backend/catalog.ts";
 import { conversationApi } from "../src/services/backend/conversation.ts";
@@ -22,6 +24,20 @@ const response = (result: unknown) => new Response(JSON.stringify({ result }), {
   headers: { "Content-Type": "application/json", "X-Pi-N-Instance": "11111111-1111-4111-8111-111111111111" },
 });
 
+// Each test gets its own connected, empty browser. In particular, stream
+// framing tests must not depend on a previous case having done a read.
+test.beforeEach(async () => {
+  resetApiBaseForTest();
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = async input => {
+      assert.equal(String(input), "/api/snapshot");
+      return response(wireSnapshot(""));
+    };
+    await runQueries.snapshot();
+  } finally { globalThis.fetch = original; }
+});
+
 test("repository status only validates the requested binding, with or without branch data", async t => {
   let result: unknown;
   t.mock.method(globalThis, "fetch", async () => response(result));
@@ -35,35 +51,27 @@ test("repository status only validates the requested binding, with or without br
   }
 });
 
-test("workspace counts fall back only for a legacy status and never count a partial page as the whole checkout", async t => {
+test("workspace counts ignore missing status fields without a second checkout scan", async t => {
   const repository = "/checkout";
   const read = () => readLocalChangeCount(repository, new AbortController().signal);
   let status: Record<string, unknown> = { repository, valid: true };
-  let staged = emptyFileChangeSummary;
-  let lists = 0;
   t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
-    if (String(input).endsWith("/repository_status")) return response(status);
-    assert.ok(String(input).endsWith("/get_local_file_changes"));
-    lists++;
-    return response({ repository, branch: "main", staged,
-      unstaged: { ...emptyFileChangeSummary, totalFiles: 123, modifiedCount: 123 } });
+    assert.ok(String(input).endsWith("/repository_status"));
+    return response(status);
   });
-  assert.equal(await read(), 123);
-  staged = { ...emptyFileChangeSummary, totalFiles: 1, addedCount: 1 };
-  assert.deepEqual(await read(), { staged: 1, unstaged: 123 });
+  assert.equal(await read(), null);
   status.localChangeCount = 0;
   assert.equal(await read(), 0);
   status.localChangeCount = null;
   assert.equal(await read(), null);
   status = { repository: "/other", valid: true };
   assert.equal(await read(), null);
-  assert.equal(lists, 2);
 });
 
 test("refreshing local changes supersedes a slow read without losing the new page to its late result", async t => {
   const repository = "/refresh";
   const slow = Promise.withResolvers<Response>();
-  const page = (branch: string) => response({ repository, branch, staged: emptyFileChangeSummary, unstaged: emptyFileChangeSummary });
+  const page = (branch: string) => response({ repository, branch, totalFiles: 0, staged: emptyFileChangeSummary, unstaged: emptyFileChangeSummary });
   let reads = 0;
   t.mock.method(globalThis, "fetch", async () => ++reads === 1 ? slow.promise : page("current"));
   const first = readLocalChanges(repository);
@@ -85,7 +93,7 @@ test("local change reads share only one checkout and cannot repopulate a removed
   const repository = "/review";
   const pending = Promise.withResolvers<Response>();
   let reads = 0;
-  const page = (branch: string) => response({ repository, branch, staged: emptyFileChangeSummary, unstaged: emptyFileChangeSummary });
+  const page = (branch: string) => response({ repository, branch, totalFiles: 0, staged: emptyFileChangeSummary, unstaged: emptyFileChangeSummary });
   t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
     if (String(input).endsWith("/delete_workspace")) return response([]);
     return ++reads === 1 ? pending.promise : page("fresh");
@@ -117,8 +125,9 @@ test("Run load failures stop at the authoritative endpoint and validate response
       await assert.rejects(historyApi.loadRun("requested"));
       assert.deepEqual(calls, ["/api/load_run"], "a failed load cannot be bypassed by snapshot/history");
     }
-    globalThis.fetch = async () => response({ ...emptySnapshot, runId: "other" });
-    await assert.rejects(historyApi.loadRun("requested"), /不匹配|match/i);
+    globalThis.fetch = async () => response({ ...wireSnapshot("other") });
+    await assert.rejects(historyApi.loadRun("requested"), error => error instanceof CompletedWithoutResultError &&
+      error.cause instanceof Error && /不匹配|match/i.test(error.cause.message));
   } finally { globalThis.fetch = original; }
 });
 
@@ -324,7 +333,7 @@ test("aborted requests retain their cancellation error instead of reporting a ba
 test("targeted snapshot reads reject a different conversation even inside the same workspace", async () => {
   const original = globalThis.fetch;
   const controller = new AbortController();
-  let result: unknown = { ...emptySnapshot, runId: "requested", config: defaultConfig };
+  let result: unknown = { ...wireSnapshot("requested"), config: defaultConfig };
   try {
     globalThis.fetch = async (_url, init) => {
       assert.equal(JSON.parse(String(init?.body)).runId, "requested");
@@ -333,7 +342,7 @@ test("targeted snapshot reads reject a different conversation even inside the sa
     };
     assert.equal((await runQueries.snapshotForRun("requested", controller.signal)).runId, "requested");
     for (const runId of ["other", "", undefined]) {
-      result = { ...emptySnapshot, runId, config: defaultConfig };
+      result = { ...wireSnapshot(runId ?? "requested"), runId, config: defaultConfig };
       await assert.rejects(runQueries.snapshotForRun("requested", controller.signal));
     }
     result = null;
@@ -358,9 +367,60 @@ test("transcript queries reject pages from another Run, execution, Planner attem
       await assert.rejects(transcriptApi.getPlanningOutput("p", { kind: "tail" }), /不匹配|match/i);
       await assert.rejects(transcriptApi.getPlanningOutput("p", { kind: "hydrate", ranges: range }), /不匹配|match/i);
     }
+    globalThis.fetch = async () => response(planner);
+    await assert.rejects(transcriptApi.getPlanningOutput("p", { kind: "hydrate", ranges: range }), /不匹配|match/i);
     globalThis.fetch = async () => response(execution);
+    await assert.rejects(transcriptApi.getExecutionOutput("r", "e", { kind: "hydrate", ranges: range }), /不匹配|match/i);
     await assert.rejects(transcriptApi.getExecutionOutput("r", "e", { kind: "full", endOffset: 10 }), /不匹配|match/i);
   } finally { globalThis.fetch = original; }
+});
+
+test("large summary hydration respects both request limits for execution and Planner logs", async t => {
+  const ranges: [number, number][] = Array.from({ length: 65 }, (_, i) => [i * 10, i * 10 + 5]);
+  for (let i = 1; i <= 3; i++) ranges.push([i * 4_000_000, (i + 1) * 4_000_000]);
+  const requests: [number, number][][] = [];
+  t.mock.method(globalThis, "fetch", async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body));
+    const batch: [number, number][] = body.ranges;
+    requests.push(batch);
+    assert.ok(batch.length <= 64, "server rejects more than 64 ranges");
+    assert.ok(batch.reduce((bytes, [start, end]) => bytes + end - start, 0) <= 8 * 1024 * 1024);
+    return response({ ...body, projection: "hydrated", startOffset: batch[0][0],
+      nextOffset: batch.at(-1)![1], totalBytes: 16_000_000, complete: true,
+      content: batch.map(range => JSON.stringify(range) + "\n").join("") });
+  });
+  for (const read of [
+    () => transcriptApi.getExecutionOutput("run", "exec", { kind: "hydrate", ranges }),
+    () => transcriptApi.getPlanningOutput("plan", { kind: "hydrate", ranges }),
+  ]) {
+    requests.length = 0;
+    const page = await read();
+    assert.deepEqual(requests.flat(), ranges);
+    assert.deepEqual(page.content.trim().split("\n").map(line => JSON.parse(line)), ranges);
+    assert.equal(page.startOffset, 0);
+    assert.equal(page.nextOffset, 16_000_000);
+  }
+});
+
+test("hydration validates each batch and stops before another read after cancellation", async t => {
+  const ranges: [number, number][] = Array.from({ length: 130 }, (_, i) => [i * 2, i * 2 + 1]);
+  let calls = 0;
+  let cancel: AbortController | undefined;
+  t.mock.method(globalThis, "fetch", async (_url: RequestInfo | URL, init?: RequestInit) => {
+    calls++;
+    const body = JSON.parse(String(init?.body));
+    cancel?.abort();
+    return response({ ...body, runId: calls === 2 ? "foreign" : "run", projection: "hydrated",
+      content: "{}", startOffset: body.ranges[0][0], nextOffset: body.ranges.at(-1)[1],
+      totalBytes: 260, complete: true });
+  });
+  const read = () => transcriptApi.getExecutionOutput("run", "exec", { kind: "hydrate", ranges }, cancel?.signal);
+  await assert.rejects(read(), /不匹配|match/i);
+  assert.equal(calls, 2);
+  calls = 0;
+  cancel = new AbortController();
+  await assert.rejects(read(), { name: "AbortError" });
+  assert.equal(calls, 1);
 });
 
 test("transcript queries keep tail, forward, full and hydration wire ranges distinct", async () => {
@@ -370,7 +430,8 @@ test("transcript queries keep tail, forward, full and hydration wire ranges dist
     globalThis.fetch = async (_url, init) => {
       const { compact, detail, ...body } = JSON.parse(String(init?.body));
       requests.push(body);
-      return response({ ...body, content: "", startOffset: 0, nextOffset: 0, totalBytes: 0, complete: true });
+      return response({ ...body, projection: body.ranges ? "hydrated" : body.projection,
+        content: "", startOffset: 0, nextOffset: 0, totalBytes: 0, complete: true });
     };
     await transcriptApi.getExecutionOutput("r", "e", { kind: "tail", before: 120, endOffset: 250, limit: 100, projection: "cards" });
     await transcriptApi.getExecutionOutput("r", "e", { kind: "full", endOffset: 250 });
@@ -385,7 +446,7 @@ test("transcript queries keep tail, forward, full and hydration wire ranges dist
       { ...execution, full: true, offset: 0 },
       { ...execution, ranges: [[0, 10]] },
       { ...planner, offset: 12, limit: 200 },
-      { ...planner, tail: true, before: 0, offset: 0, projection: "summary", summaryOnly: true },
+      { ...planner, tail: true, before: 0, offset: 0, projection: "summary" },
       { ...planner, ranges: [[0, 10]] },
     ]);
   } finally { globalThis.fetch = original; }
@@ -395,9 +456,11 @@ test("only explicit missing-Run responses make deletion idempotent and invalidat
   const original = globalThis.fetch;
   const key = "missing-run:execution", otherKey = "retained-run:execution";
   const cached = { text: "retained transcript", offset: 19, complete: true };
-  let status = 400, error = "Run not found";
+  let status = 404, error = "Run not found";
+  let code: string | undefined = "RUN_NOT_FOUND";
   try {
-    globalThis.fetch = async () => new Response(JSON.stringify({ error }), { status });
+    globalThis.fetch = async () => Response.json({ error,
+      errorInfo: code ? { code, status, message: error, retryable: false } : undefined }, { status });
     await assert.rejects(runQueries.snapshotForRun("missing-run"), failure =>
       failure instanceof RunNotFoundError && failure.runId === "missing-run");
     executionTranscriptCache.set(key, cached);
@@ -408,11 +471,13 @@ test("only explicit missing-Run responses make deletion idempotent and invalidat
 
     executionTranscriptCache.set(key, cached);
     for (const failure of [
+      { status: 404, error: "Run not found" },
+      { status: 503, error: "Run not found", code: "RUN_NOT_FOUND" },
       { status: 400, error: "Cannot delete a running execution" },
       { status: 503, error: "Offline" },
       { status: 404, error: "Not found" },
     ]) {
-      ({ status, error } = failure);
+      ({ status, error, code } = failure);
       await assert.rejects(retentionApi.deleteRun("missing-run"), failure => !(failure instanceof RunNotFoundError));
       assert.equal(executionTranscriptCache.has(key), true, "failed deletion must retain the transcript");
     }
@@ -432,13 +497,13 @@ test("Plan rootNodes pass through snapshot and compile APIs without translation"
     executionBatches: [["root"]], rootNodes: ["root"], terminals: ["leaf"], warnings: [],
   });
   const expectedPlan = { executionBatches: [["root"]], rootNodes: ["root"], terminals: ["leaf"], warnings: [] };
-  const wire = Object.freeze({ ...emptySnapshot, runId: "current-plan", plan });
+  const wire = Object.freeze({ ...wireSnapshot("current-plan"), plan });
   try {
     globalThis.fetch = async url => {
       const command = String(url).split("/").at(-1);
       const value = command === "compile_graph" ? plan
         : command === "bootstrap" ? { config: defaultConfig, snapshot: wire, runs: [], conversations: [], dataPath: "/mock" }
-        : command === "snapshot_if_changed" ? { version: "old", snapshot: wire } : wire;
+        : command === "snapshot_if_changed" ? { version: "old", activity: [], snapshot: wire } : wire;
       const result = response(null);
       result.json = async () => ({ result: value });
       return result;
@@ -455,9 +520,10 @@ test("Plan rootNodes pass through snapshot and compile APIs without translation"
 test("current completion statuses and literal user content pass through snapshot APIs unchanged", async () => {
   const original = globalThis.fetch;
   const statuses = ["completed", "waiting", "running", "paused", "blocked", "failed", "dirty"];
-  const wire = { ...emptySnapshot, runId: "legacy-label", phase: "publication_failed",
+  const wire = { ...wireSnapshot("legacy-label"), phase: "publication_failed", planningId: "planning",
+    activityFacts: { ...wireSnapshot("legacy-label").activityFacts, nodeRunning: true },
     originalGoal: "Keep done in user content", graph: { nodes: statuses.map(name => ({ id: name, task: name })), edges: [] },
-    nodes: Object.fromEntries(statuses.map(status => [status, { status, revision: 1, head: "retained", instruction: "done is literal user text", error: null }])),
+    nodes: Object.fromEntries(statuses.map(status => [status, { status, canResume: false, revision: 1, head: "retained", instruction: "done is literal user text", error: null }])),
     extra: { evidence: "untouched" } };
   const expected = structuredClone(wire);
   try {
@@ -465,7 +531,7 @@ test("current completion statuses and literal user content pass through snapshot
       const command = String(url).split("/").at(-1);
       return response(command === "bootstrap" || command === "save_config"
         ? { config: defaultConfig, snapshot: wire, runs: [wire.runId], conversations: [], dataPath: "/mock" }
-        : command === "snapshot_if_changed" ? { version: "legacy-v1", snapshot: wire } : wire);
+        : command === "snapshot_if_changed" ? { version: "legacy-v1", activity: [], snapshot: wire } : wire);
     };
     const reads = [
       () => runQueries.snapshot(),
@@ -476,16 +542,16 @@ test("current completion statuses and literal user content pass through snapshot
       () => conversationApi.control("pause", { runId: wire.runId }),
       () => graphApi.saveGraph(wire.graph, defaultConfig),
       () => plannerApi.planGoal({ goal: "goal", config: defaultConfig }),
-      () => conversationApi.editPlanner({ runId: wire.runId, branchSequence: 0, oldText: "old", instruction: "new" }),
-      () => conversationApi.editNode({ runId: wire.runId, branchSequence: 0, node: "done", executionId: "exec", oldText: "old", instruction: "new" }),
+      () => conversationApi.editPlanner({ runId: wire.runId, branchSequence: wire.eventCursor, oldText: "old", instruction: "new" }),
+      () => conversationApi.editNode({ runId: wire.runId, branchSequence: wire.eventCursor, node: "done", executionId: "exec", oldText: "old", instruction: "new" }),
     ];
     for (const read of reads) assert.deepEqual(await read(), expected);
     assert.deepEqual((await settingsApi.bootstrap()).snapshot, expected);
-    assert.deepEqual((await settingsApi.saveConfig(defaultConfig)).snapshot, expected);
+    assert.deepEqual((await settingsApi.saveConfig(defaultConfig, wire.runId)).snapshot, expected);
     const poll = await runQueries.snapshotIfChanged(null, undefined, wire.runId);
     assert.equal(poll.version, "legacy-v1");
     assert.deepEqual(poll.snapshot, expected);
-    globalThis.fetch = async () => response({ version: "legacy-v1", snapshot: null });
+    globalThis.fetch = async () => response({ version: "legacy-v1", activity: [], snapshot: null });
     assert.equal((await runQueries.snapshotIfChanged("legacy-v1")).snapshot, null);
     assert.equal(wire.nodes.completed.status, "completed", "the wire fixture is not rewritten");
   } finally { globalThis.fetch = original; }
@@ -493,8 +559,8 @@ test("current completion statuses and literal user content pass through snapshot
 
 test("current snapshots retain identity and unsupported statuses are rejected without mutation", async () => {
   const original = globalThis.fetch;
-  const node = Object.freeze({ status: "completed" as const, revision: 1, head: "head", instruction: "", error: null });
-  const current = Object.freeze({ ...emptySnapshot, runId: "current-label", nodes: Object.freeze({ task: node }) });
+  const node = Object.freeze({ status: "completed" as const, canResume: false, revision: 1, head: "head", instruction: "", error: null });
+  const current = Object.freeze({ ...wireSnapshot("current-label"), nodes: Object.freeze({ task: node }) });
   const legacyNode = Object.freeze({ ...node, status: "done" });
   const legacy = Object.freeze({ ...current, nodes: Object.freeze({ task: legacyNode, unchanged: node }) });
   let wire: unknown = current;
@@ -513,9 +579,9 @@ test("current snapshots retain identity and unsupported statuses are rejected wi
 
 test("Planner completion streams retain current rootNodes and node status", async () => {
   const original = globalThis.fetch;
-  const wire = { ...emptySnapshot, runId: "stream-label", phase: "needs_attention",
+  const wire = { ...wireSnapshot("stream-label"), phase: "needs_attention",
     plan: { executionBatches: [["task"]], rootNodes: ["task"], terminals: ["task"], warnings: [] },
-    nodes: { task: { status: "completed", revision: 1, head: "head", instruction: "", error: null } } };
+    nodes: { task: { status: "completed", canResume: false, revision: 1, head: "head", instruction: "", error: null } } };
   try {
     for (const wrapped of [false, true]) {
       let notified: Snapshot | undefined;
@@ -523,9 +589,15 @@ test("Planner completion streams retain current rootNodes and node status", asyn
         `event: complete\ndata: ${JSON.stringify(wrapped ? { snapshot: wire } : wire)}\n\n`,
         { headers: { "Content-Type": "text/event-stream" } },
       );
-      const result = await plannerApi.planGoalStream({ goal: "goal", config: defaultConfig }, event => {
+      const task = plannerApi.planGoalStream({ goal: "goal", config: defaultConfig }, event => {
         if (event.type === "complete") notified = event.snapshot;
       });
+      if (!wrapped) {
+        await assert.rejects(task);
+        assert.equal(notified, undefined);
+        continue;
+      }
+      const result = await task;
       assert.equal(result.nodes.task.status, "completed");
       assert.equal(result.phase, "needs_attention", "renaming a node status cannot mark the Run completed");
       assert.deepEqual(result.plan?.rootNodes, ["task"]);
@@ -538,7 +610,7 @@ test("Planner completion streams retain current rootNodes and node status", asyn
 for (const newline of ["\n", "\r\n", "\r"]) {
   test(`planning SSE accepts ${JSON.stringify(newline)} framing, multiline data and packet-split UTF-8`, async () => {
     const original = globalThis.fetch;
-    const snapshot = { ...emptySnapshot, runId: "sse-framing", originalGoal: "中文 🚀", graph: emptySnapshot.graph };
+    const snapshot = { ...wireSnapshot("sse-framing"), originalGoal: "中文 🚀", graph: emptySnapshot.graph };
     const events: string[] = [];
     let cancelled = false;
     try {
@@ -578,7 +650,7 @@ test("a durable planning or failed planning Run stays attached to its workspace"
 
 test("a terminal Planner revision completes without waiting for SSE EOF", { timeout: 2000 }, async () => {
   const original = globalThis.fetch;
-  const snapshot = { ...emptySnapshot, runId: "revision-run", phase: "awaiting_approval", approved: false };
+  const snapshot = { ...wireSnapshot("revision-run"), phase: "awaiting_approval", approved: false };
   let cancelled = false;
   const events: string[] = [];
   try {
@@ -601,7 +673,7 @@ test("a terminal Planner revision completes without waiting for SSE EOF", { time
 
 test("planning stream preserves the persisted Run identity through completion", async () => {
   const original = globalThis.fetch;
-  const snapshot = { ...emptySnapshot, runId: "saved-run", phase: "awaiting_approval" };
+  const snapshot = { ...wireSnapshot("saved-run"), phase: "awaiting_approval" };
   const events: string[] = [];
   try {
     globalThis.fetch = async () => new Response(

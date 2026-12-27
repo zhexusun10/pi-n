@@ -234,32 +234,6 @@ impl Runtime {
         {
             return Ok(());
         }
-        // Legacy delivery releases a whole batch. DAG feedback only waits for
-        // writers in the invalidated scope above, never for unrelated peers.
-        if !doomed.is_empty()
-            && !self.state.private_batch.is_empty()
-            && !self.state.planner_workspaces()
-        {
-            let mut rework = doomed;
-            for other in &self.state.pending_feedback {
-                if !other.accepted
-                    && other.to != pending.to
-                    && self.feedback_request_is_current(other)
-                {
-                    rework.extend(policy::scope(&self.state, &other.from));
-                }
-            }
-            if self.state.private_batch.iter().any(|id| {
-                !rework.contains(id)
-                    && self
-                        .state
-                        .nodes
-                        .get(id)
-                        .is_some_and(|node| node.status != "completed")
-            }) {
-                return Ok(());
-            }
-        }
         let mut events = Vec::new();
         let mut instructions = Vec::new();
         let mut sources = Vec::new();
@@ -361,9 +335,6 @@ impl Runtime {
                             .is_some_and(|id| execution.id == *id)
                 })
                 .ok_or("Missing feedback target session")?;
-            // Only applied verdicts contribute inputs. DAGs consume the
-            // sealed commits; legacy batches publish before every repair.
-            let bind_inputs = !self.batch_workspaces() || self.state.planner_workspaces();
             let scope = downstream(&self.state.graph, &pending.to);
             // A late session append can win after the worker settled. Commit
             // that observation with invalidation so replay never reads files
@@ -388,21 +359,18 @@ impl Runtime {
                 human: false,
                 request_id: None,
                 images: None,
-                workspace: bind_inputs.then_some(FeedbackWorkspace {
+                workspace: Some(FeedbackWorkspace {
                     source_execution_id: source.source_execution_id,
                     target_execution_id: target.id.clone(),
                     worktree: source.worktree,
                     head: source.head,
                     additional_sources: sources,
-                    instruction_lengths: if self.state.planner_workspaces()
-                        && instructions.len() > 1
-                    {
+                    instruction_lengths: if instructions.len() > 1 {
                         instructions.iter().map(String::len).collect()
                     } else {
                         Vec::new()
                     },
                 }),
-                shared_workspace: false,
                 source_direct: false,
             });
         }

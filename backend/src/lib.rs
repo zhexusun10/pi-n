@@ -7,14 +7,16 @@ mod activity;
 #[path = "api_contract.rs"]
 mod wire_contract;
 
-/// Preserve the original public API here at the composition root. The wire
-/// DTOs themselves must not depend on the HTTP registry.
+/// Compose the public API without coupling the wire DTOs to HTTP routing.
 pub mod api_contract {
-    pub use crate::server::typescript_contract as typescript;
+    pub use crate::server::commands::command_inventory;
+    pub use crate::server::protocol::{
+        application_version, browser_api_media_type, typescript, verify_binding, API_MAJOR,
+    };
     pub use crate::wire_contract::*;
 
     pub fn is_read(command: &str, body: &serde_json::Value) -> bool {
-        crate::server::commands::lookup(command).is_ok_and(|cmd| cmd.policy(body).read)
+        crate::server::commands::lookup(command).is_ok_and(|cmd| cmd.identity(body) == Ok(RequestIdentity::Read))
     }
 }
 mod attachment_inputs;
@@ -30,6 +32,9 @@ mod committed;
 pub mod compact_transcript;
 pub mod compiler;
 pub mod engine;
+pub mod execution_contract;
+mod session_metadata;
+mod transcript;
 pub mod environment;
 mod environment_automatic;
 mod environment_contract;
@@ -44,7 +49,6 @@ mod keyed_gates;
 pub mod linux_sandbox;
 pub mod maintenance;
 pub mod model;
-mod model_window;
 pub mod native;
 mod native_copy;
 mod native_runtime_storage;
@@ -65,6 +69,7 @@ pub mod session_branch;
 pub mod snapshot_view;
 mod source_capture;
 mod source_error;
+mod sqlite;
 mod startup;
 pub mod store;
 pub use pi_n_host::terminal;

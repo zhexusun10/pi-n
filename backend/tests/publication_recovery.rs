@@ -348,6 +348,34 @@ fn interrupted_delivery_cannot_resume_in_a_different_checked_out_branch() {
 }
 
 #[test]
+fn installed_journal_from_another_delivery_is_not_a_receipt_for_these_heads() {
+    let (temp, source, base) = source(false);
+    let first = [node(&source, &base, &temp.path().join("a"), "first\n")];
+    let second = [node(&source, &base, &temp.path().join("b"), "second\n")];
+    let first_result = publish(&source, &first, |_| panic!()).unwrap();
+    fs::write(source.join("file.txt"), "base\n").unwrap();
+    let second_result = publish(&source, &second, |_| panic!()).unwrap();
+    assert_ne!(first_result, second_result);
+    let target = journal(&source, &second);
+    fs::write(source.join("file.txt"), "human edit").unwrap();
+    let before = fs::read(index(&source)).unwrap();
+    let refs = workspace::repository_git(&source, &["show-ref"]).unwrap();
+    // Both a mixed record and a whole foreign attempt must be rejected.
+    let other = journal(&source, &first);
+    for name in ["input.json", "prepared.json", "installed"] {
+        fs::copy(other.join(name), target.join(name)).unwrap();
+    }
+    assert!(publish(&source, &second, |_| panic!()).is_err());
+    fs::rename(&target, temp.path().join("saved")).unwrap();
+    fs::rename(other, target).unwrap();
+    assert!(publish(&source, &second, |_| panic!()).is_err());
+    assert_eq!(workspace::repository_git(&source, &["show-ref"]).unwrap(), refs);
+    assert_eq!(fs::read(index(&source)).unwrap(), before);
+    assert_eq!(git(&source, &["rev-parse", "HEAD"]), base);
+    assert_eq!(fs::read(source.join("file.txt")).unwrap(), b"human edit");
+}
+
+#[test]
 fn completed_delivery_is_not_reapplied_after_user_switches_branch_and_discards_files() {
     let (temp, source, base) = source(false);
     let heads = [node(&source, &base, &temp.path().join("node"), "result\n")];

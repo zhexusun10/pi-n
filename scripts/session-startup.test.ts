@@ -367,6 +367,8 @@ for (const kind of startups) test(`a failed startup loses the right to withdraw 
   let rebinding = false;
   const acknowledgements: string[] = [];
   let stale: Promise<PromiseSettledResult<void>[]> | undefined;
+  const clear = Promise.withResolvers<void>();
+  let staleClear: Promise<ReturnType<typeof session.clearQueue>> | undefined;
   const extension: ExtensionFactory = pi => {
     pi.on('input', async ({ text }) => {
       if (text !== 'keep') return;
@@ -378,6 +380,7 @@ for (const kind of startups) test(`a failed startup loses the right to withdraw 
         reloading.resolve();
         await entered.promise;
       } else if (!rebinding) return;
+      staleClear = clear.promise.then(() => session.clearQueue());
       stale = Promise.allSettled(['withdraw', 'send'].map(action => session.prompt(frame({ kind: action, requestId }), {
         source: 'rpc', preflightResult: result => acknowledgements.push(result),
       })));
@@ -404,11 +407,15 @@ for (const kind of startups) test(`a failed startup loses the right to withdraw 
   assert.ok(stale);
   release.resolve();
   const [, actions] = await Promise.all([valid, stale]);
+  clear.resolve();
+  assert.ok(staleClear);
+  const cancelled = await staleClear;
   const recalled = session.clearQueue();
   done.resolve();
   await running;
   assert.deepEqual(recalled.steering, ['keep']);
   assert.deepEqual(acknowledgements, [], 'handled would authorize Rust to return a draft that Pi still owns');
+  assert.ok(!('messages' in cancelled), 'a cancelled clear is not a confirmed empty queue');
   assert.deepEqual(actions.map(result => result.status), ['rejected', 'rejected']);
 });
 

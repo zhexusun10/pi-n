@@ -91,11 +91,6 @@ export function resultPhase(registry: Registry) {
   return current(registry)?.result;
 }
 
-export function inToolPhase(registry: Registry) {
-  const scope = current(registry);
-  return !!(scope?.root || scope?.result);
-}
-
 // A promoted result and a late descendant must use their captured aliases,
 // not a binding from a newer reply that happened to reuse the raw ID.
 export function toolObservation(ctx: ExtensionContext, raw: string) {

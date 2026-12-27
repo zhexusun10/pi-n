@@ -15,7 +15,7 @@ pub(super) use output::{output_channel, persist_outputs};
 
 enum DriverCompletion {
     Node(Box<Execution>, NodeResult),
-    Publication(Result<(), String>),
+    Publication(Result<publication_driver::PublicationCommit, String>),
     Preflight(Result<Box<crate::runtime::BatchPreflight>, String>),
 }
 
@@ -61,6 +61,7 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                 return;
             }
         };
+        let mut pending_publication = false;
         let result = (|| -> Result<(), String> {
             let (completed_tx, completed_rx) = std::sync::mpsc::channel();
             let mut in_flight = 0usize;
@@ -99,7 +100,7 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                             // Reads can overlap admission. Edits hold the write lock
                             // through preview publication and need Runtime themselves.
                             if let Ok(_guard) = gate.try_read() {
-                                halt = runtime.collect_dispatch(DispatchMode::CurrentPrivateBatch, &[], &mut jobs,
+                                halt = runtime.collect_dispatch(DispatchMode::PublicationOnly, &[], &mut jobs,
                                     Some(&mut baselines), Some(&mut preflight)).err();
                             }
                         }
@@ -132,10 +133,6 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                         Ok(_) => in_flight += 1,
                         Err(error) => halt = Some(format!("Cannot start private preflight: {error}")),
                     }
-                } else if preflight.run_pending() {
-                    // Historical batches retain their original two-pass admission.
-                    debug_assert!(jobs.is_empty() && halt.is_none());
-                    continue;
                 }
                 if halt.is_none() && !publication_in_flight {
                     // A durable PublicationStarted must drain even if the Planner
@@ -253,9 +250,6 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                 // Starting a private job can also release other eligible work.
                 // Recheck once after launch. A busy pass waits for the owner.
                 refill |= jobs.iter().any(|job| job.batch_workspaces && !job.source_direct);
-                let batch_materializer = (jobs.iter().filter(|job| job.materialize_source).count()
-                    > 1)
-                .then(|| Arc::new(BatchSourceMaterializer::new()));
                 for (job, parents) in jobs.into_iter().zip(parents) {
                     let execution = job.execution.clone();
                     let spawn_service = service.clone();
@@ -265,14 +259,12 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                     let output_tx = output_tx.clone();
                     let baseline = baselines.remove(&execution.id);
                     let writer_health = failure.clone();
-                    let batch_materializer = batch_materializer.clone();
                     eprintln!(
                         "[Pi^n] [Execution] Started node '{}' (id: {}, attempt: {})",
                         job.execution.node, job.execution.id, job.execution.attempt
                     );
                     let run_id = run_id.clone();
                     let spawned = thread::Builder::new().name("pi-n-node".into()).spawn(move || {
-                        let mut job = job;
                         let node_owner = crate::process_control::execution_owner(
                             &run_id, &job.execution.node, &job.execution.id,
                         );
@@ -287,15 +279,6 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                                 }
                                 if let Some(baseline) = baseline {
                                     baseline.capture(&job.run_id, &job.execution, &job.config.repository, Some(&root));
-                                    crate::process_control::check_current_owner_stop_typed()?;
-                                }
-                                if job.materialize_source {
-                                    materialize_job_source_in_batch(
-                                        &service,
-                                        &root,
-                                        &mut job,
-                                        batch_materializer.as_deref(),
-                                    )?;
                                     crate::process_control::check_current_owner_stop_typed()?;
                                 }
                                 let activity_key =
@@ -414,9 +397,17 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                                         Ok(())
                                     }
                                 }
-                                DriverCompletion::Publication(Ok(())) => {
+                                DriverCompletion::Publication(Ok(commit)) => {
                                     publication_in_flight = false;
-                                    Ok(())
+                                    match commit {
+                                        publication_driver::PublicationCommit::Saved => Ok(()),
+                                        publication_driver::PublicationCommit::Pending(error) => {
+                                            // Drain peers, but never re-enter the Git worker or
+                                            // publish a failure for an installed delivery.
+                                            pending_publication = true;
+                                            Err(error)
+                                        }
+                                    }
                                 }
                             };
                             if let Err(error) = step_result {
@@ -448,8 +439,9 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
         if let Ok(runtime) = service.runtime.lock() {
             if let Some(m) = &runtime.state.run_metrics {
                 eprintln!(
-                    "[Pi^n] [RunSummary] Run '{}' settled (phase: {}, wall-clock: {:.2}s, total tokens: {}, tools: {}, errors: {})",
+                    "[Pi^n] [RunSummary] Run '{}' {} (phase: {}, wall-clock: {:.2}s, total tokens: {}, tools: {}, errors: {})",
                     runtime.state.run_id,
+                    if pending_publication { "awaits publication verification" } else { "settled" },
                     runtime.state.phase,
                     m.total_duration_seconds,
                     m.total_usage.total_tokens,
@@ -460,6 +452,10 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
         }
         if let Err(error) = result {
             eprintln!("Runtime halted safely: {error}");
+            if pending_publication {
+                RunLifecycle::driver_finished(&service, &run_id, false);
+                return;
+            }
             if let Ok(mut runtime) = service.runtime.lock() {
                 if runtime.state.phase.publishing() {
                     let _ = runtime.emit(EventKind::PublicationFailed { error });

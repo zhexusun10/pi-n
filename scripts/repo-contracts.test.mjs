@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +9,7 @@ import {
   analyzeModules, bindings, browserEdgeChanges, browserPortViolations, changeBreadth, deliverySites,
   piReferences, production, reachable, replayImports, sourceFiles, sourceModules,
 } from './architecture-metrics.mjs';
+import { changeKind, rustTestLines, workspaceChanges } from './architecture-churn.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -59,9 +61,11 @@ test('graph compilation and source capture have no reverse dependency on Run orc
 
 test('Run replay depends on data contracts and graph/path rules, not storage, host admission or a catalog', () => {
   const imports = replayImports();
-  const leaves = ['attachment_mentions', 'compiler', 'environment_contract', 'path_identity'];
+  const leaves = ['attachment_mentions', 'compiler', 'environment_contract', 'path_identity', 'session_metadata'];
   for (const leaf of leaves) assert.deepEqual(imports[leaf], [], leaf + ' reaches another backend subsystem');
-  assert.deepEqual(imports.model.filter(name => !leaves.includes(name)), []);
+  assert.deepEqual(imports.transcript, ['session_metadata']);
+  assert.deepEqual(imports.execution_contract, ['session_metadata', 'transcript']);
+  assert.deepEqual(imports.model.filter(name => !leaves.includes(name) && name !== 'transcript'), []);
   // Detect newly introduced dependencies in grouped imports and skip inline
   // test setup, including tests that exercise the browser projection.
   const example = new Map([['backend/src/model/metrics.rs', `
@@ -78,7 +82,7 @@ test('Run replay depends on data contracts and graph/path rules, not storage, ho
 test('Run permissions and borrowed engine requests stay independent of live services', () => {
   const allowed = {
     capabilities: new Set(['model', 'path_identity']),
-    'engine/request': new Set(['model']),
+    'engine/request': new Set(['model', 'execution_contract']),
   };
   function violations(snapshot) {
     const imports = replayImports(snapshot);
@@ -211,13 +215,17 @@ test('browser HTTP and IPC capabilities are not view facts or service barrel exp
     [view, "import { ApiRequestError, type ApiRequestOptions } from '@/services/apiClient';"],
     ['src/features/workspace/useWorkspaceBootstrap.ts', "import { resolveBackendBaseUrl } from '../../services/apiBase';"],
     ['src/lib/helper.ts', "import * as policies from '/src/services/apiContract.generated.ts?lazy';"],
-    [barrel, "export { COMMAND_POLICIES as policies } from './apiContract.generated';"],
+    [barrel, "export { COMMAND_CONTRACTS as policies } from './apiContract.generated';"],
     [barrel, "const api = require('./apiBase');"],
     [view, "import { request } from '@/services/backend/request';"],
     [barrel, "export * from './backend/metadata';"],
     [barrel, "export { fileApi } from './backend/files';"],
     ['src/services/backend/catalog.ts', "import { fetchApi } from '../apiBase';"],
     ['src/services/backend/images.ts', "import { jsonRequest } from '../apiClient';"],
+    ['src/services/backend/images.ts', "import { fetchApi } from '../apiBase';"],
+    ['src/services/backend/files.ts', "import { sendApiJson } from '../apiClient';"],
+    ['src/services/providerAuth.ts', "import { sendApiJson } from './apiClient';"],
+    ['src/services/backend/files.ts', "import { apiOperation } from '../apiClient';"],
     ['src/services/backend/files.ts', "import { sendMetadata } from './metadata';"],
     ['src/services/backend/planner.ts', "export { postPlanningStream } from '../planningTransport';"],
     ['src/services/backend/files.ts', "export { metadata } from './metadata';"],
@@ -265,10 +273,13 @@ test('passive browser ports cannot load transport or React through a helper', ()
 test('upstream Pi SDK/CLI imports stay isolated inside the engine Pi compatibility bindings', () => {
   const violations = [];
   for (const [name, imports] of allModules()) {
-    if (name.startsWith('engine/contracts/') && imports.length) {
-      violations.push(name + ': shared contracts must be dependency-free');
-    }
     for (const { specifier, target } of imports) {
+      // Node scripts and the browser share one pure boundary. Its only
+      // dependency is the generated literal data, itself a leaf.
+      if (name.startsWith('engine/contracts/') && !(name === 'engine/contracts/run-decision.ts' &&
+          target === 'engine/contracts/run-vocabulary.generated.ts')) {
+        violations.push(name + ': shared contracts must be dependency-free (' + specifier + ')');
+      }
       if (name.startsWith('src/') && target.startsWith('engine/') && !target.startsWith('engine/contracts/')) {
         violations.push(name + ': frontend may only import shared contracts from engine (' + specifier + ')');
       }
@@ -412,7 +423,8 @@ function assertRuntimeBoundaries({ edges, cycles }) {
   for (const name of bindings) {
     assert.ok(edges.has(name), 'Missing compatibility binding: ' + name);
     for (const file of reachable(edges, name)) {
-      if (name === 'engine/pi-transcript-compat.ts') assert.equal(file, 'engine/pi-storage-compat.ts',
+      if (name === 'engine/pi-transcript-compat.ts') assert.ok(
+        file === 'engine/pi-storage-compat.ts' || file === 'engine/contracts/execution.generated.ts',
         'Transcript queries must not load writable sessions or other host policies');
       if (file === 'engine/pi-compat.ts') assert.equal(name, 'engine/pi-session-compat.ts', name + ' reaches the SDK barrel');
       if (!bindings.includes(file)) assert.match(file,
@@ -443,10 +455,12 @@ test('tool observers and extension adapters cannot load the host tool pipeline',
     return reachable(edges, entry);
   }
 
+  assert.deepEqual([...closure('execution-host')], ['engine/contracts/execution.generated.ts'],
+    'execution policy cannot import a Pi class, loader or process owner');
   const observations = ['engine/tool-scope.ts', 'engine/tool-call-identity.ts'];
   for (const [name, allowed] of [
     ['tool-scope', observations],
-    ['tool-file-evidence', observations],
+    ['tool-file-evidence', [...observations, 'engine/contracts/execution.generated.ts']],
     ['nested-execution', [...observations, 'engine/tool-usage.ts']],
     ['tool-context', [...observations, 'engine/codemode-usage.ts', 'engine/tool-usage.ts']],
     ['steer-tools', ['engine/queue-access.ts']],
@@ -458,7 +472,7 @@ test('tool observers and extension adapters cannot load the host tool pipeline',
   // a predicate or evidence, never queue editors or loop control.
   for (const [name, allowed] of [
     ['steer-tools', ['someUnreadSteer']],
-    ['tool-file-evidence', ['toolObservation', 'toolRpcUI']],
+    ['tool-file-evidence', ['toolObservation', 'toolRpcUI', 'EXECUTION', 'FileObservation']],
   ]) {
     for (const { target, typeOnly, names } of allModules().get('engine/' + name + '.ts')) {
       if (typeOnly || !target.startsWith('engine/')) continue;
@@ -604,6 +618,115 @@ test('change breadth unions tracked and new source without counting test or gene
   assert.deepEqual(changeBreadth(tracked, untracked), { files: 3, engine: 1, frontend: 1, backend: 1 });
 });
 
+test('Git-only graphs count generated imports without resolving Pi aliases or pretending to type-check', () => {
+  const snapshot = new Map([
+    ['src/page.ts', "import './api.generated'; import type { X } from './other';"],
+    ['src/api.generated.ts', 'export const version = 1;'],
+    ['src/other.ts', "import './page';"],
+    ['engine/a.ts', "import '@earendil-works/pi-ai';"],
+  ]);
+  const { metrics, edges } = analyzeModules(sourceModules({ snapshot }), { includePi: false });
+  assert.deepEqual(edges.get('src/page.ts'), new Set(['src/api.generated.ts']));
+  assert.deepEqual(edges.get('src/other.ts'), new Set(['src/page.ts']));
+  assert.deepEqual(metrics.localRuntime.browser, { edges: 2, cyclicComponents: 0 });
+  assert.equal('piImports' in metrics, false);
+});
+
+test('change metrics keep packaging, tests, lockfiles and generated modules distinct', () => {
+  for (const script of ['package-release', 'desktop-signing', 'desktop-updater-manifest', 'prepare-native-runtime',
+    'desktop-payload', 'desktop-unpack', 'desktop-runtime-smoke', 'verify-desktop-package']) {
+    assert.deepEqual(changeKind('scripts/' + script + '.mjs'), ['packaging', 'production']);
+  }
+  for (const path of ['scripts/desktop-dev.mjs', 'scripts/probe-release-perf.mjs', 'scripts/architecture-metrics.mjs',
+    'src-tauri\\resources\\runtime\\engine\\x.ts', 'crates/host/target-debug/scratch.rs', 'engine/model-data/a.ts']) {
+    assert.equal(changeKind(path), undefined);
+  }
+  assert.deepEqual(changeKind('src-tauri\\nsis\\hooks.nsh'), ['desktop', 'production']);
+  assert.deepEqual(changeKind('src-tauri/objc/window.m'), ['desktop', 'production']);
+  assert.deepEqual(changeKind('src-tauri/tests/native.rs'), ['desktop', 'standaloneTests']);
+  assert.deepEqual(changeKind('backend/src/x_tests.rs'), ['backend', 'standaloneTests']);
+  assert.deepEqual(changeKind('backend/src/store/performance.rs'), ['backend', 'standaloneTests']);
+  assert.deepEqual(changeKind('engine/pi-lock.json'), ['engine', 'locks']);
+  assert.deepEqual(changeKind('engine/contracts/bundled-extensions.json'), ['engine', 'production']);
+  assert.deepEqual(changeKind('scripts/native-acceptance/observe.ps1'), ['scripts', 'standaloneTests']);
+  assert.deepEqual(changeKind('scripts/fixtures/entry-results.json'), ['scripts', 'standaloneTests']);
+  assert.deepEqual(changeKind('src/services/apiContract.generated.ts'), ['frontend', 'generated']);
+  assert.deepEqual(changeBreadth(['src\\view.ts', 'src/view.ts']), { files: 1, engine: 0, frontend: 1, backend: 0 });
+});
+
+test('inline Rust test lines end before production and ignore cfg lookalikes and quoted braces', () => {
+  const lines = [
+    'let text = r#"', '#[cfg(test)]', 'mod fake { }', '"#;',
+    '#[cfg(all(test, windows))]', '#[path = "only.rs"]', 'mod only;',
+    '#[cfg(test)]', 'mod cases {', '    fn nested() { let s = "}"; } // }', '}',
+    '#[cfg(any(test, windows))]', 'fn shared() {}', '#[test]', 'fn check() {}', 'fn live() {}',
+  ];
+  assert.deepEqual([...rustTestLines(lines.join('\r\n'))], [5, 6, 7, 8, 9, 10, 11, 14, 15]);
+});
+
+test('Git churn uses the requested tree, both Rust sides and exact moves including untracked files', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'pi-n-metrics-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-c', 'core.autocrlf=false', ...args], { cwd, encoding: 'utf8', stdio: 'pipe' });
+  const put = (file, text) => {
+    mkdirSync(dirname(join(cwd, file)), { recursive: true });
+    writeFileSync(join(cwd, file), text);
+  };
+  git('init', '-q');
+  const mixed = 'src-tauri/src/窗口 with spaces.rs';
+  const only = 'backend/src/only.rs';
+  const moved = process.platform === 'win32' ? 'src/new name.ts' : 'src/new\tname\n.ts';
+  put(mixed, '#[cfg(test)]\nmod tests {\n    old();\n}\nfn live() {}\n');
+  put(only, 'fn keep() {}\n#[test]\nfn old() {}');
+  put('src/old name.ts', 'moved\nunchanged');
+  put('engine/gone.ts', 'a\nb');
+  put('engine/eol.ts', 'same\n');
+  git('add', 'src', 'src-tauri', 'backend', 'engine');
+  const base = git('write-tree').trim();
+  put('scripts/desktop-stage.mjs', 'stage();\n');
+  git('add', 'scripts/desktop-stage.mjs');
+  put(mixed, '#[cfg(test)]\r\nmod tests {\r\n    one();\r\n    two();\r\n}\r\nfn changed() {}\r\n');
+  put(only, 'fn keep() {}\n#[test]\nfn updated() {}');
+  rmSync(join(cwd, 'engine/gone.ts'));
+  rmSync(join(cwd, 'src/old name.ts'));
+  put(moved, 'moved\r\nunchanged');
+  put('engine/eol.ts', 'same\r\n');
+  put('crates/host/src/new.rs', 'fn new() {}\r\n#[cfg(test)]\r\nmod cases {}');
+  put('scripts/desktop-build.test.mjs', 'a\r\nb\r\n');
+  put('backend/src/cases_tests/unit.rs', 'test');
+  put('src/api.generated.ts', 'export {};\n');
+  put('crates/host/Cargo.lock', 'one\ntwo\n');
+  for (const dir of ['src-tauri/resources', 'src-tauri/gen', 'backend/target-profile', 'crates/host/target',
+    'scripts/node_modules', 'engine/dist', 'engine/model-data-local', 'outside']) put(dir + '/ignored.ts', 'ignored');
+  const { churn, untracked } = workspaceChanges(cwd, base);
+  assert.ok(!untracked.some(path => path.endsWith('/ignored.ts')));
+  const count = (files, added, deleted) => ({ files, added, deleted, net: added - deleted });
+  assert.deepEqual(churn.total, count(10, 14, 5));
+  assert.deepEqual(churn.production, count(4, 3, 3));
+  assert.deepEqual(churn.newProduction, count(2, 2, 0));
+  assert.deepEqual(churn.existingProduction, count(2, 1, 3));
+  assert.deepEqual(churn.tests, count(5, 8, 2));
+  assert.deepEqual(churn.standaloneTests, count(2, 3, 0));
+  assert.deepEqual(churn.inlineRustTests, count(3, 5, 2));
+  assert.deepEqual(churn.generated, count(1, 1, 0));
+  assert.deepEqual(churn.locks, count(1, 2, 0));
+  assert.deepEqual(churn.pureRenames, count(1, 0, 0));
+  assert.deepEqual(churn.untracked, count(6, 9, 0));
+  assert.deepEqual(churn.byArea.desktop.production, count(1, 1, 1));
+  assert.deepEqual(churn.byArea.backend.production, count(0, 0, 0));
+  assert.deepEqual(churn.byArea.packaging.total, count(1, 1, 0));
+  const filtered = workspaceChanges(cwd, base, ['src-tauri\\src\\窗口 with spaces.rs']).churn;
+  assert.equal(filtered.excludedPaths, 1);
+  assert.deepEqual(filtered.total, count(9, 11, 3));
+  git('add', '--', 'src/old name.ts', moved);
+  put('src/copy.ts', 'moved\nunchanged');
+  const staged = workspaceChanges(cwd, base).churn;
+  assert.deepEqual(staged.pureRenames, count(1, 0, 0));
+  assert.deepEqual(staged.total, count(11, 16, 5));
+  put('src/invalid.ts', 'binary\0input');
+  assert.ok(workspaceChanges(cwd, base).churn.unavailable);
+});
+
 test('only the delivery authority constructs steer status events and withdrawal references', () => {
   const { constructions, withdrawals, outsideAuthority } = deliverySites();
   assert.deepEqual(outsideAuthority, []);
@@ -693,13 +816,20 @@ test('package.json, src-tauri/tauri.conf.json, and src-tauri/Cargo.toml versions
 });
 
 test('generated TypeScript API contract exists and CI enforces npm run api:check', () => {
-  for (const path of ['src/services/apiContract.generated.ts', 'src/lib/runPhases.generated.ts']) {
+  for (const path of ['src/services/apiContract.generated.ts', 'src/lib/runPhases.generated.ts', 'src/lib/transcriptLimits.generated.ts', 'engine/contracts/execution.generated.ts']) {
     assert.match(readFileSync(join(root, path), 'utf8'), /export_api|generated/i);
-    // The Rust exporter compares both files byte for byte, including on Windows.
+    // The Rust exporter compares generated files byte for byte, including on Windows.
     const eol = execFileSync('git', ['check-attr', 'eol', '--', path], { cwd: root, encoding: 'utf8' });
     assert.equal(eol.trim(), `${path}: eol: lf`);
   }
 
+  const host = readFileSync(join(root, 'execution-contract.lock'), 'utf8').trim();
+  const execution = readFileSync(join(root, 'engine/contracts/execution.generated.ts'), 'utf8');
+  assert.ok(execution.includes('export const HOST_BINDING = ' + JSON.stringify(host) + ';'));
+  const reviewed = readFileSync(join(root, 'api-contract.lock'), 'utf8').trim();
+  const generated = readFileSync(join(root, 'src/services/apiContract.generated.ts'), 'utf8');
+  assert.match(reviewed, /^application\/vnd\.pi-n\.v1\.[0-9a-f]{64}\+json$/);
+  assert.ok(generated.includes('export const BROWSER_API_MEDIA_TYPE = ' + JSON.stringify(reviewed) + ';'));
   const ciWorkflow = readFileSync(join(root, '.github/workflows/planner-source.yml'), 'utf8');
   assert.match(ciWorkflow, /\bnpm run api:check\b/,
     '.github/workflows/planner-source.yml must run `npm run api:check` to keep Rust and TS wire contracts aligned');

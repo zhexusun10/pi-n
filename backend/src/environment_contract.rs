@@ -30,14 +30,11 @@ pub struct LaunchConfig {
     #[serde(default)]
     pub inherit: Vec<String>,
     /// Source-like business variables remain transient, never serialized into L.
-    /// Older explicit policies retain their allowlisted inheritance contract.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inherit_ambient: bool,
     /// Trusted Bash initialization, e.g. a declared Conda activation hook.
     #[serde(default)]
     pub hook: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub managed_scopes: Vec<String>,
     /// Root-qualified ownership. Persisted L records always carry this field;
     /// Some(empty) represents a current unbound launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,7 +43,7 @@ pub struct LaunchConfig {
     /// activates or cleans these environments.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ambient_hints: Vec<AmbientEnvironmentHint>,
-    /// Runtime-verified lazy binding. Absent in all pre-discovery records.
+    /// Runtime-verified lazy binding, absent for an unbound launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<Binding>,
 }
@@ -95,7 +92,7 @@ pub struct EnvironmentConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Domain {
     pub platform: String,
     pub arch: String,
@@ -105,7 +102,7 @@ pub struct Domain {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InheritanceInput {
     pub node: String,
     pub environment_ref: String,
@@ -114,44 +111,29 @@ pub struct InheritanceInput {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InheritanceDecision {
     pub reason: String,
     pub inputs: Vec<InheritanceInput>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CompositeResult {
     pub domain: Domain,
     pub code_ref: String,
     pub environment_ref: String,
     pub launch_ref: String,
-    #[serde(deserialize_with = "deserialize_current_resource_refs")]
-    pub resource_refs: Vec<String>,
     /// None only for an empty/unbound initialization snapshot.
     pub layout: Option<String>,
     pub generation: String,
-    #[serde(default)]
     pub selected_from: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inheritance: Option<InheritanceDecision>,
 }
 
-fn deserialize_current_resource_refs<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<String>, D::Error> {
-    let refs = Vec::<String>::deserialize(deserializer)?;
-    if !refs.is_empty() {
-        return Err(serde::de::Error::custom(
-            "Unsupported project-file resource references",
-        ));
-    }
-    Ok(refs)
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResultEntry {
     pub name: String,
     pub result: CompositeResult,
@@ -159,7 +141,7 @@ pub struct ResultEntry {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResultDescriptor {
     #[serde(deserialize_with = "deserialize_result_schema")]
     pub schema: usize,
@@ -168,8 +150,6 @@ pub struct ResultDescriptor {
     pub config: EnvironmentConfig,
     /// A result must be prepared by Runtime, not activated in the source folder.
     pub workspace: String,
-    /// Schema 2 publishes independent business entries, never a merged env tree.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<ResultEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_entry: Option<String>,
@@ -179,7 +159,7 @@ fn deserialize_result_schema<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<usize, D::Error> {
     let schema = usize::deserialize(deserializer)?;
-    if schema != 2 {
+    if schema != 1 {
         return Err(serde::de::Error::custom(
             "Unsupported published result descriptor schema",
         ));
@@ -189,7 +169,7 @@ fn deserialize_result_schema<'de, D: serde::Deserializer<'de>>(
 
 impl ResultDescriptor {
     pub(crate) fn validate_format(&self) -> Result<(), String> {
-        if self.schema != 2 || self.entries.is_empty() {
+        if self.schema != 1 || self.entries.is_empty() {
             return Err("Unsupported published result descriptor format".into());
         }
         Ok(())
@@ -261,11 +241,9 @@ pub struct Binding {
     pub prefix: String,
     pub abi: String,
     /// Ownership root for `prefix`, explicit in every bound launch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root: Option<String>,
-    /// Bounded native files observed with the ABI proof. Required when bound.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runtime_evidence: Option<RuntimeEvidence>,
+    pub root: String,
+    /// Bounded native files observed with the ABI proof.
+    pub runtime_evidence: RuntimeEvidence,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -292,11 +270,21 @@ pub(crate) enum RuntimeFile {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RuntimeEvidence {
+    #[serde(deserialize_with = "deserialize_runtime_schema")]
     pub(crate) schema: u32,
     pub(crate) roots: BTreeMap<String, String>,
     pub(crate) files: Vec<RuntimeFile>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) selectors: Option<Vec<Selector>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) external_selectors: Option<Vec<Selector>>,
+    pub(crate) selectors: Vec<Selector>,
+    pub(crate) external_selectors: Vec<Selector>,
+}
+
+pub(crate) fn deserialize_runtime_schema<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    match u32::deserialize(deserializer)? {
+        1 => Ok(1),
+        schema => Err(serde::de::Error::custom(format!(
+            "Unsupported native runtime evidence schema {schema}; expected 1"
+        ))),
+    }
 }

@@ -15,6 +15,7 @@ use uuid::Uuid;
 mod publication;
 mod validation;
 pub use publication::publication_workspace;
+pub(crate) use publication::journal::RunDelivery;
 pub(crate) use validation::ResolutionError;
 use validation::{output_failure, persist_output, run_validated_merger};
 
@@ -865,7 +866,7 @@ pub(crate) fn continue_merger_for_node_scoped(
     operation: &OperationControl,
     previous: &Execution,
     execution: &Execution,
-    instruction: crate::engine::PiPrompt<'_>,
+    instruction: crate::engine::ExecutionInput<'_>,
     images: Option<&[ImageAttachment]>,
     config: &Config,
     session_dir: &Path,

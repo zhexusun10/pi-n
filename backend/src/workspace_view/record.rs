@@ -7,7 +7,7 @@ use super::{
     Entry, SourceError, SourceInspection, View,
 };
 #[cfg(test)]
-use super::{SourceStatSnapshot, VIEW_SCHEMA};
+use super::SourceStatSnapshot;
 use crate::workspace;
 use std::{
     collections::BTreeMap,
@@ -37,13 +37,10 @@ pub(super) fn legacy_normalized_bytes(view: &View) -> Result<Vec<u8>, String> {
 pub(super) fn encode_normalized_value(mut value: serde_json::Value) -> Result<Vec<u8>, String> {
     fn remove_git_volatile(value: &mut serde_json::Value) {
         if let serde_json::Value::Object(map) = value {
-            let schema = map.get("schema").and_then(serde_json::Value::as_u64);
             if let Some(entries) = map.get_mut("git_entries").and_then(|v| v.as_object_mut()) {
                 entries.remove("index");
-                if schema >= Some(VIEW_SCHEMA as u64) {
-                    entries.remove("config");
-                    entries.remove("config.worktree");
-                }
+                entries.remove("config");
+                entries.remove("config.worktree");
             }
             if let Some(repos) = map.get_mut("repositories").and_then(|v| v.as_object_mut()) {
                 for repo in repos.values_mut() {
@@ -85,27 +82,25 @@ pub(super) fn save(path: &Path, view: &View) -> Result<(), String> {
 pub(crate) fn recorded_links(
     source: &Path,
     head: &str,
-) -> BTreeMap<String, crate::workspace_symlinks::Link> {
-    let Ok(record) = record_path(source, head) else {
-        return BTreeMap::new();
+) -> Result<BTreeMap<String, crate::workspace_symlinks::Link>, String> {
+    let Some(view) = recorded_view(source, head)? else {
+        return Ok(BTreeMap::new());
     };
-    let Ok(view) = load(&record) else {
-        return BTreeMap::new();
-    };
-    view.entries
+    Ok(view.entries
         .into_iter()
         .filter_map(|(name, entry)| match entry {
             Entry::Link { target, .. } => Some((name, target)),
             _ => None,
         })
-        .collect()
+        .collect())
 }
 
 pub(super) fn load(path: &Path) -> Result<View, String> {
     let bytes = fs::read(path.join("view.json")).map_err(|e| format!("Missing complete project-view evidence: {e}; start a new Run (existing workspace retained)"))?;
-    let expected = fs::read_to_string(path.join("checksum")).map_err(|e| e.to_string())?;
-    let mut view: View = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let mut view: View = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Unsupported project-view format at {}: {e}", path.display()))?;
     view.validate_schema()?;
+    let expected = fs::read_to_string(path.join("checksum")).map_err(|e| e.to_string())?;
     if git2::Oid::hash_object(git2::ObjectType::Blob, &normalized_bytes(&view)?)
         .map_err(|e| e.to_string())?
         .to_string()
@@ -126,43 +121,6 @@ pub(super) fn load(path: &Path) -> Result<View, String> {
     }
     view.strip_system_managed();
     Ok(view)
-}
-
-/// Older Runs stored the original checkout in the immutable source view,
-/// not in the publication receipt. Never substitute the current checkout or
-/// the shadow's own HEAD. The captured HEAD must match the recorded blob.
-pub(crate) fn recorded_source_branch(source: &Path, head: &str) -> Result<Option<String>, String> {
-    let record = record_path(source, head)?;
-    let shadow = workspace::shadow_repo_dir(source)?;
-    let checked = |name: &str| {
-        crate::path_safety::real_child_path(&shadow, &record.join(name), true)?
-            .ok_or_else(|| format!("Missing source snapshot {name}"))
-    };
-    checked("view.json")?;
-    checked("checksum")?;
-    let view = load(&record)?;
-    if view.source != crate::path_identity::path_key(source) {
-        return Err("Source snapshot belongs to a different project".into());
-    }
-    let Some(entries) = view.git_entries else { return Ok(None) };
-    let Some(Entry::File { blob, .. }) = entries.get("HEAD") else {
-        return Err("Missing Git HEAD in source snapshot".into());
-    };
-    let bytes = fs::read(checked("git/HEAD")?).map_err(|e| e.to_string())?;
-    if git2::Oid::hash_object(git2::ObjectType::Blob, &bytes)
-        .map_err(|e| e.to_string())?.to_string() != *blob
-    {
-        return Err("Damaged Git HEAD in source snapshot".into());
-    }
-    let value = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?.trim_end_matches(['\r', '\n']);
-    if let Some(reference) = value.strip_prefix("ref: ") {
-        if reference.starts_with("refs/") && git2::Reference::is_valid_name(reference) {
-            return Ok(Some(reference.into()));
-        }
-    } else if matches!(value.len(), 40 | 64) && value.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Ok(Some(value.into()));
-    }
-    Err("Invalid Git HEAD in source snapshot".into())
 }
 
 pub(crate) fn has_record(source: &Path, head: &str) -> bool {
@@ -264,7 +222,7 @@ fn capture_source_view(
         None => inspect_source_scoped_with_stats(source, exclusions)?,
     };
     // Source snapshot identity uses raw bytes, not the normalized checksum of
-    // a saved view. Keep those contracts separate (including legacy records).
+    // a saved view. Keep those contracts separate.
     let observed_identity = view_identity(&view)?;
     if !identity.is_empty() && observed_identity != identity {
         return Err(SourceError::Changed(
@@ -302,7 +260,7 @@ fn capture_source_view(
     save(&pending, &view)?;
     if let Err(error) = crate::path_identity::replace_file(&pending, &target) {
         // A concurrent writer may have published the same immutable record first.
-        if target.exists() && load(&target).ok().as_ref() == Some(&view) {
+        if target.exists() && load(&target)? == view {
             return Ok(());
         } else {
             return Err(format!(
@@ -323,20 +281,26 @@ pub(super) fn node_view_identity(view: &View) -> Result<String, String> {
         .map_err(|e| e.to_string())?
         .to_string())
 }
-pub(crate) fn record_matches(source: &Path, head: &str, identity: &str) -> Result<bool, String> {
+
+fn recorded_view(source: &Path, head: &str) -> Result<Option<View>, String> {
     let path = record_path(source, head)?;
     match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
         Ok(metadata) if !metadata.is_dir() || crate::workspace_symlinks::is_link(&metadata) => {
             return Err("Invalid project-view record directory".into());
         }
         Ok(_) => {}
     }
+    load(&path).map(Some)
+}
+
+pub(crate) fn record_matches(source: &Path, head: &str, identity: &str) -> Result<bool, String> {
     // A matching checksum file is only a claim: validate its view before
     // reusing the reference. Damaged/partial records must fail, not become
     // 'changed metadata' that a new snapshot silently replaces from live files.
-    Ok(node_view_identity(&load(&path)?)? == identity)
+    let Some(view) = recorded_view(source, head)? else { return Ok(false) };
+    Ok(node_view_identity(&view)? == identity)
 }
 
 /// Record an immutable project view that the caller already inspected, avoiding
@@ -381,7 +345,7 @@ pub(super) fn capture_node_view(
     record.save(&pending)?;
     if let Err(error) = crate::path_identity::replace_file(&pending, &target) {
         // A concurrent writer may have published the same immutable record first.
-        if target.exists() && load(&target).ok().as_ref() == Some(view) {
+        if target.exists() && &load(&target)? == view {
             drop(pending_guard);
         } else {
             return Err(format!(

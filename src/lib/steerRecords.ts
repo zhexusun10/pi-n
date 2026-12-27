@@ -1,5 +1,15 @@
 import type { ChatMessage, GraphEvent } from "../types";
 
+/** Applies to both wire snapshots and standalone execution histories. */
+export function requireExecutionDelivery<T extends { execution_id?: unknown; request_id?: unknown }>(
+  event: T,
+): asserts event is T & { execution_id: string; request_id: string } {
+  if (typeof event.execution_id !== "string" || !event.execution_id ||
+      typeof event.request_id !== "string" || !event.request_id) {
+    throw new Error("Unsupported node steer: missing delivery identity");
+  }
+}
+
 export function requestKey(owner: string, request: string) {
   return JSON.stringify([owner, request]);
 }

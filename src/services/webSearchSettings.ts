@@ -23,8 +23,8 @@ export type SearchChange =
   | { action: 'remove_key'; provider: SearchProviderId }
   | { action: 'preferred_provider'; value: SearchProviderId | null };
 
-export const readSearchSettings = (signal?: AbortSignal) => jsonRequest<WebSearchSettings>('pi_extensions',
+export const readSearchSettings = (signal?: AbortSignal) => jsonRequest('pi_extensions',
   { version: 1, operation: 'web_search_settings' }, { signal });
 
-export const configureSearch = (change: SearchChange) => jsonRequest<WebSearchSettings>('pi_extensions',
+export const configureSearch = (change: SearchChange) => jsonRequest('pi_extensions',
   { version: 1, operation: 'configure_web_search', change }, { revalidateReplay: (_, signal) => readSearchSettings(signal) });

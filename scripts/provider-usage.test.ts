@@ -49,6 +49,37 @@ function setup(t: TestContext) {
   return { credentials, adapter, dir, create, advance: (seconds: number) => { now += seconds * 1000; } };
 }
 
+test('Codex keeps credits through partial quota polls without renewing them or crossing logins', async t => {
+  const { advance } = setup(t);
+  let cache = new ProviderUsageCache();
+  const read = (credits?: unknown, used = 20, grant = 'first') =>
+    cache.read('openai-codex', grant, {}, async () => codexUsageSnapshot({
+      credits, rate_limit: { primary_window: { ...week, used_percent: used } },
+    }));
+
+  assert.equal((await read({ balance: '12.5' })).credits, 12.5);
+  advance(60);
+  const partial = await read(undefined, 25);
+  assert.equal(partial.weekly.remaining, 75);
+  assert.equal(partial.credits, 12.5);
+  cache = new ProviderUsageCache();
+  assert.deepEqual((await read()).cached, partial);
+  advance(24 * 3600 - 65);
+  assert.equal((await read({ balance: '' })).credits, 12.5);
+  advance(5);
+  assert.equal((await read()).cached.credits, null, 'only the credits have reached 24 hours');
+
+  advance(60);
+  assert.equal((await read({ has_credits: true })).credits, 'available');
+  advance(60);
+  assert.equal((await read({ unlimited: true })).credits, 'unlimited');
+  advance(60);
+  assert.equal((await read({ balance: 0 })).credits, 0);
+  advance(60);
+  assert.equal((await read(null)).credits, 0);
+  assert.equal((await read(undefined, 20, 'second')).credits, null);
+});
+
 test('quota cache shares reads, restores only the same grant and rejects expired or modified data', async t => {
   const { credentials, adapter, dir, create, advance } = setup(t);
   const login = (access: string) => credentials.modify('anthropic', async () => ({

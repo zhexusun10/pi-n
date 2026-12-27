@@ -356,12 +356,12 @@ test("clicking bottom Expand cards while a live CoT card is streaming in summary
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON() ?? {};
       if (command === "get_execution_output") {
-        if (body.projection === "summary" || body.summaryOnly === true) {
+        if (body.projection === "summary") {
           await route.fulfill({ json: { result: {
             runId: body.runId, executionId: body.executionId,
             content: body.offset ? "" : summaryLog,
             startOffset: 0, nextOffset: fullBuf.length, totalBytes: fullBuf.length,
-            complete: true, status: "running", projection: "summary", summaryOnly: true,
+            complete: true, status: "running", projection: "summary",
           } } });
           return;
         }
@@ -608,7 +608,7 @@ test("streaming CoT expand ignores stale summary polls and releases final track 
       const url = typeof input === "string" ? input : input.url;
       if (url.includes("/api/get_execution_output") && init?.body) {
         const body = JSON.parse(init.body);
-        const isSummary = body.projection === "summary" || body.summaryOnly === true;
+        const isSummary = body.projection === "summary";
         if (isSummary && body.offset > 0) {
           const resp = await origFetch(input, init);
           const txt = await resp.text();
@@ -633,14 +633,14 @@ test("streaming CoT expand ignores stale summary polls and releases final track 
     const command = new URL(route.request().url()).pathname.slice(5);
     const body = route.request().postDataJSON() ?? {};
     if (command === "get_execution_output") {
-      const isSummary = body.projection === "summary" || body.summaryOnly === true;
+      const isSummary = body.projection === "summary";
       const buf = Buffer.from(fullLog);
       if (isSummary) {
         await route.fulfill({ json: { result: {
           runId: body.runId, executionId: body.executionId,
           content: body.offset ? "" : summaryLog,
           startOffset: body.offset ?? 0, nextOffset: buf.length, totalBytes: buf.length,
-          complete: true, status: "running", projection: "summary", summaryOnly: true,
+          complete: true, status: "running", projection: "summary",
         } } });
         return;
       }

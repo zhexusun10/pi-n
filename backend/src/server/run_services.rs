@@ -391,20 +391,12 @@ pub(super) fn invalidate_service_cache(root: &Path, id: Option<&str>) {
 
 pub(super) fn busy_snapshot_poll(
     polling: bool,
-    input: &str,
+    version: &str,
     code: ErrorCode,
 ) -> Option<serde_json::Value> {
     if !polling || code != ErrorCode::RunLookupBusy {
         return None;
     }
-    let version = serde_json::from_str::<serde_json::Value>(input)
-        .ok()
-        .and_then(|body| {
-            body.get("version")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        })
-        .unwrap_or_default();
     Some(serde_json::json!({"version": version, "snapshot": null, "activity": [], "busy": true}))
 }
 

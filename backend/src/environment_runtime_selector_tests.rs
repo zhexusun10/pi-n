@@ -111,7 +111,6 @@ fn rooted_runtime_external_selector_retarget_is_caught_before_restore() {
             &result,
             &Uuid::new_v4().to_string(),
             &result.code_ref,
-            vec![],
             false,
             true
         )
@@ -141,7 +140,6 @@ fn rooted_runtime_external_selector_retarget_is_caught_before_restore() {
             &result,
             &Uuid::new_v4().to_string(),
             &result.code_ref,
-            vec![],
             false,
             true,
         )

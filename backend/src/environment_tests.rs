@@ -571,13 +571,18 @@ fn recovery_runtime_locations_do_not_add_business_launch_compatibility_condition
     let root = std::env::temp_dir();
     left.environment = Some(serde_json::from_value(serde_json::json!({
         "kind":"venv","prefix":"env","abi":"0".repeat(40),"root":"workspace",
-        "runtimeEvidence":{"schema":1,"roots":{"workspace":root.join("entry-a")},
-            "files":[{"location":"external","path":root.join("native-input"),"blob":"0".repeat(40)}]}
+        "runtimeEvidence": metadata_runtime_evidence(&root)
     })).unwrap());
     let mut right = left.clone();
     let mut metadata = serde_json::to_value(right.environment.as_ref().unwrap()).unwrap();
     metadata["runtimeEvidence"]["roots"]["workspace"] = serde_json::json!(root.join("entry-b"));
     right.environment = Some(serde_json::from_value(metadata).unwrap());
+    for key in ["root", "runtimeEvidence"] {
+        let mut malformed = serde_json::to_value(&left).unwrap();
+        malformed["environment"].as_object_mut().unwrap().remove(key);
+        let error = serde_json::from_value::<LaunchConfig>(malformed).unwrap_err();
+        assert!(error.to_string().contains(key), "{error}");
+    }
     assert_ne!(
         left, right,
         "immutable L still retains distinct per-entry evidence"
@@ -602,8 +607,8 @@ fn ambient_python_home_is_retained_only_without_a_verified_prefix() {
             kind: "venv".into(),
             prefix: "business-env".into(),
             abi: "0".repeat(40),
-            root: Some("workspace".into()),
-            runtime_evidence: None,
+            root: "workspace".into(),
+            runtime_evidence: metadata_runtime_evidence(&std::env::temp_dir()),
         });
         let mut command = Command::new(native::trusted_node().unwrap());
         clean_command_with_environment(
@@ -762,7 +767,6 @@ pub(super) fn policy() -> EnvironmentConfig {
             variables: BTreeMap::new(),
             inherit: vec![],
             inherit_ambient: false,
-            managed_scopes: vec![],
             owned_scopes: None,
             ambient_hints: vec![],
             hook: None,
@@ -849,18 +853,14 @@ pub(super) fn setup(
     let config: Config = serde_json::from_value(serde_json::json!({
         "repository": source, "model": "local/test", "maxParallel": 4, "maxFeedback": 1,
         "feedbackEnabled":graph.edges.iter().any(|edge| edge.feedback),
-        "engine": "pi", "piCommand": native::trusted_node().unwrap(), "piArgs": [script], "environment": policy,
+        "isolatedWorkspacesEnabled": true, "engine": "pi", "piCommand": native::trusted_node().unwrap(), "piArgs": [script], "environment": policy,
     })).unwrap();
     let mut runtime = Runtime::open(&temp.path().join("data")).unwrap();
-    // Record a current private scope; these fixtures exercise E/L mechanics.
-    let nodes = graph.nodes.iter().map(|node| node.id.clone()).collect();
+    let mut graph = graph;
+    for node in &mut graph.nodes {
+        node.isolated_workspace.get_or_insert(true);
+    }
     runtime.create(graph, config).unwrap();
-    runtime
-        .emit(EventKind::WorkspaceIsolationSelected { isolated: true })
-        .unwrap();
-    runtime
-        .emit(EventKind::PrivateBatchSelected { nodes })
-        .unwrap();
     runtime
         .store
         .select_run(Some(&runtime.state.run_id))
@@ -887,14 +887,6 @@ pub(super) fn setup(
 
 #[cfg(feature = "fixture")]
 pub(super) fn run(runtime: &mut Runtime, job: &Job) {
-    let mut prepared_job = job.clone();
-    if prepared_job.materialize_source {
-        let exclusions = runtime.exclusions().unwrap();
-        runtime
-            .attach_job_source(&mut prepared_job, &exclusions)
-            .unwrap();
-    }
-    let job = &prepared_job;
     let root = runtime.root.clone();
     let result = perform(
         job,
@@ -1152,11 +1144,41 @@ fn unversioned_launch_records_are_rejected_without_rewriting_bytes() {
     assert!(store.load_launch(&current).unwrap().owned_scopes.is_some());
 }
 
+#[test]
+fn unsupported_environment_channels_are_rejected_at_storage_boundaries() {
+    let temp = tempfile::tempdir().unwrap();
+    let policy = policy();
+    let store = Environments::new(temp.path(), &Uuid::new_v4().to_string(), &policy).unwrap();
+    let mut launch = serde_json::to_value(&policy.launch).unwrap();
+    launch["managedScopes"] = serde_json::json!([]);
+    assert!(serde_json::from_value::<LaunchConfig>(launch).is_err());
+
+    let execution = Uuid::new_v4().to_string();
+    let file = store.record_path(&execution, "after").unwrap();
+    let mut record = serde_json::json!({
+        "domain": {"platform":"test","arch":"test","baseline":"test","policy":"test","contract":"test"},
+        "codeRef":"code", "launchRef":"launch", "environmentRef":"env",
+        "generation":execution, "layout":"workspace", "selectedFrom":[],
+    });
+    assert!(serde_json::from_value::<CompositeResult>(record.clone()).is_ok());
+    for references in [serde_json::json!([]), serde_json::json!(["retired"])] {
+        record["resourceRefs"] = references;
+        let bytes = serde_json::to_vec(&record).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        let error = store.load_record_metadata(&execution, "after").unwrap_err();
+        assert!(error.contains("resourceRefs"), "{error}");
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+    }
+}
+
 pub(super) fn metadata_runtime_evidence(
     root: &Path,
 ) -> crate::environment_discovery::RuntimeEvidence {
     serde_json::from_value(serde_json::json!({
-        "schema":1,"roots":{},"files":[{
+        "schema":1,"roots":{},
+        "selectors":[{"path":root.join("native-proof"), "target":root.join("native-proof")}],
+        "externalSelectors":[{"path":root.join("native-proof"), "target":root.join("native-proof")}],
+        "files":[{
             "location":"external","path":root.join("native-proof"),"blob":"0".repeat(40)
         }]
     }))
@@ -1176,8 +1198,8 @@ fn history_scope_transition_is_checked_before_touching_code_or_partial_environme
         kind: "venv".into(),
         prefix: "business-env".into(),
         abi: "0".repeat(40),
-        root: Some("workspace".into()),
-        runtime_evidence: Some(metadata_runtime_evidence(temp.path())),
+        root: "workspace".into(),
+        runtime_evidence: metadata_runtime_evidence(temp.path()),
     });
     let custom = store.launch(&previous).unwrap();
     assert!(store
@@ -1210,8 +1232,8 @@ fn history_scope_checks_compare_snapshot_roots_not_project_exclusions() {
             kind: "venv".into(),
             prefix: prefix.into(),
             abi: "0".repeat(40),
-            root: Some(root.into()),
-            runtime_evidence: Some(metadata_runtime_evidence(temp.path())),
+            root: root.into(),
+            runtime_evidence: metadata_runtime_evidence(temp.path()),
         });
         launch.owned_scopes = Some(vec![EnvironmentScope {
             root: root.into(),
@@ -1282,7 +1304,6 @@ fn history_restores_recorded_unbound_state_scopes_without_touching_w_names_or_ca
             &baseline,
             &Uuid::new_v4().to_string(),
             &code,
-            vec![],
             false,
             false,
         )
@@ -1292,7 +1313,7 @@ fn history_restores_recorded_unbound_state_scopes_without_touching_w_names_or_ca
         fs::create_dir_all(state.join(name)).unwrap();
         fs::write(state.join(name).join("value"), format!("recorded {name}")).unwrap();
     }
-    let result = store.seal(&path, &input, &code, vec![]).unwrap();
+    let result = store.seal(&path, &input, &code).unwrap();
     let historical_manifest = store
         .directory
         .join("files/versions")
@@ -1310,7 +1331,6 @@ fn history_restores_recorded_unbound_state_scopes_without_touching_w_names_or_ca
             &result,
             &Uuid::new_v4().to_string(),
             &code,
-            vec![],
             false,
             true,
         )
@@ -1337,7 +1357,7 @@ fn history_restores_recorded_unbound_state_scopes_without_touching_w_names_or_ca
         .environment
         .is_none());
     store
-        .verify_view(&path, &restored.launch_ref, &restored.environment_ref)
+        .verify_view(&path, &restored)
         .unwrap();
 }
 
@@ -1367,13 +1387,12 @@ fn history_rejects_unbound_other_root_ownership_without_touching_live_state_or_h
     let baseline = store.initialize(&source).unwrap();
     let generation = Uuid::new_v4().to_string();
     let input = store
-        .prepare(&path, &baseline, &generation, &code, vec![], false, false)
+        .prepare(&path, &baseline, &generation, &code, false, false)
         .unwrap();
     let state = store.state_root(&path).unwrap();
     fs::create_dir_all(state.join(".env")).unwrap();
     fs::write(state.join(".env/value"), "recorded state").unwrap();
-    let sealed = store.seal(&path, &input, &code, vec![]).unwrap();
-    // Simulate an old single-root E without rewriting the newly sealed record.
+    let sealed = store.seal(&path, &input, &code).unwrap();
     let legacy_version = Uuid::new_v4().to_string();
     store
         .scoped_files(&sealed.launch_ref)
@@ -1405,12 +1424,11 @@ fn history_rejects_unbound_other_root_ownership_without_touching_live_state_or_h
             &result,
             &Uuid::new_v4().to_string(),
             &code,
-            vec![],
             false,
             true,
         )
         .unwrap_err();
-    assert!(error.to_string().contains("workspace:business-env"), "{error}");
+    assert!(error.to_string().contains("Unsupported environment snapshot"), "{error}");
     assert_eq!(
         fs::read_to_string(path.join("business.txt")).unwrap(),
         "recorded code"
@@ -1434,9 +1452,7 @@ fn history_rejects_unbound_other_root_ownership_without_touching_live_state_or_h
         .unwrap(),
         launch_bytes
     );
-    // Reading/retrying the legacy single-root record is still supported; only
-    // an unsupported whole-environment rollback is refused.
-    store.validate_result(&result).unwrap();
+    assert!(store.validate_result(&result).unwrap_err().contains("coverage differs"));
 }
 
 #[test]
@@ -2105,22 +2121,20 @@ fn compile_audit_retry_transient_admission_error() {
     assert!(rt.jobs().unwrap().is_empty());
     assert!(rt.state.nodes["A"].admission_blocked());
     assert!(rt.state.nodes["B"].dependency_blocked());
-    // An older Blocked event only carried the environment error. Require
-    // the matching batch, not just the error kind, to restore authority.
-    for include_batch in [true, false] {
-        let mut legacy = Snapshot::default();
+    // Neither an unknown failure nor a conflict acquires admission authority
+    // from a preceding private dispatch.
+    for cause in [FailureKind::Unknown, FailureKind::WorkspaceConflict] {
+        let mut replay = Snapshot::default();
         for mut event in rt.state.events.clone() {
-            match &mut event.kind {
-                EventKind::ExecutionBatchStarted { .. } if !include_batch => continue,
-                EventKind::Blocked { node, error } if node == "A" => {
-                    *error = ExecutionFailure::new(FailureKind::Unknown, error.as_str());
+            if let EventKind::Blocked { node, error } = &mut event.kind {
+                if node == "A" {
+                    *error = ExecutionFailure::new(cause, error.as_str());
                 }
-                _ => {}
             }
-            apply(&mut legacy, &event);
+            apply(&mut replay, &event);
         }
-        assert_eq!(legacy.can_resume_node("A"), include_batch);
-        assert!(!legacy.can_resume_node("B"));
+        assert!(!replay.can_resume_node("A"));
+        assert!(!replay.can_resume_node("B"));
     }
     let root = rt.root.clone();
     drop(rt);
@@ -2780,8 +2794,10 @@ fn macos_exclusions_at_and_history_checks_fold_volume_case_and_unicode_aliases()
         .to_string();
     let evidence: crate::environment_discovery::RuntimeEvidence = serde_json::from_value(
         serde_json::json!({
-            "schema": 1,
+            "schema":1,
             "roots": { "workspace": workspace.to_string_lossy() },
+            "selectors": [{"path":probe_file,"target":probe_file}],
+            "externalSelectors": [],
             "files": [{
                 "location": "root",
                 "root": "workspace",
@@ -2801,8 +2817,8 @@ fn macos_exclusions_at_and_history_checks_fold_volume_case_and_unicode_aliases()
         kind: "venv".into(),
         prefix: ".Venv".into(),
         abi: "0".repeat(40),
-        root: Some("workspace".into()),
-        runtime_evidence: Some(evidence),
+        root: "workspace".into(),
+        runtime_evidence: evidence,
     });
     launch.owned_scopes = Some(vec![
         EnvironmentScope {

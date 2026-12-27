@@ -42,38 +42,12 @@ test("formatFileSize formats attachment and storage sizes", () => {
   assert.equal(formatFileSize(2 ** 40), "1.0 TB");
 });
 
-test("parseMessageAttachmentsAndText extracts XML <file> tags and strips raw content from cleanText", () => {
-  const raw = `<file name="proposal.md">
-# Project Proposal
-This is the full text of the file.
-</file>
-完成这个markdown文档中的任务，并且根据metrics不断优化。`;
-
-  const parsed = parseMessageAttachmentsAndText(raw);
-  assert.equal(parsed.cleanText, "完成这个markdown文档中的任务，并且根据metrics不断优化。");
-  assert.equal(parsed.attachments.length, 1);
-  assert.equal(parsed.attachments[0].name, "proposal.md");
-  assert.ok(parsed.attachments[0].content?.includes("# Project Proposal"));
-  assert.ok(parsed.attachments[0].size && parsed.attachments[0].size > 0);
-});
-
-test("parseMessageAttachmentsAndText returns cleanText as empty string when user uploads only a file", () => {
-  const raw = `<file name="AI_Generated_Video_Detection.docx.md">
-Full document text...
-</file>`;
-
-  const parsed = parseMessageAttachmentsAndText(raw);
-  assert.equal(parsed.cleanText, "");
-  assert.equal(parsed.attachments.length, 1);
-  assert.equal(parsed.attachments[0].name, "AI_Generated_Video_Detection.docx.md");
-});
-
-test("parseMessageAttachmentsAndText strips legacy bracket labels and preserves existingFiles", () => {
+test("attachment-like prompt text stays literal, including when metadata is supplied", () => {
   const raw = "完成任务 [附件: AI_Proposal.docx.md]";
   const existingFiles = [{ name: "AI_Proposal.docx.md", size: 2048, type: "file" }];
 
   const parsed = parseMessageAttachmentsAndText(raw, existingFiles);
-  assert.equal(parsed.cleanText, "完成任务");
+  assert.equal(parsed.cleanText, raw);
   assert.equal(parsed.attachments.length, 1);
   assert.equal(parsed.attachments[0].name, "AI_Proposal.docx.md");
   assert.equal(parsed.attachments[0].size, 2048);
@@ -84,10 +58,9 @@ test("literal filenames, Markdown and file tag examples are not an attachment en
     'Explain <file name="example.txt">sample</file> syntax']) {
     assert.deepEqual(parseMessageAttachmentsAndText(raw), { cleanText: raw, attachments: [], images: [] });
   }
-  const body = "Read [notes.txt](./notes.txt)";
-  const parsed = parseMessageAttachmentsAndText('<file name="notes.txt">data</file> ' + body);
-  assert.equal(parsed.cleanText, body);
-  assert.deepEqual(parsed.attachments.map(item => item.name), ["notes.txt"]);
+  const raw = '<file name="notes.txt">data</file> Read [notes.txt](./notes.txt)';
+  assert.equal(extractLeadingAttachmentPrefix(raw), "");
+  assert.deepEqual(parseMessageAttachmentsAndText(raw), { cleanText: raw, attachments: [], images: [] });
 });
 
 test("retired markdown attachment syntax stays ordinary message text", () => {
@@ -114,7 +87,7 @@ test("parseMessageAttachmentsAndText omits image attachment cards when images ar
     ],
     [image],
   );
-  assert.equal(parsed.cleanText, "inspect this");
+  assert.equal(parsed.cleanText, "inspect this [图片: shot.png]");
   assert.deepEqual(parsed.images, [image]);
   assert.deepEqual(parsed.attachments.map(att => att.name), ["diagram.svg", "notes.txt"]);
 });

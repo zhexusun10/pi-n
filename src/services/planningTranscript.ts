@@ -1,10 +1,9 @@
 import { t } from "../i18n";
-import { plannerLogEnd, plannerReplayEdits, type PlannerBranch } from "../lib/plannerHistory";
-import { activePlannerOutput } from "../lib/plannerOutput";
+import { plannerLogEnd, type PlannerBranch } from "../lib/plannerHistory";
 import { utf8Bytes } from "../lib/BoundedLruCache";
 import type { ExecutionEventIndex } from "./executionIndex";
 import { plannerDeliveryVisible, plannerRowKey } from "./plannerSteers";
-import { legacyPlannerReceipts, plannerUserFrames, type LegacyPlannerReceipts } from "./plannerText";
+import { plannerUserFrames } from "./plannerText";
 import { transcriptApi } from "./backend/transcripts";
 import { cacheTranscriptWindow, composePlanningOutput, planningTranscriptCache, planningTranscriptKey, transcriptFromCache } from "./transcriptCache";
 import { normalizeTranscriptProjection, type TranscriptProjectionMode, type TranscriptWindow } from "./transcriptWindow";
@@ -21,11 +20,10 @@ type PageRequest = {
  * prefix is an immutable log in its own right. Its end is a raw byte cursor
  * even when a summary or card projection has a different encoded length. */
 export function planningTranscript(runId: string, ids: readonly string[], {
-  branch, deliveries, receipts = deliveries && legacyPlannerReceipts(deliveries), livePlanningId,
+  branch, deliveries, livePlanningId,
 }: {
   branch?: PlannerBranch;
   deliveries?: ExecutionEventIndex["planner"];
-  receipts?: LegacyPlannerReceipts;
   livePlanningId?: string;
 } = {}) {
   const logs = new Map<string, { end?: number; unavailable: boolean; key: string }>();
@@ -95,18 +93,17 @@ export function planningTranscript(runId: string, ids: readonly string[], {
   }
 
   const edits = branch?.edits ?? [];
-  const legacy = plannerReplayEdits(branch);
   const hidden = new Set<string>();
   if (branch && deliveries) for (const [id, delivery] of deliveries) {
     const source = delivery.submission.planning_id;
     if (source && logs.has(source) && !plannerDeliveryVisible(branch, delivery)) hidden.add(plannerRowKey(source, id));
   }
   function visibleInputs(output: string) {
-    if (!hidden.size || (!receipts && !output.includes('"piNPlannerSteerId"'))) return output;
+    if (!hidden.size || !output.includes('"piNPlannerSteerId"')) return output;
     // Omit both halves of a retired receipt without shifting any following
     // UTF-8 cursor. Neither the cached bytes nor the branch are mutated.
     const lines = output.split("\n");
-    for (const { line, steerId, source } of plannerUserFrames(lines, receipts)) {
+    for (const { line, steerId, source } of plannerUserFrames(lines)) {
       if (steerId && source && hidden.has(plannerRowKey(source, steerId))) {
         lines[line] = " ".repeat(utf8Bytes(lines[line]));
       }
@@ -115,8 +112,7 @@ export function planningTranscript(runId: string, ids: readonly string[], {
   }
   function compose(segments: ReadonlyMap<string, TranscriptWindow>) {
     const visible = planningIds.filter(id => accepts(id, segments.get(id)));
-    const output = visibleInputs(composePlanningOutput(visible, segments));
-    return legacy.length ? activePlannerOutput(output, legacy, { planningIds, receipts }) : output;
+    return visibleInputs(composePlanningOutput(visible, segments));
   }
   function cachedOutput() {
     const windows = new Map<string, TranscriptWindow>();
@@ -127,7 +123,7 @@ export function planningTranscript(runId: string, ids: readonly string[], {
     return compose(windows);
   }
 
-  return { runId, planningIds, sources, key, edits, receipts, activeLiveId,
+  return { runId, planningIds, sources, key, edits, activeLiveId,
     fixed, cached, store, initial, read, hydrate, compose, cachedOutput };
 }
 

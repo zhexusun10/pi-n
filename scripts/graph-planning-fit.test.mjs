@@ -1,3 +1,5 @@
+import { homeFixture, runFixture } from "./fixtures/run-snapshot.ts";
+import { completeFrame, fixtureEpoch, routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import { fixtureFileChanges } from "./fixtures/current-api.mjs";
 import test, { before, after } from "node:test";
@@ -13,6 +15,7 @@ before(async () => {
     plugins: [{ name: "graph-planning-fixture", configureServer(vite) {
       vite.middlewares.use(async (req, res, next) => {
         if (req.url === "/api/plan_goal_stream") {
+          res.setHeader("X-Pi-N-Instance", fixtureEpoch);
           for await (const _chunk of req) { /* Drain the request before streaming. */ }
           planningResponse = res;
           res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
@@ -34,8 +37,8 @@ after(async () => { planningResponse?.destroy(); await browser?.close(); server?
 
 test("actual App: node results render before Planner completion; edges rearrange a visible, centered graph", { timeout: 45_000 }, async () => {
   const config = { repository: "/mock/live-graph", model: "test/model", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
-    plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
+  const empty = homeFixture();
+
   const goal = "Build a live topology";
   const runId = "live-graph";
   let snapshot = empty, textTimer, allowSnapshotPoll = true, providerAuthRequests = 0;
@@ -45,7 +48,7 @@ test("actual App: node results render before Planner completion; edges rearrange
     localStorage.setItem("pi_n_projects", JSON.stringify([{ id: config.repository, path: config.repository, name: "Live graph", lastOpened: 1 }]));
   }, config);
   const errors = [];
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5);
     if (command === "plan_goal_stream") return route.continue();
     const body = route.request().postDataJSON();
@@ -55,7 +58,9 @@ test("actual App: node results render before Planner completion; edges rearrange
       case "get_file_changes": result = fixtureFileChanges(body); break;
       case "extension_command": result = { instance: "standalone", commands: [] }; break;
       case "load_run": case "snapshot": case "history": result = snapshot; break;
-      case "snapshot_if_changed": result = { version: snapshot.phase, snapshot: allowSnapshotPoll && snapshot.runId ? snapshot : null }; break;
+      case "snapshot_if_changed": result = allowSnapshotPoll && snapshot.runId
+        ? { version: String(snapshot.eventCursor), snapshot }
+        : { version: body.version ?? "", snapshot: null, busy: true }; break;
       case "repository_status": result = { repository: config.repository, valid: true, error: null }; break;
       case "list_plannings": result = []; break;
       case "list_files": result = { files: [] }; break;
@@ -89,7 +94,7 @@ test("actual App: node results render before Planner completion; edges rearrange
     for (let i = 0; !planningResponse && i < 100; i++) await page.waitForTimeout(20);
     assert.ok(planningResponse, "Planner stream started");
     assert.equal(providerAuthRequests, 1, "Provider/Auth catalog is prefetched once in the background; the first Graph send starts independently");
-    snapshot = { ...empty, runId, config, phase: "planning", planType: "graph",
+    snapshot = { ...empty, ...runFixture(runId, 1, { active: true, live: true }), config, phase: "planning", planType: "graph",
       originalGoal: goal, graph: empty.graph, events: [{ sequence: 1, timestamp: 1, type: "planning_started", plan_type: "graph" }] };
     send("run_started", { runId });
     send("route_decision", { planType: "graph" });
@@ -209,10 +214,11 @@ test("actual App: node results render before Planner completion; edges rearrange
     await assertFitted(page, [["a"], ["b"], ["c"]]);
     assert.equal(await page.locator('.react-flow__node[data-id="phantom"]').count(), 0);
     clearInterval(textTimer);
-    snapshot = { ...snapshot, phase: "awaiting_approval", originalGoal: goal, graph: { nodes, edges },
+    snapshot = { ...snapshot, ...runFixture(runId, 2, { allow: ["approve"], approvalSequence: 2, turnOutcome: { status: "awaiting_approval", sequence: 2 } }), phase: "awaiting_approval", originalGoal: goal, graph: { nodes, edges },
+      events: [...snapshot.events, { type: "created", sequence: 2, timestamp: 2 }],
       nodes: Object.fromEntries(nodes.map(node => [node.id, { status: "waiting" }])),
       plan: { executionBatches: [["a"], ["b"], ["c"]], rootNodes: ["a"], terminals: ["c"], warnings: [] } };
-    planningResponse.end(`event: complete\ndata: ${JSON.stringify({ snapshot })}\n\n`);
+    planningResponse.end(`event: complete\ndata: ${completeFrame(snapshot)}\n\n`);
     await page.getByRole("button", { name: "Approve", exact: true }).waitFor();
     await assertFitted(page, [["a"], ["b"], ["c"]]);
 
@@ -229,15 +235,19 @@ test("actual App: node results render before Planner completion; edges rearrange
     await page.waitForTimeout(850);
     await assertFitted(page, [["a", "b", "c"]]);
     assert.equal(await page.locator(".react-flow__edge-path").count(), 0);
-    snapshot = { ...snapshot, graph: { ...snapshot.graph, edges: [] },
+    snapshot = { ...snapshot, ...runFixture(runId, 3, { allow: ["approve"], approvalSequence: 3,
+      turnOutcome: { status: "awaiting_approval", sequence: 3 } }),
+      events: [...snapshot.events, { type: "graph_revised", sequence: 3, timestamp: 3 }],
+      graph: { ...snapshot.graph, edges: [] },
       plan: { executionBatches: [["a", "b", "c"]], rootNodes: ["a", "b", "c"], terminals: ["a", "b", "c"], warnings: [] } };
-    planningResponse.end(`event: complete\ndata: ${JSON.stringify({ snapshot })}\n\n`);
+    planningResponse.end(`event: complete\ndata: ${completeFrame(snapshot)}\n\n`);
     await assertFitted(page, [["a", "b", "c"]]);
 
     // A revision of an approved graph that is not executing must preview its
     // cards while the Planner stream is still open. Holding the whole approved
     // graph until completion hides accepted node edits for the entire turn.
-    snapshot = { ...snapshot, approved: true, phase: "completed" };
+    snapshot = { ...snapshot, ...runFixture(runId, 4, { turnOutcome: { status: "completed", sequence: 4 } }),
+      events: [...snapshot.events, { type: "settled", sequence: 4, timestamp: 4 }], approved: true, phase: "completed" };
     await page.waitForFunction(() => {
       const labels = [...document.querySelectorAll("button")].map(button => button.textContent?.trim());
       return labels.includes("Pause") && !labels.includes("Approve");
@@ -255,7 +265,7 @@ test("actual App: node results render before Planner completion; edges rearrange
     assert.equal(planningResponse.writableEnded, false, "approved revision previews before Planner completion");
     // Work can start after the turn's snapshot: once the run is live, further
     // tool results must not replace the committed topology.
-    snapshot = { ...snapshot, phase: "running",
+    snapshot = { ...snapshot, ...runFixture(runId, 5, { active: true, live: true, activity: ["nodeRunning"] }), phase: "running",
       nodes: { ...snapshot.nodes, a: { ...snapshot.nodes.a, status: "running" } } };
     const livePoll = page.waitForResponse(async response => {
       if (!response.url().endsWith("/snapshot_if_changed")) return false;
@@ -353,7 +363,7 @@ function assertSameViewport(actual, expected) {
 }
 
 function mockGraphFixtureApi(context, errors, resolveExtra = () => null) {
-  return context.route("**/api/*", async route => {
+  return routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5);
     const body = route.request().postDataJSON();
     let result;
@@ -538,7 +548,7 @@ for (const language of ["en", "zh"]) {
         runId: "merger-spacing", originalGoal: "Merge completed branches", phase: "running", approved: true, graph, mergers,
         nodes: Object.fromEntries(graph.nodes.map(({ id }) => [id, { status: ["a", "b"].includes(id) ? "completed" : "waiting",
           revision: 1, head: id === "a" ? "ha" : id === "b" ? "hb" : null, instruction: "", error: null }])),
-        batchHandoff: { recoveryExecutionIds: [] },
+        batchHandoff: { recoveryExecutionIds: [], consumers: ["join"] },
         publication: { repository: "/mock", heads: ["ha", "hb"], status: "completed", head: "hc", error: null, startedAt: 1, completedAt: 2 },
       });
       await waitForSettledGraph(page, 6);
@@ -756,8 +766,8 @@ for (const collision of [
     const events = [
       { type: "started", sequence: 1, timestamp: 1, execution: taskExecution, message_sequences: [] },
       { type: "merger_started", sequence: 2, timestamp: 3, execution: mergerExecution },
-      { type: "steered", sequence: 3, timestamp: 4, node: collision.taskId, execution_id: taskExecution.id, instruction: "TASK_ONLY_STEER" },
-      { type: "steered", sequence: 4, timestamp: 5, node: collision.mergerNode, execution_id: mergerExecution.id, instruction: "MERGER_ONLY_STEER" },
+      { type: "steered", sequence: 3, timestamp: 4, node: collision.taskId, execution_id: taskExecution.id, request_id: "task-message", instruction: "TASK_ONLY_STEER" },
+      { type: "steered", sequence: 4, timestamp: 5, node: collision.mergerNode, execution_id: mergerExecution.id, request_id: "merger-message", instruction: "MERGER_ONLY_STEER" },
     ];
     await mockGraphFixtureApi(context, errors, (command, body) => {
       if (command === "get_merger_prompt") return { runId: body.runId, executionId: body.executionId, prompt: "MERGER_PROMPT" };

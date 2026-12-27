@@ -23,15 +23,15 @@ export type T3SetupResult =
   | { status: 'acp_off' | 'missing' | 'invalid' | 'conflict' | 'changed' | 'failed' };
 
 export function addToT3() {
-  return jsonRequest<T3SetupResult>('provider_auth', { version: 1, operation: 'add_to_t3' });
+  return jsonRequest('provider_auth', { version: 1, operation: 'add_to_t3' });
 }
 
 function readAcpSettings(signal?: AbortSignal) {
-  return jsonRequest<AcpView>('provider_auth', { version: 1, operation: 'acp_settings' }, { signal });
+  return jsonRequest('provider_auth', { version: 1, operation: 'acp_settings' }, { signal });
 }
 
 function changeAcpSettings(change: Partial<AcpSettings>) {
-  return jsonRequest<AcpView>('provider_auth', { version: 1, operation: 'configure_acp', change }, {
+  return jsonRequest('provider_auth', { version: 1, operation: 'configure_acp', change }, {
     revalidateReplay: (_, signal) => readAcpSettings(signal),
   });
 }

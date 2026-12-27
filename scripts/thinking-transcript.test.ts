@@ -147,6 +147,23 @@ test("replay renders a tool's generation and execution phases as one card", () =
   assert.equal(items[0].args?.command, "long");
 });
 
+test("Planner and replay never infer tool identity or arguments from cumulative snapshots", () => {
+  const event = {
+    type: "toolcall_start" as const, contentIndex: 0, toolName: "bash",
+    partial: { content: [{ id: "stale", name: "read", arguments: { path: "unrelated" } }] },
+  };
+  const live = applyPlannerToolCallUpdate(initialPlannerStream, event);
+  const replay = parseTranscriptChunkLines(
+    [line({ type: "message_update", assistantMessageEvent: event })], [], new Map(), freshState("planner"),
+    { showUserTurns: true, skipFirstUser: false },
+  );
+  for (const [row] of [live.tools, replay.currentItems]) {
+    assert.equal(row.toolName, "bash");
+    assert.equal(row.toolCallId, undefined);
+    assert.deepEqual(row.args, {});
+  }
+});
+
 test("RPC and message_end tool-call records render one completed tool card", () => {
   const events = [
     line(start()),
@@ -1165,7 +1182,7 @@ test("toolcall_start and toolcall_end settle running thinking blocks even when t
   planner = applyPlannerThinkingUpdate(planner, { type: "thinking_start", contentIndex: 0 });
   planner = applyPlannerThinkingUpdate(planner, { type: "thinking_delta", contentIndex: 0, delta: "planning tool call" });
   assert.equal(planner.plannerThinkingActive, true);
-  planner = applyPlannerToolCallUpdate(planner, { type: "toolcall_start", contentIndex: 1, id: "call-p1", toolName: "read", arguments: {} });
+  planner = applyPlannerToolCallUpdate(planner, { type: "toolcall_start", contentIndex: 1, id: "call-p1", toolName: "read" });
   assert.equal(planner.plannerThinkingActive, false);
   assert.equal(planner.items.find(item => item.type === "thinking")?.status, "success");
 });

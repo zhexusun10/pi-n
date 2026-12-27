@@ -1,3 +1,4 @@
+import { EXECUTION, type FileObservation } from './contracts/execution.generated.ts';
 import type { ExtensionAPI } from './pi-compat.ts';
 import { toolObservation, toolRpcUI } from './tool-scope.ts';
 
@@ -6,8 +7,12 @@ type EvidenceUI = { confirm(title: string, message: string, options: { signal: A
 // The pinned Pi RPC transport exposes an awaitable request/response through
 // extension UI. The backend handles this private title before forwarding UI
 // requests. File contents stay on the backend side of the pipe.
-const TITLE = 'pi-n:tool-file-evidence:v1';
+const TITLE = EXECUTION.fileEvidence;
 const MAX_REQUEST_CHARS = 64 * 1024;
+
+function encode(request: FileObservation) {
+  return JSON.stringify(request);
+}
 
 async function observe(ui: EvidenceUI, request: string): Promise<boolean | undefined> {
   // Pi resolves both a negative acknowledgement and a timeout to false.
@@ -22,7 +27,7 @@ async function observe(ui: EvidenceUI, request: string): Promise<boolean | undef
 }
 
 function discard(ui: EvidenceUI, id: string) {
-  void observe(ui, JSON.stringify({ phase: 'discard', id }));
+  void observe(ui, encode({ phase: 'discard', id }));
 }
 
 export function registerToolFileEvidence(pi: ExtensionAPI) {
@@ -45,7 +50,7 @@ export function registerToolFileEvidence(pi: ExtensionAPI) {
     const args = event.toolName === 'bash'
       ? { command: event.input.command, background: script || ('background' in event.input && event.input.background === true) }
       : { path: 'path' in event.input ? event.input.path : undefined, background: script || undefined };
-    const request = JSON.stringify({ phase: 'begin', id, tool: event.toolName, args, skipReadOnly: true });
+    const request = encode({ phase: 'begin', id, tool: event.toolName, args });
     if (request.length <= MAX_REQUEST_CHARS) {
       const needsFinish = await observe(ui, request);
       if (needsFinish) {
@@ -65,7 +70,7 @@ export function registerToolFileEvidence(pi: ExtensionAPI) {
     const ui = calls.get(id);
     if (!ui) return;
     calls.delete(id);
-    const request = JSON.stringify({ phase: 'finish', id });
+    const request = encode({ phase: 'finish', id });
     if (!await observe(ui, request)) discard(ui, id);
   });
 }

@@ -2,6 +2,7 @@ import { isRunPhase } from "../../src/lib/runPhases.generated";
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { GraphWorkbench } from "../../src/components/views/GraphWorkbench";
+import { runFixture } from "./run-snapshot";
 import { executionFixture } from "./execution";
 import { workbenchDefaults } from "./workbench";
 import { fixtureFileChangeSummary } from "./current-api.mjs";
@@ -149,7 +150,7 @@ function Fixture() {
   const outputText = params.has("bytes") ? "" : cardsMode ? cardsConversationOutput : params.get("long") === "1" ? longConversationOutput
     : JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "The implementation is ready for review." }] } }) + "\n";
   const execution = executionFixture({
-    id: "execution", node: "worker", revision: 0, attempt: 1,
+    id: "execution", node: "worker", revision: 1, attempt: 1,
     sessionId: "session", worktree: "/project", before: "", after: "",
     status: running ? "running" : "completed", startedAt: repeatedAttempts ? 2 : 1, completedAt: running ? null : 3,
     outputBytes: params.has("bytes") ? Number(params.get("bytes")) : new TextEncoder().encode(outputText).length,
@@ -157,16 +158,18 @@ function Fixture() {
   const attempts: Execution[] = repeatedAttempts || (params.get("grow-attempts") === "1" && revision > 0)
     ? [{ ...execution, id: "execution-prior", attempt: 1, status: "completed", startedAt: 1, completedAt: 2 }, { ...execution, attempt: 2 }]
     : [execution];
-  const state: Snapshot = {
+  const preview: Snapshot = {
     ...emptySnapshot, runId: "changes-run", config, planType: mode === "serial" ? "serial" : "graph",
     approved: true, phase: running ? livePhase : "completed",
     originalGoal: params.get("goal") ?? "Review the file changes in this conversation.", graph: { nodes: [{ id: "worker", task: "Implement the preview component." }], edges: [] },
-    nodes: { worker: { status: mode === "waiting" ? "waiting" : running && livePhase !== "completed" ? "running" : "completed", revision: 0, head: null, instruction: "", error: null } },
+    nodes: { worker: { canResume: false, status: mode === "waiting" ? "waiting" : running && livePhase !== "completed" ? "running" : "completed", revision: 1, head: null, instruction: "", error: null } },
     executions: mode === "planner" || mode === "merger" || mode === "waiting" ? [] : attempts,
     mergers: mode === "merger" ? [{ ...execution, id: "merger-execution", node: "merger" }] : [],
     fileChangesOmitted: true,
     events: [{ sequence: revision + 1, timestamp: 1, type: "test_projection_changed" }],
   };
+  // Settled card tests edit a draft in a saved conversation, not a live preview.
+  const state = !running && cardsMode ? { ...preview, ...runFixture(preview.runId, revision + 1) } : preview;
   (window as any).changesAudit = {
     settle: () => setRunning(false), empty: () => setEmpty(true),
     update: () => setRevision(value => value + 1), select: setSelected,

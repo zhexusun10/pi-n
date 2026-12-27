@@ -8,34 +8,46 @@ use ts_rs::TS;
 mod error;
 pub use error::{ApiError, ApiResult};
 
-/// Read the application version here because the backend crate is unversioned.
-/// Older JSON-only servers reject this media type before dispatch.
-pub fn browser_api_media_type() -> &'static str {
-    static MEDIA_TYPE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    MEDIA_TYPE.get_or_init(|| {
-        let package: Value = serde_json::from_str(include_str!("../../package.json")).expect("package.json");
-        let version = package["version"].as_str().expect("package.json version");
-        pi_n_host::browser_api_media_type(version)
-    })
+// Public error semantics belong to the wire contract, not to prose or the
+// individual endpoint that happens to detect a failure.
+macro_rules! errors {
+    ($($code:ident => ($status:literal, $retryable:literal)),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+        #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+        pub enum ErrorCode { $($code),+ }
+
+        impl ErrorCode {
+            pub fn status(self) -> u16 { match self { $(Self::$code => $status),+ } }
+            pub fn retryable(self) -> bool { match self { $(Self::$code => $retryable),+ } }
+        }
+
+        pub(crate) fn error_contract() -> Value {
+            let mut errors = serde_json::Map::new();
+            for code in [$(ErrorCode::$code),+] {
+                let key = serde_json::to_value(code).unwrap();
+                errors.insert(key.as_str().unwrap().to_owned(),
+                    serde_json::json!({"status":code.status(), "retryable":code.retryable()}));
+            }
+            Value::Object(errors)
+        }
+    };
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum ErrorCode {
-    RunNotFound,
-    RunLookupBusy,
-    PlannerInactive,
-    NotFound,
-    Conflict,
-    InvalidRequest,
-    ProtocolMismatch,
-    InternalError,
-    PlanningNotAdmitted,
-    UnknownCommand,
-    OperationInProgress,
-    OperationOutcomeUnknown,
-    IdempotencyConflict,
-    CapacityExceeded,
+errors! {
+    RunNotFound => (404, false),
+    RunLookupBusy => (503, true),
+    PlannerInactive => (409, false),
+    NotFound => (404, false),
+    Conflict => (409, false),
+    InvalidRequest => (400, false),
+    ProtocolMismatch => (415, false),
+    InternalError => (500, false),
+    PlanningNotAdmitted => (500, false),
+    UnknownCommand => (400, false),
+    OperationInProgress => (409, true),
+    OperationOutcomeUnknown => (409, false),
+    IdempotencyConflict => (409, false),
+    CapacityExceeded => (429, true),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, TS)]
@@ -71,9 +83,6 @@ pub struct SnapshotPollRequest {
     pub run_id: Option<String>,
     #[serde(default)]
     pub delta: bool,
-    // Only clients which understand sparse output updates may receive them.
-    #[ts(optional)]
-    pub execution_updates: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, TS)]
@@ -133,6 +142,10 @@ pub struct SnapshotPollResponse {
     pub busy: Option<bool>,
 }
 
+/// Per-request bounds shared by the execution and Planner log readers.
+pub const MAX_HYDRATE_RANGES: usize = 64;
+pub const MAX_HYDRATE_RAW_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionOutputPage {
@@ -155,9 +168,6 @@ pub struct ExecutionOutputPage {
     pub steer_offsets_authoritative: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub summary_only: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub projection: Option<String>,
 }
 
@@ -175,9 +185,6 @@ pub struct PlanningOutputPage {
     pub total_bytes: u64,
     pub complete: bool,
     pub running: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub summary_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub projection: Option<String>,
@@ -255,7 +262,7 @@ pub struct OperationStatus {
 
 /// Only these response shapes can be reconstructed from authoritative reads.
 /// A successful write with other return data must never be fabricated.
-#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationProjection {
     Snapshot,
@@ -298,24 +305,93 @@ impl PlannerOutputFrame {
     }
 }
 
+/// Dispatch identity, independent of HTTP receipt lifetime and cache policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum RequestIdentity {
+    Read,
+    ConnectionToken,
+    BusinessRequestId,
+}
+
 /// The server registry also generates the browser's replay, deadline and cache policy.
 #[derive(Clone, Copy, Debug, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestPolicy {
-    pub read: bool,
+    pub identity: RequestIdentity,
     pub bounded: bool,
     pub mutates_snapshot: bool,
-    // A durable business receipt supersedes the ephemeral HTTP receipt.
-    #[serde(skip)]
-    pub(crate) durable_receipt: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum ControlAction {
-    Approve, Reject, Pause, Resume, ResumeNode, ResumeAfterIntervention, Resolve,
-    RetryPublication, Stop, StopPlanner, StopMerger, Cancel, Steer, SteerPlanner,
-    InterruptSteer, InterruptSteerPlanner, MessageNode, Intervene, ContinueMerger,
+// Control is a tagged union on the wire. The in-process command builder
+// may construct an incomplete request while selecting a live owner.
+#[derive(Serialize)]
+pub(crate) struct ControlForm {
+    required: &'static [&'static str],
+    optional: &'static [&'static str],
+}
+
+macro_rules! controls {
+    ($($action:ident => $(($($required:ident),* ; $($optional:ident),*))|+),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+        #[serde(rename_all = "snake_case")]
+        pub enum ControlAction { $($action),+ }
+
+        impl ControlAction {
+            fn forms(self) -> &'static [ControlForm] {
+                match self {
+                    $(Self::$action => &[$(ControlForm {
+                        required: &[$(stringify!($required)),*],
+                        optional: &[$(stringify!($optional)),*],
+                    }),+]),+
+                }
+            }
+        }
+
+        pub(crate) fn control_forms() -> Value {
+            let mut table = serde_json::Map::new();
+            for action in [$(ControlAction::$action),+] {
+                let key = serde_json::to_value(action).unwrap();
+                table.insert(key.as_str().unwrap().to_owned(), serde_json::json!(action.forms()));
+            }
+            Value::Object(table)
+        }
+    };
+}
+
+controls! {
+    Approve => (draftSequence;),
+    Reject => (draftSequence;),
+    Pause => (;),
+    Resume => (recoverySequence;),
+    ResumeNode => (node, recoverySequence;),
+    ResumeAfterIntervention => (recoverySequence;),
+    Resolve => (node, recoverySequence;),
+    RetryPublication => (recoverySequence;),
+    Stop => (;) | (executionId; node) | (directStartIndex, directStartSequence;),
+    StopPlanner => (planningId;),
+    StopMerger => (node, executionId;),
+    Cancel => (;),
+    Steer => (node, executionId, requestId, instruction; images, literalSlash, streamingBehavior),
+    SteerPlanner => (planningId, requestId, instruction; images, literalSlash, streamingBehavior),
+    InterruptSteer => (node, executionId, requestId, instruction; images, literalSlash, streamingBehavior),
+    InterruptSteerPlanner => (planningId, requestId, instruction; images, literalSlash, streamingBehavior),
+    MessageNode => (node, instruction; images),
+    Intervene => (node, requestId, instruction; images, literalSlash, streamingBehavior),
+    ContinueMerger => (node, executionId, requestId, instruction; images, literalSlash, streamingBehavior),
+}
+
+pub(crate) fn validate_control_fields(body: &Value) -> Result<(), String> {
+    let action = ControlAction::deserialize(&body["action"]).map_err(|e| e.to_string())?;
+    let fields = body.as_object().ok_or("Expected a control request")?;
+    let valid = action.forms().iter().any(|form| {
+        form.required.iter().all(|key| fields.contains_key(*key))
+            && fields.keys().all(|key| {
+                matches!(key.as_str(), "action" | "runId" | "compact" | "detail")
+                    || form.required.contains(&key.as_str()) || form.optional.contains(&key.as_str())
+            })
+    });
+    valid.then_some(()).ok_or_else(|| format!("Invalid fields for {action:?}"))
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, TS)]
@@ -327,10 +403,10 @@ pub enum StreamingBehavior {
 }
 
 #[derive(Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ControlRequest {
     pub action: ControlAction,
-    // Required for approval and rejection. Use the draft revision or the last observed Run event.
+    // Approval and rejection target the reviewed proposal (approvalSequence).
     #[ts(type = "number", optional)]
     pub draft_sequence: Option<i64>,
     // View that authorized a retry or release of a pause, before any
@@ -347,7 +423,9 @@ pub struct ControlRequest {
     pub streaming_behavior: Option<StreamingBehavior>,
     #[ts(optional)]
     pub literal_slash: Option<bool>,
-    #[ts(optional)]
+    // Internal commands can be constructed before binding. No unbound
+    // control is valid on the wire, even with only one active Planner.
+    #[ts(type = "string")]
     pub run_id: Option<String>,
     #[ts(optional)]
     pub node: Option<String>,
@@ -387,6 +465,69 @@ pub(crate) struct PlannerRequest {
     pub extension_draft_id: Option<String>,
 }
 
+// The write handlers deserialize these exact types; the client cannot choose
+// a different set of fields for the same command.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SaveGraph {
+    #[ts(optional)]
+    pub run_id: Option<String>,
+    #[ts(optional, type = "number")]
+    pub draft_sequence: Option<i64>,
+    #[ts(optional)]
+    pub original_goal: Option<String>,
+    #[ts(type = "Graph")]
+    pub graph: crate::model::Graph,
+    #[ts(type = "Config")]
+    pub config: crate::model::Config,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SaveConfig {
+    #[ts(optional)]
+    pub run_id: Option<String>,
+    #[ts(type = "Config")]
+    pub config: crate::model::Config,
+    #[ts(optional)]
+    pub hide_compile_mode: Option<bool>,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ModelSelection {
+    pub run_id: String,
+    #[ts(optional)]
+    pub node: Option<String>,
+    #[ts(type = "ModelRole")]
+    pub role: String,
+    #[ts(type = "RoleModelConfig")]
+    pub settings: crate::model::RoleModelConfig,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct UpdateTask {
+    pub run_id: String,
+    pub node: String,
+    pub old_task: String,
+    pub task: String,
+    #[ts(type = "number")]
+    pub branch_sequence: i64,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RunTarget {
+    pub run_id: String,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkspaceTarget {
+    pub repository: String,
+}
+
 /// Both edit endpoints interpret selectors against this observed branch.
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -400,23 +541,69 @@ pub(crate) struct BranchEdit {
     pub version_index: Option<usize>,
 }
 
-pub(crate) fn render_typescript(policies: BTreeMap<&str, BTreeMap<&str, RequestPolicy>>) -> String {
-    let declarations = [
+/// Dependency-free runtime literals for browser and private protocol decoders.
+/// Use the empty Run's serialized actions, not a second list of Rust field names.
+pub fn run_vocabulary() -> String {
+    use crate::capabilities::CapabilityReason;
+    use crate::model::{FailureKind, Snapshot, TurnStatus};
+
+    let home = Snapshot::default();
+    let capabilities = serde_json::to_value(home.run_projection().capabilities).unwrap();
+    let mut actions: Vec<_> = capabilities.as_object().unwrap().iter()
+        .filter(|(_, field)| field["allowed"].is_boolean())
+        .map(|(key, _)| key.as_str())
+        .collect();
+    actions.sort_unstable();
+    format!("// Generated by `npm run api:generate` from Rust Run DTOs and serde enums.\n\
+        // Wire spellings only; membership never authorizes a command or a retry.\n\
+        // RunCapabilities fields of type RunAction, and RunAction.reason.\n\
+        export const RUN_ACTION_KEYS = {} as const;\n\
+        export const CAPABILITY_REASONS = {} as const;\n\
+        // Execution.failureKind and TurnOutcome.status.\n\
+        export const FAILURE_KINDS = {} as const;\n\
+        export const TURN_STATUSES = {} as const;\n\
+        export const MODEL_ROLES = {} as const;\n\
+        export const THINKING_LEVELS = {} as const;\n",
+        serde_json::to_string(&actions).unwrap(),
+        serde_json::to_string(CapabilityReason::ALL).unwrap(),
+        serde_json::to_string(FailureKind::ALL).unwrap(),
+        serde_json::to_string(TurnStatus::ALL).unwrap(),
+        serde_json::to_string(crate::model::ModelRole::ALL).unwrap(),
+        serde_json::to_string(crate::model::Config::THINKING_LEVELS).unwrap(),
+    )
+}
+
+// Type-only in the browser direction. The shared literals never import the UI.
+const VOCABULARY_CHECKS: &str = r#"type Vocabulary = typeof import('../../engine/contracts/run-vocabulary.generated');
+type ActionKeys = { [K in keyof RunCapabilities]-?: RunCapabilities[K] extends RunAction ? K : never }[keyof RunCapabilities];
+type EqualSet<A, B> = [A, B] extends [B, A] ? true : false;
+type Assert<T extends true> = T;
+type CheckRunVocabulary = [
+  Assert<EqualSet<ActionKeys, Vocabulary['RUN_ACTION_KEYS'][number]>>,
+  Assert<EqualSet<CapabilityReason, Vocabulary['CAPABILITY_REASONS'][number]>>,
+  Assert<EqualSet<NonNullable<Execution['failureKind']>, Vocabulary['FAILURE_KINDS'][number]>>,
+  Assert<EqualSet<TurnStatus, Vocabulary['TURN_STATUSES'][number]>>,
+  Assert<EqualSet<ModelRole, Vocabulary['MODEL_ROLES'][number]>>,
+];
+"#;
+
+pub(crate) fn declarations() -> impl IntoIterator<Item = String> {
+    [
+        crate::model::Node::decl(),
+        crate::model::Edge::decl(),
+        crate::model::Graph::decl(),
+        crate::model::Plan::decl(),
+        crate::model::ModelRole::decl(),
+        crate::model::RoleModelConfig::decl(),
+        crate::model::RunModelConfig::decl(),
+        crate::model::Config::decl(),
         crate::snapshot_view::ExecutionMetadata::<'static>::decl(),
         crate::model::RunActivityFacts::decl(),
         crate::capabilities::CapabilityReason::decl(),
         crate::capabilities::RunAction::decl(),
         crate::capabilities::RunCapabilities::<'static>::decl(),
-        crate::model::RequirementSource::decl(),
-        crate::model::Verdict::decl(),
-        crate::model::Requirement::decl(),
-        crate::model::AcceptanceStatus::decl(),
-        crate::model::ReviewStatus::decl(),
-        crate::model::ReviewRetry::decl(),
-        crate::model::ReviewState::<'static>::decl(),
         crate::model::TurnStatus::decl(),
         crate::model::TurnOutcome::decl(),
-        crate::model::Acceptance::decl(),
         crate::snapshot_view::PlanningSummaryView::<'static>::decl(),
         crate::model::PlannerPrefix::decl(),
         crate::model::PlannerReplacement::decl(),
@@ -429,6 +616,12 @@ pub(crate) fn render_typescript(policies: BTreeMap<&str, BTreeMap<&str, RequestP
         ControlAction::decl(),
         StreamingBehavior::decl(),
         ControlRequest::decl(),
+        SaveGraph::decl(),
+        SaveConfig::decl(),
+        ModelSelection::decl(),
+        UpdateTask::decl(),
+        RunTarget::decl(),
+        WorkspaceTarget::decl(),
         BranchEdit::decl(),
         PlannerRequest::decl(),
         Value::decl(),
@@ -450,15 +643,30 @@ pub(crate) fn render_typescript(policies: BTreeMap<&str, BTreeMap<&str, RequestP
         OperationOutcome::decl(),
         OperationStatus::decl(),
         PlannerOutputFrame::decl(),
+        RequestIdentity::decl(),
         RequestPolicy::decl(),
-    ];
-    format!("// Generated by `npm run api:generate`; edit backend/src/{{api_contract.rs,server/commands.rs,snapshot_view.rs,model/}}.\n\
-        import type {{ GraphEvent, ImageAttachment, ExecutionMetrics, FileChangeSummary, Graph, Config, ConversationModelConfig, Plan, NodeState, PlanRouteType, PlanningRoleMetrics, Publication, RunMetrics }} from '../types';\n\
+    ]
+}
+
+pub(crate) fn render_typescript(
+    contracts: BTreeMap<&str, BTreeMap<&str, impl Serialize>>,
+    declarations: impl IntoIterator<Item = String>,
+    major: u16,
+    id: &str,
+    media_type: &str,
+) -> String {
+    format!("// Generated by `npm run api:generate` from the Rust command registry and wire DTOs.\n\
+        import type {{ GraphEvent, ImageAttachment, ExecutionMetrics, ThinkingLevel, NodeState, PlanRouteType, PlanningRoleMetrics, Publication, RunMetrics }} from '../types';\n\
         import type {{ RunPhase }} from '../lib/runPhases.generated';\n\
-        export type {{ RunPhase }};\n\n{}\n\
-        export const BROWSER_API_MEDIA_TYPE = {:?};\n\n\
-        export const COMMAND_POLICIES = {{\n{}}} as const;\nexport type ApiCommand = keyof typeof COMMAND_POLICIES;\n",
-        declarations.into_iter().map(|decl| format!("export {decl}\n")).collect::<String>(),
-        browser_api_media_type(),
-        policies.iter().map(|(name, policy)| format!("  {name:?}: {},\n", serde_json::to_string(policy).unwrap())).collect::<String>())
+        export type {{ RunPhase }};\n\n{}\n{VOCABULARY_CHECKS}\n\
+        export const API_MAJOR = {major};\n\
+        export const API_CONTRACT_ID = {id:?};\n\
+        export const BROWSER_API_MEDIA_TYPE = {media_type:?};\n\n\
+        export const CONTROL_FORMS = {} as const;\n\
+        export const COMMAND_CONTRACTS = {{\n{}}} as const;\nexport type ApiCommand = keyof typeof COMMAND_CONTRACTS;\n",
+        declarations.into_iter()
+            .map(|decl| format!("export {}\n", decl.lines().map(str::trim_end).collect::<Vec<_>>().join("\n")))
+            .collect::<String>(),
+        control_forms(),
+        contracts.iter().map(|(name, entries)| format!("  {name:?}: {},\n", serde_json::to_string(entries).unwrap())).collect::<String>())
 }

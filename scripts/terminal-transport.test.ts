@@ -2,19 +2,31 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { resetApiBaseForTest } from '../src/services/apiBase.ts';
 import { BROWSER_API_MEDIA_TYPE } from '../src/services/apiContract.generated.ts';
-import { resizeDesktopTerminal, writeDesktopTerminal } from '../src/services/desktopTerminal.ts';
+import { createDesktopTerminal, resizeDesktopTerminal, writeDesktopTerminal } from '../src/services/desktopTerminal.ts';
 import { createWebTerminal, killWebTerminal, subscribeWebTerminalEvents } from '../src/services/webTerminal.ts';
 
 function stubTransport(mode: 'desktop' | 'browser', call: (command: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>) {
   const host = globalThis as typeof globalThis & { __TAURI_INTERNALS__?: { invoke: typeof invoke } };
   const originalTauri = host.__TAURI_INTERNALS__;
   const originalFetch = globalThis.fetch;
-  async function invoke(command: string, args: Record<string, unknown> = {}) { await call(command, args); }
+  async function invoke(command: string, args: Record<string, unknown> = {}) { return call(command, args); }
   if (mode === 'desktop') host.__TAURI_INTERNALS__ = { invoke };
   else delete host.__TAURI_INTERNALS__;
+  const epoch = crypto.randomUUID();
   globalThis.fetch = async (input, init) => {
-    assert.equal(new Headers(init?.headers).get('Content-Type'), BROWSER_API_MEDIA_TYPE);
-    const result = await call(String(input).split('/').at(-1)!, JSON.parse(String(init?.body)), init?.signal ?? undefined);
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.get('Content-Type'), BROWSER_API_MEDIA_TYPE);
+    assert.match(headers.get('X-Pi-N-Request-Id') ?? '', /^[0-9a-f-]{36}$/);
+    const command = String(input).split('/').at(-1)!;
+    const token = headers.get('X-Pi-N-Operation');
+    if (command === 'operation_epoch' || command === 'operation_status') {
+      assert.equal(token, null);
+      return Response.json({ result: command === 'operation_epoch' ? null : { state: 'unknown' } },
+        { headers: { 'X-Pi-N-Instance': epoch } });
+    }
+    if (command === 'terminal_stream') assert.equal(token, null);
+    else assert.ok(token?.startsWith(epoch + ':'));
+    const result = await call(command, JSON.parse(String(init?.body)), init?.signal ?? undefined);
     if (result instanceof Response) return result;
     return new Response(JSON.stringify({ result: result ?? null }));
   };
@@ -24,6 +36,20 @@ function stubTransport(mode: 'desktop' | 'browser', call: (command: string, args
     host.__TAURI_INTERNALS__ = originalTauri;
     resetApiBaseForTest();
   };
+}
+
+for (const mode of ['desktop', 'browser'] as const) {
+  test(`${mode} rejects and closes a terminal without current session metadata`, async () => {
+    const closed: unknown[] = [];
+    const restore = stubTransport(mode, async (command, args) => {
+      if (command === 'terminal_create') return { sessionId: 'unsupported', shell: 'sh', cwd: args.workspacePath };
+      if (command === 'terminal_kill') closed.push(args.sessionId);
+    });
+    try {
+      await assert.rejects(createDesktopTerminal('/repo'), /Unsupported terminal session format/);
+      assert.deepEqual(closed, ['unsupported']);
+    } finally { restore(); }
+  });
 }
 
 test('browser terminals share a live stream and resume only complete frames', { timeout: 5000 }, async () => {
@@ -36,7 +62,7 @@ test('browser terminals share a live stream and resume only complete frames', { 
   const requests: string[] = [];
   const restore = stubTransport('browser', async (command, args, signal) => {
     requests.push(command);
-    if (command === 'terminal_create') return { sessionId: args.workspacePath, shell: 'sh', cwd: args.workspacePath };
+    if (command === 'terminal_create') return { sessionId: args.workspacePath, shell: 'sh', cwd: args.workspacePath, ptyBackend: 'unix' };
     if (command !== 'terminal_stream') return;
     return new Response(new ReadableStream<Uint8Array>({
       start(controller) { next.resolve({ sessions: args.sessions, signal: signal!, controller }); },

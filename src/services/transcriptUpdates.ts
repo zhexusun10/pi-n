@@ -100,7 +100,7 @@ export function markAssistantReply(
   const timestamp = Number.isSafeInteger(message.timestamp) ? message.timestamp : undefined;
   const checkpoint = entryId || timestamp !== undefined ? { executionId, entryId, timestamp } : undefined;
   // Pi's timestamp identifies the request start, not the end of the answer.
-  // On older logs use the recorded message_end or session entry, never replay time.
+  // Pi's duration is optional. Only the recorded end or entry can replace it.
   const duration = message.durationMs;
   const completedAt = timestamp !== undefined && duration !== undefined && Number.isFinite(duration) && duration >= 0
     ? timestamp + duration : parseTimestampMs(receivedAt) || undefined;

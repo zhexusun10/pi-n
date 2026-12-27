@@ -6,6 +6,32 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+/// Lexical preview hint only. Return the original root-sized prefix, never
+/// an inner junction that happens to lead back to the trusted directory.
+#[cfg(windows)]
+pub(crate) fn windows_root_prefix<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
+    use pi_n_host::paths::ordinary_windows_path;
+    let plain = ordinary_windows_path(root.to_str()?)?;
+    let extra = path.components().count().checked_sub(root.components().count())?;
+    let prefix = path.ancestors().nth(extra)?;
+    let other = ordinary_windows_path(prefix.to_str()?)?;
+    let key = |text: &str| text.trim_end_matches(['/', '\\']).replace('/', "\\");
+    key(&plain).eq_ignore_ascii_case(&key(&other)).then_some(prefix)
+}
+
+/// A matching spelling cannot establish authority on a case-sensitive
+/// directory. Verify only the root on disk, then walk every child separately.
+#[cfg(windows)]
+pub(crate) fn windows_root_relative<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
+    let canonical = root.canonicalize().ok()?;
+    let prefix = windows_root_prefix(root, path)
+        .or_else(|| windows_root_prefix(&canonical, path))?;
+    if prefix.canonicalize().ok()? != canonical {
+        return None;
+    }
+    path.strip_prefix(prefix).ok()
+}
+
 pub(crate) fn real_child_path(
     root: &Path,
     path: &Path,
@@ -15,41 +41,19 @@ pub(crate) fn real_child_path(
         .strip_prefix(root)
         .ok()
         .or_else(|| {
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(windows)]
+            {
+                windows_root_relative(root, path)
+            }
+            #[cfg(target_os = "macos")]
             {
                 if path.is_absolute() != root.is_absolute() {
                     return None;
                 }
-                #[cfg(windows)]
-                let win_lexical = |value: &Path| {
-                    let text = crate::path_identity::lexical_key(value);
-                    if let Some(unc) = text.strip_prefix(r"\\?\unc\") {
-                        format!(r"\\{unc}")
-                    } else {
-                        text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
-                    }
-                };
-                #[cfg(windows)]
-                let lexical_root = win_lexical(root);
-                #[cfg(target_os = "macos")]
-                let macos_insensitive = crate::path_identity::case_insensitive_volume(root);
+                let insensitive = crate::path_identity::case_insensitive_volume(root);
                 path.ancestors()
                     .filter(|ancestor| {
-                        let same_lexical = {
-                            #[cfg(windows)]
-                            {
-                                win_lexical(ancestor) == lexical_root
-                            }
-                            #[cfg(target_os = "macos")]
-                            {
-                                crate::path_identity::macos_equivalent_path(
-                                    ancestor,
-                                    root,
-                                    macos_insensitive,
-                                )
-                            }
-                        };
-                        same_lexical
+                        crate::path_identity::macos_equivalent_path(ancestor, root, insensitive)
                             || (!ancestor
                                 .components()
                                 .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
@@ -69,7 +73,13 @@ pub(crate) fn real_child_path(
     let parts = relative
         .components()
         .map(|part| match part {
-            Component::Normal(name) if name != "." && name != ".." => Ok(name),
+            Component::Normal(name) if name != "." && name != ".." => {
+                #[cfg(windows)]
+                if !name.to_str().is_some_and(pi_n_host::paths::ordinary_windows_component) {
+                    return Err("Invalid Windows child component");
+                }
+                Ok(name)
+            }
             _ => Err("Child paths must not contain traversal or absolute prefixes"),
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -85,7 +95,7 @@ pub(crate) fn real_child_path(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.to_string()),
         };
-        if metadata.file_type().is_symlink() {
+        if crate::workspace_symlinks::is_link(&metadata) {
             return Err(format!(
                 "Refusing symlink or redirected child path: {}",
                 current.display()
@@ -215,6 +225,10 @@ mod tests {
         fs::create_dir_all(outside.join("run")).unwrap();
         fs::write(outside.join("run/marker"), "must survive").unwrap();
         directory_link(&outside, &root.join("linked"));
+        // An outside junction whose target is under the root isn't a trusted alias.
+        directory_link(&root, &outside.join("back"));
+        assert!(real_child_path(&root, &outside.join("back/child"), true).is_err());
+        remove_directory_link(&outside.join("back"));
         for (path, file) in [
             (root.join("linked/run"), false),
             (root.join("linked/run/marker"), true),

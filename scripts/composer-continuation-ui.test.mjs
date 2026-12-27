@@ -1,10 +1,11 @@
+import { routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { connectOrLaunchBrowser } from "./fixtures/ui-browser.mjs";
 import { createServer } from "vite";
 
 test("empty composer continues without submitting a message; drafts and stop retain their behavior", async () => {
-  const server = await createServer({ cacheDir: "node_modules/.vite-composer-continuation", server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false, watch: null },
+  const server = await createServer({ cacheDir: "node_modules/.vite-composer-continuation", server: { host: "127.0.0.1", port: 0, strictPort: false, open: false, hmr: false, watch: null },
     plugins: [{ name: "composer-continuation-fixture", configureServer(vite) {
       vite.middlewares.use(async (req, res, next) => {
         if (!req.url.startsWith("/__composer-continuation") && !req.url.startsWith("/__node-continuation")) return next();
@@ -18,7 +19,7 @@ test("empty composer continues without submitting a message; drafts and stop ret
     await server.listen();
     browser = await connectOrLaunchBrowser();
     const page = await browser.newPage();
-    await page.route("**/api/*", route => route.fulfill({ json: { result: {} } }));
+    await routeFixtureApi(page, route => route.fulfill({ json: { result: {} } }));
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__composer-continuation`);
     const input = page.locator("textarea");
     const output = page.locator("output");

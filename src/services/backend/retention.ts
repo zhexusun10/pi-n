@@ -1,4 +1,3 @@
-import type { Snapshot } from "../../types";
 import { RunNotFoundError } from "../apiErrors";
 import { invalidateTranscriptCaches } from "../transcriptCache";
 import { forgetLocalChanges } from "../localChanges";
@@ -7,17 +6,17 @@ import { request } from "./request";
 
 export const retentionApi = {
   resetWorkspace: async () => {
-    const snapshot = await request<Snapshot>("reset_workspace");
+    const snapshot = await request("reset_workspace", {});
     invalidateTranscriptCaches();
     return snapshot;
   },
   clearHistory: async () => {
-    await request<void>("clear_history");
+    await request("clear_history", {});
     invalidateTranscriptCaches();
   },
   deleteRun: async (runId: string) => {
     try {
-      await request<void>("delete_run", { runId });
+      await request("delete_run", { runId });
     } catch (error) {
       // A previous request or another tab may already have deleted this Run.
       // Still let the caller retire its stale card and cached transcript.
@@ -26,7 +25,7 @@ export const retentionApi = {
     invalidateTranscriptCaches(runId);
   },
   deleteWorkspace: async (repository: string) => {
-    const deleted = await request<string[]>("delete_workspace", { repository });
+    const deleted = await request("delete_workspace", { repository });
     for (const runId of deleted) invalidateTranscriptCaches(runId);
     forgetWorkspaceCatalog(repository);
     forgetLocalChanges(repository);

@@ -114,8 +114,8 @@ pub(super) fn encode(kind: &EventKind) -> Result<(String, Blobs), String> {
         | EventKind::NodeMessaged { images, .. }
         | EventKind::Invalidated { images, .. }
         | EventKind::ConversationEdited { images, .. } => images.is_some(),
-        EventKind::PlannerConversationEdited { planner_cut: Some(cut), .. } =>
-            cut.replacement.as_ref().is_some_and(|input| input.images.is_some()),
+        EventKind::PlannerConversationEdited { planner_cut: cut, .. } =>
+            cut.replacement.images.is_some(),
         EventKind::FeedbackContinuationQueued { continuation, .. } => continuation.images.is_some(),
         EventKind::QueueWithdrawalRecorded { messages, .. } => {
             messages.iter().any(|m| m.images.is_some())
@@ -170,26 +170,23 @@ pub(super) fn decode(
     payload: &str,
     source: Option<(&Connection, &str)>,
 ) -> Result<(EventKind, usize), String> {
-    // Ordinary and legacy inline events decode directly from borrowed SQLite text.
-    match serde_json::from_str(payload) {
-        Ok(event) => Ok((event, payload.len())),
-        Err(_) if payload.contains(REF) || payload.contains("\"originalGoal\"") => {
+    // Only stored image references need a mutable JSON tree.
+    let (kind, extra) = match serde_json::from_str::<EventKind>(payload) {
+        Ok(event) => (event, 0),
+        Err(_) if payload.contains(REF) => {
             let mut value: Value = serde_json::from_str(payload).map_err(|e| e.to_string())?;
-            // Legacy events embedded the Run's opening in every graph. Recover
-            // it on creation only; later topology changes don't edit messages.
-            if let Some(goal) = value.get_mut("graph").and_then(Value::as_object_mut)
-                .and_then(|graph| graph.remove("originalGoal"))
-            {
-                if value["type"] == "created" && value.get("goal").is_none() {
-                    value["goal"] = goal;
-                }
-            }
             let extra = restore(&mut value, source)?;
-            let event = serde_json::from_value(value).map_err(|e| e.to_string())?;
-            Ok((event, payload.len().saturating_add(extra)))
+            let event = serde_json::from_value(value)
+                .map_err(|e| format!("Unsupported persisted event: {e}"))?;
+            (event, extra)
         }
-        Err(e) => Err(e.to_string()),
+        Err(e) => return Err(format!("Unsupported persisted event: {e}")),
+    };
+    if matches!(kind, EventKind::Output { .. }) {
+        return Err("Unsupported inline output event; expected execution_logs".into());
     }
+    kind.validate_current_format()?;
+    Ok((kind, payload.len().saturating_add(extra)))
 }
 
 pub(crate) fn reduced_event(payload: &str) -> Result<EventKind, String> {

@@ -1,8 +1,9 @@
 // Real pinned Pi + native launcher/Bash/Python, deterministic localhost model.
 // No provider credentials, network packages, VM or fixture engine.
 import assert from 'node:assert/strict';
+import { apiPost } from './fixtures/api-post.ts';
 import { test } from 'node:test';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, readFile, rm, readdir, stat, copyFile, chmod, realpath } from 'node:fs/promises';
@@ -243,7 +244,7 @@ test('native managed environment: install once, real Pi tools, editable/launcher
     backend = spawn(executable, [], { env, stdio: ['ignore', 'ignore', 'pipe'] });
     backend.stderr!.on('data', chunk => { diagnostics += chunk.toString(); });
     const api = async (command: string, body: any = {}, timeout = 120000) => {
-      const response = await fetch(`http://127.0.0.1:${port}/api/${command}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.any([t.signal, AbortSignal.timeout(timeout)]) });
+      const response = await apiPost(port, command, body, AbortSignal.any([t.signal, AbortSignal.timeout(timeout)]));
       const payload = await response.json() as any;
       if (!response.ok || payload.error) throw new Error(payload.error || response.status);
       return payload.result;
@@ -293,7 +294,7 @@ test('native managed environment: install once, real Pi tools, editable/launcher
     // The post-task Planner review is a Planning turn, accepted by its own
     // harness; here it would reach the environment actuator model, which only
     // understands environment tasks, so this Run opts out of it explicitly.
-    const config = { repository: source, model: 'environment-test/native', thinkingLevel: 'off', maxParallel: 4, maxFeedback: 1, postTaskReview: false, ...(ml ? { environment } : {}) };
+    const config = { repository: source, model: 'environment-test/native', thinkingLevel: 'off', maxParallel: 4, maxFeedback: 1, postTaskReview: false, isolatedWorkspacesEnabled: true, ...(ml ? { environment } : {}) };
     const saved = await api('save_graph', { originalGoal: 'native ML environment contract', graph, config });
     assert.equal(saved.phase, 'awaiting_approval');
     assert.deepEqual(saved.graph.nodes, graph.nodes);
@@ -395,7 +396,7 @@ test('native managed environment: install once, real Pi tools, editable/launcher
     assert.deepEqual(failed.nodes.C.result, stateBeforeCancel);
     const retry = await api('launch_result', { runId, args: ['-c', "import pathlib; assert pathlib.Path('reports/result-started').read_text()=='partial'; print('RETRY_KEPT_PARTIAL')"] });
     assert.match(retry.output, /RETRY_KEPT_PARTIAL/); await settled();
-    await api('control', { runId, action: 'intervene', node: 'source', instruction: 'SOURCE_FOLLOWUP' });
+    await api('control', { runId, action: 'intervene', node: 'source', instruction: 'SOURCE_FOLLOWUP', requestId: randomUUID() });
     const followup = await settled();
     assert.equal(followup.executions.length, initial.executions.length + 1, 'a standalone question leaves the private chain complete');
     assert.equal(followup.executions.at(-1).node, 'source');
@@ -465,7 +466,7 @@ test('native managed environment: install once, real Pi tools, editable/launcher
       return state.nodes.writer.result || ['needs_attention', 'completed'].includes(state.phase) ? state : false;
     }, 'stopped writer continues on the retained workspace');
     if (!repaired.nodes.writer.result) {
-      await api('control', { runId: background.runId, action: 'intervene', node: 'writer', instruction: 'RETRY_BACKGROUND' });
+      await api('control', { runId: background.runId, action: 'intervene', node: 'writer', instruction: 'RETRY_BACKGROUND', requestId: randomUUID() });
       repaired = await until(async () => {
         const state = await api('snapshot', { runId: background.runId });
         if (['needs_attention', 'publication_failed'].includes(state.phase)) throw new Error(JSON.stringify(state.nodes) + '\n' + diagnostics);

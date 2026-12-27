@@ -1,4 +1,5 @@
 // Install Pi^n's process-local policy before upstream constructs a session.
+import { verifyHostBinding } from './execution-host.ts';
 import { bindBashOutputDirectory } from './bash-output-path.mjs';
 import { parsePiArgs, prepareHostImports } from './pi-compat.ts';
 import { preparePiCli, runPiCli } from './pi-cli-services.ts';
@@ -11,6 +12,13 @@ import { killProcessTree } from './process-tree.mjs';
 
 process.env.PYTHONDONTWRITEBYTECODE = '1';
 let args = process.argv.slice(2);
+// A role alone does not grant access to the private mailbox. Standalone
+// CLI, extension and peer RPC sessions keep their native transport.
+const managed = process.env.PI_N_EXECUTION_CONTRACT !== undefined;
+if (managed || args[0] === '--pi-n-home' || args[0] === '--pi-n-prewarm' ||
+    process.env.PI_N_NODE_EXECUTION_ID || process.env.PI_N_CONTINUE_INTERRUPTED === 'true') {
+  verifyHostBinding(process.env.PI_N_EXECUTION_CONTRACT);
+}
 // Host-only cache priming after the shared runtime has been verified. Import
 // ordinary CLI code without resources, factories, sessions or model requests.
 if (args.length === 1 && args[0] === '--pi-n-prepare-runtime-cache') {
@@ -60,4 +68,4 @@ applyLaunchBinding();
 if (process.env.PI_N_MODE) bindBashOutputDirectory(parsePiArgs(args));
 const discover = executionResourcePlan(args, resolveAgentDir(), process.env.PI_N_MODE || 'node', preparedExtensions);
 preparedExtensions = undefined;
-await runPiCli(args, { discover, mailbox: !!process.env.PI_N_MODE });
+await runPiCli(args, { discover, transport: managed ? 'mailbox' : 'rpc' });

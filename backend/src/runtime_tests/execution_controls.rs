@@ -195,7 +195,7 @@ fn manual_node_pause_is_replayable_and_does_not_disguise_an_unrelated_failure() 
         "do not resume before the writer drains"
     );
     runtime
-        .finish(left, Err("Pi exited with exit code: 1".into()))
+        .finish(left, Err(ExecutionFailure::new(FailureKind::UserPaused, "Pi exited with exit code: 1")))
         .unwrap();
     runtime
         .finish(right, Err("Pi exited with exit code: 1".into()))
@@ -215,10 +215,16 @@ fn manual_node_pause_is_replayable_and_does_not_disguise_an_unrelated_failure() 
             .contains("exit code"));
         assert_eq!(view["canResume"], true);
     }
-    let checkpoint: Snapshot =
+    let mut checkpoint: Snapshot =
         serde_json::from_value(crate::snapshot_view::checkpoint_projection(&runtime.state))
             .unwrap();
     assert_eq!(checkpoint.execution_stop_requests, vec![left.id.clone()]);
+    assert!(checkpoint.stop_boundary("left", &left.id).is_err());
+    // Just as in Store::load, restore the business prefix before projecting
+    // the terminal cause. Never infer a pause from the request list alone.
+    checkpoint.events.clone_from(&replay.events);
+    checkpoint.rebuild_planning_turns();
+    assert!(checkpoint.stop_boundary("left", &left.id).unwrap().is_some());
     assert_eq!(
         crate::snapshot_view::snapshot_metadata(&checkpoint).unwrap()["executions"][0]["status"],
         "paused"

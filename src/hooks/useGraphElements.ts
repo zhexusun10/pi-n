@@ -279,10 +279,9 @@ export function useGraphElements(
   }, [layers, columns, mergeTargets, publicationMerger, publicationContext.handoff, publicationTargets]);
   const publicationPosition = graphLayout.publicationPosition;
   // Only the readers that requested this write-back depend on its Merger.
-  // Older handoffs lack reader IDs; private children still use sealed inputs.
   const projectedDependencies = useMemo(() => {
     const consumers = publicationContext.handoff && publicationPosition
-      ? new Set(publicationContext.consumers ?? state.graph.nodes.filter(node => !node.isolatedWorkspace).map(node => node.id))
+      ? new Set(publicationContext.consumers)
       : null;
     const projected = new Map<string, {
       id: string; edge: GraphEdge; source: string; target: string;

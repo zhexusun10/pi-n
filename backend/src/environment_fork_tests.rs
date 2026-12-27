@@ -87,7 +87,6 @@ fn fixture_with_config(
             &baseline,
             &Uuid::new_v4().to_string(),
             &code,
-            vec![],
             false,
             false,
         )
@@ -100,7 +99,7 @@ fn fixture_with_config(
         "A",
     )
     .unwrap();
-    let result = env.seal(&path, &input, &code, vec![]).unwrap();
+    let result = env.seal(&path, &input, &code).unwrap();
     (temp, env, baseline, result)
 }
 
@@ -134,7 +133,6 @@ fn advance(env: &Environments, parent: &CompositeResult, value: &str) -> Composi
             parent,
             &Uuid::new_v4().to_string(),
             &parent.code_ref,
-            vec![],
             false,
             false,
         )
@@ -146,7 +144,7 @@ fn advance(env: &Environments, parent: &CompositeResult, value: &str) -> Composi
         value,
     )
     .unwrap();
-    env.seal(path, &input, &parent.code_ref, vec![]).unwrap()
+    env.seal(path, &input, &parent.code_ref).unwrap()
 }
 
 /// Acceptance target, deliberately not counted as passing component coverage.
@@ -431,7 +429,6 @@ fn unbound_home_fork_fanin_uses_only_a_common_descendant_or_current_local_input(
             &c_input,
             &Uuid::new_v4().to_string(),
             &a.code_ref,
-            vec![],
             false,
             false,
         )
@@ -467,7 +464,6 @@ fn unbound_home_fork_fanin_uses_only_a_common_descendant_or_current_local_input(
         &local,
         &Uuid::new_v4().to_string(),
         &c.code_ref,
-        vec![],
         false,
         false,
     )
@@ -495,7 +491,6 @@ fn unbound_home_fork_does_not_adopt_owned_prefixes_extra_state_or_legacy_coverag
                 &a,
                 &Uuid::new_v4().to_string(),
                 &a.code_ref,
-                vec![],
                 false,
                 false,
             )
@@ -532,11 +527,22 @@ fn unbound_home_fork_does_not_adopt_owned_prefixes_extra_state_or_legacy_coverag
             }
             _ => {}
         }
-        let mut candidate = env.seal(path, &input, &a.code_ref, vec![]).unwrap();
+        let mut candidate = env.seal(path, &input, &a.code_ref).unwrap();
         if case == "legacy" {
             let version = Uuid::new_v4().to_string();
             env.files.capture(&state, &version, "", &[]).unwrap();
             candidate.environment_ref = version;
+            let error = env
+                .select_for_workspace(
+                    "next",
+                    &[("A".into(), candidate)],
+                    &next_path(&a, "fresh").to_string_lossy(),
+                    &baseline,
+                    None,
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("Unsupported environment snapshot"));
+            continue;
         }
         let target = next_path(&a, "fresh");
         let fallback = selected(&env, &baseline, &[("A", &candidate)], &target, None);
@@ -568,7 +574,6 @@ fn unbound_home_fork_review_occupied_target_keeps_running_without_resetting_it()
             &input,
             &Uuid::new_v4().to_string(),
             &a.code_ref,
-            vec![],
             false,
             false,
         )
@@ -618,7 +623,6 @@ fn unbound_home_fork_review_target_protection_is_not_a_diagnostic_string_policy(
             &input,
             &Uuid::new_v4().to_string(),
             &a.code_ref,
-            vec![],
             false,
             false,
         )
@@ -648,7 +652,6 @@ fn unbound_home_fork_review_explicit_restoration_is_not_blocked_by_old_fork_prov
             &input,
             &Uuid::new_v4().to_string(),
             &a.code_ref,
-            vec![],
             false,
             true,
         )
@@ -671,28 +674,26 @@ fn unbound_home_fork_review_only_the_selected_descendant_needs_forkable_bytes() 
             &a,
             &Uuid::new_v4().to_string(),
             &a.code_ref,
-            vec![],
             false,
             false,
         )
         .unwrap();
     fs::create_dir_all(state.join(".env")).unwrap();
     fs::write(state.join(".env/ordinary-data"), "older non-HOME data").unwrap();
-    let older = env.seal(path, &prepared, &a.code_ref, vec![]).unwrap();
+    let older = env.seal(path, &prepared, &a.code_ref).unwrap();
     let prepared = env
         .prepare(
             path,
             &older,
             &Uuid::new_v4().to_string(),
             &a.code_ref,
-            vec![],
             false,
             false,
         )
         .unwrap();
     fs::remove_file(state.join(".env/ordinary-data")).unwrap();
     fs::write(state.join(".agent-home/business-state"), "latest").unwrap();
-    let latest = env.seal(path, &prepared, &a.code_ref, vec![]).unwrap();
+    let latest = env.seal(path, &prepared, &a.code_ref).unwrap();
     for inputs in [
         vec![("old", &older), ("latest", &latest)],
         vec![("latest", &latest), ("old", &older)],
@@ -751,7 +752,6 @@ fn unbound_home_fork_rebases_internal_links_and_leaves_target_caches_untouched()
             &a,
             &Uuid::new_v4().to_string(),
             &a.code_ref,
-            vec![],
             false,
             false,
         )
@@ -760,7 +760,7 @@ fn unbound_home_fork_rebases_internal_links_and_leaves_target_caches_untouched()
     fs::create_dir(parent_home.join("real")).unwrap();
     fs::write(parent_home.join("real/value"), "recorded").unwrap();
     crate::path_safety::directory_link(&parent_home.join("real"), &parent_home.join("linked"));
-    let a = env.seal(parent, &input, &a.code_ref, vec![]).unwrap();
+    let a = env.seal(parent, &input, &a.code_ref).unwrap();
     // Fork from immutable bytes, not a copy of the live parent tree.
     fs::write(parent_home.join("real/value"), "later live parent").unwrap();
     let path = next_path(&a, "fresh");
@@ -779,7 +779,6 @@ fn unbound_home_fork_rebases_internal_links_and_leaves_target_caches_untouched()
             &input,
             &Uuid::new_v4().to_string(),
             &a.code_ref,
-            vec![],
             false,
             false,
         )
@@ -832,7 +831,6 @@ fn unbound_home_fork_missing_parent_bytes_are_not_repaired_from_the_live_parent(
             &input,
             &Uuid::new_v4().to_string(),
             &a.code_ref,
-            vec![],
             false,
             false,
         )
@@ -865,7 +863,6 @@ fn unbound_home_fork_missing_parent_bytes_are_not_repaired_from_the_live_parent(
             &input,
             &Uuid::new_v4().to_string(),
             &a.code_ref,
-            vec![],
             false,
             false,
         )

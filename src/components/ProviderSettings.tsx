@@ -1,5 +1,5 @@
 import { t, localizeError } from "../i18n";
-import { openExternalUrl, resolveExternalHttpUrl, copyTextToClipboard } from "../services/externalLink";
+import { resolveExternalHttpUrl, copyTextToClipboard } from "../services/externalLink";
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { motion, AnimatePresence, useIsPresent, useReducedMotion } from "motion/react";
@@ -23,10 +23,10 @@ import {
 import { CollapsibleCardBody } from "./CollapsibleCardBody";
 import { SettingsSelect } from "./ui/SettingsSelect";
 import { useDialogFocus } from "../hooks/useDialogFocus";
+import { useProviderLogin } from "../hooks/useProviderLogin";
 import {
   providerAuth,
   hasUnsupportedCredentialCharacters,
-  type LoginState,
   type ProviderCatalog,
   type ProviderInfo,
 } from "../services/providerAuth";
@@ -37,10 +37,6 @@ type LoginAnchor = "providers" | "credentials";
 // Only the supported-provider list remembers its expansion for this page.
 // Bound credentials always start collapsed when Settings is reopened.
 let providersExpanded = false;
-
-function safeAuthUrl(url?: string) {
-  return url ? resolveExternalHttpUrl(url) : null;
-}
 
 function AuthLink({ url, label, copied, onCopy }: { url?: string; label?: string; copied: boolean; onCopy: (text: string) => void }) {
   const safeUrl = url ? resolveExternalHttpUrl(url) : null;
@@ -96,14 +92,14 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
   const [catalog, setCatalog] = useState<ProviderCatalog | undefined>(() => providerAuth.getCachedCatalog() ?? undefined);
   const [activeProvider, setActiveProvider] = useState<ProviderInfo | null>(null);
   const [loginAnchor, setLoginAnchor] = useState<LoginAnchor>("providers");
-  const openedAuthUrls = useRef(new Set<string>());
-  const [selectedMethod, setSelectedMethod] = useState<"api_key" | "oauth">("api_key");
-  const [login, setLogin] = useState<LoginState>();
   const [answer, setAnswer] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [busy, setBusy] = useState(() => !providerAuth.getCachedCatalog());
+  const [catalogBusy, setCatalogBusy] = useState(() => !providerAuth.getCachedCatalog());
   const [error, setError] = useState("");
+  const auth = useProviderLogin(setError, settingsPresent);
+  const { login, selectedMethod, pending } = auth;
+  const busy = catalogBusy || auth.busy;
   const [actionSuccess, setActionSuccess] = useState("");
   const [confirmDeleteProvider, setConfirmDeleteProvider] = useState<ProviderInfo | null>(null);
   const successNotice = useRef<HTMLDivElement>(null);
@@ -113,11 +109,7 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
   const [showConfigured, setShowConfigured] = useState(false);
 
   const mounted = useRef(false);
-  const activeId = useRef<string | undefined>(undefined);
-  const authGeneration = useRef(0);
-  const loginRevision = useRef(0);
   const catalogGeneration = useRef(0);
-  const actionInFlight = useRef(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const successTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const credentialInputError = login?.prompt?.type === "secret" && hasUnsupportedCredentialCharacters(answer)
@@ -128,14 +120,14 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
     const next = providerAuth.getCachedCatalog();
     // poll/respond invalidate the cache before returning success. Keep the
     // current rows mounted while the refreshed catalog is on its way.
-    if (next || !activeId.current) setCatalog(next ?? undefined);
-  }), []);
+    if (next || !pending) setCatalog(next ?? undefined);
+  }), [pending]);
 
   async function load(refresh = false) {
     const generation = ++catalogGeneration.current;
     if (refresh || !catalog) {
       onBusyChange(true);
-      setBusy(true);
+      setCatalogBusy(true);
     }
     setError("");
     try {
@@ -147,7 +139,7 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
     } catch (err) {
       if (mounted.current && generation === catalogGeneration.current) setError(String(err));
     } finally {
-      if (mounted.current && generation === catalogGeneration.current && !actionInFlight.current) setBusy(false);
+      if (mounted.current && generation === catalogGeneration.current) setCatalogBusy(false);
     }
   }
 
@@ -156,11 +148,9 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
     void load();
     return () => {
       mounted.current = false;
-      authGeneration.current += 1;
       catalogGeneration.current += 1;
       if (copyTimer.current) clearTimeout(copyTimer.current);
       if (successTimer.current) clearTimeout(successTimer.current);
-      if (activeId.current) void providerAuth.cancel(activeId.current).catch(() => {});
     };
   }, []);
 
@@ -173,33 +163,18 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
     setShowProviders(expanded);
   }
 
-  useEffect(() => {
-    if (!settingsPresent || selectedMethod !== "oauth" || login?.status !== "pending") return;
-    for (const event of login.events) {
-      const url = safeAuthUrl(event.type === "auth_url" ? event.url : event.type === "device_code" ? event.verificationUri : undefined);
-      if (!url || openedAuthUrls.current.has(url)) continue;
-      openedAuthUrls.current.add(url);
-      // Try once per URL, never on every poll. The visible AuthLink remains
-      // available when browser popup policy blocks the automatic opening.
-      void openExternalUrl(url);
-    }
-  }, [login, selectedMethod, settingsPresent]);
-
   // User navigation dismisses the confirmation and disarms its timer without
   // cancelling a completed login or disturbing a pending one.
   function dismissSuccess() {
     if (login?.status !== "complete") return;
-    setLogin(undefined);
+    auth.reset();
     setActiveProvider(null);
   }
 
   useEffect(() => {
     if (!settingsPresent || login?.status !== "complete") return;
-    activeId.current = undefined;
     void load(true);
-    const generation = authGeneration.current;
     const timer = setTimeout(() => {
-      if (generation !== authGeneration.current) return;
       // Collapsing a long catalog must not strand someone looking at the
       // confirmation several settings sections below Provider.
       const notice = successNotice.current;
@@ -217,105 +192,22 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
     return () => clearTimeout(timer);
   }, [login?.id, login?.status, settingsPresent]);
 
-  useEffect(() => {
-    if (!settingsPresent || !login || login.status !== "pending") return;
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
-
-    const generation = authGeneration.current;
-    const poll = async () => {
-      if (actionInFlight.current) { timer = setTimeout(poll, 700); return; }
-      const revision = loginRevision.current;
-      try {
-        const next = await providerAuth.poll(login.id);
-        if (stopped || generation !== authGeneration.current) return;
-        if (revision !== loginRevision.current) { timer = setTimeout(poll, 700); return; }
-        setLogin(next);
-        if (next.status !== "pending") {
-          activeId.current = undefined;
-        } else {
-          timer = setTimeout(poll, 700);
-        }
-      } catch (err) {
-        if (stopped || generation !== authGeneration.current) return;
-        if (revision !== loginRevision.current) { timer = setTimeout(poll, 700); return; }
-        setError(String(err));
-        activeId.current = undefined;
-        setLogin(undefined);
-      }
-    };
-
-    timer = setTimeout(poll, 300);
-    return () => {
-      stopped = true;
-      clearTimeout(timer);
-    };
-  }, [login?.id, login?.status, settingsPresent]);
-
-  async function startLogin(p: ProviderInfo, method: "api_key" | "oauth", anchor = loginAnchor) {
-    if (actionInFlight.current) return;
-    const generation = ++authGeneration.current;
-    loginRevision.current += 1;
-    actionInFlight.current = true;
-    if (activeId.current) void providerAuth.cancel(activeId.current).catch(() => {});
-    activeId.current = undefined;
+  function startLogin(p: ProviderInfo, method: "api_key" | "oauth", anchor = loginAnchor) {
+    if (auth.busy) return;
     setAnswer("");
     setShowKey(false);
     setCopiedKey(null);
     onBusyChange(true);
-    setBusy(true);
-    setError("");
-    setLogin(undefined);
-    openedAuthUrls.current.clear();
     setActiveProvider(p);
     setLoginAnchor(anchor);
-    setSelectedMethod(method);
-
-    try {
-      const next = await providerAuth.login(p.id, method);
-      if (!mounted.current || generation !== authGeneration.current) {
-        await providerAuth.cancel(next.id);
-        return;
-      }
-      activeId.current = next.id;
-      setLogin(next);
-    } catch (err) {
-      if (mounted.current && generation === authGeneration.current) setError(String(err));
-    } finally {
-      if (generation === authGeneration.current) {
-        actionInFlight.current = false;
-        if (mounted.current) setBusy(false);
-      }
-    }
+    void auth.start(p.id, method);
   }
 
-  async function respond() {
-    if (!login?.prompt || !answer.trim() || actionInFlight.current) return;
-    // API keys travel in HTTP headers. Never send text that could only fail
-    // later inside the provider client, after Pi has stored the credential.
-    if (login.prompt.type === "secret" && hasUnsupportedCredentialCharacters(answer)) return;
-    const generation = authGeneration.current;
-    const revision = ++loginRevision.current;
-    actionInFlight.current = true;
-    const value = answer;
+  function respond() {
+    if (!login?.prompt || !answer.trim() || auth.busy || credentialInputError) return;
     setAnswer("");
     onBusyChange(true);
-    setBusy(true);
-    setError("");
-    try {
-      const next = await providerAuth.respond(login.id, login.prompt.id, value);
-      if (mounted.current && generation === authGeneration.current && revision === loginRevision.current) setLogin(next);
-    } catch (err) {
-      if (mounted.current && generation === authGeneration.current) {
-        setAnswer(value);
-        setError(String(err));
-      }
-    } finally {
-      if (generation === authGeneration.current) {
-        actionInFlight.current = false;
-        if (mounted.current) setBusy(false);
-      }
-    }
+    void auth.respond(answer, () => setAnswer(answer));
   }
 
   const deleteDialogRef = useDialogFocus<HTMLDivElement>({
@@ -326,7 +218,7 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
 
   async function logout(p: ProviderInfo) {
     onBusyChange(true);
-    setBusy(true);
+    setCatalogBusy(true);
     setError("");
     setActionSuccess("");
     try {
@@ -353,7 +245,7 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
       await load();
       if (!mounted.current) return;
       setActiveProvider(current => current?.id === p.id ? null : current);
-      if (activeProvider?.id === p.id) setLogin(undefined);
+      if (activeProvider?.id === p.id) auth.reset();
       setActionSuccess(
         p.authSource === "env"
           ? t("已在 Pi^n 中屏蔽 {0} ({1}) 的环境变量凭据。", p.name, p.id)
@@ -367,19 +259,12 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
     } catch (err) {
       if (mounted.current) setError(String(err));
     } finally {
-      if (mounted.current) setBusy(false);
+      if (mounted.current) setCatalogBusy(false);
     }
   }
 
   function handleCancelLogin() {
-    authGeneration.current += 1;
-    loginRevision.current += 1;
-    const id = activeId.current || login?.id;
-    if (id) void providerAuth.cancel(id).catch(() => {});
-    activeId.current = undefined;
-    actionInFlight.current = false;
-    setBusy(false);
-    setLogin(undefined);
+    auth.reset();
     setActiveProvider(null);
     setAnswer("");
     setShowKey(false);
@@ -397,8 +282,6 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
       if (mounted.current) setError(String(error));
     }
   }
-
-  const pending = login?.status === "pending";
 
   // Share the single catalog with the separate role settings section, including
   // immediate credential removal and successful API-key/OAuth authentication.

@@ -1005,7 +1005,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
             that also compete with the buttons' CSS hover transitions. */}
         <div className="prompt-box-actions-row">
           <ComposerTools key={key} repository={repository} runId={runId} compact={compact}
-            allowHook={!!(!node || conversationModel)} direct={!!runId && planMode === "serial"}
+            allowHook={destination !== null && !!(!node || conversationModel)} direct={!!runId && planMode === "serial"}
             disabled={inputLocked} verifying={isVerifyingModel}
             fileInputRef={fileInputRef} />
 
@@ -1024,7 +1024,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
               conversationModel={conversationModel}
               isMerger={isMerger}
               compact={compact}
-              disabled={inputLocked || isTogglingFast}
+              disabled={inputLocked || destination === null || isTogglingFast}
               onOpenScopedModels={commands.openScopedModels}
               onPendingVerificationChange={setIsVerifyingModel}
               onError={setCommandError}

@@ -306,6 +306,12 @@ test('verifyRuntimeBaseline deduplicates Git/dependency scans per backend contex
   const second = verifyRuntimeBaseline({ installationRoot: f.root, baseline: f.baseline });
   assert.deepEqual(second, { verified: true, cached: true });
 
+  // Even in the same backend, a changed extension deployment cannot
+  // inherit a prior SDK verification stamp.
+  f.write('engine/contracts/bundled-extensions.json', '{"schema":1}');
+  assert.throws(() => verifyRuntimeBaseline({ installationRoot: f.root, baseline: f.baseline }), /Cannot inspect Pi checkout/);
+  rmSync(join(f.root, 'engine/contracts/bundled-extensions.json'));
+
   // A new backend lifecycle context must re-run full verification (and therefore observe the missing Git binary).
   process.env.PI_N_BASELINE_CONTEXT = `test-ctx-2:${Date.now()}`;
   delete process.env.PI_N_VERIFIED_BASELINE;

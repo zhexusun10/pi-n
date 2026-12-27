@@ -1,4 +1,3 @@
-import type { SkillItem } from "../../types";
 import { getApiTransportSignal } from "../apiBase";
 import { metadata } from "./metadata";
 import { workspaceKey } from "../workspaceConversations";
@@ -25,9 +24,9 @@ function listing<T>(read: (repository?: string) => Promise<T[]>) {
 }
 
 const files = listing(async repository =>
-  (await metadata<{ files: string[] }>("list_files", repository ? { repository } : {}))?.files ?? []);
+  (await metadata("list_files", repository ? { repository } : {}))?.files ?? []);
 const skills = listing(async repository =>
-  (await metadata<{ skills: SkillItem[] }>("list_skills", repository ? { repository } : {}))?.skills ?? []);
+  (await metadata("list_skills", repository ? { repository } : {}))?.skills ?? []);
 
 export const workspaceCatalog = { listFiles: files.list, listSkills: skills.list };
 

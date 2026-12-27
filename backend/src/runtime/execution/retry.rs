@@ -28,7 +28,7 @@ impl Runtime {
             evidence.unstarted_bound_input = retry_turn
                 && node.feedback_continuation.is_none()
                 && node.edit_execution_id.is_none()
-                && self.bound_input_pending(previous)?;
+                && self.bound_input_pending(previous, edit.is_some())?;
             // A missing or replaced marker cannot turn an undelivered
             // replacement into a Continue against an unrelated session.
             evidence.edit_retry = edit.filter(|_| !self.execution_has_session_activity(previous));
@@ -118,34 +118,6 @@ impl Runtime {
         evidence.failed_before_session = restart && failed_opening;
         evidence.initial_recovery = interrupted_opening || restart;
         Ok(evidence)
-    }
-
-    fn bound_input_pending(&self, previous: &Execution) -> Result<bool, String> {
-        // Recheck after settlement, including terminal events from before
-        // input_pending existed. Don't turn damaged evidence into Continue.
-        let interrupted = self.state.events.iter().rev().any(|event| matches!(&event.kind,
-            EventKind::Failed { execution_id: Some(id), error, .. }
-                if id == &previous.id && (error.input_pending || error.kind().interrupted())));
-        if interrupted && self.prepared_input_unread(previous)? {
-            return Ok(true);
-        }
-        let resumed = self.state.events.iter().rev().any(|e| matches!(&e.kind,
-            EventKind::Started { execution, fresh_restart: false, .. } if execution.id == previous.id));
-        let bound = self.state.events.iter().rev().any(|e| matches!(&e.kind,
-            EventKind::NodeInputBound { execution_id, .. } if execution_id == &previous.id));
-        if !resumed || !bound {
-            return Ok(false);
-        }
-        if previous.pid.is_none() && self.state.execution_is_preparation_only(previous) {
-            return Ok(true);
-        }
-        // Older edits have a durable cut even without a byte boundary.
-        Ok(self.state.events.iter().rev().any(|e| matches!(&e.kind,
-            EventKind::ConversationEdited { target, .. } if target == &previous.node))
-            && !self.execution_has_session_activity(previous)
-            && self.node_session_directory(previous).is_ok_and(|directory| {
-                crate::session_branch::edit_awaits_input(&directory, &previous.session_id)
-            }))
     }
 
     /// Only an uninterrupted chain of failed launches can retry a cut.

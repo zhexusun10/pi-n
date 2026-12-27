@@ -1,5 +1,4 @@
-//! Shared by backend startup and desktop migration. Both must lock exactly
-//! the same byte of the same file, including during format migrations.
+//! Exclusive ownership for the configured data directory and any selected format directory.
 use std::{fs, path::Path, sync::Arc};
 
 pub use acquire_runtime as acquire;
@@ -41,20 +40,7 @@ pub fn acquire_runtime(root: &Path) -> Result<RuntimeLock, String> {
         root,
         &lock_path,
         "Local\\PiNRuntime",
-        "Another Pi^n instance owns this runtime. Close it before migrating or opening this data directory.",
-    )
-}
-
-/// Acquire an exclusive migration guard lock under the desktop `app_data_dir()`
-/// so concurrent first launches cannot race while publishing `data`.
-pub fn acquire_migration_guard(parent: &Path) -> Result<RuntimeLock, String> {
-    let lock_path = parent.join(".pi-n-migration.lock");
-    reject_symlink_lock_file(&lock_path)?;
-    acquire_lock_file(
-        parent,
-        &lock_path,
-        "Local\\PiNDesktopMigration",
-        "Another Pi^n desktop launch is currently initializing this app-data directory.",
+        "Another Pi^n instance owns this runtime. Close it before opening this data directory.",
     )
 }
 
@@ -245,19 +231,16 @@ mod tests {
     }
 
     #[test]
-    fn runtime_lock_retains_parent_across_formats_and_keeps_migration_guard_separate() {
+    fn runtime_lock_retains_parent_across_formats() {
         let parent = tempfile::tempdir().unwrap();
         let child = tempfile::tempdir().unwrap();
         let lease = acquire(child.path())
             .unwrap()
             .retain_parent(Arc::new(acquire(parent.path()).unwrap()));
-        let guard = acquire_migration_guard(parent.path()).unwrap();
-        assert!(acquire_migration_guard(parent.path()).is_err());
         assert!(acquire_runtime(parent.path()).is_err());
         drop(lease);
         assert!(acquire_runtime(parent.path()).is_ok());
         assert!(acquire_runtime(child.path()).is_ok());
-        drop(guard);
     }
 
     #[cfg(unix)]

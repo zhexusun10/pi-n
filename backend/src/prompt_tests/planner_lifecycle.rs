@@ -12,10 +12,8 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
 "#).unwrap();
     let config = Config {
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         environment: None,
         repository: repo.to_string_lossy().into(),
         engine: "pi".into(),
@@ -111,10 +109,8 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     let mut runtime = Runtime::open(&root).unwrap();
     let config = Config {
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         environment: None,
         repository: repo.to_string_lossy().into(),
         engine: "pi".into(),
@@ -215,10 +211,8 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
         engine: "pi".into(),
         pi_command: "/bin/sh".into(),
         pi_args: vec![],
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         model: "mock/model".into(),
         thinking_level: "medium".into(),
         max_parallel: 2,
@@ -236,6 +230,8 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
     };
     let initial = save_graph(Some("Opening".into()), graph.clone(), config.clone(), None, &service).unwrap();
     assert_eq!(initial.plan_type.as_deref(), Some("graph"));
+    assert_eq!(initial.graph.nodes[0].isolated_workspace, Some(false));
+    let graph = initial.graph.clone();
     let run_id = initial.run_id.clone();
     let reject = |snapshot: &Snapshot| {
         let seen = snapshot.event_cursor();
@@ -347,14 +343,12 @@ esac
         model: "mock/model".into(),
         role_models: Default::default(),
         thinking_level: "off".into(),
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         max_parallel: 1,
         feedback_enabled: false,
         max_feedback: 0,
         auto_approve: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
     };
     let snapshot = fixture_graph("test".into(), config).run(&service).unwrap();
     assert_eq!(snapshot.phase, "awaiting_approval");
@@ -405,8 +399,6 @@ fn planner_failure_persists_history_without_compiling_or_approving_a_run() {
         "Build two modules".into(),
         Config {
             feedback_enabled: false,
-            isolate_parallel_nodes: true,
-            strict_workspace_isolation: false,
             environment: None,
             repository: repo.to_string_lossy().into(),
             engine: "pi".into(),
@@ -417,7 +409,7 @@ fn planner_failure_persists_history_without_compiling_or_approving_a_run() {
             max_parallel: 4,
             max_feedback: 3,
             post_task_review: false,
-            planner_write_tools: true,
+            isolated_workspaces_enabled: false,
             auto_approve: false,
             role_models: Default::default(),
         },
@@ -447,7 +439,7 @@ fn planner_failure_persists_history_without_compiling_or_approving_a_run() {
         .unwrap()
         .contains("provider unavailable"));
     let summary_content = fs::read_to_string(directory.join("summary.json")).unwrap();
-    let failure_summary: PlanningSummary = serde_json::from_str(&summary_content).unwrap();
+    let failure_summary = read_planning_summary(summary_content.as_bytes()).unwrap();
     assert_eq!(failure_summary.status.as_deref(), Some("failed"));
     assert!(failure_summary.roles.contains_key("planner"));
 }
@@ -469,8 +461,6 @@ fn failed_planner_revision_keeps_graph_and_refreshes_source_for_later_nodes() {
         fs::write(&script, "cat >/dev/null\nprintf 'failed revision source' > tracked.txt\nprintf 'new file' > new.txt\nexit 1\n").unwrap();
         let config = Config {
             feedback_enabled: false,
-            isolate_parallel_nodes: true,
-            strict_workspace_isolation: false,
             environment: None,
             repository: repository.to_string_lossy().into(),
             engine: "pi".into(),
@@ -483,7 +473,7 @@ fn failed_planner_revision_keeps_graph_and_refreshes_source_for_later_nodes() {
             max_feedback: 0,
             auto_approve: false,
             post_task_review: false,
-            planner_write_tools: true,
+            isolated_workspaces_enabled: false,
         };
         let graph = Graph {
             nodes: vec![Node {
@@ -524,11 +514,7 @@ fn failed_planner_revision_keeps_graph_and_refreshes_source_for_later_nodes() {
         assert!(!snapshotted);
         runtime.state = runtime.store.load(&run_id).unwrap();
         runtime.pause(false).unwrap();
-        let mut job = runtime.jobs().unwrap().remove(0);
-        if job.materialize_source {
-            let exclusions = runtime.exclusions().unwrap();
-            runtime.attach_job_source(&mut job, &exclusions).unwrap();
-        }
+        let job = runtime.jobs().unwrap().remove(0);
         assert_ne!(job.execution.before, approval);
         let node = std::path::Path::new(&job.execution.worktree);
         crate::workspace::prepare_with_merger_expected_for_run(

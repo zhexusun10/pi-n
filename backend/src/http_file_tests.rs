@@ -33,7 +33,7 @@ fn json_request_limits_apply_to_streaming_and_regular_api_requests() {
             socket
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
-            write!(socket, "POST /api/{command} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            write!(socket, "POST /api/{command} HTTP/1.1\r\nHost: {address}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", crate::api_contract::browser_api_media_type(), body.len()).unwrap();
             let mut response = String::new();
             socket.read_to_string(&mut response).unwrap();
             assert_eq!(

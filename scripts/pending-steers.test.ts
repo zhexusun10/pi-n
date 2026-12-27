@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { executionWithdrawals, inlineSteerRows, projectLiveSteerWithdrawals, projectWithdrawnSteers, isPendingSteer, liveSteerConsumed, steerFallbackPosition, type InlineUserTurnWindow, type LiveSteerMarker } from "../src/lib/pendingSteers.ts";
-import { nextSteerPosition, numberSteers } from "../src/lib/steerPositions.ts";
-import { matchRequestedUserTurn, stripPiImageDimensionHints } from "../src/services/plannerText.ts";
+import { stripPiImageDimensionHints } from "../src/services/plannerText.ts";
 import { parseTranscriptChunkLines } from "../src/services/transcriptParser.ts";
 import { ComposerDrafts, RunComposerDrafts, WithdrawalUnconfirmed } from "../src/services/composerDrafts.ts";
 import { resetApiBaseForTest } from "../src/services/apiBase.ts";
@@ -10,27 +9,38 @@ import { jsonRequest, requestPolicy } from "../src/services/apiClient.ts";
 import { conversationApi } from "../src/services/backend/conversation.ts";
 import { RequestTimeoutError } from "../src/services/requestTimeout.ts";
 import { ambientHookSummary } from "../src/services/ambientHookMessage.ts";
-import { inlineSteerKey, newExecutionSteer, nodeInstructionText } from "../src/lib/steerDelivery.ts";
+import { inlineSteerKey, newExecutionSteer } from "../src/lib/steerDelivery.ts";
 import { indexExecutionEvents, plannerSteerReceipt } from "../src/services/executionIndex.ts";
+import { runFixture } from "./fixtures/run-snapshot.ts";
+import { advanceCursor, wireExecution, wireSnapshot } from "./fixtures/wire-snapshot.ts";
 import { applySnapshotDelta, shareProjection, validateSnapshot } from "../src/services/snapshotDelta.ts";
 import { emptySnapshot, type ChatMessage, type GraphEvent, type TranscriptItem } from "../src/types.ts";
 
 const steer = (id: string, text: string, executionId: string, extra: Partial<ChatMessage> = {}): ChatMessage => ({
   id, parentId: null, role: "user", text, node: "task", executionId, delivery: "steered", ...extra,
 });
-const window = (texts: string[], complete = true): Record<string, InlineUserTurnWindow> => ({ "exec-1": { texts, complete } });
+
+test("a node admission needs an identity and withdrawal references alone have no authority", () => {
+  const sent = { type: "steered", sequence: 1, timestamp: 1, execution_id: "a" };
+  assert.throws(() => validateSnapshot({ ...wireSnapshot("run", 1), events: [sent] }), /missing delivery identity/);
+  assert.throws(() => indexExecutionEvents([sent]), /missing delivery identity/);
+  assert.throws(() => indexExecutionEvents([{ ...sent, type: "node_steer_status", status: "withdrawn" }]), /missing delivery identity/);
+  const events = [{ ...sent, request_id: "first" },
+    { type: "steers_withdrawn", sequence: 2, timestamp: 2, execution_id: "a", message_sequences: [1] }];
+  assert.equal(indexExecutionEvents(events).withdrawals, undefined);
+});
 
 test("an empty server decision beats withdrawal inference and a new decision invalidates only its own index", () => {
-  const base = validateSnapshot({ ...emptySnapshot, deliveryFacts: { withdrawnSequences: [], queueOwners: [] }, events: [
+  const base = validateSnapshot({ ...wireSnapshot("run", 3), deliveryFacts: { withdrawnSequences: [], queueOwners: [] }, events: [
     { sequence: 1, timestamp: 0, type: "steered", execution_id: "a", request_id: "same" },
     { sequence: 2, timestamp: 0, type: "steered", execution_id: "b", request_id: "same" },
-    { sequence: 3, timestamp: 0, type: "steers_withdrawn", execution_id: "a", message_sequences: [1] },
+    { sequence: 3, timestamp: 0, type: "node_steer_status", execution_id: "a", request_id: "same", status: "withdrawn" },
   ] });
   const current = indexExecutionEvents(base);
   assert.equal(current.withdrawals, undefined);
   assert.equal(current.queueOwners.size, 0);
   const next = applySnapshotDelta(base, "a", "b", { baseVersion: "a", version: "b", afterSequence: 3,
-    set: { deliveryFacts: { withdrawnSequences: [2], queueOwners: ["a"] } }, events: [], removed: [] });
+    set: { ...advanceCursor("run", 4), deliveryFacts: { withdrawnSequences: [2], queueOwners: ["a"] } }, events: [], removed: [] });
   assert.equal(next.events, base.events);
   const index = indexExecutionEvents(next);
   assert.deepEqual([...index.queueOwners], ["a"]);
@@ -46,18 +56,18 @@ test("verified deliveries, claims and withdrawal projections share one event pas
     request_id: String(sequence), execution_id: "worker", instruction: "same" });
   const submitted = Array.from({ length: 256 }, (_, i) => send(i + 3));
   const events = new Proxy<GraphEvent[]>([
-    { type: "planner_steer_submitted", sequence: 1, timestamp: 1, planning_id: "p", request_id: "4" },
+    { type: "planner_steer_submitted", receipt_in_metadata: true, sequence: 1, timestamp: 1, planning_id: "p", request_id: "4" },
     { type: "planner_steer_status", sequence: 2, timestamp: 1, planning_id: "p", request_id: "4", status: "queued" },
     ...submitted,
     { ...send(259), type: "node_steer_status", request_id: "4", status: "consumed" },
-    { ...send(260), type: "steers_withdrawn", message_sequences: [1, 2, 3, 3, 259, 260, 261] },
+    { ...send(260), type: "node_steer_status", request_id: "3", status: "withdrawn" },
   ], { get(target, key, receiver) {
     if (typeof key === "string" && /^\d+$/.test(key)) visits++;
     return Reflect.get(target, key, receiver);
   } });
   const owner = { runId: "run", planningId: "p" };
-  const source = validateSnapshot({ ...emptySnapshot, ...owner, events,
-    executions: [{ id: "worker", node: "task", status: "running", outputBytes: 0 }] });
+  const source = validateSnapshot({ ...emptySnapshot, ...owner, ...runFixture(owner.runId, 260, { activity: ["executionRunning"] }), events,
+    executions: [{ ...wireExecution("worker", "task"), status: "running", outputBytes: 0, completedAt: null }] });
   const cards = submitted.map(row => steer("event-3", "rewritten", "worker", { steerRequestId: row.request_id }));
   const read = (snapshot: typeof source) => {
     const index = indexExecutionEvents(snapshot.events);
@@ -92,7 +102,7 @@ test("verified deliveries, claims and withdrawal projections share one event pas
   assert.equal(visits, 0, "byte updates and repeated lookups must not rescan history");
 
   let appendedVisits = 0;
-  const next = applySnapshotDelta(source, "a", "b", { ...base, events: [
+  const next = applySnapshotDelta(source, "a", "b", { ...base, set: advanceCursor(owner.runId, 261), events: [
     { ...send(261), get type() { appendedVisits++; return "node_steer_status"; }, request_id: "5", status: "queued" },
   ] });
   appendedVisits = 0;
@@ -106,19 +116,19 @@ test("verified deliveries, claims and withdrawal projections share one event pas
 test("node groups, bound claims and visible lookups agree on raw and already projected events", () => {
   const events: GraphEvent[] = [
     { type: "node_messaged", sequence: 1, timestamp: 1, node: "task", request_id: "passive" },
-    { type: "conversation_edited", sequence: 2, timestamp: 1, target: "task", nodes: ["task", "child", "child"] },
+    { type: "conversation_edited", retained_steer_sequences: [], sequence: 2, timestamp: 1, target: "task", nodes: ["task", "child", "child"] },
     { type: "started", sequence: 3, timestamp: 1, execution: { node: "task", id: "a" }, message_sequences: [1, 2] },
     { type: "merger_started", sequence: 4, timestamp: 1, execution: { node: "task", id: "b" } },
     { type: "steered", sequence: 5, timestamp: 1, node: "task", execution_id: "a", request_id: "same" },
     { type: "steered", sequence: 6, timestamp: 1, node: "task", execution_id: "b", request_id: "same" },
     { type: "node_steer_status", sequence: 7, timestamp: 1, execution_id: "a", request_id: "same", status: "queued" },
     { type: "node_steer_status", sequence: 8, timestamp: 1, execution_id: "b", request_id: "same", status: "accepted" },
-    { type: "steers_withdrawn", sequence: 9, timestamp: 1, execution_id: "a", message_sequences: [1, 2, 5, 6, 7, 10] },
+    { type: "node_steer_status", sequence: 9, timestamp: 1, execution_id: "a", request_id: "same", status: "withdrawn" },
     { type: "steered", sequence: 10, timestamp: 1, node: "task", execution_id: "a", request_id: "future" },
     { type: "graph_revised", sequence: 11, timestamp: 1, invalidated: ["child"] },
     { type: "execution_stop_requested", sequence: 12, timestamp: 1, execution_ids: ["a", "b"] },
   ];
-  const source = validateSnapshot({ ...emptySnapshot, events });
+  const source = validateSnapshot({ ...wireSnapshot("run", 12), events });
   const a = steer("event-6", "same", "a", { steerRequestId: "same" });
   const b = { ...a, executionId: "b" };
   const index = indexExecutionEvents(events);
@@ -152,9 +162,9 @@ test("node groups, bound claims and visible lookups agree on raw and already pro
 });
 
 test("a structurally shared full response owns its own verified Planner attempt and receipt", () => {
-  const response = (planning_id: string) => validateSnapshot({ ...emptySnapshot, runId: "r", events: [
+  const response = (planning_id: string) => validateSnapshot({ ...wireSnapshot("r", 3), events: [
     { type: "created", sequence: 1, timestamp: 1 },
-    { type: "planner_steer_submitted", sequence: 2, timestamp: 1, request_id: "same", planning_id },
+    { type: "planner_steer_submitted", receipt_in_metadata: true, sequence: 2, timestamp: 1, request_id: "same", planning_id },
     { type: "planner_steer_status", sequence: 3, timestamp: 1, request_id: "same", planning_id: "old", status: "queued" },
   ] });
   const old = response("old");
@@ -172,7 +182,7 @@ test("a structurally shared full response owns its own verified Planner attempt 
 test("mutable and shallow-frozen fixtures never inherit a same-length delivery index", () => {
   const events = [
     { type: "steered", sequence: 1, timestamp: 1, execution_id: "a", request_id: "same" },
-    { type: "steers_withdrawn", sequence: 2, timestamp: 1, execution_id: "b", message_sequences: [1] },
+    { type: "node_steer_status", sequence: 2, timestamp: 1, execution_id: "b", request_id: "same", status: "withdrawn" },
   ];
   assert.equal(indexExecutionEvents(events).visibleEvents, events);
   events[1] = { ...events[1], execution_id: "a" };
@@ -183,10 +193,11 @@ test("mutable and shallow-frozen fixtures never inherit a same-length delivery i
   assert.deepEqual([...indexExecutionEvents(events).queueOwners], ["a"]);
 
   const message = steer("card", "same", "a", { steerRequestId: "same" });
-  const turns = [{ text: "same", requestId: "wrong" }];
-  const windows = { a: { texts: [], complete: true, turns } };
+  const visibleRequests = new Set(["wrong"]);
+  const windows = { a: { start: 0, visibleRequests } };
   assert.equal(isPendingSteer(message, windows), true);
-  turns[0].requestId = "same";
+  visibleRequests.delete("wrong");
+  visibleRequests.add("same");
   assert.equal(isPendingSteer(message, windows), false);
 });
 
@@ -216,7 +227,7 @@ test("a delimiter in a request cannot forge another execution's receipt or withd
     { ...a, type: "steered", sequence: 1, timestamp: 1 },
     { ...b, type: "steered", sequence: 2, timestamp: 1 },
     { ...b, type: "node_steer_status", sequence: 3, timestamp: 1, status: "queued" },
-    { type: "steers_withdrawn", execution_id: a.execution_id, sequence: 4, timestamp: 1, message_sequences: [1, 2] },
+    { ...a, type: "node_steer_status", sequence: 4, timestamp: 1, status: "withdrawn" },
   ];
   const message = steer("visible", "same", b.execution_id, { steerRequestId: b.request_id });
   assert.equal(indexExecutionEvents(events).receiptFor(message)?.status, "queued");
@@ -232,11 +243,10 @@ test("stop confirmation scopes only executions with potential queue input, not o
   const events = statuses.flatMap((status, i) => [submission(status, 2 * i + 1),
     { ...submission(status, 2 * i + 2), type: "node_steer_status", status }]);
   assert.deepEqual([...indexExecutionEvents([...events, submission("in-flight", 15),
-    { ...submission("legacy", 16), request_id: undefined },
     { ...submission("passive", 17), type: "node_messaged" },
     { ...submission("planner", 18), type: "planner_steer_submitted" },
     submission("recalled", 19),
-    { type: "steers_withdrawn", sequence: 20, timestamp: 20, execution_id: "recalled", message_sequences: [19] },
+    { type: "node_steer_status", sequence: 20, timestamp: 20, execution_id: "recalled", request_id: "same", status: "withdrawn" },
   ]).queueOwners], ["queued", "unknown", "in-flight"]);
 });
 
@@ -247,37 +257,25 @@ test("withdrawal can only claim an earlier steer from its own execution", () => 
   const events = [
     sent(1, "first"), sent(2, "second"),
     { type: "node_messaged", sequence: 3, timestamp: 3, node: "task", instruction: "ordinary" },
-    { type: "steers_withdrawn", sequence: 4, timestamp: 4, execution_id: "first", message_sequences: [1, 2, 3, 5] },
+    { type: "node_steer_status", sequence: 4, timestamp: 4, execution_id: "first", request_id: "1", status: "withdrawn" },
     sent(5, "first"),
-    { type: "steers_withdrawn", sequence: 6, timestamp: 6, message_sequences: [2, 5] },
+    { type: "node_steer_status", sequence: 6, timestamp: 6, execution_id: "second", request_id: "5", status: "withdrawn" },
   ];
   const cards = [steer("a", "same", "first", { steerRequestId: "1" }),
     steer("b", "same", "second", { steerRequestId: "2" }), steer("c", "same", "first", { steerRequestId: "5" })];
   const live = cards.map(row => ({ key: inlineSteerKey(row)!, executionId: row.executionId!, text: row.text,
-    afterOffset: 0, requestId: row.steerRequestId, occurrence: 1 }));
+    requestId: row.steerRequestId! }));
   const projected = projectWithdrawnSteers({ ...emptySnapshot, events }, cards);
   assert.deepEqual(projected.state.events.map(event => event.sequence), [2, 3, 4, 5, 6]);
   assert.deepEqual(projected.messages.map(message => message.id), ["b", "c"]);
-  assert.deepEqual(projectLiveSteerWithdrawals(live, events, new Set()), live.slice(1));
+  assert.deepEqual(projectLiveSteerWithdrawals(live, events), live.slice(1));
 });
 
-test("only anonymous history has ordinals; tagged requests never consume a legacy slot", () => {
-  const image = { type: "image" as const, mimeType: "image/png", data: "abc" };
-  const legacy = steer("event-1", "same", "exec-1");
-  const tagged = { ...legacy, id: "msg-id", steerRequestId: "id" };
-  const messages = numberSteers([legacy, tagged, { ...legacy, images: [image] }, legacy]);
-  assert.deepEqual(messages.map(row => [row.inlineSteerOrdinal, row.steerOrdinal]),
-    [[0, 0], [undefined, undefined], [1, undefined], [2, 1]]);
-  assert.equal(messages[1], tagged);
-  assert.deepEqual(nextSteerPosition([], messages, "exec-1", tagged), {});
-  assert.deepEqual(nextSteerPosition([], messages, "exec-1", legacy), { inlineSteerOrdinal: 3, steerOrdinal: 2 });
-});
-
-test("rewrites and multiple withdrawals never renumber a tagged request or displace a legacy marker", () => {
+test("rewrites and multiple withdrawals never displace a later request", () => {
   const sent = (sequence: number) => ({ type: "steered", sequence, timestamp: sequence, execution_id: "exec-1",
     request_id: String(sequence), instruction: "original" });
-  const recall = (sequence: number, message: number) => ({ type: "steers_withdrawn", sequence, timestamp: sequence,
-    execution_id: "exec-1", message_sequences: [message] });
+  const recall = (sequence: number, message: number) => ({ type: "node_steer_status", sequence, timestamp: sequence,
+    execution_id: "exec-1", request_id: String(message), status: "withdrawn" });
   const events = [sent(1), sent(2), recall(3, 1), sent(4), recall(5, 2), sent(6)];
   const local = steer("later", "rewritten", "exec-1", { steerRequestId: "6" });
   const source = { ...emptySnapshot, events };
@@ -285,13 +283,13 @@ test("rewrites and multiple withdrawals never renumber a tagged request or displ
   assert.equal(projected.messages[0], local);
   assert.deepEqual(projected.state.events.map(event => event.sequence), [3, 4, 5, 6]);
   assert.equal(source.events.length, 6, "projection never rewrites durable history");
-  const live = { key: "exec-1\u0000original\u00000", executionId: "exec-1", text: "original", afterOffset: 100, occurrence: 1 };
-  assert.deepEqual(projectLiveSteerWithdrawals([live], events, new Set([1])), [live]);
+  const live = { key: inlineSteerKey(local)!, requestId: "6", executionId: "exec-1", text: "original" };
+  assert.deepEqual(projectLiveSteerWithdrawals([live], events), [live]);
 });
 
 test("Merger edits and version resends have fresh, withdrawable delivery identities", () => {
   const original: ChatMessage = { id: "event-1", role: "user", text: "old", node: "merge:join", executionId: "exec-1",
-    delivery: "steered", steerRequestId: "old-request", steerOrdinal: 7, inlineSteerOrdinal: 8,
+    delivery: "steered", steerRequestId: "old-request",
     plannerSteerId: "stale", plannerSteerStatus: "queued", userTurnOffset: 7, piMessageTimestamp: 123,
     versions: [{ id: "version-1", text: "old", timestamp: 1 }], currentVersionIndex: 0 };
   const copy = newExecutionSteer({ ...original, text: "edited" }, "exec-1", "new-request");
@@ -302,56 +300,45 @@ test("Merger edits and version resends have fresh, withdrawable delivery identit
   assert.equal(copy.userTurnOffset, undefined);
   assert.equal(copy.piMessageTimestamp, undefined);
   assert.equal(copy.delivery, "steered");
-  assert.equal(copy.steerOrdinal, undefined);
-  assert.equal(copy.inlineSteerOrdinal, undefined);
   assert.equal(copy.versions, original.versions);
   const source = { ...emptySnapshot, events: [
     { type: "steered", sequence: 1, timestamp: 1, execution_id: "exec-1", instruction: "old", request_id: "old-request" },
     { type: "steered", sequence: 2, timestamp: 2, execution_id: "exec-1", instruction: "edited", request_id: "new-request" },
-    { type: "steers_withdrawn", sequence: 3, timestamp: 3, execution_id: "exec-1", message_sequences: [1] },
+    { type: "node_steer_status", sequence: 3, timestamp: 3, execution_id: "exec-1", request_id: "old-request", status: "withdrawn" },
   ] };
   assert.equal(projectWithdrawnSteers(source, [copy]).messages.length, 1, "the old event-shaped UI ID cannot override the new request ID");
-  source.events.push({ type: "steers_withdrawn", sequence: 4, timestamp: 4, execution_id: "exec-1", message_sequences: [2] });
+  source.events.push({ type: "node_steer_status", sequence: 4, timestamp: 4, execution_id: "exec-1", request_id: "new-request", status: "withdrawn" });
   assert.deepEqual(projectWithdrawnSteers(source, [copy]).messages, []);
   assert.notEqual(newExecutionSteer(original, "exec-1").steerRequestId, newExecutionSteer(original, "exec-1").steerRequestId);
   assert.equal(original.steerRequestId, "old-request", "history must not be mutated");
 });
 
-test("a withdrawal does not renumber tagged requests with stale saved positions", () => {
-  const events = [1, 2, 3].map(sequence => ({ type: "steered", sequence, timestamp: sequence,
-    execution_id: "exec-1", instruction: "again", request_id: `request-${sequence}` }));
-  const source = { ...emptySnapshot, events: [...events,
-    { type: "steers_withdrawn", sequence: 4, timestamp: 4, execution_id: "exec-1", message_sequences: [2] }] };
-  const raw = steer("latest", "again", "exec-1", { steerRequestId: "request-3", steerOrdinal: 2, inlineSteerOrdinal: 2 });
-  const projected = projectWithdrawnSteers(source, [raw]).messages[0];
-  assert.equal(projected, raw, "a saved legacy ordinal is irrelevant to a modern request");
-});
-
-test("withdrawal uses IDs even when a local copy has rewritten text or a stale ordinal", () => {
+test("withdrawal uses IDs even when a local copy has rewritten text", () => {
   const events = [1, 2].map(sequence => ({ type: "steered", sequence, timestamp: sequence,
     execution_id: "exec-1", instruction: "same", request_id: `request-${sequence}` }));
   const source = { ...emptySnapshot, events: [...events,
-    { type: "steers_withdrawn", sequence: 3, timestamp: 3, execution_id: "exec-1", message_sequences: [2] }] };
-  const messages = [steer("read", "same", "exec-1", { steerRequestId: "request-1", inlineSteerOrdinal: 1 }),
-    steer("queued", "rewritten local text", "exec-1", { steerRequestId: "request-2", inlineSteerOrdinal: 0 }),
-    steer("unconfirmed", "same", "exec-1", { inlineSteerOrdinal: 1 })];
+    { type: "node_steer_status", sequence: 3, timestamp: 3, execution_id: "exec-1", request_id: "request-2", status: "withdrawn" }] };
+  const messages = [steer("read", "same", "exec-1", { steerRequestId: "request-1" }),
+    steer("queued", "rewritten local text", "exec-1", { steerRequestId: "request-2" }),
+    steer("unconfirmed", "same", "exec-1")];
   assert.deepEqual(projectWithdrawnSteers(source, messages).messages.map(message => message.id), ["read", "unconfirmed"]);
-  const markers = messages.slice(0, 2).map(message => ({ key: inlineSteerKey(message)!, requestId: message.steerRequestId,
-    executionId: "exec-1", text: message.text, afterOffset: 100, occurrence: 1 }));
-  assert.deepEqual(projectLiveSteerWithdrawals(markers, source.events, new Set()), [markers[0]]);
+  const markers = messages.slice(0, 2).map(message => ({ key: inlineSteerKey(message)!, requestId: message.steerRequestId!,
+    executionId: "exec-1", text: message.text }));
+  assert.deepEqual(projectLiveSteerWithdrawals(markers, source.events), [markers[0]]);
 });
 
 test("withdrawal preserves consumed attachment cursors and unrelated node handoffs", () => {
-  const make = (executionId: string, ordinal: number): LiveSteerMarker => ({ executionId, text: "same", key: `${executionId}\u0000same\u0000${ordinal}`, afterOffset: 100, occurrence: ordinal + 1 });
+  const make = (executionId: string, id: number): LiveSteerMarker => ({
+    executionId, text: "same", key: JSON.stringify([executionId, String(id)]), requestId: String(id),
+  });
   const consumed = { ...make("node-a", 0), images: [{ type: "image" as const, data: "image", mimeType: "image/png" }] };
   const unrelated = make("node-b", 0);
-  const events = [1, 2, 3].map(sequence => ({ sequence, timestamp: sequence, type: "steered", execution_id: "node-a", instruction: "same" }));
+  const events = [1, 2, 3].map(sequence => ({ sequence, timestamp: sequence, type: "steered", request_id: String(sequence - 1), execution_id: "node-a", instruction: "same" }));
   const projected = projectLiveSteerWithdrawals([consumed, make("node-a", 1), make("node-a", 2), unrelated], [...events,
-    { sequence: 4, timestamp: 4, type: "steers_withdrawn", execution_id: "node-a", message_sequences: [2] }], new Set());
+    { sequence: 4, timestamp: 4, type: "node_steer_status", execution_id: "node-a", request_id: "1", status: "withdrawn" }]);
   assert.equal(projected[0], consumed, "its image handoff must not disappear or rebuild a duplicate outer card");
   assert.equal(projected[2], unrelated);
-  assert.equal(projected[1].key, "node-a\u0000same\u00001");
-  assert.equal(projected[1].occurrence, 2);
+  assert.equal(projected[1].requestId, "2");
 });
 
 test("Ambient Hook titles distinguish literal text from a truncated authoring request", () => {
@@ -492,8 +479,8 @@ test("a lost live withdrawal restores the exact message once without another Pi 
   resetApiBaseForTest();
   context.after(resetApiBaseForTest);
   assert.deepEqual(requestPolicy("composer_command", { operation: "recover_withdrawal" }),
-    { read: false, bounded: false, mutatesSnapshot: true });
-  const snapshot = { ...emptySnapshot, runId: "run" };
+    { identity: "businessRequestId", bounded: false, mutatesSnapshot: true });
+  const snapshot = wireSnapshot("run");
   const image = { type: "image", mimeType: "image/png", data: "AA==" };
   const requests: Record<string, unknown>[] = [];
   let attempts = 0;
@@ -506,7 +493,7 @@ test("a lost live withdrawal restores the exact message once without another Pi 
     if (body.operation === "withdraw" || ++attempts === 1) throw new TypeError("lost response");
     return Response.json({ result: { snapshot, messages: [{ text: "A", images: [image] }], executionId: "exec" } });
   });
-  await jsonRequest("snapshot");
+  await jsonRequest("snapshot", {});
   const drafts = new ComposerDrafts();
   const selection = { id: crypto.randomUUID(), action: "withdraw" as const };
   const work = async (requestId: string) =>
@@ -525,7 +512,7 @@ test("a withdrawal timeout probes its receipt and ignores late delivery of the o
   context.mock.timers.enable({ apis: ["setTimeout"] });
   const first = Promise.withResolvers<Response>();
   const calls: Record<string, unknown>[] = [];
-  const reply = () => Response.json({ result: { snapshot: { ...emptySnapshot, runId: "run" },
+  const reply = () => Response.json({ result: { snapshot: wireSnapshot("run"),
     executionId: "exec", messages: [{ text: "once" }] } });
   context.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     calls.push(JSON.parse(String(init.body)));
@@ -546,7 +533,7 @@ test("a withdrawal timeout probes its receipt and ignores late delivery of the o
 
 test("an unknown withdrawal releases the scope only for a new explicit click", async context => {
   const owner = { runId: "run", planningId: "planner" };
-  const snapshot = { ...emptySnapshot, runId: "run" };
+  const snapshot = wireSnapshot("run");
   const requests: Record<string, unknown>[] = [];
   context.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body));
@@ -572,12 +559,14 @@ test("an unknown withdrawal releases the scope only for a new explicit click", a
 
 test("send, definite refusals and mismatched replies never restore a draft", async context => {
   const requests: string[] = [];
-  context.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+  context.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url.endsWith("/operation_epoch")) return Response.json({ result: null },
+      { headers: { "x-pi-n-instance": crypto.randomUUID() } });
     const { operation } = JSON.parse(String(init.body));
     requests.push(operation);
     if (requests.length === 2) return Response.json({ errorInfo: { code: "CONFLICT" } }, { status: 409 });
     if (operation !== "recover_withdrawal") return Response.json({ errorInfo: { code: "INTERNAL_ERROR" } }, { status: 500 });
-    return Response.json({ result: { snapshot: { ...emptySnapshot, runId: "run" },
+    return Response.json({ result: { snapshot: wireSnapshot("run"),
       messages: [{ text: "wrong" }], executionId: "other" } });
   });
   const drafts = new ComposerDrafts();
@@ -590,13 +579,13 @@ test("send, definite refusals and mismatched replies never restore a draft", asy
 });
 
 test("stopped recovery rejects foreign and invalid receipts without retrying", async context => {
-  const snapshot = { ...emptySnapshot, runId: "run", executions: [{ id: "exec", node: "task" }] };
+  const snapshot = { ...wireSnapshot("run", 2), executions: [wireExecution("exec", "task")] };
   const receipt = { pending: false, executionId: "exec", snapshot, messages: [{ text: "not ours" }] };
   const replies = [
     Response.json({ error: "not a user stop" }, { status: 409 }),
     Response.json({ result: { ...receipt, executionId: "other" } }),
     Response.json({ result: { ...receipt, snapshot: { ...snapshot, runId: "other" } } }),
-    Response.json({ result: { ...receipt, snapshot: { ...snapshot, executions: [{ id: "exec", node: "other" }] } } }),
+    Response.json({ result: { ...receipt, snapshot: { ...snapshot, executions: [wireExecution("exec", "other")] } } }),
     Response.json({ result: { ...receipt, snapshot: { ...snapshot, mergers: snapshot.executions } } }),
     Response.json({ result: { ...receipt, snapshot: { ...snapshot, supersededExecutionIds: ["exec"] } } }),
     Response.json({ result: { ...receipt, snapshot: { ...snapshot, executionHistory: {
@@ -606,7 +595,7 @@ test("stopped recovery rejects foreign and invalid receipts without retrying", a
       retiredIds: [], editSequences: [2], removedInputSequences: [],
       prefixes: [{ executionId: "exec", editSequence: 2, endOffset: 15, editable: false }],
     } } } }),
-    Response.json({ result: { ...receipt, snapshot: { ...snapshot, executions: [...snapshot.executions, { id: "new", node: "task" }] } } }),
+    Response.json({ result: { ...receipt, snapshot: { ...snapshot, executions: [...snapshot.executions, wireExecution("new", "task")] } } }),
     Response.json({ result: { ...receipt, pending: undefined } }),
   ];
   let calls = 0;
@@ -694,31 +683,20 @@ test("deleting a Run cancels stopped recovery even if the transport delivers lat
   assert.equal(runs.forRun("a", "ws").get("main"), undefined);
 });
 
-test("nodeInstructionText strips the addressing prefix", () => {
-  assert.equal(nodeInstructionText("[@task] tighten the guard"), "tighten the guard");
-  assert.equal(nodeInstructionText("plain instruction"), "plain instruction");
-});
-
-test("anonymous fallback cards hand off only within their execution's transcript", () => {
-  const message = steer("msg-1", "[@task] run the tests", "exec-1");
-  assert.equal(isPendingSteer(message, {}), true);
-  assert.equal(isPendingSteer(message, window(["run the tests"])), false);
-  assert.equal(isPendingSteer(message, { "exec-2": { texts: ["run the tests"], complete: true } }), true);
-  assert.equal(isPendingSteer({ ...message, delivery: "node_messaged" }, {}), false);
-  // Anonymous tail pages have no absolute ordinal. Don't duplicate the loaded row.
-  const messages = numberSteers([steer("event-1", "again", "exec-1"), steer("msg-2", "again", "exec-1")]);
-  assert.equal(isPendingSteer(messages[1], window(["again"], false)), false);
-  assert.equal(isPendingSteer(messages[1], window(["again"])), true);
+test("anonymous extension text never takes ownership of a local queue request", () => {
+  const message = steer("event-1", "run the tests", "exec-1");
+  assert.equal(inlineSteerKey(message), null);
+  assert.equal(isPendingSteer(message, {}), false);
 });
 
 test("a different receipt with the same text never consumes a pending steer", () => {
   const second = steer("next", "same", "exec-1", { steerRequestId: "second" });
-  const loaded = { texts: ["same"], complete: true, turns: [{ text: "same", requestId: "first", offset: 0 }, { text: "other", offset: 5 }] };
+  const loaded = { start: 0, visibleRequests: new Set(["first"]) };
   assert.equal(isPendingSteer(second, { "exec-1": loaded }), true);
-  const tail = { "exec-1": { ...loaded, complete: false } };
+  const tail = { "exec-1": { ...loaded, start: 30 } };
   assert.equal(isPendingSteer(second, tail), true);
-  const marker = { key: inlineSteerKey(second)!, executionId: "exec-1", text: "same", requestId: "second", afterOffset: 0, occurrence: 1 };
-  const untagged = { ...loaded, turns: [{ text: "same", offset: 1 }] };
+  const marker = { key: inlineSteerKey(second)!, executionId: "exec-1", text: "same", requestId: "second" };
+  const untagged = { start: 0, visibleRequests: new Set<string>() };
   assert.equal(liveSteerConsumed(marker, untagged), false, "an anonymous row does not acknowledge a request");
   assert.equal(liveSteerConsumed(marker, { ...untagged, steerOffsetsAuthoritative: true, steerOffsets: {} }), false);
 });
@@ -729,7 +707,7 @@ test("only a visible scoped user receipt releases a tagged card or inherits its 
   const files = [{ name: "private.txt" }];
   const message = steer("msg-wanted", "same", "exec-1", { steerRequestId: id, images, files });
   const marker: LiveSteerMarker = { key: inlineSteerKey(message)!, executionId: "exec-1", requestId: id,
-    text: "same", images, files, afterOffset: 50, occurrence: 1 };
+    text: "same", images, files };
   const metadata = [{ requestId: id, text: "same", images, files }];
   const row: TranscriptItem = { id: "user", type: "text", role: "user", content: "same", userTurnOffset: 80 };
   const impostors: TranscriptItem[] = [
@@ -738,12 +716,11 @@ test("only a visible scoped user receipt releases a tagged card or inherits its 
     { ...row, id: "planner", plannerSteerId: id },
   ];
   for (const complete of [false, true]) {
-    const project = (items: TranscriptItem[]) => inlineSteerRows(items, metadata, [marker], complete ? 0 : 40, "exec-1");
-    const { attachments, texts, turns } = project(impostors);
+    const project = (items: TranscriptItem[]) => inlineSteerRows(items, metadata, [marker], "exec-1");
+    const { attachments, visibleRequests } = project(impostors);
     assert.equal(attachments.size, 0);
-    assert.deepEqual(texts, ["same"]);
-    assert.deepEqual(turns.map(turn => turn.requestId), [undefined, "other"]);
-    const page = { complete, texts, turns, start: complete ? 0 : 40, end: 100 };
+    assert.deepEqual([...visibleRequests], ["other"]);
+    const page = { visibleRequests, start: complete ? 0 : 40 };
     const windows = { "exec-1": page };
     assert.equal(liveSteerConsumed(marker, page), false);
     assert.equal(isPendingSteer(message, windows), true);
@@ -754,84 +731,33 @@ test("only a visible scoped user receipt releases a tagged card or inherits its 
     assert.deepEqual([...visible.attachments.keys()], [exact]);
     assert.deepEqual(visible.attachments.get(exact)?.files, files);
     assert.deepEqual(visible.attachments.get(exact)?.images, images);
-    const next = { ...page, turns: visible.turns };
+    const next = { ...page, visibleRequests: visible.visibleRequests };
     assert.equal(liveSteerConsumed(marker, next), true);
     assert.equal(steerFallbackPosition(message, { "exec-1": next }, true, true, marker), null);
-    assert.equal(inlineSteerRows([exact], [], [marker], complete ? 0 : 40, "other").attachments.size, 0);
+    assert.equal(inlineSteerRows([exact], [], [marker], "other").attachments.size, 0);
   }
 });
 
-test("anonymous attachment ordinals skip tagged rows and cannot guess a partial tail", () => {
-  const files = [{ name: "legacy.txt" }];
-  const legacy = { text: "same", files, inlineSteerOrdinal: 1 };
-  const user: TranscriptItem = { id: "a", type: "text", role: "user", content: "same", userTurnOffset: 10 };
-  const b = { ...user, id: "b", userTurnOffset: 30 };
-  const items = [user, { ...user, id: "tag", steerRequestId: "other" }, b];
-  const { attachments, texts } = inlineSteerRows(items, [legacy], [], 0, "exec-1");
-  assert.deepEqual([...attachments.keys()], [b]);
-  assert.deepEqual(texts, ["same"]);
-  assert.equal(inlineSteerRows([b], [legacy], [], 20, "exec-1").attachments.size, 0);
-  const cursor = { key: "exec-1\u0000same\u00001", executionId: "exec-1", text: "same", afterOffset: 20, occurrence: 1, files };
-  assert.deepEqual([...inlineSteerRows([b], [], [cursor], 20, "exec-1").attachments.keys()], [b]);
-  assert.equal(inlineSteerRows([b], [], [cursor], 25, "exec-1").attachments.size, 0);
-  const taggedOnly = inlineSteerRows([items[1]], [legacy], [], 0, "exec-1");
-  assert.equal(isPendingSteer(steer("old", "same", "exec-1"), { "exec-1": { ...taggedOnly, complete: true } }), true);
-});
-
-test("live unread steers follow the transcript until their inline turn appears", () => {
-  const messages = numberSteers([steer("event-1", "again", "exec-1"), steer("msg-2", "again", "exec-1")]);
-  assert.equal(steerFallbackPosition(messages[1], {}, true), "after");
-  assert.equal(steerFallbackPosition(messages[0], window(["again"]), true), null);
-  assert.equal(steerFallbackPosition(messages[1], window(["again"]), true), "after");
-  assert.equal(steerFallbackPosition(messages[1], window(["again", "again"]), true), null);
-  assert.equal(steerFallbackPosition(messages[1], window(["again"]), false), "after",
-    "settling before the transcript catches up must not move the queued card above the output");
-  assert.equal(steerFallbackPosition(messages[1], {}, false), "before",
-    "an unloaded settled transcript remains a historical fallback");
-  assert.equal(steerFallbackPosition(messages[1], window(["again"]), true, false), "before");
-});
-
-test("unloaded history and attachment cards retain their fallback position", () => {
-  const message = steer("event-1", "older", "exec-1");
-  assert.equal(steerFallbackPosition(message, window(["other"], false), true), "before");
-  assert.equal(steerFallbackPosition(message, window(["older"], false), true), null);
-  const attached = steer("msg-2", "inspect", "exec-1", { files: [{ name: "a.ts" }] });
-  assert.equal(steerFallbackPosition(attached, {}, true), "before");
-  assert.equal(steerFallbackPosition(attached, {}, false), "before");
-});
-
-test("live cursors distinguish new repeated turns from partial history and survive settlement", () => {
-  const [first, second] = numberSteers([steer("msg-1", "again", "exec-1"), steer("msg-2", "again", "exec-1")]);
-  const marker: LiveSteerMarker = { key: inlineSteerKey(second)!, executionId: "exec-1", text: "again", afterOffset: 100, occurrence: 2 };
-  const partial = { "exec-1": { complete: false, texts: ["again"], end: 100, turns: [{ text: "again", offset: 40 }] } };
-  assert.equal(steerFallbackPosition(second, partial, true, true, marker), "after");
-  assert.equal(steerFallbackPosition(second, partial, false, true, marker), "after");
-  const oneNew = { "exec-1": { ...partial["exec-1"], turns: [...partial["exec-1"].turns, { text: "again", offset: 100 }] } };
-  assert.equal(liveSteerConsumed(marker, oneNew["exec-1"]), false);
-  const twoNew = { "exec-1": { ...oneNew["exec-1"], turns: [...oneNew["exec-1"].turns, { text: "again", offset: 130 }] } };
-  assert.equal(steerFallbackPosition(second, twoNew, false, true, marker), null);
+test("live unread steers follow only their own receipt even on a partial page", () => {
+  const first = steer("event-1", "again", "exec-1", { steerRequestId: "one" });
+  const second = steer("msg-2", "again", "exec-1", { steerRequestId: "two" });
+  const page = { "exec-1": { start: 5, visibleRequests: new Set(["one"]) } };
+  const marker = { key: inlineSteerKey(second)!, executionId: "exec-1", requestId: "two", text: "again" };
+  assert.equal(steerFallbackPosition(first, page, false), null);
+  assert.equal(steerFallbackPosition(second, page, true, true, marker), "after");
+  assert.equal(steerFallbackPosition(second, page, false, true, marker), "after");
+  page["exec-1"].visibleRequests.add("two");
+  assert.equal(steerFallbackPosition(second, page, false, true, marker), null);
+  assert.equal(steerFallbackPosition(second, page, false, false), "before");
   assert.notEqual(inlineSteerKey(first), inlineSteerKey(second));
 });
 
-test("live attachments use inline cursors without changing anonymous text ordinals", () => {
-  const [image, text] = numberSteers([
-    steer("image", "inspect", "exec-1", { images: [{ type: "image", mimeType: "image/png", data: "abc" }] }),
-    steer("text", "inspect", "exec-1"),
-  ]);
-  assert.equal(text.steerOrdinal, 0);
-  assert.equal(text.inlineSteerOrdinal, 1);
-  const marker: LiveSteerMarker = { key: inlineSteerKey(image)!, executionId: "exec-1", text: "inspect", afterOffset: 20, occurrence: 1 };
-  assert.equal(steerFallbackPosition(image, {}, true, true, marker), "after");
-  assert.equal(steerFallbackPosition(image, { "exec-1": { complete: false, texts: ["inspect"], turns: [{ text: "inspect", offset: 21 }] } }, false, true, marker), null);
-});
-
 test("reloaded attachment steers render inline when present and stay at tail when unread", () => {
-  const [image, text] = numberSteers([
-    steer("event-1", "inspect", "exec-1", { images: [{ type: "image", mimeType: "image/png", data: "abc" }] }),
-    steer("event-2", "inspect", "exec-1"),
-  ]);
+  const image = steer("event-1", "inspect", "exec-1", { steerRequestId: "image",
+    images: [{ type: "image", mimeType: "image/png", data: "abc" }] });
+  const text = steer("event-2", "inspect", "exec-1", { steerRequestId: "text" });
   const consumed: Record<string, InlineUserTurnWindow> = {
-    "exec-1": { texts: [], complete: true, turns: [{ text: "inspect", offset: 40 }] },
+    "exec-1": { start: 0, visibleRequests: new Set(["image"]) },
   };
   assert.equal(isPendingSteer(image, consumed), false);
   assert.equal(steerFallbackPosition(image, consumed, false, true), null,
@@ -840,7 +766,7 @@ test("reloaded attachment steers render inline when present and stay at tail whe
     "a later text steer with the same text remains unread until its own turn arrives");
 
   const unreadComplete: Record<string, InlineUserTurnWindow> = {
-    "exec-1": { texts: [], complete: true, turns: [] },
+    "exec-1": { start: 0, visibleRequests: new Set() },
   };
   assert.equal(steerFallbackPosition(image, unreadComplete, true, true), "after",
     "an unread image steer in a complete window stays after output, not above it");
@@ -853,7 +779,7 @@ test("Pi image resize dimension hints are stripped so resized image steers match
   const lines = [
     JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "before" }] } }),
     JSON.stringify({
-      type: "message_start",
+      type: "message_start", piNRequestId: "resized",
       message: {
         role: "user",
         content: [
@@ -876,7 +802,7 @@ test("Pi image resize dimension hints are stripped so resized image steers match
     {
       showUserTurns: true,
       skipFirstUser: false,
-      userTurnTexts: ["check this"],
+      onlyTaggedUserTurns: true, userTurnRequestIds: ["resized"],
     },
   );
   assert.deepEqual(
@@ -889,16 +815,15 @@ test("Pi image resize dimension hints are stripped so resized image steers match
   );
 });
 
-test("skipLeadingUserTurn skips an opening prompt matching a later steer and collapses expanded /skill steers", () => {
+test("only an exact delivery ID selects an inline turn, never an opening or quoted skill", () => {
   const expandedSkill = `<skill name="review" location="/repo/skills/review/SKILL.md">\nReferences are relative to /repo/skills/review.\n\nCheck everything.\n</skill>\n\nauth.ts`;
-  assert.equal(matchRequestedUserTurn(expandedSkill, new Set(["/skill:review auth.ts"])), "/skill:review auth.ts");
 
   const lines = [
     JSON.stringify({ type: "message_start", message: { role: "user", content: [{ type: "text", text: "继续" }] } }),
     JSON.stringify({ type: "message_end", message: { role: "user", content: [{ type: "text", text: "继续" }] } }),
     JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "step 1" }] } }),
-    JSON.stringify({ type: "message_start", message: { role: "user", content: [{ type: "text", text: "继续" }] } }),
-    JSON.stringify({ type: "message_end", message: { role: "user", content: [{ type: "text", text: "继续" }] } }),
+    JSON.stringify({ type: "message_start", piNRequestId: "verified", message: { role: "user", content: [{ type: "text", text: "继续" }] } }),
+    JSON.stringify({ type: "message_end", piNRequestId: "verified", message: { role: "user", content: [{ type: "text", text: "继续" }] } }),
     JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "step 2" }] } }),
     JSON.stringify({ type: "message_start", message: { role: "user", content: [{ type: "text", text: expandedSkill }] } }),
     JSON.stringify({ type: "message_end", message: { role: "user", content: [{ type: "text", text: expandedSkill }] } }),
@@ -916,8 +841,8 @@ test("skipLeadingUserTurn skips an opening prompt matching a later steer and col
     {
       showUserTurns: true,
       skipFirstUser: false,
-      skipLeadingUserTurn: true,
-      userTurnTexts: ["继续", "/skill:review auth.ts"],
+      onlyTaggedUserTurns: true,
+      userTurnRequestIds: ["verified"],
     },
   );
   assert.deepEqual(
@@ -926,7 +851,6 @@ test("skipLeadingUserTurn skips an opening prompt matching a later steer and col
       ["assistant", "step 1"],
       ["user", "继续"],
       ["assistant", "step 2"],
-      ["user", "/skill:review auth.ts"],
       ["assistant", "step 3"],
     ],
   );
@@ -962,8 +886,7 @@ test("piNRequestId and authoritative steerOffsets place steers deterministically
     {
       showUserTurns: true,
       skipFirstUser: false,
-      skipLeadingUserTurn: true,
-      userTurnTexts: ["original user text"],
+      onlyTaggedUserTurns: true,
       userTurnRequestIds: [reqEarlier, reqInWindow, reqUnread, reqBeyond],
     },
   );
@@ -975,11 +898,8 @@ test("piNRequestId and authoritative steerOffsets place steers deterministically
   // 2. Partial tail window [200_000, 300_000) without any live cursor (re-entered view):
   const partial: Record<string, InlineUserTurnWindow> = {
     "exec-1": {
-      complete: false,
       start: 200_000,
-      end: 300_000,
-      texts: [],
-      turns: [{ text: "COMPLETELY_REWRITTEN_BY_EXTENSION", offset: 250_000, requestId: reqInWindow }],
+      visibleRequests: new Set([reqInWindow]),
       steerOffsets: {
         [reqEarlier]: 10_000,
         [reqInWindow]: 250_000,
@@ -1011,10 +931,10 @@ test("piNRequestId and authoritative steerOffsets place steers deterministically
     "a collapsed stopped attempt still owns its fallback card until withdrawal");
 });
 
-test("skipLeadingUserTurn preserves a mid-log user turn when leadingFragment is true", () => {
+test("tail pages render tagged steers and inherited session users", () => {
   const rpcLines = [
-    JSON.stringify({ type: "message_start", message: { role: "user", content: [{ type: "text", text: "mid-log steer" }] } }),
-    JSON.stringify({ type: "message_end", message: { role: "user", content: [{ type: "text", text: "mid-log steer" }] } }),
+    JSON.stringify({ type: "message_start", piNRequestId: "middle", message: { role: "user", content: [{ type: "text", text: "mid-log steer" }] } }),
+    JSON.stringify({ type: "message_end", piNRequestId: "middle", message: { role: "user", content: [{ type: "text", text: "mid-log steer" }] } }),
     JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "reply" }] } }),
   ];
   const parsedRpc = parseTranscriptChunkLines(
@@ -1026,7 +946,7 @@ test("skipLeadingUserTurn preserves a mid-log user turn when leadingFragment is 
       inFinalResponse: false, finalResponseSuppressed: false, seenFirstUser: false,
       pendingUserStart: false, assistantStartIndex: 0, userMessageStarts: new Set(), compacting: false,
     },
-    { showUserTurns: true, skipFirstUser: false, skipLeadingUserTurn: true, userTurnTexts: ["mid-log steer"] },
+    { showUserTurns: true, skipFirstUser: false, onlyTaggedUserTurns: true, userTurnRequestIds: ["middle"] },
   );
   assert.deepEqual(
     parsedRpc.currentItems.map(item => [item.role, item.content]),
@@ -1046,7 +966,7 @@ test("skipLeadingUserTurn preserves a mid-log user turn when leadingFragment is 
       inFinalResponse: false, finalResponseSuppressed: false, seenFirstUser: false,
       pendingUserStart: false, assistantStartIndex: 0, userMessageStarts: new Set(), compacting: false,
     },
-    { showUserTurns: true, skipFirstUser: false, skipLeadingUserTurn: true, userTurnTexts: ["session steer"] },
+    { showUserTurns: true, skipFirstUser: false, executionId: "inherited" },
   );
   assert.deepEqual(
     parsedSession.currentItems.map(item => [item.role, item.content]),

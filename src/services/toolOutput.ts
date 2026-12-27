@@ -15,7 +15,7 @@ export function toolReadImage(toolName: string, content: unknown): TranscriptIte
   if (typeof image.data === "string" && image.data && typeof image.mimeType === "string") {
     return { kind: "inline", mimeType: image.mimeType, data: image.data };
   }
-  if (image.omitted === true) return { kind: "workspace" };
+  if (image.omitted === true) return { kind: "unavailable" };
 }
 
 /** Display-only limit. Agent tool results and saved Pi sessions are not trimmed. */

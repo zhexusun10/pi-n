@@ -471,8 +471,8 @@ mod tests {
             .join(format!("{}.git", &id.to_string()[..16]));
         fs::create_dir_all(&metadata).unwrap();
         fs::write(
-            metadata.join("workspace-layout-v4"),
-            b"project-git-separated-v4\n",
+            metadata.join("workspace-layout-v1"),
+            b"project-git-separated-v1\n",
         )
         .unwrap();
         crate::workspace::git(current, &["init", "-q"]).unwrap();

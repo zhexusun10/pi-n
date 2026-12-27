@@ -414,7 +414,7 @@ fn shadow_prepare_uses_approved_snapshot_despite_live_edits() {
     runtime.approve().unwrap();
     // The plain-directory snapshot is created lazily on first dispatch.
     let mut job = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut job);
+    assert_admitted_source(&mut runtime, &mut job);
     let base = job.execution.before.clone();
     let node = Path::new(&job.execution.worktree);
     fs::write(source.join("tracked.txt"), "edited after approval").unwrap();
@@ -483,7 +483,7 @@ fn shadow_source_edits_do_not_block_downstream_handoff() {
     let (_temp, source, mut runtime) = setup(false, graph);
     runtime.approve().unwrap();
     let mut parent = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut parent);
+    assert_admitted_source(&mut runtime, &mut parent);
     let parent_path = Path::new(&parent.execution.worktree);
     workspace::prepare(&source, parent_path, &parent.execution.before, &[]).unwrap();
     fs::write(parent_path.join("parent.txt"), "parent result").unwrap();
@@ -502,7 +502,7 @@ fn shadow_source_edits_do_not_block_downstream_handoff() {
     fs::write(source.join("tracked.txt"), "user edit during run").unwrap();
 
     let mut child = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut child);
+    assert_admitted_source(&mut runtime, &mut child);
     assert_eq!(child.execution.node, "child");
     let child_path = Path::new(&child.execution.worktree);
     // Handoff composes the recorded snapshots instead of failing on the dirty source.
@@ -672,7 +672,7 @@ fn completed_shadow_graph_intervention_accepts_source_changes() {
     let base = runtime.state.base.clone();
     for name in ["parent", "child"] {
         let mut job = runtime.jobs().unwrap().remove(0);
-        attach(&mut runtime, &mut job);
+        assert_admitted_source(&mut runtime, &mut job);
         let path = Path::new(&job.execution.worktree);
         workspace::prepare(&source, path, &job.execution.before, &runtime.parents(name)).unwrap();
         fs::write(path.join(format!("{name}.txt")), name).unwrap();
@@ -730,7 +730,7 @@ fn child_inherits_parent_files_with_a_fresh_task_and_session() {
     let (_temp, source, mut runtime) = setup(true, graph);
     runtime.approve().unwrap();
     let mut parent = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut parent);
+    assert_admitted_source(&mut runtime, &mut parent);
     let path = Path::new(&parent.execution.worktree);
     workspace::prepare(&source, path, &parent.execution.before, &[]).unwrap();
     fs::write(path.join("from-parent.txt"), "parent result").unwrap();

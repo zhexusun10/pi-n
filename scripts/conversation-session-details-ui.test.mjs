@@ -117,14 +117,14 @@ test("Planner details show the backend-selected cwd for every turn", { timeout: 
   } finally { await context.close(); }
 });
 
-test("legacy private batch progress includes capped and failed peers until the whole visible batch publishes", { timeout: 30_000 }, async () => {
+test("Compile shows dependency layers and per-node workspaces during publication", { timeout: 30_000 }, async () => {
   const { context, page, errors } = await newPage(route => route.fulfill({ json: { result: {} } }));
   const members = ["a", "b", "c", "d", "e"];
   const nodes = Object.fromEntries([...members, "child"].map(name => [name,
     { status: ["a", "b"].includes(name) ? "completed" : name === "c" ? "failed" : "waiting", revision: 1, instruction: "", error: null }]));
   const snapshot = {
-    phase: "needs_attention", isolatedWorkspaces: true, privateBatch: members, nodes,
-    originalGoal: "whole batch", graph: { nodes: [...members, "child"].map(name => ({ id: name, task: name })), edges: [{ from: "a", to: "child", feedback: false }] },
+    phase: "needs_attention", isolatedWorkspaces: true, nodes,
+    originalGoal: "whole batch", graph: { nodes: [...members, "child"].map(name => ({ id: name, task: name, isolatedWorkspace: name !== "child" })), edges: [{ from: "a", to: "child", feedback: false }] },
     plan: { executionBatches: [members, ["child"]], rootNodes: members, terminals: ["child"], warnings: [] },
   };
   try {
@@ -133,21 +133,18 @@ test("legacy private batch progress includes capped and failed peers until the w
     await page.waitForFunction(() => !!window.audit?.setBatchSnapshot);
     await page.evaluate(value => window.audit.setBatchSnapshot(value), snapshot);
     const overview = page.locator(".plan-summary-card");
-    const status = overview.getByRole("status");
-    await status.getByText("Current private batch: 2/5 completed; publish after all succeed.", { exact: true }).waitFor();
-    assert.deepEqual(await overview.locator(".plan-batch-label").allTextContents(), ["Batch 1", "Batch 2"]);
+    await overview.getByText("Private workspaces: 5", { exact: true }).waitFor();
+    assert.deepEqual(await overview.locator(".plan-batch-label").allTextContents(), ["Layer 1", "Layer 2"]);
     assert.equal(await overview.locator(".plan-batch-row").first().locator(".node-chip").count(), 5);
     assert.equal(await overview.getByTestId("publication-completed-details").count(), 0);
     const publishing = { ...snapshot, phase: "publishing", publication: { repository: "/mock", heads: members, status: "publishing", startedAt: 1 },
       nodes: { ...nodes, ...Object.fromEntries(members.map(name => [name, { ...nodes[name], status: "completed" }])) } };
     await page.evaluate(value => window.audit.setBatchSnapshot(value), publishing);
-    await status.getByText("Current private batch: 5/5 completed; publishing together.", { exact: true }).waitFor();
     for (const [phase, label] of [["capture", "Preparing the source snapshot for publication"], ["verify_result", "Verifying published files"]]) {
       await page.evaluate(step => window.audit.setActivity([{ kind: "publication", nodes: [], phase: step }]), phase);
       await page.getByText(label, { exact: true }).first().waitFor();
     }
-    await page.evaluate(value => window.audit.setBatchSnapshot({ ...value, privateBatch: [], isolatedWorkspaces: false, phase: "running", publication: null }), publishing);
-    assert.equal(await status.count(), 0, "shared mode must not claim deferred batch delivery");
+    await page.evaluate(value => window.audit.setBatchSnapshot({ ...value, isolatedWorkspaces: false, phase: "running", publication: null }), publishing);
     await page.getByText("Verifying published files", { exact: true }).first().waitFor({ state: "hidden" });
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
@@ -261,8 +258,6 @@ test("completed write-back details live inside the topology overview with copy a
     await details.getByText("PUBLICATION_LOG_publication-1", { exact: true }).waitFor();
     assert.match(await details.locator(".pub-card-merger-info").innerText(), /merger-session-1/);
     assert.deepEqual([...new Set(mergerReads)].sort(), ["publication-1", "publication-2"]);
-    // Older runs may have no publication projection; their completion details
-    // still belong to the same overview, using the configured workspace.
     await page.evaluate(() => window.audit.setPublicationResult(null));
     await details.locator(".pub-card-path").filter({ hasText: "/mock" }).waitFor();
     assert.equal(await overview.count(), 1);
@@ -340,7 +335,6 @@ for (const mode of ["serial", "planner", "merger"]) {
         });
         else window.audit.setExecutionMetrics(usage || context ? metrics : null);
       }, { mode, usage, context });
-      // Legacy Planner summaries without a session id have no model window.
       await update({ totalTokens: 18_000, input: 12_000, output: 1_800, cacheRead: 4_000, cacheWrite: 200, reasoning: 600, consumedTokens: 14_000 }, { tokens: 8_000, peak: 8_000 });
       await expectUsage("12k", "1.8k (0.6k Reasoning)", "4k", "0.2k", "25%", mode === "planner" ? "8k" : "8k / 100k (8%)");
       const heavy = { totalTokens: 1_234_567, input: 1_000_000, output: 200_000, cacheRead: 30_000, cacheWrite: 4_000, reasoning: 567, consumedTokens: 1_204_000 };

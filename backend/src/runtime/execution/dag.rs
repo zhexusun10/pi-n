@@ -18,7 +18,7 @@ impl Runtime {
         self.state
             .preview_graph
             .as_ref()
-            .filter(|_| mode == DispatchMode::CurrentPrivateBatch)
+            .filter(|_| mode == DispatchMode::PublicationOnly)
             .map(|draft| self.revision_affected(draft))
             .unwrap_or_default()
     }
@@ -32,7 +32,7 @@ impl Runtime {
         consumers: Vec<String>,
         mode: DispatchMode,
     ) -> Result<bool, String> {
-        if mode == DispatchMode::CurrentPrivateBatch
+        if mode == DispatchMode::PublicationOnly
             && self.state.preview_graph.as_ref().is_some_and(|draft| {
                 let affected = self.revision_affected(draft);
                 self.removes_delivery_inputs(draft, heads)
@@ -50,7 +50,7 @@ impl Runtime {
         self.emit_outputs(vec![
             EventKind::BatchHandoffRequested {
                 recovery_execution_ids: vec![],
-                consumers: Some(consumers),
+                consumers,
             },
             EventKind::PublicationStarted {
                 repository: repository.to_string_lossy().into_owned(),
@@ -231,7 +231,7 @@ impl Runtime {
                 batch.capture,
                 &batch.window.ready,
                 &batch.window.alternatives,
-                Some(&batch),
+                &batch,
                 slot,
             ) {
                 Ok(preflight::Availability::Ready(prepared)) => {

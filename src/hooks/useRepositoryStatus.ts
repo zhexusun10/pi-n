@@ -4,7 +4,8 @@ import { RequestTimeoutError } from "../services/requestTimeout";
 import { repositoryApi } from "../services/backend/repositories";
 import { shareJson } from "../services/structuralSharing";
 
-type Binding = Omit<Awaited<ReturnType<typeof repositoryApi.repositoryStatus>>, "branchStatus">;
+type Binding = Omit<Awaited<ReturnType<typeof repositoryApi.repositoryStatus>>, "branchStatus"> |
+  { repository: string; valid: false; error: string; missing?: never; directOnly?: never };
 
 async function requireRepository(repository: string) {
   const status = await repositoryApi.repositoryStatus(repository);

@@ -3,10 +3,23 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { RequestError } from '@agentclientprotocol/sdk/unstable';
 import { resolveAgentDir } from '../agent-dir.mjs';
-import { fastId, readExtensionPreferences } from '../extension-preferences.mjs';
+import { declarations, extensionRevision } from '../extension-manifest.mjs';
+import { enabledFor, readExtensionPreferences } from '../extension-preferences.mjs';
 import { loadDisabledProviders } from '../provider-auth-adapter.mjs';
 import { readModelVisibility } from '../model-visibility.mjs';
 import { acpDiscovery, getModelThinkingCapabilities } from '../pi-provider-compat.ts';
+
+const revision = extensionRevision();
+export const commandOwners = new Map(declarations.flatMap(item => item.commands.map(name => [name, item])));
+function preferences() {
+  if (revision !== extensionRevision()) throw new Error('Pi runtime changed; restart ACP');
+  return readExtensionPreferences(resolveAgentDir());
+}
+
+export function workerSelection() {
+  const { overrides, codeMode, webSearch } = preferences();
+  return JSON.stringify([overrides, codeMode, webSearch]);
+}
 
 const ref = model => `${model.provider}/${model.id}`;
 export function key(model) {
@@ -19,17 +32,14 @@ export function key(model) {
 
 // Advertise safe, known commands before the first prompt. Dynamic commands are
 // refreshed from get_commands when the project's extensions actually run.
-function commands(skills, templates) {
-  const { overrides } = readExtensionPreferences(resolveAgentDir());
-  const names = ['compact', 'reload', 'pi-trim'];
-  if (overrides['npm:pi-goal-rail'] !== false) names.push('goal');
-  if (overrides['npm:pi-simple-timeout'] !== false) names.push('timeout', 'bg');
-  if (overrides['npm:pi-continuity'] !== false) names.push('pi-continuity');
-  if (overrides['npm:pi-better-web-search'] !== false) names.push('pi-better-web-search', 'web-search-provider', 'web-search-api');
-  if (overrides[fastId]) names.push('fast', 'ultra');
+export function previewCommands(resources) {
+  const { overrides } = preferences();
+  const names = ['compact', 'reload'];
+  for (const item of declarations) {
+    if (enabledFor(item, overrides, 'direct')) names.push(...item.commands);
+  }
   if (overrides['builtin:mcp'] !== false) names.push('mcp');
-  return [...names.map(name => ({ name })), ...templates.map(({ name, description }) => ({ name, description, source: 'prompt' })),
-    ...skills.map(skill => ({ source: 'skill', name: `skill:${skill.name}`, description: skill.description }))];
+  return [...names.map(name => ({ name })), ...resources];
 }
 
 export async function discover(cwd, trusted) {
@@ -51,6 +61,10 @@ export async function discover(cwd, trusted) {
   }
   if (!models.size) throw RequestError.authRequired(undefined,
     'No visible model. Sign in or enable a model in Piⁿ Settings → Providers.');
-  return { models, availableModels, commands: commands(data.skills, data.templates),
+  const resources = [
+    ...data.templates.filter(item => !commandOwners.has(item.name)).map(({ name, description }) => ({ name, description, source: 'prompt' })),
+    ...data.skills.map(skill => ({ source: 'skill', name: `skill:${skill.name}`, description: skill.description })),
+  ];
+  return { models, availableModels, commands: previewCommands(resources),
     initial: models.get(key(data.initial.model)) ?? models.values().next().value, thinking: data.initial.thinkingLevel };
 }

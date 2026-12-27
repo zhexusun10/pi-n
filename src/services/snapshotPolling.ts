@@ -1,6 +1,5 @@
-import { ApiRequestError, RunNotFoundError } from "./apiErrors";
+import { RunNotFoundError } from "./apiErrors";
 import type { RunSnapshotStore } from "./runSnapshotStore";
-import { connectionApi } from "./backend/connection";
 import { runQueries } from "./backend/runs";
 import {
   isRuntimeEventsConnected, RUNTIME_EVENTS_WATCHDOG_MS, subscribeRuntimeEventsStatus,
@@ -61,7 +60,7 @@ export function startSnapshotPolling(store: RunSnapshotStore) {
 
   async function read(ticket: Ticket, controller: AbortController) {
     const { id } = ticket;
-    const signal = connectionApi.untilBackendChange(controller.signal);
+    const { signal } = controller;
     try {
       const result = await runQueries.snapshotIfChanged(ticket.version, signal, id || undefined, ticket.base?.snapshot);
       signal.throwIfAborted();
@@ -197,7 +196,8 @@ export function startSnapshotPolling(store: RunSnapshotStore) {
   const unsubscribeSnapshot = subscribeSnapshotChanges(event => push(event.runId, event.version));
   const unsubscribeOutput = subscribeSettledOutputs(event => { if (event.runId) push(event.runId); });
 
-  let checking = false, reconnectPending = false;
+  let checking: AbortController | undefined;
+  let reconnectPending = false;
   let retry: ReturnType<typeof setTimeout> | undefined;
   async function reconcile() {
     if (checking || lifetime.signal.aborted || document.hidden) return;
@@ -206,24 +206,20 @@ export function startSnapshotPolling(store: RunSnapshotStore) {
     // Check idle history in one request, including reads started before disconnect.
     const idle = [...ids].filter(id => id && id !== targets.viewedRunId && available(id) && !active(id) && store.knownSequence(id) >= 0);
     if (!idle.length) return;
-    checking = true;
+    const request = checking = new AbortController();
     try {
-      const revisions = await runQueries.conversationRevisions(idle, lifetime.signal);
-      if (lifetime.signal.aborted) return;
+      const revisions = await runQueries.conversationRevisions(idle, request.signal);
+      if (request.signal.aborted) return;
       idle.forEach((id, i) => {
         if (available(id) && (revisions[i] === null || revisions[i] > store.knownSequence(id))) store.push(id);
       });
-    } catch (error) {
-      if (lifetime.signal.aborted) return;
-      if (error instanceof ApiRequestError && error.code === "UNKNOWN_COMMAND") {
-        for (const id of idle) if (available(id)) store.push(id);
-        return;
-      }
+    } catch {
+      if (request.signal.aborted) return;
       reconnectPending = true;
       retry = setTimeout(reconcile, RUNTIME_EVENTS_WATCHDOG_MS);
       return;
     } finally {
-      checking = false;
+      if (checking === request) checking = undefined;
     }
     if (reconnectPending) void reconcile();
   }
@@ -253,8 +249,29 @@ export function startSnapshotPolling(store: RunSnapshotStore) {
     schedule();
   });
 
+  // Release slots immediately, even if a retired transport ignores abort.
+  // Idle reconciliation and hints awaiting sidebar membership belong to
+  // the same connection as the conditional reads.
+  let backend = store.connection;
+  function replaceBackend() {
+    backend = store.connection;
+    backend.addEventListener("abort", replaceBackend, { once: true });
+    earlyPushes.clear();
+    checking?.abort();
+    checking = undefined;
+    clearTimeout(retry);
+    for (const id of inFlight.keys()) cancel(id);
+    // Reconcile idle history on the next SSE open. A failed revisions
+    // request can itself rotate the connection; do not recurse into it.
+    reconnectPending = false;
+    resume();
+  }
+  backend.addEventListener("abort", replaceBackend, { once: true });
+
   function stop() {
+    backend.removeEventListener("abort", replaceBackend);
     lifetime.abort();
+    checking?.abort();
     clearTimeout(timer);
     clearTimeout(retry);
     for (const id of inFlight.keys()) cancel(id);

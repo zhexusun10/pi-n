@@ -4,6 +4,8 @@ import type { AgentSessionEvent, AgentToolResult, CodemodeToolDetails, Extension
 import type { CompletedOutput } from './foreground-jobs.ts';
 import type { ResultCharge } from './tool-usage.ts';
 import type { ExecutionFacts } from './tool-outcome.ts';
+import { jobTerminal } from './execution-host.ts';
+import { EXECUTION, SESSION } from './contracts/execution.generated.ts';
 import { projectCalls, type CallBinding } from './tool-call-identity.ts';
 
 export type ScriptResult = AgentToolResult<CodemodeToolDetails>;
@@ -15,13 +17,14 @@ export interface ScriptJob {
   snapshot?: () => NestedToolCalls | undefined;
 }
 
-export const truncatedMarker = '[Output truncated; showing tail]\n';
-
 export type JobIdentity = { toolName: string; toolCallId: string };
+export type StoppedJob = JobIdentity & { text: string };
 // Stopping during review suppresses the body, not an already observed exit.
 export type JobProgress = {
   charge: ResultCharge;
   execution?: ExecutionFacts;
+  /** Only partial output accepted by the original call's result filters. */
+  partialOutput?: string;
   /** Resolve the still-owned log at publication, not the original receipt string. */
   outputPath?: () => string | undefined;
 };
@@ -44,13 +47,23 @@ export function isJobNotice(message: Message): message is JobNotice {
   return typeof details?.jobId === 'string' && typeof details.toolCallId === 'string';
 }
 
-export function launchText(tool: 'bash' | 'codemode', id: string, path: string | undefined, steered: boolean) {
-  const subject = tool === 'bash' ? 'command' : 'script';
+const jobSubjects = { bash: 'command', codemode: 'script' };
+
+export const operationAborted = 'Operation aborted';
+
+export function abortText(tool: string, background: boolean, output = '') {
+  const subject = tool === 'codemode' ? 'script' : 'command';
+  const status = background ? `Background ${subject} aborted` : tool === 'codemode' ? 'Script aborted' : 'Command aborted';
+  return output ? `${output}\n\n${status}` : status;
+}
+
+export function launchText(tool: keyof typeof jobSubjects, id: string, path: string | undefined, steered: boolean, timeout?: number) {
+  const subject = jobSubjects[tool];
   return [
-    `Started background ${tool} job ${id}.`,
+    `Started background ${tool} job ${id}${timeout === undefined ? '' : ` (timeout ${timeout}s)`}.`,
     path ? `Full output: ${path}` : 'Could not create the output log.',
     ...(steered ? [`The ${subject} moved to the background because a new user instruction arrived.`] : []),
-    `You will be notified automatically with the output when the ${subject} finishes.`,
+    `Continue independent work or end your turn. You will be resumed automatically with the output when the ${subject} finishes.`,
   ].join('\n');
 }
 
@@ -69,16 +82,13 @@ export function jobResult(id: string, job: Job, end: JobEnd) {
   const output = end.kind === 'result' ? end.output : undefined;
   const execution = output?.decision.execution ?? job.progress.execution;
   const backgroundStatus = end.kind === 'stopped' ? 'stopped' : end.output.decision.verdict;
-  let text = output?.text ?? (script ? 'Script stopped' : 'Command cancelled');
-  const stoppedLog = !output && !script && job.progress.outputPath?.();
-  if (stoppedLog) text += `\n\nFull output: ${stoppedLog}`;
+  let text = output?.text ?? abortText(toolName, true, job.progress.partialOutput);
   if (job.view) {
     try { text = job.view(text); }
-    catch { text = '[Background Bash output unavailable]'; }
+    catch { text = output ? '[Background Bash output unavailable]' : abortText(toolName, true); }
   }
   const raw = script?.result?.details?.calls;
-  // Argument previews and model IDs are not display facts. A quiet stop
-  // also bypasses result filters, so never copy its error text.
+  // A quiet stop reviews only partial output, never child errors or inputs.
   const calls = Array.isArray(raw) ? raw.flatMap(call => {
     if (!call || typeof call.id !== 'string' || typeof call.name !== 'string') return [];
     const { id, name, status, durationMs } = call;
@@ -103,10 +113,11 @@ export function jobResult(id: string, job: Job, end: JobEnd) {
     }),
   };
   const frame = {
-    type: 'pi_n_bash_result', jobId: id, toolCallId: binding.raw, toolName,
+    type: EXECUTION.job.event, jobId: id, toolCallId: binding.raw, toolName,
     durationMs: Math.round(performance.now() - job.started), isError: backgroundStatus !== 'completed',
     result: { content: [{ type: 'text', text }], details },
   };
+  if (!jobTerminal(frame)) throw new Error('Invalid background terminal');
   const wire = binding.raw === binding.id ? frame : { ...frame, toolCallId: binding.id,
     result: { ...frame.result, details: projectCalls(details, binding) } };
   return { frame, wire };
@@ -122,7 +133,7 @@ export function launchId(message: JobIdentity & { isError?: boolean; details?: u
 // retained branch once, before this session can launch any new jobs.
 export function undeliveredJobs(manager: ExtensionContext['sessionManager']) {
   const jobs = new Map<string, JobIdentity & {
-    timestamp: number; stopped?: boolean; result?: { isError: boolean; text: string };
+    timestamp: number; stopped?: string; result?: { isError: boolean; text: string };
   }>();
   const entries = manager?.buildContextEntries?.() ?? [];
   for (const entry of entries) {
@@ -146,21 +157,16 @@ export function undeliveredJobs(manager: ExtensionContext['sessionManager']) {
       }
       continue;
     }
-    if (entry.type !== 'custom' || !['pi-n:background-stop', 'pi-n:background-result'].includes(entry.customType)) continue;
+    if (entry.type !== 'custom' || (entry.customType !== SESSION.stop && entry.customType !== SESSION.terminal)) continue;
     const data = entry.data as { jobId?: string; piNJobResult?: ReturnType<typeof jobResult>['frame'] } | undefined;
     if (!data?.jobId) continue;
     const job = jobs.get(data.jobId);
-    const frame = data.piNJobResult;
-    if (!job || job.stopped || job.result || frame?.type !== 'pi_n_bash_result' ||
-        frame.toolCallId !== job.toolCallId || frame.jobId !== data.jobId || frame.toolName !== job.toolName) continue;
-    const status = frame.result?.details?.backgroundStatus;
-    if (entry.customType === 'pi-n:background-stop') {
-      if (status === 'stopped') job.stopped = true;
-      continue;
-    }
-    const text = frame.result?.content?.[0]?.text;
-    if (typeof text === 'string' && ((status === 'completed' && frame.isError === false) ||
-        (status === 'failed' && frame.isError === true))) job.result = { isError: frame.isError, text };
+    const terminal = jobTerminal(data.piNJobResult);
+    if (!job || job.stopped || job.result || !terminal || terminal.toolCallId !== job.toolCallId ||
+        terminal.jobId !== data.jobId || terminal.toolName !== job.toolName ||
+        (entry.customType === SESSION.stop) !== (terminal.status === 'stopped')) continue;
+    if (terminal.status === 'stopped') job.stopped = terminal.text || abortText(job.toolName, true);
+    else job.result = { isError: terminal.isError, text: terminal.text };
   }
   for (const id of delivered) if (jobs.get(id)?.result) jobs.delete(id);
   return jobs;

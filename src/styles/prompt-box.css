@@ -932,32 +932,36 @@
 @media (prefers-reduced-motion: no-preference) {
   .composer-tools-pill {
     --collapse-ease: cubic-bezier(.4, 0, .2, 1);
-    transition: width 300ms var(--collapse-ease), background-color 240ms var(--collapse-ease), box-shadow 240ms var(--collapse-ease);
+    --tool-duration: 350ms;
+    --tool-travel: var(--tool-duration) cubic-bezier(.22,1,.36,1);
+    --tool-fade-out: 250ms;
+    transition: width var(--tool-duration) var(--collapse-ease), background-color 300ms var(--collapse-ease), box-shadow 300ms var(--collapse-ease);
   }
   .composer-tools-pill[data-expanded] {
-    transition: width 200ms cubic-bezier(.22,1,.36,1), background-color 160ms, box-shadow 160ms;
+    transition: width var(--tool-travel), background-color 200ms, box-shadow 200ms;
   }
   .composer-tools-pill .composer-tools-trigger {
-    transition: opacity 150ms ease-out 110ms;
+    transition: opacity 185ms ease-out 140ms;
   }
-  .composer-tools-pill[data-expanded] .composer-tools-trigger { transition: opacity 110ms; }
+  .composer-tools-pill[data-expanded] .composer-tools-trigger { transition: opacity 140ms; }
   .composer-tool-items button {
-    --reveal-delay: calc(var(--tool-index) * 24ms);
+    --reveal-delay: calc(var(--tool-index) * 30ms);
     transition: background-color 160ms,
-      opacity 140ms ease-out var(--reveal-delay),
-      transform 200ms cubic-bezier(.22,1,.36,1);
+      opacity 175ms ease-out var(--reveal-delay),
+      transform var(--tool-travel);
   }
   /* Show items immediately for keyboard focus. Only delay hiding on exit.
      Icons fade in place so their SVG stays on the same subpixel phase. */
   .composer-tool-items button[inert] {
-    transition: opacity 180ms var(--collapse-ease), visibility 0s 180ms;
+    --tool-exit: var(--tool-fade-out) var(--collapse-ease);
+    transition: opacity var(--tool-exit), visibility 0s var(--tool-fade-out);
   }
   /* Keep the pinned terminal at its shortcut position until the fade finishes. */
   .composer-tool-items button[data-terminal][inert] {
-    transition: opacity 180ms var(--collapse-ease), visibility 0s 180ms,
-      transform 0s 180ms, background-color 180ms var(--collapse-ease), color 180ms var(--collapse-ease);
+    transition: opacity var(--tool-exit), visibility 0s var(--tool-fade-out),
+      transform 0s var(--tool-fade-out), background-color var(--tool-exit), color var(--tool-exit);
   }
-  .composer-tool-items button[inert] .prompt-box-terminal-dot { transition: opacity 180ms var(--collapse-ease); }
+  .composer-tool-items button[inert] .prompt-box-terminal-dot { transition: opacity var(--tool-exit); }
   .composer-tool-tip { transition: opacity 100ms; }
   .composer-tool-items button:hover .composer-tool-tip { transition-delay: 260ms; }
 }

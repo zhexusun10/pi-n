@@ -1,7 +1,6 @@
 import type { PlanMode, PlanStreamEvent, PlanningSummary, Snapshot } from "../../../types";
 import { admitPlanner, type PlannerAdmission } from "../../../lib/plannerAdmission";
 import { appendPlannerError, type PlannerStreamState } from "../../../services/plannerStream";
-import { isPlannerStop } from "../../../services/planningRecovery";
 import { createPlannerTurn } from "../domain/plannerTurn";
 
 type StreamUpdate = (previous: PlannerStreamState) => PlannerStreamState;
@@ -64,7 +63,7 @@ export function createPlannerEventHandler(target: PlannerEventTarget, revisionId
     switch (event.type) {
       case "error": {
         const message = event.error;
-        if (message && !isPlannerStop(message)) target.updateStream(prev => appendPlannerError(prev, message));
+        if (message) target.updateStream(prev => appendPlannerError(prev, message));
         target.fail(event.summary, event.planningId);
         break;
       }

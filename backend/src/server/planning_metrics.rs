@@ -42,87 +42,44 @@ pub(super) fn accumulate_planning_role_value(
             metrics.last_event = Some(ts_str);
         }
     }
-    match value
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-    {
-        "pi_n_process_exited" => {
-            if let Some(elapsed) = value.get("elapsedMs").and_then(|v| v.as_f64()) {
-                metrics.duration_seconds += elapsed / 1000.0;
-            }
+    use crate::transcript::{metric, Metric};
+    match metric(value) {
+        Some(Metric::Exited(elapsed)) => {
+            metrics.duration_seconds += elapsed.unwrap_or(0.) / 1000.;
             false
         }
-        // Every role process reports the Pi session it appends to, so a
-        // resumed Planner turn stays in the same session bucket.
-        "pi_n_process_started" => {
-            if let Some(id) = value
-                .get("sessionId")
-                .and_then(|v| v.as_str())
-                .filter(|id| !id.is_empty())
-            {
-                metrics.session_id = Some(id.to_string());
-                return true;
-            }
-            false
+        Some(Metric::Started(id)) => {
+            metrics.session_id = Some(id.to_owned());
+            true
         }
-        "entry_appended" => metrics.usage.accumulate_tool_usage(value),
-        "message_end" => {
-            if let Some(msg) = value.get("message") {
-                if msg.get("role").and_then(|r| r.as_str()) == Some("assistant") {
-                    if let Some(id) = msg
-                        .get("model")
-                        .and_then(|v| v.as_str())
-                        .filter(|id| !id.is_empty())
-                    {
-                        let next = msg
-                            .get("provider")
-                            .and_then(|v| v.as_str())
-                            .filter(|v| !v.is_empty())
-                            .map_or_else(|| id.to_string(), |provider| format!("{provider}/{id}"));
-                        let mut model = (!metrics.model.is_empty()).then(|| metrics.model.clone());
-                        crate::model::record_context_model(
-                            &mut model,
-                            &mut metrics.context_usage,
-                            next,
-                        );
-                        metrics.model = model.unwrap_or_default();
-                    }
-                    metrics.assistant_messages += 1;
-                    if let Some(u) = msg.get("usage") {
-                        let message = TokenUsage::from_message_usage(u);
-                        crate::model::record_assistant_context(
-                            msg,
-                            &message,
-                            &mut metrics.context_tokens,
-                            &mut metrics.context_peak,
-                            &mut metrics.context_usage,
-                        );
-                        metrics.usage.accumulate(&message);
-                    }
-                    return true;
-                }
-            }
-            metrics.usage.accumulate_tool_usage(value)
+        Some(Metric::Charge(usage)) => {
+            metrics.usage.accumulate(&TokenUsage::from_message_usage(usage));
+            true
         }
-        "pi_n_context_usage" => crate::model::record_context_usage(
-            &value,
-            &mut metrics.context_tokens,
-            &mut metrics.context_peak,
-            &mut metrics.context_usage,
+        Some(Metric::Assistant { completed: true, model, usage, stop, .. }) => {
+            if let Some(next) = model {
+                let mut current = (!metrics.model.is_empty()).then(|| metrics.model.clone());
+                crate::model::record_context_model(&mut current, &mut metrics.context_usage, next);
+                metrics.model = current.unwrap_or_default();
+            }
+            metrics.assistant_messages += 1;
+            if let Some(u) = usage {
+                let message = TokenUsage::from_message_usage(u);
+                crate::model::record_assistant_context(stop, &message,
+                    &mut metrics.context_tokens, &mut metrics.context_peak, &mut metrics.context_usage);
+                metrics.usage.accumulate(&message);
+            }
+            true
+        }
+        Some(Metric::Context) => crate::model::record_context_usage(
+            value, &mut metrics.context_tokens, &mut metrics.context_peak, &mut metrics.context_usage,
         ),
-        "tool_execution_start" => {
+        Some(Metric::ToolStarted { .. }) => {
             metrics.tools += 1;
             false
         }
-        "tool_execution_end" => {
-            if value
-                .get("isError")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                metrics.tool_errors += 1;
-            }
+        Some(Metric::ToolEnded { failed, .. }) => {
+            metrics.tool_errors += usize::from(failed);
             false
         }
         _ => false,

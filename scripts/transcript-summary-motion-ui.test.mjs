@@ -1,3 +1,4 @@
+import { fixtureFileChanges } from "./fixtures/current-api.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { expect } from "@playwright/test";
@@ -76,8 +77,7 @@ test("collapse and expand cards animate height progressively when motion is enab
     if (command === "get_file_changes") {
       const body = route.request().postDataJSON();
       const summary = await page.evaluate(() => window.changesAudit.summary);
-      await route.fulfill({ json: { result: { runId: body.runId, executionId: null,
-        executionIds: body.executionIds ?? null, summary } } });
+      await route.fulfill({ json: { result: fixtureFileChanges(body, summary) } });
       return;
     }
     const defaults = { list_files: { files: [] }, list_skills: { skills: [] }, get_merger_prompt: { prompt: "Resolve the conflict." } };
@@ -355,13 +355,13 @@ test("collapsing and expanding cards in a tall virtualized conversation has zero
       await route.fulfill({ json: { result: {
         runId: body.runId, executionId: body.executionId,
         content: fullLog, startOffset: 0, nextOffset: logBytes.length, totalBytes: logBytes.length,
-        complete: true, status: "completed", ...(body.summaryOnly ? { summaryOnly: true } : {}),
+        complete: true, status: "completed", projection: body.projection,
       } } });
       return;
     }
     if (command === "get_file_changes") {
       const summary = await page.evaluate(() => window.changesAudit.summary);
-      await route.fulfill({ json: { result: { runId: body.runId, executionId: null, executionIds: body.executionIds ?? null, summary } } });
+      await route.fulfill({ json: { result: fixtureFileChanges(body, summary) } });
       return;
     }
     await route.fulfill({ json: { result: {} } });
@@ -625,13 +625,13 @@ test("clicking a collapsed card summary strip always expands downward without sh
       await route.fulfill({ json: { result: {
         runId: body.runId, executionId: body.executionId,
         content: fullLog, startOffset: 0, nextOffset: logBytes.length, totalBytes: logBytes.length,
-        complete: true, status: "completed", ...(body.summaryOnly ? { summaryOnly: true } : {}),
+        complete: true, status: "completed", projection: body.projection,
       } } });
       return;
     }
     if (command === "get_file_changes") {
       const summary = await page.evaluate(() => window.changesAudit.summary);
-      await route.fulfill({ json: { result: { runId: body.runId, executionId: null, executionIds: body.executionIds ?? null, summary } } });
+      await route.fulfill({ json: { result: fixtureFileChanges(body, summary) } });
       return;
     }
     await route.fulfill({ json: { result: {} } });
@@ -948,7 +948,7 @@ test("live collapsed summary strip stays compact without stretching horizontally
     }
     if (command === "get_file_changes") {
       const summary = await page.evaluate(() => window.changesAudit.summary);
-      await route.fulfill({ json: { result: { runId: body.runId, executionId: null, executionIds: body.executionIds ?? null, summary } } });
+      await route.fulfill({ json: { result: fixtureFileChanges(body, summary) } });
       return;
     }
     await route.fulfill({ json: { result: {} } });
@@ -1033,8 +1033,7 @@ test("expanding all cards does not replay the expand animation for already-opene
     if (command === "get_file_changes") {
       const body = route.request().postDataJSON();
       const summary = await page.evaluate(() => window.changesAudit.summary);
-      await route.fulfill({ json: { result: { runId: body.runId, executionId: null,
-        executionIds: body.executionIds ?? null, summary } } });
+      await route.fulfill({ json: { result: fixtureFileChanges(body, summary) } });
       return;
     }
     await route.fulfill({ json: { result: { list_files: { files: [] }, list_skills: { skills: [] } }[command] ?? {} } });
@@ -1195,7 +1194,7 @@ test("live updates after expanding a collapsed summary strip never remount it, j
     }
     if (command === "get_file_changes") {
       const summary = await page.evaluate(() => window.changesAudit.summary);
-      await route.fulfill({ json: { result: { runId: body.runId, executionId: null, executionIds: body.executionIds ?? null, summary } } });
+      await route.fulfill({ json: { result: fixtureFileChanges(body, summary) } });
       return;
     }
     await route.fulfill({ json: { result: {} } });

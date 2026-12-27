@@ -10,11 +10,11 @@ export interface A2aView {
 }
 
 function readA2aSettings(signal?: AbortSignal) {
-  return jsonRequest<A2aView>('provider_auth', { version: 1, operation: 'a2a_settings' }, { signal });
+  return jsonRequest('provider_auth', { version: 1, operation: 'a2a_settings' }, { signal });
 }
 
 function changeA2aAccess(enabled: boolean) {
-  return jsonRequest<A2aView>('provider_auth', { version: 1, operation: 'configure_a2a', enabled }, {
+  return jsonRequest('provider_auth', { version: 1, operation: 'configure_a2a', enabled }, {
     revalidateReplay: (_, signal) => readA2aSettings(signal),
   });
 }

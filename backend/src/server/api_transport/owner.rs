@@ -26,6 +26,7 @@ pub(in crate::server) struct ReceiptGuard {
     owner: Weak<ReceiptOwner>,
     token: String,
     command: &'static str,
+    projection: Option<OperationProjection>,
     progress: Progress,
 }
 
@@ -34,6 +35,30 @@ enum Progress {
     Dispatched,
     Committed(OperationOutcome),
     Released,
+}
+
+// Runs under the publication gate on return, error or unwind. Do not
+// infer COMMIT from the projection callback returning successfully.
+struct SnapshotHandoff<'a> {
+    owner: &'a ReceiptOwner,
+    guard: &'a mut ReceiptGuard,
+    receipt: crate::store::CommandReceipt,
+    outcome: OperationOutcome,
+}
+
+impl Drop for SnapshotHandoff<'_> {
+    fn drop(&mut self) {
+        if !self.receipt.committed.get() {
+            return;
+        }
+        self.guard.progress = Progress::Committed(self.outcome.clone());
+        // Bind a newly created Run (or transfer a fork to its child) only
+        // after COMMIT. Startup reclaims provisional cleanup owners and
+        // must not erase a rolled-back creation's redacted failure.
+        if let Some(entry) = self.owner.cache().entries.get_mut(&self.guard.token) {
+            entry.run = Some(self.receipt.run.clone());
+        }
+    }
 }
 
 impl ReceiptOwner {
@@ -71,6 +96,15 @@ impl ReceiptOwner {
             let (status, body) = error(ErrorCode::OperationOutcomeUnknown, "Operation belongs to a restarted backend or has expired; inspect current state before retrying", request_id);
             return Begin::Reply(status, body);
         };
+        // Derive the projection from the exact command/body being fingerprinted.
+        // A caller cannot supply a different projection or an unrelated policy.
+        let contract = match command.contract(body) {
+            Ok(contract) if contract.policy.identity == crate::api_contract::RequestIdentity::ConnectionToken => contract,
+            _ => {
+                let (status, body) = error(ErrorCode::InvalidRequest, "Unexpected operation token", request_id);
+                return Begin::Reply(status, body);
+            }
+        };
         let mut hash = Sha1::new();
         hash.update(port.to_be_bytes());
         hash.update(command.name.as_bytes());
@@ -104,6 +138,7 @@ impl ReceiptOwner {
             owner: Arc::downgrade(self),
             token: token.into(),
             command: command.name,
+            projection: contract.compact_projection,
             progress: Progress::Reserved,
         })
     }
@@ -198,18 +233,16 @@ impl ReceiptGuard {
     }
 
     fn check_pending(&self, owner: &ReceiptOwner, run: &str) -> Result<(), ApiError> {
-        let mut cache = owner.cache();
-        let receipt = cache
+        owner.cache()
             .entries
-            .get_mut(&self.token)
+            .get(&self.token)
             .filter(|entry| {
                 matches!(entry.state, ReceiptState::Pending(None))
                     && entry.policy == ReceiptPolicy::Journal
                     && entry.run.as_deref().is_none_or(|id| id == run)
             })
-            .ok_or_else(|| ApiError::conflict("Command receipt is no longer current"))?;
-        receipt.run = Some(run.to_owned());
-        Ok(())
+            .map(|_| ())
+            .ok_or_else(|| ApiError::conflict("Command receipt is no longer current"))
     }
 
     pub(in crate::server) fn intent(
@@ -218,6 +251,7 @@ impl ReceiptGuard {
         run: &str,
         effect: ExternalEffect,
         cursor: i64,
+        planning: Option<Uuid>,
     ) -> Result<(), ApiError> {
         if !matches!(self.progress, Progress::Reserved) {
             return Err(ApiError::conflict("Command was already dispatched"));
@@ -225,7 +259,10 @@ impl ReceiptGuard {
         let owner = self.bound_owner(root)?;
         let _publication = owner.publication.read().unwrap_or_else(|e| e.into_inner());
         self.check_pending(&owner, run)?;
-        journal::intent(root, &self.token, run, effect, cursor)?;
+        effect.record_intent(root, &self.token, run, cursor, planning)?;
+        if let Some(entry) = owner.cache().entries.get_mut(&self.token) {
+            entry.run = Some(run.to_owned());
+        }
         self.progress = Progress::Dispatched;
         Ok(())
     }
@@ -237,19 +274,23 @@ impl ReceiptGuard {
         destination: &str,
         commit: impl FnOnce(&crate::store::CommandReceipt) -> Result<(), ApiError>,
     ) -> Result<(), ApiError> {
+        if self.projection != Some(OperationProjection::Snapshot) {
+            return Err(ApiError::internal("Command cannot commit a snapshot receipt"));
+        }
         let owner = self.bound_owner(root)?;
         let _publication = owner.publication.read().unwrap_or_else(|e| e.into_inner());
         self.check_pending(&owner, source)?;
         let (receipt, outcome) = journal::snapshot(&self.token, destination)?;
-        commit(&receipt)?;
-        // A branch command addresses the source but returns the independent
-        // child. Transfer deletion ownership under the publication gate.
-        if source != destination {
-            if let Some(entry) = owner.cache().entries.get_mut(&self.token) {
-                entry.run = Some(destination.to_owned());
-            }
+        let handoff = SnapshotHandoff {
+            owner: &owner,
+            guard: self,
+            receipt,
+            outcome,
+        };
+        commit(&handoff.receipt)?;
+        if !handoff.receipt.committed.get() {
+            return Err(ApiError::internal("Command returned without committing its receipt"));
         }
-        self.progress = Progress::Committed(outcome);
         Ok(())
     }
 
@@ -313,8 +354,9 @@ impl ReceiptGuard {
         };
         // A reply projection can fail after the durable command. Retain the
         // committed snapshot identity instead of recording a second outcome.
-        let mut outcome = compact_outcome(status, body);
-        if matches!(&self.progress, Progress::Committed(saved) if status != 200 || saved.run_id != outcome.run_id)
+        let mut outcome = compact_outcome(self.projection, status, body);
+        if matches!(&self.progress, Progress::Committed(saved) if status != 200
+            || saved.run_id != outcome.run_id || saved.projection != outcome.projection)
         {
             return;
         }

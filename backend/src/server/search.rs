@@ -5,7 +5,7 @@ use super::*;
 use crate::api_contract::{ConversationSearchMatch, ConversationSearchResponse};
 use crate::compact_transcript::InlineText;
 use crate::store::db_file_id;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -70,9 +70,7 @@ struct SearchIndex {
 
 impl SearchIndex {
     fn open(db_path: &Path) -> Result<Self, String> {
-        let connection = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| e.to_string())?;
-        connection.busy_timeout(std::time::Duration::from_secs(2)).map_err(|e| e.to_string())?;
+        let connection = crate::store::open_projection_reader(db_path)?;
         Ok(Self {
             path: db_path.into(),
             identity: db_file_id(db_path),
@@ -110,6 +108,7 @@ impl SearchIndex {
         // The stamp and suffix must come from one WAL snapshot. Only publish
         // the new watermark after all rows have been collected successfully.
         let tx = self.connection.unchecked_transaction().map_err(|e| e.to_string())?;
+        crate::store::validate_database(&tx)?;
         let stamp = crate::store::heads::head_stamp(&tx)?;
         let after = self.heads.filter(|old| old.epoch == stamp.epoch && old.sequence <= stamp.sequence);
         let mut max_seqs = HashMap::new();
@@ -812,7 +811,7 @@ fn load_run_search_data(
 
     let is_serial = state.plan_type.as_deref() == Some("serial");
 
-    let ConversationBranch { planner: planner_branch, executions: mut execution_branch } = branch;
+    let ConversationBranch { planner: planner_branch, executions: execution_branch } = branch;
 
     // Build user messages list (chronological; searched newest-first).
     let mut user_messages: Vec<UserMessageRecord> = Vec::new();
@@ -865,22 +864,6 @@ fn load_run_search_data(
         }
     }
 
-    execution_branch.resolve_legacy(|id, end| {
-        let Some(requests) = deliveries.execution_requests(id) else {
-            return HashSet::new();
-        };
-        let mut sequences = HashSet::new();
-        let mut final_response = false;
-        let result = visit_execution_lines(connection, run_id, id, Some(end), |line| {
-            final_response |= is_final_response_marker(line.trim());
-            if final_response || !line.contains("\"piNRequestId\"") { return; }
-            let Ok(frame) = serde_json::from_str::<serde_json::Value>(line) else { return };
-            if let Some(request) = crate::session_branch::execution_request_id(&frame) {
-                sequences.extend(requests.get(request));
-            }
-        });
-        if result.is_ok() { sequences } else { HashSet::new() }
-    });
     // Both streams are in Run order. Merge without sorting by wall time.
     let mut prompts = planner_branch.followups().map(|(sequence, timestamp, prompt)| {
         (sequence, UserMessageRecord {
@@ -898,7 +881,7 @@ fn load_run_search_data(
             continue;
         }
         let active = if let Some(id) = &cand.execution_id {
-            execution_branch.steer_visible(&superseded, &visible, id, cand.sequence)
+            execution_branch.steer_active(&superseded, id, cand.sequence)
         } else if cand.node.is_some() {
             visible.contains(&cand.sequence)
         } else {
@@ -1329,54 +1312,23 @@ fn strip_ansi_sgr(input: &str) -> String {
 
 /// Strip attachment payloads and managed paths, never quoted queue markers.
 fn clean_user_message(raw: &str) -> String {
-    let mut text = raw.trim();
-
-    // Strip leading `[@node]` prefix if present.
-    if let Some(rest) = text.strip_prefix("[@") {
-        if let Some(close) = rest.find(']') {
-            text = rest[close + 1..].trim_start();
-        }
-    }
-
-    // Cache the next exact file tag. A single-character search for '@' can
-    // skip plain UTF-8 text without rescanning the suffix at every address.
-    let next_file = |start: usize| {
-        text[start..].find("<file name=\"").map_or(text.len(), |i| start + i)
-    };
-    let mut file = next_file(0);
-    let mut start = 0;
+    let mut rest = raw.trim();
     let mut out = String::new();
-    while start < text.len() {
-        let pos = text[start..file].find('@').map_or(file, |i| start + i);
-        out.push_str(&text[start..pos]);
-        if pos == text.len() {
-            break;
-        }
-        let rest = &text[pos..];
-        let tail = if pos == file {
-            let Some((_, tail)) = rest.split_once("</file>") else {
-                // All remaining opening tags are literal. Still check mentions.
-                file = text.len();
-                start = pos;
+    while let Some((before, tail)) = rest.split_once('@') {
+        out.push_str(before);
+        let mention = &rest[before.len()..];
+        if out.is_empty() || out.ends_with(char::is_whitespace) {
+            if let Some((_, after)) = crate::attachment_mentions::managed_mention(mention) {
+                rest = after.trim_start_matches([' ', '\t']);
                 continue;
-            };
-            tail.trim_start_matches([' ', '\t', '\r', '\n'])
-        } else {
-            let boundary = out.is_empty() || out.ends_with(char::is_whitespace);
-            let Some((_, tail)) = boundary.then(|| crate::attachment_mentions::managed_mention(rest)).flatten() else {
-                out.push('@');
-                start = pos + 1;
-                continue;
-            };
-            tail.trim_start_matches([' ', '\t'])
-        };
-        start = text.len() - tail.len();
-        if start > file {
-            file = next_file(start);
+            }
         }
+        out.push('@');
+        rest = tail;
     }
-    let trimmed = out.trim();
-    if trimmed.len() == out.len() { out } else { trimmed.to_owned() }
+    out.push_str(rest);
+    out.truncate(out.trim_end().len());
+    out
 }
 
 fn normalize_whitespace(text: &str) -> String {

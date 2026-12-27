@@ -1,31 +1,33 @@
 //! Project commands from committed Run facts. Admission rechecks the same
 //! predicates under the Run lock and validates live service and workspace state.
-use crate::model::{PlannerProjection, RunActivityFacts, RunPhase, Snapshot, TurnIntent};
+use crate::model::{PlannerProjection, RunActivityFacts, RunPhase, Snapshot, TurnIntent, WorkspaceCheck};
 use serde::Serialize;
 use std::path::Path;
 use ts_rs::TS;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum CapabilityReason {
-    NoRun,
-    NotDraft,
-    NotApproved,
-    Planning,
-    Publishing,
-    Running,
-    Paused,
-    NoRecovery,
-    NoPublication,
-    NoPlanner,
-    WrongMode,
-    PendingEdit,
-    Stopped,
+crate::model::wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+    #[serde(rename_all = "snake_case")]
+    pub(crate) enum CapabilityReason {
+        NoRun,
+        NotDraft,
+        NotApproved,
+        Planning,
+        Publishing,
+        Running,
+        Paused,
+        NoRecovery,
+        NoPublication,
+        NoPlanner,
+        WrongMode,
+        PendingEdit,
+        Stopped,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, TS)]
 pub(crate) struct RunAction {
-    allowed: bool,
+    pub(crate) allowed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     reason: Option<CapabilityReason>,
@@ -40,27 +42,57 @@ pub(crate) struct RunCapabilities<'a> {
     scheduling: bool,
     active: bool,
     live: bool,
-    approve: RunAction,
-    reject: RunAction,
-    pause: RunAction,
-    resume: RunAction,
-    retry_publication: RunAction,
-    continue_planner: RunAction,
-    edit_graph: RunAction,
-    add_manual_node: RunAction,
-    edit_planner: RunAction,
+    pub(crate) approve: RunAction,
+    pub(crate) reject: RunAction,
+    pub(crate) pause: RunAction,
+    pub(crate) resume: RunAction,
+    pub(crate) retry_publication: RunAction,
+    pub(crate) continue_planner: RunAction,
+    pub(crate) edit_graph: RunAction,
+    pub(crate) add_manual_node: RunAction,
+    pub(crate) edit_planner: RunAction,
+}
+
+/// Construct all browser and locked-command choices from a single
+/// immutable observation. Do not cache this across a lock release.
+pub(crate) struct RunProjection<'a> {
+    pub activity: RunActivityFacts,
+    pub approval_sequence: Option<i64>,
+    pub can_resume: bool,
+    pub resumable: std::collections::BTreeSet<String>,
+    pub capabilities: RunCapabilities<'a>,
 }
 
 type Block = (CapabilityReason, &'static str);
 
 impl Snapshot {
     pub(crate) fn approvable_draft(&self) -> bool {
-        self.awaiting_approval() && !self.graph.nodes.is_empty()
+        self.draft_blocker(self.activity_facts(), self.approval_sequence()).is_none()
+            && self.compiled_proposal()
+    }
+
+    fn compiled_proposal(&self) -> bool {
+        !self.graph.nodes.is_empty() && self.plan.is_some()
+    }
+
+    fn draft_blocker(&self, activity: RunActivityFacts, proposal: Option<i64>) -> Option<CapabilityReason> {
+        use CapabilityReason::*;
+        if !self.has_version() {
+            Some(NoRun)
+        } else if activity.planner_running {
+            Some(Planning)
+        } else if self.pending_planner_edit().is_some() {
+            Some(PendingEdit)
+        } else if self.config.is_none() || proposal.is_none() {
+            Some(NotDraft)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn editable_draft(&self) -> bool {
         !self.approved
-            && !self.run_id.is_empty()
+            && self.has_version()
             && (matches!(self.phase, RunPhase::Rejected | RunPhase::AwaitingApproval)
                 || (self.phase == RunPhase::Completed && self.graph.nodes.is_empty()))
     }
@@ -97,7 +129,7 @@ impl Snapshot {
 
     fn manual_node_conflict(&self) -> Option<Block> {
         use CapabilityReason::*;
-        if self.run_id.is_empty() || self.plan_type.as_deref() == Some("serial") {
+        if !self.has_version() || self.plan_type.as_deref() == Some("serial") {
             return Some((WrongMode, "Manual nodes require an existing Graph run"));
         }
         if self.result_writer_active() {
@@ -140,8 +172,16 @@ impl Snapshot {
         repository: &Path,
         heads: &[String],
     ) -> Option<String> {
+        self.publication_conflict(repository, heads, WorkspaceCheck::Physical)
+    }
+
+    fn publication_conflict(
+        &self, repository: &Path, heads: &[String], check: WorkspaceCheck,
+    ) -> Option<String> {
         if self.result_writer_active()
-            || self.path_is_running(repository)
+            || self.executions.iter().chain(&self.mergers).any(|e| {
+                e.status == "running" && check.same(Path::new(&e.worktree), repository)
+            })
             || self
                 .mergers
                 .iter()
@@ -169,13 +209,17 @@ impl Snapshot {
                         .is_some_and(|head| heads.contains(head))
                     && !self.superseded_execution_ids.contains(&execution.id)
                     && live.iter().any(|path| {
-                        crate::path_identity::same_path(path, Path::new(&execution.worktree))
+                        check.same(path, Path::new(&execution.worktree))
                     })
             })
             .map(|execution| execution.worktree.clone())
     }
 
     pub(crate) fn can_overlap_publication_retry(&self) -> bool {
+        self.overlap_allowed(WorkspaceCheck::Physical)
+    }
+
+    fn overlap_allowed(&self, check: WorkspaceCheck) -> bool {
         self.phase == RunPhase::PublicationFailed
             && !self.stop_requested
             && self.planner_workspaces()
@@ -184,46 +228,35 @@ impl Snapshot {
                 .as_ref()
                 .is_some_and(|handoff| handoff.recovery_execution_ids.is_empty())
             && self.publication.as_ref().is_some_and(|publication| {
-                self.publication_blocker(Path::new(&publication.repository), &publication.heads)
+                self.publication_conflict(Path::new(&publication.repository), &publication.heads, check)
                     .is_none()
             })
     }
 
-    pub(crate) fn capabilities(
-        &self,
-        activity: RunActivityFacts,
-        planner: &PlannerProjection<'_>,
-        can_resume: bool,
+    pub(crate) fn run_projection(&self) -> RunProjection<'_> {
+        let planner = self.planner_projection();
+        let activity = self.activity_facts();
+        let approval_sequence = self.approval_sequence();
+        let (can_resume, resumable) = self.recovery_hints_for(activity);
+        let capabilities = self.capabilities(activity, &planner, can_resume, approval_sequence);
+        RunProjection { activity, approval_sequence, can_resume, resumable, capabilities }
+    }
+
+    fn capabilities(
+        &self, activity: RunActivityFacts, planner: &PlannerProjection<'_>, can_resume: bool,
         approval_sequence: Option<i64>,
     ) -> RunCapabilities<'_> {
         use CapabilityReason::*;
         let phase = self.phase;
         let graph = self.plan_type.as_deref() == Some("graph");
-        let scheduling = graph
-            && (phase == RunPhase::Running
-                || (phase == RunPhase::Followup && self.planner_workspaces()));
+        let scheduling = self.graph_scheduling();
         let publication = phase.owns_publication();
         let writers = activity.has_active_executions();
-        let active = publication
-            || scheduling
-            || writers
-            || (self.approved && self.nodes.values().any(|n| n.status == "dirty"));
-        let serial_settled = self.plan_type.as_deref() == Some("serial")
-            && phase == RunPhase::Running
-            && !self.nodes.is_empty()
-            && self
-                .nodes
-                .values()
-                .all(|node| !matches!(node.status.as_str(), "running" | "dirty" | "waiting"));
-        let live = activity.planner_running
-            || writers
-            || scheduling
-            || activity.publishing
-            || matches!(phase, RunPhase::Planning | RunPhase::LaunchingResult)
-            || (phase == RunPhase::Running && !serial_settled);
+        let active = self.topology_active(activity);
+        let live = self.turn_live(activity);
 
         let action = |reason: Option<CapabilityReason>| {
-            let reason = if self.run_id.is_empty() {
+            let reason = if !self.has_version() {
                 Some(NoRun)
             } else {
                 reason
@@ -236,13 +269,10 @@ impl Snapshot {
         let planning =
             (activity.planner_running || phase == RunPhase::Planning).then_some(Planning);
         let pending = self.pending_planner_edit().is_some().then_some(PendingEdit);
-        let draft = planning.or(pending).or_else(|| {
-            (!self.awaiting_approval() || approval_sequence.is_none() || self.config.is_none())
-                .then_some(NotDraft)
-        });
+        let draft = self.draft_blocker(activity, approval_sequence);
         let retry = if phase != RunPhase::PublicationFailed || self.publication.is_none() {
             Some(NoPublication)
-        } else if writers && !self.can_overlap_publication_retry() {
+        } else if writers && !self.overlap_allowed(WorkspaceCheck::Recorded) {
             Some(if self.stop_requested {
                 Stopped
             } else {
@@ -251,8 +281,9 @@ impl Snapshot {
         } else {
             None
         };
+        // A new Planner cut can retire an unsent replacement. Other writers
+        // must still wait until its reserved planning attempt is resolved.
         let editable = planning
-            .or(pending)
             .or((!graph).then_some(WrongMode))
             .or(publication.then_some(Publishing))
             .or(self.result_writer_active().then_some(Running));
@@ -262,7 +293,7 @@ impl Snapshot {
             scheduling,
             active,
             live,
-            approve: action(draft.or((!self.approvable_draft()).then_some(NotDraft))),
+            approve: action(draft.or((!self.compiled_proposal()).then_some(NotDraft))),
             reject: action(draft),
             pause: action(
                 planning
@@ -271,11 +302,11 @@ impl Snapshot {
                     .or((!live && !active).then_some(Stopped)),
             ),
             resume: action(
-                planning
+                planning.or(pending)
                     .or(self.pause_conflict(false).map(|p| p.0))
                     .or((!self.paused && !can_resume).then_some(NoRecovery)),
             ),
-            retry_publication: action(planning.or(retry)),
+            retry_publication: action(planning.or(pending).or(retry)),
             continue_planner: action(
                 planning
                     .or(pending)
@@ -283,6 +314,7 @@ impl Snapshot {
             ),
             edit_graph: action(
                 editable
+                    .or(pending)
                     .or(active.then_some(Running))
                     .or((!self.approved && !self.editable_draft()).then_some(NotDraft)),
             ),

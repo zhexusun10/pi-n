@@ -7,7 +7,8 @@ const REQUEST_DESKTOP_NOTIFICATION_PERMISSION_COMMAND = "request_desktop_notific
 const OPEN_DESKTOP_NOTIFICATION_SETTINGS_COMMAND = "open_desktop_notification_settings";
 const TAKE_PENDING_NOTIFICATION_CLICK_COMMAND = "take_pending_notification_click";
 export const DESKTOP_NOTIFICATION_CLICKED_EVENT = "pi-n://notification-clicked";
-const DEFAULT_MAX_BODY_CHARS = 220;
+const MAX_TITLE_CHARS = 80;
+const MAX_PREVIEW_CHARS = 220;
 
 export type NotificationPermissionState = NotificationPermission | "unsupported";
 
@@ -18,13 +19,11 @@ function normalizeNotificationPermission(raw: unknown): NotificationPermissionSt
   return "unsupported";
 }
 
-export { isCompletionNotificationPhase } from "./runCompletion";
-
 /**
  * Converts Markdown-formatted assistant output into a clean, single-line
  * preview suitable for OS notification banners.
  */
-export function formatNotificationBody(rawText: string, maxChars = DEFAULT_MAX_BODY_CHARS): string {
+export function formatNotificationBody(rawText: string, maxChars = MAX_PREVIEW_CHARS): string {
   if (!rawText || maxChars <= 0) return "";
   const stripped = rawText
     .replace(/\r\n?/g, "\n")
@@ -51,6 +50,23 @@ export function formatNotificationBody(rawText: string, maxChars = DEFAULT_MAX_B
   return `${truncated}…`;
 }
 
+/** Keep the reply in reading order across the banner's two lines. */
+export function formatCompletionNotification(reply: string, status: string) {
+  const preview = formatNotificationBody(reply);
+  if (!preview) return { title: "Pi^n", body: status };
+
+  const first = typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "sentence" }).segment(preview).containing(0)?.segment.trimEnd()
+    : undefined;
+  const chars = Array.from(first || preview);
+  let title = chars.slice(0, MAX_TITLE_CHARS).join("");
+  if (chars.length > MAX_TITLE_CHARS && chars[MAX_TITLE_CHARS] !== " ") {
+    const space = title.lastIndexOf(" ");
+    if (space > 0) title = title.slice(0, space);
+  }
+  return { title: title.trimEnd(), body: preview.slice(title.length).trimStart() || status };
+}
+
 export type FinalOutputChunk = string | { content: string; leadingFragment?: boolean };
 
 export interface FinalOutputFetcher {
@@ -69,44 +85,28 @@ export async function resolveFinalAgentOutput(
   fetcher: FinalOutputFetcher,
   signal?: AbortSignal,
 ): Promise<string> {
-  if (signal?.aborted || snapshot?.runId !== runId) return "";
+  if (signal?.aborted || snapshot?.runId !== runId || !snapshot.turnOutcome?.notification?.source) return "";
   // Permission checks and click listeners don't need a transcript parser. If the
   // chunk is unavailable, the caller can still send the default completion text.
   const parser = await import("./notificationTranscript").catch(() => null);
-  if (!parser) return "";
-  const { extractLastAssistantTextFromTranscript } = parser;
-  for (const source of parser.selectFinalOutputSources(snapshot)) {
-    if (signal?.aborted) return "";
-    try {
-      let content = "";
-      let leadingFragment = false;
-      if (source.kind === "execution") {
-        const chunk = normalizeOutputChunk(await fetcher.getExecutionOutput(runId, source.execution.id, signal));
-        content = chunk.content;
-        leadingFragment = chunk.leadingFragment;
-        if (!content && source.execution.output) {
-          content = source.execution.output;
-          leadingFragment = false;
-        }
-      } else {
-        const chunk = normalizeOutputChunk(await fetcher.getPlanningOutput(source.planningId, signal));
-        content = chunk.content;
-        leadingFragment = chunk.leadingFragment;
-      }
-      if (signal?.aborted) return "";
-      const extracted = extractLastAssistantTextFromTranscript(content, leadingFragment);
-      const formatted = formatNotificationBody(extracted);
-      if (formatted) return formatted;
-    } catch {
-      if (signal?.aborted) return "";
-      if (source.kind === "execution" && source.execution.output) {
-        const extracted = extractLastAssistantTextFromTranscript(source.execution.output);
-        const formatted = formatNotificationBody(extracted);
-        if (formatted) return formatted;
-      }
-    }
+  if (!parser || signal?.aborted) return "";
+  const [source] = parser.selectFinalOutputSources(snapshot);
+  if (!source) return "";
+  let chunk: FinalOutputChunk;
+  try {
+    chunk = source.kind === "execution"
+      ? await fetcher.getExecutionOutput(runId, source.execution.id, signal)
+      : await fetcher.getPlanningOutput(source.planningId, signal);
+  } catch {
+    chunk = "";
   }
-  return "";
+  if (signal?.aborted) return "";
+  // Inline output belongs to this exact execution, never a different attempt.
+  const tail = normalizeOutputChunk(chunk);
+  const inline = source.kind === "execution" ? source.execution.output : "";
+  return parser.extractLastAssistantTextFromTranscript(
+    tail.content || inline, !!tail.content && tail.leadingFragment,
+  );
 }
 
 export function isWindowUnfocused(
@@ -117,6 +117,10 @@ export function isWindowUnfocused(
   if (doc.hidden || doc.visibilityState !== "visible") return true;
   if (typeof doc.hasFocus === "function") return !doc.hasFocus();
   return false;
+}
+
+export function canSendBrowserNotification(): boolean {
+  return isWindowUnfocused() && typeof Notification !== "undefined" && Notification.permission === "granted";
 }
 
 export async function getNotificationPermissionStatus(): Promise<NotificationPermissionState> {
@@ -168,8 +172,8 @@ export async function openDesktopNotificationSettings(): Promise<boolean> {
 }
 
 export interface CompletionNotificationPayload {
-  title: string;
-  body: string;
+  reply: string;
+  status: string;
   runId?: string;
   sound?: boolean;
   isOtherWorkspace?: boolean;
@@ -261,8 +265,7 @@ export function subscribeDesktopNotificationClicks(
 export async function sendCompletionNotification(
   payload: CompletionNotificationPayload,
 ): Promise<boolean> {
-  const title = formatNotificationBody(payload.title, 120) || "Pi^n";
-  const body = formatNotificationBody(payload.body, DEFAULT_MAX_BODY_CHARS);
+  const { title, body } = formatCompletionNotification(payload.reply, payload.status);
   if (!body) return false;
   const runId = typeof payload.runId === "string" && payload.runId.trim() ? payload.runId.trim() : undefined;
   const sound = payload.sound !== false;
@@ -281,10 +284,7 @@ export async function sendCompletionNotification(
     }
   }
 
-  if (!isWindowUnfocused()) return false;
-  if (typeof Notification === "undefined" || Notification.permission !== "granted") {
-    return false;
-  }
+  if (!canSendBrowserNotification()) return false;
   try {
     const notification = new Notification(title, { body, silent: !sound });
     notification.onclick = () => {

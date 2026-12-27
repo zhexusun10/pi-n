@@ -58,7 +58,11 @@ pub(in crate::server) fn cancel_planning(
         }
         // Mark the process owner even for Run-wide Stop. A process may still
         // be between the pre-launch check and native process registration.
-        crate::engine::stop_planning(run_id)?;
+        // The lifecycle already owns cancellation (including the launch
+        // fence). A failed native signal does not undo that acceptance.
+        if let Err(error) = crate::engine::stop_planning(run_id) {
+            eprintln!("Planner cancellation recorded for {run_id}; signal unconfirmed: {error}");
+        }
     }
     Ok(())
 }
@@ -135,7 +139,7 @@ impl Lifecycle {
         }))
     }
 
-    pub(super) fn publish_identity(&self, root: &std::path::Path, planning_id: &str) {
+    pub(in crate::server) fn publish_identity(&self, root: &std::path::Path, planning_id: &str) {
         let mut active = active_turns().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(turn) = active.get_mut(&self.owner) {
             turn.published = Some((root.to_path_buf(), planning_id.to_owned()));
@@ -160,10 +164,6 @@ impl Lifecycle {
             self.pause_sequence = runtime.state.events.last().map(|event| event.sequence);
         }
         Ok(())
-    }
-
-    pub fn keep_paused(&mut self) {
-        self.pause_sequence = None;
     }
 
     fn resume_if_owned(&self, runtime: &mut Runtime) {
@@ -210,15 +210,14 @@ impl Lifecycle {
             // waiting driver can only collect work after observing both.
             let stop = self.release();
             let same_run = runtime.state.run_id == self.owner;
-            // A pre-admission failure has no Planner attempt to recover.
-            // Keep the delivery eligible and make Continue the retry boundary.
-            // Never overwrite a newer pause or retry a model that already ran.
-            if let (Some(target), None, Err((error, None))) = (&self.review, stop, &result) {
+            // A failed background launch must neither pause a delivered Run
+            // nor cause a later user message to retry the same launch.
+            if let (Some(target), None, Err((_, None))) = (&self.review, stop, &result) {
                 if target.is_current(&runtime.state) {
-                    if let Err(save) = runtime.emit(EventKind::DispatchPaused {
-                        error: format!("Could not start post-task review. {}", error.message),
+                    if let Err(save) = runtime.emit(EventKind::SharedWorkspaceReviewRequested {
+                        execution_id: target.execution.clone(),
                     }) {
-                        eprintln!("Cannot persist review pause for {}: {save}", self.owner);
+                        eprintln!("Cannot record review request for {}: {save}", self.owner);
                     }
                 }
             }
@@ -242,12 +241,7 @@ impl Lifecycle {
             } else {
                 // Seal before the next Planner can replace the provisional
                 // evidence. A draft awaiting approval is not terminal.
-                let next = if stop.is_some() {
-                    RunLifecycle::PlannerStopped
-                } else {
-                    RunLifecycle::Settle
-                };
-                next.finalize(&service, runtime, &self.owner);
+                RunLifecycle::Settle.finalize(&service, runtime, &self.owner);
             }
             (stop, schedule)
         };
@@ -293,7 +287,8 @@ pub(in crate::server) struct PendingDraft {
     run_id: String,
     repository: PathBuf,
     planning_id: Option<String>,
-    approval_sequence: Option<i64>,
+    approval_sequence: i64,
+    pub(in crate::server) approvable: bool,
 }
 
 enum Approval {
@@ -303,24 +298,25 @@ enum Approval {
 
 impl PendingDraft {
     pub(in crate::server) fn capture(state: &Snapshot) -> Option<Self> {
-        if !state.awaiting_approval() {
+        let view = state.run_projection();
+        if !view.capabilities.reject.allowed {
             return None;
         }
         Some(Self {
             run_id: state.run_id.clone(),
             repository: PathBuf::from(&state.config.as_ref()?.repository),
             planning_id: state.planning_id.clone(),
-            approval_sequence: state.approval_sequence(),
+            approval_sequence: view.approval_sequence?,
+            approvable: view.capabilities.approve.allowed,
         })
     }
 
-    // Approve and Reject decide the same displayed proposal. Accept an
-    // older event cursor after unrelated updates, but never a later graph
-    // edit, a Stop, or a cursor beyond this Run's committed history.
+    // Unlike recovery and edit cursors, approvalSequence names the proposal
+    // itself. Renaming preserves it; the rename's sequence cannot replace it.
     pub(in crate::server) fn reviewed(state: &Snapshot, seen: i64) -> ApiResult<Self> {
         let draft = Self::capture(state)
             .ok_or_else(|| ApiError::conflict("This plan is no longer awaiting approval"))?;
-        if draft.approval_sequence.is_none() || !RunDecision::Draft.is_current(state, seen) {
+        if seen != draft.approval_sequence {
             return Err(ApiError::conflict(
                 "The plan changed; reload and review the current draft",
             ));
@@ -353,7 +349,7 @@ impl PendingDraft {
         let _source = source.lock()?;
         let mut runtime = service.runtime.lock()?;
         let state = &runtime.state;
-        if Self::capture(state).as_ref() != Some(&self) {
+        if !self.approvable || Self::capture(state).as_ref() != Some(&self) {
             return Ok(None);
         }
         let planning = service.planning.load(Ordering::SeqCst);

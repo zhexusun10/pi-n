@@ -565,7 +565,7 @@ mod tests {
         fs::write(root.join("shrinks.txt"), "after\n").unwrap();
         make_large("grows.txt");
         fs::write(root.join("opaque.txt"), "script output\n").unwrap();
-        // A legacy log can name both a skipped file and an unchanged one.
+        // The tool log can name both a skipped file and an unchanged one.
         let log = concat!(
             "{\"type\":\"tool_execution_end\",\"toolName\":\"write\",\"toolCallId\":\"shrink\",\"args\":{\"path\":\"shrinks.txt\",\"content\":\"after\\n\"}}\n",
             "{\"type\":\"tool_execution_end\",\"toolName\":\"write\",\"toolCallId\":\"noop\",\"args\":{\"path\":\"noop.txt\",\"content\":\"unchanged\\n\"}}\n",
@@ -575,7 +575,7 @@ mod tests {
         super::super::settle_execution(&run, &exec, work);
         super::super::persist_run(data.path(), &run).unwrap();
         super::super::invalidate_run(&run);
-        super::super::hydrate_run(data.path(), &run);
+        super::super::hydrate_run(data.path(), &run).unwrap();
 
         let summary = super::super::get_cached_execution_changes(&run, &exec).unwrap();
         assert!(summary.incomplete);
@@ -590,7 +590,7 @@ mod tests {
         );
 
         let lookup =
-            |path| direct_preview::lookup(data.path(), &run, [exec.id.as_str()].into_iter(), path);
+            |path| direct_preview::lookup(&run, [exec.id.as_str()].into_iter(), path);
         assert!(
             matches!(lookup("opaque.txt").remove(&exec.id), Some(direct_preview::SavedPreview::Patch(patch)) if patch.lines.iter().any(|line| line.text == "script output"))
         );

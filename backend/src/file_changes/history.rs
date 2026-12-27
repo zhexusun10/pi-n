@@ -2,13 +2,13 @@
 //! writer identities, immutable boundaries and branch cuts under the Run lock.
 //! Readers can then resolve one path or all paths without replaying the Run.
 use super::{
-    bash_verify, cache, hydrate_run, FileChangeItem, FileChangeSummary, FileChangesCache,
+    bash_verify, cache, FileChangeItem, FileChangeSummary, FileChangesCache,
     PlannerLog,
 };
 use crate::model::{EventKind, Execution, Snapshot};
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 /// A whole document supersedes older attempts, including a measured delta.
@@ -82,7 +82,6 @@ pub(crate) struct ChangeHistory {
     // A missing key permits the full attempt. Zero never permits a log read.
     limits: HashMap<String, usize>,
     edited: bool,
-    discard_publication: bool,
     pub planner: Vec<PlannerLog>,
     // Oldest first. Exclude a retained receipt once a newer batch is active.
     publications: Vec<PublicationSpan>,
@@ -132,13 +131,8 @@ impl ChangeHistory {
         if !scoped {
             history.planner = PlannerLog::for_run(state);
         }
-        let repository = state
-            .config
-            .as_ref()
-            .map(|c| PathBuf::from(&c.repository))
-            .unwrap_or_default();
-        let mut repo = repository.clone();
-        let mut base = state.base.as_str();
+        let mut base = "";
+        let mut started = None;
         let mut newer_batch = false;
         // Use the first event of each attempt, not the terminal summary or
         // the wall clock. Mergers and workers share the same sequence.
@@ -154,8 +148,8 @@ impl ChangeHistory {
                     base = head;
                 }
                 EventKind::ExecutionBatchStarted { .. } => newer_batch = true,
-                EventKind::PublicationStarted { repository, .. } if !repository.is_empty() => {
-                    repo = PathBuf::from(repository);
+                EventKind::PublicationStarted { repository, .. } => {
+                    started = (!repository.is_empty() && !base.is_empty()).then_some((repository, base));
                 }
                 // A graph edit retires its old delivery. The sidecar can still
                 // contain the last whole publication until a new one commits.
@@ -164,20 +158,20 @@ impl ChangeHistory {
                     ..
                 } => {
                     history.publications.clear();
-                    history.discard_publication = true;
+                    history.last_publication = None;
+                    started = None;
                 }
                 EventKind::PublicationCompleted { head } => {
-                    history.discard_publication = false;
+                    let Some((repository, input)) = started.take() else { continue };
+                    if head.is_empty() { continue; }
                     history.last_publication = Some(event.sequence);
                     newer_batch = false;
-                    if !base.is_empty() && !repo.as_os_str().is_empty() && !head.is_empty() {
-                        history.publications.push(PublicationSpan {
-                            repository: repo.clone(),
-                            base: base.to_owned(),
-                            head: head.clone(),
-                            position: (event.sequence, 0),
-                        });
-                    }
+                    history.publications.push(PublicationSpan {
+                        repository: PathBuf::from(repository),
+                        base: input.to_owned(),
+                        head: head.clone(),
+                        position: (event.sequence, 0),
+                    });
                 }
                 kind => {
                     if let EventKind::GraphRevised {
@@ -201,35 +195,10 @@ impl ChangeHistory {
                 }
             }
         }
-        // Older checkpoints may have only the receipt, with no start event.
-        let receipt = state
-            .publication
-            .as_ref()
-            .filter(|_| !scoped && !newer_batch && !history.discard_publication);
-        let latest = receipt.and_then(|p| {
-            let head = p.head.as_ref().filter(|head| !head.is_empty())?;
-            let repository = if p.repository.is_empty() {
-                repository
-            } else {
-                PathBuf::from(&p.repository)
-            };
-            (!repository.as_os_str().is_empty()).then(|| PublicationSpan {
-                repository,
-                base: state.publication_base().to_owned(),
-                head: head.clone(),
-                position: history.publication(),
-            })
-        });
-        if let Some(span) = latest {
-            if history
-                .publications
-                .last()
-                .is_some_and(|last| last.head == span.head)
-            {
-                history.publications.pop();
-            }
-            history.publications.push(span);
-        } else {
+        // The receipt can retire a published range, but cannot invent one.
+        if newer_batch || history.latest().is_some_and(|span| {
+            state.publication.as_ref().and_then(|p| p.head.as_ref()) != Some(&span.head)
+        }) {
             history.publications.clear();
         }
         // A partial snapshot may append its fallback Planner log without a
@@ -324,10 +293,6 @@ impl ChangeHistory {
             .partition_point(|log| self.plan(log) <= position)..]
     }
 
-    pub(crate) fn publication(&self) -> Position {
-        (self.last_publication.unwrap_or(i64::MAX), 0)
-    }
-
     pub(super) fn latest(&self) -> Option<&PublicationSpan> {
         self.publications.last()
     }
@@ -337,10 +302,7 @@ impl ChangeHistory {
         guard: &'a FileChangesCache,
         run: &str,
     ) -> Option<(Position, &'a FileChangeSummary)> {
-        if self.discard_publication {
-            return None;
-        }
-        Some((self.publication(), guard.publication_changes.get(run)?))
+        Some(((self.last_publication?, 0), guard.publication_changes.get(run)?))
     }
 
     /// A missing Git object and a confirmed lack of changes are different.
@@ -348,7 +310,6 @@ impl ChangeHistory {
     /// even when its Git objects have been reclaimed and it has no node ID.
     pub(crate) fn published_path<T>(
         &self,
-        root: &Path,
         run: &str,
         path: &str,
         mut read: impl FnMut(&PublicationSpan) -> Option<T>,
@@ -370,7 +331,6 @@ impl ChangeHistory {
                 Some(_) => {}
                 None => {
                     if span.position == latest.position {
-                        hydrate_run(root, run);
                         let known = cache().lock().ok().and_then(|guard| {
                             let (_, rows) = self.published_rows(&guard, run)?;
                             // Publication summaries use the Git path map's key
@@ -398,7 +358,7 @@ impl ChangeHistory {
         }
         Some(match missing {
             Some(at) => PublishedPath::Uncertain { at },
-            None => PublishedPath::Unchanged,
+            None => PublishedPath::Unchanged { at: latest.position },
         })
     }
 }
@@ -458,12 +418,38 @@ pub(crate) enum PublishedPath<T> {
     Uncertain {
         at: Position,
     },
-    Unchanged,
+    Unchanged { at: Position },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_receipt_alone_cannot_establish_a_publication_diff() {
+        let mut state = Snapshot {
+            base: "not-an-event".into(),
+            publication: Some(crate::model::Publication {
+                repository: "repo".into(), heads: Vec::new(), status: "completed".into(),
+                head: Some("published".into()), error: None, started_at: 1, completed_at: Some(2),
+            }),
+            ..Default::default()
+        };
+        assert!(ChangeHistory::for_run(&state).latest().is_none());
+        let event = |sequence, kind| crate::model::Event { sequence, timestamp: 1, kind };
+        state.events = vec![
+            event(1, EventKind::SourceSnapshotted { head: "base".into() }),
+            event(3, EventKind::PublicationCompleted { head: "published".into() }),
+        ];
+        assert!(ChangeHistory::for_run(&state).latest().is_none());
+        state.events.insert(1, event(2, EventKind::PublicationStarted {
+            repository: "repo".into(), heads: vec!["input".into()],
+        }));
+        let history = ChangeHistory::for_run(&state);
+        let span = history.latest().unwrap();
+        assert_eq!(span.base, "base");
+        assert_eq!(span.position, (3, 0));
+    }
 
     #[test]
     fn changed_path_precedence_is_the_same_for_counts_and_previews() {

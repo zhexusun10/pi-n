@@ -3,6 +3,7 @@
 // scripted. Verifies the node stays running while the job is pending and only
 // completes after the job finishes and the wake turn settles.
 import assert from 'node:assert/strict';
+import { apiPost } from './fixtures/api-post.ts';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
@@ -120,9 +121,7 @@ test('a Graph node stays running until its background Bash job finishes', { time
     backend?.stdout.destroy(); backend?.stderr.destroy();
   }
   async function api(command, body) {
-    const response = await fetch(`http://127.0.0.1:${ready.port}/api/${command}`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: signal(),
-    });
+    const response = await apiPost(ready.port, command, body, signal());
     assert.ok(response.ok, `${command}: ${response.status} ${response.ok ? '' : await response.text()}`);
     const payload = await response.json();
     assert.ok(!payload.error, `${command}: ${payload.error}`);
@@ -146,7 +145,7 @@ test('a Graph node stays running until its background Bash job finishes', { time
     } } }));
     await start();
     const config = { repository: source, model: modelId, thinkingLevel: 'off', maxParallel: 1,
-      autoApprove: false, postTaskReview: false, plannerWriteTools: true };
+      autoApprove: false, postTaskReview: false, isolatedWorkspacesEnabled: true };
     const graph = { edges: [], nodes: [{ id: 'worker', task: 'BG_WORKER', isolatedWorkspace: true }] };
     const created = await api('save_graph', { config, originalGoal: 'Graph background job hold', graph });
     const { runId } = created;

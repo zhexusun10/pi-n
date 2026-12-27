@@ -42,7 +42,7 @@ fn node_edit_reserves_the_marker_before_touching_pi_and_recovers_the_same_writer
         let mut recovered = Runtime::open(&root).unwrap();
         let Some(EventKind::ConversationEdited { session_cut: Some(cut), .. }) =
             recovered.state.pending_node_edit("task") else { panic!("missing edit") };
-        let marker = cut.marker.clone().unwrap();
+        let marker = cut.marker.clone();
         let expected = [before.as_slice(), marker.as_bytes()].concat();
         let seal = cut.writer_seal;
         let view = crate::snapshot_view::snapshot_metadata(&recovered.state).unwrap();
@@ -58,7 +58,7 @@ fn node_edit_reserves_the_marker_before_touching_pi_and_recovers_the_same_writer
         }
         let replacement = recovered.jobs().unwrap().remove(0);
         assert_eq!(replacement.task, "replacement");
-        assert_eq!(replacement.edit_seal, Some(seal));
+        assert_eq!(replacement.writer_seal, Some(seal));
         assert_eq!(fs::read(&file).unwrap(), expected);
         assert_eq!(recovered.state.events.iter().filter(|event|
             matches!(event.kind, EventKind::ConversationEdited { .. })).count(), 1);
@@ -150,7 +150,9 @@ fn editing_an_earlier_serial_turn_branches_pi_and_supersedes_later_executions() 
 #[test]
 fn editing_a_repeated_steer_uses_its_log_cursor_and_can_reedit_the_retained_prefix() {
     for route in ["serial", "graph"] {
-        let (_temp, _source, mut runtime) = setup(true, single());
+        let mut graph = single();
+        graph.nodes[0].isolated_workspace = Some(false);
+        let (_temp, _source, mut runtime) = setup(true, graph);
         runtime.set_route(route).unwrap();
         runtime.approve().unwrap();
         let mut first = runtime.jobs().unwrap().remove(0);
@@ -194,13 +196,13 @@ fn editing_a_repeated_steer_uses_its_log_cursor_and_can_reedit_the_retained_pref
                 text: output,
             })
             .unwrap();
-        for _ in 0..2 {
+        for request_id in ["earlier", "later"] {
             runtime
                 .emit(EventKind::Steered {
                     execution_id: first.execution.id.clone(),
                     node: "task".into(),
                     instruction: "继续 中文🚀".into(),
-                    request_id: None,
+                    request_id: request_id.into(),
                     images: None,
                 })
                 .unwrap();
@@ -379,11 +381,15 @@ fn reordered_execution_edits_keep_only_prior_deliveries_after_replay() {
     // timestamps, even after Pi's rewrite, cannot distinguish these rows.
     for id in ["later", "selected", "second", "withdrawn", "first"] {
         runtime.emit(EventKind::Steered {
-            execution_id: e.id.clone(), node: e.node.clone(), request_id: Some(id.into()),
+            execution_id: e.id.clone(), node: e.node.clone(), request_id: id.into(),
             instruction: "same".into(), images: None,
         }).unwrap();
         submissions.insert(id, runtime.state.events.last().unwrap().sequence);
     }
+    runtime.emit(EventKind::NodeSteerStatus {
+        execution_id: e.id.clone(), request_id: "withdrawn".into(),
+        status: DeliveryStatus::Withdrawn, error: None,
+    }).unwrap();
     runtime.emit(EventKind::SteersWithdrawn {
         execution_id: e.id.clone(), message_sequences: vec![submissions["withdrawn"]],
     }).unwrap();
@@ -479,7 +485,7 @@ fn inherited_edits_cut_the_delivery_log_and_only_move_the_current_writer() {
         rt.emit(EventKind::Steered {
             execution_id: original.id.clone(),
             node: "task".into(),
-            request_id: Some(id.into()),
+            request_id: id.into(),
             instruction: "again".into(),
             images: None,
         })
@@ -604,7 +610,7 @@ fn inherited_edits_cut_the_delivery_log_and_only_move_the_current_writer() {
     let check_cut = |rt: &Runtime, id: &str, writer_id: &str, kept: &[i64]| {
         assert!(matches!(rt.state.pending_node_edit("task"),
             Some(EventKind::ConversationEdited {from_execution_id, writer_execution_id:Some(w),
-                from_event_sequence, from_output_offset:Some(end),retained_steer_sequences:Some(ids),first_turn:false,..})
+                from_event_sequence, from_output_offset:Some(end),retained_steer_sequences:ids,first_turn:false,..})
                 if from_execution_id == &original.id && w == writer_id && *from_event_sequence == start
                     && *end == offsets[id] && ids == kept));
         let branch = rt.state.execution_branch();
@@ -831,33 +837,34 @@ fn a_text_only_edit_scans_only_the_retained_prefix() {
 fn editing_a_consumed_steer_keeps_the_opening_task_and_branches_at_the_steer() {
     for route in ["serial", "graph"] {
         for running in [true, false] {
-            let (_temp, _source, mut runtime) = setup(true, single());
+            let mut graph = single();
+            graph.nodes[0].isolated_workspace = Some(false);
+            let (_temp, _source, mut runtime) = setup(true, graph);
             runtime.set_route(route).unwrap();
             runtime.approve().unwrap();
             let mut first = runtime.jobs().unwrap().remove(0);
             prepare_edit_job(&mut runtime, &mut first);
-            for instruction in ["earlier steer", "steer this work"] {
+            let mut retained = Vec::new();
+            let mut output = String::new();
+            for (i, instruction) in ["earlier steer", "steer this work"].into_iter().enumerate() {
+                let request = Uuid::new_v4().to_string();
                 runtime
                     .emit(EventKind::Steered {
                         execution_id: first.execution.id.clone(),
                         node: "task".into(),
                         instruction: instruction.into(),
-                        request_id: None,
+                        request_id: request.clone(),
                         images: None,
                     })
                     .unwrap();
+                if i == 0 { retained.push(runtime.state.events.last().unwrap().sequence); }
+                output.push_str(&format!("{}\n", serde_json::json!({
+                    "type":"message_start", "piNRequestId":request, "message":{
+                        "role":"user", "content":instruction,"timestamp":first.execution.started_at
+                    }
+                })));
             }
-            let steer_sequence = runtime.state.events.last().unwrap().sequence;
-            // An equal anonymous input returned to the composer is not a
-            // second possible anchor. A foreign recall cannot erase the first.
-            runtime.emit(runtime.state.events.last().unwrap().kind.clone()).unwrap();
-            let recalled = runtime.state.events.last().unwrap().sequence;
-            for (owner, sequence) in [("wrong", steer_sequence), (first.execution.id.as_str(), recalled)] {
-                runtime.emit(EventKind::SteersWithdrawn {
-                    execution_id: owner.to_owned(),
-                    message_sequences: vec![sequence],
-                }).unwrap();
-            }
+            runtime.emit(EventKind::Output { execution_id:first.execution.id.clone(), text:output }).unwrap();
             let session_dir = runtime.root.join("sessions").join(&first.execution.id);
             fs::create_dir_all(&session_dir).unwrap();
             let file = session_dir.join(format!("test_{}.jsonl", first.execution.session_id));
@@ -899,7 +906,8 @@ fn editing_a_consumed_steer_keeps_the_opening_task_and_branches_at_the_steer() {
             );
             assert_eq!(replayed.graph.nodes[0].task, original_task);
             assert!(matches!(&replayed.events.last().unwrap().kind,
-                EventKind::ConversationEdited { first_turn: false, from_event_sequence, .. } if *from_event_sequence == steer_sequence));
+                EventKind::ConversationEdited { first_turn: false, retained_steer_sequences, .. }
+                    if retained_steer_sequences == &retained));
             let branched = fs::read_to_string(&file).unwrap();
             assert!(
                 branched.starts_with(&history),
@@ -1248,6 +1256,7 @@ fn editing_graph_node_uses_earlier_checkpoint_and_propagates_change() {
     runtime.approve().unwrap();
     let mut first = runtime.jobs().unwrap().remove(0);
     prepare_edit_job(&mut runtime, &mut first);
+    record_pi_turn(&mut runtime, &first, "first");
     runtime
         .finish(
             &first.execution,
@@ -1262,7 +1271,18 @@ fn editing_graph_node_uses_earlier_checkpoint_and_propagates_change() {
         )
         .unwrap();
     runtime.intervene("parent", "later").unwrap();
-    let later = runtime.jobs().unwrap().remove(0);
+    let mut later = runtime.jobs().unwrap().remove(0);
+    prepare_edit_job(&mut runtime, &mut later);
+    if let Some(source) = &later.session_fork {
+        let dir = runtime.node_session_directory(&later.execution).unwrap();
+        if crate::session_branch::find_session_path(&dir, &later.execution.session_id).unwrap().is_none() {
+            crate::session_branch::fork_session(
+                &runtime.node_session_directory(source).unwrap(), &source.session_id, Path::new(&source.worktree),
+                &dir, &later.execution.session_id, Path::new(&later.execution.worktree),
+            ).unwrap();
+        }
+    }
+    record_pi_turn(&mut runtime, &later, "later");
     runtime
         .finish(
             &later.execution,
@@ -1271,17 +1291,7 @@ fn editing_graph_node_uses_earlier_checkpoint_and_propagates_change() {
         .unwrap();
     // The follow-up returned the same result, so the descendant stays valid.
     assert_eq!(runtime.state.nodes["child"].status, "completed");
-    let session_dir = runtime.root.join("sessions").join(&first.execution.id);
-    fs::create_dir_all(&session_dir).unwrap();
-    fs::create_dir_all(&first.execution.worktree).unwrap();
-    let file = session_dir.join(format!("test_{}.jsonl", first.execution.session_id));
-    fs::write(&file, [
-        serde_json::json!({"type":"session", "version":3, "piNFormat":1, "piNRunId":runtime.state.run_id, "id":first.execution.session_id, "cwd":first.execution.worktree}),
-        serde_json::json!({"type":"message", "id":"start", "parentId":null, "message":{"role":"user", "content":"parent", "timestamp":first.execution.started_at}}),
-        serde_json::json!({"type":"message", "id":"answer", "parentId":"start", "message":{"role":"assistant", "content":[]}}),
-        serde_json::json!({"type":"message", "id":"next", "parentId":"answer", "message":{"role":"user", "content":"later", "timestamp":later.execution.started_at}}),
-    ].iter().map(|e| format!("{e}\n")).collect::<String>()).unwrap();
-    let held_batch = runtime.state.private_batch.clone();
+    let placement = runtime.state.graph.nodes[0].isolated_workspace;
     runtime
         .edit_node_message(
             "parent",
@@ -1291,14 +1301,10 @@ fn editing_graph_node_uses_earlier_checkpoint_and_propagates_change() {
             None,
         )
         .unwrap();
-    assert_eq!(runtime.state.private_batch, held_batch);
+    assert_eq!(runtime.state.graph.nodes[0].isolated_workspace, placement);
     assert_eq!(
-        runtime
-            .store
-            .load(&runtime.state.run_id)
-            .unwrap()
-            .private_batch,
-        held_batch
+        runtime.store.load(&runtime.state.run_id).unwrap().graph.nodes[0].isolated_workspace,
+        placement
     );
     assert_eq!(runtime.state.graph.nodes[0].task, "edited parent");
     assert_eq!(
@@ -1328,10 +1334,9 @@ fn editing_graph_node_uses_earlier_checkpoint_and_propagates_change() {
         new_job.execution.worktree, first.execution.worktree,
         "a history edit cannot overwrite the unedited descendant's unpublished view"
     );
-    assert_eq!(
-        new_job.session_fork.as_ref().unwrap().id,
-        first.execution.id
-    );
+    assert!(new_job.session_fork.as_ref().is_some_and(|writer| writer.id == later.execution.id)
+        || new_job.execution.session_id == later.execution.session_id,
+        "the replacement must descend from the active Pi writer");
     assert_eq!(new_job.execution.before, first.execution.before);
     assert_eq!(new_job.task, "edited parent");
     // The edited run changed the result, so the descendant recomputes.

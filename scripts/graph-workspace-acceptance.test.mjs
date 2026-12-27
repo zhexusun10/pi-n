@@ -1,6 +1,7 @@
 // Production backend, pinned Pi and native platform launchers. Only the
 // provider's responses are scripted; no model, credentials or fixture engine.
 import assert from 'node:assert/strict';
+import { apiPost } from './fixtures/api-post.ts';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
@@ -187,9 +188,7 @@ test('private Graph paths stay separate from the source Planner across recovery'
     backend?.stderr.destroy();
   }
   async function post(command, body) {
-    const response = await fetch(`http://127.0.0.1:${ready.port}/api/${command}`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: signal(),
-    });
+    const response = await apiPost(ready.port, command, body, signal());
     assert.ok(response.ok, `${command}: ${response.status} ${response.ok ? '' : await response.text()}`);
     return response;
   }
@@ -225,7 +224,7 @@ test('private Graph paths stay separate from the source Planner across recovery'
     } } }));
     await start();
     const config = { repository: source, model: modelId, thinkingLevel: 'off', maxParallel: ids.length,
-      autoApprove: false, postTaskReview: false, plannerWriteTools: true };
+      autoApprove: false, postTaskReview: false, isolatedWorkspacesEnabled: true };
     const graph = { edges: [],
       nodes: ids.map(id => ({ id, task: `PATH_WORKER:${id}`, isolatedWorkspace: true })) };
     const created = await api('save_graph', { config, originalGoal: 'Verify private workspace paths', graph });
@@ -235,7 +234,7 @@ test('private Graph paths stay separate from the source Planner across recovery'
     const active = await waitForGraphTools({ t, until, snapshot, started: () => calls > 0 },
       state => held === 'initial' && state.executions.filter(execution => execution.status === 'completed').length === ids.length - 1 && state,
       'Private Graph tools did not finish', 120_000);
-    assert.deepEqual(active.privateBatch, [], 'Explicit workspace choices must not reserve a legacy batch');
+    assert.equal(Object.hasOwn(active, 'privateBatch'), false);
     const slots = Object.fromEntries(active.executions.map(execution => [execution.node, execution]));
     const physical = await Promise.all(ids.map(id => realpath(slots[id].worktree)));
     assert.equal(new Set([await realpath(source), ...physical]).size, ids.length + 1);

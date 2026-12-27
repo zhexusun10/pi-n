@@ -1,4 +1,5 @@
 // Keep the session's tool policy separate from Pi's native discovery and execution.
+import { markScriptOnly } from './codemode-request.ts';
 import { syncScriptJobCommand, withBackgroundCodemode } from './codemode-background.ts';
 import { applyMcpExposure, loadPiNMcpConfig } from './mcp-config.ts';
 import { bindDiscoveryLoadout, codeModeEntry, restoreCodeMode, scriptToolOwner, type CodeMode, type McpDiscovery } from './tool-registry.ts';
@@ -94,6 +95,9 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
       mode = next;
       selection?.preview('model');
       bridge.setCodeMode?.(scriptToolOwner(ctx.modelRegistry) === 'workspace' && pi.getActiveTools().includes('codemode'));
+    });
+    pi.on('context_with_system', ({ messages }) => {
+      if (selection?.scriptOnly) markScriptOnly(messages);
     });
     pi.on('message_start', ({ message }) => { if (message.role === 'assistant') selection?.finishRequest(); });
     pi.on('session_shutdown', release);

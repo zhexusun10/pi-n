@@ -1,65 +1,40 @@
-//! Only a provider diagnostic or a legacy record lacks a structured cause.
+//! Provider diagnostics are classified before the failure event is written.
 //! Local failures must never acquire recovery authority from their wording.
 //! The durable kind, not localized display text, drives replay and recovery.
 use serde::{Deserialize, Serialize};
 
 const UPSTREAM_BLOCKED: &str = "Required upstream branch failed or is blocked";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FailureKind {
-    UserPaused,
-    UserStopped,
-    HostInterrupted,
-    ProcessInterrupted,
-    WorkspaceDisk,
-    Authentication,
-    Transport,
-    SessionStart,
-    WorkspaceConflict,
-    /// Admission stopped before Started. No attempt owns this block.
-    Admission,
-    UpstreamBlocked,
-    Persistence,
-    Protocol,
-    Unknown,
+wire_enum! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+    #[serde(rename_all = "snake_case")]
+    pub enum FailureKind {
+        UserPaused,
+        UserStopped,
+        HostInterrupted,
+        ProcessInterrupted,
+        WorkspaceDisk,
+        Authentication,
+        Transport,
+        SessionStart,
+        WorkspaceConflict,
+        /// Admission stopped before Started. No attempt owns this block.
+        Admission,
+        UpstreamBlocked,
+        Persistence,
+        Protocol,
+        Unknown,
+    }
 }
 
 impl super::NodeState {
     pub(crate) fn failure(&self) -> Option<FailureKind> {
-        self.error.as_deref().map(|text| {
-            self.failure_kind
-                .unwrap_or_else(|| FailureKind::legacy(text))
-        })
+        matches!(self.status.as_str(), "failed" | "blocked")
+            .then(|| self.failure_kind.unwrap_or(FailureKind::Unknown))
     }
 }
 
 impl FailureKind {
-    fn legacy(message: &str) -> Self {
-        if message == UPSTREAM_BLOCKED {
-            Self::UpstreamBlocked
-        } else if message.starts_with("Cannot persist Pi output:")
-            || message.starts_with("Output writer ")
-        {
-            Self::Persistence
-        } else if message.starts_with("Application stopped during this execution") {
-            Self::HostInterrupted
-        } else if message.starts_with("Cannot resume node session")
-            || message.starts_with("Cannot open node session")
-        {
-            Self::SessionStart
-        } else if message.contains("Workspace composition blocked")
-            || message.contains("Workspace composition failed")
-            || message.contains("Merger:")
-        {
-            Self::WorkspaceConflict
-        } else if is_interrupted_error(message) {
-            Self::ProcessInterrupted
-        } else {
-            Self::provider(message)
-        }
-    }
-
     fn provider(message: &str) -> Self {
         if is_credential_error(message) {
             Self::Authentication
@@ -89,15 +64,22 @@ impl FailureKind {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExecutionFailure {
     error: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    failure_kind: Option<FailureKind>,
-    /// Only an in-place, blocked follow-up can retain a writer at failure.
-    /// A legacy failure or a failed read cannot authorize a later tip edit.
+    failure_kind: FailureKind,
+    /// Pin the writer for a tip edit only when failure preceded delivery.
+    /// A failed read can defer retry, but cannot authorize a tip edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preflight_writer_seal: Option<[u8; 20]>,
+    /// The RPC signal is provisional. Only the runtime can turn it into
+    /// durable recovery evidence after checking the output and Pi writer.
+    #[serde(skip)]
+    pub(crate) prompt_rejected: bool,
     /// Keep claims pending until admission rechecks the Pi append window.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) input_pending: bool,
+    /// The pause won publication, not termination. A worker that returned
+    /// normally cannot prove a queue interruption.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    completion_discarded: bool,
 }
 
 impl ExecutionFailure {
@@ -111,19 +93,37 @@ impl ExecutionFailure {
         Self::new(FailureKind::provider(&message), message)
     }
 
+    /// Only the negative response to the dispatch RPC has this meaning.
+    /// An assistant error with identical text is not a prompt rejection.
+    pub(crate) fn rejected_prompt(message: String) -> Self {
+        Self { prompt_rejected: true, ..Self::provider(message) }
+    }
+
+    pub(crate) fn settle_input(&mut self, pending: bool, seal: Option<[u8; 20]>) {
+        self.prompt_rejected = false;
+        self.input_pending = pending;
+        self.preflight_writer_seal = seal;
+    }
+
+    pub(crate) fn pending_writer_seal(&self) -> Option<&[u8; 20]> {
+        self.preflight_writer_seal.as_ref().filter(|_| self.input_pending)
+    }
+
     pub fn new(kind: FailureKind, message: impl Into<String>) -> Self {
         Self {
-            failure_kind: Some(kind),
+            failure_kind: kind,
             preflight_writer_seal: None,
+            prompt_rejected: false,
             input_pending: false,
+            completion_discarded: false,
             error: message.into(),
         }
     }
 
-    pub(crate) fn preflight_conflict(message: String, seal: Option<[u8; 20]>) -> Self {
+    pub(crate) fn unpublished_completion() -> Self {
         Self {
-            preflight_writer_seal: seal,
-            ..Self::new(FailureKind::WorkspaceConflict, message)
+            completion_discarded: true,
+            ..Self::new(FailureKind::UserPaused, "执行已返回，但暂停请求先提交；本次结果未发布。")
         }
     }
 
@@ -131,21 +131,19 @@ impl ExecutionFailure {
     // infer edit authority from the display text of an untyped failure.
     pub(crate) fn blocked_writer_seal(&self) -> Option<&[u8; 20]> {
         match self.failure_kind {
-            Some(FailureKind::WorkspaceConflict) => self.preflight_writer_seal.as_ref(),
+            FailureKind::WorkspaceConflict => self.preflight_writer_seal.as_ref(),
             _ => None,
         }
     }
 
     pub fn kind(&self) -> FailureKind {
         self.failure_kind
-            .unwrap_or_else(|| FailureKind::legacy(&self.error))
     }
-    // Only a recorded cause can authorize returning queued input. Legacy
-    // diagnostics may be classified for display, never as proof of a user stop.
+
     pub(crate) fn user_interrupted(&self) -> bool {
-        matches!(
+        !self.completion_discarded && matches!(
             self.failure_kind,
-            Some(FailureKind::UserPaused | FailureKind::UserStopped)
+            FailureKind::UserPaused | FailureKind::UserStopped
         )
     }
     pub fn as_str(&self) -> &str {
@@ -175,31 +173,6 @@ impl From<&str> for ExecutionFailure {
     }
 }
 
-/// Text-only fallback for records that predate typed process exits.
-fn is_interrupted_error(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    lower.contains("application stopped during this execution")
-        || lower.contains("execution was interrupted")
-        || lower.contains("merger interrupted")
-        || lower.contains("0xc000013a")
-        || lower.contains("exit code: 130")
-        || lower.contains("exit code: 143")
-        || lower.contains("signal: sigint")
-        || lower.contains("signal: sigterm")
-        || error.contains("用户已停止本次执行")
-        || error.contains("用户手动暂停")
-        || error.contains("用户已暂停")
-        || error.contains("用户停止")
-        || error.contains("手动暂停")
-        || error.contains("已暂停")
-        || lower.contains("paused by user")
-        || lower.contains("stopped by user")
-        || lower.contains("manually paused")
-        || lower.contains("manually stopped")
-        || lower.contains("user paused")
-        || lower.contains("user stopped")
-}
-
 /// Credential failures live outside the Run: the task and its session are
 /// untouched, only the Provider authorization changed. Re-authenticating in
 /// Settings is the fix, so an explicit Continue may resume the same session
@@ -216,6 +189,7 @@ fn is_credential_error(error: &str) -> bool {
         // A credential that cannot be encoded into an HTTP header fails before
         // the provider request leaves the process. Re-entering the key fixes it.
         || lower.contains("cannot convert argument to a bytestring because the character")
+        || lower.starts_with("no api key found for ")
         || lower.contains("api key auth failed")
         || lower.contains("provider is not configured")
         || lower.contains("invalid_grant")
@@ -293,7 +267,7 @@ mod tests {
             "TLS handshake failed: stream closed",
         ] {
             assert!(is_transport_error(error), "{error}");
-            assert!(!is_interrupted_error(error), "{error}");
+            assert!(!ExecutionFailure::provider(error.into()).kind().interrupted(), "{error}");
         }
         for error in [
             "Provider quota exhausted",
@@ -319,10 +293,11 @@ mod tests {
             "Credential store read failed for openai",
             "API key auth failed for provider openai",
             "Provider is not configured: openai",
+            "No API key found for openai-codex.\n\nUse /login to log into a provider",
             "Cannot convert argument to a ByteString because the character at index 45 has a value of 19978 which is greater than 255.",
         ] {
             assert!(is_credential_error(error), "{error}");
-            assert!(!is_interrupted_error(error), "{error}");
+            assert!(!ExecutionFailure::provider(error.into()).kind().interrupted(), "{error}");
         }
         for error in [
             "Provider quota exhausted",
@@ -336,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn only_legacy_records_infer_host_causes_from_diagnostics() {
+    fn missing_failure_causes_are_rejected_and_provider_text_has_no_local_authority() {
         for (message, expected) in [
             (
                 "Workspace composition blocked: Merger failed: conflict",
@@ -354,9 +329,9 @@ mod tests {
             ),
             (UPSTREAM_BLOCKED, FailureKind::UpstreamBlocked),
         ] {
-            let old: ExecutionFailure =
-                serde_json::from_value(serde_json::json!({"error": message})).unwrap();
-            assert_eq!(old.kind(), expected);
+            assert!(serde_json::from_value::<ExecutionFailure>(serde_json::json!({"error": message})).is_err());
+            let recorded = ExecutionFailure::new(expected, message);
+            assert_eq!(recorded.kind(), expected);
             assert_eq!(
                 ExecutionFailure::provider(message.into()).kind(),
                 FailureKind::Unknown
@@ -381,13 +356,13 @@ mod tests {
     }
 
     #[test]
-    fn runtime_pipeline_failure_kind_survives_localization_and_reads_old_events() {
+    fn runtime_pipeline_failure_kind_survives_localization_and_rejects_untyped_events() {
         let mut value = serde_json::json!({"type":"failed","node":"x","execution_id":"a","error":"unauthorized"});
         let decode = |v| match serde_json::from_value(v).unwrap() {
             EventKind::Failed { error, .. } => error.kind(),
             _ => unreachable!(),
         };
-        assert_eq!(decode(value.clone()), FailureKind::Authentication);
+        assert!(serde_json::from_value::<EventKind>(value.clone()).is_err());
         value["failure_kind"] = "user_paused".into();
         let event: EventKind = serde_json::from_value(value).unwrap();
         let payload = serde_json::to_value(&event).unwrap();
@@ -407,6 +382,6 @@ mod tests {
         };
         assert_eq!(blocked_kind(value), FailureKind::UpstreamBlocked);
         let legacy = serde_json::json!({"type":"blocked","node":"child","error":UPSTREAM_BLOCKED});
-        assert_eq!(blocked_kind(legacy), FailureKind::UpstreamBlocked);
+        assert!(serde_json::from_value::<EventKind>(legacy).is_err());
     }
 }

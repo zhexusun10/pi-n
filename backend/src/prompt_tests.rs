@@ -39,13 +39,31 @@ mod transport;
 mod workspace_inputs;
 
 #[cfg(feature = "fixture")]
-fn create_private_run(runtime: &mut Runtime, graph: Graph, config: Config) -> Result<(), String> {
-    let nodes = graph.nodes.iter().map(|node| node.id.clone()).collect();
+fn create_private_run(runtime: &mut Runtime, mut graph: Graph, mut config: Config) -> Result<(), String> {
+    config.isolated_workspaces_enabled = true;
+    for node in &mut graph.nodes {
+        node.isolated_workspace = Some(true);
+    }
     runtime.create(graph, config)?;
     runtime.set_route("graph")?;
-    runtime.emit(EventKind::WorkspaceIsolationSelected { isolated: true })?;
-    runtime.emit(EventKind::PrivateBatchSelected { nodes })?;
     runtime.store.select_run(Some(&runtime.state.run_id))
+}
+
+#[test]
+fn planner_system_prompt_only_removes_private_workspace_guidance_when_disabled() {
+    let full = bundled_planner_prompt(true);
+    assert_eq!(full, PLANNER_PROMPT.trim());
+    let shared = bundled_planner_prompt(false);
+    let (intro, rest) = full.split_once(" Dependency edges only pass workspaces,").unwrap();
+    let (_, rest) = rest.split_once(" You work in the source workspace:").unwrap();
+    let (rules, end) = rest.split_once("- Choose shared or isolated workspaces").unwrap();
+    let (_, end) = end.split_once('\n').unwrap();
+    assert_eq!(shared, format!("{intro} You work in the source workspace:{rules}{end}"));
+    assert!(!shared.contains("isolated"));
+    assert_eq!(SHARED_REWORK_NOTE, PLANNER_REWORK_NOTE
+        .replace(" or awaiting_integration", "")
+        .replace(" with the updated dependencies' workspace states", ""));
+    assert!(planner_system_prompt(&shared, true).unwrap().contains(PLANNER_REVIEW_RULE));
 }
 
 #[test]
@@ -177,7 +195,7 @@ fn get_merger_prompt_reads_written_disk_prompt_and_falls_back() {
             execution_id: "feat-qa-execution".into(),
             node: "feat_qa".into(),
             instruction: "Keep the public API compatible".into(),
-            request_id: None,
+            request_id: "api".into(),
             images: None,
         })
         .unwrap();
@@ -241,7 +259,7 @@ fn get_merger_prompt_reads_written_disk_prompt_and_falls_back() {
             .insert("feat_qa".into(), NodeState::default());
         runtime.state.batch_handoff = Some(BatchHandoff {
             recovery_execution_ids: vec![],
-            consumers: None,
+            consumers: vec!["feat_qa".into()],
         });
         runtime.state.publication = Some(Publication {
             repository: temp.path().to_string_lossy().into(),

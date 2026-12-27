@@ -47,7 +47,6 @@ impl Runtime {
     }
 
     pub fn result_descriptor(&self) -> Result<crate::environment::ResultDescriptor, String> {
-        self.require_current_file_contract()?;
         self.require_current_batch_result()?;
         let descriptor = self
             .state
@@ -68,9 +67,6 @@ impl Runtime {
             .collect();
         let store = self.environments()?.ok_or("No managed environment store")?;
         for result in &results {
-            if !result.resource_refs.is_empty() {
-                return Err("Unsupported result resource format; publish a new Run".into());
-            }
             store.validate_result_metadata(result)?;
             if result.code_ref != descriptor.result.code_ref {
                 return Err("Published entries do not refer to the same project code".into());
@@ -158,9 +154,6 @@ impl Runtime {
             );
         }
         let config = self.state.config.clone().ok_or("Missing config")?;
-        if !descriptor.result.resource_refs.is_empty() {
-            return Err("Unsupported result resource format; publish a new Run".into());
-        }
         config
             .environment
             .as_ref()
@@ -248,9 +241,6 @@ pub(crate) fn perform_result(
                 let _device = crate::environment_resources::acquire(policy)?;
                 let store = crate::environment::Environments::new(&job.root, &job.run_id, policy)?;
                 store.validate_result(&job.descriptor.result)?;
-                if !job.descriptor.result.resource_refs.is_empty() {
-                    return Err("Unsupported result resource format; publish a new Run".into());
-                }
                 let path = Path::new(&job.descriptor.workspace);
                 let mut exclusions = store.exclusions_at(path, &job.descriptor.result.launch_ref)?;
                 let repository = resolve_repository(&job.root, &job.config)?;
@@ -279,11 +269,7 @@ pub(crate) fn perform_result(
                     {
                         return Err("Published code view changed outside its writer lease".into());
                     }
-                    store.verify_view(
-                        path,
-                        &job.descriptor.result.launch_ref,
-                        &job.descriptor.result.environment_ref,
-                    )?;
+                    store.verify_view(path, &job.descriptor.result)?;
                 }
                 control.check()?;
                 store.record_selected(
@@ -328,7 +314,6 @@ pub(crate) fn perform_result(
                     &job.descriptor.result,
                     generation,
                     &head,
-                    vec![],
                     present && job.retry,
                     !present,
                 )
@@ -386,9 +371,9 @@ pub(crate) fn perform_result(
                     output_limit,
                 )?;
                 control.check()?;
-                let input = store.discover(path, &input, &session)?;
-                exclusions.extend(store.exclusions_at(path, &input.launch_ref)?);
-                store.prove_accelerator(&repository, path, &input)?;
+                let live = store.discover(path, &input, &session)?;
+                exclusions.extend(store.exclusions_at(path, live.launch_ref())?);
+                store.prove_accelerator(&repository, path, &live)?;
                 policy.check_tracked(path)?;
                 let head = workspace::snapshot_node_scoped(
                     path,
@@ -397,19 +382,16 @@ pub(crate) fn perform_result(
                     Some(&job.run_id),
                     &exclusions,
                 )?;
-                let result = store.seal(path, &input, &head, vec![])?;
+                let result = store.seal(path, live, &head)?;
                 let mut descriptor = store.descriptor(&job.run_id, &result)?;
-                if !job.descriptor.entries.is_empty() {
-                    descriptor.schema = job.descriptor.schema;
-                    descriptor.default_entry = job.descriptor.default_entry.clone();
-                    descriptor.entries = job.descriptor.entries.clone();
-                    for entry in descriptor
-                        .entries
-                        .iter_mut()
-                        .filter(|entry| entry.workspace == descriptor.workspace)
-                    {
-                        entry.result = result.clone();
-                    }
+                descriptor.default_entry = job.descriptor.default_entry.clone();
+                descriptor.entries = job.descriptor.entries.clone();
+                for entry in descriptor
+                    .entries
+                    .iter_mut()
+                    .filter(|entry| entry.workspace == descriptor.workspace)
+                {
+                    entry.result = result.clone();
                 }
                 Ok((
                     String::from_utf8(output).map_err(|e| e.to_string())?,

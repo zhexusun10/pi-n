@@ -25,21 +25,13 @@ pub(crate) struct PlannerHistoryFacts {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(type = "number", optional)]
     pending_edit_sequence: Option<i64>,
-    #[ts(type = "number[]")]
-    unresolved_edits: Vec<i64>,
 }
 
 impl PlannerBranch {
-    pub(crate) fn facts(mut self, state: &Snapshot) -> PlannerHistoryFacts {
+    pub(crate) fn facts(self, state: &Snapshot) -> PlannerHistoryFacts {
         let mut replacements = Vec::new();
-        let mut unresolved_edits = Vec::new();
         for turn in &self.turns {
-            // Retiring a replacement does not undo the cut it made in
-            // the preceding log. That log may still need row-level clipping.
-            if turn.unresolved {
-                unresolved_edits.push(turn.sequence);
-            }
-            if !turn.replacement || !self.input_active(turn.sequence) {
+            if turn.reserved.is_none() || !self.input_active(turn.sequence) {
                 continue;
             }
             if let Some(attempt) = &turn.attempt {
@@ -51,26 +43,6 @@ impl PlannerBranch {
                 }
             }
         }
-        if let Some(opening) = self.legacy_opening {
-            // Retirement of an old log is different from retirement of a
-            // submission. A later message may reuse the old planning ID.
-            for (id, &index) in &self.by_id {
-                if self.turns[index].sequence < opening {
-                    self.removed_planning_ids.insert(id.clone());
-                    self.prefixes.remove(id);
-                }
-            }
-            for event in state.events.iter().take_while(|e| e.sequence < opening) {
-                if matches!(
-                    event.kind,
-                    EventKind::PlannerConversationEdited { .. }
-                        | EventKind::PlannerSteerSubmitted { .. }
-                        | EventKind::ConversationBranched { .. }
-                ) {
-                    self.removed_input_sequences.insert(event.sequence);
-                }
-            }
-        }
         let mut prefixes: Vec<_> = self.prefixes.into_values().collect();
         prefixes.sort_unstable_by(|a, b| a.planning_id.cmp(&b.planning_id));
         PlannerHistoryFacts {
@@ -79,7 +51,6 @@ impl PlannerBranch {
             prefixes,
             replacements,
             pending_edit_sequence: state.pending_planner_edit().map(|pending| pending.sequence),
-            unresolved_edits,
         }
     }
 }
@@ -249,17 +220,7 @@ impl ExecutionBranch {
                 }
                 EventKind::Steered { execution_id, .. }
                 | EventKind::MergerContinued { execution_id, .. } => {
-                    // A pre-index prefix still needs its bounded original log
-                    // to match user rows. Never guess across the first cut.
-                    match self.prefixes.get(execution_id) {
-                        Some(p)
-                            if p.steers.is_none()
-                                && matches!(p.extent, LogExtent::Bounded(end) if end > 0) =>
-                        {
-                            seq < p.before
-                        }
-                        _ => self.steer_visible(&superseded, &visible, execution_id, seq),
-                    }
+                    self.steer_active(&superseded, execution_id, seq)
                 }
                 _ => continue,
             };

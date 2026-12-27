@@ -9,16 +9,10 @@ pub(super) fn commit(
     candidate: Candidate,
 ) -> ApiResult<Snapshot> {
     let Candidate { mut graph, metrics } = candidate;
-    // Only historical/imported graphs without any workspace choices use
-    // batch scheduling. An omitted field in a new plan means shared source,
-    // even if every node omitted it. Normalize before revision analysis.
+    // Resolve placement before revision analysis, including plans in which
+    // every node omitted the optional workspace field.
     if turn.input.request.target.mode() == "graph" {
-        graph.normalize_workspaces(
-            turn.input.kind.initial()
-                || turn.input.original_graph.as_ref().is_some_and(|old| {
-                    old.nodes.is_empty() || old.planner_workspaces()
-                }),
-        );
+        graph.normalize_workspaces(turn.input.request.config.isolated_workspaces_enabled);
     }
     let mut summary = PlanningSummary {
         status: Some("success".into()),
@@ -54,7 +48,7 @@ pub(super) fn commit(
                 "Delivery changed while the Planner was reviewing it.",
             ));
         }
-        apply(&mut runtime, &turn.input, graph, &mut summary)?;
+        apply(&mut runtime, &turn.input, graph, &summary)?;
         let repository = if runtime.state.phase == RunPhase::Completed
             && !runtime.is_serial()
             && !lifecycle.service.driving.load(Ordering::SeqCst)
@@ -126,7 +120,7 @@ fn apply(
     runtime: &mut Runtime,
     input: &Admitted,
     graph: Graph,
-    summary: &mut PlanningSummary,
+    summary: &PlanningSummary,
 ) -> ApiResult<()> {
     let request = &input.request;
     // A settings save during Pi execution must decide this draft's approval.

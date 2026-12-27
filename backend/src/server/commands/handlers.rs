@@ -46,7 +46,7 @@ pub(super) fn poll_snapshot(Request { service, body, .. }: Request<'_>) -> ApiRe
         });
     }
     if poll.delta && metadata {
-        if let Some(delta) = runtime.output_delta(requested, &version, poll.execution_updates == Some(true)).map_err(ApiError::internal)? {
+        if let Some(delta) = runtime.output_delta(requested, &version).map_err(ApiError::internal)? {
             drop(runtime);
             trace_poll(acquired, "output");
             return value(SnapshotPollResponse {
@@ -60,7 +60,7 @@ pub(super) fn poll_snapshot(Request { service, body, .. }: Request<'_>) -> ApiRe
     let captured = if metadata {
         runtime.browser_metadata().map_err(ApiError::internal)?
     } else {
-        Arc::new(value(&runtime.state)?)
+        Arc::new(snapshot_wire(&runtime.state, false).map_err(ApiError::internal)?)
     };
     drop(runtime);
     trace_poll(acquired, "projection");
@@ -140,7 +140,16 @@ pub(super) fn read_history(r: Request<'_>) -> ApiResult<Value> {
                 .map_err(ApiError::internal)?,
         );
     }
-    r.snapshot(history(id, r.service)?)
+    let state = history(id, r.service)?;
+    if !r.metadata() {
+        // Raw diagnostic trace, not a workbench view or a delta base.
+        let mut trace = value(state)?;
+        if r.compact() {
+            compact(&mut trace);
+        }
+        return Ok(trace);
+    }
+    r.snapshot(state)
 }
 
 pub(super) fn extensions(request: Request<'_>) -> ApiResult<Value> {
@@ -223,7 +232,7 @@ pub(super) fn launch_result(Request { body, service, .. }: Request<'_>) -> ApiRe
         .transpose()?;
     let (owner, job, control) = {
         let mut runtime = service.runtime.lock()?;
-        if body["runId"].as_str().is_some_and(|id| id != runtime.state.run_id) {
+        if explicit_run(&body)? != runtime.state.run_id {
             return Err(ApiError::conflict("Run changed before launching its result"));
         }
         if service.driving.load(Ordering::SeqCst) || service.planning.load(Ordering::SeqCst) {
@@ -336,7 +345,7 @@ pub(super) fn planning_output(Request { service, body, .. }: Request<'_>) -> Api
         body.get("limit")
             .map(|_| argument(&body, "limit"))
             .transpose()?,
-        transcript::parse_requested_projection(&body, true),
+        transcript::parse_requested_projection(&body, true).map_err(ApiError::invalid)?,
         Some(&body),
         service,
     )

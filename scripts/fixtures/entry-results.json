@@ -1,0 +1,20 @@
+{
+  "manual": { "status": "awaiting_approval", "notice": "proposal", "frame": { "type": "error", "code": "incomplete" } },
+  "approved": { "status": "pending", "frame": { "type": "error", "code": "incomplete" } },
+  "delivered": { "status": "completed", "notice": "worker", "frame": { "type": "complete" } },
+  "disabled": { "status": "completed", "notice": "worker", "frame": { "type": "complete" } },
+  "stop-intent": { "status": "pending", "frame": { "type": "error", "code": "incomplete" } },
+  "reviewing": { "status": "completed", "notice": "worker", "frame": { "type": "complete" } },
+  "unverified": { "status": "completed", "notice": "worker", "frame": { "type": "complete" } },
+  "followup": { "status": "completed", "notice": "answer", "frame": { "type": "complete" } },
+  "retry": { "status": "completed", "notice": "worker", "frame": { "type": "complete" } },
+  "verified": { "status": "completed", "notice": "worker", "frame": { "type": "complete" } },
+  "direct": { "status": "completed", "notice": "worker", "frame": { "type": "complete" } },
+  "draining": { "status": "pending", "frame": { "type": "error", "code": "incomplete" } },
+  "UserStopped": { "status": "stopped", "frame": { "type": "stopped" } },
+  "Protocol": { "status": "failed", "frame": { "type": "error", "code": "execution_failed", "failureKind": "protocol" } },
+  "Unknown": { "status": "failed", "frame": { "type": "error", "code": "execution_failed", "failureKind": "unknown" } },
+  "publication": { "status": "failed", "frame": { "type": "error", "code": "publication_failed" } },
+  "republishing": { "status": "pending", "frame": { "type": "error", "code": "incomplete" } },
+  "published": { "status": "completed", "notice": true, "frame": { "type": "complete" } }
+}

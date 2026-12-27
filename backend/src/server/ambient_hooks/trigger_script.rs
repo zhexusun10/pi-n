@@ -278,10 +278,6 @@ impl Context<'_> {
         Ok(result.stdout)
     }
 
-    pub(super) fn run(&self, script: &str) -> serde_json::Value {
-        serde_json::json!(self.invoke(script, Kind::Command))
-    }
-
     pub(super) fn script_output(&self, script: &str) -> Result<String, String> {
         let result = self.invoke(script, Kind::Control);
         if let Some(error) = result.error {

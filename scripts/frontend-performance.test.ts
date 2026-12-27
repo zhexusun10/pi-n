@@ -11,6 +11,7 @@ import { transcriptRetry } from "../src/services/transcriptRetry.ts";
 import { ReadTransportError, responseError } from "../src/services/apiErrors.ts";
 import { RequestTimeoutError } from "../src/services/requestTimeout.ts";
 import { liveOutputDelay, startVisibilityPolling } from "../src/services/visibilityPolling.ts";
+import { advanceCursor, wireSnapshot } from "./fixtures/wire-snapshot.ts";
 import { RunSnapshotStore } from "../src/services/runSnapshotStore.ts";
 import {
   dispatchOutputAvailableForTest,
@@ -76,9 +77,8 @@ test("snapshot sharing preserves every backend field, deletions, order and chang
 });
 
 test("snapshot commits preserve event order in both response directions", () => {
-  const snapshot = (sequence: number, phase: Snapshot["phase"]): Snapshot => ({
-    ...emptySnapshot,
-    runId: "run-order",
+  const snapshot = (sequence: number, phase: Snapshot["phase"], runId = "run-order") => ({
+    ...wireSnapshot(runId, sequence),
     phase,
     events: [{ sequence, timestamp: sequence, type: "status" }],
   });
@@ -87,13 +87,13 @@ test("snapshot commits preserve event order in both response directions", () => 
   const store = new RunSnapshotStore(older);
   assert.equal(store.commit(newer), true);
   assert.equal(store.commit(older), false);
-  assert.equal(store.commit({ ...older, runId: "another-run" }), true);
+  assert.equal(store.commit(snapshot(4, "running", "another-run")), true);
   assert.equal(store.getView().phase, "completed");
 });
 
 test("Run shards fence actions, equal-sequence navigation reads and deleted background polls", () => {
   const store = new RunSnapshotStore(emptySnapshot);
-  const running = { ...emptySnapshot, runId: "a", phase: "running" as const };
+  const running = { ...wireSnapshot("a"), phase: "running" as const };
   const since = store.capture(), poll = store.beginPoll("a")!;
   store.commit({ ...running, phase: "completed" });
   const reply = { version: "stale", snapshot: running, activity: [] };
@@ -113,8 +113,8 @@ test("Run shards fence actions, equal-sequence navigation reads and deleted back
 });
 
 test("stale poll responses back off only their own Run and never acknowledge a newer push", () => {
-  const older = { ...emptySnapshot, runId: "a", phase: "running" as const };
-  const newer: Snapshot = { ...older, phase: "completed" as const, events: [{ type: "status", sequence: 1, timestamp: 1 }] };
+  const older = { ...wireSnapshot("a"), phase: "running" as const };
+  const newer: Snapshot = { ...older, ...advanceCursor("a", 2), phase: "completed" as const, events: [{ type: "status", sequence: 1, timestamp: 1 }] };
   const store = new RunSnapshotStore(newer);
   store.finishPoll(store.beginPoll("a", 100)!, { version: "accepted", snapshot: newer, activity: [] }, "", 100);
   store.push("a", "stale");
@@ -139,7 +139,7 @@ test("stale poll responses back off only their own Run and never acknowledge a n
 });
 
 test("failed polls retain their base and pushes, cap retries, and ignore superseded failures", () => {
-  const snapshot = { ...emptySnapshot, runId: "retry", phase: "running" as const };
+  const snapshot = { ...wireSnapshot("retry"), phase: "running" as const };
   const store = new RunSnapshotStore(snapshot);
   store.finishPoll(store.beginPoll("retry", 0)!, { version: "base", snapshot, activity: [] }, "", 0);
   let now = 100;
@@ -170,8 +170,8 @@ test("failed polls retain their base and pushes, cap retries, and ignore superse
 
 test("oversized viewed snapshots keep only their versioned durable delta base until navigation", () => {
   const runId = "large";
-  const store = new RunSnapshotStore({ ...emptySnapshot, runId });
-  const snapshot: Snapshot = { ...emptySnapshot, runId, phase: "running",
+  const store = new RunSnapshotStore(wireSnapshot(runId));
+  const snapshot: Snapshot = { ...wireSnapshot(runId, 2), phase: "running",
     events: [{ sequence: 1, timestamp: 1, type: "node_messaged", instruction: "x".repeat(16 * 1024 * 1024) }] };
   store.finishPoll(store.beginPoll(runId)!, { version: "one", snapshot, activity: [] });
   const durable = store.latest(runId)!;
@@ -195,7 +195,7 @@ test("oversized viewed snapshots keep only their versioned durable delta base un
 });
 
 test("a held Planner view is never the delta base and a push during its read stays pending", () => {
-  const durable = { ...emptySnapshot, runId: "planner", title: "durable" };
+  const durable = { ...wireSnapshot("planner"), title: "durable" };
   const store = new RunSnapshotStore(durable);
   store.updateView(previous => ({ ...previous, graph: { ...previous.graph, nodes: [{ id: "preview", task: "Task" }] } }));
   store.push("planner", "before");
@@ -211,7 +211,7 @@ test("a held Planner view is never the delta base and a push during its read sta
   assert.deepEqual(next.base?.snapshot, durable);
   store.finishPoll(next, { ...result, snapshot: null }, "planner");
   assert.equal(store.getView().graph.nodes[0].id, "preview");
-  const newer = { ...durable, graph: { ...durable.graph, nodes: [{ id: "committed", task: "Task" }] } };
+  const newer = { ...durable, ...advanceCursor("planner", 2), graph: { ...durable.graph, nodes: [{ id: "committed", task: "Task" }] } };
   store.finishPoll(store.beginPoll("planner")!, { ...result, version: "two", snapshot: newer }, "planner");
   assert.equal(store.getView().graph.nodes[0].id, "preview");
   store.releaseDraft("planner");
@@ -379,7 +379,7 @@ test("only in-flight histories are deduplicated; failure and success both allow 
   let gate = new Promise<void>(resolve => { release = resolve; });
   globalThis.fetch = async () => {
     calls++; await gate;
-    return new Response(JSON.stringify(fail ? { error: "failed" } : { result: emptySnapshot }), { status: fail ? 500 : 200 });
+    return Response.json(fail ? { error: "failed" } : { result: wireSnapshot("perf-dedupe") }, { status: fail ? 500 : 200 });
   };
   try {
     const first = historyApi.history("perf-dedupe");
@@ -395,24 +395,33 @@ test("only in-flight histories are deduplicated; failure and success both allow 
 test("history deduplication never crosses a mutating action or lets old cleanup remove a newer request", async () => {
   const original = globalThis.fetch;
   const releases: Array<() => void> = [];
-  let finishAction!: () => void;
+  const dispatched = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const headers = { "X-Pi-N-Instance": "11111111-1111-4111-8111-111111111111" };
   globalThis.fetch = async url => {
-    if (String(url).endsWith("/control")) await new Promise<void>(resolve => { finishAction = resolve; });
-    else await new Promise<void>(resolve => { releases.push(resolve); });
-    return new Response(JSON.stringify({ result: emptySnapshot }));
+    if (String(url).endsWith("/operation_epoch")) return Response.json({ result: null }, { headers });
+    if (String(url).endsWith("/control")) {
+      dispatched.resolve();
+      await finish.promise;
+    } else {
+      assert.ok(String(url).endsWith("/history"));
+      await new Promise<void>(resolve => { releases.push(resolve); });
+    }
+    return Response.json({ result: wireSnapshot("action-dedupe") }, { headers });
   };
   try {
     const before = historyApi.history("action-dedupe");
     const action = conversationApi.control("pause", { runId: "action-dedupe" });
     const during = historyApi.history("action-dedupe");
     assert.notEqual(during, before);
-    finishAction(); await action;
+    await Promise.race([dispatched.promise, action]);
+    finish.resolve(); await action;
     const after = historyApi.history("action-dedupe");
     assert.notEqual(after, during);
     releases[0](); releases[1](); await before; await during;
     assert.equal(historyApi.history("action-dedupe"), after, "older finally handlers must leave the new request indexed");
     releases[2](); await after;
-  } finally { finishAction?.(); releases.forEach(release => release()); globalThis.fetch = original; }
+  } finally { finish.resolve(); releases.forEach(release => release()); globalThis.fetch = original; }
 });
 
 // Promise continuations and SSE microtasks schedule timers too. Drain them on

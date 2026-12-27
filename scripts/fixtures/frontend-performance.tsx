@@ -1,3 +1,4 @@
+import { runFixture, workerActivity } from "./run-snapshot.ts";
 import React, { Profiler, useCallback, useEffect, useState } from "react";
 import { executionFixture } from "./execution";
 import { createRoot } from "react-dom/client";
@@ -85,9 +86,9 @@ function FrameFixture() {
   return <output data-frame-text>{text}</output>;
 }
 
-const initial: Snapshot = { ...emptySnapshot, runId: "projection", phase: "running",
+const initial: Snapshot = { ...emptySnapshot, ...runFixture("projection", 1, workerActivity), phase: "running",
   originalGoal: "projection", graph: { nodes: [{ id: "a", task: "a" }, { id: "b", task: "b" }], edges: [{ from: "a", to: "b", feedback: false }] },
-  nodes: { a: { status: "running", revision: 0, head: null, instruction: "", error: null } },
+  nodes: { a: { status: "running", canResume: false, revision: 1, head: null, instruction: "", error: null } },
   executions: [executionFixture({ id: "execution", node: "a", status: "running", completedAt: null, worktree: "/mock" })] };
 function ProjectionFixture() {
   const [snapshot, setSnapshot] = useSnapshotState(initial);
@@ -114,7 +115,7 @@ function ProjectionFixture() {
 }
 function MessageProjectionFixture() {
   const [state, setState] = useSnapshotState({ ...initial, events: [
-    { sequence: 1, timestamp: 1, type: "steered", node: "a", execution_id: "execution", instruction: "keep" },
+    { sequence: 1, timestamp: 1, type: "steered", node: "a", execution_id: "execution", request_id: "keep", instruction: "keep" },
   ] });
   const index = React.useMemo(() => indexExecutionEvents(state), [state.events, state.deliveryFacts]);
   const [stable] = useState(() => ({ effectiveMessages: [] }));
@@ -133,7 +134,7 @@ function LogFixture() {
   return <ExecutionTranscript runId="log-run" execution={executionFixture({ id: "log-exec", status: "running", completedAt: null, outputBytes: 100 })} />;
 }
 function PollingRetryFixture() {
-  const [store] = useState(() => new RunSnapshotStore({ ...emptySnapshot, runId: "retry", phase: "running" }));
+  const [store] = useState(() => new RunSnapshotStore({ ...emptySnapshot, ...runFixture("retry", 1, { live: true, active: true }), phase: "running" }));
   const [ids] = useState(["retry", "healthy"]);
   useEffect(() => {
     const original = runQueries.snapshotIfChanged;
@@ -142,7 +143,7 @@ function PollingRetryFixture() {
     runQueries.snapshotIfChanged = async (_version, _signal, id) => {
       calls[id!] = (calls[id!] ?? 0) + 1;
       if (id === "retry") throw new Error("temporary failure");
-      return { version: "healthy", activity: [], snapshot: { ...emptySnapshot, runId: id!, phase: "running" } };
+      return { version: "healthy", activity: [], snapshot: { ...emptySnapshot, ...runFixture(id!, 1, { live: true, active: true }), phase: "running" } };
     };
     return () => { runQueries.snapshotIfChanged = original; };
   }, [store]);

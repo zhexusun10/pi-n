@@ -16,6 +16,8 @@ import { plannerHistoryMessage } from "../src/services/plannerUserTurns.ts";
 import { freshSegmentState } from "../src/services/planningSegments.ts";
 import { parseTranscriptChunkLines } from "../src/services/transcriptParser.ts";
 import { applyHydratedCardPatches, extractHydratedCardPatches } from "../src/services/cardHydration.ts";
+import { advanceCursor } from "./fixtures/wire-snapshot.ts";
+import { runFixture } from "./fixtures/run-snapshot.ts";
 import { executionFixture } from "./fixtures/execution.ts";
 import { defaultConfig, emptySnapshot, type ImageAttachment } from "../src/types.ts";
 
@@ -23,20 +25,24 @@ type Options = Parameters<typeof useConversationEdits>[0];
 const bodyEdit = (images: BodyEdit["images"] = "keep"): BodyEdit => ({ ...submissionId(), kind: "body", images });
 const versionEdit = (index: number): MessageEdit => ({ ...submissionId(), kind: "version", index });
 const pendingHistory = (pendingEditSequence?: number) => ({
-  removedPlanningIds: [], removedInputSequences: [], prefixes: [], replacements: [], unresolvedEdits: [], pendingEditSequence,
+  removedPlanningIds: [], removedInputSequences: [], prefixes: [], replacements: [], pendingEditSequence,
+});
+const reservedCut = (request_id: string) => ({
+  removed_planning_ids: [], removed_input_sequences: [], replacement: { planning_id: "reserved", request_id },
 });
 const message = { id: "msg-initial-goal", parentId: null, role: "user" as const, text: "Original" };
-const state = { ...emptySnapshot, runId: "run", approved: true, phase: "completed" as const,
+const observed = (cursor: number) => runFixture("run", cursor, { allow: ["editPlanner", "resume"] });
+const state = { ...emptySnapshot, ...observed(1), approved: true, phase: "completed" as const,
   originalGoal: message.text, graph: { nodes: [{ id: "task", task: message.text }], edges: [] } };
 
 test("a history-only delta removes stale messages from the mounted node conversation", () => {
   const history = { retiredIds: [], prefixes: [], editSequences: [], removedInputSequences: [] };
-  const before = validateSnapshot({ ...state, planType: "graph", executionHistory: history, events: [
+  const before = validateSnapshot({ ...state, ...runFixture("run", 1), planType: "graph", executionHistory: history, events: [
     { type: "node_messaged", node: "task", sequence: 1, timestamp: 1, instruction: "retired" },
   ] });
   const after = applySnapshotDelta(before, "a", "b", {
     baseVersion: "a", version: "b", afterSequence: 1, events: [], removed: [],
-    set: { executionHistory: { ...history, removedInputSequences: [1] } },
+    set: { ...advanceCursor("run", 2), executionHistory: { ...history, removedInputSequences: [1] } },
   });
   const options = { selected: "task", selectedMergerId: "", attemptId: "", pendingRequest: false,
     config: defaultConfig, envOverrides: {}, compactingAttempts: {}, effectiveMessages: [] };
@@ -184,8 +190,8 @@ test("Planner edits and version switches keep the selected turn's slash intent o
   const original = { ...message, text, versions: [{ id: 'v1', text, timestamp: 1 }] };
   const graph = { ...state, planType: 'graph' as const, planningId: 'plan', originalGoal: text, graph: state.graph };
   let literal: boolean | undefined;
-  t.mock.method(conversationApi, 'editPlanner', async ({ instruction, requestId }: { instruction: string; requestId: string }) => ({ ...graph, plannerHistory: pendingHistory(3),
-    events: [{ type: 'planner_conversation_edited', request_id: requestId, instruction, literal_slash: literal, sequence: 3, timestamp: 10, first_turn: true }] }));
+  t.mock.method(conversationApi, 'editPlanner', async ({ instruction, requestId }: { instruction: string; requestId: string }) => ({ ...graph, ...observed(3), plannerHistory: pendingHistory(3),
+    events: [{ type: 'planner_conversation_edited', planner_cut: reservedCut(requestId), instruction, literal_slash: literal, sequence: 3, timestamp: 10, first_turn: true }] }));
   for (const version of [undefined, 0]) {
     for (literal of [true, false, undefined]) {
       const launches: Array<boolean | undefined> = [];
@@ -210,14 +216,18 @@ test("editing an untagged Planner extension row sends its original byte cursor a
     line({ type: "message_start", piNByteOffset: range[1], message: user })];
   const calls: unknown[] = [];
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url.endsWith("/operation_epoch")) return Response.json({ result: {} }, {
+      headers: { "x-pi-n-instance": "11111111-1111-4111-8111-111111111111" },
+    });
     assert.ok(url.endsWith("/edit_planner"));
     const input = JSON.parse(String(init.body));
     const { requestId, ...fields } = input;
     assert.ok(requestId);
     calls.push(fields);
-    return Response.json({ result: { ...graph, plannerHistory: pendingHistory(3), events: [
-      { type: "planner_conversation_edited", request_id: requestId, sequence: 3, timestamp: 50, first_turn: false,
+    return Response.json({ result: { ...graph, ...observed(3), plannerHistory: pendingHistory(3), events: [
+      { type: "planner_conversation_edited", sequence: 3, timestamp: 50, first_turn: false,
         old_instruction: user.content, instruction: "replacement", planner_cut: {
+          replacement: { planning_id: "replacement", request_id: requestId },
           prefix: { planning_id: "earlier", end_offset: range[1] }, removed_input_sequences: [], removed_planning_ids: [],
         } },
     ] } });
@@ -235,13 +245,13 @@ test("editing an untagged Planner extension row sends its original byte cursor a
     const { actions, effects } = fixture({ state: graph, routeType: "graph" });
     assert.equal(await actions.handleEditMessageSubmit(selected, "replacement", bodyEdit()), true);
     assert.equal(effects.filter(step => step === "plan").length, 1);
-    assert.deepEqual(calls.at(-1), { runId: graph.runId, branchSequence: 0, planningId: "earlier", userTurnOffset: range[1],
+    assert.deepEqual(calls.at(-1), { runId: graph.runId, branchSequence: 1, planningId: "earlier", userTurnOffset: range[1],
       messageTimestamp: 42, oldText: "Original", instruction: "replacement", compact: true, detail: "metadata" });
   }
 });
 
 test("a missing or stale Planner edit receipt cannot roll back the conversation or launch the replacement", async t => {
-  const graph = { ...state, planType: "graph" as const, planningId: "plan", events: [
+  const graph = { ...state, ...observed(3), planType: "graph" as const, planningId: "plan", events: [
     { type: "planner_conversation_edited", sequence: 3, timestamp: 10, first_turn: true, instruction: "Replacement" },
   ] };
   t.mock.method(conversationApi, "editPlanner", async () => graph);
@@ -253,8 +263,8 @@ test("a missing or stale Planner edit receipt cannot roll back the conversation 
 test("a newer poll claiming the accepted Planner edit wins over its delayed receipt", async t => {
   const graph = { ...state, planType: "graph" as const, planningId: "plan" };
   t.mock.method(conversationApi, "editPlanner", async ({ requestId }: { requestId: string }) => ({
-    ...graph, plannerHistory: pendingHistory(3), events: [
-      { type: "planner_conversation_edited", sequence: 3, timestamp: 10, first_turn: true, instruction: "Replacement", request_id: requestId },
+    ...graph, ...observed(3), plannerHistory: pendingHistory(3), events: [
+      { type: "planner_conversation_edited", sequence: 3, timestamp: 10, first_turn: true, instruction: "Replacement", planner_cut: reservedCut(requestId) },
     ],
   }));
   const { actions, effects, errors } = fixture({ state: graph, routeType: "graph",
@@ -320,7 +330,7 @@ test("Direct same-text opening versions use the same executions before and after
     { sequence: 2, timestamp: 3, type: "conversation_edited", target: "task", nodes: ["task"], first_turn: true,
       from_execution_id: first.id, from_event_sequence: 1, old_instruction: message.text, instruction: message.text },
   ] };
-  const after: Options["state"] = { ...receipt, executions: [first, next], events: [...receipt.events,
+  const after: Options["state"] = { ...receipt, ...observed(3), executions: [first, next], events: [...receipt.events,
     { sequence: 3, timestamp: 5, type: "started", execution: next },
   ] };
   const edit = t.mock.method(conversationApi, "editNode", async (_input: Parameters<typeof conversationApi.editNode>[0]) => receipt);
@@ -388,7 +398,7 @@ test("an unchanged message retries from its original turn even when later turns 
   assert.equal(await actions.handleEditMessageSubmit(turn, turn.text, bodyEdit([])), true);
   assert.equal(edit.mock.callCount(), 1);
   assert.deepEqual(edit.mock.calls[0].arguments[0], {
-    runId: "run", branchSequence: 0, node: "task", executionId: "first", userTurnOffset: 128,
+    runId: "run", branchSequence: 1, node: "task", executionId: "first", userTurnOffset: 128,
     oldText: turn.text, instruction: turn.text, images: undefined,
   });
   assert.deepEqual(effects, ["run", "repository", "snapshot", "messages", "cancel", "resume"]);
@@ -428,7 +438,7 @@ test("unchanged text retries with original, added or removed images", async () =
   const pastedImage: ImageAttachment = { type: "image", mimeType: "image/png", data: "BBBB", name: "pasted.png" };
   const messageWithImage = { ...message, images: [existingImage] };
   const submitted: Array<ImageAttachment[] | undefined> = [];
-  const unapprovedState = { ...state, approved: false, runId: "" };
+  const unapprovedState = { ...emptySnapshot, originalGoal: message.text };
 
   const { actions, effects } = fixture({
     state: unapprovedState,
@@ -461,7 +471,8 @@ test("unchanged text retries with original, added or removed images", async () =
 });
 
 test("revoked Run permissions cannot authorize send or edit after a newer view appears", async () => {
-  const revoked = { ...state, capabilities: undefined };
+  const revoked = { ...state };
+  Reflect.deleteProperty(revoked, "capabilities");
   const cursor = conversationCursor(revoked, { kind: "revision", target: { runId: state.runId } });
   for (const kind of ["send", "edit"] as const) {
     const transaction = beginSubmission(kind, {}, () => true, () => ({ cursor, follow: () => assert.fail() }));
@@ -477,7 +488,7 @@ test("revoked Run permissions cannot authorize send or edit after a newer view a
 for (const kind of ["send", "edit"] as const) {
   test(`${kind} captures the operation and reader before preparation, and dispatches only once`, async () => {
     const writer = { runId: state.runId, node: "task", executionId: "original" };
-    let viewed = conversationCursor({ runId: state.runId, events: [{ type: "started", sequence: 4, timestamp: 4 }] },
+    let viewed = conversationCursor({ ...state, ...observed(4), events: [{ type: "started", sequence: 4, timestamp: 4 }] },
       { kind: "steer", role: "task", target: writer });
     let active = true, scroll = 0, follows = 0;
     const capture = () => {
@@ -487,7 +498,7 @@ for (const kind of ["send", "edit"] as const) {
     const submit = () => beginSubmission(kind, { text: "same" }, () => active, capture);
     const pending = submit();
     scroll++;
-    viewed = conversationCursor({ runId: state.runId, events: [{ type: "paused", sequence: 5, timestamp: 5 }] }, null);
+    viewed = conversationCursor({ ...state, ...observed(5), events: [{ type: "paused", sequence: 5, timestamp: 5 }] }, null);
     const ids = new Set<string>();
     assert.equal(await pending.dispatch(({ requestId, cursor }) => {
       ids.add(requestId);
@@ -538,8 +549,8 @@ for (const route of ["direct", "node", "planner", "merger"] as const) {
     });
     t.mock.method(conversationApi, "editPlanner", async (request: { instruction: string; requestId: string; images?: ImageAttachment[] }) => {
       assert.equal(request.images, undefined);
-      return { ...snapshot, plannerHistory: pendingHistory(1), events: [{ type: "planner_conversation_edited", request_id: request.requestId, first_turn: false,
-        sequence: 1, timestamp: 1, instruction: request.instruction }] };
+      return { ...snapshot, ...observed(2), plannerHistory: pendingHistory(2), events: [{ type: "planner_conversation_edited", planner_cut: reservedCut(request.requestId), first_turn: false,
+        sequence: 2, timestamp: 1, instruction: request.instruction }] };
     });
     const { actions } = fixture({ state: snapshot, routeType: route === "direct" ? "serial" : "graph",
       sessionEntries: [message, row], startPlanGoal: ({ goal: text, options }) => {
@@ -578,8 +589,9 @@ for (const route of ["Direct", "Planner"] as const) {
     const cursor = conversationCursor(opened, planner ? { kind: "revision", target: { runId: state.runId } }
       : { kind: "intervene", target: { runId: state.runId, node: first.node } });
     const session = openEditSession(opened, planner ? "graph" : "serial", message, cursor.destination);
-    const snapshot = { ...state, executions: planner ? [] : [first], planningId: planner ? "new" : undefined,
+    const snapshot = { ...state, ...observed(2), executions: planner ? [] : [first], planningId: planner ? "new" : undefined,
       events: [{ type: planner ? "planner_conversation_edited" : "conversation_edited", first_turn: true,
+        ...(planner ? { planner_cut: reservedCut("other") } : { retained_steer_sequences: [] }),
         sequence: 2, timestamp: 2, old_instruction: message.text, instruction: message.text,
         target: planner ? undefined : first.node }] };
     const send = t.mock.method(conversationApi, planner ? "editPlanner" : "editNode", async () => snapshot);
@@ -593,16 +605,17 @@ for (const route of ["Direct", "Planner"] as const) {
   test(`a ${route} edit sends the observed branch sequence across unrelated updates`, async t => {
     const planner = route === "Planner";
     const first = executionFixture();
-    const before = { ...state, events: [{ sequence: 4, timestamp: 4, type: "created" }] };
+    const before = { ...state, ...observed(4), events: [{ sequence: 4, timestamp: 4, type: "created" }] };
     const cursor = conversationCursor(before, null);
     const session = openEditSession({ ...before, executions: planner ? [] : [first], planningId: planner ? "new" : undefined },
       planner ? "graph" : "serial", message, cursor.destination);
-    const snapshot = { ...before, executions: planner ? [] : [first], planningId: planner ? "new" : undefined,
+    const snapshot = { ...before, ...observed(5), executions: planner ? [] : [first], planningId: planner ? "new" : undefined,
       events: [...before.events, { type: "paused", sequence: 5, timestamp: 5 }] };
     const calls: number[] = [];
     t.mock.method(conversationApi, planner ? "editPlanner" : "editNode", async ({ branchSequence, requestId }: { branchSequence: number; requestId?: string }) => {
       calls.push(branchSequence);
-      return { ...snapshot, plannerHistory: pendingHistory(6), events: [...snapshot.events, { request_id: requestId,
+      return { ...snapshot, ...observed(6), plannerHistory: pendingHistory(6), events: [...snapshot.events, {
+        ...(planner ? { planner_cut: reservedCut(requestId!) } : { retained_steer_sequences: [] }),
         type: planner ? "planner_conversation_edited" : "conversation_edited",
         first_turn: true, sequence: 6, timestamp: 6, instruction: "Edited", target: planner ? undefined : first.node,
       }] };
@@ -625,14 +638,14 @@ for (const route of ["Direct", "Planner", "Node", "Merger"] as const) {
     const row = { ...message, text: original, images, id: serial ? message.id : "same-row",
       ...(planner ? { plannerSource: { planningId: "original-plan", userTurnOffset: 123 } }
         : !serial ? { node: writer.node, executionId: writer.id, userTurnOffset: 123 } : {}) };
-    const before: Options["state"] = { ...state, planType: mode, planningId: planner ? "original-plan" : undefined,
+    const before: Options["state"] = { ...state, ...observed(3), planType: mode, planningId: planner ? "original-plan" : undefined,
       events: [{ type: "created", sequence: 3, timestamp: 3 }], originalGoal: original,
       executions: merger || planner ? [] : [writer], mergers: merger ? [writer] : [] };
     const destination = merger ? executionDestination(before, new Set(), "merger", writer.node, writer) : null;
     const session = openEditSession(before, mode, row, destination);
     const replacement = { ...row, text: "Newer ⬇", images: [{ ...images[0], data: "Ag==" }],
       executionId: "another", userTurnOffset: 789, plannerSource: { planningId: "another-plan", userTurnOffset: 789 } };
-    const current = { ...before, originalGoal: replacement.text, planningId: planner ? "another-plan" : undefined,
+    const current = { ...before, ...observed(4), paused: true, originalGoal: replacement.text, planningId: planner ? "another-plan" : undefined,
       events: [...before.events, { type: "paused", sequence: 4, timestamp: 4 }],
       executions: serial || route === "Node" ? [{ ...writer, id: "another" }] : [] };
     const cursor = conversationCursor(current, destination);
@@ -644,8 +657,8 @@ for (const route of ["Direct", "Planner", "Node", "Merger"] as const) {
     });
     t.mock.method(conversationApi, "editPlanner", async (input: Record<string, unknown>) => {
       edits.push(input);
-      return { ...current, plannerHistory: pendingHistory(5), events: [...current.events,
-        { type: "planner_conversation_edited", request_id: input.requestId, sequence: 5, timestamp: 5, first_turn: false, instruction: expected }] };
+      return { ...current, ...observed(5), plannerHistory: pendingHistory(5), events: [...current.events,
+        { type: "planner_conversation_edited", planner_cut: reservedCut(String(input.requestId)), sequence: 5, timestamp: 5, first_turn: false, instruction: expected }] };
     });
     t.mock.method(conversationApi, "control", async (_operation: string, input: Record<string, unknown>) => {
       edits.push(input);
@@ -702,6 +715,19 @@ for (const change of ["cancel", "switch", "another Run"] as const) {
   });
 }
 
+test("a reopened identical Run does not inherit the old Save or the old editor", async t => {
+  const view = { ...state, executions: [executionFixture({ id: "original" })] };
+  const send = t.mock.method(conversationApi, "editNode", async () => view);
+  for (const [opened, saved] of [[0, 0], [0, 2], [2, 0]]) {
+    const session = openEditSession(view, "serial", message, null, undefined, "body", undefined, opened);
+    const cursor = conversationCursor(view, null, saved);
+    const { actions, effects } = fixture({ state: view, foregroundGeneration: { current: 2 } });
+    assert.equal(await actions.handleEditMessageSubmit(message, "Revised", { ...bodyEdit(), session, cursor }), false);
+    assert.deepEqual(effects, []);
+  }
+  assert.equal(send.mock.callCount(), 0);
+});
+
 test("a Merger editor cannot follow a replacement writer with the same continuation mode", async t => {
   const prior = executionFixture({ id: "original", node: "merger", status: "failed" });
   const later = { ...prior, id: "later" };
@@ -718,9 +744,9 @@ test("a Merger editor cannot follow a replacement writer with the same continuat
 
 for (const text of ["", "/goal edited"]) {
   test(`a restored Planner edit can start only its saved ${text ? "text" : "image-only"} replacement`, async t => {
-    const receipt = { type: "planner_conversation_edited", sequence: 3, timestamp: 4, request_id: "request",
+    const receipt = { type: "planner_conversation_edited", sequence: 3, timestamp: 4, planner_cut: reservedCut("request"),
       instruction: text, first_turn: true, literal_slash: true };
-    const graph = { ...state, planType: "graph" as const, planningId: "old", events: [receipt] };
+    const graph = { ...state, ...observed(3), planType: "graph" as const, planningId: "old", events: [receipt] };
     const { actions, effects } = fixture({ routeType: "graph", state: { ...graph, plannerHistory: pendingHistory(3) },
       startPlanGoal: ({ goal, options, target }) => {
         assert.equal(goal, text);
@@ -736,6 +762,9 @@ for (const text of ["", "/goal edited"]) {
     actions.retryPlannerReplacement();
     assert.deepEqual(effects, ["launch"]);
     assert.equal(edit.mock.callCount(), 0);
+    const missingOwner = fixture({ state: { ...graph, plannerHistory: pendingHistory(3),
+      events: [{ ...receipt, planner_cut: undefined }] }, routeType: "graph" });
+    assert.equal(missingOwner.actions.retryPlannerReplacement, undefined);
     for (const plannerHistory of [undefined, pendingHistory(), pendingHistory(4)]) {
       const old = fixture({ state: { ...graph, plannerHistory }, routeType: "graph" });
       assert.equal(old.actions.retryPlannerReplacement, undefined, "no replay for historical or claimed cuts");
@@ -746,8 +775,8 @@ for (const text of ["", "/goal edited"]) {
 test("a replayed projection cannot start a later identical Planner edit", async t => {
   const graph = { ...state, planType: "graph" as const, planningId: "old" };
   t.mock.method(conversationApi, "editPlanner", async () => ({
-    ...graph, plannerHistory: pendingHistory(4), events: [
-      { sequence: 4, timestamp: 4, type: "planner_conversation_edited", request_id: "another", instruction: "Same" },
+    ...graph, ...observed(4), plannerHistory: pendingHistory(4), events: [
+      { sequence: 4, timestamp: 4, type: "planner_conversation_edited", planner_cut: reservedCut("another"), instruction: "Same" },
     ],
   }));
   const { actions, effects } = fixture({ state: graph, routeType: "graph" });

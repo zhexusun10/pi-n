@@ -55,43 +55,6 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn backfill_cleanup_sources(&self) -> Result<(), String> {
-        let indexed: bool = self
-            .connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM cleanup_state WHERE key='sources_indexed')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())?;
-        if indexed {
-            return Ok(());
-        }
-        let mut statement = self
-            .connection
-            .prepare(
-                r#"SELECT DISTINCT json_extract(payload,'$.config.repository') FROM events
-            WHERE kind IN ('created','planning_started','draft_edited')"#,
-            )
-            .map_err(|error| error.to_string())?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, Option<String>>(0))
-            .map_err(|error| error.to_string())?;
-        for row in rows {
-            if let Some(source) = row.map_err(|error| error.to_string())? {
-                self.remember_cleanup_source(Path::new(&source))?;
-            }
-        }
-        let _guard = store_write_guard()?;
-        self.connection
-            .execute(
-                "INSERT OR IGNORE INTO cleanup_state(key) VALUES('sources_indexed')",
-                [],
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-
     pub(crate) fn cleanup_sources(&self) -> Result<BTreeSet<std::path::PathBuf>, String> {
         let mut statement = self
             .connection
@@ -400,7 +363,7 @@ impl Store {
     // Metadata covers active runs and completed private work awaiting delivery.
     // For settled runs also check durable events: a current managed result
     // needs its immutable code and view when launched. A later execution batch
-    // supersedes that result. Use events so existing databases need no backfill.
+    // supersedes that result.
     fn run_needs_shadow(&self, entry: &super::RunMetadataRow) -> Result<bool, String> {
         if entry.phase != "completed" || entry.undelivered_result {
             return Ok(true);
@@ -412,7 +375,7 @@ impl Store {
                  AND kind IN ('execution_batch_started','result_published') ORDER BY sequence DESC LIMIT 1), 0)
                  OR (seq=0 AND EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND kind='source_snapshotted')),
                  EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND sequence>seq
-                    AND (kind='result_execution_finished' OR (kind IN ('finished','planner_workspace_snapshotted')
+                    AND (kind='result_execution_finished' OR (kind='finished'
                         AND json_extract(payload,'$.head')<>'')))
              FROM delivery",
             [&entry.run_id], |row| Ok((row.get(0)?, row.get(1)?)),

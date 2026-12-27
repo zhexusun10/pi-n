@@ -73,7 +73,6 @@ impl Event {
             instruction: instruction.clone(),
             images: images.clone(),
             source_direct: false,
-            shared_workspace: false,
         })
     }
 }
@@ -166,8 +165,6 @@ impl Snapshot {
         Vec::new()
     }
 
-    /// A DAG follow-up still needs scheduling during private preflight and
-    /// between Finished and delivery. Legacy follow-ups can end in this phase.
     pub(crate) fn scheduling_in_progress(&self) -> bool {
         self.phase == RunPhase::Running
             || (self.phase == RunPhase::Followup

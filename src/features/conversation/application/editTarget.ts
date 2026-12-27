@@ -1,5 +1,5 @@
 import { t } from "../../../i18n";
-import { executionIdForMessage, executionIdForVersion, nodeConversationExecutions } from "../../../services/conversationBranch";
+import { executionIdForMessage, nodeConversationExecutions } from "../../../services/conversationBranch";
 import type { ChatMessage, Snapshot } from "../../../types";
 import { executionDestination } from "../domain/composerTarget";
 import { indexExecutionEvents } from "../../../services/executionIndex";
@@ -35,9 +35,7 @@ export function mergerEditTarget(state: Snapshot, edit: MessageEdit, node: strin
   return current;
 }
 
-/** A selected version may deliberately address a superseded writer. A log
- * cursor stays bound to its own writer. Only an old unbound message can
- * recover an execution from a unique instruction match. */
+/** An execution or version selection never follows equal text to another writer. */
 export function nodeEditTarget(state: Snapshot, node: string, message: ChatMessage, original: string,
   opening: boolean, versionIndex?: number) {
   if (opening && versionIndex === undefined) {
@@ -50,19 +48,13 @@ export function nodeEditTarget(state: Snapshot, node: string, message: ChatMessa
   const superseded = (id: string) => state.supersededExecutionIds?.includes(id);
   let id: string | undefined;
   if (versionIndex !== undefined) {
-    id = message.versions?.[versionIndex]?.executionId ?? executionIdForVersion(state, node, original);
+    id = message.versions?.[versionIndex]?.executionId;
   } else {
     const sequence = message.id.startsWith("event-") ? Number(message.id.slice(6)) : NaN;
     const event = Number.isInteger(sequence) ? state.events.find(item => item.sequence === sequence) : undefined;
-    id = event ? executionIdForMessage(state, event) ?? message.executionId
-      : message.executionId ?? executionIdForVersion(state, node, original);
-    if (message.userTurnOffset === undefined && id && superseded(id)) {
-      const active = executionIdForVersion(state, node, original);
-      if (active && !superseded(active)) id = active;
-      else if (!nodeConversationExecutions(state, node).some(item => item.id === id && item.historyEndOffset !== undefined)) {
-        throw unavailable();
-      }
-    }
+    id = event ? executionIdForMessage(state, event) ?? message.executionId : message.executionId;
+    if (id && superseded(id) && !nodeConversationExecutions(state, node)
+        .some(item => item.id === id && item.historyEndOffset !== undefined)) throw unavailable();
   }
   const execution = state.executions.find(item => item.id === id);
   if (!execution || execution.node !== node || !["completed", "failed", "paused", "running"].includes(execution.status)) {

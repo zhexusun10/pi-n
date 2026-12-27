@@ -1,5 +1,5 @@
 import type { ChatMessage, PlanRouteType, Snapshot } from "../../../types";
-import { snapshotEventSequence } from "../../../services/snapshotOrdering";
+import { captureDecision } from "../../../lib/runCapabilities";
 import type { ComposerDestination } from "../domain/composerTarget";
 import { nodeEditTarget } from "./editTarget";
 
@@ -13,7 +13,8 @@ type Target =
 
 export interface EditSession {
   readonly runId: string;
-  readonly branchSequence: number;
+  readonly branchSequence?: number;
+  readonly generation: number;
   readonly routeType: PlanRouteType;
   readonly message: ChatMessage;
   readonly opening: boolean;
@@ -28,9 +29,10 @@ export type OpenEditor = (message: ChatMessage, kind?: "body" | "task") => EditS
  * Saving authorizes recovery separately and cannot change the branch being cut. */
 export function openEditSession(state: Snapshot, routeType: PlanRouteType, message: ChatMessage,
   destination: ComposerDestination | null, firstMessageId?: string, kind: "body" | "task" | "version" = "body",
-  versionIndex?: number): EditSession {
+  versionIndex?: number, generation = 0): EditSession {
   const opening = kind !== "task" && (message.id === "msg-initial-goal" || (!message.node && message.id === firstMessageId));
-  const base = { runId: state.runId, branchSequence: snapshotEventSequence(state), routeType, message, opening, destination };
+  const branchSequence = captureDecision(state, generation)?.version;
+  const base = { runId: state.runId, generation, branchSequence, routeType, message, opening, destination };
   const node = message.node || (routeType === "serial" ? state.graph.nodes[0]?.id : undefined);
   if (kind === "task" && node) {
     if (!message.executionId) return { ...base, target: { kind: "unstarted", node } };

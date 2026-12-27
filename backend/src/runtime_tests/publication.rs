@@ -4,12 +4,11 @@ use super::*;
 fn stop_during_batch_publication_holds_downstream_until_resume() {
     let mut graph = single();
     for name in ["left", "right"] {
-        graph.nodes.push(Node { isolated_workspace: None, id: name.into(), task: name.into() });
+        graph.nodes.push(Node { isolated_workspace: Some(false), id: name.into(), task: name.into() });
         graph.edges.push(Edge { from: "task".into(), to: name.into(), feedback: false });
     }
     let (_temp, _source, mut runtime) = setup(false, graph);
     runtime.approve().unwrap();
-    runtime.emit(EventKind::PrivateBatchSelected { nodes: vec!["task".into()] }).unwrap();
     let producer = runtime.jobs().unwrap().remove(0);
     let head = "1".repeat(40);
     runtime.finish(&producer.execution, Ok((head.clone(), "done".into()))).unwrap();
@@ -60,7 +59,7 @@ fn check_stopped_review_after_delivery(git: bool) {
     let (target, _) = runtime.pending_review().unwrap();
     let mut planning = PlanningSummary {
         run_id: Some(runtime.state.run_id.clone()),
-        acceptance: Some(runtime.review_requirements().unwrap()),
+        review: Some(crate::model::ReviewDelivery { execution_id: target.execution.clone() }),
         planning_id: Uuid::new_v4().to_string(),
         status: Some("running".into()),
         ..Default::default()
@@ -112,7 +111,7 @@ fn plain_directory_post_review_publication_delivers_only_undelivered_heads() {
         nodes: ["task", "more"]
             .into_iter()
             .map(|name| Node {
-                isolated_workspace: None,
+                isolated_workspace: Some(true),
                 id: name.into(),
                 task: "self-contained task".into(),
             })
@@ -129,7 +128,6 @@ fn plain_directory_post_review_publication_delivers_only_undelivered_heads() {
         })
         .unwrap();
     assert_eq!(runtime.state.phase, "running");
-    record_private_batch(&mut runtime);
     let mut job = runtime.jobs().unwrap().remove(0);
     prepare_edit_job(&mut runtime, &mut job);
     let head = finish_prepared_turn(&mut runtime, &job, "v2");
@@ -160,8 +158,6 @@ fn plain_directory_post_review_publication_delivers_only_undelivered_heads() {
 #[test]
 fn retry_publication_settles_a_redundant_attempt_over_published_heads() {
     let (_temp, source, mut runtime, task_head) = publish_single_node();
-    // Legacy poisoned state: a redundant second attempt over the same heads
-    // replaced the completed publication record and then failed.
     runtime
         .emit(EventKind::PublicationStarted {
             repository: source.to_string_lossy().into(),
@@ -255,7 +251,7 @@ fn post_publication_revision_rebuilds_from_published_head_and_merges_new_termina
         .unwrap()
         .task = "root v2".into();
     revised.nodes.push(Node {
-        isolated_workspace: None,
+        isolated_workspace: Some(true),
         id: "extra".into(),
         task: "extra".into(),
     });
@@ -275,10 +271,9 @@ fn post_publication_revision_rebuilds_from_published_head_and_merges_new_termina
     ));
     assert_eq!(runtime.state.nodes["extra"].status, "waiting");
 
-    record_private_batch(&mut runtime);
     let mut jobs = runtime.jobs().unwrap();
     for job in &mut jobs {
-        attach(&mut runtime, job);
+        assert_admitted_source(&mut runtime, job);
     }
     let mut names: Vec<String> = jobs.iter().map(|job| job.execution.node.clone()).collect();
     names.sort();

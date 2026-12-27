@@ -326,8 +326,77 @@ for (const version of [1, 2]) test(`ACP v${version} keeps /timeout and /bg local
     await send(active, '/bg');
     assert.match(reply(api), /No running background jobs/);
     assert.equal(f.requests.length, 0);
+    // A parked worker still has both commands, and the project has colliding
+    // templates. Neither may turn a revoked command into a model request.
+    writeFileSync(join(f.agent, 'extensions.json'), JSON.stringify({ codeMode,
+      overrides: { 'npm:pi-simple-timeout': false, 'npm:pi-goal-rail': false } }));
+    await send(active, '/timeout 10s', /pi-simple-timeout/);
+    await send(active, '/goal hidden', /pi-goal-rail/);
+    assert.ok(!api.updates.some(update => update.availableCommands?.some(command => command.name === 'goal')));
+    assert.equal(f.requests.length, 0);
     await api.call('session/close', { sessionId: active });
   }
+});
+
+test('ACP Direct settlement requires a final Pi answer or an explicit local receipt', async () => {
+  const { directResult, turnError } = await import('../engine/acp/result.mjs');
+  const { Turn } = await import('../engine/acp/content.mjs');
+  const run = async (events, disposition = 'started') => {
+    const turn = new Turn();
+    for (const event of [...events, { type: 'agent_settled', aborted: false }]) {
+      Array.from(turn.updates('.', event));
+    }
+    try {
+      return directResult(turn, disposition, await turn.settled.promise);
+    } catch (error) {
+      return turnError(error).error.data.code;
+    }
+  };
+  const assistant = stopReason => ({ type: 'message_end', message: {
+    role: 'assistant', stopReason, content: [{ type: 'text', text: 'success /retry-review' }],
+    data: { code: 'review_blocked', reason: 'paused' },
+  } });
+  const failed = [assistant('toolUse'), { type: 'tool_execution_end', toolCallId: 'tool', isError: true }];
+  assert.equal(await run([]), 'incomplete');
+  assert.equal(await run([], 'handled'), 'end_turn');
+  assert.equal(await run(failed), 'tool_failed');
+  assert.equal(await run([assistant('stop'), failed[1]]), 'tool_failed');
+  assert.equal(await run([assistant('stop'), { type: 'agent_end', messages: [assistant('error').message] }]), 'provider_failed');
+  assert.equal(await run([...failed, assistant('stop')]), 'end_turn');
+  assert.equal(await run([assistant('error')]), 'provider_failed');
+  assert.equal(await run([assistant('error'), assistant('stop')]), 'end_turn');
+  assert.equal(await run([assistant('stop'), { type: 'error' }]), 'provider_failed');
+  assert.equal(await run([assistant('aborted')]), 'cancelled');
+  assert.equal(await run([assistant('length')]), 'max_tokens');
+  assert.equal(await run([assistant('deferred')]), 'incomplete');
+});
+
+for (const version of [1, 2]) test(`ACP v${version} Direct separates tool failure from a later answer`, { timeout: 30000 }, async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  f.allow = true;
+  const api = await connect(f, version);
+  const { sessionId } = await api.call('session/new', version === 1
+    ? { cwd: f.project, mcpServers: [] } : { cwd: f.project });
+  const failed = ask(api, sessionId, 'tool-failure-proof');
+  if (version === 1) {
+    await assert.rejects(failed, { code: -32603, data: { code: 'provider_failed' } });
+  } else {
+    assert.ok((await failed).messageId); // insertion, not a successful reply
+    await t.waitFor(() => assert.equal(api.updates.at(-1)?.stopReason, 'error'), { timeout: 15000 });
+    assert.deepEqual(api.updates.at(-1).error.data, { code: 'provider_failed' });
+  }
+  assert.equal(api.approvals.length, 1);
+  assert.ok(api.updates.some(u => u.sessionUpdate === 'tool_call_update' && u.status === 'failed' &&
+    u.rawOutput?.exitCode === 7));
+  assert.match(reply(api), /working/);
+  assert.equal(f.requests.length, 2);
+  api.updates.length = 0;
+  const answer = await ask(api, sessionId, 'ordinary answer');
+  if (version === 1) assert.equal(answer.stopReason, 'end_turn');
+  else await t.waitFor(() => assert.equal(api.updates.at(-1)?.stopReason, 'end_turn'), { timeout: 10000 });
+  assert.equal(reply(api), 'Piⁿ:hello');
+  assert.equal(f.requests.length, 3, 'no graph review or tool retry');
 });
 
 test('ACP Direct holds the turn open until a background Bash job finishes', { timeout: 45000 }, async t => {
@@ -642,6 +711,24 @@ test('ACP is opt-in and configuration never starts T3 or a worker', { timeout: 1
   assert.ok(!existsSync(join(f.home, '.t3')));
 });
 
+test('ACP defaults incompatible preferences independently without repairing the file on read', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const path = join(f.agent, 'acp.json');
+  const run = (...args) => spawnSync(process.execPath, [launcher, 'acp', ...args], {
+    cwd: f.home, env: f.env, encoding: 'utf8', timeout: 5000,
+  });
+  for (const raw of ['{', '[]', 'null', '{"enabled":"true","trustProject":1,"idleMinutes":2,"maxWorkers":9}']) {
+    writeFileSync(path, raw);
+    assert.match(run().stderr, /ACP is disabled/);
+    assert.equal(readFileSync(path, 'utf8'), raw);
+  }
+  writeFileSync(path, '{"trustProject":true,"idleMinutes":30,"maxWorkers":0,"unknown":true}');
+  assert.equal(run('--disable').status, 0);
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')),
+    { enabled: false, trustProject: true, idleMinutes: 30, maxWorkers: 3 });
+});
+
 test('T3 setup is explicit, lossless and idempotent, and never starts T3 or Pi', { timeout: 30000 }, async t => {
   const f = await fixture();
   t.after(() => f.close());
@@ -682,6 +769,11 @@ test('T3 setup is explicit, lossless and idempotent, and never starts T3 or Pi',
     add(enabled ? 'exists' : 'disabled', 'acpRegistry_local_acp');
     assert.equal(readFileSync(file, 'utf8'), original);
   }
+  const otherInstall = structuredClone(config);
+  otherInstall.providerInstances['pi-n'].config.commandPath = join(home, 'other', process.platform === 'win32' ? 'node.exe' : 'node');
+  writeFileSync(file, JSON.stringify(otherInstall));
+  add('conflict');
+  assert.equal(readFileSync(file, 'utf8'), JSON.stringify(otherInstall));
   for (const [input, status] of [['{', 'invalid'], ['null', 'invalid'], ['{"providerInstances":[]}', 'invalid'],
     ['{"providerInstances":{"pi-n":{"driver":"other"}}}', 'conflict']]) {
     writeFileSync(file, input);

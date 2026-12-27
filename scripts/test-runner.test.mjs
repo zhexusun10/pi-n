@@ -40,26 +40,40 @@ test('every script test has an executable suite and every suite has an npm entry
   assert.ok(inventory.tests > 0);
 });
 
-test('production acceptance suites share one Cargo build without fixture features', () => {
+test('production acceptance suites share one Cargo build without fixture features', async () => {
   const build = ['scripts/cargo.mjs', 'build', '--manifest-path', 'backend/Cargo.toml', '--bin', 'pi-n'];
   for (const suite of ['hardening', 'extensions', 'bindings', 'prewarm', 'merger', 'windows-native',
-    'macos-browser', 'graph-workspace', 'acp-compile']) {
+    'macos-browser', 'graph-workspace', 'acp-compile', 'desktop']) {
     const builds = suiteSteps(suite).filter(([runner, cmd]) => runner === 'scripts/cargo.mjs' && cmd === 'build');
     assert.deepEqual(builds, [build], suite);
   }
   assert.ok(suiteSteps('bindings').some(([entry]) => entry === 'scripts/check-project-binding.mjs'),
     'the bindings gate must exercise the production HTTP decoder');
+  const desktop = suiteSteps('desktop');
+  assert.deepEqual(desktop.at(-2), build);
+  assert.deepEqual(desktop.at(-1), ['scripts/cargo.mjs', 'test', '--manifest-path', 'src-tauri/Cargo.toml']);
   const [native, ...transports] = suiteSteps('acp-compile');
   assert.deepEqual(native, build);
-  for (const [file, title] of [
-    ['scripts/acp-compile.test.mjs', 'ACP Compile refuses a textual success'],
-    ['scripts/a2a.test.mjs', 'A2A Compile retries only the outstanding review'],
-  ]) {
+  // Check which native Compile cases the runner actually selects, without
+  // duplicating their descriptions or counting transport-only unit tests.
+  const ts = (await import('typescript')).default;
+  for (const file of ['scripts/acp-compile.test.mjs', 'scripts/a2a.test.mjs']) {
     const args = transports.find(step => step.includes(file));
     assert.ok(args, file);
-    const filter = args.find(arg => arg.startsWith('--test-name-pattern='));
-    if (filter) assert.match(title, new RegExp(filter.slice('--test-name-pattern='.length)));
-    assert.ok(readFileSync(join(root, file), 'utf8').includes(title), title);
+    const flag = '--test-name-pattern=';
+    const pattern = args.find(arg => arg.startsWith(flag))?.slice(flag.length);
+    const source = ts.createSourceFile(file, readFileSync(join(root, file), 'utf8'), ts.ScriptTarget.Latest);
+    const titles = [];
+    for (const statement of source.statements) {
+      if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) continue;
+      const { expression, arguments: [title, ...args] } = statement.expression;
+      if (ts.isIdentifier(expression) && expression.text === 'test' && ts.isStringLiteralLike(title) &&
+          /^(ACP|A2A) Compile /.test(title.text) && args.at(-1)?.getText(source).includes('await fixture()')) {
+        titles.push(title.text);
+      }
+    }
+    assert.ok(titles.length, `No native Compile tests found in ${file}`);
+    if (pattern) for (const title of titles) assert.match(title, new RegExp(pattern), file);
   }
 });
 

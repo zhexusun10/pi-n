@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { RequestError } from '@agentclientprotocol/sdk/unstable';
+import { compileResult } from './result.mjs';
 import { root } from '../../scripts/pi-baseline.mjs';
 import { resolveAgentDir } from '../agent-dir.mjs';
 import { openAcpTranscriptWriter } from '../pi-history-compat.ts';
@@ -48,7 +48,7 @@ export async function runCompile(session, input, turn, trustProject) {
   }
   const child = spawn(binary, ['--acp-compile'], { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'],
     env: { ...env, PWD: root, PI_N_INSTALLATION_ROOT: root, PI_N_TRUSTED_NODE: process.execPath, PI_N_DATA_DIR: data } });
-  let failure, history, complete = false, deadline, hardDeadline, releaseClosed;
+  let failure, history, terminal, deadline, hardDeadline, releaseClosed;
   const closed = childClosed(child);
   const boundedClosed = Promise.race([
     closed,
@@ -72,17 +72,19 @@ export async function runCompile(session, input, turn, trustProject) {
   const signal = turn.cancellation.signal;
   signal.addEventListener('abort', cancel, { once: true });
   try {
-    const config = { repository: cwd, model: `${model.provider}/${model.id}`, thinkingLevel: thinking };
+    // Standalone Compile has no workbench defaults. Only the host may opt in.
+    const config = { repository: cwd, model: `${model.provider}/${model.id}`, thinkingLevel: thinking,
+      isolatedWorkspacesEnabled: process.env.PI_N_ISOLATED_WORKSPACES_ENABLED === 'true' };
     child.stdin.write(`${JSON.stringify({ goal: input.message, images: input.images, config, trustProject, control: input.control })}\n`);
     for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity })) {
       if (signal.aborted) continue;
       const event = JSON.parse(line);
-      if (event.type === 'error') {
-        const data = ['publication_failed', 'review_incomplete'].includes(event.code) ? { code: event.code } : undefined;
-        throw RequestError.internalError(data, event.error);
+      if (terminal || (history && event.type === 'started')) throw new Error('Unexpected Piⁿ Compile frame');
+      if (['error', 'complete', 'stopped'].includes(event.type)) {
+        terminal = event;
+        continue;
       }
       if (event.type === 'started') history = await transcript(session, input, turn.userMessageId);
-      if (event.type === 'complete') complete = true;
       if (!history || !['message_start', 'message_update', 'message_end'].includes(event.type)) continue;
       if (event.type === 'message_end') {
         // Redacted tool slots only exist to preserve live delta indices.
@@ -94,10 +96,13 @@ export async function runCompile(session, input, turn, trustProject) {
     }
     const code = await boundedClosed;
     if (failure) throw failure;
-    if (code !== 0 || !complete || !history) throw new Error('Piⁿ Compile runtime exited before completion. Check the native runtime version.');
+    if (code !== 0 || !terminal || (terminal.type === 'complete' && !history)) {
+      throw new Error('Piⁿ Compile runtime exited before completion. Check the native runtime version.');
+    }
+    return compileResult(terminal);
   } finally {
     signal.removeEventListener('abort', cancel);
-    if (!complete) cancel();
+    if (!terminal) cancel();
     await boundedClosed;
     clearTimeout(deadline);
     clearTimeout(hardDeadline);

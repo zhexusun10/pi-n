@@ -42,38 +42,17 @@ impl Mode {
     }
 }
 
-fn optional_mode<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Mode>, D::Error> {
-    match Option::<String>::deserialize(input)?
-        .as_deref()
-        .map(str::trim)
-    {
-        None | Some("") => Ok(None),
-        Some(mode) => Mode::deserialize(serde::de::value::StrDeserializer::new(mode)).map(Some),
-    }
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Definition {
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     project_path: Option<String>,
-    wake_event: wake::Events,
-    #[serde(default)]
-    match_fields: Map<String, Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    condition: Option<wake::Condition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dynamic_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     inputs: inputs::Inputs,
     #[serde(skip_serializing_if = "Option::is_none")]
-    trigger_script: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "optional_mode",
-        skip_serializing_if = "Option::is_none"
-    )]
     mode: Option<Mode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
@@ -85,11 +64,8 @@ pub(super) struct Definition {
     planner_thinking_level: Option<String>,
     /// None creates a fresh Run on each matching delivery.
     target_run_id: Option<String>,
-    #[serde(default)]
     source: Source,
-    // Private normalized plan in the active snapshot, not a hook.json field.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    compact: Option<compact::Plan>,
+    compact: compact::Plan,
 }
 
 // Struct variants make serde reject stray fields even for sources without options.
@@ -98,18 +74,11 @@ pub(super) struct Definition {
 enum Source {
     External {},
     Internal {},
-    Managed {
-        program: String,
-        script: String,
-        #[serde(default)]
-        args: Vec<String>,
-    },
 }
 
-impl Default for Source {
-    fn default() -> Self {
-        Self::External {}
-    }
+#[cfg(test)]
+fn test_definition(manifest: Value) -> Definition {
+    compact::parse(manifest.to_string().as_bytes(), None).unwrap()
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -153,23 +122,12 @@ impl Definition {
         if self.name.trim().is_empty() {
             return Err("Hook name is required".into());
         }
-        let builtin = matches!(self.source, Source::Internal {});
-        self.wake_event.validate(builtin)?;
-        if builtin {
-            internal::validate_filters(&self.match_fields)?;
-        }
         if self
             .target_run_id
             .as_deref()
             .is_some_and(|id| id.trim().is_empty())
         {
             return Err("targetRunId must be a non-empty conversation ID".into());
-        }
-        if self.script_path().is_some_and(|path| path.contains('\0')) {
-            return Err("Invalid triggerScript path".into());
-        }
-        if let Some(condition) = &self.condition {
-            condition.validate()?;
         }
         match &self.dynamic_prompt {
             Some(text) if text.trim().is_empty() => {
@@ -179,36 +137,9 @@ impl Definition {
                 inputs::validate(&self.inputs)?;
                 prompt::prepare(text, self, None)?;
             }
-            None if !self.inputs.is_empty() => {
-                return Err("Hook inputs require dynamicPrompt".into())
-            }
-            None if self.handler().is_some() => {}
-            None if self.script_path().is_none() => {
-                return Err("A Hook needs dynamicPrompt or triggerScript".into())
-            }
-            None if self.target_run_id.is_some()
-                || self.mode.is_some()
-                || self.model_changes().next().is_some() =>
-            {
-                return Err("A script-only Hook has no target, mode or model".into());
-            }
+            None if !self.inputs.is_empty() => return Err("Hook inputs require a prompt".into()),
+            None if self.handler().is_none() => return Err("A Hook needs a prompt or handler".into()),
             None => {}
-        }
-        if let Source::Managed {
-            program,
-            script,
-            args,
-        } = &self.source
-        {
-            if program.contains('\0')
-                || script.contains('\0')
-                || args.iter().any(|s| s.contains('\0'))
-            {
-                return Err("Invalid managed listener program, script or argument".into());
-            }
-            if program.trim().is_empty() || script.trim().is_empty() {
-                return Err("A managed listener needs an interpreter and a script path".into());
-            }
         }
         if serde_json::to_vec(self).map_err(|e| e.to_string())?.len() > 32 * 1024 {
             return Err("Hook definition exceeds 32 KiB".into());
@@ -216,32 +147,16 @@ impl Definition {
         Ok(())
     }
 
-    fn script_path(&self) -> Option<&str> {
-        self.trigger_script
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-    }
-
     fn handler(&self) -> Option<&compact::Program> {
-        self.compact.as_ref()?.handler.as_ref()
+        self.compact.handler.as_ref()
     }
 
     fn accepts_external(&self) -> bool {
-        self.compact.as_ref().map_or_else(
-            || !matches!(self.source, Source::Internal {}),
-            compact::Plan::external,
-        )
+        self.compact.external()
     }
 
     fn matches_event(&self, event: &HookEvent) -> bool {
-        if let Some(plan) = &self.compact {
-            return plan.accepts(event);
-        }
-        self.wake_event.accepts(&event.kind)
-            && self
-                .match_fields
-                .iter()
-                .all(|(key, value)| event.payload.get(key) == Some(value))
+        self.compact.accepts(event)
     }
 
     fn prepare_wake(
@@ -259,12 +174,7 @@ impl Definition {
             "event": event
         });
         if let Some(value) = decision {
-            let key = if self.handler().is_some() {
-                "data"
-            } else {
-                "condition"
-            };
-            inputs[key] = value.clone();
+            inputs["data"] = value.clone();
         }
         prompt::prepare(template, self, Some(&inputs)).map(Some)
     }
@@ -292,7 +202,6 @@ impl Definition {
 }
 
 const PORT_FILE: &str = "ambient-hook-port";
-const STATUS_FILE: &str = "hook-status.json";
 
 pub(super) fn publish_port(root: &Path, port: u16) -> Result<(), String> {
     let mut file = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
@@ -305,6 +214,13 @@ pub(super) fn publish_port(root: &Path, port: u16) -> Result<(), String> {
 fn open_database(root: &Path, flags: OpenFlags) -> Result<Connection, String> {
     let path = root.join("ambient-hooks.sqlite");
     crate::path_safety::real_child_path(root, &path, true)?;
+    if flags.contains(OpenFlags::SQLITE_OPEN_CREATE) {
+        if let Some(probe) = crate::sqlite::probe_database(&path)? {
+            if !crate::sqlite::is_uninitialized(&probe)? {
+                require_database_format(&probe)?;
+            }
+        }
+    }
     #[cfg(unix)]
     if flags.contains(OpenFlags::SQLITE_OPEN_CREATE) {
         use std::os::unix::fs::OpenOptionsExt;
@@ -315,10 +231,16 @@ fn open_database(root: &Path, flags: OpenFlags) -> Result<Connection, String> {
             .open(&path)
             .map_err(|e| e.to_string())?;
     }
-    Connection::open_with_flags(path, flags).map_err(|e| e.to_string())
+    let db = Connection::open_with_flags(path, flags).map_err(|e| e.to_string())?;
+    if !flags.contains(OpenFlags::SQLITE_OPEN_CREATE) {
+        require_database_format(&db)?;
+    }
+    Ok(db)
 }
 
-// Only startup and draft creation may create/migrate the database. In particular,
+use crate::hook_resources::{require_database_format, APPLICATION_ID, DATABASE_FORMAT};
+
+// Only startup and draft creation may create the database. In particular,
 // receipt lookups and Run callbacks never execute DDL or create an empty store.
 fn database(root: &Path) -> Result<Connection, String> {
     open_database(root, OpenFlags::SQLITE_OPEN_READ_WRITE)
@@ -329,56 +251,34 @@ fn initialize_database(root: &Path) -> Result<Connection, String> {
         root,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
     )?;
-    // Concurrent draft creation and receiver startup can both attempt the upgrade.
+    // Concurrent draft creation and receiver startup serialize the first write.
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    let version: i64 = tx
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .map_err(|e| e.to_string())?;
-    if version == 0 {
+    if crate::sqlite::is_uninitialized(&tx)? {
         tx.execute_batch("
-    CREATE TABLE IF NOT EXISTS hooks (
+    CREATE TABLE hooks (
       id TEXT PRIMARY KEY, project TEXT NOT NULL, repository TEXT NOT NULL,
-      token TEXT NOT NULL, editor TEXT NOT NULL, definition TEXT
+      token TEXT NOT NULL, current_run_id TEXT
     );
-    CREATE TABLE IF NOT EXISTS file_hooks (id TEXT PRIMARY KEY, active_definition TEXT);
-    CREATE INDEX IF NOT EXISTS internal_subscriptions ON file_hooks(id)
+    CREATE TABLE file_hooks (id TEXT PRIMARY KEY, active_definition TEXT);
+    CREATE INDEX internal_subscriptions ON file_hooks(id)
       WHERE json_extract(active_definition,'$.definition.source.type')='internal';
-    CREATE TABLE IF NOT EXISTS deliveries (hook TEXT NOT NULL, event TEXT NOT NULL, body TEXT NOT NULL, run_id TEXT NOT NULL, status TEXT NOT NULL, error TEXT, PRIMARY KEY(hook,event));
-    CREATE INDEX IF NOT EXISTS deliveries_by_run ON deliveries(run_id);
-    CREATE TABLE IF NOT EXISTS internal_turns(run TEXT PRIMARY KEY, seq INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS internal_causes(run TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(run,path));
-    CREATE TABLE IF NOT EXISTS internal_pending(hook TEXT NOT NULL,event TEXT NOT NULL,definition TEXT NOT NULL,body TEXT NOT NULL,path TEXT NOT NULL,PRIMARY KEY(hook,event));
-    CREATE TABLE IF NOT EXISTS hook_runs (
-      project TEXT NOT NULL, run_id TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(project,run_id)
+    CREATE TABLE deliveries (hook TEXT NOT NULL, event TEXT NOT NULL, body TEXT NOT NULL, run_id TEXT NOT NULL, status TEXT NOT NULL, error TEXT, received_at INTEGER NOT NULL, PRIMARY KEY(hook,event));
+    CREATE INDEX deliveries_by_run ON deliveries(run_id);
+    CREATE TABLE internal_turns(run TEXT PRIMARY KEY, seq INTEGER NOT NULL);
+    CREATE TABLE internal_pending(hook TEXT NOT NULL,event TEXT NOT NULL,definition TEXT NOT NULL,body TEXT NOT NULL,path TEXT NOT NULL,PRIMARY KEY(hook,event));
+    CREATE TABLE hook_runs (
+      project TEXT NOT NULL, run_id TEXT NOT NULL, name TEXT NOT NULL, last_wake_at INTEGER, PRIMARY KEY(project,run_id)
     );
+    CREATE TABLE hook_state (id TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0,
+        name TEXT, status TEXT, error TEXT);
+    CREATE INDEX deliveries_recent ON deliveries(hook, received_at);
     ").map_err(|e| e.to_string())?;
-    }
-    if version < 2 {
-        tx.execute_batch(
-            "
-            CREATE TABLE hook_state (id TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0,
-                name TEXT, status TEXT, error TEXT);
-            ALTER TABLE deliveries ADD COLUMN received_at INTEGER;
-            CREATE INDEX deliveries_recent ON deliveries(hook, received_at);
-            PRAGMA user_version=2;
-        ",
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    if version < 3 {
-        // Old receipts use seconds and may predate received_at. A claim alone
-        // (e.g. a failed trigger script) isn't evidence of a wake.
-        tx.execute_batch(
-            "ALTER TABLE hook_runs ADD COLUMN last_wake_at INTEGER;
-             UPDATE hook_runs SET last_wake_at=(
-                 SELECT MAX(COALESCE(received_at,0))*1000 FROM deliveries
-                 WHERE run_id=hook_runs.run_id AND status='submitted'
-             );
-             PRAGMA user_version=3;",
-        )
-        .map_err(|e| e.to_string())?;
+        tx.pragma_update(None, "application_id", APPLICATION_ID).map_err(|e| e.to_string())?;
+        tx.pragma_update(None, "user_version", DATABASE_FORMAT).map_err(|e| e.to_string())?;
+    } else {
+        require_database_format(&tx)?;
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(db)
@@ -394,19 +294,6 @@ fn prepare_directory(root: &Path, directory: &Path) -> Result<(), String> {
         crate::path_safety::real_child_path(root, &path, false)?;
     }
     Ok(())
-}
-
-fn write_definition(root: &Path, dir: &Path, definition: &mut Definition) -> Result<(), String> {
-    // Older manifests stored mode even when the target already determined it.
-    if definition.target_run_id.is_some() {
-        definition.mode = None;
-    }
-    prepare_directory(root, dir)?;
-    let file = dir.join("hook.json");
-    crate::path_safety::real_child_path(root, &file, true)?;
-    let mut bytes = serde_json::to_vec_pretty(definition).map_err(|e| e.to_string())?;
-    bytes.push(b'\n');
-    crate::path_safety::write_file_no_follow(&file, &bytes)
 }
 
 fn read_definition(
@@ -493,8 +380,7 @@ pub(super) fn draft(body: &Value, service: &Arc<Service>) -> Result<Value, Strin
     let project = crate::path_identity::path_key(repo);
     let id = Uuid::new_v4().to_string();
     let directory = hook_directory(&root, &project, &id)?;
-    // A draft's current conversation is immutable. Never look at the sidebar at
-    // delivery time, and never treat an old SQLite editor secret as a Run ID.
+    // Bind the draft once. Delivery never consults a later sidebar selection.
     let selected = body
         .get("sourceRunId")
         .and_then(Value::as_str)
@@ -507,20 +393,16 @@ pub(super) fn draft(body: &Value, service: &Arc<Service>) -> Result<Value, Strin
                     .is_some_and(|c| same_repository_binding(&repository, &c.repository)))
             .then_some(state)
         });
-    let editor = selected
-        .as_ref()
-        .map(|s| format!("current:{}", s.run_id))
-        .unwrap_or_default();
     let mut db = initialize_database(&root)?;
     let tx = db.transaction().map_err(|e| e.to_string())?;
     tx.execute(
-        "INSERT INTO hooks(id,project,repository,token,editor) VALUES (?1,?2,?3,?4,?5)",
+        "INSERT INTO hooks(id,project,repository,token,current_run_id) VALUES (?1,?2,?3,?4,?5)",
         params![
             id,
             project,
             repository,
             Uuid::new_v4().simple().to_string(),
-            editor
+            selected.as_ref().map(|state| state.run_id.as_str())
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -530,7 +412,6 @@ pub(super) fn draft(body: &Value, service: &Arc<Service>) -> Result<Value, Strin
     tx.commit().map_err(|e| e.to_string())?;
     let mut destination = json!({
         "definitionPath": crate::native::host_path(&directory.join("hook.json")),
-        "statusPath": crate::native::host_path(&directory.join(STATUS_FILE)),
         "scriptsDirectory": crate::native::host_path(&directory.join("scripts")),
         "localData": crate::native::host_path(&directory.join("localData")),
         "dataRoot": crate::native::host_path(&root),
@@ -592,22 +473,13 @@ fn validate_binding(
 pub(super) fn runs(body: &Value, service: &Arc<Service>) -> Result<Value, String> {
     let repository: String = argument(body, "repository")?;
     let root = service_data_root(service)?;
-    let include_availability = body["includeAvailability"] == true;
     if !root.join("ambient-hooks.sqlite").exists() {
-        return Ok(if include_availability {
-            json!({"runs":[], "hasHooks":false})
-        } else {
-            json!([])
-        });
+        return Ok(json!({"runs":[], "hasHooks":false}));
     }
     let db = open_database(&root, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let project = crate::path_identity::path_key(Path::new(&repository));
     // A project can have live Hooks but no remaining sidebar conversations.
-    // Older callers only expect the flat Run array.
     let response = |runs: Vec<Value>| -> Result<Value, String> {
-        if !include_availability {
-            return Ok(Value::Array(runs));
-        }
         let has_hooks = db
             .prepare(
                 "SELECT 1 FROM hooks h JOIN file_hooks f USING(id) LEFT JOIN hook_state s USING(id)
@@ -621,11 +493,11 @@ pub(super) fn runs(body: &Value, service: &Arc<Service>) -> Result<Value, String
     let mut query = db
         .prepare(
             "SELECT run_id, name, last_wake_at FROM hook_runs
-             WHERE project=?1 AND (NOT ?2 OR last_wake_at IS NOT NULL)",
+             WHERE project=?1 AND last_wake_at IS NOT NULL",
         )
         .map_err(|e| e.to_string())?;
     let rows = query
-        .query_map(params![project, include_availability], |r| {
+        .query_map([&project], |r| {
             let name: String = r.get(1)?;
             let wake: Option<i64> = r.get(2)?;
             Ok((r.get::<_, String>(0)?, (name, wake)))
@@ -651,7 +523,7 @@ pub(super) fn runs(body: &Value, service: &Arc<Service>) -> Result<Value, String
     for (id, (name, wake)) in rows {
         if visible.contains(&id) {
             let mut item = json!({"runId":id, "name":name});
-            if let Some(at) = wake.filter(|_| include_availability) {
+            if let Some(at) = wake {
                 item["lastWakeAt"] = json!(at);
             }
             result.push(item);
@@ -664,43 +536,113 @@ pub(super) fn runs(body: &Value, service: &Arc<Service>) -> Result<Value, String
 mod tests {
     use super::*;
     #[test]
-    fn ambient_hook_sidebar_recovers_only_delivered_wakes_on_upgrade() {
+    fn ambient_direct_wake_cannot_follow_a_retired_writer_or_release_a_new_pause() {
         let root = tempfile::tempdir().unwrap();
-        let db = initialize_database(root.path()).unwrap();
-        db.execute_batch(
-            "ALTER TABLE hook_runs DROP COLUMN last_wake_at;
-             PRAGMA user_version=2;
-             INSERT INTO hook_runs VALUES ('repo','target','CI'), ('repo','failed','CI'), ('repo','old','CI');
-             INSERT INTO deliveries(hook,event,body,run_id,status,received_at) VALUES
-                ('a','legacy','{}','old','submitted',NULL),
-                ('a','first','{}','target','submitted',10),
-                ('b','second','{}','target','submitted',15),
-                ('a','late','{}','target','failed',20),
-                ('a','other','{}','failed','failed',30);",
-        )
-        .unwrap();
-        let db = initialize_database(root.path()).unwrap();
-        let timestamp = |run: &str| {
-            db.query_row(
-                "SELECT last_wake_at FROM hook_runs WHERE run_id=?1",
-                [run],
-                |r| r.get::<_, Option<i64>>(0),
-            )
-            .unwrap()
+        let service = crate::server::service_responsiveness_tests::primary(root.path());
+        service.driving.store(true, Ordering::SeqCst); // no worker launch
+        let (live, paused) = {
+            let mut rt = service.runtime.lock().unwrap();
+            let graph = json!({"nodes":[{"id":"task","task":"work"}],"edges":[]});
+            let config = json!({"repository":root.path(),"model":"test/model"});
+            rt.create(
+                serde_json::from_value(graph).unwrap(),
+                serde_json::from_value(config).unwrap(),
+            ).unwrap();
+            rt.set_route("serial").unwrap();
+            rt.emit(EventKind::Approved { base: "base".into() }).unwrap();
+            rt.emit(EventKind::Started {
+                execution: serde_json::from_value(json!({
+                    "id":"writer","node":"task","sessionId":"session","revision":1,
+                    "attempt":1,"status":"running","worktree":root.path(),"before":"base","startedAt":1
+                })).unwrap(),
+                message_sequences: None, fresh_restart: false,
+            }).unwrap();
+            let live = DirectWake::capture(&rt.state);
+            rt.emit(EventKind::Finished {
+                execution_id: "writer".into(), head: "result".into(),
+                output: String::new(), output_bytes: 0, metrics: None,
+            }).unwrap();
+            rt.emit(EventKind::Settled).unwrap();
+            rt.pause(true).unwrap();
+            (live, DirectWake::capture(&rt.state))
         };
-        assert_eq!(timestamp("old"), Some(0));
-        assert_eq!(timestamp("target"), Some(15_000));
-        assert_eq!(timestamp("failed"), None);
+        assert!(submit_direct_wake(&service, live, "stale".into(), || panic!("retired")).is_err());
+        assert_eq!(service.runtime.lock().unwrap().state.event_cursor(), paused.seen);
+        submit_direct_wake(&service, paused, "next".into(), || {
+            service.runtime.lock().unwrap().pause(true).unwrap();
+        }).unwrap();
+        let rt = service.runtime.lock().unwrap();
+        assert!(rt.state.paused);
+        assert_eq!(rt.state.nodes["task"].pending_messages.len(), 1);
+        service.driving.store(false, Ordering::SeqCst);
     }
 
     #[test]
-    fn ambient_external_wire_keeps_old_receipt_bytes_and_rejects_ambiguous_envelopes() {
+    fn ambient_hook_rejects_noncurrent_stores_without_modifying_them() {
+        for (application, version) in [(0, 0), (0, DATABASE_FORMAT), (APPLICATION_ID, 999)] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("ambient-hooks.sqlite");
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("CREATE TABLE original(value); INSERT INTO original VALUES('keep');").unwrap();
+            db.pragma_update(None, "application_id", application).unwrap();
+            db.pragma_update(None, "user_version", version).unwrap();
+            drop(db);
+            let before = fs::read(&path).unwrap();
+            for result in [initialize_database(root.path()), database(root.path()),
+                open_database(root.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)] {
+                assert!(result.unwrap_err().contains("Unsupported Ambient Hooks database format"));
+            }
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn ambient_hook_refuses_a_partial_restore_before_opening_sqlite() {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            for truncated in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let main = root.path().join("ambient-hooks.sqlite");
+                let side = root.path().join(format!("ambient-hooks.sqlite{suffix}"));
+                if truncated {
+                    fs::write(&main, []).unwrap();
+                }
+                fs::write(&side, b"preserve").unwrap();
+                let error = initialize_database(root.path()).unwrap_err();
+                assert!(error.contains(suffix), "{error}");
+                assert_eq!(fs::read(&side).unwrap(), b"preserve");
+                assert_eq!(main.exists(), truncated);
+                if truncated {
+                    assert_eq!(fs::metadata(&main).unwrap().len(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ambient_hook_rejects_nullable_receipts_before_claiming_or_replaying() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("ambient-hooks.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE deliveries(received_at INTEGER);
+            INSERT INTO deliveries VALUES(NULL);").unwrap();
+        db.pragma_update(None, "application_id", APPLICATION_ID).unwrap();
+        db.pragma_update(None, "user_version", DATABASE_FORMAT).unwrap();
+        drop(db);
+        let before = fs::read(&path).unwrap();
+        for result in [initialize_database(root.path()), database(root.path())] {
+            assert!(result.unwrap_err().contains("Unsupported Ambient Hooks receipt format"));
+        }
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn ambient_external_wire_preserves_receipt_identity_and_rejects_ambiguous_envelopes() {
         let raw = r#"  {"type":"job","payload":{"z":1,"a":["工作",true]},"id":"retry"}"#;
-        let old: Value = serde_json::from_str(raw).unwrap();
+        let canonical: Value = serde_json::from_str(raw).unwrap();
         let mut bytes = format!("\u{feff}{raw}").into_bytes();
         bytes.resize(EXTERNAL_LIMIT, b' ');
         let event = read_http_event(bytes.as_slice()).unwrap();
-        assert_eq!(event.encoded(), old.to_string());
+        assert_eq!(event.encoded(), canonical.to_string());
         bytes.push(b' ');
         assert!(matches!(read_http_event(bytes.as_slice()), Err((400, _))));
         for invalid in [
@@ -732,81 +674,75 @@ mod tests {
             extension: root.join("unused"),
         });
         let db = initialize_database(root).unwrap();
-        for (hook, manifest) in [
-            ("compact", json!({"on":"build","handler":"missing.js"})),
-            (
-                "legacy",
-                json!({"name":"legacy","wakeEvent":"build","triggerScript":"missing.js"}),
-            ),
-        ] {
-            let active = ActiveHook {
-                repository: root.to_string_lossy().into_owned(),
-                definition: compact::parse(manifest.to_string().as_bytes(), None).unwrap(),
-            };
-            // Preserve the exact DB representation. Re-encoding the decoded
-            // object, even with identical semantics, loses this whitespace.
-            let original = serde_json::to_string_pretty(&active).unwrap();
-            let send = |event: &str| {
-                receive_external(
-                    database(root).unwrap(),
-                    &service,
-                    hook,
-                    active.clone(),
-                    &original,
-                    root,
-                    HookEvent {
-                        id: event.into(),
-                        kind: "build".into(),
-                        payload: Map::new(),
-                    },
-                    false,
-                )
-            };
-            db.execute("INSERT INTO file_hooks(id) VALUES(?1)", [hook])
-                .unwrap();
-            // Deletion or validation failure invalidated the definition after
-            // the HTTP header was read, but before the body was available.
-            assert_eq!(send("late").unwrap_err().0, 409);
-            let mut replacement = active.clone();
-            replacement.definition.name = "replacement".into();
-            db.execute(
-                "UPDATE file_hooks SET active_definition=?1 WHERE id=?2",
-                params![serde_json::to_string(&replacement).unwrap(), hook],
+        let hook = "compact";
+        let manifest = json!({"on":"build","handler":"missing.js"});
+        let active = ActiveHook {
+            repository: root.to_string_lossy().into_owned(),
+            definition: compact::parse(manifest.to_string().as_bytes(), None).unwrap(),
+        };
+        // Preserve the exact DB representation. Re-encoding the decoded
+        // object, even with identical semantics, loses this whitespace.
+        let original = serde_json::to_string_pretty(&active).unwrap();
+        let send = |event: &str| {
+            receive_external(
+                database(root).unwrap(),
+                &service,
+                hook,
+                active.clone(),
+                &original,
+                root,
+                HookEvent {
+                    id: event.into(),
+                    kind: "build".into(),
+                    payload: Map::new(),
+                },
+                false,
             )
+        };
+        db.execute("INSERT INTO file_hooks(id) VALUES(?1)", [hook])
             .unwrap();
-            assert_eq!(send("late").unwrap_err().0, 409);
-            assert_eq!(
-                db.query_row(
-                    "SELECT count(*) FROM deliveries WHERE hook=?1",
-                    [hook],
-                    |row| row.get::<_, usize>(0)
-                )
-                .unwrap(),
-                0
-            );
-            // The rejected event is retryable. Once admitted, a request still
-            // carrying the original snapshot can read its receipt after edits.
-            db.execute(
-                "UPDATE file_hooks SET active_definition=?1 WHERE id=?2",
-                params![original, hook],
-            )
-            .unwrap();
-            assert_eq!(send("late").unwrap().0, 202);
-            db.execute(
-                "UPDATE file_hooks SET active_definition=NULL WHERE id=?1",
+        // Deletion or validation failure invalidated the definition after
+        // the HTTP header was read, but before the body was available.
+        assert_eq!(send("late").unwrap_err().0, 409);
+        let mut replacement = active.clone();
+        replacement.definition.name = "replacement".into();
+        db.execute(
+            "UPDATE file_hooks SET active_definition=?1 WHERE id=?2",
+            params![serde_json::to_string(&replacement).unwrap(), hook],
+        )
+        .unwrap();
+        assert_eq!(send("late").unwrap_err().0, 409);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM deliveries WHERE hook=?1",
                 [hook],
+                |row| row.get::<_, usize>(0)
             )
-            .unwrap();
-            let start = std::time::Instant::now();
-            loop {
-                let (code, receipt) = send("late").unwrap();
-                assert_eq!(code, 200);
-                if receipt["status"] == "failed" {
-                    break;
-                }
-                assert!(start.elapsed() < std::time::Duration::from_secs(5));
-                thread::sleep(std::time::Duration::from_millis(20));
+            .unwrap(),
+            0
+        );
+        // The rejected event is retryable. Once admitted, a request still
+        // carrying the original snapshot can read its receipt after edits.
+        db.execute(
+            "UPDATE file_hooks SET active_definition=?1 WHERE id=?2",
+            params![original, hook],
+        )
+        .unwrap();
+        assert_eq!(send("late").unwrap().0, 202);
+        db.execute(
+            "UPDATE file_hooks SET active_definition=NULL WHERE id=?1",
+            [hook],
+        )
+        .unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            let (code, receipt) = send("late").unwrap();
+            assert_eq!(code, 200);
+            if receipt["status"] == "failed" {
+                break;
             }
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            thread::sleep(std::time::Duration::from_millis(20));
         }
     }
 
@@ -823,10 +759,7 @@ mod tests {
         });
         let db = initialize_database(root).unwrap();
         let send = |connection, kind: &str| {
-            let definition = serde_json::from_value(json!({
-                "name":"Test", "wakeEvent":"build", "matchFields":{}, "triggerScript":"missing.js"
-            }))
-            .unwrap();
+            let definition = test_definition(json!({"name":"Test", "on":"build", "handler":"missing.js"}));
             receive(
                 connection,
                 &service,
@@ -949,11 +882,10 @@ mod tests {
 
     #[test]
     fn project_hook_matches_and_renders_once() {
-        let definition: Definition = serde_json::from_value(json!({
-            "name":"CI", "wakeEvent":"build", "matchFields":{"success":false}, "mode":"direct",
-            "dynamicPrompt":"Analyze {{payload.build.branch}}"
-        }))
-        .unwrap();
+        let definition = test_definition(json!({
+            "name":"CI", "on":{"event":"build","success":false},
+            "prompt":"Analyze {{payload.build.branch}}"
+        }));
         let mut event: HookEvent = serde_json::from_value(json!({
             "id":"delivery-1", "type":"build", "payload":{"success":true, "build":{"branch":"{{payload.secret}}"}}
         })).unwrap();
@@ -966,71 +898,24 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            task.finish(None, |_| unreachable!()).unwrap(),
+            task.finish(|_| unreachable!()).unwrap(),
             "Analyze {{payload.secret}}"
         );
     }
 
     #[test]
-    fn project_hook_script_only_requires_a_script_and_no_conversation_settings() {
-        let base = json!({"name":"Log", "wakeEvent":"ready", "matchFields":{}, "triggerScript":"scripts/log.cjs"});
-        let valid = |manifest| {
-            serde_json::from_value::<Definition>(manifest)
-                .unwrap()
-                .validate()
-                .is_ok()
-        };
-        assert!(valid(base.clone()));
-        for (field, value) in [
-            ("triggerScript", json!(" ")),
-            ("dynamicPrompt", json!(" ")),
-            ("mode", json!("direct")),
-            ("model", json!("test/model")),
-            ("targetRunId", json!("some-run")),
+    fn project_hook_rejects_retired_options_and_missing_actions() {
+        for manifest in [
+            json!({"name":"Log","wakeEvent":"ready","triggerScript":"log.js"}),
+            json!({"on":"ready","dynamicPrompt":"old"}),
+            json!({"on":"ready","prompt":"go","mode":"direct"}),
+            json!({"on":"ready","handler":null}),
+            json!({"on":"ready"}),
         ] {
-            let mut manifest = base.clone();
-            manifest[field] = value;
-            assert!(!valid(manifest), "{field}");
+            assert!(compact::parse(manifest.to_string().as_bytes(), None).is_err());
         }
-        let mut null = base;
-        null["dynamicPrompt"] = Value::Null;
-        assert!(valid(null));
     }
 
-    #[test]
-    fn project_hook_accepts_blank_options_and_delivers_literal_prompt() {
-        let mut manifest = json!({
-            "name":"CI", "wakeEvent":"build", "matchFields":{}, "dynamicPrompt":"Explain the failure"
-        });
-        let event = HookEvent {
-            id: "one".into(),
-            kind: "build".into(),
-            payload: Map::new(),
-        };
-        for value in [None, Some(Value::Null), Some(json!("")), Some(json!("  "))] {
-            if let Some(value) = value {
-                manifest["mode"] = value.clone();
-                manifest["triggerScript"] = value;
-            }
-            let definition: Definition = serde_json::from_value(manifest.clone()).unwrap();
-            definition.validate().unwrap();
-            assert!(definition.mode.is_none());
-            let dir = Path::new("ci");
-            let task = definition
-                .prepare_wake("ci", dir, &event, None)
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                task.finish(None, |_| unreachable!()).unwrap(),
-                "Explain the failure"
-            );
-        }
-        let mut obsolete = manifest.clone();
-        obsolete["actions"] = json!("unused");
-        assert!(serde_json::from_value::<Definition>(obsolete).is_err());
-        manifest["mode"] = json!("unknown");
-        assert!(serde_json::from_value::<Definition>(manifest).is_err());
-    }
     #[cfg(all(unix, feature = "fixture"))]
     #[test]
     fn project_hook_launches_direct_and_revises_the_same_compile_run() {
@@ -1067,18 +952,15 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         ]});
         let db = initialize_database(&root).unwrap();
         for route in ["graph", "serial"] {
-            let mut manifest = json!({
-                "name":"Build","wakeEvent":"build","matchFields":{},
-                "dynamicPrompt":"{{hook.dir}}/scripts/check.cjs"
-            });
+            let mut target = json!({"model":"mock/worker","thinking":"low"});
             if route == "graph" {
-                manifest["mode"] = json!("compile");
-                manifest["plannerModel"] = json!("mock/planner");
-                manifest["plannerThinkingLevel"] = json!("high");
+                target["mode"] = json!("compile");
+                target["planner"] = json!({"model":"mock/planner","thinking":"high"});
             }
-            manifest["model"] = json!("mock/worker");
-            manifest["thinkingLevel"] = json!("low");
-            let mut definition: Definition = serde_json::from_value(manifest).unwrap();
+            let mut definition = test_definition(json!({
+                "name":"Build","on":"build","target":target,
+                "prompt":"{{hook.dir}}/scripts/check.cjs"
+            }));
             let id = Uuid::new_v4().to_string();
             let repo = repository.to_str().unwrap();
             let directory = hook_directory(&root, repo, &id).unwrap();
@@ -1098,7 +980,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
                 .prepare_wake(&id, &directory, &event, None)
                 .unwrap()
                 .unwrap();
-            let prompt = task.finish(None, |_| unreachable!()).unwrap();
+            let prompt = task.finish(|_| unreachable!()).unwrap();
             definition.record_target(&db, repo, &id).unwrap();
             let before = crate::model::now();
             deliver(
@@ -1111,7 +993,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
                 Some(&catalog),
             )
             .unwrap();
-            let request = json!({"repository":repo,"includeAvailability":true});
+            let request = json!({"repository":repo});
             let sidebar = runs(&request, &service).unwrap();
             let card = sidebar["runs"]
                 .as_array()
@@ -1179,12 +1061,12 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
                 // Hold the driver at the admission boundary. A Pause during
                 // sidebar persistence must not undo delivery or wake the task.
                 direct.driving.store(true, Ordering::SeqCst);
-                let seen = {
+                let wake = {
                     let mut runtime = direct.runtime.lock().unwrap();
                     runtime.pause(true).unwrap();
-                    runtime.state.events.last().unwrap().sequence
+                    DirectWake::capture(&runtime.state)
                 };
-                submit_direct_wake(&direct, &id, seen, "Next wake".into(), || {
+                submit_direct_wake(&direct, wake, "Next wake".into(), || {
                     direct.runtime.lock().unwrap().pause(true).unwrap();
                 })
                 .unwrap();
@@ -1215,32 +1097,55 @@ impl Drop for WorkerSlot {
     }
 }
 
+struct DirectWake {
+    run: String,
+    seen: i64,
+    execution: Option<String>,
+}
+
+impl DirectWake {
+    // Pin an observed live writer just as we pin an admitted Planner below.
+    // Only a passive intervention can meet a newly started task at dispatch.
+    fn capture(state: &Snapshot) -> Self {
+        Self {
+            run: state.run_id.clone(),
+            seen: state.event_cursor(),
+            execution: state.latest_attempt("task")
+                .filter(|e| e.status == "running")
+                .map(|e| e.id.clone()),
+        }
+    }
+}
+
 fn submit_direct_wake(
     target: &Arc<Service>,
-    run: &str,
-    seen: i64,
+    wake: DirectWake,
     prompt: String,
     note_wake: impl FnOnce(),
 ) -> Result<(), String> {
-    // The normal intervention endpoint resolves a live task to steer under the Run lock.
+    let DirectWake { run, seen, execution } = wake;
+    let request_id = Uuid::new_v4().to_string();
     let receipt = dispatch_control(
         ControlRequest {
             node: Some("task".into()),
+            execution_id: execution,
             instruction: Some(prompt),
-            request_id: Some(Uuid::new_v4().to_string()),
-            ..ControlRequest::new(ControlAction::Intervene, Some(run.into()))
+            request_id: Some(request_id.clone()),
+            ..ControlRequest::new(ControlAction::Intervene, Some(run.clone()))
         },
         target,
     )?;
     note_wake();
-    let queued = receipt
-        .events
-        .last()
-        .is_some_and(|event| matches!(event.kind, EventKind::NodeMessaged { queued: true, .. }));
-    if receipt.paused && !queued {
+    // A steer or queued input never owns a scheduling release. Only this
+    // request's committed replacement can release the pause it observed.
+    if receipt.paused && receipt.run_projection().capabilities.resume.allowed
+        && receipt.events.iter().rev().take_while(|e| e.sequence > seen).any(|e| {
+            matches!(&e.kind, EventKind::Invalidated { request_id: Some(id), .. } if id == &request_id)
+        })
+    {
         let resume = ControlRequest {
             recovery_sequence: Some(seen),
-            ..ControlRequest::new(ControlAction::ResumeAfterIntervention, Some(run.into()))
+            ..ControlRequest::new(ControlAction::ResumeAfterIntervention, Some(run))
         };
         // Delivery already committed. A later Pause wins, but never makes
         // this Hook message eligible for another submission.
@@ -1288,7 +1193,7 @@ fn deliver(
         }
         (mode, config)
     } else {
-        let (mode, config, planning_id, seen) = {
+        let (config, planning_id) = {
             let mut rt = target.runtime.lock().map_err(|e| e.to_string())?;
             if rt.state.run_id != run {
                 return Err("Target conversation changed".into());
@@ -1311,32 +1216,32 @@ fn deliver(
                 definition.apply_models(&mut config, mode, catalog)?;
                 rt.update_node_models(&config)?;
             }
-            let seen = rt.state.event_cursor();
-            (mode, config, planning_id, seen)
-        };
-        match (mode, planning_id) {
-            (Mode::Direct, _) => return submit_direct_wake(&target, run, seen, prompt, note_wake),
-            (Mode::Compile, Some(planning_id)) => {
-                let request_id = Uuid::new_v4().to_string();
-                let receipt = dispatch_control(
-                    ControlRequest {
-                        planning_id: Some(planning_id.clone()),
-                        request_id: Some(request_id.clone()),
-                        instruction: Some(prompt),
-                        ..ControlRequest::new(ControlAction::SteerPlanner, Some(run.into()))
-                    },
-                    &target,
-                )?;
-                let key = DeliveryTarget::Planner(planning_id.as_str()).request(&request_id);
-                if let Some(error) = key.failure(&receipt) {
-                    return Err(error.to_owned());
-                }
-                note_wake();
-                return Ok(());
+            if matches!(mode, Mode::Direct) {
+                let wake = DirectWake::capture(&rt.state);
+                drop(rt);
+                return submit_direct_wake(&target, wake, prompt, note_wake);
             }
-            (Mode::Compile, None) => {}
+            (config, planning_id)
+        };
+        if let Some(planning_id) = planning_id {
+            let request_id = Uuid::new_v4().to_string();
+            let receipt = dispatch_control(
+                ControlRequest {
+                    planning_id: Some(planning_id.clone()),
+                    request_id: Some(request_id.clone()),
+                    instruction: Some(prompt),
+                    ..ControlRequest::new(ControlAction::SteerPlanner, Some(run.into()))
+                },
+                &target,
+            )?;
+            let key = DeliveryTarget::Planner(planning_id.as_str()).request(&request_id);
+            if let Some(error) = key.failure(&receipt) {
+                return Err(error.to_owned());
+            }
+            note_wake();
+            return Ok(());
         }
-        (mode, config)
+        (Mode::Compile, config)
     };
     let turn = TurnRequest::try_from(crate::api_contract::PlannerRequest {
         goal: prompt,
@@ -1378,8 +1283,8 @@ fn internal(error: impl std::fmt::Display) -> HttpFailure {
 }
 
 // Failures reach the HTTP sender, which need not be the author of the Hook.
-// Keep only public descriptions, both on write and when reading older receipts
-// that may contain raw handler output, input names, model settings or paths.
+// Limit public descriptions on both write and read. Never expose handler
+// output, input names, model settings or paths from the receipt.
 fn delivery_error(reason: &str) -> &str {
     match reason {
         internal::INVALID_PENDING
@@ -1399,7 +1304,6 @@ fn delivery_error(reason: &str) -> &str {
         s if s.starts_with("Missing Hook field") => "Missing Hook field required by the prompt",
         s if s.starts_with("Script timed out") => "Script timed out",
         s if s.starts_with("Script failed") => "Script failed",
-        s if s.starts_with("condition") => "condition failed or did not return a boolean verdict",
         s if s.starts_with("inputs.") || s.starts_with("Hook input") => "Hook input unavailable",
         s if s.starts_with("Model unavailable") => "Model unavailable for the selected target",
         s if s.starts_with("Thinking level") => "Thinking level unavailable for the selected model",
@@ -1481,7 +1385,7 @@ fn receive(
     };
     // A local decision may reject the event or replace both task and target.
     // Claim the receipt first. Only the winning worker may execute user code.
-    let deferred = definition.condition.is_some() || definition.handler().is_some();
+    let deferred = definition.handler().is_some();
     let wake = if !deferred {
         definition
             .prepare_wake(&id, directory, &event, None)
@@ -1493,7 +1397,7 @@ fn receive(
     let run = wake.as_ref().map(|(id, _)| id.as_str());
     let tx = db.transaction().map_err(internal)?;
     // The UNIQUE key arbitrates concurrent first deliveries, not the unlocked
-    // read above. A script-only receipt uses '' for the legacy NOT NULL run_id.
+    // read above. A deferred receipt has no Run until the handler requests one.
     let inserted = tx
         .execute(
             // HTTP can block on a request body and stdout can wait for a slot.
@@ -1581,23 +1485,12 @@ fn receive(
                         compact::Decision::Done => return Ok("completed"),
                         compact::Decision::Wake(task) => Some(definition.wake_target(task)),
                     }
-                } else if let Some(condition) = &definition.condition {
-                    let Some(decision) = condition.evaluate(&context)? else {
-                        return Ok("ignored");
-                    };
-                    definition
-                        .prepare_wake(&hook, &directory, &event, Some(&decision))?
-                        .map(|task| definition.wake_target(task))
                 } else {
                     wake
                 };
-                let result = definition.script_path().map(|script| context.run(script));
                 match wake {
                     Some((run, task)) => task
-                        .finish(
-                            result.as_ref(),
-                            inputs::resolver(&definition.inputs, &context),
-                        )
+                        .finish(inputs::resolver(&definition.inputs, &context))
                         .and_then(|prompt| {
                             if prompt.trim().is_empty() {
                                 return Err("Expanded Hook prompt is empty".into());
@@ -1607,14 +1500,7 @@ fn receive(
                             if deferred {
                                 // A handler can change the target. Verify ownership before
                                 // recording a Run or exposing its Hook directories.
-                                if definition.handler().is_some() {
-                                    validate_binding(
-                                        &definition,
-                                        &repository,
-                                        &service,
-                                        catalog.as_ref(),
-                                    )?;
-                                }
+                                validate_binding(&definition, &repository, &service, catalog.as_ref())?;
                                 let tx = db.transaction().map_err(|e| e.to_string())?;
                                 tx.execute(
                                     "UPDATE deliveries SET run_id=?1 WHERE hook=?2 AND event=?3",
@@ -1637,13 +1523,7 @@ fn receive(
                             })?;
                             Ok("submitted")
                         }),
-                    None => match result {
-                        Some(report) => match report["error"].as_str() {
-                            Some(error) => Err(error.to_owned()),
-                            None => Ok("completed"),
-                        },
-                        None => Err("Script-only Hook has no script".into()),
-                    },
+                    None => Err("Hook did not supply a prompt".into()),
                 }
             })();
             let (status, error) = match outcome {
@@ -1707,9 +1587,7 @@ fn receive_external(
     if !active.definition.accepts_external() {
         return Err((403, "Internal event source".into()));
     }
-    if active.definition.compact.is_some()
-        && (event.kind.starts_with("pi:") || event.id.starts_with("pi:"))
-    {
+    if event.kind.starts_with("pi:") || event.id.starts_with("pi:") {
         return Err((403, "Reserved internal Hook event".into()));
     }
     // Re-entry counts turn subscriptions, not external signals. A mixed
@@ -1823,49 +1701,11 @@ pub(super) fn handle(mut request: tiny_http::Request, path: &str, service: &Arc<
     );
 }
 
-/// Materialize definitions created by the original SQLite-only receiver once.
-/// On subsequent starts hook.json is the authority, including local edits.
+/// hook.json is the only definition source. Never rewrite a stored Hook on startup.
 pub(super) fn restore(root: &Path, port: u16) -> Result<(), String> {
-    publish_port(root, port)?;
     let _edit = listeners::edit_guard()?;
-    let db = initialize_database(root)?;
-    let mut query = db
-        .prepare("SELECT id,project,definition FROM hooks WHERE definition IS NOT NULL")
-        .map_err(|e| e.to_string())?;
-    let rows = query
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    drop(query);
-    for (id, project, encoded) in rows {
-        let migrated = || -> Result<(), String> {
-            let dir = hook_directory(root, &project, &id)?;
-            if crate::path_safety::real_child_path(root, &dir.join("hook.json"), true)?.is_none() {
-                let mut definition: Definition =
-                    serde_json::from_str(&encoded).map_err(|e| e.to_string())?;
-                definition.validate()?;
-                write_definition(root, &dir, &mut definition)?;
-            }
-            db.execute("UPDATE hooks SET definition=NULL WHERE id=?1", [&id])
-                .map_err(|e| e.to_string())?;
-            Ok(())
-        };
-        if let Err(error) = migrated() {
-            eprintln!("Cannot restore Hook {id}: {error}");
-        }
-    }
-    db.execute(
-        "INSERT OR IGNORE INTO file_hooks(id) SELECT id FROM hooks",
-        [],
-    )
-    .map_err(|e| e.to_string())?;
+    initialize_database(root)?;
+    publish_port(root, port)?;
     changes::rescan(root);
     Ok(())
 }

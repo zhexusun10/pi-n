@@ -114,7 +114,8 @@ test("finishing an execution does not drop preparation and snapshot time", () =>
       assistantMessages: 1,
       tools: 2,
       toolErrors: 0,
-      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0 },
+      contextTokens: 0, contextPeak: 0,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0, consumedTokens: 0 },
     },
   });
   assert.equal(calculateExecutionDurationMs({ ...exec, completedAt: null }, 4900), 3900);
@@ -155,7 +156,8 @@ test("pre-launch model metrics do not freeze a running execution clock at zero",
       assistantMessages: 0,
       tools: 0,
       toolErrors: 0,
-      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0 },
+      contextTokens: 0, contextPeak: 0,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0, consumedTokens: 0 },
       model: "actual/model",
       thinkingLevel: "high",
     },
@@ -231,8 +233,8 @@ test("calculatePlannerDurationMs returns 0 when isPlanning is true without start
 
 test("session time accumulates across a resumed execution session", () => {
   const first = createMockExecution({ id: "first", sessionId: "session-a", startedAt: 1_000, completedAt: 5_000,
-    metrics: { durationSeconds: 3.5, assistantMessages: 1, tools: 0, toolErrors: 0,
-      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0 } } });
+    metrics: { durationSeconds: 3.5, assistantMessages: 1, tools: 0, toolErrors: 0, contextTokens: 0, contextPeak: 0,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0, consumedTokens: 0 } } });
   const followUp = createMockExecution({ id: "follow-up", sessionId: "session-a", startedAt: 10_000, completedAt: null,
     status: "running", metrics: null });
   const forked = createMockExecution({ id: "forked", sessionId: "session-b", startedAt: 20_000, completedAt: 25_000 });
@@ -250,8 +252,8 @@ test("Planner time took adds earlier turns of the same Planner session", async (
   const { plannerSessionTiming, plannerTurnSummaries, mergePlannerTurns } = await import("../src/services/sessionMetrics.ts");
   const role = (sessionId: string | undefined, sessionStart: number | undefined, durationSeconds: number) => ({
     model: "planner/model", sessionId, sessionStart: sessionStart === undefined ? undefined : String(sessionStart),
-    durationSeconds, assistantMessages: 1, tools: 0, toolErrors: 0,
-    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0 },
+    durationSeconds, assistantMessages: 1, tools: 0, toolErrors: 0, contextTokens: 0, contextPeak: 0,
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0, consumedTokens: 0 },
   });
   const turn = (planningId: string, planner: ReturnType<typeof role>, createdAt: number) => ({
     planningId, roles: { planner }, totalPlanningDuration: planner.durationSeconds, modelDuration: planner.durationSeconds, createdAt,

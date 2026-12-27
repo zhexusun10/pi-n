@@ -4,7 +4,7 @@ use crate::{
     engine::{PiModelConfig, PiRequest, PiRole},
     model::*,
     runtime::{perform_with_merger, Runtime},
-    snapshot_view::snapshot_metadata,
+    snapshot_view::{snapshot_metadata, snapshot_wire},
     source_capture::source_lock,
     source_error::SourceError,
 };
@@ -75,7 +75,7 @@ use controls::*;
 use driver::*;
 use graph_config::*;
 use http::*;
-use crate::planner_protocol::PLANNER_REWORK_NOTE;
+use crate::planner_protocol::{PLANNER_REWORK_NOTE, SHARED_REWORK_NOTE};
 use planner_context::*;
 use planner_rpc::*;
 use planning_history::*;
@@ -95,10 +95,7 @@ use sse::*;
 use transcript::*;
 use workspace_attachments::{delete_workspace_attachment, write_workspace_attachment};
 
-/// The composition root joins the transport registry to framework-free DTOs.
-pub fn typescript_contract() -> String {
-    crate::wire_contract::render_typescript(commands::policies())
-}
+pub(crate) mod protocol;
 
 pub struct Service {
     runtime: Mutex<Runtime>,
@@ -124,99 +121,6 @@ fn merger_continuation_before(worktree: &std::path::Path) -> Result<String, Stri
         // The snapshot was reclaimed between the check and this read.
         Err(_) if crate::workspace::shadow_repo_if_exists(worktree)?.is_none() => Ok(String::new()),
         Err(error) => Err(error),
-    }
-}
-
-enum BatchMaterializeState {
-    Idle,
-    Running,
-    Ready(Result<String, String>),
-}
-
-/// Coordinates a single shared source-snapshot collection across sibling
-/// workers dispatched in the same batch so one leader materializes once and
-/// siblings either adopt its head immediately or receive the same failure
-/// without repeating full-repository snapshot retries sequentially.
-struct BatchSourceMaterializer {
-    state: Mutex<BatchMaterializeState>,
-    ready: Condvar,
-}
-
-impl BatchSourceMaterializer {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(BatchMaterializeState::Idle),
-            ready: Condvar::new(),
-        }
-    }
-
-    fn run(
-        &self,
-        collect: impl FnOnce() -> Result<String, String>,
-    ) -> Result<(String, bool), String> {
-        let mut guard = self.state.lock().map_err(|error| error.to_string())?;
-        loop {
-            match &*guard {
-                BatchMaterializeState::Ready(result) => {
-                    crate::process_control::check_current_owner_stop()?;
-                    return result.clone().map(|head| (head, false));
-                }
-                BatchMaterializeState::Running => {
-                    let (next, _) = self
-                        .ready
-                        .wait_timeout(guard, std::time::Duration::from_millis(50))
-                        .map_err(|error| error.to_string())?;
-                    guard = next;
-                    if let Err(stop) = crate::process_control::check_current_owner_stop() {
-                        return Err(stop);
-                    }
-                }
-                BatchMaterializeState::Idle => {
-                    *guard = BatchMaterializeState::Running;
-                    drop(guard);
-                    break;
-                }
-            }
-        }
-        struct LeaderGuard<'a> {
-            materializer: &'a BatchSourceMaterializer,
-            armed: bool,
-        }
-        impl Drop for LeaderGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    if let Ok(mut guard) = self.materializer.state.lock() {
-                        *guard = BatchMaterializeState::Ready(Err(
-                            "Source materialization worker panicked".into(),
-                        ));
-                    }
-                    self.materializer.ready.notify_all();
-                }
-            }
-        }
-        let mut leader = LeaderGuard {
-            materializer: self,
-            armed: true,
-        };
-        let outcome = collect();
-        let leader_stop = if outcome.is_err() {
-            crate::process_control::check_current_owner_stop().err()
-        } else {
-            None
-        };
-        let mut guard = self.state.lock().map_err(|error| error.to_string())?;
-        if let Some(stop_error) = leader_stop {
-            *guard = BatchMaterializeState::Idle;
-            leader.armed = false;
-            drop(guard);
-            self.ready.notify_all();
-            return Err(stop_error);
-        }
-        *guard = BatchMaterializeState::Ready(outcome.clone());
-        leader.armed = false;
-        drop(guard);
-        self.ready.notify_all();
-        outcome.map(|head| (head, true))
     }
 }
 
@@ -276,105 +180,30 @@ fn annotate_concurrent_source_writer_error(
     }
 }
 
-/// Lazily materialize the external shadow repository for the first dispatched
-/// job of a plain-directory graph run. Git collection runs without the runtime
-/// lock; the source lock serializes it with planning and other workers.
-#[cfg(test)]
-fn materialize_job_source(
-    service: &Arc<Service>,
-    root: &std::path::Path,
-    job: &mut crate::runtime::Job,
-) -> Result<(), String> {
-    materialize_job_source_in_batch(service, root, job, None)
-}
-
-fn materialize_job_source_in_batch(
-    service: &Arc<Service>,
-    root: &std::path::Path,
-    job: &mut crate::runtime::Job,
-    batch_materializer: Option<&BatchSourceMaterializer>,
-) -> Result<(), String> {
-    let repository = crate::runtime::resolve_repository(root, &job.config)?;
-    let activity_key = format!("materialize-{}", job.execution.id);
-    let _activity = ActivityGuard::begin(
-        &job.run_id,
-        &activity_key,
-        "source_materialize",
-        &job.execution.node,
-    );
-    let mut collect_and_record = || -> Result<String, String> {
-        // Hold the source lock across the freshness check, the Git collection and
-        // the ownership/event record. Sibling workers of the same first batch are
-        // serialized here, so the first one materializes and the rest reuse its
-        // commit instead of committing again and duplicating SourceSnapshotted.
-        let lock = source_lock(&repository)?;
-        let _source_guard = lock.lock().map_err(|error| error.to_string())?;
-        // Short lock: read the managed-environment exclusions and this Run's
-        // snapshot freshness, then release before any Git work.
-        let (exclusions, fresh, source_binding) = {
-            let runtime = service.runtime.lock().map_err(|error| error.to_string())?;
-            (
-                runtime.exclusions()?,
-                runtime.job_source_is_fresh(&repository)?,
-                runtime.source_binding(),
-            )
-        };
-        let crate::workspace::RunSource { head, branch } = match crate::workspace::collect_run_source(
-            &repository, &exclusions, fresh, source_binding.as_ref(),
-        ) {
-            Ok(source) => source,
-            Err(error) => {
-                return Err(annotate_concurrent_source_writer_error(
-                    &repository,
-                    &job.run_id,
-                    error,
-                ));
-            }
-        };
-        // Short lock: durable ownership and the source snapshot event.
-        service
-            .runtime
-            .lock()
-            .map_err(|error| error.to_string())?
-            .record_job_source(job, &repository, &head, branch)?;
-        Ok(head)
-    };
-    match batch_materializer {
-        Some(materializer) => {
-            let (head, recorded_by_leader) = materializer.run(collect_and_record)?;
-            if !recorded_by_leader {
-                service
-                    .runtime
-                    .lock()
-                    .map_err(|error| error.to_string())?
-                    .record_job_source(job, &repository, &head, None)?;
-            }
-            Ok(())
-        }
-        None => {
-            collect_and_record()?;
-            Ok(())
-        }
-    }
-}
-
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct Bootstrap {
     supports_ambient_hooks: bool,
     hide_compile_mode: bool,
+    #[ts(type = "Snapshot")]
     snapshot: serde_json::Value,
+    #[ts(type = "Config")]
     config: Config,
     runs: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     conversations: Option<Vec<crate::store::ConversationSummary>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
     unavailable_conversation_ids: Vec<String>,
     data_path: String,
     repository_info: Option<crate::workspace::WorkspaceDirectory>,
+    #[ts(type = "Record<string, string>")]
     pub effective_role_models: std::collections::HashMap<String, String>,
+    #[ts(type = "Record<string, string>")]
     pub env_overrides: std::collections::HashMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub host_preflight: Option<crate::native::HostPreflight>,
 }
 
@@ -474,11 +303,7 @@ fn bootstrap_projection(
         } else {
             None
         };
-        let snapshot = if metadata {
-            snapshot_metadata(&runtime.state)?
-        } else {
-            serde_json::to_value(&runtime.state).map_err(|e| e.to_string())?
-        };
+        let snapshot = snapshot_wire(&runtime.state, metadata)?;
         (
             runtime.root.clone(),
             snapshot,
@@ -488,8 +313,6 @@ fn bootstrap_projection(
             active_id,
         )
     };
-    #[cfg(feature = "fixture")]
-    let entrypoint = crate::native::installation_root().join("engine/entrypoint.mjs");
     // Directory admission can scan a large working tree. Keep it outside the
     // primary Run lock and settings saves; navigation never inspects Git.
     let detected_repo = discover_repository
@@ -506,31 +329,7 @@ fn bootstrap_projection(
     let hide_compile_mode = saved_settings.as_ref().is_some_and(|s| s.hide_compile_mode);
     // Settings describe future Runs. Model updates for unstarted/failed nodes
     // are recorded separately; the current Run keeps its original config.
-    let mut config = saved_settings.map(|s| s.config)
-        .unwrap_or(Config {
-            repository: detected_repo
-                .as_ref()
-                .map(|r| r.path.clone())
-                .unwrap_or_default(),
-            model: String::new(),
-            role_models: Default::default(),
-            thinking_level: "low".into(),
-            max_parallel: DEFAULT_MAX_PARALLEL,
-            max_feedback: DEFAULT_MAX_FEEDBACK,
-            auto_approve: true,
-            post_task_review: true,
-            planner_write_tools: true,
-            feedback_enabled: true,
-            isolate_parallel_nodes: true,
-            strict_workspace_isolation: false,
-            environment: None,
-            #[cfg(feature = "fixture")]
-            engine: "pi".into(),
-            #[cfg(feature = "fixture")]
-            pi_command: "node".into(),
-            #[cfg(feature = "fixture")]
-            pi_args: vec![entrypoint.to_string_lossy().into()],
-        });
+    let mut config = saved_settings.map(|s| s.config).unwrap_or_default();
     if config.repository.is_empty() {
         if let Some(ref repo) = detected_repo {
             config.repository = repo.path.clone();
@@ -688,7 +487,11 @@ fn load_run(run_id: String, service: &Arc<Service>) -> ApiResult<Snapshot> {
     };
     if let Some(fence) = fence {
         if let Ok(reader) = history_reader(&root) {
-            crate::file_changes::warm_scoped_changes(&snapshot, &reader, Some(&root), None, &fence);
+            if let Err(error) = crate::file_changes::warm_scoped_changes(&snapshot, &reader, Some(&root), None, &fence) {
+                // Opening the Run has already committed. Surface the sidecar
+                // problem without reporting that the Run switch failed.
+                eprintln!("[Pi^n] Cannot warm file changes: {error}");
+            }
         }
     }
     Ok(snapshot)
@@ -875,8 +678,7 @@ fn repository_status(repository: String) -> Result<serde_json::Value, String> {
     let path = std::path::Path::new(&repository);
     let error = crate::workspace::validate_binding(path).err();
     let valid = error.is_none();
-    // Keep sizeLimitExceeded false for legacy clients. Capacity is a property
-    // of a private checkout destination, not of the source binding.
+    // Capacity belongs to the private checkout destination, not the source binding.
     // Only missing directories may be forgotten automatically.
     let missing = path.is_absolute()
         && path
@@ -885,24 +687,8 @@ fn repository_status(repository: String) -> Result<serde_json::Value, String> {
     Ok(serde_json::json!({
         "repository": repository, "valid": valid, "missing": missing,
         "directOnly": valid && crate::workspace::direct_only(path),
-        "error": error, "sizeLimitExceeded": false,
+        "error": error,
     }))
-}
-
-fn active_planning_service(primary: &Arc<Service>) -> ApiResult<Arc<Service>> {
-    let root = service_data_root(primary).map_err(ApiError::internal)?;
-    let mut planners = live_services(&root)?.into_iter()
-        .filter(|child| !Arc::ptr_eq(child, primary) && child.planning.load(Ordering::SeqCst));
-    let first = if primary.planning.load(Ordering::SeqCst) {
-        Some(primary.clone())
-    } else {
-        planners.next()
-    };
-    let first = first.ok_or_else(ApiError::planner_inactive)?;
-    if planners.next().is_some() {
-        return Err(ApiError::conflict("Multiple Planners are running; provide a Run ID"));
-    }
-    Ok(first)
 }
 
 fn latest_service(primary: &Arc<Service>) -> ApiResult<Arc<Service>> {
@@ -925,24 +711,28 @@ fn api_service(primary: &Arc<Service>, command: &str, body: &serde_json::Value) 
 pub struct ServerOptions {
     pub emit_ready: bool,
     pub shutdown_on_stdin_eof: bool,
-    pub allow_desktop_origins: bool,
+    allow_desktop_origins: bool,
 }
 
 impl ServerOptions {
-    pub fn desktop_sidecar() -> Self {
-        Self {
+    // The parent supplies both expectations. Reject a mixed installation
+    // before loading .env, selecting a database, or recovering any workers.
+    pub fn desktop_sidecar(release: &str, media_type: &str) -> Result<Self, &'static str> {
+        if release != protocol::application_version() || media_type != protocol::browser_api_media_type() {
+            return Err("Incompatible Pi^n desktop release or API contract; install a matching app and backend.");
+        }
+        Ok(Self {
             emit_ready: true,
             shutdown_on_stdin_eof: true,
             allow_desktop_origins: true,
-        }
+        })
     }
 
     pub fn from_env() -> Self {
-        let desktop = env_flag("PI_N_DESKTOP_SIDECAR");
         Self {
-            emit_ready: desktop || env_flag("PI_N_READY_PROTOCOL"),
-            shutdown_on_stdin_eof: desktop || env_flag("PI_N_SHUTDOWN_ON_STDIN_EOF"),
-            allow_desktop_origins: desktop,
+            emit_ready: env_flag("PI_N_READY_PROTOCOL"),
+            shutdown_on_stdin_eof: env_flag("PI_N_SHUTDOWN_ON_STDIN_EOF"),
+            allow_desktop_origins: false,
         }
     }
 }
@@ -1077,6 +867,7 @@ pub fn run() -> Result<(), String> {
 
 pub fn run_with_options(options: ServerOptions) -> Result<(), String> {
     use tiny_http::Server;
+    protocol::verify_binding()?;
     load_env_file();
     let configured_root = crate::workspace::data_root();
     // Resolve format admission and directory ownership before reading config,
@@ -1385,71 +1176,7 @@ mod http_file_tests;
 mod sse_http_tests;
 
 #[cfg(test)]
-mod batch_source_materializer_tests {
-    use super::BatchSourceMaterializer;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Barrier,
-    };
-    use std::thread;
-
-    #[test]
-    fn shares_single_collection_across_sibling_workers_on_success() {
-        let materializer = Arc::new(BatchSourceMaterializer::new());
-        let calls = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(Barrier::new(4));
-        let mut handles = Vec::new();
-        for _ in 0..4 {
-            let materializer = materializer.clone();
-            let calls = calls.clone();
-            let barrier = barrier.clone();
-            handles.push(thread::spawn(move || {
-                barrier.wait();
-                materializer.run(|| {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    thread::sleep(std::time::Duration::from_millis(20));
-                    Ok("abc123".to_string())
-                })
-            }));
-        }
-        let outcomes: Vec<_> = handles
-            .into_iter()
-            .map(|h| h.join().unwrap().unwrap())
-            .collect();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(outcomes.iter().all(|(head, _)| head == "abc123"));
-        assert_eq!(outcomes.iter().filter(|(_, leader)| *leader).count(), 1);
-    }
-
-    #[test]
-    fn propagates_failure_to_all_siblings_without_retrying_per_worker() {
-        let materializer = Arc::new(BatchSourceMaterializer::new());
-        let calls = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(Barrier::new(4));
-        let mut handles = Vec::new();
-        for _ in 0..4 {
-            let materializer = materializer.clone();
-            let calls = calls.clone();
-            let barrier = barrier.clone();
-            handles.push(thread::spawn(move || {
-                barrier.wait();
-                materializer.run(|| {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    thread::sleep(std::time::Duration::from_millis(20));
-                    Err("Source changed while copying project Git (a.txt modified)".into())
-                })
-            }));
-        }
-        let errors: Vec<_> = handles
-            .into_iter()
-            .map(|h| h.join().unwrap().unwrap_err())
-            .collect();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(errors
-            .iter()
-            .all(|e| e.contains("Source changed while copying project Git (a.txt modified)")));
-    }
-
+mod request_body_tests {
     #[test]
     fn trim_incomplete_utf8_tail_preserves_valid_bytes_and_trims_trailing_partial_after_invalid() {
         use super::trim_incomplete_utf8_tail;
@@ -1473,9 +1200,9 @@ mod batch_source_materializer_tests {
         // Place a 3-byte UTF-8 char so `max_bytes + 1` splits it mid-codepoint.
         let payload = format!("{{\"text\":\"{}\"}}", "中".repeat(10));
         let max_bytes = 11; // `{"text":"` is 9 bytes; byte 11 splits the first 3-byte `中`.
-        let (_, res) = read_json_request_body(payload.as_bytes(), max_bytes);
+        let res = read_json_request_body(payload.as_bytes(), max_bytes);
         assert_eq!(res.unwrap_err(), "Request too large");
-        let (_, ok) = read_json_request_body(payload.as_bytes(), payload.len());
+        let ok = read_json_request_body(payload.as_bytes(), payload.len());
         assert_eq!(ok.unwrap()["text"], "中".repeat(10));
     }
 }

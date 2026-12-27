@@ -59,13 +59,7 @@ impl Slot {
         if private && !has_private_git(path) {
             if let Some(metadata) = private_git_dir(path) {
                 // Never discard an unsupported layout to repair an interrupted init.
-                if metadata.join("HEAD").exists() && !metadata.join("workspace-layout-v4").is_file()
-                {
-                    return Err(
-                        "Unsupported slot metadata; create a new Run (existing workspace retained)"
-                            .into(),
-                    );
-                }
+                slot_git::require_current_layout(&metadata)?;
                 return Ok(Self::ResetMetadata);
             }
         }

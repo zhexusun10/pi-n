@@ -30,6 +30,9 @@ impl Runtime {
     /// Only live ownership transitions recover writers. Read-only history loads
     /// must never manufacture failures or change scheduling state.
     pub(super) fn recover_interrupted_run(&mut self) -> Result<(), String> {
+        // A committed Stop records a scheduling decision, not OS ownership.
+        // Never reconstruct a signal from a stored PID, Run prefix or old
+        // attempt; absent a worker terminal its result remains untrusted.
         let interrupted: Vec<_> = self
             .state
             .executions

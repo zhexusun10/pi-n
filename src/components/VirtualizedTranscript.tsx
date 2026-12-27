@@ -2,7 +2,6 @@ import { t } from "../i18n";
 import React, { useEffect, useLayoutEffect, useRef, useState, useMemo, useCallback } from "react";
 import { rowOffsets, rowAt, visibleRows, visibleTranscriptRows, activitySummaryAnchor, matchActivitySummary, stabilizeActivitySummaryIds, type ActivitySummaryAnchor } from "../services/transcriptLayout";
 import type { ChatMessage, TranscriptItem } from "../types";
-import type { LegacyPlannerReceipts } from "../services/plannerText";
 import { plannerUserTurnKey } from "../services/plannerUserTurns";
 import { distanceFromBottom, type TranscriptRestoreAnchor } from "../services/conversationScroll";
 import type { ThinkingTagState } from "../services/thinkingTranscript";
@@ -25,7 +24,7 @@ import { TranscriptCatchUp } from "../hooks/useTranscriptCatchUp";
 import { useTranscriptCardExpansion } from "../hooks/useTranscriptCardExpansion";
 import { transcriptRequestDistance } from "../services/transcriptPaging";
 import { observeElementResize } from "../services/sharedResizeObserver";
-import { inlineSteerRows, type InlineSteerAttachment, type LiveSteerMarker } from "../lib/pendingSteers";
+import { inlineSteerRows, type InlineSteerAttachment, type InlineUserTurnWindow, type LiveSteerMarker } from "../lib/pendingSteers";
 import {
   applyHydratedCardPatches,
   collectHydrationRanges,
@@ -59,13 +58,9 @@ interface VirtualizedTranscriptProps {
   compact?: boolean;
   showUserTurns?: boolean;
   skipFirstUser?: boolean;
-  skipLeadingUserTurn?: boolean;
-  /** When set, only these normalized user texts render as transcript rows.
-   * Execution transcripts use it for steers without duplicating owned turns. */
-  userTurnTexts?: readonly string[];
+  onlyTaggedUserTurns?: boolean;
   /** Authoritative request IDs for steers rendered inline even if rewritten. */
   userTurnRequestIds?: readonly string[];
-  plannerReceipts?: LegacyPlannerReceipts;
   /** The source execution is terminal: unterminated live markers display as interrupted, not running. */
   settled?: boolean;
   /** In a composed Planning transcript only this revision is still live. Older
@@ -92,19 +87,8 @@ interface VirtualizedTranscriptProps {
    * compaction_start seen without its matching compaction_end), so
    * conversation chrome can swap its working label for a compacting one. */
   onCompactingChange?: (compacting: boolean) => void;
-  /** Reports the user turns actually present in the transcript, and whether the
-   * loaded window starts at the transcript's first byte. Steer bubbles outside
-   * the transcript stay visible until their inline copy is parsed. */
-  onInlineUserTurnsChange?: (
-    texts: string[],
-    complete: boolean,
-    turns: { text: string; offset?: number; requestId?: string }[],
-    end?: number,
-    start?: number,
-    steerOffsets?: Readonly<Record<string, number>>,
-    steerOffsetsAuthoritative?: boolean,
-  ) => void;
-  outputEndOffset?: number;
+  /** Report receipts currently rendered, separately from the full-log index. */
+  onInlineUserTurnsChange?: (window: InlineUserTurnWindow) => void;
   steerOffsets?: Readonly<Record<string, number>>;
   steerOffsetsAuthoritative?: boolean;
   liveSteers?: readonly LiveSteerMarker[];
@@ -114,10 +98,6 @@ interface VirtualizedTranscriptProps {
   cardsTransition?: CardsTransitionPhase;
   /** Override whether Pi 1.6.1 cache/diagnostic notices & compaction costs render. */
   showNotices?: boolean;
-  /** Called when a user expands an individual summary row so compact mode can
-   * upgrade on demand to load full tool results and thinking bodies when the
-   * backend does not provide per-record raw byte ranges. */
-  onExpandSummary?: () => void;
   /** Hydrated card payloads keyed by `hydrationKeyForItem(item)`. */
   hydratedCards?: ReadonlyMap<string, HydratedCardPatch>;
   /** Keys currently awaiting targeted range hydration. */
@@ -206,10 +186,8 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
   compact = false,
   showUserTurns = false,
   skipFirstUser = false,
-  skipLeadingUserTurn = false,
-  userTurnTexts,
+  onlyTaggedUserTurns = false,
   userTurnRequestIds,
-  plannerReceipts,
   settled = false,
   liveSource,
   sourceOrder,
@@ -224,7 +202,6 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
   onReachTop,
   onCompactingChange,
   onInlineUserTurnsChange,
-  outputEndOffset,
   steerOffsets,
   steerOffsetsAuthoritative,
   liveSteers,
@@ -232,7 +209,6 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
   cardsCollapsed = false,
   cardsTransition = "idle",
   showNotices,
-  onExpandSummary,
   hydratedCards,
   hydratingKeys,
   onHydrateItems,
@@ -268,8 +244,8 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
   // New review dividers or delivery evidence change parsed rows even when
   // the exact same revision bytes are still mounted.
   const parseOptions = JSON.stringify([
-    showUserTurns, skipFirstUser, skipLeadingUserTurn, userTurnTexts, userTurnRequestIds, executionId,
-    dividerSources?.size ? [...dividerSources].sort() : null, plannerReceipts,
+    showUserTurns, skipFirstUser, onlyTaggedUserTurns, userTurnRequestIds, executionId,
+    dividerSources?.size ? [...dividerSources].sort() : null,
   ]);
   const parseOptionsRef = useRef(parseOptions);
   const settledRef = useRef(settled);
@@ -427,8 +403,6 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
           // Only the first revision can hold the goal turn the conversation
           // already renders, and only when its window reaches byte zero.
           skipFirstUser: showUserTurns && skipFirstUser && index === 0 && segment.startOffset === 0,
-          userTurnTexts,
-          legacyPlannerSteers: plannerReceipts?.[segment.source],
           executionId,
         };
         const state = states.get(segment.source);
@@ -550,7 +524,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
       };
       let currentItems = parsePrependedTranscriptChunk(
         lines, startOffset, previousItems, pendingToolsRef.current, tailState,
-        { showUserTurns, skipFirstUser: skipFirstUser && startOffset === 0, skipLeadingUserTurn: skipLeadingUserTurn && startOffset === 0, userTurnTexts, userTurnRequestIds, executionId },
+        { showUserTurns, skipFirstUser: skipFirstUser && startOffset === 0, onlyTaggedUserTurns, userTurnRequestIds, executionId },
       );
 
       currentItems = annotateTranscriptItems(currentItems, previousItems, "prepend", false, inline);
@@ -589,7 +563,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
       byteOffsetRef.current = startOffset;
       sourceRef.current = "output";
       leadingFragmentRef.current = startOffset > 0;
-      const cached = readTranscriptParse(parseCacheKey, "output", rawOutput, startOffset, { showUserTurns, skipFirstUser, skipLeadingUserTurn, userTurnTexts, userTurnRequestIds, executionId });
+      const cached = readTranscriptParse(parseCacheKey, "output", rawOutput, startOffset, { showUserTurns, skipFirstUser, onlyTaggedUserTurns, userTurnRequestIds, executionId });
       if (cached) {
         const state = cached.state;
         lastProcessedPosRef.current = cached.parsedChars;
@@ -654,7 +628,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
       currentItems,
       pendingTools,
       forwardState,
-      { showUserTurns, skipFirstUser, skipLeadingUserTurn: skipLeadingUserTurn && startOffset === 0, userTurnTexts, userTurnRequestIds, executionId },
+      { showUserTurns, skipFirstUser, onlyTaggedUserTurns, userTurnRequestIds, executionId },
     );
 
     sourceRef.current = result.endSource;
@@ -744,8 +718,8 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
           if (!state || (!settled && (!liveSource || source === liveSource))) continue;
           writeTranscriptParse(parseCacheKey, source, { text: state.text, startOffset: state.startOffset,
             parsedChars: state.parsedChars, items: state.items, state }, {
-            showUserTurns, skipFirstUser: showUserTurns && skipFirstUser && source === first && state.startOffset === 0, userTurnTexts,
-            legacyPlannerSteers: plannerReceipts?.[source], executionId,
+            showUserTurns, skipFirstUser: showUserTurns && skipFirstUser && source === first && state.startOffset === 0,
+            executionId,
           });
         }
       } else if (settled) {
@@ -758,7 +732,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
             settleBoundary: settleBoundaryRef.current, leadingToolIds: leadingToolIdsRef.current,
             userMessageStarts: userMessageStartsRef.current, compacting: compactingRef.current,
             noticeTracker: noticeTrackerRef.current,
-          } }, { showUserTurns, skipFirstUser, skipLeadingUserTurn, userTurnTexts, userTurnRequestIds, executionId });
+          } }, { showUserTurns, skipFirstUser, onlyTaggedUserTurns, userTurnRequestIds, executionId });
       }
     };
   });
@@ -848,10 +822,6 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
     const stabilized = stabilizeActivitySummaryIds(raw.rows, previousSummariesRef.current);
     return stabilized === raw.rows ? raw : { ...raw, rows: stabilized };
   }, [parsedItems, settled, pendingReply, sourceUserFallbacks, output, startOffset, cardsCollapsed, hydratedCards, hydratingKeys, effectiveShowNotices, animateNotices]);
-  const hasRangeSupportRef = useRef(false);
-  hasRangeSupportRef.current = parsedItems.some(
-    item => Boolean(item.rawRange || item.rawArgsRange || item.rawResultRange),
-  );
   const items = projected.rows;
   const getChildExpanded = useTranscriptCardExpansion(items, expandedRows.current, cardsTransition, expansionVersion);
   const prevCardsCollapsedRef = useRef(cardsCollapsed);
@@ -871,6 +841,22 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
   useEffect(() => {
     attemptedHydrationRangesRef.current.clear();
   }, [parseCacheKey]);
+  // A click and the expanded-card effect may observe the same omitted
+  // body. Only a new range (e.g. the result arriving) warrants an auto-read.
+  const requestHydration = useCallback((targets: readonly TranscriptItem[], automatic = false) => {
+    if (!onHydrateItems) return;
+    const needed = targets.filter(item => {
+      if (!item.bodyOmitted || item.hydrating) return false;
+      const ranges = itemHydrationRanges(item);
+      if (!ranges.length) return false;
+      const key = hydrationKeyForItem(item) ?? item.id;
+      const signature = ranges.map(([start, end]) => `${start}:${end}`).join(",");
+      if (automatic && attemptedHydrationRangesRef.current.get(key) === signature) return false;
+      attemptedHydrationRangesRef.current.set(key, signature);
+      return true;
+    });
+    if (needed.length) onHydrateItems(needed);
+  }, [onHydrateItems]);
   useEffect(() => {
     if (!onHydrateItems) return;
     const needed: TranscriptItem[] = [];
@@ -878,14 +864,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
       if (!item.bodyOmitted || item.hydrating) return;
       // A wide summary can remain mounted in detailed mode. A live thinking
       // card may already be open when its omitted final body arrives.
-      if (!getChildExpanded(item.id)) return;
-      const ranges = itemHydrationRanges(item);
-      if (ranges.length === 0) return;
-      const key = hydrationKeyForItem(item) ?? item.id;
-      const signature = ranges.map(([start, end]) => `${start}:${end}`).join(",");
-      if (attemptedHydrationRangesRef.current.get(key) === signature) return;
-      attemptedHydrationRangesRef.current.set(key, signature);
-      needed.push(item);
+      if (getChildExpanded(item.id)) needed.push(item);
     };
     const considerCard = (card: TranscriptItem) => {
       consider(card);
@@ -902,8 +881,8 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
         considerCard(row);
       }
     }
-    if (needed.length > 0) onHydrateItems(needed);
-  }, [items, onHydrateItems, expansionVersion, getChildExpanded]);
+    if (needed.length) requestHydration(needed, true);
+  }, [items, onHydrateItems, requestHydration, expansionVersion, getChildExpanded]);
   // Missing revisions keep a boundary before the next loaded revision, even
   // when their rows have not loaded or have been virtualized out of the DOM.
   const sourceStarts: Array<{ source: string; index: number }> = [];
@@ -915,20 +894,15 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
     }
     sourceStarts.reverse();
   }
-  const inlineUserTurnsComplete = startOffset === 0;
-  const { attachments: steerRowAttachments, texts: inlineUserTurns, turns: inlineTurnsWithOffsets } = useMemo(
-    () => inlineSteerRows(items, inlineSteerAttachments, liveSteers, startOffset, executionId),
-    [items, inlineSteerAttachments, liveSteers, startOffset, executionId],
+  const { attachments: steerRowAttachments, visibleRequests } = useMemo(
+    () => inlineSteerRows(items, inlineSteerAttachments, liveSteers, executionId),
+    [items, inlineSteerAttachments, liveSteers, executionId],
   );
-  const inlineUserTurnsKey = inlineUserTurns.join("\u0000");
-  const inlineOffsetsKey = inlineTurnsWithOffsets.map(turn => `${turn.offset ?? ""}:${turn.requestId ?? ""}:${turn.text}`).join("\u0000");
+  const visibleRequestKey = JSON.stringify([...visibleRequests]);
   const steerOffsetsKey = steerOffsets ? JSON.stringify(steerOffsets) : "";
   useLayoutEffect(() => {
-    onInlineUserTurnsChangeRef.current?.(
-      inlineUserTurns, inlineUserTurnsComplete, inlineTurnsWithOffsets, outputEndOffset,
-      startOffset, steerOffsets, steerOffsetsAuthoritative,
-    );
-  }, [inlineUserTurnsKey, inlineOffsetsKey, showUserTurns, inlineUserTurnsComplete, outputEndOffset, startOffset, steerOffsetsKey, steerOffsetsAuthoritative]);
+    onInlineUserTurnsChangeRef.current?.({ start: startOffset, visibleRequests, steerOffsets, steerOffsetsAuthoritative });
+  }, [executionId, visibleRequestKey, startOffset, steerOffsetsKey, steerOffsetsAuthoritative]);
 
   const lastScrollTopRef = useRef(0);
   const prevItemsVersionRef = useRef(itemsVersion);
@@ -1009,29 +983,16 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
         const imageOnly = children.length === 1 && children[0].readImage;
         const omittedChildren = imageOnly ? [] : children.filter(child => child.bodyOmitted);
         const ranges = collectHydrationRanges(omittedChildren);
-        if (onHydrateItems && ranges.length > 0) {
-          // Eagerly hydrate reasonably-sized groups in parallel with the 260ms
-          // open animation; huge groups defer hydration to individual child clicks.
-          if (totalHydrationRangeBytes(ranges) <= EAGER_SUMMARY_HYDRATION_MAX_BYTES) {
-            onHydrateItems(omittedChildren);
-          }
-        } else if (!imageOnly && !hasRangeSupportRef.current) {
-          // Older backend or mock summary without per-record raw ranges: fall
-          // back to upgrading the window so expanding still exposes full bodies.
-          onExpandSummary?.();
+        // Huge groups defer hydration to individual child clicks.
+        if (ranges.length && totalHydrationRangeBytes(ranges) <= EAGER_SUMMARY_HYDRATION_MAX_BYTES) {
+          requestHydration(omittedChildren);
         }
       } else {
         expandedSummaryMetaRef.current.delete(id);
       }
     } else if (expanded) {
       const target = itemsSnapshotRef.current.find(row => row.id === id);
-      if (target?.bodyOmitted) {
-        if (onHydrateItems && itemHydrationRanges(target).length > 0) {
-          onHydrateItems([target]);
-        } else {
-          onExpandSummary?.();
-        }
-      }
+      if (target) requestHydration([target]);
     }
     suppressAutoFollowRef.current = true;
     isUserScrolledUpRef.current = true;
@@ -1052,19 +1013,14 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
       suppressAutoFollowRef.current = false;
       syncScrollState();
     }, 260);
-  }, [onExpandSummary, onHydrateItems, onUserResize, syncScrollState]);
+  }, [requestHydration, onUserResize, syncScrollState]);
 
   const handleChildExpandedChange = useCallback((child: TranscriptItem, expanded: boolean) => {
     expandedRows.current.set(child.id, expanded);
     // Recheck children that finished while this script was folded.
     if (expanded && child.codeModeChildren?.length) setExpansionVersion(value => value + 1);
-    if (!expanded || !child.bodyOmitted) return;
-    if (onHydrateItems && itemHydrationRanges(child).length > 0) {
-      onHydrateItems([child]);
-    } else {
-      onExpandSummary?.();
-    }
-  }, [onExpandSummary, onHydrateItems]);
+    if (expanded) requestHydration([child]);
+  }, [requestHydration]);
 
   useEffect(() => {
     if (cardsCollapsed && cardsTransition !== "collapsing") return;

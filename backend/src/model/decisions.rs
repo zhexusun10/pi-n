@@ -25,7 +25,13 @@ pub(crate) enum RecoveryAction<'a> {
 }
 
 impl Event {
-    fn changes_graph(&self) -> bool {
+    pub(super) fn changes_draft(&self) -> bool {
+        self.changes_graph()
+            || matches!(self.kind, EventKind::Rejected | EventKind::StopRequested
+                | EventKind::PlannerReviewFinished { approval_required: true, .. })
+    }
+
+    pub(super) fn changes_graph(&self) -> bool {
         matches!(
             self.kind,
             EventKind::Created { .. }
@@ -44,30 +50,29 @@ impl Event {
         )
     }
 
-    pub(crate) fn changes_scheduling(&self, state: &Snapshot) -> bool {
+    pub(super) fn result_generation(&self) -> Option<&str> {
         match &self.kind {
-            EventKind::Paused { .. }
+            EventKind::ResultExecutionFailed { generation, .. } => Some(generation),
+            EventKind::ResultExecutionFinished { descriptor } => Some(&descriptor.result.generation),
+            _ => None,
+        }
+    }
+
+    pub(super) fn scheduling_event(&self) -> bool {
+        matches!(self.kind, EventKind::Paused { .. }
             | EventKind::StopRequested
-            | EventKind::PlannerReviewRetryRequested { .. }
             | EventKind::DispatchPaused { .. }
             | EventKind::WorkspaceDiskPaused { .. }
             | EventKind::PublicationFailed { .. }
-            | EventKind::ResultExecutionStarted { .. } => true,
-            // The reducer ignores a late result from a different generation.
-            // Its terminal event must not take ownership of the current pause.
-            EventKind::ResultExecutionFailed { generation, .. } => {
-                state.result_execution.as_ref().is_some_and(|attempt| {
-                    attempt.input.generation == *generation && attempt.status == "failed"
-                })
-            }
-            EventKind::ResultExecutionFinished { descriptor } => {
-                state.result_execution.as_ref().is_some_and(|attempt| {
-                    attempt.input.generation == descriptor.result.generation
-                        && attempt.status == "completed"
-                })
-            }
-            _ => false,
-        }
+            | EventKind::ResultExecutionStarted { .. })
+            || self.result_generation().is_some()
+    }
+
+    pub(crate) fn changes_scheduling(&self, state: &Snapshot) -> bool {
+        // Only the effective generation owns this decision. An earlier
+        // hold is already fenced by the more recent scheduling event.
+        self.scheduling_event() && RunDecision::Scheduling.latest(state)
+            .is_some_and(|e| e.sequence == self.sequence)
     }
 }
 
@@ -79,16 +84,22 @@ fn changed_node(state: &Snapshot, revision: &super::Graph, node: &str) -> bool {
 impl RunDecision<'_> {
     /// Read the current owner, including for scheduling holds and saved approval.
     pub(crate) fn latest(self, state: &Snapshot) -> Option<&Event> {
-        state
-            .events
-            .iter()
-            .rev()
-            .find(|event| self.replaced_by(state, event))
+        let position = match self {
+            Self::Draft => state.review_history.read(&state.events).draft,
+            Self::Scheduling => state.review_history.read(&state.events).scheduling,
+            Self::PlannerContinuation => state.review_history.read(&state.events).graph,
+            _ => return state.events.iter().rev().find(|event| self.replaced_by(state, event)),
+        };
+        position.and_then(|i| state.events.get(i))
     }
 
     /// Check just the suffix under the Run lock. An empty history has cursor
     /// zero, which also addresses Direct before the first dispatch.
     pub(crate) fn is_current(self, state: &Snapshot, seen: i64) -> bool {
+        if matches!(self, Self::Draft | Self::PlannerContinuation | Self::Scheduling) {
+            return seen >= 0 && seen <= state.event_cursor()
+                && self.latest(state).is_none_or(|e| e.sequence <= seen);
+        }
         seen >= 0
             && seen <= state.event_cursor()
             && !state
@@ -141,18 +152,7 @@ impl RunDecision<'_> {
             },
             // Rejecting or reopening review replaces the proposal even if
             // the graph itself hasn't changed. Renames preserve it.
-            Self::Draft => {
-                event.changes_graph()
-                    || matches!(
-                        event.kind,
-                        EventKind::Rejected
-                            | EventKind::StopRequested
-                            | EventKind::PlannerReviewFinished {
-                                approval_required: true,
-                                ..
-                            }
-                    )
-            }
+            Self::Draft => event.changes_draft(),
             Self::Scheduling => event.changes_scheduling(state),
             // A startup Stop can cross Started, but cannot move to a new
             // scheduling intent, even when the slot number is unchanged.
@@ -176,15 +176,32 @@ impl Snapshot {
         self.events.last().map_or(0, |event| event.sequence)
     }
 
+    pub(crate) fn has_version(&self) -> bool {
+        // Control versions are transported as JavaScript numbers.
+        super::PlanningSummary::valid_id(&self.run_id)
+            && (1..=9_007_199_254_740_991).contains(&self.event_cursor())
+    }
+
+    /// A public decision needs a real observation of this Run. Sequence
+    /// numbers are global: being between two events is not proof of a view.
+    pub(crate) fn observed(&self, owner: &str, seen: i64) -> bool {
+        self.has_version() && owner == self.run_id && seen > 0
+            && self.events.binary_search_by_key(&seen, |e| e.sequence).is_ok()
+    }
+
     pub(crate) fn awaiting_approval(&self) -> bool {
         !self.approved && self.phase == RunPhase::AwaitingApproval
     }
 
     pub(crate) fn approval_sequence(&self) -> Option<i64> {
-        if !self.awaiting_approval() {
+        if !self.awaiting_approval() || !self.has_version()
+            || self.review_history.read(&self.events).turn.late_planner
+            || self.planning.as_ref().and_then(|p| p.run_id.as_deref())
+                .is_some_and(|owner| owner != self.run_id)
+        {
             return None;
         }
-        RunDecision::Draft.latest(self).map(|event| event.sequence)
+        RunDecision::Draft.latest(self).map(|event| event.sequence).filter(|&s| s > 0)
     }
 }
 
@@ -202,8 +219,7 @@ impl RecoveryAction<'_> {
             EventKind::StopRequested | EventKind::PublicationFailed { .. } => true,
             // Independent workers can progress during a write-back retry.
             _ if self == Self::Publication => false,
-            // A stale Continue for an unclaimed review must not resume or
-            // cancel the Planner after it has taken that delivery.
+            // A stale Run command cannot take over a live Planner.
             EventKind::PlannerReviewStarted { .. } if self == Self::Run => true,
             _ if event.changes_scheduling(state) => true,
             EventKind::ExecutionStopRequested { .. } => {
@@ -222,12 +238,7 @@ impl RecoveryAction<'_> {
             EventKind::RecoveryQueued { nodes, .. }
             | EventKind::Invalidated { nodes, .. }
             | EventKind::ConversationEdited { nodes, .. }
-            | EventKind::WorkspaceResolved { nodes, .. }
-            | EventKind::PlannerWorkspaceSnapshotted {
-                invalidated: nodes,
-                detached: false,
-                ..
-            } => nodes.iter().any(|name| self.includes(name)),
+            | EventKind::WorkspaceResolved { nodes, .. } => nodes.iter().any(|name| self.includes(name)),
             EventKind::GraphRevised {
                 graph: Some(_),
                 invalidated,
@@ -357,7 +368,7 @@ mod tests {
                     selected_version: None,
                     from_message_timestamp: None,
                     from_occurrence: None,
-                    planner_cut: None,
+                    planner_cut: crate::model::PlannerCut::default().for_attempt("next"),
                 },
                 vec![PlannerEdit, PlannerContinuation, Draft],
             ),
@@ -373,7 +384,7 @@ mod tests {
                     from_execution_id: "attempt".into(),
                     from_event_sequence: 1,
                     from_output_offset: Some(4),
-                    retained_steer_sequences: None,
+                    retained_steer_sequences: vec![],
                     source_direct: false,
                     images: None,
                     writer_execution_id: None,

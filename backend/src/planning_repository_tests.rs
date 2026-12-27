@@ -123,8 +123,7 @@ fn planning_history_and_snapshot_accept_resolved_aliases_without_crossing_bindin
     .unwrap_err().message
     .contains("repository mismatch"));
     let directory = temp.path().join("data/planning/alias-history");
-    let persisted: PlanningSummary =
-        serde_json::from_slice(&fs::read(directory.join("summary.json")).unwrap()).unwrap();
+    let persisted = read_planning_summary(&fs::read(directory.join("summary.json")).unwrap()).unwrap();
     assert_eq!(persisted.repository.as_deref(), Some(saved.as_str()));
     invalidate_service_cache(&temp.path().join("data"), None);
 }

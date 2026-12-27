@@ -454,7 +454,7 @@ fn verified_private_switches_follow_the_used_root_without_external_fallback() {
             .environment
             .as_ref()
             .expect("unique verified private use must not be classified as an external switch");
-        assert_eq!(binding.root.as_deref(), Some(label));
+        assert_eq!(binding.root, label);
         assert_eq!(binding.prefix, "same-env");
         validate_launch_with_state(&workspace, Some(&state), &launch, false).unwrap();
         assert!(
@@ -1031,7 +1031,7 @@ fn conda_prefix_receipt_uses_actual_cwd_not_a_same_named_state_scope() {
     )
     .unwrap();
     let binding = selected.environment.unwrap();
-    assert_eq!(binding.root.as_deref(), Some("workspace"));
+    assert_eq!(binding.root, "workspace");
     assert_eq!(binding.prefix, "subproject/env");
     assert_eq!(
         fs::read_to_string(state.join("env/marker")).unwrap(),

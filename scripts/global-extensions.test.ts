@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bundledTrim, bundledContinuity, bundledGoalRail, goalRailId, bundledSimpleTimeout, bundledWebSearch, bundledFast, fastId, continuityId, simpleTimeoutId, simpleTimeoutName, extensionCatalog, executionResources, prepareHostExtensions, setExtensionEnabled, mcpAutoCodemodeId, openaiCodeModeOnlyId, trimId, webSearchId, webSearchExtension, workspacePolicyName } from '../engine/global-extensions.ts';
+import { bundledTrim, bundledContinuity, continuityPath, bundledGoalRail, goalRailId, bundledSimpleTimeout, bundledWebSearch, bundledFast, fastId, continuityId, simpleTimeoutId, simpleTimeoutName, extensionCatalog, executionResources, prepareHostExtensions, setExtensionEnabled, mcpAutoCodemodeId, openaiCodeModeOnlyId, trimId, webSearchId, webSearchExtension, workspacePolicyName } from '../engine/global-extensions.ts';
 import { pathKey } from '../engine/path-identity.mjs';
 import workspacePolicy from '../engine/prompt-extension.ts';
 import { loadPiNMcpConfig, projectMcpCatalog } from '../engine/mcp-config.ts';
@@ -283,25 +283,20 @@ test('Merger loads continuity and simple-timeout as exceptions; trim is mandator
       assert.deepEqual(resources.skills, []);
       assert.deepEqual(
         resources.extensionFactories.map(factory => typeof factory === 'object' ? factory.name : ''),
-        [workspacePolicyName, simpleTimeoutName],
-        'Merger loads workspace policy and bundled pi-simple-timeout, no MCP factory',
+        [workspacePolicyName, simpleTimeoutName, 'pi-continuity'],
+        'Merger loads workspace policy, timeout and continuity, no MCP factory',
       );
-      assert.ok(resources.extensions.includes(bundledContinuity), 'Merger loads continuity as an exception');
+      assert.ok(resources.extensions.includes(continuityPath), 'Merger loads continuity as an exception');
       assert.equal(resources.extensions.length, 2);
     }
     writeFileSync(join(f.global, 'settings.json'), '{}');
     const legacy = JSON.stringify({ overrides: { [trimId]: false } });
     writeFileSync(join(f.own, 'extensions.json'), legacy);
-    await assert.rejects(extensionCatalog(f.own), /Unsupported pi-trim override/);
+    assert.equal((await extensionCatalog(f.own)).extensions.find(item => item.id === trimId)?.enabled, true);
     for (const enabled of [false, true]) {
       await assert.rejects(setExtensionEnabled(f.own, trimId, enabled), /pi-trim is required/);
     }
     assert.equal(readFileSync(join(f.own, 'extensions.json'), 'utf8'), legacy, 'rejected changes do not write settings');
-    for (const role of ['merger', 'planner', 'node']) {
-      await assert.rejects(executionResources([], f.own, role), /Unsupported pi-trim override/);
-    }
-    assert.equal(readFileSync(join(f.own, 'extensions.json'), 'utf8'), legacy);
-    writeFileSync(join(f.own, 'extensions.json'), JSON.stringify({ overrides: {} }));
     for (const role of ['merger', 'planner', 'node']) {
       assert.equal((await executionResources([], f.own, role)).extensions.filter(arg => arg === bundledTrim).length, 1);
     }
@@ -355,10 +350,11 @@ test('mandatory workspace policy reuses native ESM code but binds fresh tools an
 });
 
 test('execution path guidance directly follows existing prompts without a blank line', async () => {
-  const keys = ['PI_N_MODE', 'PI_N_EXECUTION_KIND', 'PI_N_ORIGINAL_ROOT', 'PI_N_SOURCE_ALIAS', 'PI_N_FEEDBACK_SOURCE'];
+  const keys = ['PI_N_MODE', 'PI_N_EXECUTION_KIND', 'PI_N_ORIGINAL_ROOT', 'PI_N_SOURCE_ALIAS', 'PI_N_FEEDBACK_SOURCE', 'PI_N_ISOLATED_WORKSPACES_ENABLED'];
   const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
   const guideline = 'Use project-root-relative paths when working with files';
   try {
+    process.env.PI_N_ISOLATED_WORKSPACES_ENABLED = 'true';
     for (const role of ['node', 'merger', 'planner']) {
       for (const kind of ['source', 'graph']) {
         Object.assign(process.env, { PI_N_MODE: role, PI_N_EXECUTION_KIND: kind,
@@ -442,7 +438,7 @@ test('model section names only the model display name', async () => {
 });
 
 test('graph node projects the handoff rule and replaces the path rule only with workspace isolation enabled', async () => {
-  const keys = ['PI_N_MODE', 'PI_N_EXECUTION_KIND', 'PI_N_AGENT_KIND', 'PI_N_ISOLATE_PARALLEL_NODES', 'PI_N_ORIGINAL_ROOT', 'PI_N_SOURCE_ALIAS', 'PI_N_PREVIOUS_AGENT_ENVIRONMENT_HINTS'];
+  const keys = ['PI_N_MODE', 'PI_N_EXECUTION_KIND', 'PI_N_AGENT_KIND', 'PI_N_ISOLATED_WORKSPACES_ENABLED', 'PI_N_ORIGINAL_ROOT', 'PI_N_SOURCE_ALIAS', 'PI_N_PREVIOUS_AGENT_ENVIRONMENT_HINTS'];
   const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
   const oldRule = '- Show file paths clearly when working with files';
   const conciseRule = '- Be concise in your responses';
@@ -456,7 +452,7 @@ test('graph node projects the handoff rule and replaces the path rule only with 
       ['node', 'source', 'serial', 'true'], ['planner', 'graph', '', 'true'], ['merger', 'graph', '', 'true'],
     ]) {
       Object.assign(process.env, { PI_N_MODE: role, PI_N_EXECUTION_KIND: kind, PI_N_AGENT_KIND: agentKind,
-        PI_N_ISOLATE_PARALLEL_NODES: isolate, PI_N_ORIGINAL_ROOT: process.cwd(), PI_N_SOURCE_ALIAS: process.cwd() });
+        PI_N_ISOLATED_WORKSPACES_ENABLED: isolate, PI_N_ORIGINAL_ROOT: process.cwd(), PI_N_SOURCE_ALIAS: process.cwd() });
       const hooks = new Map<string, any>();
       workspacePolicy({ registerTool() {}, on(name: string, handler: any) { hooks.set(name, handler); } } as any);
       const hook = hooks.get('context_with_system');
@@ -561,7 +557,7 @@ test('feedback protocol is a per-turn system rule, scoped to the feedback source
 });
 
 test('extension-supplied rules follow workspace isolation and retain the feedback protocol', async () => {
-  const keys = ['PI_N_MODE', 'PI_N_EXECUTION_KIND', 'PI_N_ISOLATE_PARALLEL_NODES', 'PI_N_ORIGINAL_ROOT', 'PI_N_SOURCE_ALIAS', 'PI_N_FEEDBACK_SOURCE'];
+  const keys = ['PI_N_MODE', 'PI_N_EXECUTION_KIND', 'PI_N_ISOLATED_WORKSPACES_ENABLED', 'PI_N_ORIGINAL_ROOT', 'PI_N_SOURCE_ALIAS', 'PI_N_FEEDBACK_SOURCE'];
   const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
   const pathRule = '- Use project-root-relative paths when working with files';
   const oldPathRule = '- Show file paths clearly when working with files';
@@ -576,7 +572,7 @@ test('extension-supplied rules follow workspace isolation and retain the feedbac
       ['- Extension rule', 'false', 'true'],
       [`- Extension rule\n${oldPathRule}`, 'true', 'false'],
     ]) {
-      Object.assign(process.env, { PI_N_FEEDBACK_SOURCE: feedback, PI_N_ISOLATE_PARALLEL_NODES: isolate });
+      Object.assign(process.env, { PI_N_FEEDBACK_SOURCE: feedback, PI_N_ISOLATED_WORKSPACES_ENABLED: isolate });
       const hooks = new Map<string, any>();
       workspacePolicy({ registerTool() {}, on(name: string, handler: any) { hooks.set(name, handler); } } as any);
       const options = normalizeBuildSystemPromptOptions({ cwd: process.cwd(), sections: { rules: existing } });
@@ -644,23 +640,30 @@ test('bundled continuity defaults on, supports persistent removal/restore and ob
     assert.equal(continuity.required, false);
     assert.equal(continuity.enabled, true);
     assert.equal((await extensionCatalog(f.own)).extensions.find(extension => extension.id === trimId)?.required, true);
-    for (const role of ['planner', 'node', 'merger']) {
-      assert.equal((await executionResources([], f.own, role)).extensions.filter(arg => arg === bundledContinuity).length, 1);
+    const planner = await executionResources([], f.own, 'planner');
+    assert.ok(planner.extensions.indexOf(continuityPath) < planner.extensions.indexOf(bundledGoalRail));
+    for (const role of ['direct', 'planner', 'node', 'merger']) {
+      const resources = await executionResources([], f.own, role);
+      assert.equal(resources.extensions.filter(arg => arg === continuityPath).length, 1);
+      assert.ok(!resources.extensions.includes(bundledContinuity), 'do not also load the unadapted package');
+      assert.deepEqual(resources.filterExplicit([bundledContinuity, continuityPath]), []);
       for (const flag of ['--no-extensions', '-ne']) {
-        assert.ok(!(await executionResources([flag], f.own, role)).extensions.includes(bundledContinuity));
+        assert.ok(!(await executionResources([flag], f.own, role)).extensions.includes(continuityPath));
       }
     }
     const removed = await setExtensionEnabled(f.own, continuityId, false);
     assert.equal(removed.extensions.find(extension => extension.id === continuityId)?.enabled, false);
     assert.equal(JSON.parse(readFileSync(join(f.own, 'extensions.json'), 'utf8')).overrides[continuityId], false);
-    for (const role of ['planner', 'node', 'merger']) {
+    assert.ok(!(await planner.refreshPaths()).extensions.includes(continuityPath));
+    for (const role of ['direct', 'planner', 'node', 'merger']) {
       const resources = await executionResources([], f.own, role);
-      assert.ok(!resources.extensions.includes(bundledContinuity));
+      assert.ok(!resources.extensions.includes(continuityPath));
       assert.ok(resources.extensions.includes(bundledTrim), 'removal must not affect mandatory trim');
     }
     assert.equal((await extensionCatalog(f.own)).extensions.find(extension => extension.id === continuityId)?.enabled, false);
     await setExtensionEnabled(f.own, continuityId, true);
-    assert.equal((await executionResources([], f.own, 'node')).extensions.filter(arg => arg === bundledContinuity).length, 1);
+    assert.ok((await planner.refreshPaths()).extensions.includes(continuityPath));
+    assert.equal((await executionResources([], f.own, 'node')).extensions.filter(arg => arg === continuityPath).length, 1);
     assert.equal(readFileSync(join(f.global, 'settings.json'), 'utf8'), settings);
     assert.ok(existsSync(bundledContinuity), 'removal must not uninstall the bundled package');
   } finally { f.close(); }
@@ -722,7 +725,9 @@ test('Direct preloads only bundled code and binds current preferences and timeou
     const prepared = await prepareHostExtensions(f.own, 'direct');
     assert.ok(prepared?.search && prepared.timeout);
     const preferences = join(f.own, 'extensions.json');
+    const live = await executionResources([], f.own, 'node');
     writeFileSync(preferences, JSON.stringify({ overrides: { [webSearchId]: false, [simpleTimeoutId]: false } }));
+    await assert.rejects(live.refreshPaths(), /factories changed/, 'Pi cannot reuse the original inline grants on reload');
     const disabled = await executionResources([], f.own, 'node', prepared);
     assert.ok(!disabled.extensionFactories.some(item => [simpleTimeoutName, webSearchExtension.name].includes(item.name)));
     const skipped = await prepareHostExtensions(f.own, 'direct');
@@ -765,8 +770,8 @@ test('Direct preloads only bundled code and binds current preferences and timeou
     };
     const first = await load(31), next = await load(42);
     assert.notEqual(first.render, next.render, 'a reload must import a fresh search module');
-    assert.match(first.schema.properties.timeout.description, /session/i);
-    assert.deepEqual(next.schema, first.schema, 'the timeout value must stay out of the tool schema');
+    assert.match(first.schema.properties.timeout.description, /default 31s/);
+    assert.match(next.schema.properties.timeout.description, /default 42s/);
   } finally {
     for (const [key, value] of previous) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
@@ -797,15 +802,21 @@ test('Direct chooses background Bash from the session entry, not a later system 
     registerTool(tool: any) { enabled = Object.hasOwn(tool.parameters.properties, 'background'); },
     appendEntry() { assert.fail('existing preference must not be rewritten'); },
   } as any);
+  const remembered = t.mock.method(bridge.jobs!.foreground, 'remember');
   for (const saved of [true, false, true]) {
     const sessionManager = { getBranch: () => [
       { type: 'custom', customType: 'pi-timeout:background', data: saved },
+      { type: 'message', message: { role: 'toolResult', toolName: 'codemode', toolCallId: 'call',
+        details: { jobId: '382916', backgroundStatus: 'launched' } } },
+      { type: 'custom', customType: 'pi-n:background-result', data: { jobId: '735899' } },
       { type: 'message', message: { role: 'system', toolsAdded: [
         { name: 'bash', parameters: { properties: saved ? {} : { background: {} } } },
       ] } },
     ] };
     for (const start of starts) await start({}, { sessionManager, cwd: f.workspace });
     assert.equal(enabled, saved);
+    assert.deepEqual(remembered.mock.calls.map(call => call.arguments[0]), ['382916', '735899']);
+    remembered.mock.resetCalls();
   }
 });
 
@@ -889,7 +900,7 @@ test('pi-simple-timeout keeps the Merger foreground-only across replay and setti
         } } };
       for (const start of starts) await start({}, ctx);
       assert.equal(entries.at(-1).data, false);
-      entries.at(-1).data = true; // A previous release recorded background support.
+      entries.at(-1).data = true;
       // A sibling with the same Run ID changes the default. This session
       // must still reopen with 42s and keep its own setting when edited.
       const sibling = { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: () => `${role}-${kind}-other` } };
@@ -898,16 +909,14 @@ test('pi-simple-timeout keeps the Merger foreground-only across replay and setti
       for (const start of starts) await start({}, ctx);
       assert.equal(JSON.parse(readFileSync(file, 'utf8')).defaultTimeoutSeconds, 60);
       check();
-      const parameters = () => structuredClone(tools.get('bash').parameters);
-      const schema = parameters();
-      assert.match(schema.properties.timeout.description, /session/i);
-      assert.doesNotMatch(schema.properties.timeout.description, /\d+s|no default timeout/i);
+      const timeoutDescription = () => tools.get('bash').parameters.properties.timeout.description;
+      assert.match(timeoutDescription(), /default 42s/);
       await commands.get('timeout').handler('', ctx);
       assert.equal(JSON.parse(readFileSync(file, 'utf8')).defaultTimeoutSeconds, 30);
-      assert.deepEqual(parameters(), schema);
+      assert.match(timeoutDescription(), /default 30s/);
       await commands.get('timeout').handler('off', ctx);
       check();
-      assert.deepEqual(parameters(), schema);
+      assert.match(timeoutDescription(), /no default timeout/);
       const saved = JSON.parse(readFileSync(file, 'utf8'));
       assert.equal(saved.defaultTimeoutSeconds, null);
       assert.equal(saved.backgroundEnabled, true);
@@ -1164,8 +1173,8 @@ test('MCP is available only to allowed roles and respects global/dedicated built
       assert.deepEqual(
         factories.map(factory => typeof factory === 'object' ? factory.name : ''),
         role === 'merger'
-          ? [workspacePolicyName, simpleTimeoutName]
-          : [workspacePolicyName, webSearchExtension.name, 'codemode', 'mcp', simpleTimeoutName],
+          ? [workspacePolicyName, simpleTimeoutName, 'pi-continuity']
+          : [workspacePolicyName, webSearchExtension.name, 'codemode', 'mcp', simpleTimeoutName, 'pi-continuity'],
       );
     }
     writeFileSync(join(f.global, 'settings.json'), '{}');
@@ -1657,7 +1666,7 @@ test('selection also works when dedicated and global Pi directories are identica
 
 for (const [name, id, bundled, toggles] of [
   ['pi-trim', trimId, bundledTrim, [true]],
-  ['pi-continuity', continuityId, bundledContinuity, [true, false, true]],
+  ['pi-continuity', continuityId, continuityPath, [true, false, true]],
   ['pi-goal-rail', goalRailId, bundledGoalRail, [true, false, true]],
   ['pi-simple-timeout', simpleTimeoutId, bundledSimpleTimeout, [true, false, true]],
   ['pi-better-web-search', webSearchId, bundledWebSearch, [true, false, true]],
@@ -1801,20 +1810,27 @@ test('project MCP catalog reports effective scopes and enabled state without con
   } finally { f.close(); }
 });
 
-test('Code Mode preferences migrate legacy choices and persist across other settings writes', async () => {
+test('Code Mode preferences ignore retired switches and persist across other settings writes', async () => {
   const f = fixture();
   try {
     const file = join(f.own, 'extensions.json');
     assert.equal((await extensionCatalog(f.own)).codeMode, 'auto');
     for (const enabled of [true, false]) {
       writeFileSync(file, JSON.stringify({ overrides: { [mcpAutoCodemodeId]: enabled } }));
-      assert.equal((await extensionCatalog(f.own)).codeMode, enabled ? 'auto' : 'off');
+      assert.equal((await extensionCatalog(f.own)).codeMode, 'auto');
     }
+    writeFileSync(file, JSON.stringify({ codeMode: 'obsolete', fastScope: 'unsupported',
+      overrides: { [fastId]: false, [trimId]: false, invalid: 'yes' } }));
+    const defaults = await extensionCatalog(f.own);
+    assert.equal(defaults.codeMode, 'auto');
+    assert.equal(defaults.extensions.find(item => item.id === fastId)?.enabled, false);
+    assert.equal(defaults.extensions.find(item => item.id === fastId)?.fastScope, 'session');
+    await assert.rejects(setExtensionEnabled(f.own, mcpAutoCodemodeId, true), /Invalid.*Code Mode/);
     for (const codeMode of ['only', 'on', 'off', 'auto'] as const) {
       const enabled = codeMode !== 'off';
       const catalog = await setExtensionEnabled(f.own, mcpAutoCodemodeId, enabled, { codeMode });
       assert.equal(catalog.codeMode, codeMode);
-      assert.equal(catalog.mcpAutoCodemode, enabled);
+      assert.equal(Object.hasOwn(catalog, 'mcpAutoCodemode'), false);
       assert.equal((await setExtensionEnabled(f.own, fastId, false)).codeMode, codeMode);
       assert.equal(JSON.parse(readFileSync(file, 'utf8')).overrides[simpleTimeoutId], undefined);
     }
@@ -1882,7 +1898,7 @@ test('OpenAI Code Mode only pins the first provider’s mode across model switch
   const disabled = await open('openai-codex');
   try { await check(disabled, ['read', 'codemode']); } finally { disabled.cleanup(); }
 
-  await setExtensionEnabled(f.own, mcpAutoCodemodeId, false);
+  await setExtensionEnabled(f.own, mcpAutoCodemodeId, false, { codeMode: 'off' });
   assert.equal((await setExtensionEnabled(f.own, openaiCodeModeOnlyId, true)).codeMode, 'off');
   const off = await open('anthropic');
   try {
@@ -2144,8 +2160,11 @@ test('Code Mode uses native Bash with the session timeout and hides direct decla
           assert.ok(!session.getCallableToolNames().includes('codemode'));
         }
         if (!usingCode && expected !== 'bash') continue;
-        // Extensions and /mcp may activate Code Mode after session_start.
+        // Even a retained Bash executor must respect activation before the next prompt.
+        const originalBash = session.getToolDefinition('bash')!;
         if (!usingCode) session.setActiveToolsByName([...active, 'codemode']);
+        await assert.rejects(originalBash.execute('stale', { command: 'exit 0', background: true }, undefined, undefined,
+          session.extensionRunner.createToolContext('stale', undefined)), /Background bash jobs are disabled/);
         let declared: string[] = [];
         let prompt = '';
         harness.setResponses([context => {
@@ -2167,10 +2186,7 @@ test('Code Mode uses native Bash with the session timeout and hides direct decla
         const { properties } = bashSchema();
         assert.equal(Object.hasOwn(properties, 'background'), false);
         assert.ok('description' in properties.timeout && typeof properties.timeout.description === 'string');
-        assert.match(properties.timeout.description, /session/i);
-        assert.doesNotMatch(properties.timeout.description, /no default timeout|\d+s/);
-        await assert.rejects(bash.execute('blocked', { command: 'exit 0', background: true }, undefined, undefined,
-          session.extensionRunner.createToolContext('blocked', undefined)), /disabled/);
+        assert.match(properties.timeout.description, /default 120s/);
         const timeout = session.extensionRunner.getCommand('timeout')!;
         let choices: string[] | undefined;
         await timeout.handler('', { hasUI: true, ui: { select(_: string, items: string[]) { choices = items; } } } as any);
@@ -2200,6 +2216,11 @@ test('Code Mode uses native Bash with the session timeout and hides direct decla
           const run = () => bash.execute('timer', { command: 'sleep 0.4; printf done' }, undefined, undefined, ctx);
           const schema = structuredClone(bash.parameters);
           await timeout.handler('0.1s', commandCtx);
+          harness.setResponses([context => {
+            assert.match(getCurrentSystemPrompt(context.messages), /Timeout in seconds \(optional, default 0\.1s\)/);
+            return fauxAssistantMessage('done');
+          }]);
+          await session.prompt('check the timeout');
           await assert.rejects(run(), /Default timeout: Command timed out after 0\.1/);
           await timeout.handler('off', commandCtx);
           const result = (await run()).structuredContent;
@@ -3137,9 +3158,9 @@ test('MCP Code Mode defaults on for one server and Settings can select tool sear
     const config = JSON.stringify({ mcpServers: { docs: server } });
     writeFileSync(configFile, config);
     const read = async () => loadPiNMcpConfig({ ...options, codeMode: (await extensionCatalog(f.own)).codeMode });
-    assert.equal((await extensionCatalog(f.own)).mcpAutoCodemode, true);
+    assert.equal((await extensionCatalog(f.own)).codeMode, 'auto');
     assert.deepEqual((await read()).servers[0].config, server, 'Pi activates codemode for default exposure');
-    await setExtensionEnabled(f.own, mcpAutoCodemodeId, false);
+    await setExtensionEnabled(f.own, mcpAutoCodemodeId, false, { codeMode: 'off' });
     const off = await read();
     assert.equal(off.autoEnableCodemode, false);
     assert.deepEqual(off.servers[0].config, { ...server, exposure: 'deferred' });
@@ -3152,7 +3173,7 @@ test('MCP Code Mode defaults on for one server and Settings can select tool sear
     writeFileSync(configFile, JSON.stringify({ autoEnableCodemode: true, mcpServers: { docs: server } }));
     assert.equal((await read()).autoEnableCodemode, false, 'Off overrides mcp.json');
     assert.equal((await read()).servers[0].config.exposure, 'deferred');
-    await setExtensionEnabled(f.own, mcpAutoCodemodeId, true);
+    await setExtensionEnabled(f.own, mcpAutoCodemodeId, true, { codeMode: 'auto' });
     assert.equal((await read()).autoEnableCodemode, true, 'Auto follows mcp.json');
     writeFileSync(configFile, config);
     assert.deepEqual((await read()).servers[0].config, server);
@@ -3332,7 +3353,9 @@ test('prepared native runtime includes continuity and respects the same removabl
     assert.ok(existsSync(join(runtime, 'node_modules/pi-simple-timeout/extensions/index.ts')));
     assert.ok(existsSync(join(runtime, 'node_modules/pi-simple-timeout/lib/bash-timeout.ts')));
     assert.ok(existsSync(join(runtime, 'node_modules/pi-simple-timeout/lib/bash-output.ts')));
-    assert.ok(existsSync(join(runtime, 'node_modules/pi-simple-timeout/lib/background.ts')));
+    for (const file of ['background', 'background-id', 'background-context']) {
+      assert.ok(existsSync(join(runtime, `node_modules/pi-simple-timeout/lib/${file}.ts`)));
+    }
     assert.ok(existsSync(join(runtime, 'node_modules/pi-better-web-search/extensions/index.ts')));
     const result = join(f.base, 'native-commands.json');
     writeFileSync(f.extension, `import { writeFileSync } from 'node:fs';

@@ -20,7 +20,6 @@ struct Slot {
     root: PathBuf,
     repository: PathBuf,
     role: PiRole,
-    write_tools: bool,
     session: String,
     // A Direct transcript belongs to its first execution. Reserve that ID
     // with the draft, without starting an execution or creating its directory.
@@ -125,7 +124,7 @@ fn launch(
     }
     // Skip CLI history lookup. The home host gives the SDK this directory
     // for its first-message flush and checks it again at Run admission.
-    command.args([
+    command.env("PI_N_EXECUTION_CONTRACT", crate::execution_contract::binding()).args([
         "--pi-n-home",
         "--mode",
         "rpc",
@@ -140,8 +139,7 @@ fn launch(
     if slot.role == PiRole::Planner {
         command
             .env("PI_N_MODE", "planner")
-            .args(["--no-approve", "--no-context-files"])
-            .args(slot.role.tool_args(slot.write_tools, None));
+            .args(["--no-approve", "--no-context-files"]);
     } else {
         command.env("PI_N_MODE", "node").arg("--approve");
     }
@@ -156,6 +154,7 @@ fn launch(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     process_control::configure_command(&mut command);
+    let resource_generation = current_resource_generation();
     let (mut child, tree) =
         process_control::with_owner("", || process_control::spawn_tracked(&mut command, None))?;
     let parked = Arc::new(AtomicBool::new(false));
@@ -181,7 +180,7 @@ fn launch(
         child,
         tree,
         selection,
-        resource_generation: current_resource_generation(),
+        resource_generation,
         allow_lru: false,
         run_id: slot.session.clone(),
         channels: SessionChannels {
@@ -243,7 +242,7 @@ impl Draft {
         if body["refresh"] == true && body["draftId"].is_string() {
             send_parked_rpc(
                 host,
-                mailbox::RpcFrame::Refresh.command(),
+                crate::execution_contract::Command::Refresh {}.command(),
                 TIMEOUT,
             )?;
         }
@@ -341,7 +340,7 @@ impl Draft {
                     match event["type"].as_str() {
                         Some("extension_ui_request")
                             if event["method"] == "setStatus"
-                                && event["statusKey"] == "pi-n:fast" =>
+                                && event["statusKey"] == crate::pi_extensions::fast_id() =>
                         {
                             // Display only: the extension owns the actual in-memory selection.
                             self.fast_mode = event["statusText"]
@@ -391,7 +390,6 @@ pub(crate) fn dispatch(body: &Value) -> Result<Value, String> {
     } else {
         PiRole::NodeAgent
     };
-    let write_tools = role == PiRole::Planner && body["plannerWriteTools"] != false;
     let handle = if catalog {
         &body["draftId"]
     } else {
@@ -409,9 +407,6 @@ pub(crate) fn dispatch(body: &Value) -> Result<Value, String> {
         {
             return Err("Home session project or role changed".into());
         }
-        if catalog && slot.write_tools != write_tools {
-            return Ok(json!({"draftExpired":true}));
-        }
         (id.to_owned(), slot)
     } else if catalog {
         reap();
@@ -420,7 +415,6 @@ pub(crate) fn dispatch(body: &Value) -> Result<Value, String> {
             root: crate::workspace::data_root(),
             repository: crate::path_identity::actual_path(repository)?,
             role,
-            write_tools,
             session: Uuid::new_v4().to_string(),
             first_execution: (role == PiRole::NodeAgent).then(|| Uuid::new_v4().to_string()),
             inner: Mutex::new(Draft {
@@ -524,7 +518,6 @@ pub(crate) fn reserve(
     let slot = slots().lock()?.get(id).cloned().ok_or_else(|| ApiError::missing(EXPIRED))?;
     if !crate::path_identity::same_path(&slot.repository, Path::new(&config.repository))
         || (slot.role == PiRole::Planner) != (mode == Some("graph"))
-        || (slot.role == PiRole::Planner && slot.write_tools != config.planner_write_tools)
     {
         return Err(ApiError::missing(EXPIRED));
     }
@@ -606,7 +599,7 @@ pub(super) fn claim(
         let binding = process_prewarm::binding(slot.role, command)?;
         let reply = send_parked_rpc(
             &mut host,
-            mailbox::RpcFrame::Promote { binding: &binding }.command(),
+            crate::execution_contract::Command::Promote { binding: &binding }.command(),
             TIMEOUT,
         )?;
         if reply["data"]["disposition"] != "handled" {

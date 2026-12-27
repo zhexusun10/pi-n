@@ -328,7 +328,7 @@ fn failed_or_unfinished_tools_disappear_from_persisted_and_rehydrated_summaries(
             check();
             persist(temp.path(), &run).unwrap();
             invalidate_run(&run);
-            hydrate_run(temp.path(), &run);
+            hydrate_run(temp.path(), &run).unwrap();
             check();
             invalidate_run(&run);
         }
@@ -393,7 +393,7 @@ fn failed_save_keeps_prior_sidecar_and_dirty_rows_through_warming_and_eviction()
             planning: Vec::new(),
             history: ChangeHistory::default(),
         };
-        warm_scoped_changes(&state, &store, Some(temp.path()), Some(&[]), &fence);
+        warm_scoped_changes(&state, &store, Some(temp.path()), Some(&[]), &fence).unwrap();
     };
     warm(&run);
     let historical: Vec<_> = (0..=MAX_CLEAN_HYDRATED_RUNS)
@@ -476,7 +476,7 @@ fn clean_hydrated_runs_are_lru_bounded_without_dropping_dirty_runs_or_sidecars()
     }
 
     // Re-accessing an evicted run seamlessly restores its durable sidecar.
-    hydrate_run(temp.path(), &clean_runs[0]);
+    hydrate_run(temp.path(), &clean_runs[0]).unwrap();
     let guard = cache().lock().unwrap();
     assert_eq!(guard.log_changes.get(&(clean_runs[0].clone(), "exec".into())).unwrap().total_additions, 1);
     assert_eq!(guard.planning_changes.get(&(clean_runs[0].clone(), "plan".into())).unwrap().total_additions, 1);
@@ -505,7 +505,7 @@ fn persisting_new_execution_over_unloaded_sidecar_keeps_history_hydratable() {
         "persisting a partial delta over an unloaded sidecar must not mark the Run hydrated"
     );
 
-    hydrate_run(temp.path(), &run);
+    hydrate_run(temp.path(), &run).unwrap();
     let guard = cache().lock().unwrap();
     assert!(guard.hydrated_runs.contains(&run));
     assert!(

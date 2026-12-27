@@ -89,7 +89,7 @@ fn compile_transfer_keeps_the_selected_history_without_importing_a_worker() {
     runtime
         .save_default_config(&Config {
             model: "other/model".into(),
-            planner_write_tools: false,
+            isolated_workspaces_enabled: true,
             ..config.clone()
         })
         .unwrap();
@@ -108,7 +108,7 @@ fn compile_transfer_keeps_the_selected_history_without_importing_a_worker() {
     assert_eq!(response["executions"], json!([]));
     assert!(response["planningId"].is_null());
     assert_eq!(response["config"]["model"], config.model);
-    assert_eq!(response["config"]["plannerWriteTools"], false);
+    assert_eq!(response["config"]["isolatedWorkspacesEnabled"], true);
     let branch = response["events"].as_array().unwrap().last().unwrap();
     let output = reply("a1", "u1", 10, "same");
     assert_eq!(branch["planner_history_bytes"], output.len());
@@ -147,13 +147,12 @@ fn compile_transfer_keeps_the_selected_history_without_importing_a_worker() {
         std::path::Path::new(&config.repository),
         "Opening",
         crate::session_branch::OutputUserTurn::planner(Some(5), None),
-        &Default::default(),
     )
     .is_err());
     assert!(import(&child, None, "graph").is_err());
     fs::remove_file(&file).unwrap();
     let repo = std::path::Path::new(&config.repository);
-    assert!(planner_session_for_workspace(&child.root, repo, repo, &child.state).is_err());
+    assert!(planner_session_for_workspace(&child.root, repo, &child.state).is_err());
 }
 
 #[test]
@@ -860,10 +859,15 @@ fn api_branch_keeps_followups_searchable_and_attachments_independent() {
         "{} Follow-up",
         crate::attachment_inputs::format_mention(&kept)
     );
-    let input = crate::engine::feedback_input::prompt(&prompt, Some(&Uuid::new_v4().to_string()));
-    let records = fs::read_to_string(&path)
-        .unwrap()
-        .replace("\"Follow-up\"", &json!(input).to_string());
+    let mut records = String::new();
+    for row in fs::read_to_string(&path).unwrap().lines() {
+        let mut record: Value = serde_json::from_str(row).unwrap();
+        if record["message"]["content"] == "Follow-up" {
+            record["message"]["content"] = prompt.clone().into();
+            record["message"]["piNFeedbackId"] = Uuid::new_v4().to_string().into();
+        }
+        records.push_str(&line(record));
+    }
     fs::write(
         &path,
         records
@@ -904,13 +908,13 @@ fn api_branch_keeps_followups_searchable_and_attachments_independent() {
     assert!(saved.contains(&crate::attachment_inputs::display_path(&copied)));
     assert!(!saved.contains("later.txt") && !saved.contains("Later reply"));
     assert_eq!(fs::read_dir(files).unwrap().count(), 1);
-    assert!(saved.contains("<pi-n-feedback-id>"));
+    assert!(saved.contains("piNFeedbackId"));
     let execution = &child.state.executions[0];
     let log = child
         .store
         .execution_log_page(&child.state.run_id, &execution.id, 0, 10000)
         .unwrap();
-    assert!(log.content.contains("Follow-up") && !log.content.contains("<pi-n-feedback-id>"));
+    assert!(log.content.contains("Follow-up") && !log.content.contains("piNFeedbackId"));
     let mut child = child;
     child.intervene("task", "Continue in the branch").unwrap();
     let next = child.jobs().unwrap().remove(0);
@@ -1073,18 +1077,15 @@ fn pending_direct_edit_cannot_repair_foreign_progress_or_an_older_generation() {
 }
 
 #[test]
-fn pending_direct_edit_from_legacy_events_can_verify_but_never_recreate_a_missing_marker() {
-    let (_temp, runtime, path, raw) = saved_direct_followup_edit();
-    let mut state = runtime.state.clone();
-    let edit = state.events.iter_mut().rev().find(|event|
-        matches!(event.kind, EventKind::ConversationEdited { .. })).unwrap();
-    let mut legacy = json!(edit.kind);
-    assert!(legacy["session_cut"].as_object_mut().unwrap().remove("marker").is_some());
-    edit.kind = serde_json::from_value(legacy).unwrap();
-    assert!(session_export::export_source(&runtime.root, &state).unwrap().is_some());
-    fs::write(&path, &raw).unwrap();
-    assert!(session_export::export_source(&runtime.root, &state).is_err());
-    assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+fn pending_direct_edit_without_a_marker_is_unsupported_and_leaves_the_session_untouched() {
+    let (_temp, runtime, path, _) = saved_direct_followup_edit();
+    let before = fs::read(&path).unwrap();
+    let edit = runtime.state.pending_node_edit("task").unwrap();
+    let mut invalid = json!(edit);
+    invalid["session_cut"].as_object_mut().unwrap().remove("marker").unwrap();
+    let error = serde_json::from_value::<EventKind>(invalid).unwrap_err();
+    assert!(error.to_string().contains("marker"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), before);
 }
 
 #[test]

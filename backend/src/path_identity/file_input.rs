@@ -82,11 +82,7 @@ pub(crate) fn decode_file_url(raw: &str) -> Result<Option<String>, ()> {
         .next()
         .unwrap_or_default();
     let mut decoded = percent_decode(path)?;
-    if decoded.len() >= 3
-        && decoded.starts_with('/')
-        && decoded.as_bytes()[1].is_ascii_alphabetic()
-        && decoded.as_bytes()[2] == b':'
-    {
+    if decoded.strip_prefix('/').is_some_and(is_windows_drive_path) {
         decoded.remove(0);
     }
     Ok(Some(decoded))

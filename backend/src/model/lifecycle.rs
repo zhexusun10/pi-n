@@ -1,6 +1,6 @@
 //! Run phase and scheduling authority move together. The four fields on
 //! the wire are a read-only view. Only a transition can produce a new view.
-use super::Snapshot;
+use super::{RunActivityFacts, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
 
@@ -102,6 +102,33 @@ pub struct RunView {
 #[serde(transparent)]
 pub struct RunState(RunView);
 
+impl Snapshot {
+    /// Topology protection and polling are different decisions. A paused
+    /// dirty node protects the graph without keeping a poller awake. Direct
+    /// can drain its sole writer one commit before the scheduler settles.
+    pub(crate) fn graph_scheduling(&self) -> bool {
+        self.plan_type.as_deref() == Some("graph") && self.scheduling_in_progress()
+    }
+
+    pub(crate) fn topology_active(&self, facts: RunActivityFacts) -> bool {
+        self.phase.owns_publication() || self.graph_scheduling() || facts.has_active_executions()
+            || (self.approved && self.nodes.values().any(|n| n.status == "dirty"))
+    }
+
+    pub(crate) fn turn_live(&self, facts: RunActivityFacts) -> bool {
+        if facts.planner_running || facts.has_active_executions() || facts.publishing
+            || matches!(self.phase, RunPhase::Planning | RunPhase::LaunchingResult)
+        {
+            return true;
+        }
+        if self.plan_type.as_deref() == Some("serial") && self.phase == RunPhase::Running {
+            return self.nodes.is_empty() || self.nodes.values().any(|n|
+                matches!(n.status.as_str(), "running" | "dirty" | "waiting"));
+        }
+        self.scheduling_in_progress()
+    }
+}
+
 // Checkpoints may come from an older writer. A syntactically valid phase
 // with contradictory authority must be discarded and rebuilt from events.
 impl<'de> Deserialize<'de> for RunState {
@@ -135,7 +162,6 @@ impl Deref for Snapshot {
     }
 }
 
-// Tests can synthesize incomplete, out-of-order and legacy checkpoints.
 // There is no mutable view or string constructor in production.
 #[cfg(test)]
 impl std::ops::DerefMut for Snapshot {

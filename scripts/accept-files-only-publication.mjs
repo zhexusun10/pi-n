@@ -1,6 +1,7 @@
 // Manual acceptance for files-only Graph delivery against a production backend,
 // pinned Pi, native tools and real Git. Only provider responses are local.
 import assert from 'node:assert/strict';
+import { apiPost } from './fixtures/api-post.ts';
 import { spawn, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
@@ -79,10 +80,9 @@ const model = createServer(async (request, response) => {
   } catch (error) { errors.push(String(error)); response.writeHead(500); response.end(String(error)); }
 });
 const api = async (command, body = {}) => {
-  const response = await fetch(`http://127.0.0.1:${port}/api/${command}`, { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body), signal: AbortSignal.timeout(180000) });
+  const response = await apiPost(port, command, body, AbortSignal.timeout(180000));
   const value = await response.json();
-  if (!response.ok || value.error) throw Error(`${command}: ${value.error || response.status}\n${diagnostics}`);
+  if (!response.ok || value.error) throw Object.assign(Error(`${command}: ${value.error || response.status}\n${diagnostics}`), { status: response.status });
   return value.result;
 };
 const until = async callback => {
@@ -115,7 +115,7 @@ const start = async () => {
 };
 const config = repository => ({ repository, model: 'files-only-acceptance/native', thinkingLevel: 'off',
   maxParallel: 4, maxFeedback: 1, autoApprove: false,
-  postTaskReview: false, environment: null });
+  postTaskReview: false, isolatedWorkspacesEnabled: true, environment: null });
 const waitPhase = (runId, phase) => until(async () => {
   const state = await api('snapshot', { runId });
   if (state.phase === phase) return state;
@@ -199,6 +199,7 @@ try {
         edges: label === 'NODE_FANIN' ? [{ from: 'left', to: 'join', feedback: false }, { from: 'right', to: 'join', feedback: false }] : [] } });
     }
     console.log(`[acceptance] ${label}: approving ${initial.runId}`);
+    assert.equal(initial.capabilities.approve.allowed, true);
     await api('control', { action: 'approve', ...graphDraft(initial) });
     if (label === 'PUBLICATION_RETRY') {
       const failed = await waitPhase(initial.runId, 'publication_failed');
@@ -212,9 +213,11 @@ try {
       await writeFile(join(directory, 'failed-snapshot.json'), JSON.stringify(failed, null, 2));
       await stopOwnedBackend();
       await start();
-      assert.equal((await api('snapshot', { runId: initial.runId })).phase, 'publication_failed');
+      const restored = await api('snapshot', { runId: initial.runId });
+      assert.equal(restored.phase, 'publication_failed');
+      assert.equal(restored.capabilities.retryPublication.allowed, true);
       cases.get(label).allowRepair = true;
-      await api('control', { action: 'retry_publication', ...recoveryTarget(failed) });
+      await api('control', { action: 'retry_publication', ...recoveryTarget(restored) });
     }
     const state = await waitPhase(initial.runId, 'completed');
     verify(repository, original, state, before);
@@ -236,7 +239,10 @@ try {
       assert.equal((await readFile(join(repository, 'shared.txt'), 'utf8')).replaceAll('\r\n', '\n'), 'left\nright\n');
     }
     const deliveredHead = git(repository, 'rev-parse', 'HEAD');
-    await api('control', { action: 'resume', ...recoveryTarget(state) });
+    // Negative admission probe: a delivered Run has no recovery grant.
+    // The server must refuse even a correctly addressed redundant resume.
+    assert.equal(state.capabilities.resume.allowed, false);
+    await assert.rejects(api('control', { action: 'resume', ...recoveryTarget(state) }), { status: 409 });
     await waitPhase(initial.runId, 'completed');
     assert.equal(git(repository, 'rev-parse', 'HEAD'), deliveredHead, 'settle/resume must not publish twice');
     assert.equal(git(repository, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname) %(objecttype)'), before.commits, 'settle/resume must not add Git objects');

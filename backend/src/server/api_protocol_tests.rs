@@ -41,7 +41,11 @@ fn browser_protocol_checks_each_request_before_dispatch() {
     let post = |command: &str, media: &str, extra: &str| {
         let mut socket = TcpStream::connect(address).unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let body = json!({"runId":run, "title":"New title"}).to_string();
+        let body = match command {
+            "operation_epoch" => json!({}),
+            "snapshot" => json!({"runId":run}),
+            _ => json!({"runId":run, "title":format!("New title: {media}")}),
+        }.to_string();
         write!(socket, "POST /api/{command} HTTP/1.1\r\nHost: {address}\r\nContent-Type: {media}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
@@ -52,10 +56,23 @@ fn browser_protocol_checks_each_request_before_dispatch() {
     let proxy = format!("X-Pi-N-Request-Id: {}\r\n", Uuid::new_v4());
     let count = || service.runtime.lock().unwrap().state.events.len();
     let before = count();
+    let stale = browser_api_media_type().replace(".v1.", ".v0.");
+    assert_ne!(stale, browser_api_media_type());
+    let other = format!("application/vnd.pi-n.v1.{}+json", "0".repeat(64));
     for (command, media, extra) in [
+        ("composer_rename", other.as_str(), ""),
+        ("operation_epoch", other.as_str(), desktop),
+        ("composer_rename", stale.as_str(), ""),
+        ("plan_goal_stream", stale.as_str(), &proxy),
+        ("operation_epoch", stale.as_str(), desktop),
+        ("snapshot", "application/json", ""),
+        ("composer_rename", "application/json", ""),
+        ("plan_goal_stream", "application/json", ""),
         ("composer_rename", "application/json", browser.as_str()),
         ("composer_rename", "application/json; charset=UTF-8", desktop),
         ("composer_rename", "application/json", &proxy),
+        ("composer_rename", "application/json", "X-Pi-N-Operation: expired\r\n"),
+        ("composer_rename", "application/json", "Sec-Fetch-Site: same-origin\r\n"),
         ("plan_goal_stream", "application/json", desktop),
         ("bootstrap", "application/vnd.pi-n.v0+json", desktop),
         ("edit_node", "application/vnd.pi-n.v0+json", ""),
@@ -63,6 +80,7 @@ fn browser_protocol_checks_each_request_before_dispatch() {
         let response = post(command, media, extra);
         let (headers, body) = response.split_once("\r\n\r\n").unwrap();
         assert!(headers.starts_with("HTTP/1.1 415"), "{response}");
+        assert!(!headers.contains("X-Pi-N-Instance:"));
         if extra == desktop {
             assert!(headers.contains("Access-Control-Allow-Origin: tauri://localhost"));
         }
@@ -72,19 +90,53 @@ fn browser_protocol_checks_each_request_before_dispatch() {
         assert_eq!(count(), before);
     }
     // Both POST paths reject an unbound UI write before service selection.
-    for command in ["composer_rename", "plan_goal_stream"] {
-        let response = post(command, browser_api_media_type(), &proxy);
-        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
-        assert!(response.contains("Missing operation identity"), "{response}");
-        assert_eq!(count(), before);
+    for command in ["composer_rename", "plan_goal_stream", "terminal_write", "delete_run"] {
+        for extra in ["", browser.as_str(), desktop, &proxy] {
+            let response = post(command, browser_api_media_type(), extra);
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+            assert!(response.contains("Missing operation identity"), "{response}");
+            assert!(!response.contains("X-Pi-N-Instance:"));
+            assert_eq!(count(), before);
+        }
     }
+    assert!(indexed(temp.path(), &run).unwrap().is_none(), "unbound writes attached the Run registry");
     let handshake = post("operation_epoch", browser_api_media_type(), &proxy);
+    assert!(indexed(temp.path(), &run).unwrap().is_some());
     assert!(handshake.starts_with("HTTP/1.1 200"), "{handshake}");
     let epoch = handshake.lines().find_map(|h| h.strip_prefix("X-Pi-N-Instance: ")).unwrap();
-    let admitted = format!("{desktop}{proxy}X-Pi-N-Operation: {epoch}:{}:{}\r\n", crate::model::now(), Uuid::new_v4());
+    let token = format!("X-Pi-N-Operation: {epoch}:{}:{}\r\n", crate::model::now(), Uuid::new_v4());
+    for extra in [token.clone(), format!("{desktop}{token}X-Pi-N-Request-Id: invalid\r\n"),
+        format!("{proxy}{proxy}{token}"), format!("{proxy}{token}{token}")]
+    {
+        let response = post("composer_rename", browser_api_media_type(), &extra);
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert_eq!(count(), before);
+    }
+    for invalid in [
+        format!("{epoch}:0:{}", Uuid::new_v4()),
+        format!("{epoch}:0{}:{}", crate::model::now(), Uuid::new_v4()),
+        format!("{epoch}:{}:{}", crate::model::now(), Uuid::new_v4().simple()),
+    ] {
+        let headers = format!("{proxy}X-Pi-N-Operation: {invalid}\r\n");
+        let response = post("composer_rename", browser_api_media_type(), &headers);
+        assert!(response.contains("OPERATION_OUTCOME_UNKNOWN"), "{response}");
+        assert_eq!(count(), before);
+    }
+    let admitted = format!("{desktop}{proxy}{token}");
+    // A non-callable default cannot consume an otherwise valid token.
+    let invalid = post("extension_command", browser_api_media_type(), &admitted);
+    assert!(invalid.starts_with("HTTP/1.1 400"), "{invalid}");
+    assert!(invalid.contains("Missing operation") && !invalid.contains("X-Pi-N-Instance:"));
+    // Not even a valid current token can reserve a stale request or replay
+    // a completed one. Check before parsing the (invalid Planner) payload.
+    for command in ["plan_goal_stream", "composer_rename"] {
+        assert!(post(command, &stale, &admitted).starts_with("HTTP/1.1 415"));
+    }
     assert!(post("composer_rename", browser_api_media_type(), &admitted).starts_with("HTTP/1.1 200"));
     assert_eq!(count(), before + 1);
-    assert!(post("snapshot", "application/json", "").starts_with("HTTP/1.1 200"));
+    assert!(post("composer_rename", &stale, &admitted).starts_with("HTTP/1.1 415"));
+    assert!(post("snapshot", browser_api_media_type(), "").starts_with("HTTP/1.1 200"));
+    assert_eq!(count(), before + 1);
     server.unblock();
     worker.join().unwrap();
 }
@@ -98,6 +150,7 @@ fn browser_terminal_http_runs_in_workspace_replays_output_and_checks_origin() {
     let temp = tempfile::tempdir().unwrap();
     let media_type = browser_api_media_type();
     let service = service(temp.path());
+    let receipts = receipt_owner(&service).unwrap();
     let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
     let address = server.server_addr().to_ip().unwrap();
     let worker_server = Arc::clone(&server);
@@ -110,8 +163,14 @@ fn browser_terminal_http_runs_in_workspace_replays_output_and_checks_origin() {
     let post = |command: &str, body: serde_json::Value, origin: &str| {
         let mut socket = TcpStream::connect(address).unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let identity = if crate::api_contract::is_read(command, &body) {
+            String::new()
+        } else {
+            format!("X-Pi-N-Request-Id: {}\r\nX-Pi-N-Operation: {}:{}:{}\r\n",
+                Uuid::new_v4(), receipts.epoch(), crate::model::now(), Uuid::new_v4())
+        };
         let body = body.to_string();
-        write!(socket, "POST /api/{command} HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        write!(socket, "POST /api/{command} HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\nContent-Type: {media_type}\r\n{identity}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
         response
@@ -195,7 +254,8 @@ fn api_contract_dispatch_preserves_typed_errors_and_operation_policy() {
         ("history", json!({"runId":"missing"}), ErrorCode::RunNotFound),
         ("snapshot", json!({"detail":"metadata", "runId":"missing"}), ErrorCode::RunNotFound),
         ("terminal_read", json!({"sessionId":"missing"}), ErrorCode::NotFound),
-        ("launch_result", json!({"args":[]}), ErrorCode::Conflict),
+        ("launch_result", json!({"args":[]}), ErrorCode::InvalidRequest),
+        ("launch_result", json!({"runId":"other","args":[]}), ErrorCode::Conflict),
         ("control", json!({"action":"steer_planner", "runId":"", "instruction":"continue"}), ErrorCode::InvalidRequest),
         ("edit_planner", json!({"runId":"", "oldText":"a", "instruction":"b", "versionIndex":-1}), ErrorCode::InvalidRequest),
         ("list_plannings", json!({"repository":["/repo"]}), ErrorCode::InvalidRequest),
@@ -206,15 +266,103 @@ fn api_contract_dispatch_preserves_typed_errors_and_operation_policy() {
     }
     let cmd = commands::lookup("composer_command").unwrap();
     assert!(!cmd.needs_receipt(&json!({"operation":"poll"})));
-    assert!(cmd.needs_receipt(&json!({"operation":["poll"]})));
-    assert!(cmd.needs_receipt(&json!({"operation":"withdraw"})));
-    for operation in ["withdraw", "recover_stopped"] {
+    assert!(cmd.identity(&json!({"operation":["poll"]})).is_err());
+    assert!(!crate::api_contract::is_read("snapshot", &json!({"operation":null})));
+    for operation in ["withdraw", "recover_withdrawal", "recover_stopped"] {
+        assert!(cmd.identity(&json!({"operation":operation})).is_err());
+        for id in [json!(null), json!("invalid"), json!([Uuid::new_v4()]), json!("AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA")] {
+            assert!(cmd.identity(&json!({"operation":operation,"requestId":id})).is_err());
+        }
         let body = json!({"operation":operation, "requestId":Uuid::new_v4().to_string()});
-        assert!(cmd.policy(&body).mutates_snapshot);
+        assert_eq!(cmd.identity(&body), Ok(crate::api_contract::RequestIdentity::BusinessRequestId));
+        assert!(cmd.contract(&body).unwrap().policy.mutates_snapshot);
         assert!(!cmd.needs_receipt(&body), "do not cache pending replies for {operation}");
     }
     assert!(cmd.needs_receipt(&json!({"operation":"send_queued", "requestId":Uuid::new_v4().to_string()})));
     assert!(commands::lookup("unknown").is_err());
+}
+
+#[test]
+fn malformed_maintenance_requests_cannot_broaden_their_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = service(temp.path());
+    let run = Uuid::new_v4().to_string();
+    {
+        let mut runtime = service.runtime.lock().unwrap();
+        runtime.state.run_id = run.clone();
+        runtime.emit(EventKind::ConversationRenamed { title: "keep".into() }).unwrap();
+    }
+    for (command, body) in [
+        ("clear_history", json!({"runId":run})),
+        ("clear_history", json!({"operation":"one"})),
+        ("clear_history", json!([])),
+        ("reset_workspace", json!({"repository":"elsewhere"})),
+        ("delete_workspace", json!({"repository":"project","runId":run})),
+        ("delete_run", json!({"runId":run,"executionId":"worker"})),
+        ("release_resident_processes", json!({"runId":null})),
+        ("release_resident_processes", json!({"runId":""})),
+        ("release_resident_processes", json!({"runID":run})),
+        ("release_resident_processes", json!({"runId":[run],"scope":"agents"})),
+        ("release_resident_processes", json!({"runId":run,"scope":false})),
+    ] {
+        assert_eq!(dispatch(&service, command, body).unwrap_err().code, ErrorCode::InvalidRequest, "{command}");
+        let runtime = service.runtime.lock().unwrap();
+        assert_eq!(runtime.state.run_id, run);
+        assert!(runtime.store.contains_run(&run).unwrap());
+    }
+}
+
+#[test]
+fn invalid_addresses_never_select_a_run_or_a_broader_view() {
+    for (command, body) in [
+        ("snapshot", json!({"runId":null})),
+        ("snapshot", json!({"runID":"foreign"})),
+        ("snapshot_if_changed", json!({"runId":["foreign"]})),
+        ("history", json!({"runId":"run","view":"preview"})),
+        ("history", json!({"runId":"run","view":"sidebar"})),
+        ("history", json!({"runId":"run","detail":false})),
+        ("load_run", json!({"runId":"run","executionId":"attempt"})),
+        ("get_file_diff", json!({"runId":"","path":"file"})),
+        ("get_attachment_image", json!({"readImageId":"image"})),
+        ("control", json!({"runId":"run","action":"stop","instruction":"not a stop"})),
+        ("control", json!({"runId":"run","action":"pause","node":"one"})),
+        ("control", json!({"runId":"run","action":"approve","draftSequence":9007199254740992u64})),
+        ("branch_conversation", json!({"runId":"run","checkPoint":{}})),
+        ("save_graph", json!({"graph":{},"config":{},"runId":"run"})),
+    ] {
+        assert!(commands::lookup(command).unwrap().validate_request(&body, |_| Ok(())).is_err(),
+            "{command}: {body}");
+    }
+}
+
+#[test]
+fn controls_never_route_or_dispatch_against_an_implicit_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = service(temp.path());
+    let run = Uuid::new_v4().to_string();
+    {
+        let mut rt = service.runtime.lock().unwrap();
+        rt.state.run_id = run.clone();
+        rt.emit(EventKind::ConversationRenamed { title: "selected".into() }).unwrap();
+        rt.store.select_run(Some(&run)).unwrap();
+    }
+    service.planning.store(true, Ordering::SeqCst);
+    for action in ["stop", "stop_planner", "cancel", "intervene", "pause", "approve", "resume"] {
+        let mut body = json!({"action":action, "node":"task", "instruction":"must not be sent"});
+        for id in [None, Some(json!(null)), Some(json!("")), Some(json!(" ")), Some(json!([run]))] {
+            if let Some(id) = id {
+                body["runId"] = id;
+            }
+            assert_eq!(api_service(&service, "control", &body).err().unwrap().code, ErrorCode::InvalidRequest);
+            assert_eq!(dispatch(&service, "control", body.clone()).unwrap_err().code, ErrorCode::InvalidRequest);
+        }
+    }
+    for name in ["load_run", "launch_result", "open_workspace_file"] {
+        assert_eq!(api_service(&service, name, &json!({})).err().unwrap().code, ErrorCode::InvalidRequest);
+    }
+    let rt = service.runtime.lock().unwrap();
+    assert_eq!(rt.store.load(&run).unwrap().events.len(), 1);
+    assert_eq!(rt.store.selected_run().unwrap().as_deref(), Some(run.as_str()));
 }
 
 #[test]
@@ -273,7 +421,7 @@ fn planner_controls_require_explicit_owner_and_canonical_request_id() {
 
 #[cfg(feature = "fixture")]
 #[test]
-fn only_legacy_stop_may_use_the_sole_active_planner_without_a_run_id() {
+fn even_the_sole_active_planner_cannot_supply_a_missing_stop_identity() {
     let (_temp, service, _, run, plan) = planner_steer_tests::setup();
     let control = |body| {
         let target = api_service(&service, "control", &body)?;
@@ -285,7 +433,58 @@ fn only_legacy_stop_may_use_the_sole_active_planner_without_a_run_id() {
         })).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidRequest);
     }
-    assert_eq!(control(json!({"action":"stop_planner"})).unwrap()["runId"], run);
+    for body in [
+        json!({"action":"stop_planner"}),
+        json!({"action":"stop_planner","runId":run}),
+        json!({"action":"stop"}),
+        json!({"action":"cancel"}),
+    ] {
+        assert_eq!(control(body).unwrap_err().code, ErrorCode::InvalidRequest);
+    }
+    assert!(!service.runtime.lock().unwrap().state.stop_requested);
+}
+
+#[test]
+fn cold_history_and_controls_never_borrow_the_selected_runs_cursor() {
+    use service_responsiveness_tests::{primary, stored_run};
+    let temp = tempfile::tempdir().unwrap();
+    let service = primary(temp.path());
+    stored_run(&service, "cold");
+    let original = history("cold".into(), &service).unwrap();
+    let seen = original.event_cursor();
+    stored_run(&service, "other");
+    let other = history("other".into(), &service).unwrap().event_cursor();
+    assert!(other > seen);
+    service.runtime.lock().unwrap().store.select_run(Some("other")).unwrap();
+    let query = |poll, body| run_queries::cold_snapshot(&service, poll, &body).unwrap().unwrap();
+    let metadata = json!({"runId":"cold","detail":"metadata","withVersion":true});
+    let first = query(false, metadata.clone());
+    assert_eq!(first, query(true, metadata.clone()));
+    let snapshot = &first["snapshot"];
+    assert_eq!(snapshot["runId"], "cold");
+    assert_eq!(snapshot["eventCursor"], seen);
+    assert_eq!(snapshot["approvalSequence"], seen);
+    assert_eq!(snapshot["turnOutcome"]["sequence"], seen);
+    assert_eq!(*snapshot, dispatch(&service, "history", json!({"runId":"cold","detail":"metadata"})).unwrap());
+    let full = query(false, json!({"runId":"cold"}));
+    for key in ["eventCursor", "activityFacts", "capabilities", "turnOutcome"] {
+        assert_eq!(full[key], snapshot[key]);
+    }
+    assert!(indexed(temp.path(), "cold").unwrap().is_none());
+    let command = commands::lookup("control").unwrap();
+    let decide = |version| {
+        let body = json!({"action":"reject","runId":"cold","draftSequence":version,"detail":"metadata"});
+        command.dispatch(&command.service(&service, &body)?, body)
+    };
+    assert_eq!(decide(other).unwrap_err().code, ErrorCode::Conflict);
+    let rejected = decide(seen).unwrap();
+    let owner = service_for_run(&service, "cold", false).unwrap();
+    let fresh = dispatch(&owner, "snapshot", json!({"runId":"cold","detail":"metadata"})).unwrap();
+    assert_eq!(rejected, fresh);
+    assert_eq!(fresh["capabilities"]["version"], fresh["eventCursor"]);
+    assert_eq!(fresh["capabilities"]["approve"]["allowed"], false);
+    assert_eq!(history("other".into(), &service).unwrap().event_cursor(), other);
+    assert_eq!(service.runtime.lock().unwrap().store.selected_run().unwrap().as_deref(), Some("other"));
 }
 
 #[test]
@@ -347,6 +546,21 @@ fn poll_execution(id: &str, node: &str, status: &str) -> Execution {
     })).unwrap()
 }
 
+fn apply_output_delta(expected: &mut serde_json::Value, patch: &serde_json::Value) {
+    for update in patch["executionUpdates"].as_array().unwrap() {
+        let key = if update["merger"] == true { "mergers" } else { "executions" };
+        let row = &mut expected[key][update["index"].as_u64().unwrap() as usize];
+        assert_eq!(row["id"], update["id"]);
+        for field in ["pid", "metrics", "outputBytes"] {
+            if let Some(value) = update.get(field) { row[field] = value.clone(); }
+        }
+    }
+    for (key, value) in patch["set"].as_object().unwrap() {
+        assert_eq!(key, "runMetrics");
+        expected[key] = value.clone();
+    }
+}
+
 #[test]
 fn browser_poll_output_cursor_matches_full_metadata_and_expires_on_business_events() {
     let temp = tempfile::tempdir().unwrap();
@@ -381,9 +595,7 @@ fn browser_poll_output_cursor_matches_full_metadata_and_expires_on_business_even
         assert_eq!(next["delta"]["baseVersion"], version);
         assert_eq!(next["delta"]["events"], json!([]));
         assert_eq!(next["delta"]["afterSequence"], expected["events"][1]["sequence"]);
-        for (key, value) in next["delta"]["set"].as_object().unwrap() {
-            expected[key] = value.clone();
-        }
+        apply_output_delta(&mut expected, &next["delta"]);
         let runtime = service.runtime.lock().unwrap();
         assert_eq!(expected, snapshot_metadata(&runtime.state).unwrap());
         version = next["version"].clone();
@@ -420,16 +632,16 @@ fn browser_poll_sparse_output_coalesces_rows_and_keeps_general_base_exact() {
         }).unwrap();
         runtime.emit(EventKind::MergerStarted { execution: poll_execution("merge", "merger", "running") }).unwrap();
     }
-    let poll = |version: &serde_json::Value, sparse| dispatch(&service, "snapshot_if_changed",
-        json!({"detail":"metadata", "delta":true, "executionUpdates":sparse, "version":version})).unwrap();
-    let first = poll(&json!(null), true);
+    let poll = |version: &serde_json::Value| dispatch(&service, "snapshot_if_changed",
+        json!({"detail":"metadata", "delta":true, "version":version})).unwrap();
+    let first = poll(&json!(null));
     let emit = |id: &str, text: &str| service.runtime.lock().unwrap().emit(EventKind::Output {
         execution_id: id.into(), text: text.into(),
     }).unwrap();
     emit("live", "{\"type\":\"tool_execution_start\"}\n");
     emit("merge", "merge text");
     emit("live", "second");
-    let sparse = poll(&first["version"], true);
+    let sparse = poll(&first["version"]);
     let patches = sparse["delta"]["executionUpdates"].as_array().unwrap();
     assert_eq!(patches.len(), 2);
     assert_eq!(patches[0]["index"], 100);
@@ -440,24 +652,179 @@ fn browser_poll_sparse_output_coalesces_rows_and_keeps_general_base_exact() {
     assert!(sparse["delta"]["set"]["executions"].is_null());
     assert!(sparse.to_string().len() * 5 < first.to_string().len());
     let mut expected = first["snapshot"].clone();
-    for patch in patches {
-        let key = if patch["merger"] == true { "mergers" } else { "executions" };
-        let row = &mut expected[key][patch["index"].as_u64().unwrap() as usize];
-        for key in ["pid", "metrics", "outputBytes"] {
-            if let Some(value) = patch.get(key) { row[key] = value.clone(); }
-        }
-    }
-    expected["runMetrics"] = sparse["delta"]["set"]["runMetrics"].clone();
+    apply_output_delta(&mut expected, &sparse["delta"]);
     assert_eq!(expected, snapshot_metadata(&service.runtime.lock().unwrap().state).unwrap());
     emit("merge", "!");
-    let legacy = poll(&sparse["version"], false);
-    assert_eq!(legacy["delta"]["set"]["mergers"][0]["outputBytes"], 11);
-    assert!(legacy["delta"].get("executionUpdates").is_none());
+    let second = poll(&sparse["version"]);
+    assert_eq!(second["delta"]["executionUpdates"][0]["outputBytes"], 11);
+    assert!(second["delta"]["set"].get("mergers").is_none());
     service.runtime.lock().unwrap().emit(EventKind::ConversationRenamed { title: "changed".into() }).unwrap();
-    let general = poll(&legacy["version"], true);
+    let general = poll(&second["version"]);
     assert_eq!(general["delta"]["set"]["title"], "changed");
     assert!(general["delta"]["set"].get("executions").is_none());
     assert!(general["delta"]["set"].get("mergers").is_none());
+}
+
+#[test]
+fn hidden_receipt_advances_decisions_not_the_visible_output_prefix() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = service(temp.path());
+    let run = Uuid::new_v4().to_string();
+    {
+        let mut rt = service.runtime.lock().unwrap();
+        rt.state.run_id = run.clone();
+        rt.state.nodes.insert("task".into(), Default::default());
+        rt.state.executions.push(poll_execution("old", "task", "failed"));
+        rt.emit(EventKind::Started {
+            execution: poll_execution("live", "task", "running"),
+            message_sequences: None, fresh_restart: false,
+        }).unwrap();
+    }
+    let poll = |base: &serde_json::Value| dispatch(&service, "snapshot_if_changed",
+        json!({"runId":run,"detail":"metadata","delta":true,"version":base})).unwrap();
+    let first = poll(&json!(null));
+    let visible = &first["snapshot"]["eventCursor"];
+    let cursor = {
+        let mut rt = service.runtime.lock().unwrap();
+        // No matching submission: retained for replay, omitted from the UI.
+        rt.emit(EventKind::NodeSteerStatus {
+            execution_id: "live".into(), request_id: Uuid::new_v4().to_string(),
+            status: DeliveryStatus::Accepted, error: None,
+        }).unwrap();
+        rt.state.event_cursor()
+    };
+    assert!(cursor > visible.as_i64().unwrap());
+    let hidden = poll(&first["version"]);
+    let patch = &hidden["delta"];
+    assert_eq!(patch["afterSequence"], *visible);
+    assert_eq!(patch["events"], json!([]));
+    assert_eq!(patch["set"]["eventCursor"], cursor);
+    assert_eq!(patch["set"]["capabilities"]["version"], cursor);
+    let mut version = hidden["version"].clone();
+    for _ in 0..2 {
+        service.runtime.lock().unwrap().emit(EventKind::Output {
+            execution_id: "live".into(), text: "log".into(),
+        }).unwrap();
+        let result = poll(&version);
+        let delta = &result["delta"];
+        assert_eq!(delta["afterSequence"], *visible);
+        assert!(delta["set"].get("capabilities").is_none());
+        assert!(delta["set"].get("eventCursor").is_none());
+        assert_eq!(delta["executionUpdates"][0]["id"], "live");
+        assert!(delta["set"].get("executions").is_none());
+        version = result["version"].clone();
+    }
+    let full = dispatch(&service, "snapshot", json!({"runId":run})).unwrap();
+    assert_eq!(full["eventCursor"], cursor);
+    assert_eq!(full["capabilities"], patch["set"]["capabilities"]);
+    assert_eq!(full["activityFacts"], first["snapshot"]["activityFacts"]);
+    assert_eq!(full["turnOutcome"], first["snapshot"]["turnOutcome"]);
+    assert_eq!(full["executions"][0]["failureKind"], "unknown");
+}
+
+#[test]
+fn browser_delta_and_every_sqlite_checkpoint_reconstruct_the_same_turn() {
+    check_delivery_delta(false);
+    check_delivery_delta(true);
+}
+
+fn check_delivery_delta(review: bool) {
+    use crate::model::EventKind as E;
+    let root = tempfile::tempdir().unwrap();
+    let service = service(root.path());
+    let run = Uuid::new_v4().to_string();
+    let poll = |base: &serde_json::Value| dispatch(&service, "snapshot_if_changed",
+        json!({"runId":run,"detail":"metadata","delta":true,"version":base})).unwrap();
+    {
+        let mut rt = service.runtime.lock().unwrap();
+        rt.state.run_id = run.clone();
+        rt.emit(E::Created {
+            graph: serde_json::from_value(json!({"nodes":[{"id":"task","task":"work"}],"edges":[]})).unwrap(),
+            config: serde_json::from_value(json!({
+                "repository":root.path(),"model":"test/model","autoApprove":false,"postTaskReview":review
+            })).unwrap(),
+            goal: "deliver".into(), planning_id: None, planning: None,
+        }).unwrap();
+    }
+    let first = poll(&json!(null));
+    let mut applied = first["snapshot"].clone();
+    let mut version = first["version"].clone();
+    let mut log = String::new();
+    let mut step = |event: E| {
+        let output = matches!(event, E::Output { .. });
+        let hidden = matches!(event, E::NodeSteerStatus { .. });
+        service.runtime.lock().unwrap().emit(event).unwrap();
+        let reply = poll(&version);
+        let patch = &reply["delta"];
+        assert!(reply["snapshot"].is_null());
+        assert_eq!(patch["baseVersion"], version);
+        assert_eq!(patch["version"], reply["version"]);
+        version = reply["version"].clone();
+        assert_eq!(patch["afterSequence"], applied["events"].as_array().unwrap().last().unwrap()["sequence"]);
+        assert_eq!(patch["events"].as_array().unwrap().is_empty(), output || hidden);
+        assert_eq!(patch["set"]["eventCursor"].is_number(), !output);
+        assert_eq!(patch["executionUpdates"].is_array(), output);
+        for key in patch["removed"].as_array().unwrap() {
+            applied.as_object_mut().unwrap().remove(key.as_str().unwrap()).unwrap();
+        }
+        for (key, value) in patch["set"].as_object().unwrap() {
+            applied[key] = value.clone();
+        }
+        for update in patch["executionUpdates"].as_array().into_iter().flatten() {
+            let row = &mut applied["executions"][update["index"].as_u64().unwrap() as usize];
+            assert_eq!(row["id"], update["id"]);
+            for key in ["outputBytes", "metrics", "pid"] {
+                if let Some(value) = update.get(key) { row[key] = value.clone(); }
+            }
+        }
+        applied["events"].as_array_mut().unwrap().extend(patch["events"].as_array().unwrap().iter().cloned());
+        assert_eq!(applied, snapshot_metadata(&service.runtime.lock().unwrap().state).unwrap());
+    };
+    step(E::Routed { plan_type: "graph".into(), images: None });
+    step(E::Approved { base: String::new() });
+    step(E::Started {
+        execution: poll_execution("live", "task", "running"), message_sequences: None, fresh_restart: false,
+    });
+    for (index, text) in ["first\n", "中\n", "last\n"].into_iter().enumerate() {
+        if index == 1 {
+            step(E::NodeSteerStatus {
+                execution_id:"live".into(), request_id:Uuid::new_v4().to_string(),
+                status:DeliveryStatus::Accepted, error:None,
+            });
+        }
+        log.push_str(text);
+        step(E::Output { execution_id:"live".into(), text:text.into() });
+    }
+    step(E::Finished {
+        execution_id:"live".into(), head:String::new(), output:String::new(),
+        output_bytes:log.len(), metrics:None,
+    });
+    step(E::Settled);
+    step(E::ConversationRenamed { title:"after settlement".into() });
+    if review {
+        let mut planning = PlanningSummary {
+            planning_id: "audit".into(),
+            run_id: Some(run.clone()),
+            plan_type: Some("graph".into()),
+            status: Some("running".into()),
+            review: Some(crate::model::ReviewDelivery { execution_id: "live".into() }),
+            ..Default::default()
+        };
+        step(E::SharedWorkspaceReviewRequested { execution_id: "live".into() });
+        step(E::PlannerReviewStarted { planning: planning.clone() });
+        planning.fail("private diagnostics");
+        step(E::PlannerReviewFinished { planning, approval_required: false });
+        assert_eq!(applied["canContinuePlanner"], false);
+    }
+    assert_eq!(applied["turnOutcome"]["status"], "completed");
+    assert_eq!(applied["turnOutcome"]["notification"]["source"]["executionId"], "live");
+    let rt = service.runtime.lock().unwrap();
+    rt.store.check_replay_cuts(&rt.state, |i, replay| {
+        assert_eq!(snapshot_metadata(replay).unwrap(), applied, "checkpoint {i}");
+    });
+    let reader = history_reader(root.path()).unwrap();
+    assert_eq!(reader.execution_log_page(&run, "live", 0, 4096).unwrap().content, log);
+    assert_eq!(snapshot_metadata(&reader.load(&run).unwrap()).unwrap(), applied);
 }
 
 #[test]
@@ -533,7 +900,7 @@ fn http_receipts_prevent_repeated_writes_before_service_creation_and_expose_mach
     let worker_service = service.clone();
     let root = temp.path().to_path_buf();
     let worker = thread::spawn(move || {
-        for _ in 0..13 {
+        for _ in 0..14 {
             handle_http_request(
                 server.recv().unwrap(),
                 &worker_service,
@@ -548,10 +915,10 @@ fn http_receipts_prevent_repeated_writes_before_service_creation_and_expose_mach
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let body = body.to_string();
-        let token = token
-            .map(|token| format!("X-Pi-N-Operation: {token}\r\n"))
-            .unwrap_or_default();
-        write!(socket,"POST /api/{command} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\n{token}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        let token = token.map(|token| format!("X-Pi-N-Operation: {token}\r\n")).unwrap_or_default();
+        let media = browser_api_media_type();
+        let id = Uuid::new_v4();
+        write!(socket,"POST /api/{command} HTTP/1.1\r\nHost: {address}\r\nContent-Type: {media}\r\nX-Pi-N-Request-Id: {id}\r\n{token}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
         let (headers, body) = response.split_once("\r\n\r\n").unwrap();
@@ -588,7 +955,7 @@ fn http_receipts_prevent_repeated_writes_before_service_creation_and_expose_mach
     let (headers, invalid) = post("plan_goal_stream", json!({
         "goal":"revise", "config":{"repository":".", "model":"fake/model"},
         "mode":"serial", "revisionRunId":[run]
-    }), None);
+    }), Some(&format!("{}:{time}:{}", receipts.epoch(), Uuid::new_v4())));
     assert!(headers.starts_with("HTTP/1.1 400"), "{invalid}");
     assert_eq!(invalid["errorInfo"]["code"], "INVALID_REQUEST");
     assert!(invalid["errorInfo"]["message"].as_str().unwrap().contains("revisionRunId"));
@@ -597,29 +964,31 @@ fn http_receipts_prevent_repeated_writes_before_service_creation_and_expose_mach
     assert_eq!(missing["errorInfo"]["code"], "RUN_NOT_FOUND");
     let withdrawal_id = Uuid::new_v4().to_string();
     let large_message = "recovered draft ".repeat(80_000);
-    service
-        .runtime
-        .lock()
-        .unwrap()
-        .emit(EventKind::QueueWithdrawalRecorded {
+    {
+        let mut runtime = service.runtime.lock().unwrap();
+        let intent = runtime.store.reserve_withdrawal(
+            &run, &withdrawal_id, None, "plan", None, runtime.state.event_cursor(),
+        ).unwrap();
+        let draft = RecalledMessage { text: large_message.clone(), images: None };
+        let (_, seal) = runtime.store.confirm_withdrawal(
+            intent, &runtime.state, vec![crate::model::RemovedInput::Anonymous(draft.clone())],
+        ).unwrap();
+        runtime.emit_withdrawal(vec![EventKind::QueueWithdrawalRecorded {
             request_id: withdrawal_id.clone(),
             node: None,
-            scope: None,
-            messages: vec![RecalledMessage {
-                text: large_message.clone(),
-                images: None,
-            }],
-        })
-        .unwrap();
+            scope: crate::model::WithdrawalScope::Withdraw { owner_id: "plan".into(), queued_message_id: None },
+            messages: vec![draft],
+        }], &seal).unwrap();
+    }
     let count = service.runtime.lock().unwrap().state.events.len();
+    let withdrawal = json!({
+        "runId":run,"planningId":"plan","operation":"withdraw","requestId":withdrawal_id,"detail":"metadata"
+    });
+    let (headers, invalid) = post("composer_command", withdrawal.clone(), Some("expired-backend-token"));
+    assert!(headers.starts_with("HTTP/1.1 400"), "{invalid}");
+    assert_eq!(service.runtime.lock().unwrap().state.events.len(), count);
     for _ in 0..2 {
-        let (headers, reply) = post(
-            "composer_command",
-            json!({
-                "runId":run,"node":null,"operation":"withdraw","requestId":withdrawal_id,"detail":"metadata"
-            }),
-            Some("expired-backend-token"),
-        );
+        let (headers, reply) = post("composer_command", withdrawal.clone(), None);
         assert!(
             headers.starts_with("HTTP/1.1 200"),
             "{}",
@@ -651,6 +1020,8 @@ fn http_receipts_prevent_repeated_writes_before_service_creation_and_expose_mach
     let (headers, replay) = post("composer_rename", rename, Some(&token));
     assert!(headers.contains("X-Pi-N-Replayed: 1"));
     assert_eq!(replay, done);
+    assert_eq!(done["result"]["capabilities"]["runId"], cold);
+    assert_eq!(done["result"]["capabilities"]["version"], done["result"]["eventCursor"]);
     worker.join().unwrap();
     invalidate_service_cache(temp.path(), None);
 }
@@ -745,7 +1116,7 @@ fn ambient_hook_delete_removes_only_its_owned_directory_and_keeps_later_drafts()
     let service = service(data.path());
     let repo = project.path();
     let sidebar = || ambient_hooks::runs(
-        &json!({"repository":repo, "includeAvailability":true}), &service,
+        &json!({"repository":repo}), &service,
     ).unwrap();
     let draft = || {
         let draft = ambient_hooks::draft(&json!({"repository":repo}), &service).unwrap();
@@ -783,7 +1154,7 @@ fn ambient_hook_delete_removes_only_its_owned_directory_and_keeps_later_drafts()
     assert_eq!(fs::read_to_string(&script).unwrap(), "pass");
     assert_eq!(sidebar(), json!({"runs":[], "hasHooks":true}));
     let db = rusqlite::Connection::open(data.path().join("ambient-hooks.sqlite")).unwrap();
-    db.execute("INSERT INTO deliveries(hook,event,body,run_id,status) VALUES(?1,'busy','{}','',?2)",
+    db.execute("INSERT INTO deliveries(hook,event,body,run_id,status,received_at) VALUES(?1,'busy','{}','',?2,unixepoch())",
         rusqlite::params![id, api_transport::instance()]).unwrap();
     assert_eq!(delete(repo).unwrap(), json!({"deleted":false, "busy":true}));
     assert!(path.is_file());
@@ -877,6 +1248,8 @@ fn ambient_hook_artifacts_track_activation_pause_and_scoped_receipts() {
     fs::write(&path, &manifest).unwrap();
     assert_eq!(wait("active")["name"], "CI");
     let db = rusqlite::Connection::open(data.path().join("ambient-hooks.sqlite")).unwrap();
+    assert!(db.execute("INSERT INTO deliveries(hook,event,body,run_id,status)
+        VALUES(?1,'undated','{}','','completed')", [id]).is_err());
     for n in 0..8 {
         db.execute("INSERT INTO deliveries(hook,event,body,run_id,status,error,received_at)
             VALUES(?1,?2,?3,'private-run',?4,'private-error',?2)", rusqlite::params![id, n,
@@ -918,7 +1291,7 @@ fn ambient_hook_sidebar_includes_writers_without_granting_delivery_access() {
     let service = service(data.path());
     let repo = project.path();
     let list = |path: &std::path::Path| {
-        ambient_hooks::runs(&json!({"repository":path}), &service).unwrap()
+        ambient_hooks::runs(&json!({"repository":path}), &service).unwrap()["runs"].clone()
     };
     let store = crate::store::Store::open(&data.path().join("events.sqlite")).unwrap();
     let create = |id: &str, path: &std::path::Path, goal: &str| {
@@ -947,7 +1320,7 @@ fn ambient_hook_sidebar_includes_writers_without_granting_delivery_access() {
     create("new-direct", repo, &prompt);
     for _ in 0..2 {
         store.append(&mut existing, EventKind::NodeMessaged {
-            node:"task".into(), instruction: format!("hook.json: {path}\nPI_N_LOCAL_DATA"),
+            node:"task".into(), instruction: prompt.clone(),
             images: None, queued: true, request_id: None, literal_slash: false,
         }).unwrap();
     }
@@ -959,7 +1332,7 @@ fn ambient_hook_sidebar_includes_writers_without_granting_delivery_access() {
     db.execute("INSERT INTO hook_runs(project,run_id,name) VALUES (?1,'new-direct','CI')",
         [crate::path_identity::path_key(repo)]).unwrap();
     let sidebar = || ambient_hooks::runs(
-        &json!({"repository":repo,"includeAvailability":true}), &service,
+        &json!({"repository":repo}), &service,
     ).unwrap()["runs"].clone();
     // Binding alone doesn't move the author. Once woken it has one dated card.
     assert_eq!(sidebar(), json!([{"runId":"earlier-direct","name":"Ambient Hook"},
@@ -968,7 +1341,7 @@ fn ambient_hook_sidebar_includes_writers_without_granting_delivery_access() {
     assert_eq!(sidebar(), json!([{"runId":"earlier-direct","name":"Ambient Hook"},
                                  {"runId":"new-direct","name":"CI","lastWakeAt":12345}]));
     store.delete_run("earlier-direct").unwrap();
-    assert_eq!(list(repo),json!([{"runId":"new-direct","name":"CI"}]));
+    assert_eq!(list(repo),json!([{"runId":"new-direct","name":"CI","lastWakeAt":12345}]));
     fs::write(path, "{}").unwrap();
     let hooks = ambient_hooks::artifacts::project_list(&json!({"repository":repo}), &service).unwrap();
     assert_eq!(hooks[0]["authorRunId"], "new-direct");
@@ -1088,8 +1461,19 @@ fn ambient_hook_http_validates_project_and_delivers_once_to_a_direct_conversatio
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
+        let headers = if let Some(command) = url.strip_prefix("/api/") {
+            let mut headers = format!("Content-Type: {}\r\n", browser_api_media_type());
+            if !crate::api_contract::is_read(command, body) {
+                let receipts = receipt_owner(&service).unwrap();
+                headers.push_str(&format!("X-Pi-N-Request-Id: {}\r\nX-Pi-N-Operation: {}:{}:{}\r\n",
+                    Uuid::new_v4(), receipts.epoch(), crate::model::now(), Uuid::new_v4()));
+            }
+            headers
+        } else {
+            format!("Authorization: Bearer {token}\r\nContent-Type: application/json\r\n")
+        };
         let body = body.to_string();
-        write!(stream,"POST {url} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        write!(stream, "POST {url} HTTP/1.1\r\nHost: {addr}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         let (head, data) = response.split_once("\r\n\r\n").unwrap();
@@ -1113,7 +1497,7 @@ fn ambient_hook_http_validates_project_and_delivers_once_to_a_direct_conversatio
         let (status, body) = post("/api/ambient_hook_draft", "", &json!({"repository":path}));
         assert_eq!(status, 200, "{body}");
         let result = body["result"].as_object().unwrap();
-        assert_eq!(result.len(), 7);
+        assert_eq!(result.len(), 6);
         let reference = PathBuf::from(result["referenceDirectory"].as_str().unwrap());
         assert!(fs::read_to_string(reference.join("events.md")).unwrap().contains("Events and listeners"));
         assert!(reference.join("inputs.md").is_file() && reference.join("targets.md").is_file());
@@ -1125,7 +1509,7 @@ fn ambient_hook_http_validates_project_and_delivers_once_to_a_direct_conversatio
         let hook_id = manifest.parent().unwrap().file_name().unwrap().to_str().unwrap();
         let command = result["checkCommand"].as_str().unwrap();
         assert!(command.ends_with(&format!(" --check-hook {} {hook_id}", addr.port())));
-        assert_eq!(result["statusPath"], json!(manifest.with_file_name("hook-status.json")));
+        assert!(result.get("statusPath").is_none());
         let scripts = PathBuf::from(result["scriptsDirectory"].as_str().unwrap());
         assert_eq!(scripts, manifest.with_file_name("scripts"));
         assert!(scripts.is_dir());
@@ -1150,13 +1534,13 @@ fn ambient_hook_http_validates_project_and_delivers_once_to_a_direct_conversatio
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default()
     };
-    let definition = json!({"name":"CI","wakeEvent":"build","matchFields":{"status":"failed"},
-        "targetRunId":id, "triggerScript":"scripts/check build.cjs",
-        "inputs":{
+    let definition = json!({"name":"CI","on":{"event":"build","status":"failed"},
+        "target":id, "handler":"scripts/check build.cjs",
+        "prompt":{"inputs":{
             "guide":{"file":"review instructions.txt"},
             "stamp":{"program":"node","args":["-e","const fs=require('fs'); const {id}=JSON.parse(fs.readFileSync(0,'utf8'));fs.appendFileSync('input-calls',id+'\\n');process.stdout.write(id)"]}
         },
-        "dynamicPrompt":"{{event.id}}: Inspect {{payload.branch}}. Use {{hook.dir}}/scripts/analyze.js.\n{{inputs.guide}} {{inputs.stamp}}/{{inputs.stamp}}\n{{script}}"});
+        "text":"{{event.id}}: Inspect {{payload.branch}}. Use {{hook.dir}}/scripts/analyze.js.\n{{inputs.guide}} {{inputs.stamp}}/{{inputs.stamp}}\n{{data}}"}});
     // Write in the author's Hook directory and route to a run in a different project.
     let manifest = destination(other.path());
     assert!(manifest.is_absolute() && manifest.starts_with(data.path().join("ambient-hooks")));
@@ -1177,16 +1561,12 @@ fn ambient_hook_http_validates_project_and_delivers_once_to_a_direct_conversatio
 const event = JSON.parse(fs.readFileSync(0, 'utf8'));
 fs.appendFileSync('calls', event.id + '\n');
 fs.writeFileSync('review instructions.txt','guide {{event.id}}');
-process.stdout.write(event.payload.branch + ' {{payload.untouched}}');
-process.stderr.write('diagnostic');
+console.log(JSON.stringify({data:{branch:event.payload.branch + ' {{payload.untouched}}',cwd:process.cwd()}}));
 process.exitCode = event.payload.exitCode || 0;"#,
     )
     .unwrap();
-    let status_path = dir.join("hook-status.json");
-    let public_status = || fs::read(&status_path).ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .unwrap_or_default();
     let missing = check(&manifest);
+    assert_eq!(missing["format"], "v1");
     assert_eq!(missing["status"], "inactive");
     assert_eq!(missing["code"], "missing_manifest");
     assert_eq!(missing["retryable"], false);
@@ -1195,7 +1575,7 @@ process.exitCode = event.payload.exitCode || 0;"#,
     assert_eq!(incomplete["code"], "missing_on");
     assert_eq!(incomplete["path"], "$.on");
     assert!(!incomplete.to_string().contains("DO_NOT_ECHO"));
-    assert!(public_status()["error"].as_str().unwrap().contains("$.on"));
+    assert!(!dir.join("hook-status.json").exists());
     write_manifest(&json!({"on":"test","handler":"scripts/DO_NOT_ECHO"}));
     let missing_handler = check(&manifest);
     assert_eq!(missing_handler["code"], "missing_script");
@@ -1227,42 +1607,38 @@ process.exitCode = event.payload.exitCode || 0;"#,
     assert!(!repo.join("calls").exists() && !other.path().join("calls").exists());
     write_manifest(&definition);
     let invalid = check(&manifest);
+    assert_eq!(invalid["format"], "v1");
     assert_eq!(invalid["status"], "invalid");
     assert_eq!(invalid["code"], "invalid_target");
-    assert_eq!(invalid["path"], "$.targetRunId");
+    assert_eq!(invalid["path"], "$.target");
     assert!(invalid["targetTitle"].is_null() && invalid["targetRunId"].is_null());
     assert!(invalid["error"].is_string());
-    wait_for(|| public_status()["status"] == "invalid");
-    assert!(public_status()["error"].is_string());
-    assert_eq!(public_status().as_object().unwrap().len(), 2);
+    assert!(connection(&manifest)["error"].is_string());
     assert_eq!(connection(&manifest)["status"], "invalid");
     let mut disk = definition.clone();
-    disk["projectPath"] = json!(repo);
+    disk["project"] = json!(repo);
     write_manifest(&disk);
     let checked = check(&manifest);
     assert_eq!(checked["status"], "active");
     assert_eq!(checked["defaultTarget"], "existing");
-    assert_eq!(checked["format"], "legacy");
+    assert_eq!(checked["format"], "v1");
     assert_eq!(checked["triggerScope"], json!([
         {"event":"build","source":"external","filterCount":1,"wildcard":false}
     ]));
-    assert_eq!(checked["hasCondition"], false);
     assert_eq!(checked["listenerCount"], 0);
     assert_eq!(checked["listenerTransports"], json!([]));
     assert!(checked["externalEventHint"].is_string());
-    assert_eq!(checked["hasHandler"], false);
-    assert_eq!(checked["hasTriggerScript"], true);
+    assert_eq!(checked["hasHandler"], true);
     assert_eq!(checked["hasPrompt"], true);
     assert_eq!(checked["targetRunId"], id);
     assert_eq!(checked["targetMode"], "direct");
     assert!(checked.get("token").is_none() && checked.get("url").is_none());
     assert!(!checked.to_string().contains("input-calls"));
-    let expected_status = json!({"status":"active", "defaultTarget":"existing"});
-    wait_for(|| public_status() == expected_status);
+    wait_for(|| connection(&manifest)["status"] == "active");
     let saved = connection(&manifest);
     assert_eq!(saved["status"], "active");
-    fs::remove_file(&status_path).unwrap();
-    wait_for(|| public_status() == expected_status);
+    fs::remove_file(dir.join("connection.json")).unwrap();
+    wait_for(|| connection(&manifest)["status"] == "active");
     assert_eq!(connection(&manifest)["token"], saved["token"]);
     assert_eq!(saved["definitionPath"], json!(manifest));
     assert_eq!(
@@ -1290,13 +1666,14 @@ process.exitCode = event.payload.exitCode || 0;"#,
     // Even before the managed listener is torn down, claims must be blocked.
     assert_eq!(post(events, token, &event).0, 409);
     let paused = check(&manifest);
+    assert_eq!(paused["format"], "v1");
     assert_eq!(paused["status"], "paused");
     assert_eq!(paused["code"], "paused");
     assert_eq!(paused["retryable"], false);
     assert_eq!(paused["validation"], "valid");
     assert_eq!(paused["scope"], "definition-and-scripts");
     assert_eq!(paused["triggerScope"], checked["triggerScope"]);
-    wait_for(|| public_status()["status"] == "paused");
+    wait_for(|| connection(&manifest)["status"] == "paused");
     write_manifest(&json!({"listen":{"stdout":"scripts/paused.cjs"}}));
     let invalid_paused = check(&manifest);
     assert_eq!(invalid_paused["status"],"paused");
@@ -1315,11 +1692,11 @@ process.exitCode = event.payload.exitCode || 0;"#,
     assert_eq!(validated["validation"],"valid");
     assert!(validated.get("listenerRuntime").is_none());
     assert!(!dir.join("unexpected-start").exists());
-    assert_eq!(public_status()["status"],"paused");
+    assert_eq!(connection(&manifest)["status"],"paused");
     write_manifest(&disk);
     assert_eq!(post(events, token, &event).0, 409);
     assert_eq!(pause(false).0, 200);
-    wait_for(|| public_status() == expected_status);
+    wait_for(|| connection(&manifest)["status"] == "active");
     let mut skipped = event.clone();
     skipped["type"] = json!("other");
     assert_eq!(post(events, token, &skipped).1["status"], "ignored");
@@ -1329,7 +1706,7 @@ process.exitCode = event.payload.exitCode || 0;"#,
     assert!(!repo.join("calls").exists());
     let (status, receipt) = post(events, token, &event);
     assert_eq!(status, 202, "{receipt}");
-    assert_eq!(receipt["runId"], id);
+    assert!(receipt["runId"].is_null());
     wait_for(|| post(events, token, &event).1["status"] == "submitted");
     assert_eq!(post(events, token, &skipped).0, 409);
     let script_result = |event_id: &str| {
@@ -1351,57 +1728,42 @@ process.exitCode = event.payload.exitCode || 0;"#,
         serde_json::from_str::<serde_json::Value>(report).unwrap()
     };
     let report = script_result("one");
-    assert_eq!(report["exitCode"], 0);
-    assert!(report["error"].is_null());
-    assert_eq!(report["stdout"], "main {{payload.untouched}}");
-    assert_eq!(report["stderr"], "diagnostic");
-    assert_eq!(report["cwd"], saved["projectPath"]);
-    assert_eq!(
-        std::path::Path::new(report["path"].as_str().unwrap()),
-        crate::native::host_path(&script)
-    );
-    assert_eq!(report["args"], json!([report["path"]]));
-    assert_eq!(
-        std::path::Path::new(report["program"].as_str().unwrap()),
-        crate::native::trusted_node().unwrap()
-    );
+    assert_eq!(report["branch"], "main {{payload.untouched}}");
+    assert!(crate::path_identity::same_repository_binding(
+        report["cwd"].as_str().unwrap(), repo.to_str().unwrap()
+    ));
     let mut failing = event.clone();
     failing["id"] = json!("two");
     failing["payload"]["exitCode"] = json!(7);
     assert_eq!(post(events, token, &failing).0, 202);
-    wait_for(|| post(events, token, &failing).1["status"] == "submitted");
-    let failure = script_result("two");
-    assert_eq!(failure["exitCode"], 7);
-    assert_eq!(failure["stderr"], "diagnostic");
-    assert!(failure["error"].is_string());
+    wait_for(|| post(events, token, &failing).1["status"] == "failed");
     fs::remove_file(&script).unwrap();
-    wait_for(|| connection(&manifest)["status"] == "degraded");
+    wait_for(|| connection(&manifest)["status"] == "invalid");
     let mut missing = event.clone();
     missing["id"] = json!("three");
-    assert_eq!(post(events, token, &missing).0, 202);
-    wait_for(|| post(events, token, &missing).1["status"] == "submitted");
-    let failure = script_result("three");
-    assert!(failure["exitCode"].is_null());
-    assert!(failure["error"].as_str().unwrap().contains("missing"));
+    assert_eq!(post(events, token, &missing).0, 409);
     assert_eq!(
         fs::read_to_string(repo.join("calls")).unwrap(),
         "one\ntwo\n"
     );
-    assert_eq!(fs::read_to_string(repo.join("input-calls")).unwrap(), "one\ntwo\nthree\n");
+    assert_eq!(fs::read_to_string(repo.join("input-calls")).unwrap(), "one\n");
     let runs =
-        |repo| post("/api/ambient_hook_runs", "", &json!({"repository":repo})).1["result"].clone();
-    assert_eq!(runs(repo), json!([{"runId":id,"name":"CI"}]));
+        |repo| post("/api/ambient_hook_runs", "", &json!({"repository":repo})).1["result"]["runs"].clone();
+    let delivered = runs(repo);
+    assert_eq!(delivered.as_array().unwrap().len(), 1);
+    assert_eq!(delivered[0]["runId"], id);
+    assert_eq!(delivered[0]["name"], "CI");
+    assert!(delivered[0]["lastWakeAt"].as_u64().unwrap() > 0);
     assert_eq!(runs(other.path()), json!([]));
-    let sidebar = post("/api/ambient_hook_runs", "", &json!({"repository":repo,"includeAvailability":true})).1;
-    assert!(sidebar["result"]["runs"][0]["lastWakeAt"].as_u64().unwrap() > 0);
 
     // Script-only deliveries use the same receipts, but do not allocate/continue a Run.
     let script_manifest = destination(repo);
     let script_dir = script_manifest.parent().unwrap();
     fs::write(script_dir.join("scripts/log.cjs"), r#"const fs = require('node:fs');
 const {id,payload} = JSON.parse(fs.readFileSync(0,'utf8'));
-fs.appendFileSync('script-only.calls',id+'\n'); process.exitCode = payload.exitCode || 0;"#).unwrap();
-    let script_def = json!({"name":"Log", "wakeEvent":"build", "matchFields":{"status":"failed"}, "condition":{"file":"enabled.json"}, "triggerScript":"scripts/log.cjs"});
+if (!JSON.parse(fs.readFileSync('enabled.json','utf8'))) console.log('{"wake":false}');
+else { fs.appendFileSync('script-only.calls',id+'\n'); process.exitCode = payload.exitCode || 0; }"#).unwrap();
+    let script_def = json!({"name":"Log","on":{"event":"build","status":"failed"},"handler":"scripts/log.cjs"});
     fs::write(repo.join("enabled.json"), "false").unwrap();
     let script_path = script_dir.join("scripts/log.cjs");
     let log_script = fs::read(&script_path).unwrap();
@@ -1431,7 +1793,7 @@ fs.appendFileSync('script-only.calls',id+'\n'); process.exitCode = payload.exitC
         assert_eq!(replay["error"].is_string(), expected == "failed");
     }
     assert_eq!(fs::read_to_string(repo.join("script-only.calls")).unwrap(), "one\ntwo\n");
-    assert_eq!(runs(repo), json!([{"runId":id,"name":"CI"}]));
+    assert_eq!(runs(repo), delivered);
     #[cfg(all(
         not(feature = "fixture"),
         any(target_os = "linux", target_os = "macos")
@@ -1459,13 +1821,15 @@ const fs = require('node:fs');
 const event = JSON.parse(fs.readFileSync(0,'utf8'));
 fs.appendFileSync('decisions',event.id+'\n');
 if (event.id==='bad') {console.log('not json');}
-else console.log(JSON.stringify({match:event.payload.stats.count > 3,details:{note:'result {{event.id}}'}}));
+else if (event.payload.stats.count <= 3) console.log('{"wake":false}');
+else {
+    fs.appendFileSync('actions-log','!');
+    console.log(JSON.stringify({data:{details:{note:'result {{event.id}}'}}}));
+}
 "#).unwrap();
-    fs::write(gate_dir.join("scripts/act.cjs"), "require('fs').appendFileSync('actions-log','!');").unwrap();
-    let gated_def = json!({"name":"Gate", "wakeEvent":["ci.*","job"], "condition":"scripts/check.cjs",
-        "targetRunId":id, "triggerScript":"scripts/act.cjs",
-        "inputs":{"proof":{"program":"node","args":["-e","require('fs').appendFileSync('input-log','!');process.stdout.write('ready')"]}},
-        "dynamicPrompt":"{{payload.label}}: {{condition.details.note}} / {{inputs.proof}}"});
+    let gated_def = json!({"name":"Gate","on":["ci.*","job"],"handler":"scripts/check.cjs","target":id,
+        "prompt":{"inputs":{"proof":{"program":"node","args":["-e","require('fs').appendFileSync('input-log','!');process.stdout.write('ready')"]}},
+        "text":"{{payload.label}}: {{data.details.note}} / {{inputs.proof}}"}});
     fs::write(&gated,gated_def.to_string()).unwrap();
     wait_for(|| connection(&gated)["status"] == "active");
     let gate_conn = connection(&gated);
@@ -1555,9 +1919,7 @@ emit('c','watch.c'); emit('c','watch.c');
     assert_eq!(checked["handlerCanOverrideTarget"], true);
     assert_eq!(checked["defaultTarget"], "new-direct");
     assert!(!checked.to_string().contains(mixed_conn["token"].as_str().unwrap()));
-    wait_for(|| fs::read(path.with_file_name("hook-status.json")).ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_some_and(|v| v == json!({"status":"active", "defaultTarget":"new-direct"})));
+    assert!(!path.with_file_name("hook-status.json").exists());
     let mixed_url = mixed_conn["url"].as_str().unwrap().strip_prefix(&format!("http://{addr}")).unwrap();
     let send_mixed = |key:&str, kind:&str| post(mixed_url, mixed_conn["token"].as_str().unwrap(),&json!({"id":key,"type":kind,"payload":{}}));
     assert_eq!(send_mixed("spoof", "pi:conversation.turn.ended").0,403);
@@ -1696,6 +2058,7 @@ else {{
     fs::write(once_dir.join("localData/go"),"").unwrap();
     wait_for(|| connection(&once)["status"] == "finished");
     let terminal = check(&once);
+    assert_eq!(terminal["format"], "v1");
     assert_eq!(terminal["status"],"finished");
     assert_eq!(terminal["retryable"],false);
     assert!(connection(&once).get("token").is_none());
@@ -1759,7 +2122,9 @@ fs.writeFileSync('starts', String(n)); fs.writeFileSync('seen-'+n,process.env.PI
 if (n > 1) setInterval(()=>{},1000);"#,
     )
     .unwrap();
-    disk["source"] = json!({"type":"managed","program":"node","script":listener});
+    disk["listen"] = json!(listener);
+    disk.as_object_mut().unwrap().remove("handler");
+    disk["prompt"] = json!("Review");
     write_manifest(&disk);
     wait_for(|| dir.join("seen-2").is_file());
     assert_eq!(
@@ -1776,17 +2141,17 @@ if (n > 1) setInterval(()=>{},1000);"#,
     wait_for(|| dir.join("edit-3").is_file());
     // Deleting just the manifest stops the listener and disables event admission.
     fs::remove_file(&manifest).unwrap();
-    wait_for(|| !dir.join("connection.json").exists() && !status_path.exists());
+    wait_for(|| !dir.join("connection.json").exists());
     assert_eq!(post(events, token, &event).0, 409);
-    // Old SQLite-only definitions retain the hook ID, credentials and original project.
-    let legacy = json!({"name":"Legacy", "wakeEvent":"ready", "dynamicPrompt":"Review", "matchFields":{}, "projectPath":"   "});
-    let db = rusqlite::Connection::open(data.path().join("ambient-hooks.sqlite")).unwrap();
-    db.execute(
-        "UPDATE hooks SET definition=?1 WHERE id=?2",
-        rusqlite::params![legacy.to_string(), events.split('/').nth(2).unwrap()],
-    )
-    .unwrap();
+    // Restart never restores a deleted manifest or imports an obsolete definition.
     ambient_hooks::restore(data.path(), addr.port()).unwrap();
+    assert!(!manifest.exists());
+    let retired = json!({"name":"Legacy","wakeEvent":"ready","dynamicPrompt":"Review"});
+    write_manifest(&retired);
+    assert_eq!(check(&manifest)["status"], "invalid");
+    assert_eq!(fs::read(&manifest).unwrap(), serde_json::to_vec(&retired).unwrap());
+    let current = json!({"name":"Current","on":"ready","prompt":"Review"});
+    write_manifest(&current);
     wait_for(|| connection(&manifest)["status"] == "active");
     assert_eq!(connection(&manifest)["token"], token);
     assert_eq!(
@@ -1801,10 +2166,10 @@ if (n > 1) setInterval(()=>{},1000);"#,
     fs::rename(dir, dir.with_file_name("moved")).unwrap();
     wait_for(|| post(events, token, &event).0 == 409);
     fs::create_dir(dir).unwrap();
-    write_manifest(&legacy);
+    write_manifest(&current);
     wait_for(|| connection(&manifest)["status"] == "active");
-    let mut invalid = legacy.clone();
-    invalid["wakeEvent"] = json!("");
+    let mut invalid = current.clone();
+    invalid["on"] = json!("");
     write_manifest(&invalid);
     wait_for(|| connection(&manifest)["status"] == "invalid");
     stop.store(true, Ordering::SeqCst);

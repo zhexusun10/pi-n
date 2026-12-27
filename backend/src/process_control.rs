@@ -34,6 +34,11 @@ struct ProcessBoundary {
     stopping: AtomicBool,
     terminated: AtomicBool,
     drained: AtomicBool,
+    // Only an explicit Stop on this boundary records a signal result. None
+    // also covers parking, cleanup, missing ownership and an already empty job.
+    stop_signal: Mutex<Option<bool>>,
+    #[cfg(test)]
+    reject_stop_signal: AtomicBool,
 }
 
 // Keep the OS boundary observable even after its last worker drops (termination
@@ -241,8 +246,13 @@ pub(crate) fn reap_session_writers() {
 
 // Attempt-scoped cancellation closes the preparation/spawn/registration gap.
 // Cleared only after the driver observes that attempt's worker has drained.
-static STOPPED_OWNERS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
-fn stopped_owners() -> &'static Mutex<BTreeSet<String>> {
+#[derive(Default)]
+struct StoppedOwners {
+    scopes: BTreeSet<String>,
+    attempts: BTreeSet<String>,
+}
+static STOPPED_OWNERS: OnceLock<Mutex<StoppedOwners>> = OnceLock::new();
+fn stopped_owners() -> &'static Mutex<StoppedOwners> {
     STOPPED_OWNERS.get_or_init(Default::default)
 }
 pub(crate) fn execution_owner(run: &str, node: &str, execution: &str) -> String {
@@ -264,7 +274,7 @@ pub(crate) fn stop_owner(owner: &str) -> Result<(), String> {
     stopped_owners()
         .lock()
         .map_err(|e| e.to_string())?
-        .insert(owner.into());
+        .scopes.insert(owner.into());
     terminate_owner(owner);
     Ok(())
 }
@@ -281,7 +291,7 @@ pub(crate) fn stop_owner_and_drain(
     stopped_owners()
         .lock()
         .map_err(|e| e.to_string())?
-        .extend(owners.iter().cloned());
+        .scopes.extend(owners.iter().cloned());
     cancel_operations(matches);
     let boundaries = session_boundaries(|entry| {
         matches(&entry.owner) || entry.session.as_ref().is_some_and(|(id, _)| id == session)
@@ -320,7 +330,8 @@ fn terminate_and_drain(boundaries: Vec<DrainBoundary>, deadline: Instant) -> Res
 }
 pub(crate) fn clear_owner_stop(owner: &str) {
     if let Ok(mut stopped) = stopped_owners().lock() {
-        stopped.remove(owner);
+        stopped.scopes.remove(owner);
+        stopped.attempts.remove(owner);
     }
 }
 fn owner_matches_scope(owner: &str, scope: &str) -> bool {
@@ -349,8 +360,10 @@ fn check_owner_stop(owner: &str) -> Result<(), ExecutionFailure> {
     }
     Ok(())
 }
-fn check_paused(owner: &str, stopped: &BTreeSet<String>) -> Result<(), String> {
-    if stopped.iter().any(|scope| owner_matches_scope(owner, scope)) {
+fn check_paused(owner: &str, stopped: &StoppedOwners) -> Result<(), String> {
+    if stopped.attempts.contains(owner)
+        || stopped.scopes.iter().any(|scope| owner_matches_scope(owner, scope))
+    {
         Err("Execution paused by user".into())
     } else {
         Ok(())
@@ -416,6 +429,7 @@ impl OperationControl {
         Ok(control)
     }
 
+    #[cfg(test)]
     pub(crate) fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
     }
@@ -429,16 +443,82 @@ impl Drop for OperationControl {
     }
 }
 
+/// A Stop command never expands a literal execution name as a prefix. Keep
+/// the preparation fence even if a native signal fails. Only the worker's
+/// terminal handoff clears it.
+pub(crate) fn stop_attempt(owner: &str) -> Result<(), String> {
+    stopped_owners().lock().map_err(|e| e.to_string())?
+        .attempts.insert(owner.to_owned());
+    signal_exact(owner)
+}
+
+pub(crate) fn signal_exact(owner: &str) -> Result<(), String> {
+    let active = operations().lock().map_err(|e| e.to_string())?;
+    for entry in active.iter().filter(|entry| entry.owner == owner) {
+        if let Some(flag) = entry.flag.upgrade() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+    drop(active);
+    signal_trees(matching_trees(|candidate| candidate == owner)?)
+}
+
+/// Native acceptance is not drain. Attempt every tree, retaining errors
+/// rather than short-circuiting or letting Drop masquerade as confirmation.
+fn signal_trees(trees: Vec<ProcessTree>) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for tree in trees {
+        if let Err(error) = tree.signal_stop() {
+            errors.push(error.to_string());
+        }
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+}
+
+/// Merger owners can be reused (inline repair on a node or publication).
+/// Pin the reservation identity, not the PID, worker name or Run prefix.
+pub(crate) struct MergerStop {
+    pub(crate) id: String,
+    pub(crate) owner: String,
+    flag: Weak<AtomicBool>,
+}
+
+impl MergerStop {
+    pub(crate) fn capture(id: &str) -> Result<Option<Self>, String> {
+        let active = operations().lock().map_err(|e| e.to_string())?;
+        let mut candidates = active.iter().filter(|entry| entry.merger_id.as_deref() == Some(id));
+        let Some(entry) = candidates.next() else { return Ok(None) };
+        if candidates.next().is_some() {
+            return Err("Ambiguous Merger reservation".into());
+        }
+        Ok(Some(Self {
+            id: id.into(),
+            owner: entry.owner.clone(),
+            flag: entry.flag.clone(),
+        }))
+    }
+
+    pub(crate) fn signal(&self) -> Result<(), String> {
+        // Serialize with OperationControl::drop through tree capture only.
+        // A replacement under the same owner cannot inherit this signal.
+        let active = operations().lock().map_err(|e| e.to_string())?;
+        let entry = active.iter().find(|entry| entry.flag.ptr_eq(&self.flag))
+            .ok_or("Merger reservation retired")?;
+        let flag = self.flag.upgrade().ok_or("Merger reservation retired")?;
+        flag.store(true, Ordering::SeqCst);
+        let trees = matching_trees(|owner| owner == entry.owner)?;
+        drop(active);
+        signal_trees(trees)
+    }
+}
+
 /// Caller holds the Run lock and has matched the running Merger execution.
 /// Inline repairs share their worker with the node/publication they unblock;
 /// a continuation owns a separate worker. Neither is identified by node name.
 pub(crate) fn stop_merger(execution_id: &str) -> Result<(), String> {
-    let owner = operations().lock().map_err(|e| e.to_string())?.iter()
-        .find(|entry| entry.merger_id.as_deref() == Some(execution_id))
-        .map(|entry| entry.owner.clone())
-        .ok_or("Merger execution is no longer active")?;
-    terminate_matching(|candidate| candidate == owner);
-    Ok(())
+    MergerStop::capture(execution_id)?
+        .ok_or("Merger execution is no longer active")?
+        .signal()
 }
 
 fn cancel_operations(matches: impl Fn(&str) -> bool) {
@@ -583,6 +663,9 @@ fn track_process(child: &Child, session: Option<&str>) -> Result<ProcessTree, Ex
         stopping: AtomicBool::new(false),
         terminated: AtomicBool::new(false),
         drained: AtomicBool::new(false),
+        stop_signal: Mutex::new(None),
+        #[cfg(test)]
+        reject_stop_signal: AtomicBool::new(false),
     });
     let tree = ProcessTree(Arc::new(ProcessTreeInner {
         boundary: boundary.clone(),
@@ -893,12 +976,21 @@ fn linux_stat_at(directory: &std::path::Path) -> std::io::Result<Option<(u8, Opt
 #[cfg(unix)]
 const TERMINATION_SIGNAL: libc::c_int = libc::SIGKILL;
 #[cfg(windows)]
-const TERMINATION_CODE: u32 = 1;
+// Distinguish our Job termination from a provider's ordinary exit(1).
+const TERMINATION_CODE: u32 = 0xe000_504e;
 
 fn request_termination(boundary: &ProcessBoundary) -> std::io::Result<()> {
+    // Serialize cleanup with signal_stop. A cleanup termination cannot
+    // race the Stop call and acquire its delivery evidence.
+    let _signal = boundary.stop_signal.lock().unwrap_or_else(|e| e.into_inner());
+    send_termination(boundary).map(drop)
+}
+
+// True only for a native call that actually accepted this signal.
+fn send_termination(boundary: &ProcessBoundary) -> std::io::Result<bool> {
     boundary.stopping.store(true, Ordering::SeqCst);
     if boundary.terminated.load(Ordering::SeqCst) || boundary.drained.load(Ordering::SeqCst) {
-        return Ok(());
+        return Ok(false);
     }
     #[cfg(unix)]
     {
@@ -917,6 +1009,7 @@ fn request_termination(boundary: &ProcessBoundary) -> std::io::Result<()> {
                 ));
             }
             boundary.drained.store(true, Ordering::SeqCst);
+            return Ok(false);
         }
     }
     #[cfg(windows)]
@@ -926,7 +1019,7 @@ fn request_termination(boundary: &ProcessBoundary) -> std::io::Result<()> {
         }
     }
     boundary.terminated.store(true, Ordering::SeqCst);
-    Ok(())
+    Ok(true)
 }
 
 /// An in-boundary writer may finish on its own within this window; the node
@@ -1056,6 +1149,37 @@ impl ProcessTree {
         self.0.boundary.drain_until(deadline)
     }
 
+    #[cfg(all(test, feature = "fixture"))]
+    pub(crate) fn reject_stop_signal(&self) {
+        self.0.boundary.reject_stop_signal.store(true, Ordering::SeqCst);
+    }
+
+    fn signal_stop(&self) -> std::io::Result<()> {
+        let boundary = &self.0.boundary;
+        let mut signal = boundary.stop_signal.lock().unwrap_or_else(|e| e.into_inner());
+        boundary.stopping.store(true, Ordering::SeqCst);
+        retry_termination(|| {
+            #[cfg(test)]
+            if boundary.reject_stop_signal.load(Ordering::SeqCst) {
+                *signal = Some(false);
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            match send_termination(boundary) {
+                Ok(true) => *signal = Some(true),
+                Ok(false) => (),
+                Err(error) => {
+                    *signal = Some(false);
+                    return Err(error);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn stop_signal_sent(&self) -> Option<bool> {
+        *self.0.boundary.stop_signal.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn terminate(&self) {
         let _ = retry_termination(|| request_termination(&self.0.boundary));
     }
@@ -1079,9 +1203,9 @@ impl ProcessTree {
         };
         #[cfg(windows)]
         let killed = status.code() == Some(TERMINATION_CODE as i32);
-        if killed && self.0.boundary.stopping.load(Ordering::SeqCst)
-            && operation.is_some_and(OperationControl::cancelled)
-        {
+        // Operation cancellation can arrive after a timeout or cleanup
+        // already terminated this tree. It is not native Stop evidence.
+        if killed && self.stop_signal_sent() == Some(true) {
             Some(FailureKind::UserStopped)
         } else {
             interrupted_exit(status, operation.is_some()).then_some(FailureKind::ProcessInterrupted)
@@ -1709,6 +1833,19 @@ int main(void) { pthread_t thread; if (pthread_create(&thread, 0, writer, 0)) re
         );
         clear_owner_stop(&owner);
         assert!(check_owner_stop(&owner).is_ok());
+    }
+
+    #[test]
+    fn committed_merger_stop_cannot_follow_a_reused_owner() {
+        let owner = publication_owner("reserved-inline-stop");
+        let first = OperationControl::reserve_merger(&owner, "first-inline-stop").unwrap();
+        let stop = MergerStop::capture("first-inline-stop").unwrap().unwrap();
+        assert!(!first.cancelled());
+        drop(first);
+        let next = OperationControl::reserve_merger(&owner, "next-inline-stop").unwrap();
+        assert!(stop.signal().is_err());
+        assert!(!next.cancelled());
+        check_owner_stop(&owner).unwrap();
     }
 
     #[test]

@@ -802,7 +802,6 @@ fn graph_planner_images_persist_under_run_attachments_and_support_session_branch
         &cwd,
         "Refine spacing",
         None,
-        &Default::default(),
     )
     .unwrap()
     .commit()
@@ -816,7 +815,6 @@ fn graph_planner_images_persist_under_run_attachments_and_support_session_branch
         &cwd,
         "Implement this layout",
         None,
-        &Default::default(),
     )
     .unwrap()
     .commit()

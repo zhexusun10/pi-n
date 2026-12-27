@@ -35,7 +35,8 @@ impl Worker for WarmNode {
     }
 }
 
-pub(super) static WARM_NODE: OnceLock<Pool<(NodeKey, SessionStamp), WarmNode>> = OnceLock::new();
+type WarmKey = (NodeKey, SessionStamp, u64);
+pub(super) static WARM_NODE: OnceLock<Pool<WarmKey, WarmNode>> = OnceLock::new();
 pub(super) static PREWARM_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static PLANNING_PREWARM_SELECTION: prewarm::Selection = prewarm::Selection::new();
 static COMPILE_PREWARM_ENABLED: Mutex<bool> = Mutex::new(true);
@@ -70,7 +71,7 @@ pub fn begin_planning_prewarm() -> u64 {
 /// Overlap a possible first source node's imports with the Planner's model
 /// request. Dispatch still decides the workspace; private jobs cannot claim it.
 pub(crate) fn warm_source_graph_node(config: &Config) {
-    if !config.strict_isolation_enabled() && config.environment.is_none() {
+    if config.environment.is_none() {
         process_prewarm::request_project(config, PiRole::NodeAgent, false);
     }
 }
@@ -247,10 +248,12 @@ pub fn warm_node(config: Config, cwd: PathBuf, session_dir: PathBuf, session_id:
     }
     match node_key(&config, &cwd, &session_dir, &session_id) {
         Ok((key, hash)) => {
+            let generation = current_resource_generation();
             WARM_NODE
                 .get_or_init(|| Pool::new("Node"))
-                .request((key.clone(), hash), move |ticket| {
-                    prepare_warm_node(&config, key, hash, &ticket)
+                .request((key.clone(), hash, generation), move |ticket| {
+                    let ((key, hash), worker) = prepare_warm_node(&config, key, hash, &ticket)?;
+                    Ok(((key, hash, generation), worker))
                 });
         }
         Err(error) => eprintln!("[Pi^n] Node prewarm unavailable: {error}"),
@@ -364,11 +367,11 @@ pub(super) fn claim_warm_node(
     // An empty/different slot cannot match. Don't read and hash a multi-MiB
     // history just to discover a miss. A candidate still needs full validation.
     let pool = WARM_NODE.get()?;
-    if !pool.has_candidate(|(key, _)| key.session_id == session_id) {
+    if !pool.has_candidate(|(key, _, _)| key.session_id == session_id) {
         return None;
     }
-    let key = node_key(config, cwd, session_dir, session_id).ok()?;
-    pool.take_if(&key, |worker| {
+    let (key, hash) = node_key(config, cwd, session_dir, session_id).ok()?;
+    pool.take_if(&(key, hash, current_resource_generation()), |worker| {
         process_control::assign_to_current_owner(&worker.tree).is_ok()
     })
 }

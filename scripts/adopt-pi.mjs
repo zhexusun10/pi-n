@@ -59,8 +59,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       copyFileSync(join(source, 'packages/ai/src/providers/data', name), join(target, name));
     }
     writeFileSync(join(root, 'engine/pi-lock.json'), `${JSON.stringify(lock, null, 2)}\n`);
-    // The root extension peers may still target the previous release until the
-    // rest of the upgrade is staged; verify the newly written source lock here.
     verifyBaseline({ baseline: lock });
     console.log('Baseline staged. Update the root Pi package pins, run npm run pi:verify and compatibility tests, then review and stage the changes.');
   } catch (error) {

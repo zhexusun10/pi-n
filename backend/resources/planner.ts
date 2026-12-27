@@ -1,6 +1,6 @@
 import { Type, type Static } from "typebox";
 import { defineTool, formatSize, truncateHead, truncateLine, withFileMutationQueue, type AgentToolResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
@@ -39,10 +39,6 @@ const editOutputSchema = Type.Object({
   full_output_path: Type.Optional(Type.String()),
   full_output_error: Type.Optional(Type.String()),
 });
-
-function workspaceField(isolatedWorkspace?: boolean) {
-  return { isolatedWorkspace: isolatedWorkspace ?? false };
-}
 
 type NodeEdit = { id: string; task?: string; isolatedWorkspace?: boolean; delete?: boolean };
 type EdgeEdit = { from: string; to: string; feedback?: boolean; delete?: boolean };
@@ -291,6 +287,7 @@ function pruneRedundantEdges(graph: Graph): { from: string; to: string; path: st
 export default function piNPlanner(pi: ExtensionAPI) {
   const graphPath = process.env.PI_N_GRAPH_PATH!;
   const feedbackEnabled = process.env.PI_N_FEEDBACK_ENABLED === "true";
+  const isolatedWorkspacesEnabled = process.env.PI_N_ISOLATED_WORKSPACES_ENABLED === "true";
   // Capture the turn-scoped internal backend RPC credentials once and remove
   // them from process.env so child bash commands never inherit the token.
   const rpcUrl = process.env.PI_N_PLANNER_RPC_URL || "";
@@ -562,87 +559,33 @@ export default function piNPlanner(pi: ExtensionAPI) {
       try { unlinkSync(temporary); } catch { /* Renamed or best-effort cleanup after failure. */ }
     }
   }
-  // The host creates this manifest only for an admitted review attempt.
-  // Keep the tool available to headless Planner sessions without an HTTP port.
-  const requirementsPath = graphPath + ".requirements";
-  if (existsSync(requirementsPath)) {
-    // Pi restores tools removed by an intervening ordinary turn as inactive.
-    // Only this admitted review owns the manifest and needs its tool back.
-    pi.on("session_start", () => {
-      const active = pi.getActiveTools();
-      if (!active.includes("review_goals") && pi.getAllTools().some(tool => tool.name === "review_goals")) {
-        pi.setActiveTools([...active, "review_goals"]);
-      }
-    });
-    const { planningId, executionId, items } = JSON.parse(readFileSync(requirementsPath, "utf8")) as {
-      planningId: string; executionId: string; items: { id: string; source: string; text: string; imageIndex?: number }[];
-    };
-    const requirements = items.map(({ id, source, text, imageIndex }) => ({
-      id, source, text, ...(imageIndex !== undefined ? { imageIndex } : {}),
-    }));
-    pi.registerTool(defineTool({
-      name: "review_goals", label: "Review requirements",
-      description: "Read the user's original requirements with {}. After verifying the delivered work and making any graph edits, "
-        + "submit observations for every listed ID exactly once. imageIndex identifies an image on that user message (zero-based). "
-        + "Inspect the original image, or mark it unverified if unavailable. Cite the file, check or observed behavior, or explain the evidence gap.",
-      parameters: Type.Object({
-        observations: Type.Optional(Type.Array(Type.Object({
-          id: Type.String(),
-          verdict: Type.Union([Type.Literal("passed"), Type.Literal("failed"), Type.Literal("unverified")]),
-          evidence: Type.String({ description: "Concrete evidence or reason verification was not possible (up to 4096 UTF-8 bytes)." }),
-        }, { additionalProperties: false }))),
-      }, { additionalProperties: false }),
-      outputSchema: Type.Union([
-        Type.Object({ items: Type.Array(Type.Object({ id: Type.String(), source: Type.String(), text: Type.String(), imageIndex: Type.Optional(Type.Number()) })) }),
-        Type.Object({ submitted: Type.Number() }),
-      ]),
-      async execute(_id, { observations }, signal) {
-        return withFileMutationQueue(graphPath, async () => {
-          if (signal?.aborted) throw new Error("Operation aborted");
-          if (observations === undefined) {
-            const result = { items: requirements };
-            return { content: [{ type: "text" as const, text: JSON.stringify(result) }], details: {}, structuredContent: result };
-          }
-          const pending = new Set(requirements.map(item => item.id));
-          for (const { id, evidence } of observations) {
-            if (!pending.delete(id)) throw new Error("Unknown or duplicate requirement. Read review_goals({}) again.");
-            if (!evidence.trim() || Buffer.byteLength(evidence) > 4096) throw new Error("Evidence must contain 1–4096 bytes.");
-          }
-          if (pending.size || !observations.length) throw new Error("Submit one observation per requirement.");
-          const path = graphPath + ".verdicts";
-          const temporary = path + "." + randomUUID();
-          try {
-            const receipt = JSON.stringify({ planningId, executionId, graph: readCandidate(), observations });
-            writeFileSync(temporary, receipt, { flag: "wx", mode: 0o600 });
-            replaceCandidate(temporary, path);
-          } finally {
-            try { unlinkSync(temporary); } catch { /* Renamed or best-effort cleanup. */ }
-          }
-          const result = { submitted: observations.length };
-          return { content: [{ type: "text" as const, text: JSON.stringify(result) }], details: {}, structuredContent: result };
-        });
-      },
-    }));
+  function validWorkspaceField(value: unknown): value is boolean | undefined {
+    return isolatedWorkspacesEnabled ? typeof value === "boolean" : value === undefined;
   }
-
+  function workspaceField(isolatedWorkspace?: boolean) {
+    return isolatedWorkspacesEnabled ? { isolatedWorkspace: isolatedWorkspace ?? false } : {};
+  }
+  const detail = isolatedWorkspacesEnabled ? nodeDetail : Type.Omit(nodeDetail, ["isolatedWorkspace"]);
   const overview = Type.Object({
-    nodes: Type.Array(nodeSummary),
+    nodes: Type.Array(isolatedWorkspacesEnabled ? nodeSummary : Type.Omit(nodeSummary, ["isolatedWorkspace"])),
     edges: Type.Array(feedbackEnabled ? Type.Object({ ...edgeEndpoints, feedback: Type.Boolean() }) : Type.Object(edgeEndpoints)),
   });
-  type GraphRead = Static<typeof overview> | Static<typeof nodeDetail>;
+  type GraphRead = Static<typeof overview> | Static<typeof detail>;
   pi.registerTool(defineTool({
     name: "read_graph", label: "Read graph",
     outputSchema: Type.Union([
       overview,
-      nodeDetail,
+      detail,
       Type.Object({ truncated: Type.Literal(true), full_output_path: Type.String(), output: Type.String() }),
     ]),
     constrainedSampling: { type: "json_schema", strict: "prefer" },
     description:
-      "Read the graph you have planned as JSON. Returns edges and each node's id, status and isolatedWorkspace by default."
+      "Read the draft graph you have planned as JSON. Returns edges and each node's "
+      + (isolatedWorkspacesEnabled ? "id, status and isolatedWorkspace" : "id and status") + " by default."
       + " Use node_id to read one node with its full task instead."
       + " Status is read-only: waiting (for dispatch or dependencies), running (execution in progress),"
-      + " awaiting_integration (finished, not yet integrated into the source workspace), completed (integrated), paused (interrupted), or failed.",
+      + (isolatedWorkspacesEnabled ? " awaiting_integration (finished, not yet integrated into the source workspace)," : "")
+      + " completed" + (isolatedWorkspacesEnabled ? " (integrated)" : "") + ", paused (interrupted), or failed.",
     parameters: Type.Object({
       node_id: Type.Optional(Type.String({ description: "id of the node to inspect (omit for the graph overview)" })),
     }, { additionalProperties: false }),
@@ -658,15 +601,17 @@ export default function piNPlanner(pi: ExtensionAPI) {
           }
           if (node_id !== undefined) {
             const { status, task, isolatedWorkspace } = rpc.body;
-            if (typeof status !== "string" || typeof task !== "string" || typeof isolatedWorkspace !== "boolean") {
+            if (typeof status !== "string" || typeof task !== "string"
+              || !validWorkspaceField(isolatedWorkspace)) {
               throw new Error("Backend planner RPC returned an invalid node.");
             }
             projected = { status, task, ...workspaceField(isolatedWorkspace) };
           } else {
             const { nodes, edges } = rpc.body;
             if (!Array.isArray(nodes) || !Array.isArray(edges)
-              || !nodes.every((node): node is Static<typeof nodeSummary> => isRecord(node) && typeof node.id === "string" && typeof node.status === "string"
-                && typeof node.isolatedWorkspace === "boolean")) {
+              || !nodes.every((node): node is { id: string; status: string; isolatedWorkspace?: boolean } =>
+                isRecord(node) && typeof node.id === "string" && typeof node.status === "string"
+                && validWorkspaceField(node.isolatedWorkspace))) {
               throw new Error("Backend planner RPC returned an invalid graph overview.");
             }
             projected = {
@@ -867,12 +812,19 @@ export default function piNPlanner(pi: ExtensionAPI) {
     executionMode: "sequential",
     constrainedSampling: { type: "json_schema", strict: "prefer" },
     description:
-      "Create, replace, or delete nodes and edges. Only one edge per ordered pair. For dependencies, `to` waits for `from` to finish."
-      + (feedbackEnabled ? " With feedback: true, the `from` node can optionally send a feedback message to the `to` node, which must be an ancestor of the `from` node. Each feedback source has at most one target. When feedback is sent, the target resumes its own context with the source's completed workspace and feedback. Once their dependencies finish, the source and other previously run descendants recheck their tasks in their own contexts using the updated workspace." : "")
-      + " Changing tasks, isolatedWorkspace or inputs reruns affected nodes."
+      "Create, replace, or delete nodes and edges in the draft graph."
+      + " Edits update the draft immediately and take effect after your planning turn ends."
+      + " Only one edge per ordered pair. For dependencies, `to` waits for `from` to finish."
+      + (feedbackEnabled
+        ? " With feedback: true, the `from` node can optionally send a feedback message to the `to` node, which must be an ancestor of the `from` node."
+          + " Each feedback source has at most one target. When feedback is sent, the target resumes its own context with "
+          + (isolatedWorkspacesEnabled ? "the source's completed workspace and " : "")
+          + "feedback. Once their dependencies finish, the source and other previously run descendants recheck their tasks in their own contexts using the updated workspace."
+        : "")
+      + " Changing tasks" + (isolatedWorkspacesEnabled ? ", isolatedWorkspace" : "") + " or inputs reruns affected nodes."
       + " Replacements overwrite the full task or existing edge. Deleting a node removes its incident edges. List each node id and ordered pair once. Edges may reference nodes created in the same batch.",
     parameters: Type.Object({
-      nodes: Type.Optional(Type.Array(nodeSchema)),
+      nodes: Type.Optional(Type.Array(isolatedWorkspacesEnabled ? nodeSchema : Type.Omit(nodeSchema, ["isolatedWorkspace"], { additionalProperties: false }))),
       edges: Type.Optional(Type.Array(feedbackEnabled ? edgeSchema : Type.Omit(edgeSchema, ["feedback"], { additionalProperties: false }))),
     }, { additionalProperties: false }),
     outputSchema: editOutputSchema,
@@ -880,6 +832,9 @@ export default function piNPlanner(pi: ExtensionAPI) {
     async execute(id, parameters, signal) {
       const nodes: NodeEdit[] = parameters.nodes ?? [];
       const edges: EdgeEdit[] = parameters.edges ?? [];
+      if (!isolatedWorkspacesEnabled && nodes.some(node => node.isolatedWorkspace !== undefined)) {
+        throw new Error("Unexpected node property.");
+      }
       if (nodes.length + edges.length === 0) throw new Error("edit_graph requires at least one node or edge edit.");
       if (hasBackendRpc) {
         return withFileMutationQueue(graphPath, async () => {

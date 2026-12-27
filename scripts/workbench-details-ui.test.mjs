@@ -1,3 +1,5 @@
+import { completed, homeFixture, runFixture, settledFixture, workerActivity } from "./fixtures/run-snapshot.ts";
+import { fixturePoll, routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import { expect } from "@playwright/test";
 import { fixtureSummaries, fixtureFileChanges, fixtureExecutionPage } from "./fixtures/current-api.mjs";
@@ -48,18 +50,19 @@ for (const [language, reducedMotion] of [["en", "no-preference"], ["zh-CN", "red
       { id: longName, task: "Inspect the layout", isolatedWorkspace: true },
       { id: "verify", task: "Verify the interactions", isolatedWorkspace: false },
     ], edges: [{ from: longName, to: "verify", feedback: false }] };
-    const completed = { runId: "details-completed", config, planType: "graph", phase: "completed", approved: true, paused: false,
+    const completed = { ...settledFixture("details-completed", 1, ["addManualNode"]), config, planType: "graph", phase: "completed", approved: true, paused: false,
       originalGoal: "Workbench details", graph, nodes: { [longName]: { status: "completed" }, verify: { status: "completed" } },
-      plan: null, executions: [], events: [], base: "", feedbackCounts: {} };
+      plan: null, executions: [], base: "", feedbackCounts: {} };
     const snapshots = {
       "details-completed": completed,
-      "details-approval": { ...completed, runId: "details-approval", phase: "awaiting_approval", approved: false,
+      "details-approval": { ...completed, ...runFixture("details-approval", 1, { allow: ["approve", "reject", "addManualNode"], approvalSequence: 1, turnOutcome: { status: "awaiting_approval", sequence: 1 } }), phase: "awaiting_approval", approved: false,
+        events: [{ type: "created", sequence: 1, timestamp: 1 }],
         graph: { ...graph, nodes: graph.nodes.map(node => ({ ...node, isolatedWorkspace: false })) },
         nodes: { [longName]: { status: "completed" }, verify: { status: "waiting" } } },
-      "details-followup": { ...completed, runId: "details-followup", phase: "followup" },
+      "details-followup": { ...completed, ...runFixture("details-followup", 1, { active: true, live: true }), phase: "followup" },
     };
-    const empty = { ...completed, runId: "", config: null, phase: "draft", approved: false,
-      originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {} };
+    const empty = homeFixture();
+
     const repositoryInfo = { path: repository, name: "Project", branch: "main", head: "", clean: true };
     const labels = language === "en" ? {
       create: "New node", cancel: "Cancel node creation", back: "Back to Planner conversation",
@@ -78,7 +81,7 @@ for (const [language, reducedMotion] of [["en", "no-preference"], ["zh-CN", "red
         localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Project", lastOpened: 1 }]));
         localStorage.setItem("pi_n_workbench_split_ratio", "0.15");
       }, { repository, language });
-      await context.route("**/api/*", async route => {
+      await routeFixtureApi(context, async route => {
         const command = new URL(route.request().url()).pathname.slice(5);
         const body = route.request().postDataJSON();
         let result;
@@ -87,7 +90,7 @@ for (const [language, reducedMotion] of [["en", "no-preference"], ["zh-CN", "red
           case "get_file_changes": result = fixtureFileChanges(body); break;
           case "get_execution_output": result = fixtureExecutionPage(body, Object.values(snapshots)); break;
           case "load_run": case "history": case "snapshot": result = snapshots[body.runId] || empty; break;
-          case "snapshot_if_changed": result = { version: "1", snapshot: null }; break;
+          case "snapshot_if_changed": result = fixturePoll(body, snapshots[body.runId], "1"); break;
           case "repository_status": result = { repository, valid: true, error: null }; break;
           case "detect_repository": result = repositoryInfo; break;
           case "list_plannings": result = []; break;
@@ -223,8 +226,8 @@ test("follow-up send and completion keep the bottom session-details bar free of 
   const repository = "/mock/workbench-footer-jitter";
   const config = { repository, model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: true };
   const repoInfo = { path: repository, name: "Footer", branch: "main", head: "abc", clean: true };
-  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
-    plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
+  const empty = homeFixture();
+
   const assistant = text => JSON.stringify({ type: "message_end", message: { role: "assistant", timestamp: Date.now(), content: [{ type: "text", text }] } }) + "\n";
   const longReply = Array.from({ length: 28 }, (_, i) => `Paragraph ${i + 1}: Enough content to keep the conversation pinned to the bottom.`).join("\n\n");
   const exec1 = { id: "exec-1", node: "task", status: "completed", revision: 1, attempt: 1,
@@ -232,7 +235,7 @@ test("follow-up send and completion keep the bottom session-details bar free of 
     output: assistant(longReply), outputBytes: Buffer.byteLength(assistant(longReply)) };
   let version = 1;
   let current = {
-    ...empty, runId: "serial-followup-jitter", config, planType: "serial", phase: "completed", approved: true,
+    ...empty, ...runFixture("serial-followup-jitter", 3, { turnOutcome: completed(3) }), config, planType: "serial", phase: "completed", approved: true,
     originalGoal: "First message", graph: { nodes: [{ id: "task", task: "First message" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, instruction: "", error: null, pendingMessages: [] } },
     executions: [exec1],
@@ -266,7 +269,7 @@ test("follow-up send and completion keep the bottom session-details bar free of 
     const push = (type, data) => pageRef?.evaluate(([t, d]) => {
       for (const es of window.__TEST_ES) es.emit(t, d);
     }, [type, data]).catch(() => {});
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       let result = {};
@@ -286,10 +289,10 @@ test("follow-up send and completion keep the bottom session-details bar free of 
         case "control": {
           if (body.action === "intervene") {
             const turnNum = current.executions.length + 1;
-            const seq = current.events.length + 1;
+            const seq = current.eventCursor + 1;
             version += 1;
             current = {
-              ...current, phase: "followup",
+              ...current, ...runFixture(current.runId, seq, { active: true, live: true }), phase: "followup",
               nodes: { task: { status: "dirty", revision: turnNum, instruction: body.instruction, error: null, pendingMessages: [{ sequence: seq, instruction: body.instruction }] } },
               events: [...current.events, { type: "invalidated", sequence: seq, nodes: ["task"], target: "task", instruction: body.instruction, images: body.images, human: true, request_id: body.requestId, timestamp: Date.now() }],
             };
@@ -302,7 +305,7 @@ test("follow-up send and completion keep the bottom session-details bar free of 
                 startedAt: Date.now() - (turnNum === 2 ? 156_000 : 3_000), completedAt: Date.now(), sessionId: "s1", worktree: repository,
                 before: `h${turnNum - 1}`, after: `h${turnNum}`, output: out, outputBytes: Buffer.byteLength(out) };
               current = {
-                ...current, phase: "completed",
+                ...current, ...runFixture(current.runId, seq + 2, { turnOutcome: completed(seq + 2, { sequence: seq + 2, source: { kind: "execution", executionId: execId } }) }), phase: "completed",
                 nodes: { task: { status: "completed", revision: turnNum, instruction: "", error: null, pendingMessages: [] } },
                 executions: [...current.executions, execNext],
                 events: [
@@ -562,7 +565,7 @@ test("working indicator and footer controls follow the message stream bottom ins
       output, outputBytes: Buffer.byteLength(output),
     };
     return {
-      runId, config, planType: "serial", phase: running ? "executing" : "completed", approved: true, paused: false,
+      ...runFixture(runId, 1, running ? workerActivity : {}), config, planType: "serial", phase: running ? "running" : "completed", approved: true, paused: false,
       originalGoal: `Goal ${runId}`, graph: { nodes: [{ id: "task", task: `Goal ${runId}` }], edges: [] },
       nodes: { task: { status: running ? "running" : "completed", revision: 1, instruction: "", error: null, pendingMessages: [] } },
       plan: null, executions: [exec],
@@ -577,10 +580,7 @@ test("working indicator and footer controls follow the message stream bottom ins
     "short-dock-run": shortRun, "summary-only-run": summaryOnlyRun, "long-dock-run": longRun,
     "card-then-text": makeSnapshot("card-then-text", summaryOnlyOutput + assistant("After the card."), true),
   };
-  const empty = {
-    runId: "", config: null, planType: "serial", phase: "draft", approved: false, paused: false,
-    originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, plan: null, executions: [], events: [], base: "", feedbackCounts: {},
-  };
+  const empty = homeFixture();
 
   let context;
   try {
@@ -589,7 +589,7 @@ test("working indicator and footer controls follow the message stream bottom ins
       localStorage.setItem("pi_n_language_v1", "zh-CN");
       localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "FixedFooter", lastOpened: 1 }]));
     }, { repository });
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       let result;
@@ -612,7 +612,7 @@ test("working indicator and footer controls follow the message stream bottom ins
         }
         case "get_execution_output": result = fixtureExecutionPage(body, Object.values(snapshots)); break;
         case "load_run": case "history": case "snapshot": result = snapshots[body.runId] || empty; break;
-        case "snapshot_if_changed": result = { version: "1", snapshot: null }; break;
+        case "snapshot_if_changed": result = fixturePoll(body, snapshots[body.runId], "1"); break;
         case "sync_workspace_branch":
           branchOperations.push(body.operation);
           assert.equal(body.repository, repository);

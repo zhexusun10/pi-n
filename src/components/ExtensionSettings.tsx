@@ -2,27 +2,18 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from '
 import { Puzzle, Plus, Trash2, LockKeyhole, Zap } from 'lucide-react';
 import { SettingsRefreshButton } from './ui/SettingsRefreshButton';
 import { t, localizeError } from '../i18n';
-import { FAST_ID, piExtensions, type PiExtension, type ExtensionOptions } from '../services/piExtensions';
+import { bundledDescriptions, FAST_ID, WEB_SEARCH_ID, piExtensions, type PiExtension, type ExtensionOptions } from '../services/piExtensions';
 import { SearchSettingsDialog, preferredProviderLabel } from './WebSearchSettings';
 import { ExtensionConfigDialog } from './ExtensionConfigDialog';
 import './ExtensionSettings.css';
-
-const WEB_SEARCH_ID = 'npm:pi-better-web-search';
 
 export function ExtensionItem({ extension, disabled, onToggle, statusNote, error, onRetry, onConfigure }: {
   extension: PiExtension; disabled: boolean; onToggle: (extension: PiExtension, enabled: boolean) => void; statusNote?: string;
   error?: string; onRetry?: () => void; onConfigure?: () => void;
 }) {
-  const bundledDescriptions: Record<string, string> = {
-    'npm:pi-trim': t('精简冗余系统提示词，节省 Token 消耗，让模型更专注于你的任务。'),
-    'npm:pi-continuity': t('自动从流式中断、网络波动或额度限制中无缝恢复，让长任务稳定跑完。'),
-    'npm:pi-goal-rail': t('用 /goal 执行任务并自动复查完成情况确保完成。'),
-    'npm:pi-simple-timeout': t('提供Bash工具后台运行能力以及默认超时'),
-    'npm:pi-better-web-search': t('搜索网页并抓取链接内容。'),
-    [FAST_ID]: t('开启fast模式，仅适用于OpenAI模型。'),
-  };
+  const summary = bundledDescriptions.get(extension.id);
   const description = extension.bundled
-    ? `${extension.source}${bundledDescriptions[extension.id] ? ` · ${bundledDescriptions[extension.id]}` : ''}`
+    ? `${extension.source}${summary ? ` · ${t(summary)}` : ''}`
     : `${extension.source} · ${extension.path}`;
   return <li className="extension-settings-row">
     <div>

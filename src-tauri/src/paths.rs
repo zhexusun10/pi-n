@@ -921,6 +921,8 @@ mod tests {
             ("/cygdrive/d/Program Files/Git/cmd/git.exe", "D:/Program Files/Git/cmd/git.exe"),
             ("//server/share/data", "//server/share/data"),
             ("/tmp/pin", "/tmp/pin"),
+            ("/mnt/c/Pi^n", "/mnt/c/Pi^n"),
+            (r"/c/mixed\name", r"/c/mixed\name"),
             (r"\\?\C:\Pi^n", r"\\?\C:\Pi^n"),
         ] {
             assert_eq!(normalize_windows_path(PathBuf::from(raw)), Path::new(expected));

@@ -225,6 +225,7 @@ mod turn_lifecycle {
         config.engine = crate::fixture::ENGINE.into();
         config.auto_approve = false;
         config.post_task_review = false;
+        config.isolated_workspaces_enabled = true;
         let graph = Graph {
             nodes: vec![Node {
                 id: "task".into(),
@@ -345,7 +346,11 @@ mod turn_lifecycle {
         let seen = first.approval_sequence().unwrap();
         let mut runtime = service.runtime.lock().unwrap();
         runtime.approve().unwrap();
-        let planning = PlanningSummary { planning_id: Uuid::new_v4().to_string(), ..Default::default() };
+        let planning = PlanningSummary {
+            planning_id: Uuid::new_v4().to_string(),
+            review: Some(crate::model::ReviewDelivery { execution_id: "delivery".into() }),
+            ..Default::default()
+        };
         runtime.emit(EventKind::PlannerReviewStarted { planning: planning.clone() }).unwrap();
         runtime.emit(EventKind::PlannerReviewFinished { planning, approval_required: true }).unwrap();
         let current = runtime.state.approval_sequence().unwrap();
@@ -379,7 +384,7 @@ mod turn_lifecycle {
         let last = runtime.state.events.last().unwrap().sequence;
         drop(runtime);
         for action in ["reject", "approve"] {
-            for stale in [first.approval_sequence().unwrap(), last + 1] {
+            for stale in [first.approval_sequence().unwrap(), last, last + 1] {
                 let error =
                     decide(action, stale).expect_err("a different draft must not be decided");
                 assert_eq!(error.code, ErrorCode::Conflict);
@@ -537,7 +542,7 @@ mod turn_lifecycle {
         let task = runtime.jobs().unwrap().remove(0);
         runtime.request_execution_stop(Some("task")).unwrap();
         runtime
-            .finish(&task.execution, Err("paused".into()))
+            .finish(&task.execution, Err(ExecutionFailure::new(FailureKind::UserPaused, "paused")))
             .unwrap();
         let peer = runtime.jobs().unwrap().remove(0);
         assert_eq!(peer.execution.node, "peer");
@@ -581,7 +586,7 @@ mod turn_lifecycle {
         runtime.pause(true).unwrap();
         runtime.request_execution_stop(None).unwrap();
         runtime
-            .finish(&task.execution, Err("paused".into()))
+            .finish(&task.execution, Err(ExecutionFailure::new(FailureKind::UserPaused, "paused")))
             .unwrap();
         assert!(runtime.state.can_resume_node("task"));
         let seen = runtime.state.events.last().unwrap().sequence;
@@ -736,15 +741,15 @@ mod turn_lifecycle {
             fs::remove_file(repo.join("other-only.txt")).unwrap();
         }
         let second = retry(publish(publication).unwrap_err());
-        // Upgrade path: even without SourceBranchBound, the original
-        // source view (not today's checkout or the private result) owns HEAD.
+        // A Git Run must have an explicit binding, even if its view still exists.
         let binding = {
             let mut rt = service.runtime.lock().unwrap();
-            rt.state.source_branch = None;
-            rt.source_binding().unwrap()
+            let branch = rt.state.source_branch.take();
+            let binding = rt.source_binding().unwrap();
+            rt.state.source_branch = branch;
+            binding
         };
-        let archived = binding.resolve(&repo).unwrap();
-        assert_eq!(archived.as_deref(), Some(old_ref.as_str()));
+        assert!(binding.resolve(&repo).unwrap_err().contains("Unsupported source binding"));
         assert!(crate::workspace::collect_run_source(&repo, &[], true, Some(&binding)).is_err());
         let third = retry(publish(second).unwrap_err());
         git(&["checkout", "-q", old_ref.strip_prefix("refs/heads/").unwrap()]);
@@ -1187,6 +1192,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     fn user_pause_takes_precedence_over_the_revision_drain_pause() {
         let (_temp, service, run) = approved();
         let mut turn = Lifecycle::acquire(&service, true).unwrap();
+        turn.publish_identity(&service.runtime.lock().unwrap().root, &Uuid::new_v4().to_string());
         turn.pause_for_revision(&mut service.runtime.lock().unwrap())
             .unwrap();
         let paused = command(&service, &run, "pause");
@@ -1203,6 +1209,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     fn run_stop_cannot_be_downgraded_by_a_conversation_stop() {
         let (_temp, service, run) = approved();
         let turn = Lifecycle::acquire(&service, true).unwrap();
+        turn.publish_identity(&service.runtime.lock().unwrap().root, &Uuid::new_v4().to_string());
         command(&service, &run, "stop");
         command(&service, &run, "stop_planner");
         assert!(turn.check_cancelled().is_err());
@@ -1221,15 +1228,23 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     #[test]
     fn unwinding_releases_the_owner_and_a_late_stop_does_not_poison_retry() {
         let (_temp, service, run) = approved();
+        let id = Uuid::new_v4().to_string();
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _turn = Lifecycle::acquire(&service, true).unwrap();
+            let turn = Lifecycle::acquire(&service, true).unwrap();
+            turn.publish_identity(&service.runtime.lock().unwrap().root, &id);
             command(&service, &run, "stop_planner");
+            assert!(turn.check_cancelled().is_err());
             panic!("simulate an interrupted Planner callback");
         }));
         assert!(unwind.is_err());
         assert!(!service.planning.load(Ordering::SeqCst));
-        command(&service, &run, "stop_planner");
+        let late = || dispatch(&service, "control", serde_json::json!({
+            "action":"stop_planner", "runId":run, "planningId":id,
+        }));
+        assert_eq!(late().unwrap_err().code, ErrorCode::Conflict);
         let retry = Lifecycle::acquire(&service, true).unwrap();
+        retry.publish_identity(&service.runtime.lock().unwrap().root, &Uuid::new_v4().to_string());
+        assert_eq!(late().unwrap_err().code, ErrorCode::Conflict);
         retry.check_cancelled().unwrap();
         crate::process_control::with_owner(&crate::process_control::planning_owner(&run), || {
             crate::process_control::check_current_owner_stop().unwrap();
@@ -1247,7 +1262,8 @@ fn attempt(
     let directory = root.join("planning").join(&id);
     fs::create_dir_all(&directory).unwrap();
     let mut request = serde_json::json!({
-        "formatVersion": 1,
+        "formatVersion": 1, "requiresPlanningStarted": !revision,
+        "backgroundReview": false, "continuationInitial": false,
         "goal": "Original goal", "config": config(root), "mode": "graph",
         "revisionRunId": if revision { Some(run_id) } else { None },
     });
@@ -1369,12 +1385,23 @@ fn restart_recovers_current_planning_and_leaves_legacy_files_untouched() {
     }
 }
 
+fn admit_attempt(primary: &Arc<Service>, root: &std::path::Path, summary: &PlanningSummary) {
+    let id = summary.run_id.as_deref().unwrap();
+    let child = service_for_run(primary, id, true).unwrap();
+    child.runtime.lock().unwrap().emit(EventKind::PlanningStarted {
+        goal: "Original goal".into(), config: config(root), planning: summary.clone(),
+        plan_type: Some("graph".into()),
+    }).unwrap();
+    invalidate_service_cache(root, Some(id));
+}
+
 #[test]
 fn restart_recovers_changed_failure_before_skipping_identical_retries() {
     let temp = tempfile::tempdir().unwrap();
     let primary = service(temp.path());
     let id = Uuid::new_v4().to_string();
     let (directory, mut failure) = attempt(temp.path(), &id, false, false);
+    admit_attempt(&primary, temp.path(), &failure);
     failure.status = Some("failed".into());
     failure.error = Some("original failure".into());
     write_planning_summary(&directory, &failure).unwrap();
@@ -1612,7 +1639,8 @@ fn deleted_and_cleared_planning_runs_are_not_reimported() {
         let temp = tempfile::tempdir().unwrap();
         let primary = service(temp.path());
         let id = Uuid::new_v4().to_string();
-        attempt(temp.path(), &id, false, false);
+        let (_, running) = attempt(temp.path(), &id, false, false);
+        admit_attempt(&primary, temp.path(), &running);
         recover_plannings(&primary).unwrap();
         assert!(primary
             .runtime
@@ -1764,7 +1792,8 @@ fn restart_preserves_the_review_failure_context_in_the_durable_summary() {
     let temp = tempfile::tempdir().unwrap();
     let primary = service(temp.path());
     let id = Uuid::new_v4().to_string();
-    let (directory, _) = attempt(temp.path(), &id, false, true);
+    let (directory, running) = attempt(temp.path(), &id, false, true);
+    admit_attempt(&primary, temp.path(), &running);
     let request_path = directory.join("request.json");
     let mut request: serde_json::Value =
         serde_json::from_slice(&fs::read(&request_path).unwrap()).unwrap();
@@ -1772,8 +1801,7 @@ fn restart_preserves_the_review_failure_context_in_the_durable_summary() {
     fs::write(&request_path, request.to_string()).unwrap();
 
     recover_plannings(&primary).unwrap();
-    let summary: PlanningSummary =
-        serde_json::from_slice(&fs::read(directory.join("summary.json")).unwrap()).unwrap();
+    let summary = read_planning_summary(&fs::read(directory.join("summary.json")).unwrap()).unwrap();
     assert_eq!(summary.status.as_deref(), Some("failed"));
     let error = summary.error.as_deref().unwrap();
     assert!(error.contains("post-task Planner review"), "{error}");

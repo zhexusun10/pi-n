@@ -273,7 +273,10 @@ fn historical_queries_navigation_prefetch_and_transcripts_leave_no_live_service(
     let service = primary(temp.path());
     stored_execution_run(&service, "history", "work");
     let read = |command| {
-        let body = json!({"runId":"history", "executionId":"work", "detail":"metadata"});
+        let mut body = json!({"runId":"history","detail":"metadata"});
+        if command != "snapshot" {
+            body["executionId"] = json!("work");
+        }
         let scoped = api_service(&service, command, &body)?;
         dispatch(&scoped, command, body)
     };
@@ -308,7 +311,7 @@ fn cold_dag_followup_recovers_between_workers_without_replaying_finished_turns()
             edges: vec![],
         };
         let config = serde_json::from_value(json!({
-            "repository": project.path(), "model": "mock/model", "isolateParallelNodes": false
+            "repository": project.path(), "model": "mock/model"
         })).unwrap();
         rt.create(graph, config).unwrap();
         rt.set_route("graph").unwrap();
@@ -591,7 +594,7 @@ fn repository_status_does_not_wait_for_a_busy_primary_runtime() {
         .expect("read-only binding status must not wait for the Run lock")
         .unwrap();
     assert_eq!(status["valid"], true);
-    assert_eq!(status["sizeLimitExceeded"], false);
+    assert!(status.get("sizeLimitExceeded").is_none());
 }
 
 #[test]
@@ -898,7 +901,7 @@ fn sse_event_stream_coalesces_outputs_and_suppresses_mid_stream_snapshot_storms(
             execution: Execution {
                 id: "exec-1".into(),
                 node: "node-1".into(),
-                revision: 0,
+                revision: 1,
                 attempt: 1,
                 session_id: "sess-1".into(),
                 worktree: temp.path().to_string_lossy().into_owned(),
@@ -1040,7 +1043,7 @@ fn a_usage_bearing_output_chunk_refreshes_snapshot_watchers() {
             execution: Execution {
                 id: "exec-usage".into(),
                 node: "node-1".into(),
-                revision: 0,
+                revision: 1,
                 attempt: 1,
                 session_id: "sess-usage".into(),
                 worktree: temp.path().to_string_lossy().into_owned(),

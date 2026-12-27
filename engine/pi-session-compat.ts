@@ -32,7 +32,9 @@ export function piNestedTools(session: AgentSession) {
       return agent.toolExecution === 'sequential' || ctx.tools.find(tool => tool.name === name)?.executionMode === 'sequential';
     },
     async execute(ctx: ExtensionToolContext, toolCall: AgentToolCall, parentToolCallId: string,
-      options: Pick<Parameters<typeof runToolCall>[1], 'signal' | 'afterToolCall' | 'onUpdate'>): Promise<AgentToolCallOutcome> {
+      { onPrepared, ...options }: Pick<Parameters<typeof runToolCall>[1], 'signal' | 'afterToolCall' | 'onUpdate'> & {
+        onPrepared?: (call: Parameters<NonNullable<typeof agent.beforeToolCall>>[0]) => void;
+      }): Promise<AgentToolCallOutcome> {
       const { messages, tools } = agent.state;
       const assistantMessage = messages.findLast(message => message.role === 'assistant');
       if (!assistantMessage) return {
@@ -41,10 +43,14 @@ export function piNestedTools(session: AgentSession) {
       };
       return runToolCall(toolCall, {
         ...options, assistantMessage, context: { messages, tools }, tools: ctx.tools,
-        beforeToolCall: ({ args }) => runner.emitToolCall({
-          type: 'tool_call', toolName: toolCall.name, toolCallId: toolCall.id, parentToolCallId,
-          input: args as Record<string, unknown>,
-        }),
+        async beforeToolCall(call, signal) {
+          const verdict = await runner.emitToolCall({
+            type: 'tool_call', toolName: toolCall.name, toolCallId: toolCall.id, parentToolCallId,
+            input: call.args as Record<string, unknown>,
+          });
+          if (!verdict?.block && !signal?.aborted) onPrepared?.(call);
+          return verdict;
+        },
       });
     },
     bindContext(bind: (ctx: ExtensionToolContext, id: string, signal?: AbortSignal) => ExtensionToolContext['executeTool'] | undefined) {

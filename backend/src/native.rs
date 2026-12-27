@@ -234,6 +234,14 @@ pub(crate) fn prepared_runtime() -> Result<PathBuf, String> {
         return Err("Backend is shutting down".into());
     }
     if let Some(runtime) = &*cached {
+        // A live Graph may still hold this lease. Do not replace its files
+        // or hand an old SDK/extension set to a new task after an upgrade.
+        let inputs = crate::pi_extensions::runtime_inputs;
+        if inputs(&installation_root()).map_err(|e| e.to_string())?
+            != inputs(&runtime.directory).map_err(|e| e.to_string())?
+        {
+            return Err("Pi runtime changed; restart Piⁿ before launching another Graph".into());
+        }
         return Ok(runtime.directory.clone());
     }
     let installation = installation_root()
@@ -422,11 +430,7 @@ pub(crate) fn expand_home_path(path: PathBuf) -> PathBuf {
     let Some(home) = home_dir_for_expansion() else {
         return path;
     };
-    let text = path.to_string_lossy();
-    if text == "~" {
-        return home;
-    }
-    if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
+    if let Ok(rest) = path.strip_prefix("~") {
         return home.join(rest);
     }
     path
@@ -834,13 +838,15 @@ pub(crate) fn trusted_node() -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct HostPreflight {
     pub git_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub git_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub git_error: Option<String>,
     pub xcode_clt_missing: bool,
     pub platform: &'static str,
@@ -1470,8 +1476,6 @@ pub fn agent_dir() -> Result<PathBuf, String> {
     path.canonicalize().map_err(|e| e.to_string())
 }
 
-/// Do not silently discard old execution leases: an old backend may have left
-/// writers alive. This check never calls the retired executor or deletes state.
 pub fn check_retired_leases(data: &Path) -> Result<(), String> {
     let directory = data.join("containers");
     if !directory.exists() {
@@ -1696,6 +1700,8 @@ mod tests {
 
     #[test]
     fn environment_paths_expand_home_without_rewriting_absolute_paths() {
+        #[cfg(unix)]
+        assert_eq!(expand_home_path(r"~\literal".into()), Path::new(r"~\literal"));
         let expanded = expand_home_path(PathBuf::from("~/pi-n-agent"));
         assert!(expanded.is_absolute(), "{}", expanded.display());
         assert!(expanded.ends_with("pi-n-agent"));
@@ -2210,7 +2216,7 @@ export default async function () {
                 .arg(&session)
                 .env("PI_N_MODE", "planner")
                 .env("PI_N_EXECUTION_KIND", "source")
-                .env("PI_N_ISOLATE_PARALLEL_NODES", isolate)
+                .env("PI_N_ISOLATED_WORKSPACES_ENABLED", isolate)
                 .env("PI_N_TEST_RUNTIME", &engine)
                 .env("EXPECTED_CWD", &source)
                 .env("PI_N_ORIGINAL_ROOT", &source)

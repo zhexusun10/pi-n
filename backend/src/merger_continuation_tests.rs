@@ -47,7 +47,7 @@ fn setup_with_command(
     let previous = Execution {
         id: Uuid::new_v4().to_string(),
         node: node.into(),
-        revision: 0,
+        revision: 1,
         attempt: 1,
         session_id: Uuid::new_v4().to_string(),
         worktree: source.to_string_lossy().into(),
@@ -178,6 +178,15 @@ fn merger_continuation_receipt_survives_retry_and_never_becomes_a_steer() {
     check(&submit().unwrap());
     wait_for_worker(&service);
     check(&submit().unwrap());
+    // Even a matching receipt cannot supply the missing node for a retry.
+    let incomplete = serde_json::json!({
+        "action":"continue_merger", "runId":run, "executionId":previous.id,
+        "instruction":"repair", "requestId":id,
+    });
+    assert_eq!(
+        dispatch(&service, "control", incomplete).unwrap_err().code,
+        ErrorCode::InvalidRequest,
+    );
     assert!(send("continue_merger", &previous.node, &previous.id, "different").is_err());
     assert!(send("continue_merger", &previous.node, current, "repair").is_err());
     assert!(send("steer", &previous.node, current, "repair").is_err());
@@ -279,7 +288,6 @@ fn merger_continuation_stale_or_duplicate_completion_does_not_revive_nodes() {
             request_id: None,
             images: None,
             workspace: None,
-            shared_workspace: false,
             source_direct: true,
         })
         .unwrap();
@@ -377,7 +385,7 @@ fn node_merger_cannot_repair_a_recreated_target_blocked_before_dispatch() {
                 error: ExecutionFailure::upstream_blocked(),
             })
             .unwrap();
-        assert_eq!(runtime.state.nodes["task"].revision, previous.revision.max(1));
+        assert_eq!(runtime.state.nodes["task"].revision, previous.revision);
     }
     let result = continue_with(&service, &run, &previous, "repair old conflict".into());
     wait_for_worker(&service);
@@ -623,9 +631,9 @@ if (input.trim() === "Resolve merge conflicts") {
     runtime.state.run_id = run.clone();
     let graph = Graph {
         nodes: vec![
-            Node { isolated_workspace: None, id: "left".into(), task: "LEFT".into() },
-            Node { isolated_workspace: None, id: "right".into(), task: "RIGHT".into() },
-            Node { isolated_workspace: None, id: "join".into(), task: "JOIN_TASK".into() },
+            Node { isolated_workspace: Some(true), id: "left".into(), task: "LEFT".into() },
+            Node { isolated_workspace: Some(true), id: "right".into(), task: "RIGHT".into() },
+            Node { isolated_workspace: Some(true), id: "join".into(), task: "JOIN_TASK".into() },
         ],
         edges: vec![
             Edge { from: "left".into(), to: "join".into(), feedback: false },
@@ -636,7 +644,7 @@ if (input.trim() === "Resolve merge conflicts") {
         "repository": source,
         "model": "fixture/test",
         "maxParallel": 4,
-        "isolateParallelNodes": true,
+        "isolatedWorkspacesEnabled": true,
         "postTaskReview": false,
         "piCommand": "node",
         "piArgs": [script],
@@ -658,11 +666,6 @@ if (input.trim() === "Resolve merge conflicts") {
         })
         .unwrap();
     runtime
-        .emit(EventKind::PrivateBatchSelected {
-            nodes: vec!["left".into(), "right".into(), "join".into()],
-        })
-        .unwrap();
-    runtime
         .emit(EventKind::ExecutionBatchStarted {
             nodes: vec!["left".into(), "right".into()],
             isolated: true,
@@ -676,7 +679,7 @@ if (input.trim() === "Resolve merge conflicts") {
         let exec = Execution {
             id: Uuid::new_v4().to_string(),
             node: node_name.into(),
-            revision: 0,
+            revision: 1,
             attempt: 1,
             session_id: Uuid::new_v4().to_string(),
             worktree: dir.to_string_lossy().into(),
@@ -870,7 +873,14 @@ fn stop_targets_running_merger_without_stopping_unrelated_nodes() {
         stop_started.elapsed()
     );
     let mut runtime = service.runtime.lock().unwrap();
-    assert_eq!(runtime.state.mergers.last().unwrap().status, "failed");
+    let stopped = runtime.state.mergers.last().unwrap();
+    assert_eq!(stopped.status, "failed");
+    let log = runtime.store.execution_log_page(&run, &merger_id, 0, 65536).unwrap();
+    let exit = log.content.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|frame| frame["type"] == "pi_n_process_exited").expect(&log.content);
+    assert_eq!(exit["exitObserved"], true);
+    assert_eq!(exit["stopSignalSent"], true);
+    assert_eq!(exit["success"], false);
     let replay = runtime.store.load(&run).unwrap();
     assert_eq!(replay.execution_stop_requests, [merger_id.clone()]);
     assert!(replay.events.iter().any(|event| matches!(&event.kind,
@@ -914,7 +924,7 @@ fn stop_node_named_like_merger_never_stops_parallel_target_and_reserved_merger_s
             runtime.state.nodes.insert(name.into(), NodeState::default());
         }
         let make = |name: &str| Execution {
-            id: Uuid::new_v4().to_string(), node: name.into(), revision: 0, attempt: 1,
+            id: Uuid::new_v4().to_string(), node: name.into(), revision: 1, attempt: 1,
             session_id: Uuid::new_v4().to_string(), worktree: previous.worktree.clone(),
             before: String::new(), workspace_lineage: vec![], after: None, input: None, result: None,
             status: "running".into(), output: String::new(), output_bytes: 0, pid: None,
@@ -930,7 +940,11 @@ fn stop_node_named_like_merger_never_stops_parallel_target_and_reserved_merger_s
         }
         (merge_like.id, build.id, spaces.id)
     };
-    // Even without an execution ID, a literal target must not become a Run Stop.
+    // Missing execution ID must fail closed, even with a literal target.
+    let unbound = serde_json::from_value(serde_json::json!({"action":"stop","runId":run,"node":"  "})).unwrap();
+    assert!(dispatch_control(unbound, &service).is_err());
+    assert!(service.runtime.lock().unwrap().state.execution_stop_requests.is_empty());
+    // A fresh click captures the writer; spaces are not the Run sentinel.
     control(
         "stop".into(), Some("  ".into()), None, Some(run.clone()), None, None, &service,
     ).unwrap();
@@ -955,7 +969,7 @@ fn stop_node_named_like_merger_never_stops_parallel_target_and_reserved_merger_s
     // 2. MergerStarted is visible before the worker thread starts; stop_merger
     //    must cancel the reserved operation before any model turn runs.
     let pending_merger = Execution {
-        id: Uuid::new_v4().to_string(), node: "merge:build".into(), revision: 0, attempt: 2,
+        id: Uuid::new_v4().to_string(), node: "merge:build".into(), revision: 1, attempt: 2,
         session_id: previous.session_id.clone(), worktree: previous.worktree.clone(),
         before: String::new(), workspace_lineage: vec![], after: None, input: None, result: None,
         status: "running".into(), output: String::new(), output_bytes: 0, pid: None,
@@ -1002,21 +1016,6 @@ fn merger_stop_without_a_worker_terminal_is_host_interrupted_on_restart() {
     )));
 }
 
-// Exercise the same attempt/graph binding as the production review tool.
-fn with_review_report(script: &str) -> String {
-    let report = r#"
-function report(verdict, evidence) {
-  const path = process.env.PI_N_GRAPH_PATH;
-  const { planningId, executionId, items } = JSON.parse(fs.readFileSync(path + ".requirements"));
-  const observations = items.map(({ id }) => ({ id, verdict, evidence }));
-  fs.writeFileSync(path + ".verdicts", JSON.stringify({
-    planningId, executionId, graph: JSON.parse(fs.readFileSync(path)), observations,
-  }));
-}
-"#;
-    format!("{script}\n{report}")
-}
-
 #[test]
 fn full_pipeline_compile_graph_merge_feedback_publication_and_review() {
     crate::ensure_test_data_root();
@@ -1058,7 +1057,7 @@ fn full_pipeline_compile_graph_merge_feedback_publication_and_review() {
     let script = temp.path().join("sim-agent.mjs");
     fs::write(
         &script,
-        with_review_report(r#"
+        r#"
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 
@@ -1161,7 +1160,6 @@ if (mode === "planner") {
     st.reviewObservedBundle = bundle;
     st.reviewObservedShared = shared;
     saveState(st);
-    report("passed", `Read bundle.txt (${bundle.trim()}) and shared_config.txt (${shared.trim()})`);
     reply("Post-task review complete: all artifacts verified.");
   }
 } else if (process.env.PI_N_MODE === "merger") {
@@ -1216,7 +1214,7 @@ if (mode === "planner") {
 } else {
   throw new Error(`Unexpected invocation: mode=${mode} input=${input.slice(0, 120)}`);
 }
-"#),
+"#,
     )
     .unwrap();
 
@@ -1232,6 +1230,7 @@ if (mode === "planner") {
         "maxParallel": 2,
         "maxFeedback": 2,
         "autoApprove": false,
+        "isolatedWorkspacesEnabled": true,
         "feedbackEnabled": true,
         "postTaskReview": true,
         "piCommand": "node",
@@ -1357,8 +1356,8 @@ if (mode === "planner") {
     assert_eq!(sim_state["edgeCountAfterPrune"], 6); // 4 worker->integrator + 1 integrator->reviewer + 1 feedback
     assert_eq!(sim_state["mergerTurns"], 2, "Merger must run validation repair loop (2 turns)");
     assert_eq!(sim_state["reviewVerified"], true);
-    assert_eq!(service.runtime.lock().unwrap().state.planning.as_ref()
-        .and_then(|s| s.acceptance.as_ref()).map(|a| a.status), Some(AcceptanceStatus::Passed));
+    assert_eq!(snapshot_metadata(&service.runtime.lock().unwrap().state).unwrap()["turnOutcome"]["status"],
+        "completed");
     assert_eq!(sim_state["publishedDeleteRejected"], true);
     assert_eq!(sim_state["reviewObservedShared"], "from-A+from-B\n");
     assert_eq!(sim_state["reviewObservedBundle"], "v2:from-A+from-B:A,B,C,D\n");
@@ -1581,6 +1580,7 @@ if (mode === "planner") {
         "model": "fixture/sim",
         "maxParallel": 4,
         "autoApprove": true,
+        "isolatedWorkspacesEnabled": true,
         "feedbackEnabled": false,
         "postTaskReview": false,
         "piCommand": "node",
@@ -1821,10 +1821,10 @@ if (input.trim() === "Resolve merge conflicts") {
 
     let graph = Graph {
         nodes: vec![
-            Node { isolated_workspace: None, id: "left".into(), task: "left".into() },
-            Node { isolated_workspace: None, id: "right".into(), task: "right".into() },
-            Node { isolated_workspace: None, id: "extra".into(), task: "extra".into() },
-            Node { isolated_workspace: None, id: "join".into(), task: "run join".into() },
+            Node { isolated_workspace: Some(true), id: "left".into(), task: "left".into() },
+            Node { isolated_workspace: Some(true), id: "right".into(), task: "right".into() },
+            Node { isolated_workspace: Some(true), id: "extra".into(), task: "extra".into() },
+            Node { isolated_workspace: Some(true), id: "join".into(), task: "run join".into() },
         ],
         edges: vec![
             Edge { from: "left".into(), to: "join".into(), feedback: false },
@@ -1836,7 +1836,7 @@ if (input.trim() === "Resolve merge conflicts") {
         "repository": source,
         "model": "fixture/sim",
         "maxParallel": 4,
-        "isolateParallelNodes": true,
+        "isolatedWorkspacesEnabled": true,
         "postTaskReview": false,
         "piCommand": "node",
         "piArgs": [script],
@@ -1845,9 +1845,6 @@ if (input.trim() === "Resolve merge conflicts") {
     runtime.emit(EventKind::Created { goal: "3-way fan-in with node merger repair".into(), graph, config, planning_id: None, planning: None }).unwrap();
     runtime.set_route("graph").unwrap();
     runtime.emit(EventKind::Approved { base: base_snapshot.clone() }).unwrap();
-    runtime.emit(EventKind::PrivateBatchSelected {
-        nodes: vec!["left".into(), "right".into(), "extra".into(), "join".into()],
-    }).unwrap();
     runtime.emit(EventKind::ExecutionBatchStarted {
         nodes: vec!["left".into(), "right".into(), "extra".into()],
         isolated: true,
@@ -1855,7 +1852,7 @@ if (input.trim() === "Resolve merge conflicts") {
     }).unwrap();
     for (name, dir, head) in [("left", &left_dir, &left_head), ("right", &right_dir, &right_head), ("extra", &extra_dir, &extra_head)] {
         let exec = Execution {
-            id: Uuid::new_v4().to_string(), node: name.into(), revision: 0, attempt: 1,
+            id: Uuid::new_v4().to_string(), node: name.into(), revision: 1, attempt: 1,
             session_id: Uuid::new_v4().to_string(), worktree: dir.to_string_lossy().into(),
             before: base_snapshot.clone(), workspace_lineage: vec![name.into()],
             after: None, input: None, result: None, status: "running".into(),
@@ -1913,7 +1910,7 @@ if (input.trim() === "Resolve merge conflicts") {
     crate::workspace::prepare(&source, &slot_dir, &base_snapshot, &[]).unwrap();
     let cfg2: Config = serde_json::from_value(serde_json::json!({
         "repository": source, "model": "fixture/sim", "maxParallel": 4,
-        "isolateParallelNodes": true, "postTaskReview": false,
+        "isolatedWorkspacesEnabled": true, "postTaskReview": false,
     })).unwrap();
     let g2 = Graph {
         nodes: vec![
@@ -1931,7 +1928,7 @@ if (input.trim() === "Resolve merge conflicts") {
     rt.emit(EventKind::Approved { base: base_snapshot.clone() }).unwrap();
     for (name, dir, head) in [("left", &left_dir, &left_head), ("right", &right_dir, &right_head)] {
         let exec = Execution {
-            id: Uuid::new_v4().to_string(), node: name.into(), revision: 0, attempt: 1,
+            id: Uuid::new_v4().to_string(), node: name.into(), revision: 1, attempt: 1,
             session_id: Uuid::new_v4().to_string(), worktree: dir.to_string_lossy().into(),
             before: base_snapshot.clone(), workspace_lineage: vec![name.into()],
             after: None, input: None, result: None, status: "running".into(),
@@ -1951,7 +1948,7 @@ if (input.trim() === "Resolve merge conflicts") {
         format!("{{\"type\":\"session\",\"cwd\":{}}}\n", serde_json::to_string(&slot_dir).unwrap()),
     ).unwrap();
     let exec1 = Execution {
-        id: exec1_id.clone(), node: "join".into(), revision: 0, attempt: 1,
+        id: exec1_id.clone(), node: "join".into(), revision: 1, attempt: 1,
         session_id: exec1_session.clone(), worktree: slot_dir.to_string_lossy().into(),
         before: base_snapshot.clone(), workspace_lineage: vec!["join".into()],
         after: None, input: None, result: None, status: "running".into(),
@@ -1975,6 +1972,7 @@ if (input.trim() === "Resolve merge conflicts") {
     let msg_seqs: Vec<i64> = rt.state.nodes["join"].pending_messages.iter().map(|m| m.sequence).collect();
     rt.emit_outputs(vec![
         EventKind::NodeInputBound {
+            replay_of: None,
             session_bytes: None,
             literal_slash: false,
             execution_id: exec2_id.clone(),
@@ -2054,7 +2052,7 @@ fn plain_folder_multi_batch_publication_repair_shadow_reclaim_and_review_cycle()
     let script = temp.path().join("plain-sim.mjs");
     fs::write(
         &script,
-        with_review_report(r#"
+        r#"
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 
@@ -2122,14 +2120,12 @@ if (mode === "planner") {
       ],
     });
     if (!res.ok) throw new Error(JSON.stringify(res));
-    report("failed", "Only batch one was delivered. Added the missing second batch.");
     reply("review 1 added batch 2");
   } else {
     // Post-task review #2: verify batch 2 results and settle cleanly.
     st.reviewCount = 2;
     st.review2Config = fs.readFileSync("config.json", "utf8").replace(/\r\n/g, "\n").trim();
     save(st);
-    report("passed", `Read the published config.json (${st.review2Config})`);
     reply("review 2 complete");
   }
 } else if (input.trim() === "Resolve merge conflicts") {
@@ -2185,7 +2181,7 @@ if (mode === "planner") {
 } else {
   throw new Error(`unexpected input: ${input.slice(0, 120)}`);
 }
-"#),
+"#,
     )
     .unwrap();
 
@@ -2199,6 +2195,7 @@ if (mode === "planner") {
         "model": "fixture/sim",
         "maxParallel": 4,
         "autoApprove": true,
+        "isolatedWorkspacesEnabled": true,
         "feedbackEnabled": false,
         "postTaskReview": true,
         "piCommand": "node",
@@ -2319,12 +2316,12 @@ if (mode === "planner") {
     }
     let sim_state: serde_json::Value = serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
     assert_eq!(sim_state["reviewCount"], 2);
-    let verdicts: Vec<_> = service.runtime.lock().unwrap().state.events.iter().filter_map(|event| {
+    let reviews: Vec<_> = service.runtime.lock().unwrap().state.events.iter().filter_map(|event| {
         if let EventKind::PlannerReviewFinished { planning, .. } = &event.kind {
-            planning.acceptance.as_ref().map(|review| review.status)
+            planning.status.clone()
         } else { None }
     }).collect();
-    assert_eq!(verdicts, [AcceptanceStatus::ChangesRequested, AcceptanceStatus::Passed]);
+    assert_eq!(reviews, ["success", "success"]);
     assert_eq!(sim_state["review1Joiner"], "{\"v\":1,\"merged\":\"a1+a2\"}|edited-in-plain-folder");
     assert_eq!(sim_state["review2Config"], "{\"v\":2,\"merged\":\"b1+b2\"}");
 

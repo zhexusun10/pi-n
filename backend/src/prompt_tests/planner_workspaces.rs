@@ -12,8 +12,6 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
 "#).unwrap();
     let config = Config {
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         environment: None,
         repository: repo.to_string_lossy().into(),
         engine: "pi".into(),
@@ -26,7 +24,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         auto_approve: false,
         role_models: Default::default(),
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
     };
     let mut runtime = Runtime::open(&temp.path().join("runtime")).unwrap();
     create_private_run(
@@ -48,13 +46,9 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     runtime.set_route("graph").unwrap();
     runtime.approve().unwrap();
     let run_id = runtime.state.run_id.clone();
-    let mut jobs = runtime.jobs().unwrap();
+    let jobs = runtime.jobs().unwrap();
     // Pretend the driver owns already-started jobs in prepared directories.
-    for job in &mut jobs {
-        if job.materialize_source {
-            let exclusions = runtime.exclusions().unwrap();
-            runtime.attach_job_source(job, &exclusions).unwrap();
-        }
+    for job in &jobs {
         crate::workspace::prepare(
             &repo,
             std::path::Path::new(&job.execution.worktree),
@@ -86,7 +80,6 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     assert_eq!(snapshot.nodes["other"].status, "running");
     assert_eq!(snapshot.nodes["added"].status, "waiting");
     let planning = snapshot.planning.as_ref().unwrap();
-    assert_eq!(planning.workspace_execution_id, None);
     assert_eq!(
         PathBuf::from(planning.worktree.as_deref().unwrap())
             .canonicalize()
@@ -127,10 +120,8 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
 "#, started.display(), release.display(), if fail { "exit 1" } else { ":" })).unwrap();
             let config = Config {
                 feedback_enabled: false,
-                isolate_parallel_nodes: true,
-                strict_workspace_isolation: false,
                 post_task_review: false,
-                planner_write_tools: true,
+                isolated_workspaces_enabled: false,
                 environment: None,
                 repository: repository.to_string_lossy().into(),
                 engine: "pi".into(),
@@ -176,14 +167,9 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
             assert_eq!(result.unwrap().phase, "awaiting_approval");
             let mut runtime = service.runtime.lock().unwrap();
             runtime.approve().unwrap();
-            let mut job = runtime.jobs().unwrap().remove(0);
-            if job.materialize_source {
-                let exclusions = runtime.exclusions().unwrap();
-                runtime.attach_job_source(&mut job, &exclusions).unwrap();
-            }
+            let job = runtime.jobs().unwrap().remove(0);
             let node = std::path::Path::new(&job.execution.worktree);
             assert_eq!(node, repository.as_path(), "one-node batches reuse source");
-            assert!(!job.materialize_source);
             assert_eq!(
                 fs::read_to_string(node.join("tracked.txt")).unwrap(),
                 "planner edit"
@@ -231,10 +217,8 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
 "#, started.display(), release.display(), label, label)).unwrap();
         let config = Config {
             feedback_enabled: false,
-            isolate_parallel_nodes: true,
-            strict_workspace_isolation: false,
             post_task_review: false,
-            planner_write_tools: true,
+            isolated_workspaces_enabled: false,
             environment: None,
             repository: repository.to_string_lossy().into(),
             engine: "pi".into(),
@@ -300,10 +284,8 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
 "#, started.display(), release.display())).unwrap();
         let config = Config {
             feedback_enabled: false,
-            isolate_parallel_nodes: true,
-            strict_workspace_isolation: false,
             post_task_review: false,
-            planner_write_tools: true,
+            isolated_workspaces_enabled: false,
             environment: None,
             repository: repository.to_string_lossy().into(),
             engine: "pi".into(),
@@ -356,7 +338,7 @@ fn parallel_first_batch_materializes_the_plain_directory_once() {
     let config: Config = serde_json::from_value(serde_json::json!({
         "repository": source,
         "model": "test",
-        "maxParallel": 2,
+        "maxParallel": 2, "isolatedWorkspacesEnabled": true,
         "maxFeedback": 0
     }))
     .unwrap();
@@ -366,12 +348,12 @@ fn parallel_first_batch_materializes_the_plain_directory_once() {
             graph: Graph {
                 nodes: vec![
                     Node {
-                        isolated_workspace: None,
+                        isolated_workspace: Some(true),
                         id: "left".into(),
                         task: "left".into(),
                     },
                     Node {
-                        isolated_workspace: None,
+                        isolated_workspace: Some(true),
                         id: "right".into(),
                         task: "right".into(),
                     },
@@ -384,50 +366,16 @@ fn parallel_first_batch_materializes_the_plain_directory_once() {
         })
         .unwrap();
     runtime
-        .emit(EventKind::WorkspaceIsolationSelected { isolated: true })
-        .unwrap();
-    runtime
-        .emit(EventKind::PrivateBatchSelected {
-            nodes: vec!["left".into(), "right".into()],
-        })
-        .unwrap();
-    runtime
         .emit(EventKind::Approved {
             base: String::new(),
         })
         .unwrap();
-    let root = runtime.root.clone();
-    let service = Arc::new(Service {
-        runtime: Mutex::new(runtime),
-        driving: AtomicBool::new(false),
-        drive_signal: (Mutex::new(0), std::sync::Condvar::new()),
-        planning: AtomicBool::new(false),
-        extension: temp.path().join("unused.ts"),
-    });
-    let mut jobs = service.runtime.lock().unwrap().jobs().unwrap();
+    let jobs = runtime.jobs().unwrap();
     assert_eq!(jobs.len(), 2);
-    assert!(jobs.iter().all(|job| job.materialize_source));
-    let mut left = jobs.remove(0);
-    let mut right = jobs.remove(0);
-    // Both workers race on the first batch; the source lock must let exactly
-    // one of them collect the snapshot.
-    let barrier = Arc::new(std::sync::Barrier::new(2));
-    std::thread::scope(|scope| {
-        let left_worker = scope.spawn(|| {
-            barrier.wait();
-            materialize_job_source(&service, &root, &mut left)
-        });
-        let right_worker = scope.spawn(|| {
-            barrier.wait();
-            materialize_job_source(&service, &root, &mut right)
-        });
-        left_worker.join().unwrap().unwrap();
-        right_worker.join().unwrap().unwrap();
-    });
+    let (left, right) = (&jobs[0], &jobs[1]);
     assert!(!left.expected_source_head.is_empty());
     assert_eq!(left.expected_source_head, right.expected_source_head);
     assert_eq!(left.execution.before, right.execution.before);
-    let runtime = service.runtime.lock().unwrap();
     let snapshots = runtime
         .state
         .events

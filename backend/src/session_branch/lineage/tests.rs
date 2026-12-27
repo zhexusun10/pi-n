@@ -376,7 +376,7 @@ fn large_escaped_rows_share_one_active_path_but_seal_even_ignored_bytes() {
     fs::write(&path, &raw).unwrap();
     let prefix = conversation::parse_prefix(&raw, &path, id, id, None, &[]).unwrap();
     assert_eq!(prefix.lineage[0].entry_id, "a1");
-    let tree = EditTree::read(dir, id, dir, ReadFor::Selection("猫🚀", None)).unwrap();
+    let tree = EditTree::read(dir, id, dir, ReadFor::Selection("猫🚀", false)).unwrap();
     assert_eq!(tree.users.len(), 2);
     assert!(tree.users.values().all(|u| u.matched && u.planner.is_none()));
     assert!(EditTree::read(dir, id, dir, ReadFor::Fork).unwrap().users.is_empty());

@@ -6,17 +6,31 @@ import { useRunCompletionNotifications } from "../../src/hooks/useRunCompletionN
 import { useRunIndicators } from "../../src/hooks/useRunIndicators";
 import { RunSnapshotStore } from "../../src/services/runSnapshotStore";
 import { workspaceKey } from "../../src/services/workspaceConversations";
-import { defaultConfig, emptySnapshot, type Execution } from "../../src/types";
+import { emptySnapshot, type WireSnapshot } from "../../src/types";
+import { invalidateBackendBaseUrl } from "../../src/services/apiBase";
+import { validateRunSnapshot } from "../../src/services/snapshotDelta";
+import { executionFixture } from "./execution";
+import { completed, fixtureConfig, homeFixture, runFixture } from "./run-snapshot";
 
 const store = new RunSnapshotStore(emptySnapshot);
+function snapshot(fields: Partial<WireSnapshot> & ReturnType<typeof runFixture>) {
+  const value = validateRunSnapshot({ ...homeFixture(), ...fields });
+  if (!store.commit(value)) throw new Error(`Rejected ${value.runId} at ${value.eventCursor}`);
+}
+
 let sequence = 0;
-const commit = (id: string, running: boolean, repository = "") => store.commit({
-  ...emptySnapshot, runId: "run", phase: running ? "running" : "completed",
-  config: repository ? { ...defaultConfig, repository } : null,
-  events: [{ sequence: ++sequence, timestamp: sequence, type: running ? "started" : "finished", execution_id: id }],
-  executions: [{ id, node: "task", startedAt: sequence, completedAt: running ? undefined : sequence,
-    status: running ? "running" : "completed", output: "" } as Execution],
-});
+function commit(id: string, running: boolean, repository = "") {
+  ++sequence;
+  const turn = running ? runFixture("run", sequence, { live: true, active: true, activity: ["executionRunning"] })
+    : runFixture("run", sequence, { turnOutcome: completed(sequence, { sequence, source: { kind: "execution", executionId: id } }) });
+  snapshot({
+    ...turn, phase: running ? "running" : "completed",
+    config: repository ? fixtureConfig({ repository }) : null,
+    events: [{ sequence, timestamp: sequence, type: running ? "started" : "finished", execution_id: id }],
+    executions: [executionFixture({ id, startedAt: sequence, completedAt: running ? null : sequence,
+      status: running ? "running" : "completed" })],
+  });
+}
 commit("first", true);
 
 function Notifications() {
@@ -24,7 +38,7 @@ function Notifications() {
   const [enabled, setEnabled] = useState(true);
   useDesktopUnreadBadge(store, runIndicators, ["run", "other", "archived"], ["archived"]);
   const [workspace, setWorkspace] = useState("");
-  useRunCompletionNotifications({ store, getRunLabel: () => undefined, activeWorkspaceKey: workspaceKey(workspace),
+  useRunCompletionNotifications({ store, activeWorkspaceKey: workspaceKey(workspace),
     completionNotifications: enabled, onOpenNotificationRun: () => {} });
   Object.assign((window as any).notificationsAudit, { setEnabled, setWorkspace });
   return <output data-working data-workspace={workspace}>{String(runIndicators.run?.working)}</output>;
@@ -33,7 +47,10 @@ function Notifications() {
 const root = createRoot(document.getElementById("root")!);
 (window as any).notificationsAudit = { commit, remove: () => store.remove("run"), unmount: () => root.unmount(),
   select: (id: string) => store.updateView(store.latest(id)!),
-  snapshot: (snapshot: Partial<typeof emptySnapshot>) => store.commit({ ...emptySnapshot, runId: "run", ...snapshot }),
+  snapshot,
+  view: () => store.getView().runId,
+  disconnect: invalidateBackendBaseUrl,
+  suspend: () => store.suspend("run"),
   startLocal: () => store.indicators.beginLocalWork("local", "run"),
   finishLocal: () => { store.indicators.endLocalWork("local"); commit("second", false); },
   rejectLocal: () => store.indicators.endLocalWork("local"),

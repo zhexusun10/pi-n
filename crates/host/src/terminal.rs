@@ -577,27 +577,19 @@ fn resolve_user_home_dir() -> Result<PathBuf, String> {
 }
 
 pub fn validate_workspace_dir(raw: &str) -> Result<PathBuf, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         return resolve_user_home_dir();
     }
-    let path = crate::paths::normalize_windows_path(PathBuf::from(trimmed));
-    // cmd treats an extended drive path as a network share and silently
-    // starts in the Windows directory. Use the ordinary spelling only when
-    // it resolves to the same directory (verbatim names can be distinct).
-    #[cfg(windows)]
-    let path = {
-        crate::paths::ordinary_windows_path(&path)
-            .filter(|candidate| {
-                candidate.is_absolute()
-                    && candidate.canonicalize().is_ok_and(|actual| {
-                        path.canonicalize().is_ok_and(|expected| actual == expected)
-                    })
-            })
-            .unwrap_or(path)
-    };
-    if !path.exists() {
-        return resolve_user_home_dir();
+    let path = crate::paths::terminal_path(PathBuf::from(raw));
+    match path.try_exists() {
+        Ok(false) => return resolve_user_home_dir(),
+        Err(error) => {
+            return Err(format!(
+                "Cannot access workspace {}: {error}",
+                path.display()
+            ))
+        }
+        Ok(true) => {}
     }
     if !path.is_dir() {
         return Err(format!(

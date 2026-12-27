@@ -1,10 +1,10 @@
 use super::*;
 use std::time::Duration;
 
-fn runtime(root: &std::path::Path, repository: &std::path::Path, ids: &[&str]) -> Runtime {
+fn runtime(root: &std::path::Path, repository: &std::path::Path, ids: &[&str], private: bool) -> Runtime {
     let mut rt = Runtime::open(root).unwrap();
     let config = serde_json::json!({
-        "repository":repository, "model":"mock/model", "maxParallel":1, "postTaskReview":false
+        "isolatedWorkspacesEnabled":true, "repository":repository, "model":"mock/model", "maxParallel":1, "postTaskReview":false
     });
     #[cfg(feature = "fixture")]
     let config = {
@@ -19,7 +19,7 @@ fn runtime(root: &std::path::Path, repository: &std::path::Path, ids: &[&str]) -
             nodes: ids
                 .iter()
                 .map(|&id| Node {
-                    isolated_workspace: None,
+                    isolated_workspace: Some(private),
                     id: id.into(),
                     task: id.into(),
                 })
@@ -45,7 +45,7 @@ fn service(rt: Runtime) -> Arc<Service> {
 #[cfg(feature = "fixture")]
 fn private_run(root: &std::path::Path, probe: Option<Vec<String>>) -> Runtime {
     let project = crate::fixture::repository(root).unwrap();
-    let mut rt = runtime(root, &project, &["a", "b", "c", "d"]);
+    let mut rt = runtime(root, &project, &["a", "b", "c", "d"], true);
     let mut config = rt.state.config.clone().unwrap();
     config.max_parallel = 4;
     if let Some(command) = probe {
@@ -99,7 +99,7 @@ fn private_preflight_releases_run_lock_and_honors_pause_before_dispatch() {
     let rt = service.runtime.lock().unwrap();
     let state = rt.store.load(&rt.state.run_id).unwrap();
     assert!(state.paused);
-    assert!(state.private_batch.is_empty());
+    assert!(state.executions.is_empty());
     assert!(state.executions.is_empty());
     assert!(state.environment_baseline.is_none());
     assert!(!state.events.iter().any(|e| matches!(e.kind, EventKind::ExecutionBatchStarted { .. })));
@@ -166,7 +166,7 @@ fn private_preflight_cancelled_automatic_run_cleans_up_on_deletion() {
 fn private_preflight_rechecks_project_kind_after_probe() {
     let temp = tempfile::tempdir().unwrap();
     let project = crate::fixture::repository(temp.path()).unwrap();
-    let mut rt = runtime(temp.path(), &project, &["a", "b", "c", "d"]);
+    let mut rt = runtime(temp.path(), &project, &["a", "b", "c", "d"], true);
     let mut config = rt.state.config.clone().unwrap();
     config.engine = "pi".into(); // Never recreate .git during admission.
     config.max_parallel = 4;
@@ -208,15 +208,12 @@ fn private_preflight_rechecks_replaced_directory_at_same_git_path() {
 
 #[cfg(feature = "fixture")]
 #[test]
-fn private_preflight_planner_metrics_do_not_starve_retained_siblings() {
+fn private_preflight_planner_metrics_do_not_restart_a_stable_probe() {
     let temp = tempfile::tempdir().unwrap();
     let mut rt = private_run(temp.path(), None);
-    rt.emit(EventKind::PrivateBatchSelected {
-        nodes: rt.state.graph.nodes.iter().map(|n| n.id.clone()).collect(),
-    }).unwrap();
     let mut slot = crate::runtime::BatchPreflight::default();
     let mut jobs = Vec::new();
-    let mode = DispatchMode::CurrentPrivateBatch;
+    let mode = DispatchMode::Normal;
     let mut planning = PlanningSummary {
         planning_id: "turn".into(), status: Some("running".into()), ..Default::default()
     };
@@ -241,9 +238,6 @@ fn private_preflight_drops_stale_error_but_reports_current_failure_on_retained_b
         "process.exit(23)".into(),
     ];
     let mut rt = private_run(temp.path(), Some(probe));
-    rt.emit(EventKind::PrivateBatchSelected {
-        nodes: rt.state.graph.nodes.iter().map(|n| n.id.clone()).collect(),
-    }).unwrap();
     let mut slot = crate::runtime::BatchPreflight::default();
     let mut jobs = Vec::new();
     rt.collect_dispatch(DispatchMode::Normal, &[], &mut jobs, None, Some(&mut slot)).unwrap();
@@ -257,7 +251,7 @@ fn private_preflight_drops_stale_error_but_reports_current_failure_on_retained_b
     assert!(!slot.run_pending());
     assert!(jobs.is_empty() && rt.state.executions.is_empty());
     assert!(rt.state.environment_baseline.is_none());
-    assert_eq!(rt.state.private_batch.len(), 4);
+    assert!(rt.state.executions.is_empty());
 }
 
 #[cfg(feature = "fixture")]
@@ -265,9 +259,6 @@ fn private_preflight_drops_stale_error_but_reports_current_failure_on_retained_b
 fn private_preflight_rolls_back_baseline_when_retained_batch_commit_fails() {
     let temp = tempfile::tempdir().unwrap();
     let mut rt = private_run(temp.path(), None);
-    rt.emit(EventKind::PrivateBatchSelected {
-        nodes: rt.state.graph.nodes.iter().map(|n| n.id.clone()).collect(),
-    }).unwrap();
     let db = rusqlite::Connection::open(temp.path().join("events.sqlite")).unwrap();
     db.execute_batch("CREATE TRIGGER reject_batch BEFORE INSERT ON events
         WHEN NEW.kind='execution_batch_started' BEGIN SELECT RAISE(ABORT, 'batch rejected'); END;")
@@ -288,7 +279,7 @@ fn private_preflight_rolls_back_baseline_when_retained_batch_commit_fails() {
         assert!(state.environment_baseline.is_none());
         assert!(state.config.as_ref().unwrap().environment.is_none());
         assert!(state.executions.is_empty());
-        assert_eq!(state.private_batch.len(), 4);
+        assert!(state.executions.is_empty());
     }
 }
 
@@ -301,7 +292,7 @@ fn reject_logs(root: &std::path::Path) {
 #[test]
 fn deferred_sidecar_never_holds_the_projection_while_waiting_for_io() {
     let temp = tempfile::tempdir().unwrap();
-    let service = service(runtime(temp.path(), temp.path(), &["task"]));
+    let service = service(runtime(temp.path(), temp.path(), &["task"], false));
     let run = service.runtime.lock().unwrap().state.run_id.clone();
     let gate = crate::file_changes::sidecar_write_lock(temp.path(), &run).unwrap();
     let writer = gate.lock().unwrap();
@@ -331,7 +322,7 @@ fn deferred_sidecar_never_holds_the_projection_while_waiting_for_io() {
 #[test]
 fn runtime_pipeline_writer_notifies_before_flush_and_fails_all_barriers() {
     let temp = tempfile::tempdir().unwrap();
-    let service = service(runtime(temp.path(), temp.path(), &["task"]));
+    let service = service(runtime(temp.path(), temp.path(), &["task"], false));
     reject_logs(temp.path());
     let failure = WriterFailure::default();
     let (tx, rx) = output_channel();
@@ -372,7 +363,7 @@ fn runtime_pipeline_writer_notifies_before_flush_and_fails_all_barriers() {
 fn runtime_pipeline_write_fault_halts_independent_work_and_persists_infrastructure_failure() {
     let temp = tempfile::tempdir().unwrap();
     let project = crate::fixture::repository(temp.path()).unwrap();
-    let mut rt = runtime(temp.path(), &project, &["first", "second"]);
+    let mut rt = runtime(temp.path(), &project, &["first", "second"], false);
     rt.set_route("graph").unwrap();
     rt.approve().unwrap();
     reject_logs(temp.path());
@@ -397,7 +388,7 @@ fn runtime_pipeline_write_fault_halts_independent_work_and_persists_infrastructu
 #[test]
 fn runtime_pipeline_log_bounds_live_preview_and_commits_only_real_delivery_evidence() {
     let temp = tempfile::tempdir().unwrap();
-    let mut rt = runtime(temp.path(), temp.path(), &["task"]);
+    let mut rt = runtime(temp.path(), temp.path(), &["task"], false);
     let exec: Execution = serde_json::from_value(serde_json::json!({
         "id":"x", "node":"task", "sessionId":"x", "worktree":"", "startedAt":1,
         "revision":1, "attempt":1, "before":"", "status":"running", "output":""
@@ -414,7 +405,7 @@ fn runtime_pipeline_log_bounds_live_preview_and_commits_only_real_delivery_evide
             execution_id: "x".into(),
             node: "task".into(),
             instruction: "same".into(),
-            request_id: Some(id.into()),
+            request_id: id.into(),
             images: None,
         })
         .unwrap();

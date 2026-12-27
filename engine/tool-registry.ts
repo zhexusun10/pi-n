@@ -110,6 +110,7 @@ export function bindDiscoveryLoadout(pi: ExtensionAPI, ctx: ExtensionContext, di
   const noteRemoved = (before: string[], after: string[]) => {
     for (const name of before) if (!after.includes(name)) removed.add(name);
   };
+  let scriptOnly = false;
   let previewScript = false;
   let automaticSearch = false;
   let automaticDelegation = false;
@@ -220,6 +221,7 @@ export function bindDiscoveryLoadout(pi: ExtensionAPI, ctx: ExtensionContext, di
     }
     if (!names.includes('tool_search')) automaticSearch = false;
     const listing = discovery.mode === 'only' || pinMask ? 'only' : 'on';
+    scriptOnly = ours && listing === 'only' && names.includes('codemode');
     discovery.mcp?.render(options, route, listed ? listing : undefined);
     syncCommand();
   }
@@ -259,6 +261,7 @@ export function bindDiscoveryLoadout(pi: ExtensionAPI, ctx: ExtensionContext, di
   if (defaults !== initial) apply(defaults, true);
   return {
     preview, finishRequest,
+    get scriptOnly() { return !released && scriptOnly; },
     executing: () => withTool(pi.getActiveTools(), 'codemode', request?.active),
     setMcpTools: (names: string[]) => apply(names, true),
     dispose,

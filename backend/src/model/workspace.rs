@@ -3,6 +3,23 @@ use super::{EventKind, Execution, Snapshot};
 use crate::path_identity::same_path;
 use std::path::Path;
 
+/// The browser only sees recorded conflicts. Admission must additionally
+/// prove physical independence (including symlinks, mounts and deleted slots).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceCheck {
+    Recorded,
+    Physical,
+}
+
+impl WorkspaceCheck {
+    pub(crate) fn same(self, left: &Path, right: &Path) -> bool {
+        match self {
+            Self::Recorded => left == right,
+            Self::Physical => same_path(left, right),
+        }
+    }
+}
+
 impl Snapshot {
     pub(crate) fn workspace_owner(&self, target: &Execution) -> Option<&Execution> {
         // Superseding a node's conversation does not hand its physical slot
@@ -32,6 +49,10 @@ impl Snapshot {
     /// The UI, retry command and dispatcher all check the same pinned receipt.
     /// A source writer or unprepared slot can never be resumed beside it.
     pub(crate) fn retry_during_publication(&self, previous: &Execution) -> bool {
+        self.retry_beside_publication(previous, WorkspaceCheck::Physical)
+    }
+
+    pub(crate) fn retry_beside_publication(&self, previous: &Execution, check: WorkspaceCheck) -> bool {
         let (Some(publication), Some(handoff)) = (&self.publication, &self.batch_handoff) else {
             return false;
         };
@@ -39,11 +60,12 @@ impl Snapshot {
             && !self.stop_requested
             && !self.paused
             && (self.planner_workspaces() || self.isolated_workspaces == Some(true))
-            && !same_path(
+            && !check.same(
                 Path::new(&previous.worktree),
                 Path::new(&publication.repository),
             )
-            && self.prepared_retry_clear_of(
+            && self.retry_clear_of(
+                check,
                 previous,
                 &publication.heads,
                 &handoff.recovery_execution_ids,
@@ -55,6 +77,12 @@ impl Snapshot {
         previous: &Execution,
         heads: &[String],
         recovery_ids: &[String],
+    ) -> bool {
+        self.retry_clear_of(WorkspaceCheck::Physical, previous, heads, recovery_ids)
+    }
+
+    fn retry_clear_of(
+        &self, check: WorkspaceCheck, previous: &Execution, heads: &[String], recovery_ids: &[String],
     ) -> bool {
         let node = &self.nodes[&previous.node];
         if previous.status != "failed"
@@ -92,10 +120,13 @@ impl Snapshot {
         }
 
         let path = Path::new(&previous.worktree);
-        path.is_dir()
-            && !self.path_is_running(path)
-            && self
-                .workspace_owner(previous)
+        !previous.worktree.is_empty()
+            && (check == WorkspaceCheck::Recorded || (path.is_dir() && !self.path_is_running(path)))
+            && !self.executions.iter().chain(&self.mergers).any(|e| {
+                e.status == "running" && check.same(Path::new(&e.worktree), path)
+            })
+            && self.executions.iter().rev()
+                .find(|e| check.same(Path::new(&e.worktree), path))
                 .is_some_and(|owner| owner.id == previous.id)
             && !self.executions.iter().any(|execution| {
                 (recovery_ids.contains(&execution.id)
@@ -103,7 +134,7 @@ impl Snapshot {
                         .after
                         .as_ref()
                         .is_some_and(|head| heads.contains(head)))
-                    && same_path(Path::new(&execution.worktree), path)
+                    && check.same(Path::new(&execution.worktree), path)
             })
     }
 }

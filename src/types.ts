@@ -1,27 +1,16 @@
 import { t } from "./i18n/index.ts";
 export type Status = "waiting" | "running" | "paused" | "blocked" | "completed" | "failed" | "dirty";
-export interface GraphNode { id: string; task: string; isolatedWorkspace?: boolean }
-export interface GraphEdge { from: string; to: string; feedback: boolean }
-export interface Graph { nodes: GraphNode[]; edges: GraphEdge[] }
-export interface ManualNodeConfirmation { id: string; revision: number; head: string | null; executionId?: string }
-export interface ManualNodeRequest {
-  node: GraphNode;
-  from: string | null;
-  to: string | null;
-  feedback: boolean;
-  confirmedCompleted: ManualNodeConfirmation[];
-}
-export interface Plan { executionBatches: string[][]; rootNodes: string[]; terminals: string[]; warnings: string[] }
-export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-export type ModelRole = "planner" | "nodeAgent";
-export interface RoleModelConfig { model: string; thinkingLevel?: ThinkingLevel }
-export interface Config { repository: string; model: string; thinkingLevel: ThinkingLevel; roleModels?: Partial<Record<ModelRole, RoleModelConfig>>; maxParallel: number; maxFeedback: number; feedbackEnabled?: boolean; autoApprove: boolean; postTaskReview?: boolean; plannerWriteTools?: boolean }
-export interface ConversationModelConfig { model: string; thinkingLevel: ThinkingLevel; roleModels?: Partial<Record<ModelRole, RoleModelConfig>> }
+import type { Config, Graph, ReplyCheckpoint, RoleModelConfig } from "./services/apiContract.generated";
+export type {
+  Config, ConversationModelConfig, Graph, GraphEdge, GraphNode, ModelRole, Plan, ReplyCheckpoint, RoleModelConfig,
+} from "./services/apiContract.generated";
+export type ThinkingLevel = typeof import("../engine/contracts/run-vocabulary.generated").THINKING_LEVELS[number];
 export interface NodeState { status: Status; revision: number; head: string | null; instruction: string; error: string | null;
+  failureKind?: Execution["failureKind"];
   editExecutionId?: string;
   sourceDirectRecovery?: boolean;
   feedbackContinuation?: { target: string; sender: boolean; dispatched: boolean };
-  canResume?: boolean; modelConfig?: RoleModelConfig; modelOverride?: boolean; modelRetry?: boolean; pendingMessages?: Array<{ sequence: number; instruction: string; sourceDirect?: boolean; images?: ImageAttachment[] | null }> }
+  canResume?: boolean; modelConfig?: RoleModelConfig; modelOverride?: boolean; pendingMessages?: Array<{ sequence: number; instruction: string; sourceDirect?: boolean; images?: ImageAttachment[] | null }> }
 export interface FeedbackExhaustion { from: string; to: string; count: number; limit: number }
 export interface ExecutionMetrics {
   durationSeconds: number;
@@ -32,8 +21,8 @@ export interface ExecutionMetrics {
   commit?: { head: string; subject: string };
   usage: TokenUsage;
   /** Last measured context and its high-water mark. */
-  contextTokens?: number;
-  contextPeak?: number;
+  contextTokens: number;
+  contextPeak: number;
   /** Pi's projected context, including trailing messages and the actual model window. */
   contextUsage?: SessionContext;
   /** Actual model/thinking this Execution's Pi session selected. */
@@ -52,9 +41,9 @@ export interface RunMetrics {
   planningUsage: TokenUsage;
   executionUsage: TokenUsage;
   /** Context the session held on its newest turn, keyed by session ID. */
-  sessionContext?: Record<string, SessionContext>;
+  sessionContext: Record<string, SessionContext>;
   /** Cumulative usage per Pi session, keyed by session ID. */
-  sessionUsage?: Record<string, TokenUsage>;
+  sessionUsage: Record<string, TokenUsage>;
 }
 
 /** Context is a per-turn snapshot: `peak` is its high-water mark. */
@@ -65,34 +54,7 @@ export interface SessionContext {
   window?: number;
 }
 
-export type FileChangeStatus = "added" | "modified" | "deleted" | "renamed";
-
-export interface FileChangeItem {
-  path: string;
-  oldPath?: string;
-  status: FileChangeStatus;
-  additions: number;
-  deletions: number;
-  isRunning?: boolean;
-  nodes?: string[];
-  executionIds?: string[];
-  source?: "git" | "untracked" | "write" | "write-delta" | "edit" | "bash" | "bash-candidate" | "bash-verified" | "workspace-snapshot" | "operation";
-  contentVersion?: string;
-}
-
-export interface FileChangeSummary {
-  incomplete?: boolean;
-  files: FileChangeItem[];
-  totalFiles: number;
-  addedCount: number;
-  modifiedCount: number;
-  deletedCount: number;
-  renamedCount: number;
-  totalAdditions: number;
-  totalDeletions: number;
-  isRunning?: boolean;
-  activeFilePath?: string;
-}
+export type FileChangeStatus = FileChangeItem["status"];
 
 /** A changed file plus the conversation scope that owns it. The backend uses
  * the execution IDs first, then the owning nodes, before falling back to the
@@ -112,34 +74,6 @@ export interface LocalFileRequest {
   staged: boolean;
 }
 
-export interface LocalFileChanges {
-  repository: string;
-  branch: string | null;
-  /** Unique paths across both groups before paging; absent on older backends. */
-  totalFiles?: number;
-  staged: FileChangeSummary;
-  unstaged: FileChangeSummary;
-}
-
-export type DiffLineKind = "hunk" | "context" | "added" | "removed" | "note";
-
-export interface FileDiffLine {
-  kind: DiffLineKind;
-  text: string;
-}
-
-export interface FileDiffResult {
-  snapshotUnavailable?: boolean;
-  partial?: boolean;
-  runId: string;
-  path: string;
-  oldPath?: string | null;
-  binary: boolean;
-  truncated: boolean;
-  hiddenLines: number;
-  lines: FileDiffLine[];
-}
-
 export interface FileDiffRequest {
   runId: string;
   path: string;
@@ -149,17 +83,31 @@ export interface FileDiffRequest {
   nodes?: string[];
 }
 
-export type { Execution, Snapshot, RuntimeActivity, PlannerPrefix, PlanningSummary } from "./services/apiContract.generated";
-import type { Execution, Snapshot, PlannerPrefix, PlannerRequest, PlanningSummary } from "./services/apiContract.generated";
-export interface ReplyCheckpoint {
-  executionId?: string;
-  entryId?: string;
-  timestamp?: number;
-}
+export type {
+  Bootstrap, DiffLineKind, Execution, FileChangeItem, FileChangeSummary, FileDiffLine, FileDiffResult,
+  GitBranchStatus, HostPreflight, LocalFileChanges, ManualNodeConfirmation, ManualNodeRequest,
+  PlannerPrefix, PlanningSummary, RuntimeActivity, SkillItem, Snapshot as WireSnapshot, WorkspaceDirectory,
+} from "./services/apiContract.generated";
+import type {
+  Execution, FileChangeItem, PlannerPrefix, PlannerRequest, PlanningSummary, Snapshot as WireSnapshot, WorkspaceDirectory,
+} from "./services/apiContract.generated";
+
+// Only a decoded wire observation carries decisions. Local previews (including
+// an optimistic Run ID) and diagnostic traces cannot supply even a partial set.
+type DecisionFields = "eventCursor" | "activityFacts" | "capabilities" | "turnOutcome" |
+  "approvalSequence" | "canResume" | "canContinuePlanner";
+export type DisplayFields = Omit<WireSnapshot, DecisionFields>;
+export type HistoryTrace = Readonly<DisplayFields & { [P in DecisionFields]?: never }>;
+export type LocalSnapshot = DisplayFields & {
+  [P in DecisionFields]?: P extends "canResume" | "canContinuePlanner" ? false : never
+};
+export type Snapshot = WireSnapshot | LocalSnapshot;
+export type HomeSnapshot = WireSnapshot & { runId: ""; eventCursor: 0 };
 
 /** A durable edit removes whole attempts, individual inputs, and optionally
  * the suffix of a single attempt. Offsets refer to the original UTF-8 file. */
 export interface PlannerCut {
+  replacement: { planning_id: string; request_id: string };
   removed_planning_ids: string[];
   removed_input_sequences: number[];
   prefix?: PlannerPrefix;
@@ -169,7 +117,7 @@ export interface GraphEvent {
   writer_execution_id?: string;
   // The backend owns verification of the edit's session boundary.
   session_cut?: object;
-  invalidated?: string[]; removed_nodes?: string[]; retained_steer_sequences?: number[]; planner_cut?: PlannerCut; user_turn_offset?: number; path?: string; required_bytes?: number; available_bytes?: number | null; opening_timestamp?: number; planner_history_bytes?: number; lineage?: { parent: string; ordinal: number; entry_id: string }[]; sequence: number; timestamp: number; type: string; node?: string; nodes?: string[]; heads?: string[]; consumers?: string[]; from?: string; to?: string; accepted?: boolean; count?: number; limit?: number; error?: string; execution?: Pick<Execution, "id" | "node">; instruction?: string; images?: ImageAttachment[]; target?: string; execution_id?: string; execution_ids?: string[]; requested_node?: string; actual_node?: string; reason?: string; queued?: boolean; message_sequences?: number[]; from_execution_id?: string; from_event_sequence?: number; from_output_offset?: number; old_instruction?: string; literal_slash?: boolean; from_message_timestamp?: number; from_occurrence?: number; first_turn?: boolean; fresh_restart?: boolean; selected_version?: number; human?: boolean; planning_id?: string; request_id?: string; receipt_in_metadata?: boolean; status?: string; planning?: PlanningSummary; plan_type?: string }
+  invalidated?: string[]; removed_nodes?: string[]; retained_steer_sequences?: number[]; planner_cut?: PlannerCut; user_turn_offset?: number; path?: string; required_bytes?: number; available_bytes?: number | null; opening_timestamp?: number; planner_history_bytes?: number; lineage?: { parent: string; ordinal: number; entry_id: string }[]; sequence: number; timestamp: number; type: string; node?: string; nodes?: string[]; heads?: string[]; consumers?: string[]; from?: string; to?: string; accepted?: boolean; count?: number; limit?: number; error?: string; execution?: Pick<Execution, "id" | "node">; instruction?: string; images?: ImageAttachment[]; target?: string; execution_id?: string; execution_ids?: string[]; reason?: string; queued?: boolean; message_sequences?: number[]; from_execution_id?: string; from_event_sequence?: number; from_output_offset?: number; old_instruction?: string; literal_slash?: boolean; from_message_timestamp?: number; from_occurrence?: number; first_turn?: boolean; fresh_restart?: boolean; selected_version?: number; human?: boolean; planning_id?: string; request_id?: string; receipt_in_metadata?: boolean; status?: string; planning?: PlanningSummary; plan_type?: string }
 export interface Publication { repository: string; heads: string[]; status: "publishing" | "merging" | "completed" | "failed"; head: string | null; error: string | null; startedAt: number; completedAt: number | null }
 export interface TokenUsage {
   /** Included in totals, but not in the foreground cache hit rate. */
@@ -181,7 +129,7 @@ export interface TokenUsage {
   reasoning: number;
   totalTokens: number;
   /** Uncached input + cache writes + output. */
-  consumedTokens?: number;
+  consumedTokens: number;
 }
 
 export interface PlanningRoleMetrics {
@@ -196,22 +144,9 @@ export interface PlanningRoleMetrics {
   toolErrors: number;
   usage: TokenUsage;
   /** Last measured context of this turn and its peak. */
-  contextTokens?: number;
-  contextPeak?: number;
+  contextTokens: number;
+  contextPeak: number;
   contextUsage?: SessionContext;
-}
-
-export interface SkillItem {
-  name: string;
-  description: string;
-  path: string;
-  scope: "workspace" | "global" | "builtin";
-}
-
-export interface WorkspaceDirectory {
-  path: string;
-  name: string;
-  directOnly?: boolean;
 }
 
 export const PIN_DOT_COLORS = ["accent", "black", "coral", "blue", "yellow"] as const;
@@ -232,42 +167,10 @@ export interface ProjectItem extends WorkspaceDirectory {
   archived?: boolean;
 }
 
-export interface GitBranchStatus {
-  branch: string | null;
-  commit: string | null;
-  upstream: string | null;
-  ahead: number | null;
-  behind: number | null;
-  defaultBranch: string | null;
-}
-
-// Older sidecars and saved hints may omit the newer status/index fields.
-type WireSummary = import("./services/apiContract.generated").ConversationSummary;
+// The catalog and saved sidebar hints are read-only. Only the latter can
+// predate the status/index fields. Neither is a basis for a Run command.
+export type WireSummary = Readonly<import("./services/apiContract.generated").ConversationSummary>;
 export type ConversationSummary = Pick<WireSummary, "runId" | "repository" | "title"> & Partial<WireSummary>;
-
-export interface HostPreflight {
-  gitAvailable: boolean;
-  gitPath?: string | null;
-  gitError?: string | null;
-  xcodeCltMissing?: boolean;
-  platform?: string;
-}
-
-export interface Bootstrap {
-  supportsAmbientHooks?: boolean;
-  hideCompileMode?: boolean;
-  /** Omitted on settings saves or when the index is unavailable. */
-  conversations?: ConversationSummary[];
-  unavailableConversationIds?: string[];
-  snapshot: Snapshot;
-  config: Config;
-  runs: string[];
-  dataPath: string;
-  repositoryInfo?: WorkspaceDirectory | null;
-  effectiveRoleModels?: Record<string, string>;
-  envOverrides?: Record<string, string>;
-  hostPreflight?: HostPreflight | null;
-}
 
 export const MIN_MAX_PARALLEL = 2;
 export const DEFAULT_MAX_PARALLEL = 20;
@@ -294,8 +197,9 @@ export function normalizeMaxFeedback(value: unknown): number {
 }
 
 export const emptyGraph: Graph = { nodes: [], edges: [] };
-export const defaultConfig: Config = { repository: "", model: "", thinkingLevel: "low", maxParallel: DEFAULT_MAX_PARALLEL, maxFeedback: DEFAULT_MAX_FEEDBACK, feedbackEnabled: true, autoApprove: true, postTaskReview: true, plannerWriteTools: true };
-export const emptySnapshot: Snapshot = {
+export const defaultConfig: Config = { repository: "", model: "", thinkingLevel: "low", maxParallel: DEFAULT_MAX_PARALLEL, maxFeedback: DEFAULT_MAX_FEEDBACK, feedbackEnabled: false, autoApprove: true, postTaskReview: true, isolatedWorkspacesEnabled: false };
+// Local loading/reset view. This is not the server's zero-cursor Home response.
+export const emptySnapshot: LocalSnapshot & { runId: "" } = {
   runId: "", originalGoal: "", graph: emptyGraph, config: null, plan: null,
   nodes: {}, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {},
 };
@@ -376,9 +280,6 @@ export interface ChatMessage {
   delivery?: "node_messaged" | "steered";
   /** Stable transport identity for Node/Merger steers. */
   steerRequestId?: string;
-  steerOrdinal?: number;
-  /** Display identity across attachment and text steers with the same text. */
-  inlineSteerOrdinal?: number;
   /** Planner steer identity remains stable from optimistic submission to Pi. */
   plannerSteerId?: string;
   /** Owner of a local Planner input, not an edit cursor or permission to send. */
@@ -392,27 +293,30 @@ export interface ChatMessage {
 }
 
 type PlannerToolCall = { id?: string; name?: string; arguments?: Record<string, unknown>; argsTruncated?: boolean };
+export type ToolCallEvent =
+  | { type: "toolcall_start"; contentIndex: number; id?: string; toolName?: string }
+  | { type: "toolcall_end"; contentIndex: number; toolCall: PlannerToolCall };
 type PlannerAssistantUpdate =
   | import("./services/thinkingTranscript").ThinkingUpdate
   | { type: "text_delta"; delta?: string }
-  | (PlannerToolCall & { type: "toolcall_start" | "toolcall_end"; toolName?: string; contentIndex: number;
-      toolCall?: PlannerToolCall; partial?: { content?: PlannerToolCall[] } });
+  | ToolCallEvent;
 
-/** The subset of Pi's open-ended event stream consumed by the live Planner. */
+/** The live Planner consumes a subset of the same records as history. */
+type RecordType = typeof import("../engine/contracts/execution.generated").TRANSCRIPT.records;
 export type PlannerAgentEvent =
-  | { type: "extension_error"; extensionPath?: unknown; event?: unknown; error?: unknown }
-  | { type: "agent_end" | "agent_settled" }
-  | { type: "pi_n_bash_backgrounded"; toolCallId: string }
-  | { type: "message_start" | "message_end"; piNReceivedAt?: number; timestamp?: number | string;
+  | { type: RecordType["ExtensionError"]; extensionPath?: unknown; event?: unknown; error?: unknown }
+  | { type: RecordType["AgentEnded"] | RecordType["Settled"] }
+  | { type: RecordType["JobDetached"]; toolCallId: string }
+  | { type: RecordType["MessageStart"] | RecordType["MessageEnd"]; piNReceivedAt?: number; timestamp?: number | string;
       piNTiming?: import('./services/turnTiming').TurnTiming;
       message?: { role: string; content?: unknown; [key: string]: unknown } }
-  | { type: "message_update"; assistantMessageEvent?: PlannerAssistantUpdate; piNTiming?: import('./services/turnTiming').TurnTiming }
-  | { type: "tool_execution_start" | "tool_execution_end"; toolCallId?: string; parentToolCallId?: string; toolName: string;
+  | { type: RecordType["MessageDelta"]; assistantMessageEvent?: PlannerAssistantUpdate; piNTiming?: import('./services/turnTiming').TurnTiming }
+  | { type: RecordType["ToolStarted"] | RecordType["ToolOutcome"]; toolCallId?: string; parentToolCallId?: string; toolName: string;
       args?: Record<string, unknown>; argsTruncated?: boolean; durationMs?: number; isError?: boolean;
       result?: { content?: { type: string; text?: string }[]; isError?: boolean;
         details?: { exitCode?: number | null; bashStatus?: TranscriptItem["bashStatus"]; truncation?: { truncated?: boolean }; [key: string]: unknown } } }
-  | { type: "compaction_start" | "compaction_end" | "compaction"; [key: string]: unknown }
-  | { type: "entry_appended"; entry?: { type: string; [key: string]: unknown } };
+  | { type: RecordType["Compacting"] | RecordType["Compacted"] | RecordType["Compaction"]; [key: string]: unknown }
+  | { type: RecordType["Entry"]; entry?: { type: string; [key: string]: unknown } };
 
 export type PlanStreamEvent =
   | { type: "run_started"; runId: string; planningId?: string }
@@ -420,7 +324,7 @@ export type PlanStreamEvent =
   | { type: "route_decision"; planType: PlanMode }
   | { type: "graph_preview"; graph: Graph }
   | { type: "planner"; raw?: string; event?: PlannerAgentEvent }
-  | { type: "complete"; snapshot: Snapshot; completedPlanningId?: string }
+  | { type: "complete"; snapshot: WireSnapshot; completedPlanningId?: string }
   | { type: "error"; error?: string; planningId?: string; summary?: PlanningSummary };
 
 export interface CompactionItemInfo {
@@ -523,8 +427,8 @@ export interface TranscriptItem {
   /** Display preview only: `write`/`edit` arguments can carry whole file bodies. */
   argsTruncated?: boolean;
   result?: string;
-  /** Image returned by read. Older display logs retained only the image marker. */
-  readImage?: { kind: "snapshot"; id: string } | { kind: "inline"; mimeType: string; data: string } | { kind: "workspace" };
+  /** Only the original read result can provide the image bytes. */
+  readImage?: { kind: "snapshot"; id: string } | { kind: "inline"; mimeType: string; data: string } | { kind: "unavailable" };
   /** The write call successfully created its target file. */
   createdFile?: boolean;
   /** Settled file facts emitted by the shared file-change evidence layer. */

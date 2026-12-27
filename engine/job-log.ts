@@ -1,18 +1,17 @@
 import { randomBytes } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, type BigIntStats } from 'node:fs';
-import { copyFile, link, lstat, open, rename, unlink, type FileHandle } from 'node:fs/promises';
+import { copyFile, link, lstat, open, rename, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { jobLogDirectory } from './bash-output-path.mjs';
 import type { AgentToolResult } from './pi-compat.ts';
 import type { ToolLifecycle } from './tool-lifecycle.ts';
 
-export function jobLogPath(tool: 'bash' | 'codemode', id = randomBytes(8).toString('hex')) {
-  return join(jobLogDirectory(), `pi-${tool}-${id}.log`);
+// Public six-digit handles must never select a filename.
+export function jobLogPath(tool: 'bash' | 'codemode') {
+  return join(jobLogDirectory(), `pi-${tool}-${randomBytes(8).toString('hex')}.log`);
 }
 
-// Use the same location and permissions for a foreground preview overflow
-// and for a notification that needs a log only after XML escaping.
 export async function saveJobLog(tool: 'bash' | 'codemode', text: string) {
   const path = jobLogPath(tool);
   try {
@@ -193,7 +192,6 @@ export class JobLog {
   protected readonly live: boolean;
   protected receipt?: TrackedLog;
   protected spill?: TrackedLog;
-  private file?: FileHandle;
   private drained?: Promise<LogSource>;
   private published?: TrackedLog;
   private readonly kind: 'bash' | 'codemode';
@@ -206,17 +204,6 @@ export class JobLog {
   get log() { return this.receipt?.path; }
   currentPath() { return this.receipt?.currentPath(); }
   publishedPath() { return this.published?.currentPath(); }
-
-  // An explicit Bash command writes even before it has a receipt. Pin the
-  // file while the handle is ours, before the executor destroys its stream.
-  async open(publicPath: string) {
-    const path = this.live ? publicPath : jobLogPath(this.kind);
-    const file = this.file = await open(path, 'wx+', 0o600);
-    const output = trackLog(path, await file.stat({ bigint: true }));
-    if (this.live) this.receipt = output;
-    else this.spill = output;
-    return { file, path, currentPath: output.currentPath };
-  }
 
   promote(path: string) {
     this.receipt ??= reserveLog(path);
@@ -231,7 +218,6 @@ export class JobLog {
   }
 
   protected async flush(): Promise<LogSource> {
-    await this.file?.close();
     return this.spill ? 'spill' : 'receipt';
   }
 
@@ -239,15 +225,13 @@ export class JobLog {
     return this.drained ??= this.flush().catch(() => 'invalid' as const);
   }
 
-  async publish({ text, changed, failed }: { text: string; changed: boolean; failed?: boolean }) {
+  async publish({ text, changed }: { text: string; changed: boolean }) {
     const source = await this.drain();
     const target = this.receipt;
     // A filter owns the replacement, even when it is empty. If its write
     // fails, no unfiltered bytes may be selected as fallback evidence.
     const writeText = changed || (this.kind === 'codemode' && !this.spill);
-    // An explicit stream returns command failures, so a throw from its
-    // executor indicates that capturing the output itself failed.
-    if (!writeText && (source === 'invalid' || (this.file && failed))) return;
+    if (!writeText && source === 'invalid') return;
     if (target) {
       try {
         if (writeText) this.published = await replaceLog(target, text);
@@ -263,19 +247,14 @@ export class JobLog {
     return this.publishedPath();
   }
 
-  // XML escaping can require a full log even when Pi kept the whole output.
-  // A late stop must also clean up this file, using its pinned identity.
-  async saveOverflow(text: string) {
-    try {
-      this.published = await writeNewLog(jobLogPath(this.kind), text);
-      return this.published.currentPath();
-    } catch { return undefined; }
-  }
-
   async release(life: Pick<ToolLifecycle, 'transferred' | 'logPolicy'>, failed: boolean) {
-    // An unpromoted Pi call still owns its native output, including a
-    // timeout's log. An inline explicit Bash result owns its file on success.
-    if (!life.transferred && !this.file && !(this.kind === 'codemode' && this.spill)) return;
+    // Native Bash owns its inline spill, including an explicit timeout's
+    // log. No receipt is reserved for short commands.
+    if (!life.transferred && this.kind === 'bash' && life.logPolicy === 'inline') {
+      this.published = this.spill;
+      return;
+    }
+    if (!life.transferred && !this.spill) return;
     const source = await this.drain();
     if (life.logPolicy === 'inline' && !failed && source !== 'invalid') {
       this.published = this.receipt ?? this.spill;

@@ -1,10 +1,9 @@
 import type { GraphEvent, Snapshot } from "../types";
 import { t } from "../i18n";
 import { utf8Bytes } from "../lib/BoundedLruCache";
-import { plannerBranch, plannerInputActive, plannerLogEnd, plannerReplayEdits, plannerTurnIds, type PlannerBranch } from "../lib/plannerHistory";
+import { plannerBranch, plannerInputActive, plannerLogEnd, plannerTurnIds, type PlannerBranch } from "../lib/plannerHistory";
 import type { ExecutionEventIndex } from "./executionIndex";
-import { freshSegmentState, splitPlanningSegments } from "./planningSegments";
-import { planningTranscript } from "./planningTranscript";
+import { freshSegmentState } from "./planningSegments";
 import type { TranscriptWindow } from "./transcriptWindow";
 import { stripLeadingAttachmentPrefix } from "../utils/attachmentPath";
 import { getTauriInvoke } from "./desktopPlatform";
@@ -15,7 +14,6 @@ import { triggerBrowserDownload } from "./imageActions";
 import { historyApi } from "./backend/history";
 import { transcriptApi } from "./backend/transcripts";
 import { plannerDeliveryVisible } from "./plannerSteers";
-import { legacyPlannerReceipts, plannerUserRows, type LegacyPlannerReceipts } from "./plannerText";
 import { parseTranscriptChunkLines } from "./transcriptParser";
 
 const PAGE = 512 * 1024;
@@ -48,7 +46,7 @@ async function readLog(read: (offset: number, limit: number, end?: number) => Pr
 type Position = Pick<GraphEvent, "timestamp" | "sequence">;
 type Submission = { submission: GraphEvent; receipt?: GraphEvent };
 type Source = { id: string; start: Position; inputs: Submission[]; endOffset?: number };
-type Planner = Source & { kind: "planner"; goal?: string; replay?: { text: string; clipped: boolean } };
+type Planner = Source & { kind: "planner"; goal?: string };
 type Worker = Source & { kind: "execution"; fallback?: string; inherited: boolean };
 type Message = { at: Position; user: boolean; text: string };
 
@@ -81,9 +79,6 @@ function plannerInputs(snapshot: Snapshot, history: PlannerBranch, plans: Map<st
   for (const e of snapshot.events) {
     if (!plannerInputActive(history, e)) continue;
     if (e.type === "planner_conversation_edited" && !e.first_turn) user(messages, e, e.instruction);
-    if (e.type === "planner_steer_submitted" && e.planning_id && !e.request_id && !e.receipt_in_metadata) {
-      plans.get(e.planning_id)?.inputs.push({ submission: e });
-    }
   }
 }
 
@@ -101,12 +96,11 @@ function executionInputs(snapshot: Snapshot, branch: ConversationBranch, workers
     const owner = index.executionId(snapshot.nodes, e);
     const source = owner ? workers.get(owner) : undefined;
     if (source?.inherited) continue;
-    const continuation = kind === "merger" && owner && !e.request_id && index.steers.get(owner)?.[0] === e;
-    if (e.type === "steered" && !continuation) {
+    if (e.type === "steered") {
       const receipt = index.receiptFor(e);
       if (receipt?.status === "failed" || receipt?.status === "withdrawn") continue;
       if (source) source.inputs.push({ submission: e, receipt });
-      // Pre-cursor edits retain earlier event-only inputs, not readable bytes.
+      // An unavailable log never authorizes reading another attempt.
       else user(messages, e, e.instruction);
     } else {
       // One dispatch can merge several passive prompts into an internal row.
@@ -119,31 +113,19 @@ function executionInputs(snapshot: Snapshot, branch: ConversationBranch, workers
 /** Events own user text and cross-log positions. Pi owns the order of
  * displayed turns within each log. Give a prompt and its replies one
  * nondecreasing position, so an overtaken Follow-up cannot sort back ahead. */
-function appendLog(messages: Message[], source: Planner | Worker, content: string, receipts?: LegacyPlannerReceipts) {
+function appendLog(messages: Message[], source: Planner | Worker, content: string) {
   const tagged = new Map<string, Submission>();
-  // Anonymous records have no stronger evidence than an occurrence in this
-  // source. A tagged request never enters this queue, even on a failed join.
-  const legacy = new Map<string, Submission[]>();
   for (const input of source.inputs) {
     const request = input.submission.request_id;
     if (request) tagged.set(request, input);
-    else {
-      const text = input.submission.instruction?.trim() ?? "";
-      const queue = legacy.get(text) ?? [];
-      queue.push(input);
-      legacy.set(text, queue);
-    }
   }
-  for (const queue of legacy.values()) queue.reverse();
   const state = freshSegmentState({ source: source.id, text: content, startOffset: 0 });
   const lines = content.split("\n");
   const { currentItems } = parseTranscriptChunkLines(lines, state.items, state.pendingTools, state, {
     showUserTurns: true, skipFirstUser: false,
     ...(source.kind === "execution" ? { executionId: source.id, userTurnRequestIds: [...tagged.keys()],
-      skipLeadingUserTurn: !source.inherited, userTurnTexts: source.inherited ? undefined : [...legacy.keys()] }
-      : { legacyPlannerSteers: receipts?.[source.id] }),
+      onlyTaggedUserTurns: !source.inherited } : {}),
   });
-  let opening = source.kind === "planner" && legacy.size > 0 && plannerUserRows(lines, receipts, source.id).next().value?.opening;
   let at = source.start;
   for (const row of currentItems) {
     if (row.type !== "text" || row.rawOutput || row.isError) continue;
@@ -154,13 +136,10 @@ function appendLog(messages: Message[], source: Planner | Worker, content: strin
       if (source.kind === "execution" && source.inherited) { user(messages, at, row.content); continue; }
       if (source.kind === "planner" && row.source !== source.id) continue;
       const request = source.kind === "execution" ? row.steerRequestId : row.plannerSteerId;
-      if (opening) {
-        opening = false;
-        if (!request) continue;
-      }
-      const input = request ? tagged.get(request) : legacy.get(row.content ?? "")?.pop();
+      if (!request) continue;
+      const input = tagged.get(request);
       if (!input) continue;
-      if (request) tagged.delete(request);
+      tagged.delete(request);
       const point = input.receipt?.status === "consumed" ? input.receipt : input.submission;
       if (compare(at, point) < 0) at = point;
       user(messages, at, input.submission.instruction);
@@ -168,11 +147,8 @@ function appendLog(messages: Message[], source: Planner | Worker, content: strin
   }
   // Unread submissions stay at their event position. A retained prefix
   // cannot inherit missing rows or an unread queue from the abandoned suffix.
-  if (source.endOffset !== undefined || (source.kind === "planner" && source.replay?.clipped)) return;
+  if (source.endOffset !== undefined) return;
   for (const { submission } of tagged.values()) user(messages, submission, submission.instruction);
-  for (const queue of legacy.values()) {
-    for (const { submission } of queue) user(messages, submission, submission.instruction);
-  }
 }
 
 function readPlanner(plan: Planner) {
@@ -180,10 +156,9 @@ function readPlanner(plan: Planner) {
     transcriptApi.getPlanningOutput(plan.id, { kind: "forward", offset, limit }), plan.endOffset);
 }
 
-async function plannerExport(snapshot: Snapshot, deliveries?: ExecutionEventIndex["planner"]) {
+function plannerExport(snapshot: Snapshot, deliveries?: ExecutionEventIndex["planner"]) {
   const branch = plannerBranch(snapshot);
-  let history = deliveries && branch;
-  const receipts = deliveries && legacyPlannerReceipts(deliveries);
+  const history = deliveries && branch;
   const ids = new Set(plannerTurnIds(snapshot.events, branch));
   const latest = snapshot.planningId || snapshot.planning?.planningId;
   if (latest) ids.add(latest);
@@ -199,31 +174,7 @@ async function plannerExport(snapshot: Snapshot, deliveries?: ExecutionEventInde
     const start = { timestamp: attempt?.createdAt ?? summary?.createdAt ?? attempt?.timestamp ?? 0, sequence: attempt?.sequence ?? 0 };
     plans.set(id, { kind: "planner", id, start, goal: attempt?.goal ?? summary?.goal, inputs: [], endOffset: plannerLogEnd(history, id) });
   }
-  // Only pre-cut edits need neighbouring raw logs. Replay through the same
-  // branch projection as the transcript, before authorizing any fallbacks.
-  if (history && plannerReplayEdits(history).length) {
-    const windows = new Map<string, TranscriptWindow>();
-    for (const plan of plans.values()) windows.set(plan.id, await readPlanner(plan));
-    const transcript = planningTranscript(snapshot.runId, [...plans.keys()], { branch: history, deliveries, receipts });
-    const active = splitPlanningSegments(transcript.compose(windows));
-    const selected = new Map(active?.map(({ source, text }) => [source, text]));
-    const removedInputSequences = new Set(history.removedInputSequences);
-    for (const [id, plan] of plans) {
-      const text = selected.get(id);
-      if (text !== undefined) {
-        // A rewritten legacy steer can be absent from the selected log but
-        // still present in the event projection. Don't re-emit it as unread.
-        plan.replay = { text, clipped: utf8Bytes(text) < windows.get(id)!.end };
-        continue;
-      }
-      plans.delete(id);
-      const sequence = history.replacements.get(id)?.sequence;
-      if (sequence !== undefined) removedInputSequences.add(sequence);
-    }
-    // Window recovery can hide a prompt, but never changes the Run's cut.
-    history = { ...history, removedInputSequences };
-  }
-  return { history, receipts, plans };
+  return { history, plans };
 }
 
 async function renderConversation(id: string, trace: boolean) {
@@ -231,7 +182,7 @@ async function renderConversation(id: string, trace: boolean) {
   if (snapshot.runId !== id) throw new Error(t("执行记录与请求不匹配"));
   const branch = snapshot.events.find(event => event.type === "conversation_branched");
   const conversation = trace ? undefined : indexConversationBranch(snapshot);
-  const { history, receipts, plans } = await plannerExport(snapshot, conversation?.index.planner);
+  const { history, plans } = plannerExport(snapshot, conversation?.index.planner);
   const attempts: ConversationExecution[] = [...(conversation?.executions ?? snapshot.executions)];
   attempts.push(...(conversation?.mergers.values() ?? snapshot.mergers ?? []));
   const workers = new Map<string, Worker>();
@@ -255,13 +206,13 @@ async function renderConversation(id: string, trace: boolean) {
   }
   const logs: { kind: string; id: string; content: string }[] = [];
   for (const source of sources) {
-    const { text } = source.kind === "planner" ? source.replay ?? await readPlanner(source) :
+    const { text } = source.kind === "planner" ? await readPlanner(source) :
       await readLog((offset, limit, endOffset) => transcriptApi.getExecutionOutput(id, source.id,
         { kind: "forward", offset, limit, endOffset }), source.endOffset);
     // Never fall back from a retained prefix to the abandoned full output.
     const content = source.kind === "execution" && source.endOffset === undefined ? text || source.fallback || "" : text;
     if (trace) logs.push({ kind: source.kind, id: source.id, content });
-    else appendLog(messages, source, content, receipts);
+    else appendLog(messages, source, content);
   }
   if (trace) return JSON.stringify({ version: 1, conversations: [{ snapshot, logs }] });
   // Keep the title literal in its heading, but preserve Markdown in message bodies.

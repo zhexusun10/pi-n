@@ -3,7 +3,7 @@ import { t } from "../../../i18n";
 import { attachmentApi } from "../../../services/backend/attachments";
 import type { ComposerDraftAttachment, ComposerDrafts } from "../../../services/composerDrafts";
 import { useStableCallback } from "../../../hooks/useStableCallback";
-import { readDesktopDrop, subscribeDesktopDrop } from "../../../services/desktopDrop";
+import { desktopDropName, readDesktopDrop, subscribeDesktopDrop } from "../../../services/desktopDrop";
 import { droppedProjectPath, fileMention, extractDroppedFiles, hasDraggedFiles } from "../../../utils/fileDrop";
 import {
   imageAttachmentFingerprint,
@@ -294,7 +294,7 @@ export function usePromptAttachments({
       let error = "";
       for (const path of paths.slice(0, MAX_COMPOSER_ATTACHMENTS)) {
         const relative = droppedProjectPath(path, repository);
-        const name = path.split(/[\\/]/).pop()!;
+        const name = desktopDropName(path);
         const image = visionImageMimeType({ name, type: "" });
         try {
           const limit = image ? MAX_VISION_IMAGE_INPUT_BYTES : MAX_EXTERNAL_ATTACHMENT_BYTES;

@@ -287,9 +287,6 @@ fn git_host_metadata_ds_store_is_ignored_during_capture_copy_and_legacy_load() {
     assert!(!record.join("git/modules/.DS_Store").exists());
     assert!(!record.join("git/._HEAD").exists());
 
-    // Simulate a legacy persisted view record that previously serialized
-    // `.git/.DS_Store` before this filter existed: `load()` must still verify
-    // its original checksum, strip host metadata afterwards, and allow `copy_git`.
     let legacy_head = "2222222222222222222222222222222222222222";
     let legacy_record = record_path(&repo, legacy_head).unwrap();
     fs::create_dir_all(legacy_record.join("git")).unwrap();

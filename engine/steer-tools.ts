@@ -19,6 +19,7 @@ export interface SteerExecution {
     binding(id: string): CallBinding;
     snapshot(binding: CallBinding): Snapshot;
     dispatch(): object | undefined;
+    claimNestedBash(id: string): { binding: CallBinding; context: Prepared; parent: string } | undefined;
   };
   promote: Promote;
 }
@@ -44,6 +45,15 @@ export function bindSteerTools(agent: AgentSession['agent'], { lookup, promote }
     }
     return verdict;
   };
+  function claimModel(name: string, id: string) {
+    if (!agent.state.pendingToolCalls.has(id)) return;
+    const binding = lookup.binding(id);
+    const slot = prepared.get(binding);
+    if (!slot || slot.loop !== lookup.dispatch() || slot.context.toolCall.name !== name) return;
+    prepared.delete(binding);
+    return { binding, context: slot.context, parent: undefined };
+  }
+
   agent.beforeToolCall = prepare;
   return {
     startTurn() {
@@ -70,12 +80,12 @@ export function bindSteerTools(agent: AgentSession['agent'], { lookup, promote }
     dispose() {
       if (agent.beforeToolCall === prepare) agent.beforeToolCall = before;
     },
-    claim(name: 'bash' | 'codemode', id: string): Handoff | undefined {
-      if (!agent.state.pendingToolCalls.has(id)) return;
-      const binding = lookup.binding(id);
-      const slot = prepared.get(binding);
-      if (!slot || slot.loop !== lookup.dispatch() || slot.context.toolCall.name !== name) return;
-      prepared.delete(binding);
+    claim(name: 'bash' | 'codemode', id: string, explicit: boolean): Handoff | undefined {
+      // A nested command opts in explicitly. A steer must never detach it.
+      const child = explicit && name === 'bash' && lookup.claimNestedBash(id);
+      const slot = child || claimModel(name, id);
+      if (!slot) return;
+      const { binding, context, parent } = slot;
       // Only the successful claim receives this call's continuing recorder.
       const snapshot = name === 'codemode' ? lookup.snapshot(binding) : undefined;
       return {
@@ -85,12 +95,12 @@ export function bindSteerTools(agent: AgentSession['agent'], { lookup, promote }
         // A script can outlive a withdrawal during its launch window. Check
         // the original targets at handoff, not just when the call was claimed.
         get steered() {
-          return !!targets && someUnreadSteer(agent, message => {
+          return parent === undefined && !!targets && someUnreadSteer(agent, message => {
             const target = targets?.get(message);
             return target === 'reply' || !!target?.has(binding);
           });
         },
-        promote: () => promote(binding, slot.context),
+        promote: () => promote(binding, context, parent),
       };
     },
   };

@@ -13,19 +13,16 @@ fn prepare_only(runtime: &mut Runtime, name: &str) -> Job {
     job
 }
 
-fn strict_run(plan: Graph) -> (TempDir, PathBuf, Runtime) {
-    let (temp, source, mut runtime) = setup(true, plan.clone());
-    let mut config = runtime.state.config.clone().unwrap();
-    config.strict_workspace_isolation = true;
-    runtime.create(plan, config).unwrap();
-    runtime.set_route("graph").unwrap();
-    runtime.approve().unwrap();
-    (temp, source, runtime)
+fn private_run(mut plan: Graph) -> (TempDir, PathBuf, Runtime) {
+    for node in &mut plan.nodes {
+        node.isolated_workspace = Some(true);
+    }
+    adaptive(true, plan, true, 2)
 }
 
 #[test]
-fn strict_followup_after_cleanup_uses_current_source_and_leaves_child_completed() {
-    let (_temp, source, mut runtime) = strict_run(graph(&["root", "child"], &[("root", "child")]));
+fn private_followup_after_cleanup_uses_current_source_and_leaves_child_completed() {
+    let (_temp, source, mut runtime) = private_run(graph(&["root", "child"], &[("root", "child")]));
     for id in ["root", "child"] {
         let job = prepare_only(&mut runtime, id);
         finish_file(&mut runtime, &job);
@@ -58,7 +55,7 @@ fn strict_followup_after_cleanup_uses_current_source_and_leaves_child_completed(
 
 #[test]
 fn inherited_child_failure_retains_its_slot_during_unrelated_work_and_retry() {
-    let (_temp, source, mut runtime) = strict_run(graph(
+    let (_temp, source, mut runtime) = private_run(graph(
         &["a", "b", "child", "sibling"],
         &[("a", "child"), ("b", "sibling")],
     ));
@@ -81,6 +78,9 @@ fn inherited_child_failure_retains_its_slot_during_unrelated_work_and_retry() {
         .exists());
     finish_file(&mut runtime, &sibling);
     assert!(runtime.jobs().unwrap().is_empty());
+    deliver_batch(&mut runtime);
+    assert!(runtime.jobs().unwrap().is_empty());
+    assert!(source.join("sibling.txt").exists() && !source.join("partial.txt").exists());
     runtime.state = runtime.store.load(&runtime.state.run_id).unwrap();
     runtime.resume_node("child").unwrap();
     let retry = prepare_only(&mut runtime, "child");
@@ -95,8 +95,8 @@ fn inherited_child_failure_retains_its_slot_during_unrelated_work_and_retry() {
 }
 
 #[test]
-fn strict_workspace_isolation_keeps_independent_work_moving_during_node_stop() {
-    let (_temp, source, mut runtime) = strict_run(graph(
+fn private_placement_keeps_independent_work_moving_during_node_stop() {
+    let (_temp, source, mut runtime) = private_run(graph(
         &["slow", "fast", "blocked", "child"],
         &[("slow", "blocked"), ("fast", "child")],
     ));
@@ -121,14 +121,16 @@ fn strict_workspace_isolation_keeps_independent_work_moving_during_node_stop() {
         .unwrap();
     assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.nodes["blocked"].status, "blocked");
+    deliver_batch(&mut runtime);
+    assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.phase, "needs_attention");
-    assert!(runtime.state.publication.is_none() && !source.join("child.txt").exists());
+    assert!(source.join("child.txt").exists() && !source.join("slow.txt").exists());
 }
 
 #[test]
 fn adaptive_seven_independent_chains_skip_intermediate_delivery() {
     for last_parent_alone in [false, true] {
-        let plan = graph(
+        let plan = private_graph(
             &[
                 "a", "b", "c", "d", "e", "f", "g", "aa", "bb", "cc", "dd", "ee", "ff", "gg",
             ],
@@ -191,8 +193,8 @@ fn adaptive_seven_independent_chains_skip_intermediate_delivery() {
 }
 
 #[test]
-fn strict_workspace_isolation_inherits_then_forks_and_joins_before_one_delivery() {
-    let (_temp, source, mut runtime) = strict_run(graph(
+fn private_placement_inherits_then_forks_and_joins_before_one_delivery() {
+    let (_temp, source, mut runtime) = private_run(graph(
         &["root", "next", "a", "b", "join"],
         &[
             ("root", "next"),
@@ -243,26 +245,25 @@ fn strict_workspace_isolation_inherits_then_forks_and_joins_before_one_delivery(
 }
 
 #[test]
-fn strict_workspace_isolation_delivers_before_a_feedback_sender_runs() {
+fn private_placement_delivers_before_a_feedback_sender_runs() {
     let mut plan = graph(&["a", "review"], &[("a", "review")]);
     plan.edges.push(Edge {
         from: "review".into(),
         to: "a".into(),
         feedback: true,
     });
-    let (_temp, source, mut runtime) = strict_run(plan);
+    plan.nodes[0].isolated_workspace = Some(true);
+    plan.nodes[1].isolated_workspace = Some(false);
+    let (_temp, source, mut runtime) = adaptive(true, plan, true, 2);
     let a = prepare_only(&mut runtime, "a");
     finish_file(&mut runtime, &a);
     assert!(runtime.jobs().unwrap().is_empty());
     deliver_batch(&mut runtime);
     assert!(source.join("a.txt").is_file());
-    let review = prepare_only(&mut runtime, "review");
-    assert!(Path::new(&review.execution.worktree)
-        .join("a.txt")
-        .is_file());
-    finish_private(&mut runtime, &review, "review.txt", "fix it\n<FEEDBACK>");
-    assert!(runtime.jobs().unwrap().is_empty());
-    deliver_batch(&mut runtime);
+    let review = runtime.jobs().unwrap().remove(0);
+    assert_eq!(review.execution.node, "review");
+    fs::write(source.join("review.txt"), "feedback").unwrap();
+    finish_shared(&mut runtime, &review, "fix it\n<FEEDBACK>");
     let repair = prepare_only(&mut runtime, "a");
     assert!(repair.task.contains("fix it"));
     assert!(Path::new(&repair.execution.worktree)
@@ -271,13 +272,11 @@ fn strict_workspace_isolation_delivers_before_a_feedback_sender_runs() {
     finish_private(&mut runtime, &repair, "repair.txt", "fixed");
     assert!(runtime.jobs().unwrap().is_empty());
     deliver_batch(&mut runtime);
-    let recheck = prepare_only(&mut runtime, "review");
-    assert!(Path::new(&recheck.execution.worktree)
-        .join("repair.txt")
-        .is_file());
-    finish_private(&mut runtime, &recheck, "accepted.txt", "<ACCEPT>");
-    assert!(runtime.jobs().unwrap().is_empty());
-    deliver_batch(&mut runtime);
+    let recheck = runtime.jobs().unwrap().remove(0);
+    assert_eq!(recheck.execution.node, "review");
+    assert!(source.join("repair.txt").is_file());
+    fs::write(source.join("accepted.txt"), "ok").unwrap();
+    finish_shared(&mut runtime, &recheck, "<ACCEPT>");
     assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.phase, "completed");
     assert!(source.join("accepted.txt").is_file());
@@ -287,7 +286,7 @@ fn strict_workspace_isolation_delivers_before_a_feedback_sender_runs() {
 fn ancestor_followup_does_not_publish_stale_grandchild() {
     let (_temp, source, mut runtime) = adaptive(
         false,
-        graph(
+        private_graph(
             &["a", "b", "c", "d", "mid", "end", "parallel"],
             &[
                 ("a", "mid"),
@@ -334,14 +333,14 @@ fn ancestor_followup_does_not_publish_stale_grandchild() {
             "a attempt 2"
         );
     }
-    assert!(runtime.state.private_pipeline.is_empty());
+    assert!(runtime.state.batch_handoff.is_none());
 }
 
 #[test]
 fn retried_ancestor_followup_rechecks_private_descendants_after_restart() {
     let (_temp, source, mut runtime) = adaptive(
         false,
-        graph(&["a", "b", "c", "d", "child"], &[("a", "child")]),
+        private_graph(&["a", "b", "c", "d", "child"], &[("a", "child")]),
         true,
         8,
     );
@@ -362,6 +361,10 @@ fn retried_ancestor_followup_rechecks_private_descendants_after_restart() {
         finish_file(&mut runtime, job);
     }
     assert!(runtime.jobs().unwrap().is_empty());
+    assert_delivery(&runtime, &["b", "c", "d"], &[]);
+    deliver_batch(&mut runtime);
+    assert!(!source.join("a.txt").exists() && !source.join("child.txt").exists());
+    assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.phase, "needs_attention");
     let root = runtime.root.clone();
     drop(runtime);
@@ -377,6 +380,7 @@ fn retried_ancestor_followup_rechecks_private_descendants_after_restart() {
     fs::copy(path.join("a.txt"), path.join("observed.txt")).unwrap();
     finish_file(&mut runtime, &updated);
     assert!(runtime.jobs().unwrap().is_empty());
+    assert_delivery(&runtime, &["a", "child"], &[]);
     deliver_batch(&mut runtime);
     assert_eq!(
         fs::read_to_string(source.join("observed.txt")).unwrap(),
@@ -393,23 +397,17 @@ fn obsolete_worker_cannot_restore_a_result_or_send_feedback() {
             to: "a".into(),
             feedback: true,
         });
-        let (_temp, _source, mut runtime) = setup(true, plan);
-        runtime.approve().unwrap();
-        let parent = runtime.jobs().unwrap().remove(0);
-        runtime
-            .finish(&parent.execution, Ok(("a1".into(), "ok".into())))
-            .unwrap();
-        let review = runtime.jobs().unwrap().remove(0);
-        // Simulate a worker already in flight when its inputs were invalidated.
-        runtime
-            .emit(EventKind::PlannerWorkspaceSnapshotted {
-                execution_id: parent.execution.id,
-                head: "a2".into(),
-                result: None,
-                invalidated: vec!["review".into()],
-                detached: false,
-            })
-            .unwrap();
+        let (_temp, source, mut runtime) = private_run(plan);
+        let parent = prepare_only(&mut runtime, "a");
+        finish_file(&mut runtime, &parent);
+        let review = prepare_only(&mut runtime, "review");
+        // A graph revision must wait for its writers. A conversation edit
+        // can actually supersede a live attempt before its result arrives.
+        let prepared = runtime.state.latest_attempt("review").unwrap().before.clone();
+        assert!(!prepared.is_empty());
+        feedback_workspace::history(&runtime, &review, &review.task);
+        runtime.edit_node_message("review", &review.execution.id, &review.task, "redo", None).unwrap();
+        assert!(runtime.jobs().unwrap().is_empty(), "the old writer still owns the slot");
         let outcome = if success {
             Ok(("obsolete".into(), "fix it\n<FEEDBACK>".into()))
         } else {
@@ -419,6 +417,7 @@ fn obsolete_worker_cannot_restore_a_result_or_send_feedback() {
             .finish(&review.execution, outcome)
             .unwrap()
             .is_none());
+        assert!(!source.join("a.txt").exists());
         let replay = runtime.store.load(&runtime.state.run_id).unwrap();
         for state in [&runtime.state, &replay] {
             assert!(state.pending_feedback.is_empty());
@@ -426,17 +425,31 @@ fn obsolete_worker_cannot_restore_a_result_or_send_feedback() {
                 .superseded_execution_ids
                 .contains(&review.execution.id));
             assert_eq!(state.nodes["review"].status, "dirty");
-            assert!(state.nodes["review"].head.is_none());
+            // The edit keeps its prepared input, never the late output.
+            assert_eq!(state.nodes["review"].head.as_ref(), Some(&prepared));
+            assert!(state.nodes["review"].result.is_none());
             assert!(!state
                 .undelivered_private_heads(None, None)
                 .contains("obsolete"));
         }
+        // Once the obsolete worker has drained a real revision can discard
+        // the edit anchor too. A duplicate terminal must not restore either.
+        let mut revised = runtime.state.graph.clone();
+        revised.nodes[1].task = "new review".into();
+        runtime.revise_graph(revised, PlanningSummary::default()).unwrap();
+        assert!(runtime.state.nodes["review"].head.is_none());
+        let count = runtime.state.events.len();
+        runtime.finish(&review.execution, Ok(("obsolete".into(), "fix it\n<FEEDBACK>".into()))).unwrap();
+        assert_eq!(runtime.state.events.len(), count);
+        let replay = runtime.store.load(&runtime.state.run_id).unwrap();
+        assert!(replay.pending_feedback.is_empty());
+        assert!(replay.nodes["review"].head.is_none());
     }
 }
 
 #[test]
 fn unrelated_edit_does_not_bypass_feedback_barrier() {
-    let mut plan = graph(
+    let mut plan = private_graph(
         &["a", "b", "c", "d", "child", "review", "later"],
         &[("a", "child"), ("a", "review"), ("d", "later")],
     );
@@ -445,35 +458,50 @@ fn unrelated_edit_does_not_bypass_feedback_barrier() {
         to: "a".into(),
         feedback: true,
     });
-    let (_temp, _source, mut runtime) = adaptive(false, plan, true, 8);
+    let (_temp, source, mut runtime) = adaptive(false, plan, true, 8);
     let mut roots = runtime.jobs().unwrap();
     prepare_private(&mut runtime, &mut roots[0]);
     finish_file(&mut runtime, &roots[0]);
-    let child = prepare_only(&mut runtime, "child");
-    finish_file(&mut runtime, &child);
+    // The review edge alone is not a barrier. A rejection while another
+    // consumer is writing is: no repair until that writer has drained.
+    let mut jobs = runtime.jobs().unwrap();
+    assert_eq!(jobs.len(), 2);
+    let mut child = jobs.remove(0);
+    assert_eq!(child.execution.node, "child");
+    prepare_private(&mut runtime, &mut child);
+    let review = &mut jobs[0];
+    assert_eq!(review.execution.node, "review");
+    prepare_private(&mut runtime, review);
+    finish_private(&mut runtime, review, "verdict.txt", "fix a\n<FEEDBACK>");
     assert!(runtime.jobs().unwrap().is_empty());
-    let before = runtime.state.private_batch.clone();
     let mut edited = runtime.state.graph.clone();
     edited.nodes.last_mut().unwrap().task = "unrelated change".into();
-    runtime
-        .revise_graph(edited, PlanningSummary::default())
-        .unwrap();
-    // The checkpoint omits events, so it must carry both membership sets.
+    runtime.revise_graph(edited, PlanningSummary::default()).unwrap();
     let checkpoint = crate::snapshot_view::checkpoint_projection(&runtime.state);
     let restored: Snapshot = serde_json::from_value(checkpoint).unwrap();
-    assert_eq!(restored.private_pipeline, BTreeSet::from(["child".into()]));
-    assert_eq!(restored.private_batch, before);
     runtime.state = runtime.store.load(&runtime.state.run_id).unwrap();
+    for state in [&restored, &runtime.state] {
+        assert_eq!(state.graph, runtime.state.graph);
+        assert_eq!(state.pending_feedback.len(), 1);
+        assert_eq!(state.pending_feedback[0].execution_id, review.execution.id);
+        assert_eq!(state.nodes["child"].status, "running");
+        assert_eq!(state.nodes["a"].status, "completed");
+    }
     assert!(runtime.jobs().unwrap().is_empty());
-    assert_eq!(before, runtime.state.private_batch);
-    assert_eq!(runtime.state.nodes["review"].status, "waiting");
+    finish_private(&mut runtime, &child, "stale-child.txt", "late");
+    let repair = prepare_only(&mut runtime, "a");
+    assert!(repair.task.contains("fix a"));
+    let path = Path::new(&repair.execution.worktree);
+    assert!(path.join("verdict.txt").is_file() && !path.join("stale-child.txt").exists());
+    assert_eq!(runtime.state.nodes["child"].status, "dirty");
+    assert!(!source.join("stale-child.txt").exists() && runtime.state.publication.is_none());
 }
 
 #[test]
 fn reworked_pipeline_join_does_not_leak_into_sibling_branch() {
     let (_temp, _source, mut runtime) = adaptive(
         false,
-        graph(
+        private_graph(
             &["a", "b", "c", "d", "join", "sibling"],
             &[
                 ("a", "join"),

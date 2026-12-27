@@ -53,6 +53,7 @@ class HarborAgentTests(unittest.TestCase):
             env = Environment()
             asyncio.run(agent.install(env))
             self.assertIn("pi-n-harbor-run.py", env.uploads[0][0])
+            self.assertEqual(env.uploads[1][0], "/installed-agent/api-contract.lock")
             preflight = agent.exec_as_agent.await_args.kwargs["command"]
             self.assertIn("--build-identity", preflight)
             self.assertIn("PATH=/installed-agent/pi-n-tools/bin:$PATH", preflight)
@@ -64,6 +65,7 @@ class HarborAgentTests(unittest.TestCase):
             asyncio.run(agent.run("Original Harbor instruction", env, AgentContext()))
             self.assertIn(("/installed-agent/pi-n-instruction.txt", "Original Harbor instruction"), env.uploads)
             command = agent.exec_as_agent.await_args.kwargs["command"]
+            self.assertIn("--api-lock /installed-agent/api-contract.lock", command)
             self.assertIn("--repository /task/project", command)
             self.assertIn("--model openai/fixed-model", command)
             self.assertIn("--thinking max", command)

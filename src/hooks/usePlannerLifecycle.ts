@@ -1,5 +1,5 @@
 import { t } from "../i18n";
-import { canDispatchFrom, permissionSource } from "../lib/runCapabilities";
+import { canDispatchFrom, captureDecision, currentObservation } from "../lib/runCapabilities";
 import { emptySnapshot, type ChatMessage, type PlanningSummary, type Snapshot } from "../types";
 import type { ConversationSession } from "../features/conversation/useConversationSession";
 import type { RunContext } from "../features/conversation/application/runPublication";
@@ -13,10 +13,9 @@ import { claimPlannerDraft } from "../features/planner/application/plannerDraft"
 import { createPlannerEventHandler } from "../features/planner/application/plannerEvents";
 import { appendPlannerError, initialPlannerStream, stopPlannerStream } from "../services/plannerStream";
 import { closeThinkingItems } from "../services/thinkingTranscript";
-import { useStableCallback } from "./useStableCallback";
 import { deduceRouteType } from "../services/executionRoute";
 import type { ProviderCatalog } from "../services/providerAuth";
-import { planningFailureDisposition } from "../services/planningErrors";
+import { planningFailureDisposition, PlanningRequestError } from "../services/planningErrors";
 import type { PlanGoalStream } from "../services/planningStream";
 import { dispatchTiming } from "../services/turnTiming";
 import { indexOriginalImagePath } from "../services/originalImagePreview";
@@ -25,7 +24,7 @@ import { completionNotificationsEnabled } from "../services/displayPreferences";
 import { stripManagedAttachmentMentions, truncateRunLabel } from "../utils/attachmentPath";
 import { resetPresentedCardIds } from "../services/cardAnimations";
 import { snapshotBelongsToWorkspace } from "../services/workspaceConversations";
-import { plannerContinuation, isPlannerStop } from "../services/planningRecovery";
+import { plannerContinuation } from "../services/planningRecovery";
 import { ownsForegroundRun } from "../features/conversation/application/foreground";
 import { plannerRequest, type PlannerStartOptions, type StartPlanner } from "../features/planner/application/launch";
 
@@ -53,7 +52,7 @@ export function usePlannerLifecycle({
 }: PlannerLifecycleOptions) {
   const { foregroundGeneration, setError, run, runNavigation } = foreground;
   const {
-    planMode, goal, isPlanning, active, failedPlanning, planningRecovery,
+    planMode, goal, isPlanning, active, planningRecovery,
     liveWorkRef, setPlannerStream, queuePlannerStream, setIsPlanning, setGoal, setRouteType, setSelected,
   } = planner;
   const {
@@ -63,6 +62,7 @@ export function usePlannerLifecycle({
   const { beginLocalWork, endLocalWork } = snapshots.indicators;
   const { recordRunToWorkspace, noteRunMessage, rememberMode } = index;
 
+  const visit = foregroundGeneration.current;
   const startPlanGoal: StartPlanner = launch => {
     const { options, target, editedMessage } = launch;
     const request = plannerRequest(launch, config);
@@ -72,20 +72,19 @@ export function usePlannerLifecycle({
       if (message) setError(message);
       return { accepted: false, completion: Promise.resolve(false) };
     };
-    if (target.kind !== "new") {
-      const owner = { runId: target.runId, generation: foregroundGeneration.current };
-      if (!revisionId || revisionId !== state.runId || !ownsForegroundRun({ foregroundGeneration, runNavigation, snapshots }, owner)) {
-        return reject(t("执行记录与请求不匹配"));
-      }
+    const authorized = () => {
+      if (visit !== foregroundGeneration.current || runNavigation.pendingId !== null) return false;
+      if (target.kind === "new") return true;
+      const owner = { runId: target.runId, generation: visit };
+      if (!revisionId || revisionId !== state.runId || !ownsForegroundRun({ foregroundGeneration, runNavigation, snapshots }, owner)) return false;
       const view = snapshots.getView();
-      if (!canDispatchFrom(permissionSource(state), view)) return reject(t("操作资格已过期，请刷新后重试。"));
-      if (target.kind === "replacement" && view.plannerHistory?.pendingEditSequence !== target.editSequence) {
-        return reject(t("执行记录与请求不匹配"));
-      }
-      if (target.kind === "continue" && plannerContinuation(view, failedPlanning)?.planningId !== target.planningId) {
-        return reject(t("执行记录与请求不匹配"));
-      }
-    }
+      if (!canDispatchFrom(launch.source, view, visit) || !currentObservation(view, snapshots.latest(view.runId)) ||
+          view.planType === "serial") return false;
+      if (target.kind === "replacement") return view.plannerHistory?.pendingEditSequence === target.editSequence;
+      if (target.kind === "continue") return plannerContinuation(view)?.planningId === target.planningId;
+      return view.planType === "graph";
+    };
+    if (!authorized()) return reject(t("操作资格已过期，请刷新后重试。"));
     if (target.kind !== "continue" && target.kind !== "replacement" && !targetGoal && !request.images?.length) return reject();
     if (!isBootstrapReady) return reject(t("正在加载后端设置，请稍后重试；若加载失败，请在侧边栏重试。"));
     if (isPlanning) return reject(t("另一个对话仍在规划中；请等待规划完成后再提交新对话，旧会话不会被中断。"));
@@ -149,22 +148,27 @@ export function usePlannerLifecycle({
     if (!editedMessage) handleCancelEditMessage();
     setError("");
 
+    let confirmedRun: string | undefined;
     const restoreCommittedGraph = async () => {
-      if (!revisionId || revisionId.startsWith("pending-")) return;
+      const id = confirmedRun ?? revisionId;
+      if (!id || snapshots.isDeleted(id)) return;
       try {
         const since = snapshots.capture();
-        const durable = await snapshotForRun(revisionId);
+        const durable = await snapshotForRun(id);
         if (current()) {
           snapshots.selectRead(durable, since, candidate => snapshotBelongsToWorkspace(candidate, targetRepo));
         }
       } catch { /* Keep the original planning error visible. */ }
     };
     const completion = run(async () => {
-      let confirmed = false;
       let reportedFailure = false;
       let failureSummary: PlanningSummary | undefined;
       try {
-        if (!current()) return;
+        if (!current() || !authorized()) {
+          draft?.restore(false, options.rawText ?? stripManagedAttachmentMentions(targetGoal));
+          return false;
+        }
+        const since = snapshots.capture();
         const signal = admission.attach();
         // Bind the submitted row before any terminal outcome, including a
         // Stop or failure. The view can be reopened while this request runs.
@@ -183,7 +187,7 @@ export function usePlannerLifecycle({
           canPreview: () => !liveRevision && !(isContinuing && state.approved && liveWorkRef.current),
           preview: snapshots.updateView, setRoute: setRouteType, updateStream: setPlannerStream, queueStream: queuePlannerStream,
           confirm(runId, repository) {
-            confirmed = true;
+            confirmedRun = runId;
             // Direct can receive only a terminal receipt after a lost stream.
             // A graph submission still waits for its own live attempt.
             admission.confirm(runId);
@@ -195,6 +199,7 @@ export function usePlannerLifecycle({
           },
           attemptAdmitted(runId, id) {
             admission.confirm(runId, id);
+            if (current() && !admission.stopping()) snapshots.push(runId);
             bindFollowUp(id);
           },
           started(runId, foreground) {
@@ -202,7 +207,6 @@ export function usePlannerLifecycle({
             recordRunToWorkspace(runId, targetRepo, truncateRunLabel(state.originalGoal || targetGoal), effectiveMode);
             if (!foreground) return;
             setPlannerStream(previous => ({ ...previous, runId }));
-            snapshots.updateView(previous => ({ ...previous, runId }));
             setSessionEntries(previous => {
               const updated = previous.map(entry => !entry.runId ? { ...entry, runId } : entry);
               messagesByRunRef.current.set(runId, updated);
@@ -210,15 +214,16 @@ export function usePlannerLifecycle({
             });
           },
           complete(snapshot, foreground, id) {
+            if (!snapshots.connected(since)) return;
             bindFollowUp(id);
             if (!foreground) {
               if (!provisionalId) recordRunToWorkspace(snapshot.runId, snapshot.config?.repository || targetRepo, undefined, effectiveMode);
-              snapshots.commit(snapshot, { view: "background" });
+              snapshots.commit(snapshot, { view: "background", since });
               return;
             }
             // Admission has already promoted a provisional view to its durable id.
-            const latest = publishRunReceipt(snapshot, { runId: snapshot.runId, generation: planningGeneration }).current();
-            setIsPlanning(false);
+            const latest = publishRunReceipt(snapshot, { runId: snapshot.runId, generation: planningGeneration }, { since }).current();
+            if (!admission.stopping()) setIsPlanning(false);
             if (latest) setRouteType(deduceRouteType(latest));
             if (id) setPlannerStream(previous => previous.representedPlanningIds.includes(id)
               ? previous : { ...previous, representedPlanningIds: [...previous.representedPlanningIds, id] });
@@ -230,16 +235,19 @@ export function usePlannerLifecycle({
           },
         }, revisionId);
         const bindTiming = dispatchTiming(effectiveMode === 'serial' ? 'direct' : 'planner', sentAt);
-        const snapshot = await planning.planGoalStream(request, onEvent, signal);
-        if (!current() || snapshots.isDeleted(snapshot.runId)) return;
+        const snapshot = await planning.planGoalStream(request, event => {
+          if (snapshots.connected(since)) onEvent(event);
+        }, signal);
+        if (admission.stopping()) await admission.settleStop();
+        if (signal.aborted || !current() || !snapshots.connected(since) || snapshots.isDeleted(snapshot.runId)) return;
         rememberMode(snapshot.runId, effectiveMode);
         setPlannerStream(previous => ({ ...previous, runId: snapshot.runId, items: closeThinkingItems(previous.items),
           stage: "completed", startedAt: undefined }));
       } catch (cause) {
-        const error = cause as { message?: string; name?: string; info?: { message?: string }; summary?: PlanningSummary; planningId?: string } | null;
+        const error = cause as { message?: string; name?: string; summary?: PlanningSummary; planningId?: string } | null;
         // Settle the workspace claim independently of visible error handling.
-        const disposition = planningFailureDisposition(cause, confirmed);
-        if (disposition === "rejected") draft?.restore(!!error?.info?.message?.startsWith("Extension draft not found"),
+        const disposition = planningFailureDisposition(cause, !!confirmedRun);
+        if (disposition === "rejected") draft?.restore(cause instanceof PlanningRequestError && cause.code === "NOT_FOUND",
           options.rawText ?? stripManagedAttachmentMentions(targetGoal));
         if (disposition === "unknown") draft?.uncertain();
         if (!current()) return;
@@ -247,12 +255,12 @@ export function usePlannerLifecycle({
         const errorMessage = draft && disposition === "unknown"
           ? t("送达状态未知，请检查对话后再重试：{0}", detail) : detail;
         void restoreCommittedGraph();
-        if (error?.name === "AbortError" || errorMessage.includes("AbortError") || errorMessage.includes("The user aborted a request") || isPlannerStop(errorMessage)) {
+        if (error?.name === "AbortError") {
           setPlannerStream(stopPlannerStream);
           return disposition !== "rejected";
         }
         setError(errorMessage);
-        if (provisionalId && !confirmed) failureSummary = error?.summary ?? {
+        if (provisionalId && !confirmedRun) failureSummary = error?.summary ?? {
           planningId: "", roles: {}, totalPlanningDuration: 0, modelDuration: 0, status: "failed", error: errorMessage,
           createdAt: Date.now(), repository: targetRepo, planType: effectiveMode, goal: targetGoal, runId: "",
         };
@@ -263,7 +271,7 @@ export function usePlannerLifecycle({
         admission.finish();
         draft?.release();
         endLocalWork(scope);
-        if (provisionalId && !confirmed) {
+        if (provisionalId && !confirmedRun) {
           removeProvisionalRunId(provisionalId, failureSummary);
           if (current()) setGoal(targetGoal);
         }
@@ -273,12 +281,13 @@ export function usePlannerLifecycle({
     return { accepted: true, completion };
   };
 
-  const continuePlanner = useStableCallback(() => {
-    const previous = plannerContinuation(state, failedPlanning);
+  const previous = plannerContinuation(state);
+  const source = captureDecision(state, visit);
+  const continuePlanner = () => {
     if (!previous) return false;
-    return startPlanGoal({ goal: previous.goal ?? (state.originalGoal || goal), options: {},
+    return startPlanGoal({ goal: previous.goal ?? (state.originalGoal || goal), options: {}, source,
       target: { kind: "continue", runId: state.runId, planningId: previous.planningId } }).accepted;
-  });
+  };
   const handlePlanGoal = (input: string, options?: PlannerStartOptions) =>
     startPlanGoal({ goal: input, options: { ...options, fromHome: true }, target: { kind: "new", mode: planMode } }).completion;
   return { startPlanGoal, handlePlanGoal, continuePlanner };

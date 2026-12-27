@@ -53,7 +53,7 @@ fn hiding_compile_skips_prewarm_even_with_history_and_model_only_saves() {
 }
 
 #[test]
-fn missing_or_invalid_settings_use_only_valid_event_model_settings() {
+fn missing_settings_use_event_model_but_invalid_settings_use_defaults() {
     let temp = tempfile::tempdir().unwrap();
     let mut runtime = Runtime::open_lazy(temp.path()).unwrap();
     runtime.state.config = Some(config("selected-project", "legacy-model"));
@@ -64,9 +64,13 @@ fn missing_or_invalid_settings_use_only_valid_event_model_settings() {
         assert!(configured_prewarm_config(&runtime).is_none());
         assert_eq!(runtime.state.config.as_ref().unwrap().model, "legacy-model");
         runtime.state.config = Some(config("selected-project", "provider/model"));
-        let warm = configured_prewarm_config(&runtime).unwrap();
-        assert_eq!(warm.repository, "selected-project");
-        assert_eq!(warm.model, "provider/model");
+        if saved.is_some() {
+            assert!(configured_prewarm_config(&runtime).is_none());
+        } else {
+            let warm = configured_prewarm_config(&runtime).unwrap();
+            assert_eq!(warm.repository, "selected-project");
+            assert_eq!(warm.model, "provider/model");
+        }
         runtime.state.config = Some(config("selected-project", "legacy-model"));
     }
     runtime.state.config = Some(config(" ", "provider/model"));

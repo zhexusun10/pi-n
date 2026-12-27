@@ -1,3 +1,4 @@
+import { fixtureFileChanges } from "./fixtures/current-api.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { expect } from "@playwright/test";
@@ -67,7 +68,7 @@ test("read images open directly from isolated summaries and detailed tool cards"
   } finally { await context.close(); }
 });
 
-test("read images from legacy logs label the current file and retry when reopened", { timeout: 30_000 }, async () => {
+test("a missing read image never opens the current workspace file", { timeout: 30_000 }, async () => {
   const path = "shots/a#50%?.png";
   const content = [
     JSON.stringify({ type: "tool_execution_start", toolCallId: "read", toolName: "read", args: { path: "@" + path } }),
@@ -80,11 +81,9 @@ test("read images from legacy logs label the current file and retry when reopene
       runId, executionId, projection, content, startOffset: 0, nextOffset: bytes, totalBytes: bytes, complete: true, status: "completed",
     }));
   try {
-    let missing = true;
     const requests = [];
     await page.route("**/api/get_workspace_image", async route => {
       requests.push(route.request().postDataJSON());
-      if (missing) return route.fulfill({ status: 404, json: { error: "File not found" } });
       await route.fulfill({ contentType: "image/png", body: png });
     });
     await page.getByTestId("collapse-cards-trigger").click();
@@ -94,146 +93,9 @@ test("read images from legacy logs label the current file and retry when reopene
     await expect(preview).toContainText("Unable to load image");
     await summary.click();
     await expect(preview).toHaveCount(0);
-    missing = false;
     await summary.click();
-    await expect(preview.locator("img")).toHaveJSProperty("naturalWidth", 1);
-    await expect(preview).toContainText("Preview of current file");
-    for (const request of requests) assert.deepEqual(request, { runId: "changes-run", executionId: "execution", path: "@" + path });
-    assert.deepEqual(errors, []);
-  } finally { await context.close(); }
-});
-
-test("collapsed conversations fetch compact transcripts without tool results and upgrade on demand", { timeout: 30_000 }, async () => {
-  const requests = [];
-  const compactLog = [
-    JSON.stringify({
-      type: "message_end",
-      message: {
-        role: "assistant",
-        content: [
-          { type: "thinking", thinking: "" },
-          { type: "toolCall", id: "c-1", name: "bash", arguments: { command: "npm test" } },
-        ],
-      },
-    }),
-    JSON.stringify({ type: "tool_execution_end", toolCallId: "c-1", toolName: "bash", isError: false }),
-    JSON.stringify({
-      type: "message_end",
-      message: { role: "assistant", content: [{ type: "text", text: "All tests passed." }] },
-    }),
-    JSON.stringify({
-      type: "message_end",
-      message: { role: "assistant", content: [{ type: "thinking", thinking: "" }] },
-    }),
-    JSON.stringify({
-      type: "message_end",
-      message: { role: "assistant", content: [{ type: "text", text: "Final wrap-up." }] },
-    }),
-  ].join("\n") + "\n";
-  const fullLog = [
-    JSON.stringify({
-      type: "message_end",
-      message: {
-        role: "assistant",
-        content: [
-          { type: "thinking", thinking: "Full chain of thought details." },
-          { type: "toolCall", id: "c-1", name: "bash", arguments: { command: "npm test" } },
-        ],
-      },
-    }),
-    JSON.stringify({
-      type: "tool_execution_end",
-      toolCallId: "c-1",
-      toolName: "bash",
-      isError: false,
-      result: { content: [{ type: "text", text: "FULL_TOOL_RESULT_PAYLOAD_OK " + "R".repeat(800) }], details: { exitCode: 0 } },
-    }),
-    JSON.stringify({
-      type: "message_end",
-      message: { role: "assistant", content: [{ type: "text", text: "All tests passed." }] },
-    }),
-    JSON.stringify({
-      type: "message_end",
-      message: { role: "assistant", content: [{ type: "thinking", thinking: "FULL_SECOND_THINKING_BODY" }] },
-    }),
-    JSON.stringify({
-      type: "message_end",
-      message: { role: "assistant", content: [{ type: "text", text: "Final wrap-up." }] },
-    }),
-  ].join("\n") + "\n";
-  const fullBytes = Buffer.from(fullLog).length;
-
-  const context = await ui.browser.newContext({ viewport: { width: 1280, height: 850 }, locale: "en-US" });
-  await context.addInitScript(() => {
-    localStorage.setItem("pi_n_language_v1", "en");
-    localStorage.setItem("pi_n_collapse_cards_v1", "1");
-  });
-  const errors = [];
-  let page;
-  await context.route("**/api/*", async route => {
-    const command = new URL(route.request().url()).pathname.slice(5);
-    if (command === "get_execution_output") {
-      const body = route.request().postDataJSON();
-      requests.push({ summaryOnly: Boolean(body.summaryOnly), tail: Boolean(body.tail), limit: body.limit });
-      if (body.summaryOnly) {
-        await route.fulfill({ json: { result: {
-          runId: body.runId, executionId: body.executionId,
-          content: compactLog, startOffset: 0, nextOffset: fullBytes, totalBytes: fullBytes,
-          complete: true, status: "completed", summaryOnly: true,
-        } } });
-      } else {
-        await new Promise(resolve => setTimeout(resolve, 90));
-        await route.fulfill({ json: { result: {
-          runId: body.runId, executionId: body.executionId,
-          content: fullLog, startOffset: 0, nextOffset: fullBytes, totalBytes: fullBytes,
-          complete: true, status: "completed",
-        } } });
-      }
-      return;
-    }
-    if (command === "get_file_changes") {
-      const body = route.request().postDataJSON();
-      const summary = await page.evaluate(() => window.changesAudit.summary);
-      await route.fulfill({ json: { result: { runId: body.runId, executionId: null, executionIds: body.executionIds ?? null, summary } } });
-      return;
-    }
-    const defaults = { list_files: { files: [] }, list_skills: { skills: [] }, get_merger_prompt: { prompt: "Resolve the conflict." } };
-    await route.fulfill({ json: { result: defaults[command] ?? {} } });
-  });
-  page = await context.newPage();
-  page.on("pageerror", error => errors.push(String(error)));
-  try {
-    await page.goto(`${ui.origin}/__changes?mode=node&settled=1&bytes=${fullBytes}`, { waitUntil: "domcontentloaded" });
-    await page.locator(".initial-query-scroll.conversation-ready").waitFor();
-
-    // Opening with cards collapsed fetches ONLY summary-only output (never full tool results)
-    // and requests the larger summary history window (1 MiB compacted).
-    assert.equal(requests.length, 1);
-    assert.equal(requests[0].summaryOnly, true);
-    assert.equal(requests[0].limit, 1024 * 1024);
-    await expect(page.getByText("All tests passed.")).toBeVisible();
-    const summaries = page.getByTestId("activity-summary-trigger");
-    await expect(summaries).toHaveCount(2);
-    await expect(summaries.nth(0)).toContainText("Ran npm test");
-    await expect(summaries.nth(1)).toContainText("Thought");
-
-    // Clicking the thinking-only summary triggers an on-demand full upgrade
-    // whose response arrives mid-animation and shifts the thinking block's
-    // byte offset. The summary must stay expanded (never expand halfway and
-    // snap back closed) and expose the full thinking body.
-    await summaries.nth(1).click();
-    await expect.poll(() => requests.some(req => !req.summaryOnly)).toBe(true);
-    await page.waitForTimeout(320);
-    await expect(summaries.nth(1)).toHaveAttribute("aria-expanded", "true");
-    const thinkingToggle = page.getByTestId("activity-summary-cards").locator(".thinking-card-header");
-    await thinkingToggle.click();
-    await expect(page.getByText("FULL_SECOND_THINKING_BODY")).toBeVisible();
-
-    // Expanding the first summary exposes the already-upgraded tool result too.
-    await summaries.nth(0).click();
-    const toolHeader = page.getByTestId("activity-summary-cards").first().getByTestId("tool-call-card").locator(".tool-call-header");
-    await toolHeader.click();
-    await expect(page.getByText(/FULL_TOOL_RESULT_PAYLOAD_OK/)).toBeVisible();
+    await expect(preview).toContainText("Unable to load image");
+    assert.deepEqual(requests, []);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
@@ -318,13 +180,13 @@ test("collapsed summary rows with raw ranges hydrate only the clicked group with
       await route.fulfill({ json: { result: {
         runId: body.runId, executionId: body.executionId,
         content: summaryLog, startOffset: 0, nextOffset: 5000, totalBytes: 5000,
-        complete: true, status: "completed", summaryOnly: true, projection: "summary",
+        complete: true, status: "completed", projection: "summary",
       } } });
       return;
     }
     if (command === "get_file_changes") {
       const summary = await page.evaluate(() => window.changesAudit.summary);
-      await route.fulfill({ json: { result: { runId: body.runId, executionId: null, executionIds: body.executionIds ?? null, summary } } });
+      await route.fulfill({ json: { result: fixtureFileChanges(body, summary) } });
       return;
     }
     await route.fulfill({ json: { result: { list_files: { files: [] }, list_skills: { skills: [] } }[command] ?? {} } });
@@ -349,7 +211,7 @@ test("collapsed summary rows with raw ranges hydrate only the clicked group with
     // Expanding the second summary hydrates ONLY [2000, 3200] — never re-fetching full output.
     await summaries.nth(1).click();
     await expect.poll(() => requests.some(req => Array.isArray(req.ranges))).toBe(true);
-    assert.equal(requests.some(req => !req.summaryOnly && !req.ranges && req.projection !== "cards"), false,
+    assert.equal(requests.some(req => !req.ranges && !req.projection), false,
       "must not upgrade whole execution to raw full log");
     const hydrateReq = requests.find(req => Array.isArray(req.ranges));
     assert.deepEqual(hydrateReq.ranges, [[2000, 3200]]);
@@ -381,9 +243,9 @@ test("Code Mode groups nested calls inside a summary and loads only the opened r
   const page = await context.newPage();
   await context.route("**/api/*", async route => {
     const command = new URL(route.request().url()).pathname.slice(5);
-    const { runId, executionId, executionIds, ranges, summaryOnly } = route.request().postDataJSON();
+    const { runId, executionId, ranges, projection } = route.request().postDataJSON();
     if (command === "get_execution_output") {
-      requests.push(ranges ?? (summaryOnly ? "summary" : "full"));
+      requests.push(ranges ?? projection ?? "full");
       const content = ranges ? ranges.map(([start]) => {
         const { range, ...read } = reads.find(item => item.range[0] === start);
         return JSON.stringify({ type: "tool_execution_end", ...read, piNRawRange: range,
@@ -391,11 +253,11 @@ test("Code Mode groups nested calls inside a summary and loads only the opened r
       }).join("") : summary;
       return route.fulfill({ json: { result: { runId, executionId, content, totalBytes: 3000, complete: true,
         status: "completed", startOffset: ranges?.[0][0] ?? 0, nextOffset: ranges?.at(-1)[1] ?? 3000,
-        summaryOnly: !ranges, projection: ranges ? "hydrated" : "summary" } } });
+        projection: ranges ? "hydrated" : "summary" } } });
     }
     if (command === "get_file_changes") {
       const summary = await page.evaluate(() => window.changesAudit.summary);
-      return route.fulfill({ json: { result: { runId, executionIds: executionIds ?? null, executionId: null, summary } } });
+      return route.fulfill({ json: { result: fixtureFileChanges(route.request().postDataJSON(), summary) } });
     }
     return route.fulfill({ json: { result: {} } });
   });
@@ -479,7 +341,7 @@ for (const source of ["live", "prefetched cards", "cached cards"]) {
         }, { tail, tailStart, originalEnd });
       }
       const detail = page.waitForResponse(response => response.url().endsWith("/get_execution_output")
-        && !response.request().postDataJSON().summaryOnly, { timeout: 5_000 });
+        && response.request().postDataJSON().projection !== "summary", { timeout: 5_000 });
       await toggle.click();
       await (await detail).finished();
       await expect(summary).toHaveCount(0);
@@ -503,8 +365,12 @@ for (const source of ["live", "prefetched cards", "cached cards"]) {
   });
 }
 
-test("expanded settled history uses CardShell projection and hydrates large cards on click", { timeout: 30_000 }, async () => {
+for (const interrupted of [false, true]) test(interrupted
+  ? "retrying a failed card read reissues its ranges without reloading the transcript"
+  : "expanded settled history uses CardShell projection and hydrates large cards on click",
+  { timeout: 30_000 }, async () => {
   const requests = [];
+  let failHydration = interrupted;
   const cardsShellLog = [
     JSON.stringify({
       type: "tool_execution_start",
@@ -554,6 +420,11 @@ test("expanded settled history uses CardShell projection and hydrates large card
     if (command === "get_execution_output") {
       requests.push(body);
       if (Array.isArray(body.ranges)) {
+        if (failHydration) {
+          await new Promise(resolve => setTimeout(resolve, 100));
+          await route.fulfill({ status: 400, json: { error: "Card unavailable" } });
+          return;
+        }
         await route.fulfill({ json: { result: {
           runId: body.runId, executionId: body.executionId,
           content: JSON.stringify({
@@ -578,7 +449,7 @@ test("expanded settled history uses CardShell projection and hydrates large card
     }
     if (command === "get_file_changes") {
       const summary = await page.evaluate(() => window.changesAudit.summary);
-      await route.fulfill({ json: { result: { runId: body.runId, executionId: null, executionIds: body.executionIds ?? null, summary } } });
+      await route.fulfill({ json: { result: fixtureFileChanges(body, summary) } });
       return;
     }
     await route.fulfill({ json: { result: { list_files: { files: [] }, list_skills: { skills: [] } }[command] ?? {} } });
@@ -608,6 +479,17 @@ test("expanded settled history uses CardShell projection and hydrates large card
     await cards.nth(1).locator(".tool-call-header").click();
     await expect.poll(() => requests.some(req => Array.isArray(req.ranges))).toBe(true);
     assert.deepEqual(requests.find(req => Array.isArray(req.ranges)).ranges, [[400, 8400]]);
+    if (interrupted) {
+      const alert = page.getByRole("alert");
+      await expect(alert).toContainText("Card unavailable");
+      await page.waitForTimeout(350);
+      failHydration = false;
+      assert.equal(requests.length, 2, "the open-card effect must not retry a failed click");
+      await alert.getByRole("button", { name: "Retry" }).click();
+      await expect(alert).toHaveCount(0);
+      await expect.poll(() => requests.length).toBe(3);
+      assert.deepEqual(requests[2], requests[1]);
+    }
     await expect(page.getByText(/HYDRATED_LARGE_BASH_OUTPUT_OK/)).toBeVisible();
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
@@ -700,13 +582,13 @@ async function checkRunningToolResult(nested) {
         runId: body.runId, executionId: body.executionId,
         content,
         startOffset, nextOffset: totalBytes, totalBytes,
-        complete: true, status: "running", summaryOnly: true, projection: "summary",
+        complete: true, status: "running", projection: "summary",
       } } });
       return;
     }
     if (command === "get_file_changes") {
       const summary = await page.evaluate(() => window.changesAudit.summary);
-      await route.fulfill({ json: { result: { runId: body.runId, executionId: null, executionIds: body.executionIds ?? null, summary } } });
+      await route.fulfill({ json: { result: fixtureFileChanges(body, summary) } });
       return;
     }
     await route.fulfill({ json: { result: {} } });

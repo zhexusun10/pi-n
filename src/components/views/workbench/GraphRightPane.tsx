@@ -41,7 +41,7 @@ type GraphRightPaneProps = {
     changesOverlaySettled: boolean;
   };
   graph: {
-    state: Pick<Snapshot, "graph" | "config" | "approved" | "phase" | "runMetrics" | "paused" | "events" | "nodes" | "reviewState">;
+    state: Pick<Snapshot, "graph" | "config" | "approved" | "phase" | "runMetrics" | "paused" | "events" | "nodes">;
     draftFeedbackEnabled: boolean;
     paneRef: RefObject<HTMLDivElement | null>;
     canvasRef: RefObject<HTMLDivElement | null>;
@@ -130,7 +130,8 @@ export function GraphRightPane({
                           type="button"
                           className="icon-button"
                           aria-label={t("编辑 Graph IR")}
-                          title={footer.editReason ?? t("编辑 Graph IR")} disabled={!footer.canEditGraph}
+                          title={footer.editReason ?? t("编辑 Graph IR")}
+                          disabled={!footer.canOpenEditor}
                           onClick={graph.onOpenEditor}
                         >
                           <Code2 size={16} />
@@ -190,10 +191,7 @@ export function GraphRightPane({
                               <><AlertCircle size={12} aria-hidden="true" />{t("回写失败，需要处理")}</>
                             ) : publicationWorking ? (
                               <><Loader2 size={12} className="spin" aria-hidden="true" />{publicationMerging ? t("merger 正在修复冲突") : t("正在写回工作文件夹")}</>
-                            ) : state.reviewState?.status === "pending" ? t("已交付，等待验收")
-                              : state.reviewState?.status === "running" ? t("正在验收")
-                              : state.reviewState?.status === "unverified" ? t("验收未完成")
-                              : graphPhase === "planning" ? t("规划中")
+                            ) : graphPhase === "planning" ? t("规划中")
                               : graphPhase === "running" ? t("确定性运行时正在推进")
                                 : graphPhase === "followup" && !usesDependencyScheduling(state.graph) ? t("源目录直改中（无快照）")
                                   : graphPhase === "needs_attention" ? t("执行已停止，请检查失败或阻塞节点")
@@ -236,8 +234,6 @@ export function GraphRightPane({
                                 {controlPending ? <Loader2 size={13} className="spin" /> : canContinue ? <Play size={13} /> : <Pause size={13} />}
                                 {controlPending === "pause" || graphPhase === "pausing" ? t("正在暂停")
                                   : controlPending === "resume" ? t("正在继续")
-                                    : canContinue && state.reviewState?.status === "unverified" &&
-                                      state.reviewState.retry === "resume" ? t("重新验收")
                                     : canContinue ? t("继续") : t("暂停")}
                               </button>
                             ) : null}

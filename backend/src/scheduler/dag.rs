@@ -450,7 +450,7 @@ impl Ranked {
                 Selection::CheckTerminals
             }
         };
-        if mode == DispatchMode::CurrentPrivateBatch {
+        if mode == DispatchMode::PublicationOnly {
             return idle();
         }
         if self.decision.slots == 0 || state.stop_requested || state.paused {

@@ -1,5 +1,5 @@
 //! The event transaction owns lineage and provisional turn evidence. The Run
-//! owner seals the final evidence only after planner/driver teardown. Only the
+//! owner seals at delivery before background review, or at teardown. Only the
 //! file watcher transfers sealed turns to the receiver, in sequence order.
 use super::*;
 use crate::store::{
@@ -13,6 +13,7 @@ const TURN: &str = "ambient.turn";
 pub(in crate::server) struct Turns(pub PathBuf);
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Candidate {
     subscriptions: Vec<(String, String)>,
     needs_log: bool,
@@ -20,10 +21,6 @@ struct Candidate {
     // provisional turn. Only crash recovery needs this early boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recovery_log: Option<(String, u64)>,
-    // Older candidates captured cancellation separately. New terminal
-    // events already carry this fact for every reader, including recovery.
-    #[serde(default, skip_serializing)]
-    planner_stop: bool,
 }
 
 fn input(kind: &EventKind) -> bool {
@@ -59,7 +56,7 @@ impl Producer for Turns {
                 }
             }
         });
-        if let Some(index) = kinds.iter().rposition(EventKind::turn_evidence) {
+        if let Some(index) = kinds.iter().rposition(|kind| kind.turn_evidence(state.stop_requested)) {
             let repo = kinds[..=index]
                 .iter()
                 .rev()
@@ -77,7 +74,6 @@ impl Producer for Turns {
                     needs_log,
                     recovery_log: capture_log(&self.0, state, needs_log)
                         .and_then(|(file, end)| Some((file.to_str()?.to_owned(), end))),
-                    planner_stop: false,
                 };
                 messages.push(Message {
                     index,
@@ -151,8 +147,7 @@ impl Seal {
                 )
             })
         {
-            // Only use the freshly validated path. Older candidates without
-            // a matching boundary still deliver the notification without a log.
+            // Never expose bytes beyond the captured turn boundary.
             self.source_log = candidate.and_then(|c| {
                 let (path, end) = c.recovery_log?;
                 (file == Path::new(&path) && end <= *len).then(|| (file.clone(), end))
@@ -162,27 +157,15 @@ impl Seal {
     }
 }
 
-pub(super) fn seal(
-    store: &Store,
-    root: &Path,
-    state: &Snapshot,
-    planner_stop: bool,
-) -> Result<(), String> {
+pub(super) fn seal(store: &Store, root: &Path, state: &Snapshot) -> Result<(), String> {
     let Some((seq, payload)) = store.provisional(&state.run_id, TURN)? else {
         return Ok(());
     };
-    seal_candidate(
-        store,
-        root,
-        state,
-        Settlement::Live { planner_stop },
-        seq,
-        &payload,
-    )
+    seal_candidate(store, root, state, Settlement::Live, seq, &payload)
 }
 
 enum Settlement {
-    Live { planner_stop: bool },
+    Live,
     Recovery,
 }
 
@@ -197,11 +180,7 @@ fn seal_candidate(
     // Keep a damaged terminal candidate for per-item quarantine. Never
     // authorize log access based on an unreadable subscription payload.
     let candidate = serde_json::from_slice::<Candidate>(payload).ok();
-    let planner_stop = matches!(settlement, Settlement::Live { planner_stop: true });
-    let outcome = terminal(
-        state,
-        planner_stop || candidate.as_ref().is_some_and(|c| c.planner_stop),
-    );
+    let outcome = terminal(state);
     let encoded = match (outcome, &state.config) {
         (Some((id, status)), Some(config)) if seq == id => {
             let mut seal = Seal::capture(

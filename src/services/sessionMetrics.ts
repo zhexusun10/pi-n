@@ -222,16 +222,14 @@ const emptyUsage = (): TokenUsage => ({
 function sumUsage(usages: readonly TokenUsage[]): TokenUsage {
   const total = emptyUsage();
   for (const usage of usages) {
-    total.input += usage.input ?? 0;
-    total.output += usage.output ?? 0;
-    total.cacheRead += usage.cacheRead ?? 0;
-    total.cacheWrite += usage.cacheWrite ?? 0;
-    total.reasoning += usage.reasoning ?? 0;
-    total.totalTokens += usage.totalTokens ?? 0;
+    total.input += usage.input;
+    total.output += usage.output;
+    total.cacheRead += usage.cacheRead;
+    total.cacheWrite += usage.cacheWrite;
+    total.reasoning += usage.reasoning;
+    total.totalTokens += usage.totalTokens;
+    total.consumedTokens += usage.consumedTokens;
   }
-  // Consumed tokens are defined as the one-time parts of this sum; per-attempt
-  // fields stay authoritative for their own rows but need not all exist.
-  total.consumedTokens = total.input + total.output + total.cacheWrite;
   return total;
 }
 
@@ -271,15 +269,5 @@ export function plannerSessionUsageThrough(
 
 /** Add another reporting window to an existing session total. */
 export function addTokenUsage(base: TokenUsage, extra: TokenUsage): TokenUsage {
-  const total: TokenUsage = {
-    input: (base.input ?? 0) + (extra.input ?? 0),
-    output: (base.output ?? 0) + (extra.output ?? 0),
-    cacheRead: (base.cacheRead ?? 0) + (extra.cacheRead ?? 0),
-    cacheWrite: (base.cacheWrite ?? 0) + (extra.cacheWrite ?? 0),
-    reasoning: (base.reasoning ?? 0) + (extra.reasoning ?? 0),
-    totalTokens: (base.totalTokens ?? 0) + (extra.totalTokens ?? 0),
-    consumedTokens: 0,
-  };
-  total.consumedTokens = total.input + total.output + total.cacheWrite;
-  return total;
+  return sumUsage([base, extra]);
 }

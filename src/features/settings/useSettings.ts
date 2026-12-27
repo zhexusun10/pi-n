@@ -9,15 +9,12 @@ import { defaultConfig, normalizeMaxFeedback, normalizeMaxParallel, type Bootstr
 import type { WorkspaceStore } from "../workspace/workspaceStore";
 
 function normalized(config: Config): Config {
-  const next = {
+  return {
     ...config, repository: normalizeWorkspacePath(config.repository),
-    feedbackEnabled: config.feedbackEnabled ?? true,
+    feedbackEnabled: config.feedbackEnabled ?? false,
+    isolatedWorkspacesEnabled: config.isolatedWorkspacesEnabled ?? false,
     maxFeedback: normalizeMaxFeedback(config.maxFeedback), maxParallel: normalizeMaxParallel(config.maxParallel),
   };
-  // Older backends can send retired Run options in the bootstrap defaults.
-  if ("isolateParallelNodes" in next) delete next.isolateParallelNodes;
-  if ("strictWorkspaceIsolation" in next) delete next.strictWorkspaceIsolation;
-  return next;
 }
 
 // A conversation without an override keeps the model composition it was

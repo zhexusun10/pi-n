@@ -18,9 +18,7 @@ fn is_default_restart_delay(ms: &u64) -> bool {
 
 impl Definition {
     pub(super) fn restart_delay_ms(&self) -> u64 {
-        self.compact
-            .as_ref()
-            .map_or(DEFAULT_RESTART_DELAY_MS, |plan| plan.restart_delay_ms)
+        self.compact.restart_delay_ms
     }
 }
 
@@ -285,33 +283,10 @@ pub(super) fn parse(bytes: &[u8], current: Option<&str>) -> Result<Definition, P
                 "Use on, listen, handler, prompt and target directly at the top level.",
             ));
         }
-        // A missing selector must not send new authors to the legacy schema.
-        // All valid legacy definitions have wakeEvent and no compact-only keys.
-        if value.get("wakeEvent").is_none()
-            || [
-                "listen",
-                "reentrant",
-                "restartDelayMs",
-                "handler",
-                "prompt",
-                "target",
-                "project",
-            ]
-            .iter()
-            .any(|k| value.get(*k).is_some())
-        {
-            return Err(Problem::missing_on(
-                !value["listen"].is_null(),
-                !value["prompt"].is_null() || !value["handler"].is_null(),
-            ));
-        }
-        let legacy = || {
-            Problem::new("invalid_legacy","$","Invalid legacy Hook definition",
-            "Check wakeEvent, name and dynamicPrompt or triggerScript. For the current format use on with handler or prompt.")
-        };
-        let def: Definition = serde_json::from_slice(bytes).map_err(|_| legacy())?;
-        def.validate().map_err(|_| legacy())?;
-        return Ok(def);
+        return Err(Problem::missing_on(
+            !value["listen"].is_null(),
+            !value["prompt"].is_null() || !value["handler"].is_null(),
+        ));
     }
     // Keep the original parser (including duplicate-key rejection) authoritative.
     let manifest: Manifest =
@@ -416,10 +391,6 @@ pub(super) fn parse(bytes: &[u8], current: Option<&str>) -> Result<Definition, P
         } else {
             Source::External {}
         },
-        wake_event: wake::Events::One("*".into()),
-        match_fields: Map::new(),
-        condition: None,
-        trigger_script: None,
         inputs,
         dynamic_prompt,
         mode: None,
@@ -428,7 +399,7 @@ pub(super) fn parse(bytes: &[u8], current: Option<&str>) -> Result<Definition, P
         planner_model: None,
         planner_thinking_level: None,
         target_run_id: None,
-        compact: Some(plan),
+        compact: plan,
     };
     if let Some(target) = manifest.target {
         target
@@ -479,7 +450,7 @@ pub(super) fn handle(
     event: &HookEvent,
     context: &trigger_script::Context<'_>,
 ) -> Result<(Decision, bool), String> {
-    let plan = def.compact.as_ref().ok_or("No handler plan")?;
+    let plan = &def.compact;
     let output = match plan.handler.as_ref().ok_or("Missing handler")? {
         Program::Script(path) => context.script_output(path)?,
         Program::Command { program, args } => {
@@ -534,15 +505,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ambient_compact_utf8_bom_does_not_change_compact_or_legacy_snapshots() {
-        for manifest in [
-            r#"{"on":"one","prompt":"确认"}"#,
-            r#"{"name":"old","wakeEvent":"one","dynamicPrompt":"确认"}"#,
-        ] {
-            let original = parse(manifest.as_bytes(), None).unwrap();
-            let windows = parse(format!("\u{feff}{manifest}\r\n").as_bytes(), None).unwrap();
-            assert_eq!(json!(original), json!(windows));
-        }
+    fn ambient_compact_requires_current_manifest_with_or_without_bom() {
+        let manifest = r#"{"on":"one","prompt":"确认"}"#;
+        let original = parse(manifest.as_bytes(), None).unwrap();
+        let windows = parse(format!("\u{feff}{manifest}\r\n").as_bytes(), None).unwrap();
+        assert_eq!(json!(original), json!(windows));
+        let retired = r#"{"name":"old","wakeEvent":"one","dynamicPrompt":"确认"}"#;
+        assert!(parse(retired.as_bytes(), None).is_err());
+        assert!(parse(format!("\u{feff}{retired}").as_bytes(), None).is_err());
     }
 
     #[test]
@@ -639,7 +609,7 @@ mod tests {
             {"stdout":"scripts/events.py"}, {"stdout":{"program":"node","args":["events.js"]}}]);
         let body = json!({"on":["pi:*","*"],"listen":listen,"handler":"scripts/process.py"});
         let def = parse(body.to_string().as_bytes(), None).unwrap();
-        let plan = def.compact.unwrap();
+        let plan = def.compact;
         assert_eq!(json!(plan.listeners), listen);
         assert!(matches!(
             plan.listeners.as_slice(),
@@ -694,7 +664,7 @@ mod tests {
         let (run, task) = prepare();
         assert_ne!(run, prepare().0);
         assert_eq!(
-            task.finish(None, inputs::resolver(&def.inputs, &context))
+            task.finish(inputs::resolver(&def.inputs, &context))
                 .unwrap(),
             "42: rules {{payload.ticket}}"
         );
@@ -738,7 +708,7 @@ mod tests {
             panic!()
         };
         assert_eq!(
-            default.finish(None, |_| unreachable!()).unwrap(),
+            default.finish(|_| unreachable!()).unwrap(),
             "default one"
         );
         assert!(decide("", Some("{{data}}")).is_err());
@@ -761,7 +731,7 @@ mod tests {
             panic!()
         };
         assert_eq!(
-            t.finish(None, |_| unreachable!()).unwrap(),
+            t.finish(|_| unreachable!()).unwrap(),
             "{{event.id}} ok"
         );
         let (def, Decision::Wake(t), true) = decide(
@@ -772,7 +742,7 @@ mod tests {
             panic!()
         };
         assert_eq!(
-            t.finish(None, |_| unreachable!()).unwrap(),
+            t.finish(|_| unreachable!()).unwrap(),
             "literal {{payload.result}}"
         );
         assert_eq!(def.target_run_id, Some(run.clone()));

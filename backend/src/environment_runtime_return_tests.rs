@@ -1,23 +1,5 @@
 use super::*;
 
-fn returned(paths: &[&Path], roots: &[(&str, &Path)]) -> RuntimeEvidence {
-    let files: BTreeMap<_, _> = paths
-        .iter()
-        .map(|path| (text(&canonical(path).unwrap()), blob(path)))
-        .collect();
-    let references: BTreeMap<_, _> = paths
-        .iter()
-        .map(|path| (text(path), text(&canonical(path).unwrap())))
-        .collect();
-    let proof = serde_json::json!({"schema":3,"files":files,"references":references});
-    let mut output = MARKER.to_vec();
-    output.extend_from_slice(&serde_json::to_vec(&proof).unwrap());
-    output.extend_from_slice(b"\0legacy ABI\n");
-    let (value, abi) = RuntimeEvidence::from_probe(&output, roots).unwrap();
-    assert_eq!(abi, b"legacy ABI\n");
-    value
-}
-
 #[test]
 fn native_runtime_return_selectors_preserve_missing_roots_but_reject_external_retarget() {
     let temp = tempfile::tempdir().unwrap();
@@ -32,7 +14,7 @@ fn native_runtime_return_selectors_preserve_missing_roots_but_reject_external_re
     let s_alias = temp.path().join("S-selected");
     crate::path_safety::directory_link(&work.join("env"), &w_alias);
     crate::path_safety::directory_link(&state.join("env"), &s_alias);
-    let evidence = returned(
+    let evidence = observed(
         &[&w_alias.join("native"), &s_alias.join("native")],
         &[("workspace", &work), ("state", &state)],
     );
@@ -109,7 +91,7 @@ fn native_runtime_return_projection_uses_the_links_e_will_restore_not_obsolete_e
     let external = temp.path().join("external-detour");
     crate::path_safety::directory_link(&work.join("env/real"), &external);
     crate::path_safety::directory_link(&external, &work.join("env/alias"));
-    let evidence = returned(&[&work.join("env/alias/native")], &[("workspace", &work)]);
+    let evidence = observed(&[&work.join("env/alias/native")], &[("workspace", &work)]);
     let roots = BTreeMap::from([("workspace".into(), work.clone())]);
     let layouts = BTreeMap::from([(
         "workspace".into(),
@@ -158,7 +140,7 @@ fn native_runtime_return_project_paths_remain_staged_and_caches_are_not_reconstr
         ("workspace".into(), work.clone()),
         ("state".into(), state.clone()),
     ]);
-    let evidence = returned(
+    let evidence = observed(
         &[&alias.join("native"), &state.join("home/cache/native")],
         &[("workspace", &work), ("state", &state)],
     );
@@ -222,7 +204,7 @@ fn native_runtime_return_projection_does_not_delay_known_external_failures_behin
     let alias = temp.path().join("external-selector");
     crate::path_safety::directory_link(&host, &alias);
     crate::path_safety::directory_link(&alias, &work.join("project-link"));
-    let evidence = returned(
+    let evidence = observed(
         &[&work.join("project-link/native")],
         &[("workspace", &work)],
     );
@@ -257,7 +239,7 @@ fn native_runtime_return_projection_keeps_native_parent_and_cycle_semantics() {
     fs::write(work.join("env/native"), "native bytes").unwrap();
     let alias = temp.path().join("selected");
     crate::path_safety::directory_link(&work.join("env/step"), &alias);
-    let evidence = returned(&[&alias.join("../native")], &[("workspace", &work)]);
+    let evidence = observed(&[&alias.join("../native")], &[("workspace", &work)]);
     let roots = BTreeMap::from([("workspace".into(), work.clone())]);
     let layouts = BTreeMap::from([(
         "workspace".into(),
@@ -310,7 +292,7 @@ fn native_runtime_return_projection_keeps_win32_parent_semantics() {
     crate::path_safety::directory_link(&work.join("env/step"), &alias);
     let requested = alias.join("../native");
     assert_eq!(fs::read_to_string(&requested).unwrap(), "selected by Win32");
-    let evidence = returned(&[&requested], &[("workspace", &work)]);
+    let evidence = observed(&[&requested], &[("workspace", &work)]);
     let files = Files::environment(&temp.path().join("store"), &[], &[]).unwrap();
     let version = uuid::Uuid::new_v4().to_string();
     files.capture_empty(&version).unwrap();
@@ -334,7 +316,7 @@ fn native_runtime_return_projection_bounds_external_cycles() {
     fs::write(work.join("env/native"), "native bytes").unwrap();
     let alias = temp.path().join("selected");
     crate::path_safety::directory_link(&work.join("env"), &alias);
-    let evidence = returned(&[&alias.join("native")], &[("workspace", &work)]);
+    let evidence = observed(&[&alias.join("native")], &[("workspace", &work)]);
     let roots = BTreeMap::from([("workspace".into(), work)]);
     let layouts = BTreeMap::from([(
         "workspace".into(),
@@ -367,7 +349,7 @@ fn native_runtime_return_projection_cannot_borrow_a_live_link_missing_from_histo
     fs::write(work.join("env/real/native"), "native bytes").unwrap();
     let alias = work.join("env/selected");
     crate::path_safety::directory_link(&work.join("env/real"), &alias);
-    let evidence = returned(&[&alias.join("native")], &[("workspace", &work)]);
+    let evidence = observed(&[&alias.join("native")], &[("workspace", &work)]);
     let roots = BTreeMap::from([("workspace".into(), work.clone())]);
     let layouts = BTreeMap::from([(
         "workspace".into(),
@@ -421,25 +403,23 @@ fn native_runtime_return_projection_cannot_borrow_a_live_link_missing_from_histo
 }
 
 #[test]
-fn native_runtime_return_projection_requires_complete_metadata_and_preserves_schema_two_limits() {
+fn native_runtime_return_projection_requires_complete_metadata_and_rejects_unsupported_schema() {
     let temp = tempfile::tempdir().unwrap();
     let work = temp.path().join("W");
     fs::create_dir_all(work.join("env")).unwrap();
     fs::write(work.join("env/native"), "bytes").unwrap();
     let alias = temp.path().join("selected");
     crate::path_safety::directory_link(&work.join("env"), &alias);
-    let latest = returned(&[&alias.join("native")], &[("workspace", &work)]);
+    let latest = observed(&[&alias.join("native")], &[("workspace", &work)]);
     let mut value = serde_json::to_value(&latest).unwrap();
     value["selectors"] = serde_json::json!([]);
     assert!(serde_json::from_value::<RuntimeEvidence>(value.clone())
         .unwrap()
         .validate()
         .is_err());
-    value["schema"] = 2.into();
+    value["schema"] = 999.into();
     value.as_object_mut().unwrap().remove("externalSelectors");
-    let old: RuntimeEvidence = serde_json::from_value(value).unwrap();
-    old.validate().unwrap();
-    let old_bytes = serde_json::to_vec(&old).unwrap();
+    assert!(serde_json::from_value::<RuntimeEvidence>(value).is_err());
     let roots = BTreeMap::from([("workspace".into(), work.clone())]);
     let layouts = BTreeMap::from([(
         "workspace".into(),
@@ -453,10 +433,7 @@ fn native_runtime_return_projection_requires_complete_metadata_and_preserves_sch
         .capture_roots(&roots, &layouts, &version, &[])
         .unwrap();
     crate::path_safety::remove_directory_link(&alias);
-    old.preflight(&files, &version, "workspace", &roots)
-        .unwrap();
     assert!(latest
         .preflight(&files, &version, "workspace", &roots)
         .is_err());
-    assert_eq!(serde_json::to_vec(&old).unwrap(), old_bytes);
 }

@@ -446,8 +446,6 @@ fn poisoned_unrecorded_shadow_head_recovers_prior_recorded_ancestor_for_composit
     )
     .unwrap();
 
-    // Simulate a legacy/crashed snapshot that advanced shadow HEAD to a commit
-    // without an `agent-views` record (whose parent is `base`).
     let tree = workspace::repository_git(&repo, &["rev-parse", &format!("{base}^{{tree}}")]).unwrap();
     let poisoned = workspace::repository_git(
         &repo,

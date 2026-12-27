@@ -1,3 +1,4 @@
+import { fixtureFileChanges } from "./fixtures/current-api.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { expect } from "@playwright/test";
@@ -314,8 +315,7 @@ for (const [mode, phase] of [["merger", "completed"], ["node", "followup"]]) {
 test("loading a second file page keeps the backend's path order across case and Unicode", async () => {
   const first = Array.from({ length: 60 }, (_, i) => `Z/${String(i).padStart(2, "0")}.ts`);
   const paths = [...first, "a.ts", "Ａ.ts", "😀.ts"];
-  const { page, context, errors } = await fixture("serial&settled=1", undefined, ({ offset = 0, limit = 60 }) =>
-    ({ ...changesResult(paths.slice(offset, offset + limit), paths.length), orderVersion: "test", offset }));
+  const { page, context, errors } = await fixture("serial&settled=1", undefined, () => changesResult(paths));
   try {
     await page.getByTestId("workspace-changes-trigger").click();
     await expect.poll(() => filePaths(page)).toEqual(first);
@@ -547,8 +547,7 @@ for (const mode of ["serial", "planner"]) {
       if (command === "get_file_changes") {
         const body = route.request().postDataJSON();
         const summary = await page.evaluate(() => window.changesAudit.summary);
-        await route.fulfill({ json: { result: { runId: body.runId, executionId: null,
-          executionIds: body.executionIds ?? null, summary } } });
+        await route.fulfill({ json: { result: fixtureFileChanges(body, summary) } });
         return;
       }
       if (command === "get_file_diff") {
@@ -810,7 +809,7 @@ test("large file diffs render progressively in chunks to keep DOM cost low", { t
     binary: false,
     truncated: false,
     hiddenLines: 0,
-    lines: [{ kind: "note", text: "CRLF line ending" }, ...largeLines],
+    lines: largeLines,
   }));
   try {
     await page.getByTestId("workspace-changes-trigger").click();
@@ -1088,7 +1087,7 @@ for (const viewportWidth of [1000, 1280]) test(`toggling File changes resizes th
     }
     if (command === "get_file_changes") {
       const summary = await page.evaluate(() => window.changesAudit.summary);
-      await route.fulfill({ json: { result: { runId: body.runId, executionId: null, executionIds: body.executionIds ?? null, summary } } });
+      await route.fulfill({ json: { result: fixtureFileChanges(body, summary) } });
       return;
     }
     await route.fulfill({ json: { result: {} } });
@@ -1195,7 +1194,7 @@ for (const reducedMotion of ["no-preference", "reduce"]) test(`toggling File cha
     }
     if (command === "get_file_changes") {
       const summary = await page.evaluate(() => window.changesAudit.summary);
-      await route.fulfill({ json: { result: { runId: body.runId, executionId: null, executionIds: body.executionIds ?? null, summary } } });
+      await route.fulfill({ json: { result: fixtureFileChanges(body, summary) } });
       return;
     }
     await route.fulfill({ json: { result: {} } });

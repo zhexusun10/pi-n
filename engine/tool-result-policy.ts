@@ -13,7 +13,7 @@ type Result = AgentToolResult<unknown>;
 type After = NonNullable<Agent['afterToolCall']>;
 type ResultContext = Parameters<After>[0];
 export type Finalize = (result: Result, signal: AbortSignal, execution: ExecutionFacts) => Promise<ReturnType<typeof resolveResult>>;
-export type Promote = (binding: CallBinding, context: Prepared) => Finalize;
+export type Promote = (binding: CallBinding, context: Prepared, parent?: string) => Finalize;
 
 // Pi normalizes images, but the recorder, RPC transport and detached jobs
 // read text later. Materialize it while a filter failure is still recoverable.
@@ -290,16 +290,16 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
     }
     return resolved;
   };
-  const complete: After = async (context, signal) => {
-    if (!applies()) return after?.(context, signal);
+  const complete = async (context: ResultContext, signal?: AbortSignal, nested?: { parent: string; replacement: boolean }) => {
+    if (!nested && !applies()) return after?.(context, signal);
     // Synthetic receipts never enter middleware. A fast inline completion does.
     if (promoted.delete(context.toolCall)) return;
-    return (await finalize(context, signal)).result;
+    return (await finalize(context, signal, nested)).result;
   };
-  const promote: Promote = (binding, context) => {
+  const promote: Promote = (binding, context, parent) => {
     promoted.add(context.toolCall);
     return (result, signal, execution) =>
-      finalize({ ...context, result, isError: !!result.isError }, signal, { binding, execution });
+      finalize({ ...context, result, isError: !!result.isError }, signal, { binding, execution, parent });
   };
   runner.emitToolResult = guarded;
   agent.prepareRequest = capture;
@@ -308,8 +308,8 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
     promote,
     replaced: (name: string) => replacements.has(name),
     nested(name: string, parent: string): After {
-      const replacement = isReplacement(name);
-      return async (context, signal) => (await finalize(context, signal, { parent, replacement })).result;
+      const scope = { parent, replacement: isReplacement(name) };
+      return (context, signal) => complete(context, signal, scope);
     },
     fileMutationApplied(result: Result, id: string) {
       return appliedMutations.get(result?.content) === id;

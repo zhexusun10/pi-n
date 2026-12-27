@@ -1,8 +1,9 @@
-import { usageProviders, type UsageProvider, type UsageResponse } from "../../engine/contracts/provider-usage";
+import { usageProviders, type UsageProvider } from "../../engine/contracts/provider-usage";
 import { t } from "../i18n";
 import type { ThinkingLevel } from "../types";
 import { resolveBackendBaseUrl } from "./apiBase";
-import { jsonRequest } from "./apiClient";
+import { jsonRequest, requestPolicy } from "./apiClient";
+import type { ApiRequest } from "./apiTypes";
 import { isTauriDesktop } from "./desktopPlatform";
 import { withRequestTimeout } from "./requestTimeout";
 import { UsageSession } from "./providerUsage";
@@ -43,22 +44,22 @@ interface AuthPrompt { id: string; type: "text" | "secret" | "select" | "manual_
 interface AuthEvent { type: string; message?: string; url?: string; instructions?: string; userCode?: string; verificationUri?: string; links?: { url: string; label?: string }[] }
 export interface LoginState { id: string; provider: string; status: "pending" | "complete" | "cancelled" | "failed"; events: AuthEvent[]; prompt: AuthPrompt | null; error: string | null }
 
-async function call<T>(operation: string, fields: Record<string, unknown> = {}, owner?: AbortSignal): Promise<T> {
-  const timedRead = ["catalog", "poll", "model_visibility", "codex_usage", "claude_usage"].includes(operation);
+async function call<const B extends ApiRequest<"provider_auth">>(body: B, owner?: AbortSignal) {
+  const timedRead = requestPolicy("provider_auth", body).identity === "read";
   // Let desktop reads wait for sidecar readiness before starting their HTTP
   // deadline, and give cold catalog reads room for the bridge's 40s deadline.
   // Do not give interactive OAuth or credential writes a metadata deadline.
   if (timedRead) {
     const desktop = isTauriDesktop();
     if (desktop) await resolveBackendBaseUrl({ signal: owner });
-    return withRequestTimeout(signal => callBody<T>(operation, fields, signal),
-      desktop && operation === "catalog" ? 50_000 : 15_000, t("后端响应超时，请稍后重试。"), owner);
+    return withRequestTimeout(signal => callBody(body, signal),
+      desktop && body.operation === "catalog" ? 50_000 : 15_000, t("后端响应超时，请稍后重试。"), owner);
   }
-  return callBody<T>(operation, fields, owner);
+  return callBody(body, owner);
 }
 
-async function callBody<T>(operation: string, fields: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
-  return jsonRequest<T>("provider_auth", { version: 1, operation, ...fields }, { signal, timeoutMs: null });
+function callBody<const B extends ApiRequest<"provider_auth">>(body: B, signal?: AbortSignal) {
+  return jsonRequest("provider_auth", body, { signal, timeoutMs: null });
 }
 const CATALOG_STORAGE_KEY = "pi_n_composer_model_hint_v1";
 
@@ -160,7 +161,7 @@ function acceptVisibility(value: ModelVisibility) {
 async function refreshModelVisibility() {
   if (visibilityRead) return visibilityRead;
   const revision = visibilityRevision;
-  visibilityRead = call<ModelVisibility>("model_visibility").then(result => {
+  visibilityRead = call({ version: 1, operation: "model_visibility" }).then(result => {
     if (revision === visibilityRevision) return acceptVisibility(result);
     return { hiddenModels: knownHiddenModels ?? [] };
   }).finally(() => { visibilityRead = null; });
@@ -191,7 +192,7 @@ function syncUsageSessions(catalog: ProviderCatalog | null, newLogin: boolean) {
     if (signedIn && !usageSessions.has(provider)) {
       const operation = provider === "anthropic" ? "claude_usage" : "codex_usage";
       usageSessions.set(provider, new UsageSession(++nextSessionId, provider,
-        (options, signal) => call<UsageResponse>(operation, options, signal)));
+        (options, signal) => call({ version: 1, operation, ...options }, signal)));
     }
   }
 }
@@ -240,7 +241,7 @@ export const providerAuth = {
     }
     const revision = visibilityRevision;
     const generation = catalogGeneration;
-    const task: Promise<ProviderCatalog> = call<ProviderCatalog>("catalog", { refresh })
+    const task: Promise<ProviderCatalog> = call({ version: 1, operation: "catalog", refresh })
       .then((result) => {
         if (!validCachedCatalog(result)) throw new Error("Unsupported Provider/Auth catalog format");
         // Old callers must receive the current catalog too; otherwise a
@@ -263,7 +264,7 @@ export const providerAuth = {
     return task;
   },
   setModelVisibility: async (changes: ModelVisibilityChange[], reset = false, cacheChanges: CacheKeyChange[] = []): Promise<ModelVisibility> => {
-    const result = await withRequestTimeout(signal => callBody<ModelVisibility>("set_model_visibility", {
+    const result = await withRequestTimeout(signal => callBody({ version: 1, operation: "set_model_visibility",
       changes, reset, ...(cacheChanges.length ? { cacheChanges } : {}),
     }, signal),
       15_000, t("保存模型可见性超时，请刷新确认后再重试。"));
@@ -271,20 +272,20 @@ export const providerAuth = {
     try { localStorage.setItem(VISIBILITY_KEY, JSON.stringify({ ...result, updatedAt: Date.now() })); } catch {}
     return result;
   },
-  login: (provider: string, method: string) => call<LoginState>("login", { provider, method }),
+  login: (provider: string, method: string) => call({ version: 1, operation: "login", provider, method }),
   poll: async (id: string) => {
-    const res = await call<LoginState>("poll", { id });
+    const res = await call({ version: 1, operation: "poll", id });
     if (res.status === "complete") credentialsChanged(res.provider);
     return res;
   },
   respond: async (id: string, promptId: string, value: string) => {
-    const res = await call<LoginState>("respond", { id, promptId, value });
+    const res = await call({ version: 1, operation: "respond", id, promptId, value });
     if (res.status === "complete") credentialsChanged(res.provider);
     return res;
   },
-  cancel: (id: string) => call<LoginState>("cancel", { id }),
+  cancel: (id: string) => call({ version: 1, operation: "cancel", id }),
   logout: async (provider: string) => {
-    const res = await call<{ loggedOut: boolean }>("logout", { provider });
+    const res = await call({ version: 1, operation: "logout", provider });
     credentialsChanged(provider);
     return res;
   },

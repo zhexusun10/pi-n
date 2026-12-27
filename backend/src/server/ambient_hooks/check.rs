@@ -24,24 +24,27 @@ pub(super) fn command(id: &str) -> Result<Option<String>, String> {
     Ok(Some(format!("{executable} --check-hook {port} {id}")))
 }
 
+const FORMAT: &str = "v1";
+
+pub(super) fn inspect(service: &Arc<Service>, root: &Path, id: &str) -> Result<Value, String> {
+    let mut report = resolve_target(service, changes::check(root, id)?);
+    report["format"] = json!(FORMAT);
+    Ok(report)
+}
+
 // The watcher returns only an allowlisted projection. Resolve the title off its
 // thread so a long conversation replay can't stall unrelated Hook updates.
-pub(super) fn inspect(service: &Arc<Service>, root: &Path, id: &str) -> Result<Value, String> {
-    let mut report = changes::check(root, id)?;
+fn resolve_target(service: &Arc<Service>, mut report: Value) -> Value {
     let target = (report["targetRunId"].as_str(), report["project"].as_str());
     if let (Some(run), Some(project)) = target {
-        let invalid = |reason: &str| {
-            Problem::target(reason)
-                .for_format(report["format"] == "legacy")
-                .report("invalid")
-        };
+        let invalid = |reason: &str| Problem::target(reason).report("invalid");
         let state = match history(run.to_owned(), service) {
             Ok(state) => state,
-            Err(_) => return Ok(invalid("Target conversation unavailable")),
+            Err(_) => return invalid("Target conversation unavailable"),
         };
         let mode = match target_mode(project, &state) {
             Ok(mode) => mode,
-            Err(reason) => return Ok(invalid(&reason)),
+            Err(reason) => return invalid(&reason),
         };
         report["targetMode"] = json!(mode);
         // Don't substitute the first user message for an absent explicit title.
@@ -49,7 +52,7 @@ pub(super) fn inspect(service: &Arc<Service>, root: &Path, id: &str) -> Result<V
             report["targetTitle"] = json!(title.chars().take(160).collect::<String>());
         }
     }
-    Ok(report)
+    report
 }
 
 /// CLI failures concern the check itself. Never advise editing a valid Hook
@@ -65,7 +68,7 @@ pub fn check_hook_report(args: &[String]) -> Value {
             _ => ("check_unavailable", "No valid response from the Hook receiver",
                 "Check that Pi-n is running and use the current check command for this Hook."),
         };
-        json!({"status":"error", "code":code, "error":message, "hint":hint, "retryable":false})
+        json!({"format":FORMAT, "status":"error", "code":code, "error":message, "hint":hint, "retryable":false})
     })
 }
 
@@ -91,13 +94,20 @@ pub fn check_hook(args: &[String]) -> Result<Value, String> {
         .take(32 * 1024)
         .read_to_string(&mut response)
         .map_err(|e| e.to_string())?;
+    decode_response(&response)
+}
+
+fn decode_response(response: &str) -> Result<Value, String> {
     let (headers, body) = response
         .split_once("\r\n\r\n")
         .ok_or("Missing Pi-n response")?;
     let report: Value = serde_json::from_str(body).map_err(|_| "Invalid Pi-n response")?;
-    if !headers.starts_with("HTTP/1.1 200 ") || !report["status"].is_string() {
+    if !headers.starts_with("HTTP/1.1 200 ") {
         let message = report["error"].as_str().unwrap_or("Hook check failed");
         return Err(message.to_owned());
+    }
+    if report["format"] != FORMAT || !report["status"].is_string() {
+        return Err("Unsupported Hook check report".into());
     }
     Ok(report)
 }
@@ -105,6 +115,14 @@ pub fn check_hook(args: &[String]) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambient_check_requires_the_report_format_before_accepting_activation() {
+        let decode = |value: Value| decode_response(&format!("HTTP/1.1 200 OK\r\n\r\n{value}"));
+        assert!(decode(json!({"status":"active"})).is_err());
+        assert!(decode(json!({"status":"active","format":"unknown"})).is_err());
+        assert!(decode(json!({"status":"active","format":"v1"})).is_ok());
+    }
 
     #[test]
     fn ambient_check_quotes_the_installed_executable_for_bash() {
@@ -117,6 +135,7 @@ mod tests {
         assert!(check_hook(&["123".into(), "not-an-id".into()]).is_err());
         let invalid = check_hook_report(&["123".into(), "not-an-id".into()]);
         assert_eq!(invalid["code"], "invalid_command");
+        assert_eq!(invalid["format"], "v1");
         assert_eq!(invalid["status"], "error");
         assert_eq!(invalid["retryable"], false);
     }

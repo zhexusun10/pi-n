@@ -8,6 +8,8 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { DirectToolCatalog } from '../engine/a2a/catalog.mjs';
+import { compileResult, directResult, turnError } from '../engine/acp/result.mjs';
+import entries from './fixtures/entry-results.json' with { type: 'json' };
 import { callAgent } from '../engine/a2a/client.mjs';
 import { serve } from '../engine/a2a/server.mjs';
 import { a2aEnabled, saveA2aAccess } from '../engine/a2a/settings.mjs';
@@ -87,6 +89,7 @@ test('A2A rejects a non-string cancellation ID without stopping the matching tas
     signal.addEventListener('abort', () => finish.resolve(), { once: true });
     await finish.promise;
     emit('done');
+    return { stopReason: 'end_turn' };
   });
   t.after(async () => { finish.resolve(); await server.close(); });
   const { origin } = server;
@@ -100,6 +103,106 @@ test('A2A rejects a non-string cancellation ID without stopping the matching tas
   });
   const { result } = await rpc(origin, 'ListTasks', { contextId: task.contextId, includeArtifacts: false });
   assert.equal(result.tasks[0].artifacts, undefined);
+});
+
+function compileTurn(frame) {
+  try {
+    return { stopReason: compileResult(frame) };
+  } catch (error) {
+    return turnError(error);
+  }
+}
+
+// A completed Run needs text for an A2A artifact; partial text never suffices.
+test('A2A and ACP entry matrix follows native results rather than streamed claims', async t => {
+  const cases = entries;
+  const diagnostic = 'private error: /retry-publication /retry-review';
+  const acp = new Map();
+  const server = await serve({ token, port: 0, mode: 'compile' }, async ({ text, emit }) => {
+    if (text === 'lost') { emit('success'); return; }
+    const frame = cases[text === 'silent' ? 'verified' : text].frame;
+    if (text !== 'silent') emit('success');
+    const result = compileTurn(frame.type === 'error' ? { ...frame, error: diagnostic } : frame);
+    acp.set(text, result);
+    return result;
+  });
+  t.after(() => server.close());
+  const send = async text => (await rpc(server.origin, 'SendMessage', { message: {
+    ...message, messageId: text, parts: [{ text }],
+  } })).result.task;
+  for (const [name, { status, frame }] of Object.entries(cases)) {
+    const task = await send(name);
+    const response = acp.get(name);
+    const success = status === 'completed', stopped = status === 'stopped';
+    assert.equal(response.stopReason, success ? 'end_turn' : stopped ? 'cancelled' : 'error', name);
+    assert.equal(task.status.state, success ? 'TASK_STATE_COMPLETED' : stopped ? 'TASK_STATE_CANCELED' : 'TASK_STATE_FAILED', name);
+    assert.doesNotMatch(JSON.stringify(task), /private error|failureKind/);
+    if (response.error) {
+      const { type, ...data } = frame;
+      assert.deepEqual(response.error.data, data, name);
+      const hint = task.status.message.parts[0].text;
+      assert.equal(response.error.message, diagnostic, name);
+      assert.ok(!hint.includes('/retry-review'), name);
+      assert.equal(hint.includes('/retry-publication'), frame.code === 'publication_failed', name);
+    }
+  }
+  assert.equal((await send('silent')).status.state, 'TASK_STATE_FAILED');
+  assert.equal(acp.get('silent').stopReason, 'end_turn');
+  assert.equal((await send('lost')).status.state, 'TASK_STATE_FAILED');
+});
+
+test('A2A strict Compile terminal fails contradictory frames despite streamed success', async t => {
+  const frames = {
+    blocked: { type: 'complete', code: 'review_blocked', reason: 'paused' },
+    failed: { type: 'complete', failureKind: 'protocol' },
+    stopped: { type: 'stopped', code: 'review_incomplete' },
+    diagnostic: { type: 'complete', error: 'private /retry-review' },
+  };
+  const server = await serve({ token, port: 0, mode: 'compile' }, async ({ text, emit }) => {
+    emit('success');
+    return compileTurn(frames[text]);
+  });
+  t.after(() => server.close());
+  for (const text of Object.keys(frames)) {
+    const { result: { task } } = await rpc(server.origin, 'SendMessage', { message: {
+      ...message, messageId: text, parts: [{ text }],
+    } });
+    assert.equal(answer(task), 'success', text);
+    assert.equal(task.status.state, 'TASK_STATE_FAILED', text);
+    assert.match(task.status.message.parts[0].text, /execution failed/, text);
+    assert.doesNotMatch(JSON.stringify(task.status), /private|retry|paused|review|protocol/i, text);
+  }
+});
+
+test('A2A never advertises a review or retry from a provider exception or invalid terminal data', async t => {
+  const secret = 'private diagnostic /retry-review /retry-publication';
+  const spoof = Object.assign(new Error(secret), { data: { code: 'review_incomplete' } });
+  const server = await serve({ token, port: 0 }, async ({ text }) => {
+    if (text === 'thrown') throw spoof;
+    if (text === 'provider') return turnError(spoof);
+    if (text === 'forged') return { stopReason: 'error', error: spoof };
+    try {
+      if (text === 'tool') directResult({ cancellation: new AbortController(), toolFailed: true });
+      return compileTurn({ type: 'error', error: secret, ...JSON.parse(text) });
+    } catch (error) {
+      return turnError(error);
+    }
+  });
+  t.after(() => server.close());
+  for (const input of [
+    'thrown', 'provider', 'forged', 'tool',
+    { code: 'review_blocked' }, { code: 'review_blocked', reason: secret },
+    { code: 'review_blocked', reason: ['paused'] }, { code: 'review_blocked', reason: '__proto__' },
+    { code: 'review_incomplete', reason: 'paused' }, { code: 'publication_failed', failureKind: 'protocol' },
+    { code: secret, reason: 'paused' }, { code: 'execution_failed', failureKind: secret },
+  ]) {
+    const text = typeof input === 'string' ? input : JSON.stringify(input);
+    const { result: { task } } = await rpc(server.origin, 'SendMessage', { message: { ...message, parts: [{ text }] } });
+    assert.equal(task.status.state, 'TASK_STATE_FAILED', text);
+    // The peer's input itself is present in history. Check the agent's output.
+    assert.match(task.status.message.parts[0].text, input === 'tool' ? /tool failed/ : /execution failed/, text);
+    assert.doesNotMatch(JSON.stringify(task.status), /private|retry|paused|review|__proto__/i, text);
+  }
 });
 
 test('A2A Compile describes Piⁿ as a multi-agent system on both the card and skill', async t => {
@@ -143,9 +246,11 @@ test('A2A client discovers a named agent, consumes SSE, gets and lists tasks and
   const f = await fixture();
   t.after(() => f.close());
   const server = await serve({ token, port: 0 }, async ({ emit, text }) => {
-    if (text === 'fail') throw new Error('provider leaked credential ' + token);
+    if (text === 'fail') throw Object.assign(new Error('provider leaked credential ' + token),
+      { data: { code: 'review_incomplete' } });
     emit('result:');
     emit(text);
+    return { stopReason: 'end_turn' };
   });
   t.after(() => server.close());
   const call = configure(t, f, server.origin);
@@ -171,6 +276,7 @@ test('A2A client discovers a named agent, consumes SSE, gets and lists tasks and
   const failed = await call('send', { text: 'fail' });
   assert.equal(failed.task.status.state, 'TASK_STATE_FAILED');
   assert.ok(!JSON.stringify(failed).includes(token));
+  assert.doesNotMatch(JSON.stringify(failed), /retry-review/);
 });
 
 test('A2A client preserves the card and selects the first usable same-origin interface', async t => {
@@ -275,6 +381,7 @@ test('Closing an A2A send stream does not cancel its task or leave empty artifac
   const server = await serve({ token, port: 0 }, async ({ emit }) => {
     emit('only chunk');
     await finish.promise;
+    return { stopReason: 'end_turn' };
   });
   t.after(async () => { finish.resolve(); await server.close(); });
   const res = await fetch(server.origin + '/a2a', { method: 'POST', headers: {
@@ -321,6 +428,7 @@ test('A2A client refuses cleartext remote URLs, redirects and cross-origin crede
 test('Pi delegates through the configured A2A tool to a 1.0 HTTP+JSON peer only after approval', { timeout: 60000 }, async t => {
   const f = await fixture();
   const received = [];
+  const peerText = 'x'.repeat(64_000) + '完整回复';
   const peer = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -331,7 +439,7 @@ test('Pi delegates through the configured A2A tool to a 1.0 HTTP+JSON peer only 
       name: 'Reviewer', supportedInterfaces: [{ url: origin, protocolBinding: 'HTTP+JSON', protocolVersion: '1.0' }],
       capabilities: {}, defaultInputModes: ['text/plain'], defaultOutputModes: ['text/plain'],
     }));
-    else res.end(JSON.stringify({ message: { role: 'ROLE_AGENT', messageId: 'answer', parts: [{ text: 'peer-response' }] } }));
+    else res.end(JSON.stringify({ message: { role: 'ROLE_AGENT', messageId: 'answer', parts: [{ text: peerText }] } }));
   }).listen(0, '127.0.0.1');
   await once(peer, 'listening');
   t.after(async () => { peer.close(); await f.close(); });
@@ -351,7 +459,8 @@ test('Pi delegates through the configured A2A tool to a 1.0 HTTP+JSON peer only 
   assert.deepEqual(received.map(r => r.url), ['/.well-known/agent-card.json', '/message:send']);
   assert.ok(received.every(r => r.headers['a2a-version'] === '1.0' && r.headers.authorization === 'Bearer ' + token));
   assert.deepEqual(received[1].body.message.parts, [{ text: 'Check this change' }]);
-  assert.match(JSON.stringify(f.requests.at(-1).messages.at(-1)), /peer-response/);
+  const result = JSON.parse(f.requests.at(-1).messages.at(-1).content);
+  assert.equal(result.message.parts[0].text, peerText);
   assert.ok(!JSON.stringify([f.requests, api.updates, api.approvals]).includes(token));
 });
 
@@ -370,10 +479,10 @@ for (const codeMode of ['on', 'only', 'auto']) {
     const first = f.requests[0];
     assert.ok(first.tools.some(tool => tool.function.name === 'codemode'));
     assert.ok(!first.tools.some(tool => tool.function.name === 'a2a'));
-    assert.doesNotMatch(JSON.stringify(first.messages.filter(m => m.role === 'system')), /tools\.a2a|List configured remote agents|Delegate to a configured A2A agent/);
+    assert.doesNotMatch(JSON.stringify(first.messages.filter(m => m.role === 'system')), /\ba2a\b|List agents, inspect cards/i);
     const result = JSON.stringify(f.requests.at(-1).messages.at(-1));
     assert.match(result, /reviewer/);
-    assert.match(result, /List configured remote agents/);
+    assert.match(result, /List agents, inspect cards/);
     saveA2aAccess(false, f.agent);
     await ask(api, sessionId, 'a2a-discovery-proof again');
     assert.match(JSON.stringify(f.requests.at(-1).messages.at(-1)), /A2A is disabled/);
@@ -510,6 +619,29 @@ test('A2A Direct advertises the live tool set without inference and executes wor
   assert.ok(updated.includes('a2a'), 'the client configuration created after launch is now visible');
 });
 
+test('A2A Direct passes commands, templates and skills literally while ACP still expands skill aliases', { timeout: 90000 }, async t => {
+  const f = await fixture();
+  const skill = join(f.agent, 'skills', 'review');
+  mkdirSync(skill, { recursive: true });
+  writeFileSync(join(skill, 'SKILL.md'), '---\nname: review\ndescription: Review code\n---\nReview the changes.');
+  mkdirSync(join(f.agent, 'prompts'));
+  writeFileSync(join(f.agent, 'prompts', 'check.md'), 'Run the checks.');
+  const call = await launch(t, f);
+  const lastInput = () => f.requests.at(-1).messages.findLast(m => m.role === 'user').content;
+  for (const text of ['/goal   check build', '/timeout\t60s', '/check', '/skill:review src', '$review src', '\0pi-n-v1:{"kind":"refresh"}']) {
+    const { task } = await call('send', { text });
+    assert.equal(task.status.state, 'TASK_STATE_COMPLETED', text);
+    assert.deepEqual(lastInput(), [{ type: 'text', text }]);
+  }
+
+  const api = await connect(f);
+  const { sessionId } = await api.call('session/new', { cwd: f.project, mcpServers: [] });
+  for (const alias of ['$review', '/$review']) {
+    await ask(api, sessionId, alias + ' src');
+    assert.match(lastInput()[0].text, /<skill name="review".*Review the changes\..*<\/skill>\s+src$/s);
+  }
+});
+
 test('A2A Direct launches without ACP, continues context, subscribes and cancels the real Pi worker', { timeout: 90000 }, async t => {
   const f = await fixture();
   const call = await launch(t, f);
@@ -519,9 +651,17 @@ test('A2A Direct launches without ACP, continues context, subscribes and cancels
   assert.ok(f.requests[0].tools.some(tool => tool.function.name === 'bash'));
   assert.equal(task.contextId, '../../not-a-session');
   assert.ok(!existsSync(join(f.agent, 'acp.json')));
-  const next = await call('send', { text: 'again', contextId: task.contextId });
+  const text = '  again\n下一行  \n';
+  const next = await call('send', { text, contextId: task.contextId });
   assert.notEqual(next.task.id, task.id);
+  assert.deepEqual(f.requests[1].messages.filter(m => m.role === 'user').map(m => m.content),
+    [[{ type: 'text', text: '/reload' }], [{ type: 'text', text }]]);
   assert.match(JSON.stringify(f.requests[1].messages), /Piⁿ:hello/);
+  const failed = (await call('send', { text: 'tool-failure-proof', contextId: task.contextId })).task;
+  assert.equal(failed.status.state, 'TASK_STATE_FAILED');
+  assert.match(failed.status.message.parts[0].text, /execution failed/);
+  assert.doesNotMatch(JSON.stringify(failed), /exit 7|content_filter|retry-review|retry-publication/);
+  assert.equal(f.requests.length, 4);
   const pending = await call('send', { text: 'hold-open', returnImmediately: true });
   assert.equal(pending.task.status.state, 'TASK_STATE_SUBMITTED');
   const taskId = pending.task.id;
@@ -549,6 +689,7 @@ test('A2A Compile retries write-back only for a single explicit part in the fail
     { cwd: f.project, env: f.env, stdio: 'pipe' });
   git('init', '-q', '-b', 'main');
   git('commit', '--allow-empty', '-qm', 'initial');
+  f.env.PI_N_ISOLATED_WORKSPACES_ENABLED = 'true';
   const call = await launch(t, f, '--mode', 'compile');
   const send = async (text, contextId) => (await call('send', { text, contextId })).task;
   const retry = '/retry-publication';
@@ -575,53 +716,36 @@ test('A2A Compile retries write-back only for a single explicit part in the fail
   assert.match(answer(resumed), /Planner:reviewed/);
   assert.match(readFileSync(delivered, 'utf8'), /compiled|Executed/);
   const review = f.requests.slice(calls);
-  assert.equal(review.length, 4, 'read requirements, verify delivery, submit evidence, reply');
+  assert.equal(review.length, 1, 'the Planner can reply directly');
   assert.ok(review.every(request => JSON.stringify(request.messages.findLast(m => m.role === 'user').content)
     .includes('All nodes are completed')), 'a retry must never rerun a worker');
-  assert.match(JSON.stringify(review.at(-1).messages.at(-1).content), /submitted/);
   assert.equal((await send(retry, contextId)).status.state, 'TASK_STATE_FAILED');
   assert.equal((await send('follow-up', contextId)).status.state, 'TASK_STATE_COMPLETED');
 });
 
-test('A2A Compile retries only the outstanding review after a follow-up in its original context', {
+test('A2A Compile keeps a delivered result and subsequent answers after an interrupted review', {
   timeout: 120000, skip: !['debug', 'release'].some(dir => existsSync(join('backend/target', dir, binary))),
 }, async t => {
   const f = await fixture();
   const call = await launch(t, f, '--mode', 'compile');
   const send = async (text, contextId) => (await call('send', { text, contextId })).task;
-  const retry = '/retry-review';
   let starts = 0;
   f.onNodeStart = () => { starts++; };
-  f.omitReviewEvidence = true;
-  const failed = await send('compile-proof');
-  const { contextId } = failed;
-  assert.equal(failed.status.state, 'TASK_STATE_FAILED');
-  assert.match(failed.status.message.parts[0].text, /review is incomplete.*\/retry-review.*contextId/i);
-  assert.doesNotMatch(JSON.stringify(failed), /review_goals|NODE_ACTION|private node/);
-  f.omitReviewEvidence = false;
-  const calls = f.requests.length;
-  assert.equal((await send(retry, 'unknown')).status.state, 'TASK_STATE_FAILED');
-  assert.equal(f.requests.length, calls);
-  // ACP-only commands are ordinary peer text, even in an incomplete review.
-  const followup = await send('/timeout 60s', contextId);
-  assert.equal(followup.status.state, 'TASK_STATE_FAILED');
-  assert.match(followup.status.message.parts[0].text, /\/retry-review/);
-  const { origin } = new URL((await call('card')).supportedInterfaces[0].url);
-  const multipart = await rpc(origin, 'SendMessage', {
-    message: { ...message, contextId, parts: [{ text: retry }, { text: ' ' }] },
-  });
-  assert.equal(multipart.result.task.status.state, 'TASK_STATE_FAILED');
-  const before = f.requests.length;
-  const reviewed = await send(retry, contextId);
-  assert.equal(reviewed.status.state, 'TASK_STATE_COMPLETED', JSON.stringify(reviewed));
-  assert.match(answer(reviewed), /Planner:reviewed/);
-  assert.equal(f.requests.length, before + 4);
-  const requirements = JSON.parse(f.requests[before + 1].messages.at(-1).content).items;
-  assert.deepEqual(requirements.map(item => item.text), ['compile-proof', '/timeout 60s', retry],
-    'only submitted text becomes a goal, including the literal multipart message');
+  f.interruptReview = true;
+  const delivered = await send('compile-proof');
+  assert.equal(delivered.status.state, 'TASK_STATE_COMPLETED', JSON.stringify(delivered));
+  assert.match(answer(delivered), /Planner:planned/);
+  assert.doesNotMatch(JSON.stringify(delivered), /content_filter|NODE_ACTION|private node|retry-review/);
+  f.interruptReview = false;
+  for (const text of ['follow-up', '/retry-review']) {
+    const before = f.requests.length;
+    const response = await send(text, delivered.contextId);
+    assert.equal(response.status.state, 'TASK_STATE_COMPLETED', JSON.stringify(response));
+    assert.match(answer(response), /Planner:continued/);
+    assert.equal(f.requests.length, before + 1);
+    assert.ok(JSON.stringify(f.requests.at(-1).messages.findLast(m => m.role === 'user').content).includes(text));
+  }
   assert.equal(starts, 1);
-  assert.equal((await send(retry, contextId)).status.state, 'TASK_STATE_FAILED');
-  assert.equal(f.requests.length, before + 4);
 });
 
 test('A2A Compile runs the native graph and only publishes Planner text', {
@@ -639,6 +763,7 @@ test('A2A Compile runs the native graph and only publishes Planner text', {
   const { task } = await call('send', { text: 'compile-proof' });
   assert.equal(task.status.state, 'TASK_STATE_COMPLETED', JSON.stringify(task));
   assert.match(answer(task), /Planner:reviewed/);
+  assert.deepEqual(f.requests[0].messages.findLast(m => m.role === 'user').content, [{ type: 'text', text: 'compile-proof' }]);
   assert.ok(f.requests.some(r => r.tools?.some(tool => tool.function.name === 'a2a') &&
     r.messages.some(m => m.role === 'user' && JSON.stringify(m.content).includes('NODE_ACTION'))));
   assert.doesNotMatch(JSON.stringify(task), /private node|NODE_ACTION/);

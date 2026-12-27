@@ -36,7 +36,7 @@ test("older and live requests retain independent byte cursors in either completi
 
 test("card upgrades must cover both ends of the latest mounted window", () => {
   const summary = windowFromPage({ content: "small", projection: "summary", startOffset: 10, nextOffset: 90, totalBytes: 90 }, false);
-  const details = { full: false, summary: false, cards: true };
+  const details = { summary: false, cards: true };
   assert.equal(targetTranscriptProjection(summary, details), "cards");
   const stale = windowFromPage(page("x".repeat(80), 0, 80), false);
   assert.equal(coversTranscriptWindow(stale, summary), false, "loading older bytes cannot undo a live append");
@@ -229,10 +229,11 @@ test("summary-only transcript windows validate raw byte offsets without requirin
     startOffset: 1000,
     nextOffset: 50000,
     totalBytes: 50000,
-    summaryOnly: true,
+    projection: "summary",
   };
+  assert.throws(() => windowFromPage({ ...summaryPage, projection: "unsupported" }, false), /Unsupported transcript projection/);
   const win = windowFromPage(summaryPage, false);
-  assert.equal(win.summaryOnly, true);
+  assert.equal(win.projection, "summary");
   assert.equal(win.start, 1000);
   assert.equal(win.end, 50000);
 
@@ -241,17 +242,17 @@ test("summary-only transcript windows validate raw byte offsets without requirin
     startOffset: 50000,
     nextOffset: 80000,
     totalBytes: 80000,
-    summaryOnly: true,
+    projection: "summary",
   }, true);
   assert.equal(appended.end, 80000);
-  assert.equal(appended.summaryOnly, true);
+  assert.equal(appended.projection, "summary");
 
   const prepended = prependTranscriptPage(appended, {
     content: '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Old"}]}}\n',
     startOffset: 0,
     nextOffset: 1000,
     totalBytes: 80000,
-    summaryOnly: true,
+    projection: "summary",
   });
   assert.equal(prepended.start, 0);
   assert.throws(
@@ -404,7 +405,7 @@ test("read images stay separate in live and compact history, including adjacent 
     { toolCallId: "text", result: { content: [{ type: "text", text: "Read image file [image/png]" }] } },
     { toolCallId: "failed", isError: true, result: { content: [snapshot] } },
     { toolCallId: "snapshot", result: { content: [snapshot] }, piNBodyOmitted: true, piNRawRange: [100, 300] },
-    { toolCallId: "legacy", result: { content: [image] } },
+    { toolCallId: "missing", result: { content: [image] } },
   ];
   const lines = calls.flatMap(call => [
     JSON.stringify({ type: "tool_execution_start", toolName: "read", toolCallId: call.toolCallId,
@@ -414,12 +415,12 @@ test("read images stay separate in live and compact history, including adjacent 
   const state = freshState("exec");
   const { currentItems } = parseTranscriptChunkLines(lines, [], new Map(), state, { showUserTurns: false, skipFirstUser: false });
   assert.deepEqual(currentItems.map(item => item.readImage), [
-    undefined, undefined, { kind: "snapshot", id: snapshot.piNReadImageId }, { kind: "workspace" },
+    undefined, undefined, { kind: "snapshot", id: snapshot.piNReadImageId }, { kind: "unavailable" },
   ]);
   assert.equal(currentItems[2].resultOmitted, true);
   const { rows } = visibleTranscriptRows(currentItems, new Map(), { collapseCards: true, live: true });
   assert.deepEqual(rows.map(row => row.summaryItems?.map(child => child.toolCallId)),
-    [["text", "failed"], ["snapshot"], ["legacy"]]);
+    [["text", "failed"], ["snapshot"], ["missing"]]);
   assert.equal(summarizeActivityGroup(rows[2].summaryItems!, zh, { isOpen: true }).text, "查看图片 shot");
   const live = applyPlannerToolExecutionEnd(initialPlannerStream, { toolName: "read", ...calls[2] },
     { path: "shot" });
@@ -444,7 +445,7 @@ test("collapsed activity summaries show confirmed creations from tool results", 
   const state = freshState("exec");
   const { currentItems } = parseTranscriptChunkLines(lines, [], new Map(), state, { showUserTurns: false, skipFirstUser: false });
   assert.equal(summarizeActivityGroup(currentItems.slice(0, 1), zh).text, "新建 a.txt");
-  assert.equal(summarizeActivityGroup(currentItems.slice(0, 4), en).text, "Created 2 files · Wrote 1 file · Edited 1 file");
+  assert.equal(summarizeActivityGroup(currentItems.slice(0, 4), en).text, "Created 1 file · Wrote 2 files · Edited 1 file");
   assert.equal(currentItems[4].createdFile, undefined);
   assert.equal(currentItems.find(item => item.toolCallId === "f")?.createdFile, undefined);
   assert.equal(currentItems[1].fileChanges?.[0]?.path, "b.txt");
@@ -452,13 +453,13 @@ test("collapsed activity summaries show confirmed creations from tool results", 
   assert.equal(summarizeActivityGroup([{
     ...currentItems[1],
     args: { path: "raw.txt" },
-  }], en).text, "Created b.txt");
+  }], en).text, "Wrote b.txt");
 });
 
 test("read images splitting a live group do not take its expansion state", () => {
   const thinking: TranscriptItem = { type: "thinking", id: "think", status: "success" };
   const read: TranscriptItem = { type: "tool_call", id: "r", toolCallId: "r", toolName: "read", status: "running" };
-  const image: TranscriptItem = { ...read, status: "success", readImage: { kind: "workspace" } };
+  const image: TranscriptItem = { ...read, status: "success", readImage: { kind: "unavailable" } };
   const project = (rows: TranscriptItem[]) => visibleTranscriptRows(rows, undefined, { collapseCards: true, live: true }).rows;
   for (const imageFirst of [false, true]) {
     const group = (item: TranscriptItem) => imageFirst ? [item, thinking] : [thinking, item];
@@ -700,13 +701,12 @@ test("card-shell projections validate byte cursors, enforce LRU string sizing, a
     projection: "cards",
   }, true);
   assert.equal(cardWin.projection, "cards");
-  assert.equal(cardWin.summaryOnly, undefined);
   assert.throws(() => appendTranscriptPage(cardWin, {
     content: "x",
     startOffset: 500_000,
     nextOffset: 500_001,
     totalBytes: 500_001,
-    summaryOnly: true,
+    projection: "summary",
   }, true), /Mismatched transcript projection/);
 
   executionTranscriptCache.clear();
@@ -983,7 +983,8 @@ test("parseTranscriptChunkLines preserves argsOmitted when toolcall_start preced
       assistantMessageEvent: {
         type: "toolcall_start",
         contentIndex: 0,
-        partial: { content: [{ type: "toolCall", id: "ws-1", name: "web_search" }] },
+        id: "ws-1",
+        toolName: "web_search",
       },
     }),
     JSON.stringify({

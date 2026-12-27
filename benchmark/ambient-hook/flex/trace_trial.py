@@ -75,8 +75,8 @@ def install(observe_seconds=LIMIT, renderer=render):
         def capture(self):
             path = self.manifest
             shape = trace_events.definition(run.read_json(path)) if path.is_file() else None
-            status = run.read_json(path.with_name("hook-status.json"))
-            state = trace_events.report(json.dumps(status))
+            status = self.changes[-1][2] if self.changes else "absent"
+            state = None if status == "absent" else {"status": status}
             steps = self.diagnostics["definition"]
             if not steps or steps[-1][1:] != [shape, state]:
                 steps.append([round(time.monotonic() - self.started, 3), shape, state])
@@ -137,7 +137,7 @@ def finish(row):
 
 def inputs():
     """Pin the product, fixture and audit code, not the five-arm study or its ballots."""
-    paths = [RENDERER, Path(__file__).resolve(), Path(trace_events.__file__).resolve()]
+    paths = [RENDERER, Path(__file__).resolve(), Path(trace_events.__file__).resolve(), trial.ROOT / "benchmark/run.py"]
     paths.extend(trial.ROOT / p for p in (
         "src/services/ambientHook.ts", "src/services/ambientHook.zh.txt", "src/services/ambientHookMessage.ts",
         "src/i18n/index.ts", "src/i18n/en.ts"))

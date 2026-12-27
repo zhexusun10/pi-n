@@ -119,7 +119,7 @@ fn dag_turn_revision_withdraws_obsolete_reviewer_before_delivery() {
         .unwrap();
         finish_private(&mut rt, &review, "obsolete.txt", "obsolete\n<FEEDBACK>");
         let mut next = Vec::new();
-        rt.collect_jobs(DispatchMode::CurrentPrivateBatch, &[], &mut next)
+        rt.collect_jobs(DispatchMode::PublicationOnly, &[], &mut next)
             .unwrap();
         assert!(next.is_empty() && rt.state.publication.is_none());
         assert_eq!(rt.state.nodes["owner"].feedback_inputs.len(), 1);
@@ -480,7 +480,7 @@ fn dag_turn_revised_opening_pause_requires_evidence_from_the_new_session() {
             .unwrap();
         }
         rt.request_execution_stop(Some("worker")).unwrap();
-        rt.finish(&revised.execution, Err("paused".into())).unwrap();
+        rt.finish(&revised.execution, Err(ExecutionFailure::new(FailureKind::UserPaused, "paused"))).unwrap();
         assert!(rt.jobs().unwrap().is_empty());
         rt.state = rt.store.load(&rt.state.run_id).unwrap();
         rt.resume_node("worker").unwrap();
@@ -539,7 +539,7 @@ fn pause_prepared_opening(rt: &mut Runtime, job: &Job) {
     })
     .unwrap();
     rt.request_execution_stop(Some("worker")).unwrap();
-    rt.finish(&job.execution, Err("paused".into())).unwrap();
+    rt.finish(&job.execution, Err(ExecutionFailure::new(FailureKind::UserPaused, "paused"))).unwrap();
     assert!(rt.jobs().unwrap().is_empty());
     rt.state = rt.store.load(&rt.state.run_id).unwrap();
     rt.resume_node("worker").unwrap();
@@ -591,7 +591,6 @@ fn compile_audit_prepared_followup() {
         rt.intervene_with_images("worker", &first.task, Some(vec![opening_image()]))
             .unwrap();
         if unreadable_at_bind {
-            // A torn line at admission leaves no cursor, just like older Runs.
             fs::write(&file, format!("{history}{{")).unwrap();
         }
         let second = rt.jobs().unwrap().remove(0);
@@ -1074,7 +1073,7 @@ fn dag_turn_recovery_of_paused_parent_preserves_child_failure() {
     prepare_private(&mut rt, &mut question);
     rt.pause(true).unwrap();
     rt.request_execution_stop(None).unwrap();
-    rt.finish(&question.execution, Err("paused".into()))
+    rt.finish(&question.execution, Err(ExecutionFailure::new(FailureKind::UserPaused, "paused")))
         .unwrap();
     rt.pause(false).unwrap();
     let mut retry = rt.jobs().unwrap().remove(0);
@@ -1254,7 +1253,7 @@ fn dag_turn_edit_of_blocked_standalone_reviewer_stays_standalone() {
         assert!(rt.state.is_standalone(&edited.execution));
         assert!(!edited.feedback_source && !edited.source_direct);
         assert!(edited.history_edit && !edited.initial_recovery && !edited.continuation);
-        assert!(edited.edit_seal.is_some());
+        assert!(edited.writer_seal.is_some());
         assert_review_fork(&edited, &review);
         if repeat {
             // Preparation can succeed and launch can still fail before the
@@ -1272,7 +1271,7 @@ fn dag_turn_edit_of_blocked_standalone_reviewer_stays_standalone() {
             assert_eq!(retry.task, edited.task);
             assert!(rt.state.is_standalone(&retry.execution));
             assert!(!retry.feedback_source && !retry.initial_recovery && !retry.continuation);
-            assert_eq!(retry.edit_seal, edited.edit_seal);
+            assert_eq!(retry.writer_seal, edited.writer_seal);
             edited = retry;
         }
         let writer = run_turn(&mut rt, &mut edited, "answer.txt", "ordinary answer");
@@ -1347,6 +1346,11 @@ fn dag_turn_blocked_edit_requires_the_same_writer_and_one_bound_claim() {
             value[field] = replacement.into();
         } else {
             value.as_object_mut().unwrap().remove(field).unwrap();
+        }
+        if field == "failure_kind" && replacement.is_none() {
+            // Untyped failures are rejected at the storage boundary.
+            assert!(serde_json::from_value::<ExecutionFailure>(value).is_err());
+            continue;
         }
         *failure = serde_json::from_value(value).unwrap();
         reject(&mut rt, QUESTION);

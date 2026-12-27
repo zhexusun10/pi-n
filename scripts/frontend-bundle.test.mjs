@@ -1,3 +1,5 @@
+import { homeFixture, runFixture } from "./fixtures/run-snapshot.ts";
+import { routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import { fixtureSummaries, fixtureFileChanges, fixtureExecutionPage } from "./fixtures/current-api.mjs";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -85,19 +87,21 @@ async function setupPage({ planType = "graph", running = false, twoRuns = false,
   const repository = "/mock/lazy-project";
   const config = { repository, model: "test/model", maxParallel: 2, maxFeedback: 3, autoApprove: false };
   const graph = { nodes: [{ id: "task", task: "Task" }], edges: [] };
-  const snapshot = { runId: "lazy-run", config, planType, phase: running ? "running" : "completed", approved: true, paused: false,
+  const lazyRun = runId => runFixture(runId, 1, running
+    ? { live: true, active: true, activity: ["nodeRunning"] } : {});
+  const snapshot = { ...lazyRun("lazy-run"), config, planType, phase: running ? "running" : "completed", approved: true, paused: false,
     originalGoal: "Load a conversation", graph, nodes: { task: { status: running ? "running" : "completed" } }, plan: null, executions: [], events: [], base: "", feedbackCounts: {} };
   const snapshots = { [snapshot.runId]: snapshot, ...(twoRuns ? {
-    "other-run": { ...snapshot, runId: "other-run", originalGoal: "Other conversation", graph },
+    "other-run": { ...snapshot, ...lazyRun("other-run"), originalGoal: "Other conversation", graph },
   } : {}) };
-  for (let i = 1; i <= extraRuns; i++) snapshots[`extra-${i}`] = { ...snapshot, runId: `extra-${i}`, title: `Conversation ${i}` };
+  for (let i = 1; i <= extraRuns; i++) snapshots[`extra-${i}`] = { ...snapshot, ...lazyRun(`extra-${i}`), title: `Conversation ${i}` };
   if (math) {
     const output = JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Answer: $x^2$" }] } }) + "\n";
     snapshots["other-run"].executions = [{ id: "math", node: "task", status: "completed", output, outputBytes: Buffer.byteLength(output),
       revision: 1, attempt: 1, startedAt: 1, completedAt: 2, sessionId: "s", worktree: "/mock", before: "", after: "" }];
   }
-  const empty = { ...snapshot, runId: "", config: null, phase: "draft", approved: false,
-    originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {} };
+  const empty = homeFixture();
+
   const repositoryInfo = { path: repository, name: "Project", branch: "main", head: "", clean: true };
   const context = await browser.newContext({ viewport: { width: 1280, height: 768 }, reducedMotion: "no-preference" });
   const projects = [{ id: repository, path: repository, name: "Project", lastOpened: 1 }];
@@ -106,12 +110,12 @@ async function setupPage({ planType = "graph", running = false, twoRuns = false,
     localStorage.setItem("pi_n_language_v1", language);
     localStorage.setItem("pi_n_projects", JSON.stringify(projects));
   }, { projects, language });
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5);
     const body = route.request().postDataJSON();
     let result;
     switch (command) {
-      case "bootstrap": case "save_config": result = { config, snapshot: empty, runs: Object.keys(snapshots), conversations: fixtureSummaries(Object.values(snapshots)), repositoryInfo, dataPath: "/mock" }; break;
+      case "bootstrap": case "save_config": result = { config, snapshot: body.runId ? snapshots[body.runId] : empty, runs: Object.keys(snapshots), conversations: fixtureSummaries(Object.values(snapshots)), repositoryInfo, dataPath: "/mock" }; break;
       case "get_file_changes": result = fixtureFileChanges(body); break;
       case "get_execution_output": result = fixtureExecutionPage(body, Object.values(snapshots)); break;
       case "load_run": case "history": case "snapshot": result = snapshots[body.runId] ?? empty; break;
@@ -153,7 +157,7 @@ async function setupComposerPicker(t) {
     api: "mock", contextWindow: 1000, available: true, thinkingLevels: ["off"], thinkingLevelFallbacks: {} }));
   await page.route("**/api/provider_auth", route => route.fulfill({ json: { result: { providers: [], models, warning: null } } }));
   await page.route("**/api/save_config", route => route.fulfill({
-    json: { result: { config: route.request().postDataJSON().config } },
+    json: { result: { snapshot: homeFixture(), config: route.request().postDataJSON().config } },
   }));
   const assetPath = `/${chunk.fileName}`;
   const requests = [];
@@ -415,7 +419,7 @@ test("a failed graph download can retry independently of the conversation", { ti
 test("folding a large conversation group preserves keyboard focus on the heading", { timeout: 15_000 }, async () => {
   const { context, page, errors } = await setupPage({ extraRuns: 110 });
   try {
-    await page.addInitScript(() => localStorage.setItem("pi-n-format-1:/mock:pi_n_pinned_runs", JSON.stringify({ "lazy-run": "blue" })));
+    await page.addInitScript(() => localStorage.setItem("pi-n-format-v1:/mock:pi_n_pinned_runs", JSON.stringify({ "lazy-run": "blue" })));
     await page.goto(origin, { waitUntil: "networkidle" });
     const heading = page.getByRole("button", { name: "Earlier", exact: true });
     await heading.focus();
@@ -510,7 +514,7 @@ test("terminal layout and hidden input styles survive desktop CSP, a failed lazy
     const csp = body === html ? app.security.csp : app.security.csp.replace("style-src", "style-src 'nonce-terminaltest'");
     await route.fulfill({ response, body, headers: { ...response.headers(), "Content-Security-Policy": csp } });
   });
-  await page.route("**/api/terminal_create", route => route.fulfill({ json: { result: { sessionId: "shell", shell: "sh", cwd: "/mock/lazy-project" } } }));
+  await page.route("**/api/terminal_create", route => route.fulfill({ json: { result: { sessionId: "shell", shell: "sh", cwd: "/mock/lazy-project", ptyBackend: "unix" } } }));
   await page.route("**/api/terminal_stream", route => route.fulfill({ contentType: "text/event-stream", body: ": ready\n\n" }));
   try {
     await page.goto(origin, { waitUntil: "networkidle" });
@@ -549,7 +553,7 @@ async function verifyTerminalRetry(name) {
   await page.route("**/api/terminal_*", async route => {
     const command = new URL(route.request().url()).pathname.slice(5);
     let result = null;
-    if (command === "terminal_create") result = { sessionId: `shell-${++starts}`, shell: "sh", cwd: "/mock/lazy-project" };
+    if (command === "terminal_create") result = { sessionId: `shell-${++starts}`, shell: "sh", cwd: "/mock/lazy-project", ptyBackend: "unix" };
     if (command === "terminal_kill") killed.push(route.request().postDataJSON().sessionId);
     if (command === "terminal_stream") {
       created.resolve();
@@ -847,7 +851,6 @@ test("a failed workbench load preserves the draft without a reload button and lo
 
 test("development source saves do not cache a temporarily empty module", { timeout: 30_000 }, async () => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), "pi-n-source-save-")));
-  // A broad backend/** exclusion used to leave the old adapter in Vite's cache.
   const relative = "src/services/backend/repositories.js";
   const source = path.join(root, relative);
   let dev, watcherReady;

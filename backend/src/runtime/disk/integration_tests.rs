@@ -47,14 +47,13 @@ fn warm_dense_slot_is_credited_once_and_only_for_matching_bytes() {
     fs::write(source.join(name), vec![42; (32 * MIB) as usize]).unwrap();
     fs::write(source.join("added.txt"), b"delta").unwrap();
     rt.pause(false).unwrap();
-    let mut jobs = rt.jobs().unwrap();
+    let jobs = rt.jobs().unwrap();
     assert_eq!(jobs.len(), 1, "one idle slot must not fund two workers");
-    let job = &mut jobs[0];
+    let job = &jobs[0];
     assert!(Runtime::same_workspace_path(
         &idle,
         Path::new(&job.execution.worktree)
     ));
-    rt.attach_job_source(job, &[]).unwrap();
     assert_eq!(
         RESERVED.lock().unwrap()[&volume],
         5,
@@ -80,10 +79,10 @@ fn disappearing_seed_requires_top_up_and_preserves_other_workers() {
     let name = "weights.bin";
     crate::native_copy::sparse::fixture(&source.join(name), 32 * MIB);
     capacity(volume, 72 * MIB);
-    let mut jobs = rt.jobs().unwrap();
+    let jobs = rt.jobs().unwrap();
     assert_eq!(jobs.len(), 2);
-    let head = rt.attach_job_source(&mut jobs[0], &[]).unwrap();
-    rt.attach_job_source(&mut jobs[1], &[]).unwrap();
+    let head = jobs[0].expected_source_head.clone();
+    assert_eq!(head, jobs[1].expected_source_head);
     let record = workspace::shadow_repo_dir(&source)
         .unwrap()
         .join("agent-views")
@@ -164,12 +163,11 @@ fn sparse_discount_does_not_select_an_unverified_nonempty_slot() {
     fs::write(stale.join("partial"), b"keep").unwrap();
     let volume = volume();
     capacity(volume, 60 * MIB);
-    let mut job = rt.jobs().unwrap().remove(0);
+    let job = rt.jobs().unwrap().remove(0);
     assert!(!Runtime::same_workspace_path(
         &stale,
         Path::new(&job.execution.worktree)
     ));
-    rt.attach_job_source(&mut job, &[]).unwrap();
     capacity(volume, MIN_COPY);
     assert_eq!(prepare(&mut rt, &job).as_str(), "reached Prepared");
     assert_eq!(fs::read(stale.join("partial")).unwrap(), b"keep");
@@ -188,10 +186,9 @@ fn sparse_fresh_slot_beats_recycling_a_slot_missing_the_weight() {
     let name = "weights.bin";
     crate::native_copy::sparse::fixture(&source.join(name), 32 * MIB);
     capacity(volume, 60 * MIB);
-    let mut job = rt.jobs().unwrap().remove(0);
+    let job = rt.jobs().unwrap().remove(0);
     let path = PathBuf::from(&job.execution.worktree);
     assert!(!Runtime::same_workspace_path(&idle, &path));
-    rt.attach_job_source(&mut job, &[]).unwrap();
     capacity(volume, MIN_COPY);
     assert_eq!(prepare(&mut rt, &job).as_str(), "reached Prepared");
     assert_eq!(

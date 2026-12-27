@@ -13,7 +13,9 @@ function creditBalance(credits) {
   if (credits?.unlimited === true) return "unlimited";
   const balance = credits?.balance;
   const amount = typeof balance === "string" && balance.trim() ? Number(balance) : balance;
-  return Number.isFinite(amount) ? amount : null;
+  if (Number.isFinite(amount)) return amount;
+  if (credits?.has_credits === true) return "available";
+  return credits?.has_credits === false ? 0 : null;
 }
 
 // A weekly-only plan can put its week in primary_window. Business seats

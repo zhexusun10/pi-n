@@ -12,7 +12,7 @@ import { toolchainEnv, prependPath } from './cargo.mjs';
 import { cleanStaleArtifacts } from './clean-stale-artifacts.mjs';
 
 const DEV_BUILD_STAMP = '.pi-n-dev-build.json';
-const DEV_BUILD_STAMP_VERSION = 5;
+const DEV_BUILD_STAMP_VERSION = 1;
 
 const customBuildEnv = /^(?:CARGO$|CARGO_BUILD_|CARGO_ENCODED_RUSTFLAGS$|CARGO_INCREMENTAL$|CARGO_PROFILE_|CARGO_TARGET_(?!DIR$)|RUSTFLAGS$|RUSTC(?:_|$)|RUSTUP_TOOLCHAIN$|(?:CC|CXX|AR|CFLAGS|CXXFLAGS)(?:_|$)|(?:LIBSQLITE3|SQLITE3)_|LIBGIT2_NO_VENDOR$|SDKROOT$|MACOSX_DEPLOYMENT_TARGET$)/;
 

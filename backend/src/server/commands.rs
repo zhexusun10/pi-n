@@ -1,27 +1,36 @@
 //! One registration per POST command. The handler and service selection live
 //! alongside the exact policy exported to the browser, including sub-operations.
 use super::*;
-use crate::api_contract::{BranchEdit, ControlAction, ControlRequest, RequestPolicy};
+use crate::api_contract::{
+    BranchEdit, ControlRequest, RequestIdentity, RequestPolicy, RunTarget, SaveConfig, SaveGraph,
+    UpdateTask, WorkspaceTarget,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+mod contract;
 mod handlers;
+mod inventory;
+pub(super) mod input;
 mod storage_usage;
 use handlers::*;
+pub use inventory::command_inventory;
+pub(super) use inventory::wire_manifest;
+use contract::{Contract, Shape};
+use input::Input;
 
 const WRITE: RequestPolicy = RequestPolicy {
-    read: false,
+    identity: RequestIdentity::ConnectionToken,
     bounded: false,
     mutates_snapshot: false,
-    durable_receipt: false,
 };
 const BOUNDED: RequestPolicy = RequestPolicy {
     bounded: true,
     ..WRITE
 };
 const READ: RequestPolicy = RequestPolicy {
-    read: true,
+    identity: RequestIdentity::Read,
     ..BOUNDED
 };
 const MUTATE: RequestPolicy = RequestPolicy {
@@ -35,21 +44,18 @@ const SETTINGS: RequestPolicy = RequestPolicy {
 // Only a final queue receipt is replayable. Never cache a draining poll in
 // api_transport; a retry with the same request ID must see newly committed output.
 const WITHDRAWAL: RequestPolicy = RequestPolicy {
-    durable_receipt: true,
+    identity: RequestIdentity::BusinessRequestId,
     ..MUTATE
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 enum Route {
     Primary,
     NewRun,
     Run,
-    RunOrActive,
-    RunOrLatest,
     RunOrNew,
-    Control,
+    ExplicitRun,
     Durable,
-    DurableOrActive,
     SnapshotRead,
     SnapshotPoll,
 }
@@ -59,7 +65,7 @@ type JsonHandler = fn(Request<'_>) -> ApiResult<Value>;
 type ImageHandler = fn(&Arc<Service>, &Value) -> ApiResult<(Vec<u8>, &'static str)>;
 
 pub(super) enum Handler {
-    Json(JsonHandler),
+    Json(JsonHandler, Shape),
     Image(ImageHandler),
     PlanStream,
     TerminalStream,
@@ -67,7 +73,7 @@ pub(super) enum Handler {
 
 /// Server-only retention for writes that need a transport receipt. The wire
 /// policy separately determines whether admission is needed for this operation.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 pub(super) enum ReceiptPolicy {
     Journal,
     // Keystrokes and terminal dimensions have no surviving consumer.
@@ -76,12 +82,30 @@ pub(super) enum ReceiptPolicy {
     Cleanup,
 }
 
+// Only registered variants are dispatchable. Inheritance selects their policy;
+// it must never turn an unknown operation into a default command.
+struct Operation {
+    name: &'static str,
+    input: Input,
+    policy: Option<RequestPolicy>,
+    result: Shape,
+}
+
+const fn operation(name: &'static str, policy: RequestPolicy, input: Input, result: Shape) -> Operation {
+    Operation { name, input, policy: Some(policy), result }
+}
+
+const fn inherit(name: &'static str, input: Input, result: Shape) -> Operation {
+    Operation { name, input, policy: None, result }
+}
+
 pub(crate) struct Command {
     pub(super) name: &'static str,
     pub(super) receipt: ReceiptPolicy,
     route: Route,
     default: RequestPolicy,
-    operations: &'static [(&'static str, RequestPolicy)],
+    input: Input,
+    operations: &'static [Operation],
     pub(super) handler: Handler,
 }
 
@@ -89,12 +113,14 @@ const fn command(
     name: &'static str,
     route: Route,
     default: RequestPolicy,
+    input: Input,
     handler: Handler,
 ) -> Command {
     Command {
         name,
         route,
         default,
+        input,
         operations: &[],
         receipt: ReceiptPolicy::Journal,
         handler,
@@ -104,9 +130,11 @@ const fn json(
     name: &'static str,
     route: Route,
     default: RequestPolicy,
+    input: Input,
+    result: Shape,
     handler: JsonHandler,
 ) -> Command {
-    command(name, route, default, Handler::Json(handler))
+    command(name, route, default, input, Handler::Json(handler, result))
 }
 
 impl Command {
@@ -115,30 +143,76 @@ impl Command {
         self
     }
 
-    const fn operations(mut self, operations: &'static [(&'static str, RequestPolicy)]) -> Self {
+    const fn operations(mut self, operations: &'static [Operation]) -> Self {
         self.operations = operations;
         self
     }
 
-    pub(crate) fn policy(&self, body: &Value) -> RequestPolicy {
-        body["operation"]
-            .as_str()
-            .and_then(|op| {
-                self.operations
-                    .iter()
-                    .find(|(key, _)| *key == op)
-                    .map(|(_, policy)| *policy)
-            })
-            .unwrap_or(self.default)
+    fn registration(&self, operation: Option<&Operation>) -> Registration<'_> {
+        if let Some(op) = operation {
+            return Registration {
+                command: self, callable: true, input: op.input, policy: op.policy, result: op.result,
+            };
+        }
+        Registration {
+            command: self,
+            callable: self.operations.is_empty(),
+            input: self.input,
+            policy: Some(self.default),
+            result: match self.handler {
+                Handler::Json(_, result) => result,
+                Handler::Image(_) => Shape::ImageBytes,
+                Handler::PlanStream => Shape::PlannerStream,
+                Handler::TerminalStream => Shape::TerminalStream,
+            },
+        }
     }
 
+    pub(super) fn contract(&self, body: &Value) -> Result<Contract, &'static str> {
+        let fields = body.as_object().ok_or("Expected an object request")?;
+        let operation = match fields.get("operation") {
+            None => None,
+            Some(Value::String(name)) => Some(self.operations.iter()
+                .find(|entry| entry.name == name).ok_or("Unknown operation")?),
+            _ => return Err("Invalid operation"),
+        };
+        let registration = self.registration(operation);
+        if !registration.callable {
+            return Err("Missing operation");
+        }
+        Ok(registration.contract())
+    }
+
+    fn admission(&self, body: &Value) -> Result<Contract, &'static str> {
+        let contract = self.contract(body)?;
+        let identity = contract.policy.identity;
+        if identity == RequestIdentity::BusinessRequestId
+            && !body["requestId"].as_str().is_some_and(composer::canonical_queue_id)
+        {
+            return Err("Missing or invalid business requestId");
+        }
+        Ok(contract)
+    }
+
+    pub(crate) fn identity(&self, body: &Value) -> Result<RequestIdentity, &'static str> {
+        Ok(self.admission(body)?.policy.identity)
+    }
+
+    // Both HTTP and direct dispatch pass this gate. Header checks do not
+    // substitute for validating the payload or grant access to a Run.
+    pub(super) fn validate_request(
+        &self,
+        body: &Value,
+        check_identity: impl FnOnce(RequestIdentity) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let contract = self.admission(body)?;
+        check_identity(contract.policy.identity)?;
+        contract.input.validate(body)
+    }
+
+    #[cfg(test)]
     pub(super) fn needs_receipt(&self, body: &Value) -> bool {
-        let policy = self.policy(body);
-        !policy.read
-            && !(policy.durable_receipt
-                && body["requestId"]
-                    .as_str()
-                    .is_some_and(|id| Uuid::parse_str(id).is_ok()))
+        self.identity(body) == Ok(RequestIdentity::ConnectionToken)
     }
 
     pub(super) fn service(&self, primary: &Arc<Service>, body: &Value) -> ApiResult<Arc<Service>> {
@@ -146,34 +220,14 @@ impl Command {
         match self.route {
             Primary => return Ok(primary.clone()),
             NewRun => return new_run(),
+            ExplicitRun => return service_for_run(primary, explicit_run(body)?, false),
             _ => {}
         }
-        if self.route == Control {
-            // Never use a selected Run to complete an incomplete target. Only
-            // the old, unbound controls may select a service implicitly.
-            if let Some(id) = body["runId"].as_str().filter(|id| !id.trim().is_empty()) {
-                return service_for_run(primary, id, false);
-            }
-            let bound = ["runId", "draftSequence", "recoverySequence", "directStartIndex",
-                "directStartSequence", "planningId", "executionId"];
-            if bound.iter().any(|field| !body[*field].is_null()) {
-                return Err(ApiError::invalid("Missing Run identity"));
-            }
-            return match ControlAction::deserialize(&body["action"]) {
-                Ok(ControlAction::Stop | ControlAction::Cancel | ControlAction::StopPlanner) =>
-                    active_planning_service(primary),
-                Ok(ControlAction::Intervene) => latest_service(primary),
-                _ => Err(ApiError::invalid("Missing Run identity")),
-            };
-        }
         if let Some(id) = body["runId"].as_str() {
-            if id.is_empty() && matches!(self.route, RunOrActive | DurableOrActive) {
-                return Ok(primary.clone());
-            }
             // These handlers fence identity themselves and can use a durable
             // reader instead of opening a scheduler for a historical Run.
             if !id.is_empty()
-                && (matches!(self.route, Durable | DurableOrActive)
+                && (self.route == Durable
                     || (self.route == SnapshotRead && body["detail"] == "metadata"))
             {
                 return Ok(hot_child_service(primary, id)?.unwrap_or_else(|| primary.clone()));
@@ -181,8 +235,9 @@ impl Command {
             return service_for_run(primary, id, false);
         }
         match self.route {
-            RunOrNew => new_run(),
-            RunOrLatest | SnapshotRead | SnapshotPoll => latest_service(primary),
+            RunOrNew if body.get("runId").is_none() && body.get("draftSequence").is_none() => new_run(),
+            RunOrNew => Err(ApiError::invalid("Invalid graph draft owner")),
+            SnapshotRead | SnapshotPoll => latest_service(primary),
             _ => Ok(primary.clone()),
         }
     }
@@ -205,17 +260,22 @@ impl Command {
     }
 
     pub(super) fn dispatch(&self, service: &Arc<Service>, body: Value) -> ApiResult<Value> {
+        self.validate_request(&body, |_| Ok(()))?;
         self.dispatch_admitted(service, body, None)
     }
 
     pub(super) fn dispatch_admitted(
         &self, service: &Arc<Service>, body: Value, receipt: Option<&mut api_transport::ReceiptGuard>,
     ) -> ApiResult<Value> {
-        let Handler::Json(handler) = self.handler else {
+        let Handler::Json(handler, _) = self.handler else {
             return Err(ApiError::unknown_command());
         };
         if let Some(guard) = &receipt {
             guard.authorize(&receipt_owner(service)?, self.name)?;
+        }
+        // Direct dispatch (including fixtures) must not bypass HTTP routing.
+        if self.route == ExplicitRun {
+            explicit_run(&body)?;
         }
         handler(Request { service, body, receipt })
     }
@@ -228,23 +288,43 @@ pub(crate) fn lookup(name: &str) -> ApiResult<&'static Command> {
         .ok_or_else(ApiError::unknown_command)
 }
 
-pub(crate) fn policies() -> BTreeMap<&'static str, BTreeMap<&'static str, RequestPolicy>> {
-    let mut policies = BTreeMap::new();
-    for command in COMMANDS {
-        let mut entries = BTreeMap::from([("", command.default)]);
-        for &(operation, policy) in command.operations {
+struct Registration<'a> {
+    command: &'a Command,
+    callable: bool,
+    input: Input,
+    // None means the operation inherits the default, not that it is a read.
+    policy: Option<RequestPolicy>,
+    result: Shape,
+}
+
+// Keep the empty default key, ordering and duplicate checks common to both exports.
+fn registrations(commands: &[Command]) -> BTreeMap<(&'static str, &'static str), Registration<'_>> {
+    let mut entries = BTreeMap::new();
+    for command in commands {
+        let default = command.registration(None);
+        assert!(
+            entries.insert((command.name, ""), default).is_none(),
+            "duplicate command: {}", command.name
+        );
+        for op in command.operations {
+            let entry = command.registration(Some(op));
             assert!(
-                entries.insert(operation, policy).is_none(),
-                "duplicate operation: {operation}"
+                entries.insert((command.name, op.name), entry).is_none(),
+                "duplicate operation: {}.{}", command.name, op.name
             );
         }
-        assert!(
-            policies.insert(command.name, entries).is_none(),
-            "duplicate command: {}",
-            command.name
-        );
     }
-    policies
+    entries
+}
+
+pub(super) fn contracts() -> BTreeMap<&'static str, BTreeMap<&'static str, Contract>> {
+    let mut contracts = BTreeMap::new();
+    for ((name, operation), entry) in registrations(COMMANDS) {
+        if entry.callable {
+            contracts.entry(name).or_insert_with(BTreeMap::new).insert(operation, entry.contract());
+        }
+    }
+    contracts
 }
 
 pub(super) struct Request<'a> {
@@ -269,6 +349,7 @@ impl Request<'_> {
     fn branch_edit(&self) -> ApiResult<BranchEdit> {
         BranchEdit::deserialize(&self.body).map_err(|error| ApiError::invalid(error.to_string()))
     }
+
     fn metadata(&self) -> bool {
         self.body["detail"] == "metadata"
     }
@@ -283,11 +364,44 @@ impl Request<'_> {
     }
 }
 
-fn project_snapshot(state: Snapshot, metadata: bool, strip_output: bool) -> ApiResult<Value> {
-    if metadata {
-        return snapshot_metadata(&state).map_err(ApiError::internal);
+// Composer replies (including business receipts) are workbench
+// projections, not data exports. Keep the original receipt fingerprint.
+fn composer_body(body: &mut Value) -> &Value {
+    if let Some(fields) = body.as_object_mut() {
+        fields.insert("detail".into(), "metadata".into());
     }
-    let mut result = value(state)?;
+    body
+}
+
+// Only omission can select a broader target (e.g. a new Run or a whole
+// queue). Serde's Option would otherwise treat an explicit null as absent.
+// Projection options belong to the envelope, not the business request.
+pub(super) fn request_fields(body: &Value) -> Result<impl Iterator<Item = (&str, &Value)>, String> {
+    let fields = body.as_object().ok_or("Expected an object request")?;
+    let fields = fields.iter().filter(|(key, _)| !matches!(key.as_str(), "compact" | "detail"));
+    if let Some((name, _)) = fields.clone().find(|(_, value)| value.is_null()) {
+        return Err(format!("Invalid {name}: null is not a request field"));
+    }
+    Ok(fields.map(|(key, value)| (key.as_str(), value)))
+}
+
+pub(super) fn decode_request<T: serde::de::DeserializeOwned>(body: &Value) -> Result<T, String> {
+    T::deserialize(serde::de::value::MapDeserializer::new(request_fields(body)?))
+        .map_err(|error: serde_json::Error| error.to_string())
+}
+
+// Destructive commands must never silently discard a narrower target.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoTarget {}
+
+fn explicit_run(body: &Value) -> ApiResult<&str> {
+    body["runId"].as_str().filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| ApiError::invalid("Missing Run identity"))
+}
+
+fn project_snapshot(state: Snapshot, metadata: bool, strip_output: bool) -> ApiResult<Value> {
+    let mut result = snapshot_wire(&state, metadata).map_err(ApiError::internal)?;
     if strip_output {
         compact(&mut result);
     }
@@ -307,11 +421,11 @@ fn compact(snapshot: &mut Value) {
 static COMMANDS: &[Command] = &[
     // The response header carries the registry epoch. No Run lookup or
     // workspace hydration is needed to recover a transport identity.
-    json("operation_epoch", Primary, READ, |_| Ok(Value::Null)),
-    json("operation_status", Primary, READ, |r| {
+    json("operation_epoch", Primary, READ, Input::Empty, Shape::EpochHeaderNull, |_| Ok(Value::Null)),
+    json("operation_status", Primary, READ, Input::Receipt, Shape::OperationStatus, |r| {
         Ok(receipt_owner(r.service)?.status(&r.arg::<String>("operationId")?))
     }),
-    json("bootstrap", Primary, READ, |r| {
+    json("bootstrap", Primary, READ, Input::Empty, Shape::Bootstrap, |r| {
         let mut result = value(bootstrap(r.service, r.metadata()).map_err(ApiError::internal)?)?;
         if r.compact() {
             compact(&mut result["snapshot"]);
@@ -322,64 +436,69 @@ static COMMANDS: &[Command] = &[
         "conversation_revisions",
         Primary,
         READ,
+        Input::RunIds,
+        Shape::ConversationRevisions,
         conversation_revisions,
     ),
-    json("snapshot", SnapshotRead, READ, read_snapshot),
-    json("snapshot_if_changed", SnapshotPoll, READ, poll_snapshot),
-    json("history", Primary, READ, read_history),
-    json("load_run", RunOrLatest, MUTATE, |r| {
+    json("snapshot", SnapshotRead, READ, Input::SnapshotQuery, Shape::SnapshotOrVersioned, read_snapshot),
+    json("snapshot_if_changed", SnapshotPoll, READ, Input::SnapshotPollRequest, Shape::SnapshotPoll, poll_snapshot),
+    json("history", Primary, READ, Input::History, Shape::HistorySnapshotOrPreviewOrSession, read_history),
+    json("load_run", ExplicitRun, MUTATE, Input::RunTarget, Shape::Snapshot, |r| {
         r.snapshot(load_run(r.arg("runId")?, r.service)?)
     }),
-    json("compile_graph", Primary, READ, |r| {
+    json("compile_graph", Primary, READ, Input::CompileGraph, Shape::CompiledPlan, |r| {
         value(
             compile_graph(r.arg("graph")?)
                 .map_err(|errors| ApiError::invalid(serde_json::json!(errors).to_string()))?,
         )
     }),
-    json("save_graph", RunOrNew, MUTATE, |r| {
-        let draft = match (r.arg("runId")?, r.arg("draftSequence")?) {
+    json("save_graph", RunOrNew, MUTATE, Input::SaveGraph, Shape::Snapshot, |r| {
+        let input: SaveGraph = decode_request(&r.body)?;
+        let draft = match (input.run_id, input.draft_sequence) {
             (Some(id), Some(sequence)) => Some((id, sequence)),
             (None, None) => None,
             _ => return Err(ApiError::conflict("Reload the graph before saving this draft")),
         };
-        let goal = r.arg("originalGoal")?;
-        let graph = r.arg("graph")?;
-        let config = r.arg("config")?;
-        r.mutate(|command, _| command.save_graph(goal, graph, config, draft))
+        r.mutate(|command, _| command.save_graph(input.original_goal, input.graph, input.config, draft))
     }),
-    json("update_unstarted_node_task", Run, MUTATE, |r| {
+    json("update_unstarted_node_task", ExplicitRun, MUTATE, Input::UpdateTask, Shape::Snapshot, |r| {
+        let input: UpdateTask = decode_request(&r.body)?;
         let edit = BranchEdit {
-            run_id: r.arg("runId")?,
-            branch_sequence: r.arg("branchSequence")?,
-            old_text: r.arg("oldTask")?,
-            instruction: r.arg("task")?,
+            run_id: input.run_id,
+            branch_sequence: input.branch_sequence,
+            old_text: input.old_task,
+            instruction: input.task,
             version_index: None,
         };
-        let target = EditTarget::Unstarted { node: r.arg("node")? };
+        let target = EditTarget::Unstarted { node: input.node };
         r.mutate(|command, _| command.edit(edit, target))
     }),
-    json("add_manual_node", Run, MUTATE, |r| {
+    json("add_manual_node", ExplicitRun, MUTATE, Input::AddNode, Shape::Snapshot, |r| {
         let run = r.arg("runId")?;
         let request = r.arg("request")?;
         r.mutate(|command, _| command.add_manual_node(run, request))
     }),
-    json("save_config", Run, SETTINGS, |r| {
-        value(save_settings_projection(
-            r.arg("config")?,
-            r.arg("hideCompileMode")?,
-            r.arg("runId")?,
+    json("save_config", Run, SETTINGS, Input::SaveConfig, Shape::SettingsBootstrap, |r| {
+        let input: SaveConfig = decode_request(&r.body)?;
+        let home = input.run_id.is_none();
+        let mut saved = save_settings_projection(
+            input.config,
+            input.hide_compile_mode,
+            input.run_id,
             r.service,
             r.metadata(),
-        )?)
+        )?;
+        // A global save has no Run. A selected primary must not become
+        // the target of either the response or a compact receipt.
+        if home {
+            saved.snapshot = snapshot_wire(&Snapshot::default(), r.metadata()).map_err(ApiError::internal)?;
+        }
+        value(saved)
     }),
-    json("control", Control, MUTATE, |r| {
-        r.mutate(|command, body| {
-            let request: ControlRequest = serde_json::from_value(body)
-                .map_err(|e| ApiError::invalid(e.to_string()))?;
-            command.control(request)
-        })
+    json("control", ExplicitRun, MUTATE, Input::ControlRequest, Shape::Snapshot, |r| {
+        r.mutate(|command, body| command.control(decode_request::<ControlRequest>(&body)?))
     }),
-    json("edit_planner", Run, MUTATE, |r| {
+    json("edit_planner", ExplicitRun, MUTATE, Input::PlannerEdit, Shape::Snapshot, |r| {
         let images: Option<Vec<ImageAttachment>> = r.arg("images")?;
         if r.arg::<Option<bool>>("hasImages")? == Some(true) && images.as_ref().is_none_or(Vec::is_empty) {
             return Err(ApiError::invalid("Planner replacement requires the original images"));
@@ -397,7 +516,7 @@ static COMMANDS: &[Command] = &[
         let edit = r.branch_edit()?;
         r.mutate(|command, _| command.edit(edit, target))
     }),
-    json("edit_node", Run, MUTATE, |r| {
+    json("edit_node", ExplicitRun, MUTATE, Input::NodeEdit, Shape::Snapshot, |r| {
         let target = EditTarget::Node {
             node: r.arg("node")?,
             execution_id: r.arg("executionId")?,
@@ -407,178 +526,210 @@ static COMMANDS: &[Command] = &[
         let edit = r.branch_edit()?;
         r.mutate(|command, _| command.edit(edit, target))
     }),
-    json("reset_workspace", Primary, MUTATE, |r| {
+    json("reset_workspace", Primary, MUTATE, Input::Empty, Shape::EmptySnapshot, |r| {
+        decode_request::<NoTarget>(&r.body)?;
         r.snapshot(reset_workspace(r.service)?)
     }),
-    json("clear_history", Primary, MUTATE, |r| {
+    json("clear_history", Primary, MUTATE, Input::Empty, Shape::Null, |r| {
+        decode_request::<NoTarget>(&r.body)?;
         value(clear_history(r.service)?)
     }).with_receipt(ReceiptPolicy::Cleanup),
-    json("branch_conversation", Run, MUTATE, |r| {
+    json("branch_conversation", ExplicitRun, MUTATE, Input::Fork, Shape::ForkSnapshot, |r| {
         let run = r.arg("runId")?;
         let checkpoint = r.arg("checkpoint")?;
         let mode = r.arg("mode")?;
         r.mutate(|command, _| command.fork(run, checkpoint, mode))
     }),
-    json("delete_run", Run, MUTATE, |r| {
-        value(delete_run(r.arg("runId")?, r.service)?)
+    json("delete_run", ExplicitRun, MUTATE, Input::RunTarget, Shape::Null, |r| {
+        let target: RunTarget = decode_request(&r.body)?;
+        value(delete_run(target.run_id, r.service)?)
     }).with_receipt(ReceiptPolicy::Cleanup),
-    json("delete_workspace", Primary, MUTATE, |r| {
-        value(delete_workspace(r.arg("repository")?, r.service)?)
+    json("delete_workspace", Primary, MUTATE, Input::WorkspaceTarget, Shape::DeletedRunIds, |r| {
+        let target: WorkspaceTarget = decode_request(&r.body)?;
+        value(delete_workspace(target.repository, r.service)?)
     }).with_receipt(ReceiptPolicy::Cleanup),
-    json("plan_goal", NewRun, MUTATE, |r| {
+    json("plan_goal", NewRun, MUTATE, Input::PlanOpening, Shape::Snapshot, |r| {
         r.snapshot(plan_opening(&r.body, r.service)?)
     }),
-    command("plan_goal_stream", NewRun, MUTATE, Handler::PlanStream),
-    json("get_planning_snapshot", Primary, READ, planning_snapshot),
-    json("get_planning_output", Primary, READ, planning_output),
-    json("get_planning", Primary, READ, |r| {
-        value(get_planning(r.arg("planningId")?, r.service)?)
+    command("plan_goal_stream", NewRun, MUTATE, Input::PlannerRequest, Handler::PlanStream),
+    json("get_planning_snapshot", Primary, READ, Input::PlanningSnapshot, Shape::Snapshot, planning_snapshot),
+    json("get_planning_output", Primary, READ, Input::PlanningLog, Shape::PlanningOutputPage, planning_output),
+    json("get_planning", Primary, READ, Input::PlanningId, Shape::PlanningSummary, |r| {
+        let summary = get_planning(r.arg("planningId")?, r.service)?;
+        value(crate::snapshot_view::planner_summary(&summary))
     }),
-    json("list_plannings", Primary, READ, |r| {
+    json("list_plannings", Primary, READ, Input::Plannings, Shape::PlanningSummaries, |r| {
         let repository = r.arg("repository")?;
-        if r.arg::<Option<bool>>("activeOnly")? == Some(true) {
-            value(active_plannings(r.service, repository)?)
+        let summaries = if r.arg::<Option<bool>>("activeOnly")? == Some(true) {
+            active_plannings(r.service, repository)?
         } else {
-            value(list_plannings(r.service, repository)?)
-        }
+            list_plannings(r.service, repository)?
+        };
+        value(summaries.iter().map(crate::snapshot_view::planner_summary).collect::<Vec<_>>())
     }),
-    json("search_conversations", Primary, READ, |r| {
+    json("search_conversations", Primary, READ, Input::Search, Shape::ConversationSearch, |r| {
         value(search::search_conversations(&r.body, r.service)?)
     }),
-    json("get_execution_output", Durable, READ, |r| {
+    json("get_execution_output", Durable, READ, Input::ExecutionLog, Shape::ExecutionOutputPage, |r| {
         get_execution_output(&r.body, r.service)
     }),
-    json("get_merger_prompt", Run, READ, |r| {
+    json("get_merger_prompt", Run, READ, Input::ExecutionId, Shape::MergerPrompt, |r| {
         get_merger_prompt(&r.body, r.service)
     }),
-    json("composer_models", Run, SETTINGS, |r| {
-        composer::models(&r.body, r.service)
+    json("composer_models", ExplicitRun, SETTINGS, Input::ModelSelection, Shape::Snapshot, |mut r| {
+        composer::models(composer_body(&mut r.body), r.service)
     }),
-    json("composer_rename", Run, SETTINGS, |r| {
-        composer::rename_command(&r.body, RunCommand::new(r.service, r.receipt))
+    json("composer_rename", ExplicitRun, SETTINGS, Input::Rename, Shape::Snapshot, |mut r| {
+        composer::rename_command(composer_body(&mut r.body), RunCommand::new(r.service, r.receipt))
     }),
-    json("composer_command", Run, WRITE, |r| {
-        composer::command(&r.body, r.service)
+    json("composer_command", ExplicitRun, WRITE, Input::RequiresOperation, Shape::RequiresOperation, |mut r| {
+        composer::command(composer_body(&mut r.body), r.service)
     })
     .operations(&[
-        ("catalog", READ),
-        ("poll", READ),
-        ("withdraw", WITHDRAWAL),
-        ("recover_withdrawal", WITHDRAWAL),
-        ("recover_stopped", WITHDRAWAL),
-        ("send_queued", MUTATE),
+        operation("catalog", READ, Input::QueueOwner, Shape::CommandCatalog),
+        inherit("execute", Input::ComposerExecute, Shape::ComposerCommandResult),
+        operation("poll", READ, Input::ComposerInvocation, Shape::CommandEvents),
+        inherit("respond", Input::ComposerAnswer, Shape::Null),
+        operation("withdraw", WITHDRAWAL, Input::QueueAction, Shape::Withdrawal),
+        operation("recover_withdrawal", WITHDRAWAL, Input::QueueAction, Shape::WithdrawalRecovery),
+        operation("recover_stopped", WITHDRAWAL, Input::StoppedQueue, Shape::PendingOrStoppedQueue),
+        operation("send_queued", MUTATE, Input::SendQueued, Shape::SentQueue),
     ]),
-    json("provider_auth", Primary, BOUNDED, provider_auth).operations(&[
-        ("a2a_settings", READ),
-        ("acp_settings", READ),
-        ("catalog", READ),
-        ("codex_usage", READ),
-        ("claude_usage", READ),
-        ("poll", READ),
-        ("model_visibility", READ),
+    json("provider_auth", Primary, BOUNDED, Input::RequiresOperation, Shape::RequiresOperation, provider_auth).operations(&[
+        operation("a2a_settings", READ, Input::Provider, Shape::A2aSettings),
+        inherit("configure_a2a", Input::A2aConfig, Shape::A2aSettings),
+        operation("acp_settings", READ, Input::Provider, Shape::AcpSettings),
+        inherit("configure_acp", Input::AcpConfig, Shape::AcpSettings),
+        inherit("add_to_t3", Input::Provider, Shape::T3SetupResult),
+        operation("catalog", READ, Input::ProviderCatalog, Shape::ProviderCatalog),
+        operation("codex_usage", READ, Input::Usage, Shape::ProviderUsage),
+        operation("claude_usage", READ, Input::Usage, Shape::ProviderUsage),
+        operation("model_visibility", READ, Input::Provider, Shape::ModelVisibility),
+        inherit("set_model_visibility", Input::Visibility, Shape::ModelVisibility),
+        inherit("login", Input::Login, Shape::LoginState),
+        operation("poll", READ, Input::LoginId, Shape::LoginState),
+        inherit("respond", Input::LoginAnswer, Shape::LoginState),
+        inherit("cancel", Input::LoginId, Shape::LoginState),
+        inherit("logout", Input::Logout, Shape::LogoutResult),
+        inherit("extension_command", Input::ExtensionCommand, Shape::ExtensionCommandResult),
     ]),
-    json("pi_extensions", Primary, BOUNDED, extensions).operations(&[
-        ("catalog", READ),
-        ("mcp_catalog", READ),
-        ("fast_status", READ),
-        ("web_search_settings", READ),
+    json("pi_extensions", Primary, BOUNDED, Input::RequiresOperation, Shape::RequiresOperation, extensions).operations(&[
+        operation("catalog", READ, Input::Provider, Shape::ExtensionCatalog),
+        inherit("set_enabled", Input::ExtensionSelection, Shape::ExtensionCatalog),
+        operation("mcp_catalog", READ, Input::McpCatalog, Shape::McpCatalog),
+        operation("fast_status", READ, Input::FastStatus, Shape::FastMode),
+        operation("web_search_settings", READ, Input::Provider, Shape::WebSearchSettings),
+        inherit("configure_web_search", Input::SearchSettings, Shape::WebSearchSettings),
     ]),
-    json("extension_command", Primary, WRITE, extension_command).operations(&[("catalog", READ)]),
-    json("ambient_hook_draft", Primary, BOUNDED, |r| {
+    json("extension_command", Primary, WRITE, Input::RequiresOperation, Shape::RequiresOperation, extension_command).operations(&[
+        operation("catalog", READ, Input::ExtensionCatalog, Shape::CommandCatalogOrExpiredDraft),
+        inherit("execute", Input::ExtensionExecute, Shape::ExtensionJobStatus),
+        inherit("poll", Input::ExtensionInvocation, Shape::ExtensionJobEvents),
+        inherit("respond", Input::ExtensionAnswer, Shape::ExtensionResponseAccepted),
+        inherit("cancel", Input::ExtensionInvocation, Shape::ExtensionJobStatus),
+        inherit("release", Input::ExtensionRelease, Shape::Null),
+    ]),
+    json("ambient_hook_draft", Primary, BOUNDED, Input::HookDraft, Shape::HookDraft, |r| {
         Ok(ambient_hooks::draft(&r.body, r.service)?)
     }),
-    json("ambient_hook_delete", Primary, BOUNDED, |r| {
+    json("ambient_hook_delete", Primary, BOUNDED, Input::Hook, Shape::HookDeletion, |r| {
         Ok(ambient_hooks::artifacts::delete(&r.body, r.service)?)
     }),
-    json("ambient_hook_pause", Primary, BOUNDED, |r| {
+    json("ambient_hook_pause", Primary, BOUNDED, Input::HookPause, Shape::HookPause, |r| {
         Ok(ambient_hooks::artifacts::set_paused(&r.body, r.service)?)
     }),
-    json("ambient_hook_runs", Primary, READ, |r| {
+    json("ambient_hook_runs", Primary, READ, Input::WorkspaceTarget, Shape::HookRuns, |r| {
         Ok(ambient_hooks::runs(&r.body, r.service)?)
     }),
-    json("ambient_hook_list", Primary, READ, |r| {
+    json("ambient_hook_list", Primary, READ, Input::WorkspaceTarget, Shape::HookList, |r| {
         Ok(ambient_hooks::artifacts::project_list(&r.body, r.service)?)
     }),
-    json("ambient_hook_artifacts", Primary, READ, |r| {
+    json("ambient_hook_artifacts", Primary, READ, Input::HookArtifacts, Shape::HookArtifacts, |r| {
         Ok(ambient_hooks::artifacts::list(&r.body, r.service)?)
     }),
-    json("detect_repository", Primary, READ, |r| {
+    json("detect_repository", Primary, READ, Input::DetectRepository, Shape::OptionalWorkspaceDirectory, |r| {
         value(detect_repository(r.arg("path")?)?)
     }),
-    json("pick_repository", Primary, WRITE, |_| {
+    json("pick_repository", Primary, WRITE, Input::Empty, Shape::PickResult, |_| {
         value(crate::workspace::pick_repository()?)
     }),
-    json("repository_status", Primary, READ, read_repository_status),
-    json("sync_workspace_branch", Primary, WRITE, |r| {
+    json("repository_status", Primary, READ, Input::RepositoryStatus, Shape::RepositoryStatus, read_repository_status),
+    json("sync_workspace_branch", Primary, WRITE, Input::RequiresOperation, Shape::RequiresOperation, |r| {
         value(branch_status::sync(
             r.arg("repository")?,
             r.arg("branch")?,
             r.arg("upstream")?,
             r.arg("operation")?,
         )?)
-    }),
-    json("list_files", Primary, READ, |r| {
+    }).operations(&[
+        inherit("fetch", Input::BranchSync, Shape::OptionalBranchStatus),
+        inherit("pull", Input::BranchSync, Shape::OptionalBranchStatus),
+    ]),
+    json("list_files", Primary, READ, Input::OptionalRepository, Shape::FileList, |r| {
         value(list_files(r.service, r.arg("repository")?)?)
     }),
-    json("list_skills", Primary, READ, |r| {
+    json("list_skills", Primary, READ, Input::OptionalRepository, Shape::SkillList, |r| {
         value(list_skills(r.service, r.arg("repository")?)?)
     }),
-    json("get_local_file_changes", Primary, READ, |r| {
+    json("get_local_file_changes", Primary, READ, Input::LocalChanges, Shape::LocalChanges, |r| {
         value(crate::file_changes::local::changes(r.arg("repository")?, r.arg("limit")?)?)
     }),
-    json("get_local_file_diff", Primary, READ, |r| {
+    json("get_local_file_diff", Primary, READ, Input::LocalFile, Shape::FileDiff, |r| {
         value(local_change(&r.body)?.diff()?)
     }),
     command(
         "get_local_file_image",
         Primary,
         READ,
+        Input::LocalFile,
         Handler::Image(workspace_images::get_local_file_image),
     ),
-    json("open_local_file", Primary, BOUNDED, |r| {
+    json("open_local_file", Primary, BOUNDED, Input::LocalFile, Shape::OpenedPath, |r| {
         launch_file(&local_change(&r.body)?.open_target()?)
     }),
-    json("get_file_changes", DurableOrActive, READ, |r| {
+    json("get_file_changes", Durable, READ, Input::FileChanges, Shape::FileChanges, |r| {
         get_file_changes(&r.body, r.service)
     }),
-    json("get_file_diff", DurableOrActive, READ, |r| {
+    json("get_file_diff", Durable, READ, Input::FileDiff, Shape::FileDiff, |r| {
         get_file_diff(&r.body, r.service)
     }),
-    json("get_workspace_file_preview", Run, READ, |r| {
+    json("get_workspace_file_preview", Run, READ, Input::WorkspaceFile, Shape::FilePreview, |r| {
         get_workspace_file_preview(&r.body, r.service)
     }),
-    json("open_workspace_file", RunOrActive, BOUNDED, |r| {
+    json("open_workspace_file", ExplicitRun, BOUNDED, Input::OpenFile, Shape::OpenedPath, |r| {
         open_workspace_file(&r.body, r.service)
     }),
     command(
         "get_workspace_image",
         Run,
         READ,
+        Input::WorkspaceFile,
         Handler::Image(workspace_images::get_workspace_image),
     ),
     command(
         "get_attachment_image",
-        RunOrActive,
+        Run,
         READ,
+        Input::AttachmentImage,
         Handler::Image(workspace_images::get_attachment_image),
     ),
-    json("write_workspace_attachment", Run, WRITE, |r| {
+    json("write_workspace_attachment", Run, WRITE, Input::WriteAttachment, Shape::Attachment, |r| {
         write_workspace_attachment(r.service, r.body)
     }),
-    json("delete_workspace_attachment", Run, WRITE, |r| {
+    json("delete_workspace_attachment", Run, WRITE, Input::DeleteAttachment, Shape::AttachmentDeletion, |r| {
         delete_workspace_attachment(r.service, r.body)
     }),
-    json("environment_capabilities", Primary, READ, |_| {
+    json("environment_capabilities", Primary, READ, Input::Empty, Shape::EnvironmentCapabilities, |_| {
         value(crate::environment::capabilities())
     }),
-    json("storage_usage", Primary, READ, |r| {
+    json("storage_usage", Primary, READ, Input::Empty, Shape::StorageUsage, |r| {
         let root = service_data_root(r.service).map_err(ApiError::internal)?;
         value(storage_usage::measure(&root))
     }),
-    json("host_preflight", Primary, READ, |_| {
+    json("host_preflight", Primary, READ, Input::Empty, Shape::HostPreflight, |_| {
         value(crate::native::host_preflight())
     }),
-    json("result_descriptor", Run, READ, |r| {
+    json("result_descriptor", Run, READ, Input::RunTarget, Shape::ResultDescriptor, |r| {
         // Descriptor availability is determined solely by the Run's publication state.
         value(
             r.service
@@ -588,9 +739,9 @@ static COMMANDS: &[Command] = &[
                 .map_err(ApiError::conflict)?,
         )
     }),
-    json("launch_result", Run, WRITE, launch_result),
-    json("cancel_result", Primary, WRITE, cancel_result),
-    json("get_cleanup_status", Primary, READ, |r| {
+    json("launch_result", ExplicitRun, WRITE, Input::LaunchResult, Shape::LaunchOutput, launch_result),
+    json("cancel_result", Primary, WRITE, Input::RunTarget, Shape::CancellationRequested, cancel_result),
+    json("get_cleanup_status", Primary, READ, Input::Empty, Shape::PendingCleanups, |r| {
         value(
             r.service
                 .runtime
@@ -600,27 +751,28 @@ static COMMANDS: &[Command] = &[
                 .map_err(ApiError::internal)?,
         )
     }),
-    json("get_resident_processes", Primary, READ, |_| {
+    json("get_resident_processes", Primary, READ, Input::Empty, Shape::ResidentProcessStatus, |_| {
         value(resident::get_resident_processes())
     }),
-    json("release_resident_processes", Primary, BOUNDED, |r| {
+    json("release_resident_processes", Primary, BOUNDED, Input::ReleaseResidents, Shape::ResidentReleaseResult, |r| {
         value(resident::release_resident_processes(&r.body)?)
     }),
-    json("terminal_create", Primary, WRITE, |r| {
+    json("terminal_create", Primary, WRITE, Input::CreateTerminal, Shape::TerminalSession, |r| {
         terminal::create(&r.body)
     }),
-    json("terminal_read", Primary, READ, |r| terminal::read(&r.body)),
+    json("terminal_read", Primary, READ, Input::ReadTerminal, Shape::TerminalPage, |r| terminal::read(&r.body)),
     command(
         "terminal_stream",
         Primary,
         RequestPolicy { bounded: false, ..READ },
+        Input::TerminalStream,
         Handler::TerminalStream,
     ),
-    json("terminal_write", Primary, WRITE, |r| {
+    json("terminal_write", Primary, WRITE, Input::TerminalInput, Shape::Null, |r| {
         terminal::write(&r.body)
     }).with_receipt(ReceiptPolicy::MemoryOnly),
-    json("terminal_resize", Primary, WRITE, |r| {
+    json("terminal_resize", Primary, WRITE, Input::TerminalSize, Shape::Null, |r| {
         terminal::resize(&r.body)
     }).with_receipt(ReceiptPolicy::MemoryOnly),
-    json("terminal_kill", Primary, WRITE, |r| terminal::kill(&r.body)),
+    json("terminal_kill", Primary, WRITE, Input::TerminalId, Shape::Null, |r| terminal::kill(&r.body)),
 ];

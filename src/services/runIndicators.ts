@@ -1,7 +1,6 @@
-import type { ConversationSummary, RuntimeActivity, Snapshot } from "../types";
+import type { ConversationSummary, RuntimeActivity, WireSnapshot } from "../types";
 import { plannerRunning, runHasActiveExecutions, runHasLiveWork, summaryHasWriter } from "../lib/runPhase";
-import { snapshotEventSequence } from "./snapshotOrdering";
-import { runCompletionEvidence, type RunCompletionEvidence } from "./runCompletion";
+import { runCompletionEvidence, sameCompletion, type RunCompletionEvidence } from "./runCompletion";
 
 export interface RunIndicator {
   unread: boolean;
@@ -14,7 +13,7 @@ export interface RunIndicator {
 
 // Prefer the actual running models over future role settings. Retain the
 // providers at settlement, when completed executions no longer look active.
-function usageProviders(snapshot: Snapshot, previous?: readonly string[], completed?: RunCompletionEvidence["source"]) {
+function usageProviders(snapshot: WireSnapshot, previous?: readonly string[], completed?: RunCompletionEvidence["source"]) {
   const config = snapshot.modelConfig ?? snapshot.config;
   const providers = new Set<string>();
   const add = (model?: string) => {
@@ -40,14 +39,13 @@ function usageProviders(snapshot: Snapshot, previous?: readonly string[], comple
 // identity of a sole writer whose wait may pause the sidebar, never polling.
 const planner = Symbol('planner');
 type BashOwner = string | typeof planner | undefined;
-function soleBashOwner(snapshot: Snapshot): BashOwner {
+function soleBashOwner(snapshot: WireSnapshot): BashOwner {
   const facts = snapshot.activityFacts;
-  if (facts?.publishing || ['publishing', 'merging', 'launching_result'].includes(snapshot.phase)) return;
+  if (facts.publishing || snapshot.phase === 'launching_result') return;
   if (plannerRunning(snapshot) || snapshot.phase === 'planning') {
     return runHasActiveExecutions(snapshot) ? undefined : planner;
   }
-  if (facts?.mergerRunning || facts?.resultRunning || facts?.executionRunning === false ||
-      snapshot.mergers?.some(e => e.status === 'running') || snapshot.resultExecution?.status === 'running') return;
+  if (facts.mergerRunning || facts.resultRunning || !facts.executionRunning) return;
   let owner: string | undefined;
   for (const execution of snapshot.executions ?? []) {
     if (execution.status !== 'running') continue;
@@ -64,12 +62,12 @@ function onlyWaitingForBash(owner: BashOwner, activity: RuntimeActivity[]) {
 interface Entry extends RunIndicator {
   durableWorking: boolean;
   bashOwner?: BashOwner;
-  latestCompletion?: RunCompletionEvidence;
-  awaitingReview?: boolean;
+  // Current authority can disappear while the last announced marker remains.
+  notice?: RunCompletionEvidence;
   observedSequence?: number;
 }
 type Entries = Record<string, Entry>;
-type Summary = Pick<ConversationSummary, "runId" | "phase" | "hasActiveExecutions" | "plannerRunning">;
+type Summary = Pick<ConversationSummary, "runId" | "phase" | "hasActiveExecutions" | "plannerRunning" | "lastSequence">;
 
 export function mergeSummaryIndicators(previous: Entries, summaries: Iterable<Summary>, local: ReadonlySet<string>) {
   let next = previous;
@@ -79,30 +77,19 @@ export function mergeSummaryIndicators(previous: Entries, summaries: Iterable<Su
     const durableWorking = runHasLiveWork(phase) || summaryHasWriter(summary);
     const working = durableWorking || local.has(runId);
     const current = next[runId];
+    // Only the initial index establishes history. Refreshing the sidebar
+    // cannot consume a result before its first authoritative poll.
+    const observedSequence = current?.observedSequence ?? summary.lastSequence;
     const resetWait = current?.bashOwner !== undefined && (current.phase !== phase || !durableWorking ||
       (current.bashOwner === planner ? summary.hasActiveExecutions : summary.plannerRunning));
-    if (!resetWait && current?.phase === phase && current.durableWorking === durableWorking && current.working === working) continue;
+    if (!resetWait && current?.phase === phase && current.durableWorking === durableWorking &&
+        current.working === working && current.observedSequence === observedSequence) continue;
     if (next === previous) next = { ...previous };
     next[runId] = { ...current, unread: current?.unread ?? false, phase, durableWorking, working,
+      ...(observedSequence !== undefined ? { observedSequence } : {}),
       ...(resetWait ? { bashOwner: undefined, waitingForBash: false } : {}) };
   }
   return next;
-}
-
-// Only a settled turn or a pause can create unread state. In particular,
-// starting work, appending output and queuing input are not new replies.
-function hasNewResult(snapshot: Snapshot, prev: Entry | undefined, since: number, evidence?: RunCompletionEvidence) {
-  const { phase, turnOutcome } = snapshot;
-  if (phase === "paused") return !!prev && prev.phase !== phase;
-  if (turnOutcome?.status === "pending" || snapshot.reviewState?.status === "pending") return false;
-  // A whole turn may fit between the startup summary and the first poll.
-  // A lightweight result may reuse its identity with a newer log cursor.
-  const sequence = turnOutcome?.sequence ?? (evidence?.key !== prev?.latestCompletion?.key ? evidence?.sequence : undefined);
-  if (since >= 0 && sequence !== undefined && sequence > since) return true;
-  // Older snapshots can settle without a terminal event.
-  return !!prev && (prev.durableWorking || prev.phase !== phase) &&
-    (phase === "completed" || phase === "followup" || phase === "awaiting_approval" ||
-      phase === "needs_attention" || phase === "failed" || phase === "planning_failed" || phase === "publication_failed");
 }
 
 export class RunIndicators {
@@ -133,42 +120,35 @@ export class RunIndicators {
       this.set({ ...this.entries, [id]: { ...prev, waitingForBash } });
     }
   }
-  observe(snapshot: Snapshot, viewed: boolean, activity: RuntimeActivity[] = [], summarySequence = -1) {
+  observe(snapshot: WireSnapshot, viewed: boolean, activity: RuntimeActivity[] = [], summarySequence = -1) {
     const id = snapshot.runId;
     if (!id) return;
     const prev = this.entries[id];
-    const local = this.hasLocal(id), durableWorking = runHasLiveWork(snapshot.phase, snapshot), working = durableWorking || local;
+    const local = this.hasLocal(id), durableWorking = snapshot.capabilities.live, working = durableWorking || local;
     const bashOwner = soleBashOwner(snapshot);
     const waitingForBash = onlyWaitingForBash(bashOwner, activity);
-    const evidence = durableWorking ? undefined : runCompletionEvidence(snapshot);
-    const priorCompletion = prev?.latestCompletion;
-    // Superseding a result can expose an older success in the event log. Do
-    // not treat that as another completion, or forget the prior watermark.
-    const advanced = evidence && evidence.key !== priorCompletion?.key && evidence.sequence >= (priorCompletion?.sequence ?? 0);
-    const latestCompletion = advanced ? evidence : priorCompletion;
-    const observedSequence = snapshotEventSequence(snapshot);
-    // The first read of a historical Run is a baseline. A fresh Planner or a
-    // fast retry can settle before we poll its running snapshot.
-    const fastLocalTurn = local && (prev?.observedSequence === undefined
-      ? prev?.phase === "planning"
-      : evidence && evidence.sequence > prev.observedSequence);
-    // Preserve a sampled handoff across a review that can start and finish
-    // between polls. An unclaimed review has no live writer after a restart.
-    const awaitingReview = snapshot.reviewState?.status === "pending";
-    const completion = advanced && (prev?.durableWorking || prev?.awaitingReview || priorCompletion || fastLocalTurn)
-      ? evidence.key : prev?.completion;
-    // A turn known to be running can finish before its first full snapshot.
-    const justCompleted = completion !== prev?.completion;
-    const unread = !viewed && (prev?.unread || justCompleted ||
-      (!durableWorking && hasNewResult(snapshot, prev, prev?.observedSequence ?? summarySequence, evidence)));
-    const completed = justCompleted ? evidence?.source : undefined;
+    const evidence = runCompletionEvidence(snapshot);
+    const notice = sameCompletion(prev?.notice, evidence) ? prev?.notice : evidence;
+    // A first historical read establishes a baseline, including hidden events.
+    // A running summary or new local Planner may predate the very first poll.
+    const since = prev?.observedSequence ?? summarySequence;
+    const observedSequence = Math.max(since, snapshot.eventCursor);
+    const terminal = snapshot.turnOutcome.sequence;
+    const fresh = terminal !== undefined && (since >= 0 ? terminal > since :
+      !!prev?.durableWorking || (local && prev?.phase === "planning"));
+    const completion = fresh && notice ? notice.key : prev?.completion;
+    // A pause is also locally unread. Neither pauses nor silent terminal
+    // outcomes (including failures) authorize a system notification.
+    const paused = snapshot.phase === "paused" && !!prev && prev.phase !== "paused" && !durableWorking;
+    const unread = !viewed && (!!prev?.unread || fresh || paused);
+    const completed = fresh ? notice?.source : undefined;
     const providers = durableWorking || completed || (!prev?.usageProviders && (working || completion))
       ? usageProviders(snapshot, prev?.usageProviders, completed) : prev?.usageProviders;
     if (prev?.usageProviders === providers && prev?.phase === snapshot.phase && prev.working === working && prev.durableWorking === durableWorking &&
       prev.bashOwner === bashOwner && !!prev.waitingForBash === waitingForBash &&
-      prev.unread === unread && prev.awaitingReview === awaitingReview && prev.observedSequence === observedSequence &&
-      prev.latestCompletion === latestCompletion && prev.completion === completion) return;
-    this.set({ ...this.entries, [id]: { phase: snapshot.phase, unread, durableWorking, working, bashOwner, waitingForBash, latestCompletion, completion, awaitingReview, observedSequence, usageProviders: providers } });
+      prev.unread === unread && prev.observedSequence === observedSequence &&
+      prev.notice === notice && prev.completion === completion) return;
+    this.set({ ...this.entries, [id]: { phase: snapshot.phase, unread, durableWorking, working, bashOwner, waitingForBash, notice, completion, observedSequence, usageProviders: providers } });
   }
   clearRunUnread = (id: string) => {
     if (this.entries[id]?.unread) this.set({ ...this.entries, [id]: { ...this.entries[id], unread: false } });

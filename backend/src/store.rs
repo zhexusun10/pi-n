@@ -1,6 +1,6 @@
-use crate::model::RunPhase;
 use crate::committed::{publish, CommittedEvent};
 use crate::model::{now, Event, EventKind, Snapshot};
+use crate::sqlite::probe_database;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     cell::{Cell, RefCell},
@@ -15,6 +15,7 @@ mod checkpoint;
 mod readers;
 mod receipts;
 mod withdrawals;
+pub(crate) use withdrawals::WithdrawalSeal;
 pub(crate) use receipts::CommandReceipt;
 pub(crate) use readers::{db_file_id, Reader, ReaderPool};
 #[cfg(test)]
@@ -32,8 +33,8 @@ pub(crate) use conversations::forget_catalog;
 pub use conversations::{conversation_summaries, ConversationCatalog, ConversationSummary};
 pub(crate) use conversations::truncate_summary_title;
 pub use logs::LogPage;
-/// Breaking persisted-format boundary. Unversioned databases belong to older releases.
 pub(crate) const FORMAT_VERSION: i64 = 1;
+pub(crate) const APPLICATION_ID: i32 = i32::from_be_bytes(*b"PINR");
 const CHECKPOINT_INTERVAL: usize = 128;
 
 // Sidebar and search need the same lightweight transitions. Invalidated uses
@@ -90,19 +91,13 @@ fn event_kind_name(kind: &EventKind) -> &'static str {
         EventKind::PlannerTurnAborted { .. } => "planner_turn_aborted",
         EventKind::PlannerWorkspaceSelected { .. } => "planner_workspace_selected",
         EventKind::PlannerReworkNoteInjected => "planner_rework_note_injected",
-        EventKind::PlannerWorkspaceRedirected { .. } => "planner_workspace_redirected",
-        EventKind::PlannerWorkspaceSnapshotted { .. } => "planner_workspace_snapshotted",
         EventKind::Created { .. } => "created",
         EventKind::Routed { .. } => "routed",
         EventKind::Approved { .. } => "approved",
         EventKind::WorkspaceIsolationSelected { .. } => "workspace_isolation_selected",
-        EventKind::WorkspaceIsolationRequested => "workspace_isolation_requested",
-        EventKind::PrivateBatchSelected { .. } => "private_batch_selected",
-        EventKind::PrivateBatchExtended { .. } => "private_batch_extended",
         EventKind::ExecutionBatchStarted { .. } => "execution_batch_started",
         EventKind::BatchHandoffRequested { .. } => "batch_handoff_requested",
         EventKind::SharedWorkspaceReviewRequested { .. } => "shared_workspace_review_requested",
-        EventKind::PlannerReviewRetryRequested { .. } => "planner_review_retry_requested",
         EventKind::SourceBranchBound { .. } => "source_branch_bound",
         EventKind::SourceSnapshotted { .. } => "source_snapshotted",
         EventKind::EnvironmentPolicyRequested => "environment_policy_requested",
@@ -173,7 +168,6 @@ fn event_execution_id(kind: &EventKind) -> Option<&str> {
         | EventKind::NodeInputDelivered { execution_id }
         | EventKind::ExecutionInputRecorded { execution_id, .. }
         | EventKind::ExecutionResultRecorded { execution_id, .. }
-        | EventKind::PlannerWorkspaceSnapshotted { execution_id, .. }
         | EventKind::MergerContinued { execution_id, .. }
         | EventKind::Steered { execution_id, .. }
         | EventKind::NodeSteerStatus { execution_id, .. }
@@ -213,38 +207,29 @@ fn created_planning_ids(kind: &EventKind) -> (Option<&str>, Option<&str>) {
     }
 }
 
-fn database_version(connection: &Connection) -> Result<i64, String> {
+fn database_identity(connection: &Connection) -> Result<(i32, i64), String> {
     connection
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .prepare_cached("SELECT application_id, user_version FROM pragma_application_id, pragma_user_version")
+        .and_then(|mut stmt| stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?))))
         .map_err(|e| e.to_string())
 }
 
 fn incompatible_version(connection: &Connection) -> Result<Option<i64>, String> {
-    let version = database_version(connection)?;
-    if version == FORMAT_VERSION {
+    let (application, version) = database_identity(connection)?;
+    if (application, version) == (APPLICATION_ID, FORMAT_VERSION) {
+        // A surviving WAL can supply user_version even if the main file was
+        // truncated. Reject unreadable schemas on the read-only probe, before
+        // closing a writer could checkpoint that WAL into the damaged file.
+        validate_current_schema(connection)?;
         return Ok(None);
     }
-    let objects: i64 = connection
-        .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|error| error.to_string())?;
-    Ok((version != 0 || objects != 0).then_some(version))
+    Ok((!crate::sqlite::is_uninitialized(connection)?).then_some(version))
 }
 
 /// Startup may select a separate directory for a known incompatible format.
 /// Permission/I/O/corruption errors stay errors; probing never initializes it.
 pub(crate) fn incompatible_database_version(path: &Path) -> Result<Option<i64>, String> {
-    if !path.try_exists().map_err(|error| error.to_string())? {
-        return Ok(None);
-    }
-    let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|error| error.to_string())?;
-    connection
-        .busy_timeout(std::time::Duration::from_secs(10))
-        .map_err(|error| error.to_string())?;
+    let Some(connection) = probe_database(path)? else { return Ok(None) };
     incompatible_version(&connection)
 }
 
@@ -254,12 +239,43 @@ fn unsupported_database(version: i64) -> String {
     )
 }
 
-pub(super) fn validate_database(connection: &Connection) -> Result<(), String> {
-    let version = database_version(connection)?;
-    if version != FORMAT_VERSION {
+fn require_identity(connection: &Connection) -> Result<(), String> {
+    let (application, version) = database_identity(connection)?;
+    if (application, version) != (APPLICATION_ID, FORMAT_VERSION) {
         return Err(unsupported_database(version));
     }
-    connection.prepare("SELECT sequence,run_id,timestamp,payload,planning_id,nested_planning_id,kind,execution_id FROM events LIMIT 0")
+    Ok(())
+}
+
+pub(super) fn validate_database(connection: &Connection) -> Result<(), String> {
+    require_identity(connection)?;
+    validate_current_schema(connection)
+}
+
+pub(crate) fn open_projection_reader(path: &Path) -> Result<Connection, String> {
+    let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| e.to_string())?;
+    connection.busy_timeout(std::time::Duration::from_secs(2)).map_err(|e| e.to_string())?;
+    validate_database(&connection)?;
+    Ok(connection)
+}
+
+fn validate_current_schema(connection: &Connection) -> Result<(), String> {
+    let format: i64 = connection.query_row(
+        "SELECT version FROM transcript_format WHERE id=1", [], |row| row.get(0),
+    ).map_err(|error| format!("Unsupported Pi^n transcript format: {error}"))?;
+    if format != i64::from(crate::transcript::VERSION) {
+        return Err(format!("Unsupported Pi^n transcript format {format}"));
+    }
+    // Resolve current columns without scanning or updating any user rows.
+    connection.prepare(
+        "SELECT e.sequence,e.run_id,e.timestamp,e.payload,e.planning_id,e.nested_planning_id,e.kind,e.execution_id,
+                h.first_sequence,h.last_sequence,h.event_count,p.epoch,p.repairs,
+                r.sealed,w.removed,w.expires,l.offset,l.bytes,l.text,i.digest,i.data,
+                c.sequence,c.payload,m.undelivered_result
+         FROM events e,run_heads h,run_head_epoch p,operation_receipts r,pending_queue_withdrawals w,
+              execution_logs l,event_images i,checkpoints c,run_metadata m LIMIT 0"
+    )
         .map_err(|e| format!("Invalid current Pi^n database schema: {e}"))?;
     let selected: bool = connection
         .query_row(
@@ -340,11 +356,19 @@ impl Store {
         Self::initialize(path)
     }
 
-    /// Only the data directory owner performs schema admission and upgrades.
+    /// Only the data directory owner performs schema admission and initialization.
     pub(crate) fn initialize(path: &Path) -> Result<Self, String> {
         #[cfg(test)]
         ACCESS_COUNTS.with_borrow_mut(|counts| counts.initializations += 1);
         let _write_guard = store_write_guard()?;
+        if let Some(probe) = probe_database(path)? {
+            if let Some(version) = incompatible_version(&probe)? {
+                return Err(unsupported_database(version));
+            }
+            if database_identity(&probe)? == (APPLICATION_ID, FORMAT_VERSION) {
+                heads::validate(&probe).map_err(|error| format!("Unsupported Pi^n Run index: {error}"))?;
+            }
+        }
         let connection = Connection::open(path).map_err(|error| error.to_string())?;
         connection
             .busy_timeout(std::time::Duration::from_secs(10))
@@ -352,74 +376,83 @@ impl Store {
         if let Some(version) = incompatible_version(&connection)? {
             return Err(unsupported_database(version));
         }
-        if database_version(&connection)? == FORMAT_VERSION {
-            validate_database(&connection)?;
-        }
+        let create = database_identity(&connection)? == (0, 0);
         connection.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
-            BEGIN IMMEDIATE;
-            CREATE TABLE IF NOT EXISTS execution_logs (
+            BEGIN IMMEDIATE;").map_err(|error| error.to_string())?;
+        if create {
+            connection.execute_batch("
+            CREATE TABLE execution_logs (
                 run_id TEXT NOT NULL, execution_id TEXT NOT NULL, offset INTEGER NOT NULL,
                 bytes INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY(execution_id, offset)
             ) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS idx_exec_logs_run ON execution_logs(run_id);
-            CREATE TABLE IF NOT EXISTS cache_warm_usage (
+            CREATE INDEX idx_exec_logs_run ON execution_logs(run_id);
+            CREATE TABLE cache_warm_usage (
                 run_id TEXT NOT NULL, session_id TEXT NOT NULL, entry_id TEXT NOT NULL,
                 usage TEXT NOT NULL, PRIMARY KEY(run_id, session_id, entry_id)
             ) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, timestamp INTEGER NOT NULL, payload TEXT NOT NULL, planning_id TEXT, nested_planning_id TEXT, kind TEXT NOT NULL, execution_id TEXT);
-            CREATE INDEX IF NOT EXISTS events_run ON events(run_id, sequence);
-            DROP INDEX IF EXISTS events_hook_inputs;
-            CREATE INDEX IF NOT EXISTS events_hook_inputs_v2 ON events(run_id)
+            CREATE TABLE events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, timestamp INTEGER NOT NULL, payload TEXT NOT NULL, planning_id TEXT, nested_planning_id TEXT, kind TEXT NOT NULL, execution_id TEXT);
+            CREATE INDEX events_run ON events(run_id, sequence);
+            CREATE INDEX events_hook_inputs_v1 ON events(run_id)
               WHERE kind IN ('created','planning_started','steered','merger_continued','node_messaged','invalidated','conversation_edited')
                 AND instr(payload,'ambient-hooks')>0 AND instr(payload,'hook.json')>0;
-            CREATE TABLE IF NOT EXISTS event_outbox (
+            CREATE TABLE event_outbox (
                 run_id TEXT NOT NULL, topic TEXT NOT NULL, sequence INTEGER NOT NULL,
                 payload TEXT NOT NULL, seal TEXT, PRIMARY KEY(run_id,topic,sequence)
             ) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS outbox_topic ON event_outbox(topic,sequence);
-            CREATE TABLE IF NOT EXISTS outbox_faults (
+            CREATE INDEX outbox_topic ON event_outbox(topic,sequence);
+            CREATE TABLE outbox_faults (
                 run_id TEXT NOT NULL, topic TEXT NOT NULL, sequence INTEGER NOT NULL,
                 attempts INTEGER NOT NULL, next_retry_at INTEGER, last_error TEXT NOT NULL,
                 PRIMARY KEY(run_id,topic,sequence)
             ) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS outbox_pending_seals (
+            CREATE TABLE outbox_pending_seals (
                 run_id TEXT NOT NULL, topic TEXT NOT NULL, sequence INTEGER NOT NULL,
                 seal TEXT NOT NULL, PRIMARY KEY(run_id,topic,sequence)
             ) WITHOUT ROWID;
-            CREATE TRIGGER IF NOT EXISTS forget_pending_seal AFTER DELETE ON event_outbox
+            CREATE TRIGGER forget_pending_seal AFTER DELETE ON event_outbox
             BEGIN
                 DELETE FROM outbox_pending_seals WHERE run_id=OLD.run_id AND topic=OLD.topic AND sequence=OLD.sequence;
             END;
-            CREATE TRIGGER IF NOT EXISTS forget_outbox_fault AFTER DELETE ON event_outbox
+            CREATE TRIGGER forget_outbox_fault AFTER DELETE ON event_outbox
             BEGIN
                 DELETE FROM outbox_faults WHERE run_id=OLD.run_id AND topic=OLD.topic AND sequence=OLD.sequence;
             END;
-            CREATE TABLE IF NOT EXISTS event_images (
+            CREATE TABLE event_images (
                 run_id TEXT NOT NULL, digest TEXT NOT NULL, data TEXT NOT NULL,
                 PRIMARY KEY(run_id, digest)
             );
-            CREATE TABLE IF NOT EXISTS checkpoints (run_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL, payload TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS run_metadata (run_id TEXT PRIMARY KEY, last_sequence INTEGER NOT NULL, repository TEXT NOT NULL, plan_type TEXT, phase TEXT NOT NULL, undelivered_result INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS workspace_selection (id INTEGER PRIMARY KEY CHECK(id=1), run_id TEXT);
-            CREATE TABLE IF NOT EXISTS deleted_runs (run_id TEXT PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS run_owned_directories (run_id TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY(run_id,target));
-            CREATE INDEX IF NOT EXISTS run_owned_target ON run_owned_directories(target,run_id);
-            CREATE TABLE IF NOT EXISTS cleanup_tasks (run_id TEXT PRIMARY KEY, payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT);
-            CREATE TABLE IF NOT EXISTS workspace_cleanup_done (run_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS detached_workspaces (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS cleanup_sources (path TEXT PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS cleanup_state (key TEXT PRIMARY KEY);
-            INSERT OR IGNORE INTO workspace_selection(id,run_id) VALUES(1,NULL);
-            CREATE INDEX IF NOT EXISTS events_planning_id ON events(planning_id) WHERE planning_id IS NOT NULL;
-            CREATE INDEX IF NOT EXISTS events_nested_planning_id ON events(nested_planning_id) WHERE nested_planning_id IS NOT NULL;
-            CREATE INDEX IF NOT EXISTS events_execution ON events(execution_id,kind);
-            CREATE INDEX IF NOT EXISTS events_branch_parent ON events(json_extract(payload,'$.lineage[#-1].parent'))
-              WHERE kind='conversation_branched';
-            PRAGMA user_version=1;")
-            .map_err(|error| error.to_string())?;
-        receipts::initialize(&connection).map_err(|error| error.to_string())?;
-        withdrawals::initialize(&connection).map_err(|error| error.to_string())?;
-        heads::initialize(&connection).map_err(|error| error.to_string())?;
+            CREATE TABLE checkpoints (run_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL, payload TEXT NOT NULL);
+            CREATE TABLE transcript_format (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL);
+            CREATE TABLE run_metadata (run_id TEXT PRIMARY KEY, last_sequence INTEGER NOT NULL, repository TEXT NOT NULL, plan_type TEXT, phase TEXT NOT NULL, undelivered_result INTEGER NOT NULL);
+            CREATE TABLE workspace_selection (id INTEGER PRIMARY KEY CHECK(id=1), run_id TEXT);
+            CREATE TABLE deleted_runs (run_id TEXT PRIMARY KEY);
+            CREATE TABLE run_owned_directories (run_id TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY(run_id,target));
+            CREATE INDEX run_owned_target ON run_owned_directories(target,run_id);
+            CREATE TABLE cleanup_tasks (run_id TEXT PRIMARY KEY, payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT);
+            CREATE TABLE workspace_cleanup_done (run_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL);
+            CREATE TABLE detached_workspaces (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+            CREATE TABLE cleanup_sources (path TEXT PRIMARY KEY);
+            INSERT INTO workspace_selection(id,run_id) VALUES(1,NULL);
+            CREATE INDEX events_planning_id ON events(planning_id) WHERE planning_id IS NOT NULL;
+            CREATE INDEX events_nested_planning_id ON events(nested_planning_id) WHERE nested_planning_id IS NOT NULL;
+            CREATE INDEX events_execution ON events(execution_id,kind);
+            CREATE INDEX events_branch_parent ON events(json_extract(payload,'$.lineage[#-1].parent'))
+              WHERE kind='conversation_branched';")
+                .map_err(|error| error.to_string())?;
+            connection.execute("INSERT INTO transcript_format(id,version) VALUES(1,?1)", [crate::transcript::VERSION])
+                .map_err(|error| error.to_string())?;
+            receipts::initialize(&connection).map_err(|error| error.to_string())?;
+            withdrawals::initialize(&connection).map_err(|error| error.to_string())?;
+            heads::initialize(&connection).map_err(|error| error.to_string())?;
+            connection.pragma_update(None, "application_id", APPLICATION_ID)
+                .map_err(|error| error.to_string())?;
+            connection.pragma_update(None, "user_version", FORMAT_VERSION)
+                .map_err(|error| error.to_string())?;
+        } else {
+            let at = now();
+            receipts::expire(&connection, at).map_err(|error| error.to_string())?;
+            withdrawals::expire(&connection, at).map_err(|error| error.to_string())?;
+        }
         connection.execute_batch("COMMIT;").map_err(|error| error.to_string())?;
         Ok(Self {
             connection,
@@ -604,8 +637,10 @@ impl Store {
             let rows = tx.prepare_cached(
                 "INSERT INTO checkpoints(run_id, sequence, payload) VALUES (?1, ?2, ?3)
                  ON CONFLICT(run_id) DO UPDATE SET sequence=excluded.sequence, payload=excluded.payload
-                 WHERE excluded.sequence >= checkpoints.sequence",
-            )?.execute(params![state.run_id, last.sequence, payload])?;
+                 WHERE excluded.sequence >= checkpoints.sequence
+                   AND substr(checkpoints.payload,1,length(?4))=?4",
+            )?.execute(params![state.run_id, last.sequence, payload,
+                format!("{{\"formatVersion\":{},", crate::snapshot_view::CHECKPOINT_VERSION)])?;
             if rows > 0 {
                 blobs.persist(&tx, &state.run_id)?;
             }
@@ -707,9 +742,8 @@ impl Store {
                 (SELECT CASE WHEN json_valid(c.payload) THEN json_extract(c.payload,'$.config.repository') END
                  FROM events c WHERE c.run_id=e.run_id AND c.kind IN ('created','planning_started')
                  ORDER BY c.sequence LIMIT 1),
-                CASE WHEN json_valid(e.payload) THEN CASE e.kind
-                    WHEN 'created' THEN COALESCE(json_extract(e.payload,'$.goal'), json_extract(e.payload,'$.graph.originalGoal'))
-                    WHEN 'planning_started' THEN json_extract(e.payload,'$.goal')
+                CASE WHEN json_valid(e.payload) THEN CASE
+                    WHEN e.kind IN ('created','planning_started') THEN json_extract(e.payload,'$.goal')
                     ELSE json_extract(e.payload,'$.instruction') END END
              FROM events e
              WHERE kind IN ('created','planning_started','steered','merger_continued','node_messaged','invalidated','conversation_edited')
@@ -753,54 +787,33 @@ impl Store {
         runs
     }
 
-    fn load_valid_checkpoint(&self, run_id: &str) -> Option<(i64, Snapshot)> {
+    fn load_valid_checkpoint(&self, run_id: &str) -> Result<Option<(i64, Snapshot)>, String> {
         self.read_checkpoint(run_id, true)
     }
 
-    fn read_checkpoint(&self, run_id: &str, hydrate_images: bool) -> Option<(i64, Snapshot)> {
-        // Release the SQLite row before verifying or restoring attachment data.
-        let (sequence, payload) = {
-            let mut stmt = self.connection.prepare_cached(
-                "SELECT c.sequence, c.payload FROM checkpoints c
-                 WHERE c.run_id=?1 AND EXISTS(
-                     SELECT 1 FROM events e WHERE e.run_id=c.run_id AND e.sequence=c.sequence
-                 )",
-            ).ok()?;
-            let mut rows = stmt.query([run_id]).ok()?;
-            let row = rows.next().ok()??;
-            (row.get::<_, i64>(0).ok()?, row.get::<_, String>(1).ok()?)
-        };
-        checkpoint::decode(payload, hydrate_images.then_some((&self.connection, run_id)))
-            .filter(|state| {
-                state.run_id == run_id
-                    // Older checkpoints could retain needs_attention after
-                    // RecoveryQueued. Replay to recover the scheduling phase;
-                    // a later Settled event, if any, is still authoritative.
-                    && !(state.phase == RunPhase::NeedsAttention && state.nodes.values().any(|node| {
-                        matches!(node.status.as_str(), "waiting" | "dirty")
-                            && (node.continuation || node.source_direct_recovery || !node.pending_messages.is_empty())
-                    }))
-                    // A pre-admission checkpoint lacks the status *before*
-                    // Blocked. Let the reducer distinguish an unstarted native
-                    // turn from a conflict belonging to a failed execution.
-                    && !(state.environment_baseline.is_some()
-                        && state.config.as_ref().is_some_and(|c| c.environment.is_some())
-                        && state.nodes.values().any(|node| node.status == "blocked"
-                            && matches!(node.failure_kind, Some(crate::model::FailureKind::Unknown
-                                | crate::model::FailureKind::WorkspaceConflict))))
-                    // Old ambiguous budget keys cannot be split reliably. Replay
-                    // the authoritative Feedback events with their literal endpoints.
-                    && !state.feedback_counts.keys().any(|key| key.matches("->").nth(1).is_some())
-                    && (state.events.is_empty()
-                        || state.events.last().map(|e| e.sequence) == Some(sequence))
-            })
-            .map(|state| (sequence, state))
+    fn read_checkpoint(&self, run_id: &str, hydrate_images: bool) -> Result<Option<(i64, Snapshot)>, String> {
+        // Only the absence of a checkpoint requests full replay. A checkpoint
+        // in an unsupported format must never be silently replaced.
+        let row = self.connection.prepare_cached(
+            "SELECT c.sequence, c.payload, EXISTS(
+                 SELECT 1 FROM events e WHERE e.run_id=c.run_id AND e.sequence=c.sequence
+             ) FROM checkpoints c WHERE c.run_id=?1",
+        ).and_then(|mut stmt| stmt.query_row([run_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?))
+        }).optional()).map_err(|error| error.to_string())?;
+        let Some((sequence, payload, anchored)) = row else { return Ok(None) };
+        let state = checkpoint::decode(payload, hydrate_images.then_some((&self.connection, run_id)))
+            .map_err(|error| format!("Cannot load checkpoint for Run {run_id}: {error}"))?;
+        if !anchored || state.run_id != run_id || !state.events.is_empty() {
+            return Err(format!("Invalid checkpoint binding for Run {run_id}"));
+        }
+        Ok(Some((sequence, state)))
     }
 
     /// Lightweight metadata-only load using checkpoint + tail events only.
     /// Never hydrates historical `events` or queries `execution_logs`.
     fn load_run_metadata_only(&self, run_id: &str) -> Result<RunMetadataRow, String> {
-        let (sequence, mut state) = self.read_checkpoint(run_id, false).unwrap_or_else(|| {
+        let (sequence, mut state) = self.read_checkpoint(run_id, false)?.unwrap_or_else(|| {
             (
                 0,
                 Snapshot {
@@ -1031,10 +1044,10 @@ impl Store {
             ).optional().map_err(|e| e.to_string())?;
             let Some(repairs) = repairs else { return Ok(None) };
             let checkpoint = if restore_details {
-                self.load_valid_checkpoint(run_id)
+                self.load_valid_checkpoint(run_id)?
                     .filter(|(seq, _)| through.is_none_or(|end| *seq <= end))
             } else {
-                self.read_checkpoint(run_id, false)
+                self.read_checkpoint(run_id, false)?
             };
             let (sequence, mut state) = checkpoint.unwrap_or_else(|| {
                 (
@@ -1045,10 +1058,6 @@ impl Store {
                     },
                 )
             });
-            // Early v1 checkpoints omitted latestSourceBase. Recover it from
-            // the already ordered prefix, without applying old transitions or
-            // mistaking a prepared/published result for a source snapshot.
-            let recover_source = sequence > 0 && state.latest_source_base.is_empty();
             state.events.clear();
             for execution in state.executions.iter_mut().chain(state.mergers.iter_mut()) {
                 execution.output.clear();
@@ -1069,8 +1078,7 @@ impl Store {
                          WHEN kind='approved' THEN json_extract(payload,'$.base')
                          WHEN kind IN ('graph_revised','manual_graph_revised')
                               THEN COALESCE(json_extract(payload,'$.source_head'),'')
-                         ELSE json_extract(payload,'$.head') END,
-                    kind IN ('approved','source_snapshotted','graph_revised','manual_graph_revised')
+                         ELSE json_extract(payload,'$.head') END
                  FROM events WHERE run_id=?1 AND (sequence>?2 OR kind IN (
                     'approved','source_snapshotted','publication_completed','prepared','workspace_resolved',
                     'graph_revised','manual_graph_revised','feedback_resolved','node_messaged'))
@@ -1090,9 +1098,6 @@ impl Store {
                     if raw == rusqlite::types::ValueRef::Null {
                         let head: String = row.get(3).map_err(|e| e.to_string())?;
                         if !head.is_empty() {
-                            if recover_source && row.get::<_, bool>(4).map_err(|e| e.to_string())? {
-                                state.latest_source_base.clone_from(&head);
-                            }
                             heads.insert(head);
                         }
                         continue;
@@ -1110,22 +1115,9 @@ impl Store {
                 };
                 if event_sequence > sequence {
                     crate::model::project_event(&mut state, &event);
-                } else if recover_source && restore_details {
-                    let source = match &event.kind {
-                        EventKind::Approved { base } => Some(base),
-                        EventKind::SourceSnapshotted { head } => Some(head),
-                        EventKind::GraphRevised { source_head, .. }
-                        | EventKind::ManualGraphRevised { source_head, .. } => source_head.as_ref(),
-                        _ => None,
-                    };
-                    if let Some(head) = source.filter(|s| !s.is_empty()) {
-                        state.latest_source_base.clone_from(head);
-                    }
                 }
-                // Recovery needs the full business prefix, but a checkpoint
-                // must not turn an earlier inline log into a business event.
                 let retain = if restore_details {
-                    !matches!(event.kind, EventKind::Output { .. })
+                    true
                 } else {
                     matches!(event.kind, EventKind::Approved { .. } | EventKind::SourceSnapshotted { .. }
                         | EventKind::PublicationCompleted { .. } | EventKind::Prepared { .. }
@@ -1144,7 +1136,6 @@ impl Store {
         };
         if restore_metrics {
             state.rebuild_planning_turns();
-            state.backfill_consumed_tokens();
             state.rebuild_run_metrics();
         }
         replay_bytes = replay_bytes.saturating_add(state.events.capacity().saturating_mul(std::mem::size_of::<Event>()));
@@ -1431,6 +1422,21 @@ mod load_snapshot_tests {
     use crate::model::{Config, Graph};
 
     #[test]
+    fn unsupported_transcript_format_preserves_the_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.sqlite");
+        let store = Store::open(&path).unwrap();
+        store.connection.execute("UPDATE transcript_format SET version=77", []).unwrap();
+        drop(store);
+        for open in [Store::open, Store::open_reader, Store::open_writer] {
+            let error = open(&path).err().expect("unsupported transcript must not open");
+            assert!(error.contains("Unsupported Pi^n transcript format 77"), "{error}");
+        }
+        let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(db.query_row("SELECT version FROM transcript_format", [], |r| r.get::<_, i64>(0)).unwrap(), 77);
+    }
+
+    #[test]
     fn runtime_writer_open_does_not_initialize_or_write_the_database() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("events.sqlite");
@@ -1447,7 +1453,7 @@ mod load_snapshot_tests {
     }
 
     #[test]
-    fn history_replay_excludes_inline_output_on_both_sides_of_a_checkpoint() {
+    fn history_replay_rejects_inline_output_on_both_sides_of_a_checkpoint() {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let mut state = Snapshot { run_id: "inline".into(), ..Default::default() };
         // Current writers use execution_logs. Exercise a database containing
@@ -1461,12 +1467,14 @@ mod load_snapshot_tests {
             [&output],
         ).unwrap();
         store.append(&mut state, EventKind::Paused { paused: false }).unwrap();
-        let sequences = || store.load("inline").unwrap().events.into_iter()
-            .map(|event| event.sequence).collect::<Vec<_>>();
-        assert_eq!(sequences(), [1, 3]);
+        assert!(store.load("inline").unwrap_err().contains("Unsupported inline output"));
         store.save_checkpoint(&state, false);
-        assert!(store.load_valid_checkpoint("inline").is_some());
-        assert_eq!(sequences(), [1, 3]);
+        assert!(store.load_valid_checkpoint("inline").unwrap().is_some());
+        assert!(store.load("inline").unwrap_err().contains("Unsupported inline output"));
+        let preserved: String = store.connection.query_row(
+            "SELECT payload FROM events WHERE kind='output'", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(preserved, output);
     }
 
     #[test]
@@ -1477,7 +1485,7 @@ mod load_snapshot_tests {
         let through = store.head_stamp().unwrap().sequence;
         store.append(&mut state, EventKind::Paused { paused: false }).unwrap();
         store.save_checkpoint(&state, false);
-        assert!(store.load_valid_checkpoint("run").unwrap().0 > through);
+        assert!(store.load_valid_checkpoint("run").unwrap().unwrap().0 > through);
 
         let startup = store.load_for_outbox("run", through).unwrap().unwrap();
         assert!(startup.paused);
@@ -1497,7 +1505,7 @@ mod load_snapshot_tests {
         store.append(&mut state, progress("first", 2.0)).unwrap();
         store.append(&mut state, progress("second", 1.0)).unwrap();
         store.save_checkpoint(&state, false);
-        assert!(store.load_valid_checkpoint("turns").is_some());
+        assert!(store.load_valid_checkpoint("turns").unwrap().is_some());
         store.append(&mut state, progress("second", 3.0)).unwrap();
 
         let loaded = store.load("turns").unwrap();
@@ -1528,7 +1536,7 @@ mod load_snapshot_tests {
         store.append(&mut state, EventKind::Paused { paused: true }).unwrap();
         store.append(&mut state, EventKind::Routed { plan_type: "serial".into(), images: None }).unwrap();
         store.save_checkpoint(&state, true);
-        assert!(store.load_valid_checkpoint("repaired").is_some());
+        assert!(store.load_valid_checkpoint("repaired").unwrap().is_some());
 
         let external = Connection::open(path).unwrap();
         external.execute("UPDATE events SET payload=json_set(payload,'$.config.repository','after')

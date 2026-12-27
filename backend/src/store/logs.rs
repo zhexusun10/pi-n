@@ -49,8 +49,8 @@ fn insert_chunks(
     Ok(())
 }
 
-/// Pack tiny packets across commits without reopening a large tool result or
-/// a legacy 32 KiB tail. Committed UTF-8 offsets stay valid across both layouts.
+/// Pack tiny packets across commits without reopening a large tool result.
+/// Committed UTF-8 offsets stay valid as the mutable tail grows.
 pub(super) fn append_chunks(
     db: &Connection,
     run: &str,

@@ -104,9 +104,17 @@ fn resolve_image_target(
     if path_text.is_empty() || path_text.chars().any(char::is_control) {
         return Err("Invalid workspace image path".into());
     }
-    let normalized = path_text.replace('\\', "/");
+    // Inspect the original spelling before handling native separators. A
+    // mixed mount must not become a drive (or a current-drive absolute path).
     #[cfg(windows)]
-    let normalized = windows_shell_path(&normalized).unwrap_or(normalized);
+    let normalized = {
+        if path_text.starts_with('/') && path_text.contains('\\') {
+            return Err("Invalid workspace image path".into());
+        }
+        windows_shell_path(&path_text).unwrap_or_else(|| path_text.replace('\\', "/"))
+    };
+    #[cfg(not(windows))]
+    let normalized = path_text;
 
     // 1. /tmp and /private/tmp paths resolve against temp_roots first (for deterministic
     //    cross-platform temp handling and test isolation).
@@ -522,6 +530,7 @@ mod tests {
             decode_file_url("file://localhost/tmp/shot.png#fragment").unwrap(),
             Some("/tmp/shot.png".to_string())
         );
+        assert_eq!(decode_file_url("file:///C:relative").unwrap().as_deref(), Some("/C:relative"));
         assert!(decode_file_url("file://evil.test/tmp/shot.png").is_err());
         assert!(decode_file_url("file:///C:/Users/%ZZ.png").is_err());
         assert_eq!(decode_file_url("C:/Users/demo/shot.png").unwrap(), None);
@@ -667,7 +676,7 @@ mod tests {
             } else {
                 String::new()
             };
-            write!(socket, "{method} /api/get_workspace_image HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{input}", input.len()).unwrap();
+            write!(socket, "{method} /api/get_workspace_image HTTP/1.1\r\nHost: {address}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{input}", crate::api_contract::browser_api_media_type(), input.len()).unwrap();
             let mut response = Vec::new();
             socket.read_to_end(&mut response).unwrap();
             let boundary = response
@@ -695,9 +704,14 @@ mod tests {
         let temp_root = temp.path().join("system-tmp");
         // Keep the absolute "outside" directory out of /tmp: on Linux the default temp dir is
         // /tmp, and /tmp/... paths are intentionally resolved against `temp_roots` instead.
+        let outside_parent = if cfg!(windows) {
+            temp.path()
+        } else {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+        };
         let outside_holder = tempfile::Builder::new()
             .prefix("pi-n-outside-image-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .tempdir_in(outside_parent)
             .unwrap();
         let outside_abs_dir = outside_holder.path().to_path_buf();
         let outside = temp.path().join("outside");
@@ -728,6 +742,23 @@ mod tests {
 
         let roots = vec![root.clone()];
         let temp_roots = vec![temp_root.clone()];
+        #[cfg(windows)]
+        {
+            let path = root.join("artifacts/中文 space/截图.png");
+            let native = path.to_str().unwrap().replace('\\', "/");
+            let mount = format!("/{}{}", &native[..1], &native[2..]);
+            assert_eq!(read_image(&roots, &temp_roots, &mount).unwrap().0, png);
+            let mixed = mount.replace("/截图", r"\截图");
+            assert_eq!(
+                resolve_image_target(&roots, &temp_roots, &mixed).unwrap_err(),
+                "Invalid workspace image path"
+            );
+        }
+        #[cfg(unix)]
+        {
+            fs::write(root.join(r"literal\image.png"), png).unwrap();
+            assert_eq!(read_image(&roots, &temp_roots, r"literal\image.png").unwrap().0, png);
+        }
 
         assert_eq!(
             read_image(&roots, &temp_roots, "./artifacts/中文 space/截图.png").unwrap(),

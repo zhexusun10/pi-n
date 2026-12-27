@@ -1,8 +1,8 @@
-//! Positions in Snapshot.events. Store no duplicated goals, images,
-//! checklists or identifiers. Append under the same projection ownership as
-//! the event itself. Rebuild once from history on checkpoint restore.
+//! Positions in Snapshot.events. Store no duplicated goals, images or outputs.
+//! Append under the same projection ownership as the event itself. Rebuild
+//! once from history on checkpoint restore.
 use super::{Event, EventKind};
-use std::sync::OnceLock;
+use std::{borrow::Cow, sync::OnceLock};
 
 #[cfg(test)]
 thread_local! {
@@ -12,38 +12,20 @@ thread_local! {
 #[derive(Debug, Clone, Default)]
 pub struct ReviewHistory(OnceLock<Positions>);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::model) struct Positions {
     count: usize,
     last: Option<i64>,
-    // Older sessions could commit a request and crash before admission.
-    claim: Option<usize>,
     pub admitted_claim: Option<usize>,
-    legacy: Legacy,
     pub(super) owner: Owner,
     pub failure: Option<usize>,
     pub pending_edit: Option<usize>,
-    pub turn_event: Option<usize>,
+    pub turn: crate::model::outcome::history::TurnHistory,
+    pub draft: Option<usize>,
+    pub graph: Option<usize>,
+    pub scheduling: Option<usize>,
+    pub recovery: Vec<usize>,
     pub(super) generation: i64,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Legacy {
-    #[default]
-    None,
-    Claim(usize),
-    Started {
-        claim: usize,
-        start: usize,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Finish {
-    pub event: usize,
-    // Only an uninterrupted claim -> start -> finish proves the delivery
-    // of old, checklist-free attempts.
-    pub legacy: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,12 +33,7 @@ pub(super) enum Owner {
     #[default]
     None,
     Started(usize),
-    Finished(Finish),
-    Answered {
-        finish: Finish,
-        answer: usize,
-        retry: Option<usize>,
-    },
+    Finished(usize),
 }
 
 impl Positions {
@@ -65,13 +42,28 @@ impl Positions {
         let index = events.len();
         self.count = index + 1;
         self.last = Some(event.sequence);
-        if event.kind.turn_evidence() {
-            self.turn_event = Some(index);
+        if event.changes_draft() {
+            self.draft = Some(index);
+        }
+        if event.changes_graph() {
+            self.graph = Some(index);
+        }
+        // A partial prefix is recovery evidence, not a new reply.
+        if matches!(event.kind, Started { .. } | Prepared { .. } | Failed { .. }
+            | Blocked { .. } | MergerFailed { .. })
+        {
+            self.recovery.push(index);
+        }
+        if !self.turn.observe(events, event) {
+            return;
+        }
+        if event.scheduling_event() {
+            self.scheduling = Some(index);
         }
         if let Some(planning) = event.planning_summary() {
             if self.pending_edit.is_some_and(|i| matches!(&events[i].kind,
-                PlannerConversationEdited { planner_cut: Some(cut), .. }
-                    if cut.replacement.as_ref().is_some_and(|input| input.planning_id == planning.planning_id)))
+                PlannerConversationEdited { planner_cut: cut, .. }
+                    if cut.replacement.planning_id == planning.planning_id))
             {
                 self.pending_edit = None;
             }
@@ -83,64 +75,13 @@ impl Positions {
                 self.failure = Some(index);
             }
         }
-        if let PlannerConversationEdited { planner_cut, .. } = &event.kind {
-            self.pending_edit = planner_cut
-                .as_ref()
-                .and_then(|cut| cut.replacement.as_ref())
-                .map(|_| index);
+        if matches!(event.kind, PlannerConversationEdited { .. }) {
+            self.pending_edit = Some(index);
         }
         match &event.kind {
-            SharedWorkspaceReviewRequested { .. } => {
-                self.claim = Some(index);
-                self.legacy = Legacy::Claim(index);
-            }
-            PlannerReviewStarted { .. } => {
-                self.admitted_claim = self.claim;
-                self.owner = Owner::Started(index);
-                self.legacy = match self.legacy {
-                    Legacy::Claim(claim) => Legacy::Started {
-                        claim,
-                        start: index,
-                    },
-                    _ => Legacy::None,
-                };
-            }
-            PlannerReviewFinished { .. } => {
-                self.admitted_claim = self.claim;
-                let legacy = match self.legacy {
-                    Legacy::Started { claim, start } => Some((claim, start)),
-                    _ => None,
-                };
-                self.owner = Owner::Finished(Finish {
-                    event: index,
-                    legacy,
-                });
-                self.legacy = Legacy::None;
-            }
-            PlannerReviewRetryRequested { .. } => {
-                self.legacy = Legacy::None;
-                if let Owner::Answered { retry, .. } = &mut self.owner {
-                    retry.get_or_insert(index);
-                }
-            }
-            GraphRevised {
-                graph: None,
-                invalidated,
-                ..
-            } if invalidated.is_empty() => {
-                // A question can change the next checklist without changing
-                // the delivery or forgiving its outstanding verdict.
-                self.generation = event.sequence;
-                self.legacy = Legacy::None;
-                self.owner = match self.owner {
-                    Owner::Finished(finish) | Owner::Answered { finish, .. } => Owner::Answered {
-                        finish,
-                        answer: index,
-                        retry: None,
-                    },
-                    _ => Owner::None,
-                };
-            }
+            SharedWorkspaceReviewRequested { .. } => self.admitted_claim = Some(index),
+            PlannerReviewStarted { .. } => self.owner = Owner::Started(index),
+            PlannerReviewFinished { .. } => self.owner = Owner::Finished(index),
             // A passive note on a completed node never dispatches work.
             // It must neither revoke a failed review nor invalidate a
             // reservation or a running reviewer of the same delivery.
@@ -158,7 +99,6 @@ impl Positions {
             | GraphRevised { .. }
             | ManualGraphRevised { .. } => {
                 self.generation = event.sequence;
-                self.legacy = Legacy::None;
                 self.owner = Owner::None;
             }
             _ => {}
@@ -176,19 +116,28 @@ impl Positions {
     }
 
     fn covers(&self, events: &[Event]) -> bool {
-        self.count == events.len() && self.last == events.last().map(|e| e.sequence)
+        self.count == events.len()
+            && self.last == events.last().map(|e| e.sequence)
+            // Hand-built projections may replace the tail at the same
+            // sequence (notably a first-turn vs inline edit). Never carry
+            // approval or continuation authority across that change.
+            && events.last().is_none_or(|event| {
+                let tail = Some(events.len() - 1);
+                event.changes_graph() == (self.graph == tail)
+                    && event.changes_draft() == (self.draft == tail)
+            })
     }
 }
 
 impl ReviewHistory {
-    pub(in crate::model) fn read(&self, events: &[Event]) -> Positions {
+    pub(in crate::model) fn read(&self, events: &[Event]) -> Cow<'_, Positions> {
         let positions = self.0.get_or_init(|| Positions::replay(events));
         if positions.covers(events) {
-            *positions
+            Cow::Borrowed(positions)
         } else {
             // Hand-built snapshots can replace the event vector directly.
             // The next append also reconciles such a prefix before advancing.
-            Positions::replay(events)
+            Cow::Owned(Positions::replay(events))
         }
     }
 

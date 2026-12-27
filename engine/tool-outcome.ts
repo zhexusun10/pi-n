@@ -1,5 +1,6 @@
 // The only policy boundary for executed tools. Capture immutable native
 // facts *before* extensions can mutate details or replace structuredContent.
+import type { EXECUTION } from './contracts/execution.generated.ts';
 import type { AgentToolResult } from './pi-compat.ts';
 
 // Pi permits extensions to replace built-ins by name. Keep ownership on the
@@ -18,7 +19,7 @@ export function isWorkspaceTool(tool: { execute: object } | undefined) {
 
 type Result = AgentToolResult<unknown>;
 export interface ExecutionFacts {
-  readonly status: 'completed' | 'failed' | 'timed_out';
+  readonly status: typeof EXECUTION.tool.execution[number];
   readonly exitCode: number | null;
   readonly truncated?: boolean;
   readonly recoverable?: true;
@@ -26,8 +27,8 @@ export interface ExecutionFacts {
 }
 export interface ToolDecision {
   readonly execution: ExecutionFacts;
-  readonly processing: 'unchanged' | 'cleared' | 'rejected' | 'failed';
-  readonly verdict: 'completed' | 'failed';
+  readonly processing: typeof EXECUTION.tool.processing[number];
+  readonly verdict: typeof EXECUTION.tool.verdict[number];
 }
 
 // Pi throws a single trailing deadline status, not a structured error.

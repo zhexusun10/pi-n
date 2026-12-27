@@ -11,31 +11,6 @@ pub struct ApiError {
     pub message: String,
 }
 
-impl ErrorCode {
-    pub fn status(self) -> u16 {
-        match self {
-            Self::RunNotFound | Self::NotFound => 404,
-            Self::ProtocolMismatch => 415,
-            Self::Conflict
-            | Self::PlannerInactive
-            | Self::OperationInProgress
-            | Self::OperationOutcomeUnknown
-            | Self::IdempotencyConflict => 409,
-            Self::InternalError | Self::PlanningNotAdmitted => 500,
-            Self::RunLookupBusy => 503,
-            Self::CapacityExceeded => 429,
-            Self::UnknownCommand | Self::InvalidRequest => 400,
-        }
-    }
-
-    pub fn retryable(self) -> bool {
-        matches!(
-            self,
-            Self::RunLookupBusy | Self::OperationInProgress | Self::CapacityExceeded
-        )
-    }
-}
-
 impl ApiError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
@@ -97,8 +72,6 @@ impl From<ApiError> for String {
     }
 }
 
-// Legacy validation helpers return diagnostics, never protocol codes. In
-// particular a diagnostic cannot authorize replay or declare a Run deleted.
 impl From<String> for ApiError {
     fn from(message: String) -> Self {
         Self::invalid(message)

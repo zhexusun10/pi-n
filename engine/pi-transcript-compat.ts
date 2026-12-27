@@ -5,12 +5,17 @@ import {
   CURRENT_SESSION_VERSION, SessionManager, type FileEntry, type SessionHeader,
 } from '../pi/packages/coding-agent/src/core/session-manager.ts';
 import { serializeSessionBranch } from '../pi/packages/coding-agent/src/core/session-export.ts';
+import { SESSION } from './contracts/execution.generated.ts';
 import { pathsEqual, resolveToCwd } from './pi-storage-compat.ts';
 
 // A change of Pi's format needs a review of the Rust readers too.
-export const PI_SESSION_VERSION: 3 = CURRENT_SESSION_VERSION;
-export const PI_N_SESSION_FORMAT = 1;
-type Header = SessionHeader & { piNFormat: number; piNRunId?: string | null };
+export const PI_SESSION_VERSION: typeof SESSION.nativeVersion = CURRENT_SESSION_VERSION;
+export const PI_N_SESSION_FORMAT = SESSION.version;
+type Header = SessionHeader & {
+  piNFormat: typeof SESSION.version;
+  piNRunId?: string | null;
+  piNInheritedEntries?: number;
+};
 type Owner =
   | { kind: 'cli'; runId?: string }
   | { kind: 'acp'; id: string; cwd: string }
@@ -23,6 +28,11 @@ export function assertCurrentSessionHeader(value: unknown, owner: Owner): assert
   if (header?.type !== 'session' || header.version !== PI_SESSION_VERSION || header.piNFormat !== PI_N_SESSION_FORMAT ||
       typeof header.id !== 'string' || !header.id) {
     throw new Error('Unsupported Pi^n Pi session format');
+  }
+  const inherited = header.piNInheritedEntries;
+  if ((inherited !== undefined && (!Number.isSafeInteger(inherited) || inherited < 0)) ||
+      (header.parentSession !== undefined && (typeof header.parentSession !== 'string' || !header.parentSession || inherited === undefined))) {
+    throw new Error('Invalid Pi session inheritance boundary');
   }
   if (owner.kind === 'cli') {
     if (owner.runId && header.piNRunId !== owner.runId) throw new Error('Pi session belongs to another Pi^n Run');

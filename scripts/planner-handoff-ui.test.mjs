@@ -1,7 +1,8 @@
+import { homeFixture, planningActivity, runFixture, workerActivity } from "./fixtures/run-snapshot.ts";
+import { fixturePoll, completeFrame, fixtureEpoch, routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import { expect } from "@playwright/test";
 import { fixtureSummaries, fixtureFileChanges } from "./fixtures/current-api.mjs";
-import { runCapabilitiesFixture } from "./fixtures/run-capabilities.ts";
 import test, { before, after } from "node:test";
 import { connectOrLaunchBrowser } from "./fixtures/ui-browser.mjs";
 import { createServer } from "vite";
@@ -23,6 +24,7 @@ before(async () => {
     plugins: [{ name: "planner-handoff-fixtures", configureServer(vite) {
       vite.middlewares.use(async (req, res, next) => {
         if (req.url === "/api/plan_goal_stream") {
+          res.setHeader("X-Pi-N-Instance", fixtureEpoch);
           let body = "";
           for await (const chunk of req) body += chunk;
           if (onPlanStream) return onPlanStream(JSON.parse(body), res);
@@ -49,7 +51,7 @@ async function newPage(handler) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
   const errors = [];
-  await context.route("**/api/*", handler);
+  await routeFixtureApi(context, handler);
   const page = await context.newPage();
   page.setDefaultTimeout(12_000);
   page.on("pageerror", error => errors.push(String(error)));
@@ -60,16 +62,16 @@ async function newPage(handler) {
  * `firstRead` simulates a transcript read that raced the writer. */
 async function openFollowUp({ repository, firstRead = "ready", receipt }) {
   const config = { repository, model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: true };
-  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
-    plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
-  let running = { ...empty, runId: "handoff-run", config, planType: "graph", phase: "running", approved: true, planningId: "old-plan",
+  const empty = homeFixture();
+
+  let running = { ...empty, ...runFixture("handoff-run", 1, { active: true, live: true }), config, planType: "graph", phase: "running", approved: true, planningId: "old-plan",
     originalGoal: "Original goal", graph: { nodes: [{ id: "worker", task: "Task" }], edges: [] },
     nodes: { worker: { status: "completed", revision: 1, instruction: "", error: null } },
     executions: [{ id: "done-execution", node: "worker", status: "completed", revision: 1, attempt: 1,
       startedAt: 1, completedAt: 2, sessionId: "worker-session", worktree: "/mock/handoff-worker",
       before: "", after: "head", output: "", outputBytes: 0 }],
     events: [{ type: "created", sequence: 1, planning_id: "old-plan", timestamp: 1 }] };
-  const completed = { ...running, planningId: "new-plan",
+  const completed = { ...running, ...runFixture(running.runId, 2), planningId: "new-plan",
     events: [...running.events, { type: "graph_revised", sequence: 2, planning_id: "new-plan", timestamp: 2,
       planning: { planningId: "new-plan", status: "success", createdAt: 2 } }] };
   const outputs = { "old-plan": assistant("OLD TURN ANSWER"), "new-plan": assistant("NEW ANSWER MARKER") };
@@ -89,7 +91,7 @@ async function openFollowUp({ repository, firstRead = "ready", receipt }) {
     }
     res.write(`event: planner\ndata: ${JSON.stringify({ event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "NEW ANSWER MARKER" } } })}\n\n`);
     res.write(`event: planner\ndata: ${JSON.stringify({ event: { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "NEW ANSWER MARKER" }] } } })}\n\n`);
-    res.write(`event: complete\ndata: ${JSON.stringify({ snapshot: completed })}\n\n`);
+    res.write(`event: complete\ndata: ${completeFrame(completed)}\n\n`);
     res.end();
   };
   const { context, page, errors } = await newPage(async route => {
@@ -100,7 +102,7 @@ async function openFollowUp({ repository, firstRead = "ready", receipt }) {
       // No live frame reached the browser before this revision failed.
       const planning = { planningId: "new-plan", runId: running.runId, repository, planType: "graph",
         status: "failed", createdAt: 2, error: "Planner failed after writing an answer", roles: { planner: {} } };
-      running = { ...running, planningId: planning.planningId, planning,
+      running = { ...running, ...runFixture(running.runId, 2, { turnOutcome: { status: "failed", sequence: 2 } }), planningId: planning.planningId, planning,
         events: [...running.events, { type: "planner_turn_aborted", sequence: 2, timestamp: 2, planning }] };
       return route.abort();
     }
@@ -111,7 +113,7 @@ async function openFollowUp({ repository, firstRead = "ready", receipt }) {
         assert.deepEqual(submissions, [body.operationId], "only query the original operation, never resend");
         if (receipt === "later") {
           const planning = { planningId: "later-plan", runId: running.runId, status: "success", createdAt: 3 };
-          running = { ...completed, planningId: planning.planningId, planning,
+          running = { ...completed, ...runFixture(completed.runId, 3), planningId: planning.planningId, planning,
             events: [...completed.events, { type: "graph_revised", sequence: 3, timestamp: 3, planning }] };
           outputs[planning.planningId] = assistant("LATER ANSWER");
         }
@@ -171,11 +173,11 @@ async function openFollowUp({ repository, firstRead = "ready", receipt }) {
 async function openPagedPlanner({ graphRunning = true, stalled = false } = {}) {
   const config = { repository: "/mock/planner-fill", model: "test/model", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, autoApprove: true };
   const planning = { planningId: "fill-plan", status: "success", createdAt: 1, runId: "fill-run", repository: config.repository, roles: { planner: {} } };
-  const snapshot = { runId: "fill-run", config, planType: "graph", phase: graphRunning ? "running" : "completed",
+  const snapshot = { ...runFixture("fill-run", 1, graphRunning ? workerActivity : {}), config, planType: "graph", phase: graphRunning ? "running" : "completed",
     approved: true, paused: false, base: "", feedbackCounts: {}, planningId: planning.planningId, planning,
     originalGoal: "Planner fill regression", graph: { nodes: [{ id: "worker", task: "Task" }], edges: [] },
     nodes: { worker: { status: graphRunning ? "running" : "completed", revision: 1, instruction: "", error: null } },
-    plan: { executionBatches: [["worker"]], terminals: ["worker"], warnings: [] },
+    plan: { rootNodes: ["worker"], executionBatches: [["worker"]], terminals: ["worker"], warnings: [] },
     executions: [{ id: "worker-execution", node: "worker", status: graphRunning ? "running" : "completed", revision: 1,
       attempt: 1, startedAt: 1, output: "", outputBytes: 0 }],
     events: [{ type: "created", sequence: 1, planning_id: planning.planningId, planning, timestamp: 1 }] };
@@ -186,15 +188,15 @@ async function openPagedPlanner({ graphRunning = true, stalled = false } = {}) {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     let result;
     switch (command) {
-      case "bootstrap": result = { config, snapshot: { ...snapshot, runId: "", originalGoal: "", graph: { nodes: [], edges: [] },
-        nodes: {}, executions: [], events: [], phase: "draft", planning: null, planningId: undefined }, runs: [snapshot.runId], conversations: fixtureSummaries([snapshot]),
+      case "bootstrap": result = { config, snapshot: homeFixture(),
+        runs: [snapshot.runId], conversations: fixtureSummaries([snapshot]),
         repositoryInfo: { path: config.repository, name: "Planner fill", branch: "main", head: "", clean: true }, dataPath: "/mock" }; break;
       case "get_file_changes": result = fixtureFileChanges(body); break;
       case "extension_command": result = { instance: "standalone", commands: [] }; break;
       case "load_run": case "snapshot": case "history": result = snapshot; break;
       case "snapshot_if_changed": {
         polls++;
-        result = { version: String(polls), snapshot: { ...snapshot,
+        result = { version: String(polls), snapshot: { ...snapshot, ...runFixture(snapshot.runId, polls + 1, graphRunning ? workerActivity : {}),
           executions: snapshot.executions.map(execution => ({ ...execution, outputBytes: polls })),
           events: [...snapshot.events, { type: "execution_progress", node: "worker", sequence: polls + 1, timestamp: polls + 1 }] } };
         break;
@@ -281,19 +283,20 @@ test("empty failed Planner composer resumes its own turn without adding a user m
   const config = { repository: "/mock/planner-resume", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
   const summary = { planningId: "failed-plan", runId: "planner-resume-run", planType: "graph", status: "failed",
     goal: "Original goal", error: "interrupted", repository: config.repository, roles: { planner: {} }, createdAt: 1 };
-  const failed = { runId: summary.runId, config: { ...config, isolateParallelNodes: true, strictWorkspaceIsolation: true },
+  const failed = { ...runFixture(summary.runId, 1, { allow: ["continuePlanner"], canContinuePlanner: true, turnOutcome: { status: "failed", sequence: 1 } }), config: { ...config, isolatedWorkspacesEnabled: true },
     planType: "graph", phase: "planning_failed", approved: false, paused: false,
     planningId: summary.planningId, planning: summary, originalGoal: "Original goal", graph: { nodes: [], edges: [] },
     nodes: {}, plan: null, executions: [], events: [{ type: "planning_failed", sequence: 1, timestamp: 1, planning: summary }], base: "", feedbackCounts: {} };
-  const complete = { ...failed, phase: "awaiting_approval", planningId: "continued-plan", planning: { ...summary, planningId: "continued-plan", status: "success", error: null },
+  const complete = { ...failed, ...runFixture(failed.runId, 2, { approvalSequence: 2, turnOutcome: { status: "awaiting_approval", sequence: 2 } }), phase: "awaiting_approval", planningId: "continued-plan", planning: { ...summary, planningId: "continued-plan", status: "success", error: null },
+    events: [...failed.events, { type: "created", sequence: 2, timestamp: 2, planning_id: "continued-plan" }],
     originalGoal: "Original goal", graph: { nodes: [{ id: "restored", task: "task" }], edges: [] },
-    nodes: { restored: { status: "waiting", revision: 0, instruction: "", error: null } } };
+    nodes: { restored: { status: "waiting", revision: 1, instruction: "", error: null } } };
   let body;
   onPlanStream = (request, res) => {
     body = request;
     res.writeHead(200, { "Content-Type": "text/event-stream", Connection: "keep-alive" });
     res.write(`event: run_started\ndata: ${JSON.stringify({ runId: failed.runId, planningId: complete.planningId })}\n\n`);
-    res.write(`event: complete\ndata: ${JSON.stringify({ snapshot: complete })}\n\n`);
+    res.write(`event: complete\ndata: ${completeFrame(complete)}\n\n`);
     res.end();
   };
   const { context, page, errors } = await newPage(route => {
@@ -341,17 +344,17 @@ test("follow-up in a planning_failed compile conversation stays in the same Run 
   const summary = { planningId: "failed-e001-plan", runId: "planner-followup-run", planType: "graph", status: "failed",
     goal: "Why did CI fail?", error: '[{"code":"E001","message":"Graph must contain at least one node"}]',
     repository: config.repository, roles: { planner: { durationSeconds: 12 } }, createdAt: 1 };
-  const failed = { runId: summary.runId, config, planType: "graph", phase: "planning_failed", approved: false, paused: false,
+  const failed = { ...runFixture(summary.runId, 2, { turnOutcome: { status: "failed", sequence: 2 } }), config, planType: "graph", phase: "planning_failed", approved: false, paused: false,
     planningId: summary.planningId, planning: summary, originalGoal: "Why did CI fail?", graph: { nodes: [], edges: [] },
     nodes: {}, plan: null, executions: [],
     events: [
       { type: "planning_started", sequence: 1, timestamp: 1, goal: "Why did CI fail?", plan_type: "graph", planning: { ...summary, status: "running", error: null } },
       { type: "planning_failed", sequence: 2, timestamp: 2, planning: summary },
     ], base: "", feedbackCounts: {} };
-  const complete = { ...failed, phase: "awaiting_approval", planningId: "followup-plan",
+  const complete = { ...failed, ...runFixture(failed.runId, 4, { approvalSequence: 4, turnOutcome: { status: "awaiting_approval", sequence: 4 } }), phase: "awaiting_approval", planningId: "followup-plan",
     planning: { ...summary, planningId: "followup-plan", goal: "Ignore macOS-15", status: "success", error: null, createdAt: 3 },
     originalGoal: "Why did CI fail?", graph: { nodes: [{ id: "fix-ci", task: "Drop macOS-15" }], edges: [] },
-    nodes: { "fix-ci": { status: "waiting", revision: 0, instruction: "", error: null } },
+    nodes: { "fix-ci": { status: "waiting", revision: 1, instruction: "", error: null } },
     events: [
       ...failed.events,
       { type: "planning_started", sequence: 3, timestamp: 3, goal: "Why did CI fail?", plan_type: "graph",
@@ -364,7 +367,7 @@ test("follow-up in a planning_failed compile conversation stays in the same Run 
     body = request;
     res.writeHead(200, { "Content-Type": "text/event-stream", Connection: "keep-alive" });
     res.write(`event: run_started\ndata: ${JSON.stringify({ runId: failed.runId, planningId: complete.planningId })}\n\n`);
-    res.write(`event: complete\ndata: ${JSON.stringify({ snapshot: complete })}\n\n`);
+    res.write(`event: complete\ndata: ${completeFrame(complete)}\n\n`);
     res.end();
   };
   const { context, page, errors } = await newPage(route => {
@@ -405,24 +408,20 @@ test("follow-up in a planning_failed compile conversation stays in the same Run 
   } finally { onPlanStream = undefined; await context.close(); }
 });
 
-for (const recheck of [false, true]) test(`post-task review output ${recheck
-  ? "stays unverified after an ordinary answer until an explicit recheck"
+for (const followup of [false, true]) test(`post-task review output ${followup
+  ? "does not block a later answer or offer a recheck"
   : "starts after a divider instead of continuing the planned turn"}`, { timeout: 45_000 }, async () => {
   const config = { repository: "/mock/review-divider", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3,
     autoApprove: false, postTaskReview: true };
   const initial = { planningId: "plan-initial", status: "completed", createdAt: 1, runId: "review-divider-run", totalPlanningDuration: 156.3,
     repository: config.repository, roles: { planner: { sessionId: "review-session", sessionStart: 1 } } };
-  const review = { planningId: "plan-review", status: "completed", createdAt: 2, runId: "review-divider-run", totalPlanningDuration: 4.9,
+  const review = { planningId: "plan-review", status: "success", createdAt: 2, runId: "review-divider-run", totalPlanningDuration: 4.9,
     repository: config.repository, roles: { planner: { sessionId: "review-session", sessionStart: 1 } } };
-  const completed = { runId: "review-divider-run", config, planType: "graph", phase: "completed", approved: true,
+  const completed = { ...runFixture("review-divider-run", 3, { turnOutcome: { status: "completed", sequence: 3, notification: { sequence: 3, source: { kind: "planning", planningId: "plan-review" } } } }), config, planType: "graph", phase: "completed", approved: true,
     paused: false, base: "", feedbackCounts: {}, plan: null, executions: [],
-    planningId: "plan-review", planning: { ...review, acceptance: {
-      executionId: "delivery", status: "passed",
-      items: [{ id: "goal-1-0", source: "goal", sequence: 1, offset: 0,
-        text: "Review this run", verdict: "passed", evidence: "Ran the delivery check" }],
-    } },
+    planningId: "plan-review", planning: review,
     originalGoal: "Review this run", graph: { nodes: [{ id: "worker", task: "Do the work" }], edges: [] },
-    nodes: { worker: { status: "completed", revision: 0, instruction: "", error: null } },
+    nodes: { worker: { status: "completed", revision: 1, instruction: "", error: null } },
     events: [
       { type: "created", sequence: 1, planning_id: "plan-initial", timestamp: 1, planning: initial },
       { type: "planner_review_started", sequence: 2, timestamp: 2, planning: review },
@@ -430,18 +429,16 @@ for (const recheck of [false, true]) test(`post-task review output ${recheck
     ] };
   const outputs = { "plan-initial": assistant("PLANNED WORK ANSWER"), "plan-review": assistant("POST TASK REVIEW ANSWER") };
   const controls = [];
-  if (recheck) {
+  if (followup) {
     review.status = "failed";
     completed.planningId = "answer";
     completed.planning = { ...initial, planningId: "answer", status: "success", createdAt: 4, goal: "Explain the result" };
     completed.events.push({ type: "graph_revised", sequence: 4, timestamp: 4, planning: completed.planning, planning_id: "answer" });
-    completed.reviewState = { status: "unverified", executionId: "delivery", planningId: "plan-review",
-      retry: "resume", blocksCompletion: true };
-    completed.canContinuePlanner = false;
-    completed.canResume = true;
-    completed.capabilities = runCapabilitiesFixture(completed.runId, 5, {
-      resume: { allowed: true }, editPlanner: { allowed: true }, editGraph: { allowed: true }, addManualNode: { allowed: true },
-    });
+    Object.assign(completed, runFixture(completed.runId, 5, {
+      turnOutcome: { status: "completed", sequence: 4, notification: {
+        sequence: 4, source: { kind: "planning", planningId: "answer" },
+      } },
+    }));
     outputs.answer = assistant("FOLLOW UP ANSWER");
   }
   const { context, page, errors } = await newPage(route => {
@@ -476,15 +473,11 @@ for (const recheck of [false, true]) test(`post-task review output ${recheck
   try {
     await page.goto(origin, { waitUntil: "networkidle" });
     await page.locator('[data-run-id="review-divider-run"]').click();
-    if (recheck) {
+    if (followup) {
       await page.getByText("FOLLOW UP ANSWER", { exact: true }).waitFor();
-      assert.equal(await page.locator(".planner-acceptance").count(), 0);
       assert.equal(controls.length, 0);
-      const received = page.waitForResponse(response => response.url().endsWith("/api/control"));
-      await page.getByRole("button", { name: "Review again", exact: true }).click();
-      await received;
-      assert.deepEqual(controls.map(({ runId, action, recoverySequence }) => [runId, action, recoverySequence]),
-        [[completed.runId, "resume", 5]]);
+      assert.equal(await page.getByRole("button", { name: "Review again", exact: true }).count(), 0);
+      assert.equal(await page.getByText("Review incomplete", { exact: true }).count(), 0);
       assert.deepEqual(errors, []);
       return;
     }
@@ -499,11 +492,6 @@ for (const recheck of [false, true]) test(`post-task review output ${recheck
     assert.ok(planned < divider && divider < reviewRow,
       `the review must sit below a divider, not inside the planned turn: ${JSON.stringify(rows)}`);
     assert.equal(rows.filter(text => text === "divider").length, 1, "one divider per review turn");
-    const reviewCard = page.locator(".planner-acceptance");
-    await expect(reviewCard.locator("summary")).toHaveText("Review passed 1/1 requirements passed");
-    await reviewCard.locator("summary").press("Enter");
-    await expect(reviewCard.getByText("Review this run")).toBeVisible();
-    await expect(reviewCard.getByText("Ran the delivery check")).toBeVisible();
     await expect(page.locator(".workspace-details .worked-indicator")).toHaveText("Worked for 4s");
     assert.equal(await page.locator(".planning-activity .turn-duration").count(), 0, "time belongs only in the footer");
     assert.deepEqual(errors, []);
@@ -585,9 +573,9 @@ test("a terminal transcript read that raced the writer does not hide the turn un
 
 test("a steer whose durable window starts at that turn stays visible after the reply", { timeout: 45_000 }, async () => {
   const config = { repository: "/mock/steer-window", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: true };
-  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
-    plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
-  let planned = { ...empty, runId: "steer-window-run", config, planType: "graph", phase: "running", approved: true, planningId: "old-plan",
+  const empty = homeFixture();
+
+  let planned = { ...empty, ...runFixture("steer-window-run", 1, { active: true, live: true }), config, planType: "graph", phase: "running", approved: true, planningId: "old-plan",
     originalGoal: "Original goal", graph: { nodes: [{ id: "worker", task: "Task" }], edges: [] },
     nodes: { worker: { status: "completed", revision: 1, instruction: "", error: null } },
     events: [{ type: "created", sequence: 1, planning_id: "old-plan", timestamp: 1,
@@ -602,7 +590,7 @@ test("a steer whose durable window starts at that turn stays visible after the r
     res.write(`event: planner\ndata: ${JSON.stringify({ event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "NEW ANSWER MARKER" } } })}\n\n`);
     void steerSeen.then(() => {
       res.write(`event: planner\ndata: ${JSON.stringify({ event: { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "NEW ANSWER MARKER" }] } } })}\n\n`);
-      res.write(`event: complete\ndata: ${JSON.stringify({ snapshot: planned })}\n\n`);
+      res.write(`event: complete\ndata: ${completeFrame(planned)}\n\n`);
       res.end();
     });
   };
@@ -637,7 +625,7 @@ test("a steer whose durable window starts at that turn stays visible after the r
         assert.match(body.requestId, /^[0-9a-f-]{36}$/);
         const planning = { runId: planned.runId, planningId: body.planningId, status: "success", roles: {}, createdAt: 2 };
         const owner = { planning_id: body.planningId, request_id: body.requestId };
-        planned = { ...planned, planningId: body.planningId, planning, events: [...planned.events,
+        planned = { ...planned, ...runFixture(planned.runId, 4), planningId: body.planningId, planning, events: [...planned.events,
           { type: "planner_steer_submitted", sequence: 2, timestamp: 2, ...owner, receipt_in_metadata: true, instruction: body.instruction },
           { type: "planner_steer_status", sequence: 3, timestamp: 3, ...owner, status: "consumed" },
           { type: "graph_revised", sequence: 4, timestamp: 4, planning, planning_id: body.planningId }] };
@@ -681,9 +669,9 @@ function plannerConflict(route) {
 for (const status of ["queued", "failed", "unconfirmed", "conflict", "foreign", "missing", "unknown"]) test(`a ${status} Planner steer acknowledged after navigation updates only its own draft`, async () => {
   const config = { repository: "/mock/detach", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3 };
   const runId = "detached", planningId = "plan";
-  const empty = { runId: "", config: null, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] },
-    nodes: {}, plan: null, executions: [], events: [], approved: false, paused: false, base: "", feedbackCounts: {} };
-  const snapshot = { ...empty, runId, config, phase: "planning", planType: "graph", planningId,
+  const empty = homeFixture();
+
+  const snapshot = { ...empty, ...runFixture(runId, 1, planningActivity), config, phase: "planning", planType: "graph", planningId,
     originalGoal: "Existing Compile", graph: empty.graph,
     planning: { planningId, runId, repository: config.repository, status: "running", roles: {}, createdAt: 1, planType: "graph" },
     events: [{ type: "created", sequence: 1, timestamp: 1, planning_id: planningId }] };
@@ -705,6 +693,7 @@ for (const status of ["queued", "failed", "unconfirmed", "conflict", "foreign", 
       snapshot.events.push(
         { type: "planner_steer_submitted", sequence: 2, timestamp: 2, ...owner, receipt_in_metadata: true, instruction: body.instruction },
         { type: "planner_steer_status", sequence: 3, timestamp: 3, ...owner, status: status === "foreign" ? "failed" : status });
+      Object.assign(snapshot, runFixture(runId, 3, planningActivity));
       if (status === "foreign") return route.abort("failed");
       if (status === "unknown") return route.fulfill({ status: 409, json: {
         error: "No reply", errorInfo: { code: "OPERATION_OUTCOME_UNKNOWN", status: 409, message: "No reply" },
@@ -712,7 +701,7 @@ for (const status of ["queued", "failed", "unconfirmed", "conflict", "foreign", 
     }
     const results = {
       bootstrap: { config, snapshot: empty, runs: [runId], conversations: fixtureSummaries([snapshot]), dataPath: "/mock" },
-      snapshot, history: snapshot, control: snapshot, snapshot_if_changed: { version: "fixed", snapshot: null },
+      snapshot, history: snapshot, control: snapshot, snapshot_if_changed: fixturePoll(body, snapshot),
       get_planning_output: { planningId, role: "planner", content: "", startOffset: 0, nextOffset: 0, totalBytes: 0, complete: true, running: true },
       get_file_changes: fixtureFileChanges(body), repository_status: { repository: config.repository, valid: true },
       list_plannings: [], provider_auth: { providers: [], models: [], warning: null },
@@ -758,10 +747,15 @@ for (const status of ["queued", "failed", "unconfirmed", "conflict", "foreign", 
 
 test("a first-launch Planner sends only to its SSE admission and blocks missing or contradictory owners", { timeout: 30_000 }, async () => {
   const config = { repository: "/mock/admission", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3 };
-  const empty = { runId: "", config: null, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] },
-    nodes: {}, plan: null, executions: [], events: [], approved: false, paused: false, base: "", feedbackCounts: {} };
+  const empty = homeFixture();
+
   const owner = { runId: "admitted", planningId: "first" };
   const controls = [], starts = [];
+  const releaseObservation = Promise.withResolvers();
+  const admitted = { ...empty, ...runFixture(owner.runId, 1, planningActivity), config, planType: "graph",
+    phase: "planning", originalGoal: "Open Compile", planningId: owner.planningId,
+    planning: { ...owner, status: "running", planType: "graph" },
+    events: [{ type: "planner_workspace_selected", sequence: 1, timestamp: 1, planning_id: owner.planningId }] };
   let stream;
   onPlanStream = (body, response) => {
     starts.push(body);
@@ -769,25 +763,30 @@ test("a first-launch Planner sends only to its SSE admission and blocks missing 
     stream.writeHead(200, { "Content-Type": "text/event-stream" });
     stream.flushHeaders();
   };
-  const { context, page, errors } = await newPage(route => {
+  const { context, page, errors } = await newPage(async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     if (command === "plan_goal_stream") return route.continue();
+    if (command === "snapshot_if_changed" && body.runId === owner.runId && !controls.length) {
+      await releaseObservation.promise;
+      return route.fulfill({ json: { result: fixturePoll(body, admitted, "first") } });
+    }
     if (command === "control") {
       controls.push(body);
-      // The first running summary we see is already a different revision,
-      // even though the original SSE connection has not ended.
+      // A different revision takes over before the original stream ends.
       const planning = { runId: owner.runId, planningId: "second", status: "running", roles: {}, planType: "graph" };
       const result = { ...empty, config, planType: "graph", phase: "planning", originalGoal: "Open Compile",
-        runId: owner.runId, planningId: planning.planningId, planning, events: [
-          { type: "planner_steer_submitted", planning_id: owner.planningId, sequence: 1, timestamp: 1,
+        ...runFixture(owner.runId, 4, planningActivity), planningId: planning.planningId, planning, events: [
+          ...admitted.events,
+          { type: "planner_steer_submitted", planning_id: owner.planningId, sequence: 2, timestamp: 2,
             receipt_in_metadata: true, request_id: body.requestId, instruction: body.instruction },
-          { type: "planner_steer_status", planning_id: owner.planningId, sequence: 2, timestamp: 2, request_id: body.requestId, status: "queued" },
-          { type: "planner_workspace_selected", sequence: 3, timestamp: 3, planning }] };
+          { type: "planner_steer_status", planning_id: owner.planningId, sequence: 3, timestamp: 3, request_id: body.requestId, status: "queued" },
+          { type: "planner_workspace_selected", sequence: 4, timestamp: 4, planning }] };
       return route.fulfill({ json: { result } });
     }
     const results = {
       bootstrap: { config, snapshot: empty, runs: [], conversations: [], dataPath: "/mock" },
-      snapshot_if_changed: { version: "unchanged", snapshot: null }, list_plannings: [],
+      snapshot_if_changed: { version: body.version ?? "", snapshot: null, busy: true },
+      list_plannings: [],
       get_file_changes: fixtureFileChanges(body), repository_status: { repository: config.repository, valid: true },
       provider_auth: { providers: [{ id: "test", name: "Test", configured: true, methods: [] }], models: [], warning: null },
     };
@@ -811,6 +810,15 @@ test("a first-launch Planner sends only to its SSE admission and blocks missing 
     assert.equal(starts[0].mode, "graph");
     stream.write("event: run_started\ndata: " + JSON.stringify(owner) + "\n\n");
     await page.locator('[data-run-id="admitted"]').waitFor();
+    // An SSE address is not yet an observed Run. Retain the local draft,
+    // but do not let the model picker or queue write to a preview.
+    const model = page.locator(".pane-bottom-chat").getByTestId("composer-model-selector");
+    await expect(model).toBeDisabled();
+    await input.press("Control+Enter");
+    await expect(input).toHaveValue("Before admission");
+    assert.deepEqual(controls, []);
+    releaseObservation.resolve();
+    await expect(model).toBeEnabled();
     await input.press("Control+Enter");
     await expect.poll(() => controls.length).toBe(1);
     await expect(input).toBeEnabled();
@@ -823,30 +831,32 @@ test("a first-launch Planner sends only to its SSE admission and blocks missing 
     await input.press("Alt+s");
     await expect(blocked).toBeVisible();
     await expect(input).toHaveValue("Conflicting observations");
+    await expect(model).toBeDisabled();
     assert.equal(controls.length, 1);
     assert.equal(starts.length, 1);
     assert.deepEqual(errors, []);
-  } finally { onPlanStream = undefined; stream?.destroy(); await context.close(); }
+  } finally { releaseObservation.resolve(); onPlanStream = undefined; stream?.destroy(); await context.close(); }
 });
 
-for (const interrupt of [false, true]) test(`Planner ${interrupt ? "interrupt" : "ordinary"} steer keeps its click owner across delayed conversion and transport`, { timeout: 45_000 }, async () => {
+for (const interrupt of [false, true]) for (const inFlight of [false, true])
+test(`Planner ${interrupt ? "interrupt" : "ordinary"} steer keeps its click owner across delayed conversion and transport (${inFlight ? "in flight" : "before dispatch"})`, { timeout: 45_000 }, async () => {
   const config = { repository: "/mock/queue-race", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3 };
   const runId = "queue-race";
-  const empty = { runId: "", config: null, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] },
-    nodes: {}, plan: null, executions: [], events: [], approved: false, paused: false, base: "", feedbackCounts: {} };
+  const empty = homeFixture();
+
   const running = (planningId, sequence, events = []) => {
     const planning = { runId, planningId, status: "running", roles: {}, createdAt: sequence, planType: "graph", repository: config.repository };
-    return { ...empty, runId, config, planType: "graph", originalGoal: "Existing Compile", phase: "planning", planningId, planning,
+    return { ...empty, ...runFixture(runId, sequence, planningActivity), config, planType: "graph", originalGoal: "Existing Compile", phase: "planning", planningId, planning,
       events: [...events, { type: "planner_workspace_selected", sequence, timestamp: sequence, planning }] };
   };
   let current = running("A", 1);
-  const controls = [], launches = [], replay = Promise.withResolvers();
+  const controls = [], launches = [], conflict = Promise.withResolvers(), replay = Promise.withResolvers();
   const { context, page, errors } = await newPage(async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     if (command === "plan_goal_stream") { launches.push(body); return route.abort(); }
     if (command === "control") {
       controls.push(body);
-      if (controls.length === 1) return plannerConflict(route);
+      if (controls.length === 1) { await conflict.promise; return plannerConflict(route); }
       await replay.promise;
       // The replay and its mandatory refresh both project C, but B owns the receipt.
       return route.fulfill({ headers: { "x-pi-n-replayed": "1" }, json: { result: current } });
@@ -894,10 +904,26 @@ for (const interrupt of [false, true]) test(`Planner ${interrupt ? "interrupt" :
     const send = () => interrupt ? input.press("Alt+s") : page.locator(".pane-bottom-chat .prompt-box-send-btn").click();
     await send();
     await page.waitForFunction(() => !!window.convert);
+    if (inFlight) {
+      await page.evaluate(() => window.convert());
+      await expect.poll(() => controls.length).toBe(1);
+    }
     current = running("B", 2, current.events);
     await view("B");
-    assert.equal(controls.length, 0);
-    await page.evaluate(() => window.convert());
+    if (!inFlight) {
+      assert.equal(controls.length, 0);
+      await page.evaluate(() => window.convert());
+      await expect(page.locator(".floating-error-banner")).toContainText("This action is out of date");
+      await expect(input).toBeEnabled();
+      await expect(input).toHaveValue(original);
+      await expect(preview).toHaveCount(1);
+      await expect(page.locator(".planner-steer-list")).toHaveCount(0);
+      assert.deepEqual(controls, []);
+      assert.deepEqual(launches, []);
+      assert.deepEqual(errors, []);
+      return;
+    }
+    conflict.resolve();
     await expect(page.locator(".floating-error-banner")).toContainText("Planner attempt changed");
     await expect(input).toBeEnabled();
     await expect(input).toHaveValue(original);
@@ -933,12 +959,12 @@ for (const interrupt of [false, true]) test(`Planner ${interrupt ? "interrupt" :
     assert.equal(controls.length, 2);
     assert.deepEqual(launches, []);
     assert.deepEqual(errors, []);
-  } finally { replay.resolve(); await context.close(); }
+  } finally { conflict.resolve(); replay.resolve(); await context.close(); }
 });
 
 test("Planner shows generated tools immediately and moves a queued steer only when Pi consumes it", { timeout: 45_000 }, async () => {
   const config = { repository: "/mock/steer-live", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: true };
-  const initial = { runId: "steer-live-run", config, planType: "graph", phase: "awaiting_approval", approved: false, planningId: "old-plan",
+  const initial = { ...runFixture("steer-live-run", 1, { approvalSequence: 1, turnOutcome: { status: "awaiting_approval", sequence: 1 } }), config, planType: "graph", phase: "awaiting_approval", approved: false, planningId: "old-plan",
     originalGoal: "Original goal", graph: { nodes: [{ id: "worker", task: "Task" }], edges: [] },
     nodes: { worker: { status: "waiting", revision: 1, instruction: "", error: null } },
     plan: null, executions: [], events: [{ type: "created", sequence: 1, planning_id: "old-plan", timestamp: 1 }],
@@ -970,7 +996,9 @@ test("Planner shows generated tools immediately and moves a queued steer only wh
         models: [{ provider: "test", id: "model", name: "Model", available: true, api: "mock", contextWindow: 1000,
           thinkingLevels: ["medium", "high"], thinkingLevelFallbacks: {} }], warning: null }; break;
       case "composer_models":
-        snapshot = { ...snapshot, modelConfig: { ...config, roleModels: { planner: body.settings } } };
+        snapshot = { ...snapshot, ...runFixture(snapshot.runId, 4, planningActivity),
+          events: [...snapshot.events, { type: "conversation_models_updated", sequence: 4, timestamp: 4, nodes: [] }],
+          modelConfig: { ...config, roleModels: { planner: body.settings } } };
         result = snapshot; break;
       case "composer_command":
         if (body.operation === "send_queued") sentQueued.push([body.runId, body.node, body.queuedMessageId, body.planningId]);
@@ -987,7 +1015,7 @@ test("Planner shows generated tools immediately and moves a queued steer only wh
         assert.match(requestId, /^[0-9a-f-]{36}$/);
         assert.equal(body.runId, initial.runId);
         assert.equal(body.planningId, "new-plan", "the committed old graph does not own the live revision");
-        snapshot = { ...initial, planningId: "new-plan",
+        snapshot = { ...initial, ...runFixture(initial.runId, 3, planningActivity), planningId: "new-plan",
           planning: { runId: initial.runId, planningId: "new-plan", status: "running", roles: {}, createdAt: 2 },
           events: [...initial.events,
             { type: "planner_steer_submitted", sequence: 2, timestamp: 2, planning_id: "new-plan", receipt_in_metadata: true, request_id: requestId, instruction: body.instruction },
@@ -1101,13 +1129,13 @@ test("recovered Planner keeps repeated queued steers separate and marks unread d
 test("first-turn Planner handoff fills behind the live stream so a progress-only tail never flashes the user prompt", { timeout: 45_000 }, async () => {
   const goal = "LONG_OPENING_PROMPT_MARKER\n" + Array.from({ length: 18 }, (_, i) => `- Requirement line ${i}`).join("\n");
   const config = { repository: "/mock/handoff-tail", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: true };
-  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
-    plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
+  const empty = homeFixture();
+
   const planning = { planningId: "tail-plan", status: "success", createdAt: 2, runId: "tail-run", repository: config.repository, goal, roles: { planner: {} } };
-  const done = { ...empty, runId: "tail-run", config, planType: "graph", phase: "running", approved: true, planningId: "tail-plan", planning,
+  const done = { ...empty, ...runFixture("tail-run", 1, workerActivity), config, planType: "graph", phase: "running", approved: true, planningId: "tail-plan", planning,
     originalGoal: goal, graph: { nodes: [{ id: "worker", task: "Task" }], edges: [] },
     nodes: { worker: { status: "running", revision: 1, instruction: "", error: null } },
-    plan: { executionBatches: [["worker"]], terminals: ["worker"], warnings: [] },
+    plan: { rootNodes: ["worker"], executionBatches: [["worker"]], terminals: ["worker"], warnings: [] },
     executions: [{ id: "ex", node: "worker", status: "running", revision: 1, attempt: 1, startedAt: 1, output: "", outputBytes: 0 }],
     events: [{ type: "created", sequence: 1, planning_id: "tail-plan", planning, timestamp: 1 }] };
   const rows = Array.from({ length: 30 }, (_, i) => `PLANNER_ROW_${i}: ` + "detail ".repeat(18));
@@ -1126,7 +1154,7 @@ test("first-turn Planner handoff fills behind the live stream so a progress-only
       res.write(`event: planner\ndata: ${JSON.stringify({ event: { type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } } })}\n\n`);
     }
     setTimeout(() => {
-      res.write(`event: complete\ndata: ${JSON.stringify({ snapshot: done })}\n\n`);
+      res.write(`event: complete\ndata: ${completeFrame(done)}\n\n`);
       res.end();
     }, 300);
   };
@@ -1188,7 +1216,8 @@ test("first-turn Planner handoff fills behind the live stream so a progress-only
       };
       requestAnimationFrame(sample);
     });
-    const input = page.locator("textarea").first();
+    await page.locator(".landing-screen").getByRole("button", { name: "Compile", exact: true }).click();
+    const input = page.locator(".landing-screen textarea");
     await input.fill(goal);
     await input.press("Enter");
     await page.locator(".planning-activity").getByText(rows.at(-1), { exact: true }).waitFor();

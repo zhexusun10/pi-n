@@ -312,7 +312,6 @@ pub(super) fn retry_cleanup_tasks_with_gc(
 
 pub(super) fn enqueue_recovered_cleanup_tasks(service: &Arc<Service>) -> Result<(), String> {
     let runtime = service.runtime.lock().map_err(|error| error.to_string())?;
-    runtime.store.backfill_cleanup_sources()?;
     for id in runtime.store.orphaned_cleanup_owners()? {
         let manifest = crate::cleanup::Manifest {
             targets: runtime.store.owned_cleanup_targets(&id)?,

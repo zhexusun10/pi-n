@@ -1,3 +1,6 @@
+import { fixtureFileChanges } from "./fixtures/current-api.mjs";
+import { homeFixture, settledFixture } from "./fixtures/run-snapshot.ts";
+import { routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import test, { before, after } from "node:test";
 import { connectOrLaunchBrowser } from "./fixtures/ui-browser.mjs";
@@ -24,25 +27,11 @@ const baseConfig = (repository) => ({
   autoApprove: false,
 });
 
-const emptySnapshot = {
-  runId: "",
-  config: null,
-  phase: "draft",
-  originalGoal: "", graph: { nodes: [], edges: [] },
-  nodes: {},
-  executions: [],
-  events: [],
-  mergers: [],
-  plan: null,
-  approved: false,
-  paused: false,
-  base: "",
-  feedbackCounts: {},
-};
+const emptySnapshot = homeFixture();
 
 const runA1 = {
   ...emptySnapshot,
-  runId: "run-alpha-1",
+  ...settledFixture("run-alpha-1", 1),
   config: baseConfig(repoA),
   planType: "serial",
   phase: "completed",
@@ -57,7 +46,7 @@ const runA1 = {
 
 const runA2 = {
   ...emptySnapshot,
-  runId: "run-alpha-2",
+  ...settledFixture("run-alpha-2", 1),
   config: baseConfig(repoA),
   planType: "serial",
   phase: "completed",
@@ -223,7 +212,7 @@ async function setupDesktopPage({ platform = "macos", tauriMode = true, reducedM
   const webCalls = [];
   const webSessions = new Map();
 
-  await context.route("**/api/*", async (route) => {
+  await routeFixtureApi(context, async (route) => {
     const command = new URL(route.request().url()).pathname.slice(5);
     const body = route.request().postDataJSON() || {};
     let result = null;
@@ -284,7 +273,7 @@ async function setupDesktopPage({ platform = "macos", tauriMode = true, reducedM
         const isA = currentRepo === repoA;
         result = {
           config: baseConfig(currentRepo),
-          snapshot: emptySnapshot,
+          snapshot: body.runId ? snapshotsById[body.runId] : emptySnapshot,
           runs: isA ? [runA1.runId, runA2.runId] : [],
           conversations: isA
             ? [
@@ -309,7 +298,7 @@ async function setupDesktopPage({ platform = "macos", tauriMode = true, reducedM
         result = { lines: [], bytesRead: 0, totalBytes: 0, startOffset: 0, endOffset: 0, truncated: false };
         break;
       case "get_file_changes":
-        result = { files: [], totalAdded: 0, totalDeleted: 0, scope: "run" };
+        result = fixtureFileChanges(body);
         break;
       case "repository_status":
         result = { repository: body.repository || currentRepo, valid: true, error: null };

@@ -1,0 +1,240 @@
+//! Closed top-level request grammar. Required fields precede the semicolon,
+//! optional fields follow it. Domain DTOs and locked owner checks further
+//! constrain these inputs; neither can reinterpret an unknown selector.
+use super::*;
+use serde_json::json;
+
+#[derive(Clone, Copy, Serialize)]
+enum Kind {
+    Text, Id, Node, Uuid, NullableText, Bool, Uint, Cursor, Object, Array, Strings,
+    Version, Mode, Behavior, HistoryView, Projection, ReleaseScope,
+}
+
+impl Kind {
+    fn accepts(self, value: &Value) -> bool {
+        use Kind::*;
+        match self {
+            Text => value.is_string(),
+            Id => value.as_str().is_some_and(|s| !s.trim().is_empty()),
+            // Node names are literal, including spaces.
+            Node => value.as_str().is_some_and(|s| !s.is_empty()),
+            Uuid => value.as_str().is_some_and(composer::canonical_queue_id),
+            NullableText => value.is_null() || value.is_string(),
+            Bool => value.is_boolean(),
+            Uint | Cursor => value.as_u64().is_some_and(|n|
+                n <= 9_007_199_254_740_991 && (n != 0 || matches!(self, Uint))),
+            Object => value.is_object(),
+            Array => value.is_array(),
+            Strings => value.as_array().is_some_and(|items| items.iter().all(Value::is_string)),
+            Version => value == 1,
+            Mode => matches!(value.as_str(), Some("serial" | "graph")),
+            Behavior => matches!(value.as_str(), Some("steer" | "followUp")),
+            HistoryView => matches!(value.as_str(), Some("sidebar" | "pi-session")),
+            Projection => matches!(value.as_str(), Some("summary" | "cards")),
+            ReleaseScope => matches!(value.as_str(), Some("agents" | "services" | "all")),
+        }
+    }
+
+    fn typescript(self) -> &'static str {
+        use Kind::*;
+        match self {
+            Text | Id | Node | Uuid => "string",
+            NullableText => "string | null",
+            Bool => "boolean",
+            Uint | Cursor => "number",
+            Object => "object",
+            Array => "readonly unknown[]",
+            Strings => "string[]",
+            Version => "1",
+            Mode => "'serial' | 'graph'",
+            Behavior => "StreamingBehavior",
+            HistoryView => "'sidebar' | 'pi-session'",
+            Projection => "'summary' | 'cards'",
+            ReleaseScope => "ResidentReleaseScope",
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Field {
+    name: &'static str,
+    kind: Kind,
+    required: bool,
+}
+
+macro_rules! inputs {
+    ($($input:ident { $($required:ident : $ty:ident),* ; $($optional:ident : $opt:ident),* })*) => {
+        #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+        pub(in crate::server) enum Input {
+            RequiresOperation, $($input,)*
+        }
+        impl Input {
+            const ALL: &'static [Input] = &[$(Input::$input,)*];
+            fn fields(self) -> &'static [Field] {
+                match self {
+                    Self::RequiresOperation => &[],
+                    $(Self::$input => &[
+                        $(Field { name: stringify!($required), kind: Kind::$ty, required: true },)*
+                        $(Field { name: stringify!($optional), kind: Kind::$opt, required: false },)*
+                    ],)*
+                }
+            }
+        }
+    };
+}
+
+inputs! {
+    Empty { ; }
+    Receipt { operationId: Id; }
+    RunIds { runIds: Strings; }
+    RunTarget { runId: Id; }
+    SnapshotQuery { ; runId: Id, withVersion: Bool }
+    SnapshotPollRequest { ; runId: Id, version: NullableText, delta: Bool }
+    History { runId: Id; view: HistoryView }
+    CompileGraph { graph: Object; }
+    SaveGraph { graph: Object, config: Object; runId: Id, draftSequence: Cursor, originalGoal: Text }
+    UpdateTask { runId: Id, node: Node, oldTask: Text, task: Text, branchSequence: Cursor; }
+    AddNode { runId: Id, request: Object; }
+    SaveConfig { config: Object; runId: Id, hideCompileMode: Bool }
+    ControlRequest { runId: Id, action: Id; node: Node, executionId: Id, planningId: Id,
+        draftSequence: Cursor, recoverySequence: Cursor, directStartIndex: Uint, directStartSequence: Uint,
+        instruction: Text, images: Array, literalSlash: Bool, requestId: Uuid, streamingBehavior: Behavior }
+    PlannerEdit { runId: Id, branchSequence: Cursor, oldText: Text, instruction: Text; versionIndex: Uint,
+        requestId: Uuid, images: Array, messageTimestamp: Uint, plannerSteerId: Id, hasImages: Bool,
+        planningId: Id, userTurnOffset: Uint }
+    NodeEdit { runId: Id, branchSequence: Cursor, node: Node, executionId: Id, oldText: Text, instruction: Text;
+        versionIndex: Uint, images: Array, userTurnOffset: Uint }
+    Fork { runId: Id; checkpoint: Object, mode: Mode }
+    PlannerRequest { goal: Text, config: Object; mode: Mode, images: Array, literalSlash: Bool,
+        revisionRunId: Id, continuePlanningId: Id, editSequence: Cursor, extensionDraftId: Id }
+    PlanOpening { goal: Text, config: Object; mode: Mode, images: Array, literalSlash: Bool }
+    PlanningId { planningId: Id; }
+    PlanningSnapshot { planningId: Id, repository: Text; }
+    Plannings { ; repository: Text, activeOnly: Bool }
+    PlanningLog { planningId: Id, role: Text; offset: Uint, tail: Bool, before: Uint, limit: Uint, projection: Projection, ranges: Array }
+    ExecutionId { runId: Id, executionId: Id; }
+    ExecutionLog { runId: Id, executionId: Id; offset: Uint, tail: Bool, before: Uint, limit: Uint,
+        projection: Projection, ranges: Array, endOffset: Uint, full: Bool }
+    Search { repository: Text, query: Text; role: Text, limit: Uint, warm: Bool }
+    ModelSelection { runId: Id, role: Id, settings: Object; node: Node }
+    Rename { runId: Id, title: Text; }
+    QueueOwner { runId: Id; node: Node, executionId: Id, planningId: Id, instance: Id }
+    QueueAction { runId: Id, requestId: Uuid; node: Node, executionId: Id, planningId: Id, instance: Id, queuedMessageId: Uuid }
+    SendQueued { runId: Id, requestId: Uuid, queuedMessageId: Uuid; node: Node, executionId: Id, planningId: Id, instance: Id }
+    StoppedQueue { runId: Id, node: Node, executionId: Id, requestId: Uuid; instance: Id }
+    ComposerInvocation { runId: Id, instance: Id, commandId: Uuid; node: Node, executionId: Id, planningId: Id }
+    ComposerExecute { runId: Id, instance: Id, commandId: Uuid, text: Text; node: Node, executionId: Id, planningId: Id }
+    ComposerAnswer { runId: Id, instance: Id, commandId: Uuid, response: Object; node: Node, executionId: Id, planningId: Id }
+    Provider { version: Version; }
+    A2aConfig { version: Version, enabled: Bool; }
+    AcpConfig { version: Version, change: Object; }
+    ProviderCatalog { version: Version; refresh: Bool }
+    Usage { version: Version; cacheFirst: Bool, maxAgeMs: Uint }
+    Visibility { version: Version, changes: Array; reset: Bool, cacheChanges: Array }
+    Login { version: Version, provider: Id, method: Id; }
+    LoginId { version: Version, id: Id; }
+    LoginAnswer { version: Version, id: Id, promptId: Id, value: Text; }
+    Logout { version: Version, provider: Id; }
+    ExtensionCommand { version: Version, command: Object; }
+    ExtensionSelection { version: Version, id: Id, enabled: Bool; keenablePublic: Bool, fastScope: Text, codeMode: Text }
+    McpCatalog { version: Version, repository: Text; }
+    FastStatus { version: Version; runId: Id, sessionId: Id, draftId: Id }
+    SearchSettings { version: Version, change: Object; }
+    ExtensionCatalog { ; repository: Text, model: Text, home: Bool, draftId: Id, nodeScope: Bool,
+        mode: Mode, thinkingLevel: Text, refresh: Bool }
+    ExtensionInvocation { instance: Id, commandId: Id; repository: Text }
+    ExtensionAnswer { instance: Id, commandId: Id, response: Object; repository: Text }
+    ExtensionExecute { instance: Id, commandId: Id, text: Text; repository: Text, model: Text, home: Bool, draftId: Id,
+        nodeScope: Bool, mode: Mode, fastRunId: Id, timeoutRunId: Id, timeoutNodeSessionId: Id }
+    ExtensionRelease { instance: Id; repository: Text }
+    HookDraft { repository: Text; sourceRunId: Id, modelCatalog: Bool, language: Text }
+    Hook { repository: Text, hookId: Id; }
+    HookPause { repository: Text, hookId: Id, paused: Bool; }
+    HookArtifacts { repository: Text, hookIds: Strings; }
+    WorkspaceTarget { repository: Text; }
+    DetectRepository { ; path: NullableText }
+    RepositoryStatus { repository: Text; includeBranch: Bool, includeLocalChangeCount: Bool }
+    BranchSync { repository: Text, branch: Text, upstream: Text; }
+    OptionalRepository { ; repository: Text }
+    LocalChanges { repository: Text; limit: Uint }
+    LocalFile { repository: Text, path: Text, staged: Bool; oldPath: Text }
+    FileChanges { runId: Id; executionId: Id, executionIds: Strings, offset: Uint, limit: Uint }
+    FileDiff { runId: Id, path: Text; oldPath: Text, status: Text, executionIds: Strings, nodes: Strings }
+    WorkspaceFile { runId: Id, path: Text; executionId: Id }
+    OpenFile { runId: Id, path: Text; executionIds: Strings, nodes: Strings }
+    AttachmentImage { ; runId: Id, readImageId: Id, path: Text }
+    WriteAttachment { filename: Text, content: Text; repository: Text, runId: Id, node: Node, attachmentId: Uuid }
+    DeleteAttachment { filename: Text; repository: Text, runId: Id, node: Node }
+    LaunchResult { runId: Id, args: Strings; entryId: Id }
+    ReleaseResidents { ; runId: Id, scope: ReleaseScope }
+    CreateTerminal { workspacePath: Text; cols: Uint, rows: Uint }
+    ReadTerminal { sessionId: Id; cursor: Uint }
+    TerminalStream { sessions: Array; }
+    TerminalId { sessionId: Id; }
+    TerminalInput { sessionId: Id, data: Text; }
+    TerminalSize { sessionId: Id, cols: Uint, rows: Uint; }
+}
+
+impl Input {
+    pub(super) fn validate(self, body: &Value) -> Result<(), String> {
+        let fields = self.fields();
+        let object = body.as_object().ok_or("Expected an object request")?;
+        for (name, value) in object {
+            // The command resolver has already checked the operation.
+            let valid = match name.as_str() {
+                "operation" => true,
+                "compact" => value.is_boolean(),
+                "detail" => value == "metadata",
+                _ => fields.iter().find(|f| f.name == name)
+                    .is_some_and(|f| f.kind.accepts(value)),
+            };
+            if !valid {
+                return Err(format!("Invalid or unexpected {name} for {self:?}"));
+            }
+        }
+        if let Some(missing) = fields.iter().find(|f| f.required && !object.contains_key(f.name)) {
+            return Err(format!("Missing {} for {self:?}", missing.name));
+        }
+        let has = |name| object.contains_key(name);
+        use Input::*;
+        match self {
+            ControlRequest => crate::api_contract::validate_control_fields(body)?,
+            SaveGraph if has("runId") != has("draftSequence") => return Err("Incomplete graph draft owner".into()),
+            History if body["view"] == "sidebar" && body["detail"] != "metadata" =>
+                return Err("Sidebar history requires metadata".into()),
+            PlannerEdit if has("planningId") != has("userTurnOffset") =>
+                return Err("Incomplete Planner edit source".into()),
+            FileChanges if has("executionId") && has("executionIds") =>
+                return Err("Specify executionId or executionIds, not both".into()),
+            AttachmentImage if has("path") == has("readImageId") || has("readImageId") && !has("runId") =>
+                return Err("Missing or ambiguous attachment image owner".into()),
+            WriteAttachment | DeleteAttachment if has("node") && !has("runId") =>
+                return Err("A Run ID is required for node attachments".into()),
+            QueueOwner | QueueAction | SendQueued | ComposerInvocation | ComposerExecute | ComposerAnswer
+                if !matches!((has("node"), has("executionId"), has("planningId")),
+                    (true, true, false) | (false, false, true)) =>
+                return Err("Missing or ambiguous command owner".into()),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn schemas() -> Value {
+    let fields: BTreeMap<_, _> = Input::ALL.iter()
+        .map(|input| (format!("{input:?}"), input.fields())).collect();
+    json!(fields)
+}
+
+pub(in crate::server) fn typescript() -> String {
+    let mut output = String::from("type InputFields = {\n");
+    for input in Input::ALL {
+        let fields = input.fields().iter().map(|f| {
+            format!("{}{}: {}", f.name, if f.required { "" } else { "?" }, f.kind.typescript())
+        }).collect::<Vec<_>>().join("; ");
+        let ty = if fields.is_empty() { "Record<string, never>".into() } else { format!("{{ {fields} }}") };
+        output.push_str(&format!("  {input:?}: {ty};\n"));
+    }
+    output.push_str("};");
+    output
+}

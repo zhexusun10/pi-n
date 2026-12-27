@@ -36,7 +36,7 @@ export function completedDownstream(state: Snapshot, target: string): ManualNode
     const node = state.nodes[name];
     if (node?.status !== "completed") return [];
     const executionId = latest.get(name);
-    return [{ id: name, revision: node.revision, head: node.head, ...(executionId && { executionId }) }];
+    return executionId ? [{ id: name, revision: node.revision, head: node.head, executionId }] : [];
   });
 }
 

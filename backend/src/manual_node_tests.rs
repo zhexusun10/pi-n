@@ -5,7 +5,7 @@ fn chain() -> Graph {
         nodes: ["up", "target", "child", "keep"]
             .into_iter()
             .map(|name| Node {
-                isolated_workspace: None,
+                isolated_workspace: Some(true),
                 id: name.into(),
                 task: format!("task {name}"),
             })
@@ -44,17 +44,21 @@ fn confirmed(runtime: &Runtime, names: &[&str]) -> Vec<ManualNodeConfirmation> {
                 id: (*name).into(),
                 revision: node.revision,
                 head: node.head.clone(),
-                execution_id: runtime.latest_node_execution(name).map(|e| e.id.clone()),
+                execution_id: runtime.latest_node_execution(name).unwrap().id.clone(),
             }
         })
         .collect()
 }
 
 fn completed_chain() -> (tempfile::TempDir, PathBuf, Runtime) {
-    let (temp, source, mut runtime) = setup(true, chain());
+    let mut graph = chain();
+    for node in &mut graph.nodes {
+        node.isolated_workspace = Some(false);
+    }
+    let (temp, source, mut runtime) = setup(true, graph.clone());
     runtime
         .emit(EventKind::GraphRevised {
-            graph: Some(chain()),
+            graph: Some(graph),
             planning_id: "existing-planner".into(),
             planning: PlanningSummary {
                 planning_id: "existing-planner".into(),
@@ -68,16 +72,12 @@ fn completed_chain() -> (tempfile::TempDir, PathBuf, Runtime) {
     for _ in 0..3 {
         let jobs = runtime.jobs().unwrap();
         assert!(!jobs.is_empty());
-        for mut job in jobs {
-            attach(&mut runtime, &mut job);
+        for job in jobs {
+            assert!(job.source_direct);
             let name = &job.execution.node;
-            let path = Path::new(&job.execution.worktree);
-            workspace::prepare(&source, path, &job.execution.before, &runtime.parents(name))
-                .unwrap();
-            fs::write(path.join(format!("{name}.txt")), name).unwrap();
-            let head = workspace::snapshot_node(path, &source, name).unwrap();
+            fs::write(source.join(format!("{name}.txt")), name).unwrap();
             runtime
-                .finish(&job.execution, Ok((head, "completed".into())))
+                .finish(&job.execution, Ok((String::new(), "completed".into())))
                 .unwrap();
         }
     }
@@ -312,7 +312,10 @@ fn manual_node_confirmation_cannot_authorize_a_later_shared_repair() {
         add.confirmed_completed[0].head,
         rt.state.nodes["owner"].head
     );
-    for id in [Some(owner.execution.id), None] {
+    assert!(serde_json::from_value::<ManualNodeConfirmation>(serde_json::json!({
+        "id": "owner", "revision": 1, "head": ""
+    })).is_err());
+    for id in [owner.execution.id, String::new()] {
         add.confirmed_completed[0].execution_id = id;
         assert!(rt
             .add_manual_node(add.clone())
@@ -328,10 +331,13 @@ fn manual_node_confirmation_cannot_authorize_a_later_shared_repair() {
 #[test]
 fn manual_node_after_review_awaits_approval_without_resetting_completed_work() {
     let (_temp, _source, mut runtime) = completed_chain();
+    let delivery = &runtime.latest_node_execution("child").unwrap().id;
+    let review = Some(crate::model::ReviewDelivery { execution_id: delivery.clone() });
     runtime
         .emit(EventKind::PlannerReviewFinished {
             planning: PlanningSummary {
                 planning_id: "review".into(),
+                review,
                 ..Default::default()
             },
             approval_required: true,
@@ -413,7 +419,7 @@ fn manual_node_after_plain_folder_publication_uses_fresh_source_when_shadow_was_
     workspace::remove_shadow_repo(&source).unwrap();
     runtime.approve().unwrap();
     let mut initial = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut initial);
+    assert_admitted_source(&mut runtime, &mut initial);
     let path = Path::new(&initial.execution.worktree);
     workspace::prepare(&source, path, &initial.execution.before, &[]).unwrap();
     fs::write(path.join("published.txt"), "published").unwrap();
@@ -440,10 +446,10 @@ fn manual_node_after_plain_folder_publication_uses_fresh_source_when_shadow_was_
     assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_none());
     let mut job = runtime.jobs().unwrap().remove(0);
     assert_eq!(job.execution.node, "new");
-    assert!(job.source_direct && !job.materialize_source);
+    assert!(job.source_direct);
     assert_eq!(Path::new(&job.execution.worktree), source);
     assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_none());
-    attach(&mut runtime, &mut job);
+    assert_admitted_source(&mut runtime, &mut job);
     let script = temp.path().join("manual-node.sh");
     fs::write(&script, "cat >/dev/null\ntest -f published.txt && test \"$(cat user-edit.txt)\" = current || exit 1\nprintf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Completed\"}]}}'\n").unwrap();
     job.config.pi_command = "/bin/sh".into();
@@ -476,7 +482,6 @@ fn manual_node_never_races_a_running_published_result() {
         code_ref: "code".into(),
         environment_ref: "env".into(),
         launch_ref: "launch".into(),
-        resource_refs: vec![],
         layout: None,
         generation: "generation".into(),
         selected_from: vec![],

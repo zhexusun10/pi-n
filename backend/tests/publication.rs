@@ -240,10 +240,8 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
             max_feedback: 1,
             auto_approve: false,
             post_task_review: false,
-            planner_write_tools: true,
+            isolated_workspaces_enabled: false,
             feedback_enabled: false,
-            isolate_parallel_nodes: true,
-            strict_workspace_isolation: false,
         };
         let runtime_root = temp.path().join("runtime");
         let mut events = Vec::new();
@@ -354,10 +352,8 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
         max_feedback: 1,
         auto_approve: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
     };
     let root = temp.path().join("runtime");
     let session_dir = root.join("mergers").join("publication-merger");

@@ -1,3 +1,4 @@
+import { THINKING_LEVELS } from "../engine/contracts/run-vocabulary.generated";
 import { t } from "./i18n";
 import type { Config, ConversationModelConfig, Execution, ModelRole, NodeState, RoleModelConfig, ThinkingLevel } from "./types";
 import type { ProviderCatalog } from "./services/providerAuth";
@@ -37,15 +38,7 @@ export const modelRoles: Array<{ id: ModelRole; label: string; description: stri
   { id: "planner", label: "Planner", description: t("拆解需求、规划步骤，建议使用更强的模型。") },
 ];
 
-export const THINKING_LEVEL_SCALE: readonly ThinkingLevel[] = [
-  "off",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-] as const;
+export const THINKING_LEVEL_SCALE: readonly ThinkingLevel[] = THINKING_LEVELS;
 
 export function thinkingLevelLabel(level: ThinkingLevel): string {
   switch (level) {
@@ -198,13 +191,15 @@ export function resolveRetryModelAndThinking(
   config: Config,
   envOverrides: Record<string, string> = {}
 ): { model: string; thinkingLevel: ThinkingLevel } | null {
-  if (!execution || execution.id !== latestExecutionId || !node?.modelConfig || node.modelRetry === false ||
+  if (!execution || execution.id !== latestExecutionId || !node?.modelConfig ||
       !["failed", "paused", "blocked"].includes(node.status) ||
       !["failed", "paused"].includes(execution.status)) return null;
-  return roleModelConfig({
+  const next = roleModelConfig({
     ...config,
     roleModels: { ...config.roleModels, nodeAgent: node.modelConfig },
   }, "nodeAgent", envOverrides);
+  return execution.metrics?.model === next.model && execution.metrics.thinkingLevel === next.thinkingLevel
+    ? null : next;
 }
 
 export function resolveExecutionModelAndThinking(

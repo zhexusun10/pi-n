@@ -1,3 +1,5 @@
+import { fixturePoll, completeFrame } from "./fixtures/ui-api.mjs";
+import { homeFixture, runFixture, settledFixture, workerActivity } from "./fixtures/run-snapshot.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fixtureSummaries, fixtureFileChanges, fixtureExecutionPage } from "./fixtures/current-api.mjs";
@@ -153,7 +155,7 @@ for (const mode of ["serial", "graph"]) {
       const height = await detailsHeight();
 
       // Edits have a dispatch anchor instead of a pendingMessages entry.
-      events.push({ type: "conversation_edited", sequence: 4, target: "task", nodes: ["task"],
+      events.push({ type: "conversation_edited", retained_steer_sequences: [], sequence: 4, target: "task", nodes: ["task"],
         instruction: "Edited follow-up", old_instruction: "Original follow-up", from_execution_id: "original", from_event_sequence: 2 });
       const branch = { executions, events, runMetrics, supersededExecutionIds: ["original"] };
       await update({ ...branch, nodes: { task: { status: "dirty", editExecutionId: "original", pendingMessages: [] } } }, false);
@@ -246,20 +248,21 @@ for (const [mode, pinned] of [["serial", false], ["graph", false], ["serial", tr
 
 test("actual App: first Serial message keeps the footer still through approval and execution startup", { timeout: 30_000 }, async () => {
   const config = { repository: "/mock/first-serial", model: "test/model", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
-    plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
+  const empty = homeFixture();
+
   const task = "First Serial task";
-  const draft = { ...empty, runId: "first-serial", config, planType: "serial", phase: "awaiting_approval",
+  const draft = { ...empty, ...runFixture("first-serial", 1, { allow: ["approve"], approvalSequence: 1 }), config, planType: "serial", phase: "awaiting_approval",
+    events: [{ type: "created", sequence: 1, timestamp: 1 }],
     originalGoal: task, graph: { nodes: [{ id: "task", task }], edges: [] },
-    nodes: { task: { status: "waiting", revision: 0, instruction: "", error: null } },
-    plan: { executionBatches: [["task"]], terminals: ["task"], warnings: [] } };
+    nodes: { task: { status: "waiting", revision: 1, instruction: "", error: null } },
+    plan: { rootNodes: ["task"], executionBatches: [["task"]], terminals: ["task"], warnings: [] } };
   // Approval changes the phase, but the Runtime leaves the node waiting until
   // its background driver starts preparing the first execution.
-  const approved = { ...draft, approved: true, phase: "running" };
+  const approved = { ...draft, ...runFixture(draft.runId, 2, { live: true, active: true }), approved: true, phase: "running" };
   const header = line({ type: "pi_n_process_started", pid: 123 });
-  const running = { ...approved, nodes: { task: { ...draft.nodes.task, status: "running" } },
+  const running = { ...approved, ...runFixture(draft.runId, 3, workerActivity), nodes: { task: { ...draft.nodes.task, status: "running" } },
     executions: [{ id: "first-execution", node: "task", status: "running", output: "", outputBytes: Buffer.byteLength(header),
-      revision: 0, attempt: 1, startedAt: 1, completedAt: null, sessionId: "first-session", worktree: config.repository, before: "", after: null }] };
+      revision: 1, attempt: 1, startedAt: 1, completedAt: null, sessionId: "first-session", worktree: config.repository, before: "", after: null }] };
   let snapshot = empty, response, approveReceived = false, releaseApproval, providerAuthRequests = 0;
   const approval = new Promise(resolve => { releaseApproval = resolve; });
   stream.onPlanStream = (body, res) => {
@@ -276,7 +279,8 @@ test("actual App: first Serial message keeps the footer still through approval a
       case "bootstrap": result = { config, snapshot: empty, runs: [], conversations: [], repositoryInfo: { path: config.repository, name: "First Serial", branch: "main", head: "", clean: true }, dataPath: "/mock" }; break;
       case "get_file_changes": result = fixtureFileChanges(body); break;
       case "load_run": case "snapshot": case "history": result = snapshot; break;
-      case "snapshot_if_changed": result = { version: snapshot.phase + snapshot.executions.length, snapshot: snapshot.runId ? snapshot : null }; break;
+      case "snapshot_if_changed": result = snapshot.runId ? fixturePoll(body, snapshot, String(snapshot.eventCursor)) :
+        { version: body.version ?? "", busy: true, snapshot: null }; break;
       case "repository_status": result = { repository: config.repository, valid: true, error: null }; break;
       case "list_plannings": result = []; break;
       case "list_files": result = { files: [] }; break;
@@ -284,6 +288,7 @@ test("actual App: first Serial message keeps the footer still through approval a
       case "provider_auth": providerAuthRequests++; result = { providers: [{ id: "test", name: "Test", configured: true, methods: [] }], models: [], warning: null }; break;
       case "control":
         assert.equal(body.action, "approve");
+        assert.equal(body.draftSequence, 1);
         approveReceived = true;
         await approval;
         snapshot = result = approved;
@@ -328,7 +333,7 @@ test("actual App: first Serial message keeps the footer still through approval a
     response.write(`event: run_started\ndata: ${JSON.stringify({ runId: draft.runId })}\n\n`);
     await page.waitForTimeout(80);
     snapshot = draft;
-    response.end(`event: complete\ndata: ${JSON.stringify({ snapshot: draft })}\n\n`);
+    response.end(`event: complete\ndata: ${completeFrame(draft)}\n\n`);
     for (let i = 0; !approveReceived && i < 100; i++) await page.waitForTimeout(20);
     assert.ok(approveReceived, "Serial automatically requests approval");
     await page.waitForTimeout(100);
@@ -357,14 +362,14 @@ test("actual App: first Serial message keeps the footer still through approval a
 
 test("actual App preserves scrollback and reuses bounded history on Node/Conversation navigation", { timeout: 45_000 }, async () => {
   const config = { repository: "/mock/cache", model: "test/old", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
-    plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
+  const empty = homeFixture();
+
   const prefix = Array.from({ length: 80 }, (_, i) => assistant(`APP_OLDER_${i}`)).join("");
   const tail = Array.from({ length: 60 }, (_, i) => assistant(`APP_VISIBLE_${i}`)).join("");
   const nodeData = prefix + tail, nodeBytes = Buffer.byteLength(nodeData);
-  const runs = Object.fromEntries(["run-a", "run-b"].map(id => [id, { ...empty, runId: id, config, planType: "graph", phase: "paused", paused: true, approved: true,
+  const runs = Object.fromEntries(["run-a", "run-b"].map(id => [id, { ...empty, ...runFixture(id, 1), config, planType: "graph", phase: "paused", paused: true, approved: true,
     planningId: `plan-${id}`, originalGoal: `Goal ${id}`, graph: { nodes: [{ id: "worker", task: "Worker task" }], edges: [] },
-    plan: { executionBatches: [["worker"]], terminals: ["worker"], warnings: [] },
+    plan: { rootNodes: ["worker"], executionBatches: [["worker"]], terminals: ["worker"], warnings: [] },
     nodes: { worker: { status: "completed", revision: 1, instruction: "", error: null } },
     executions: [{ id: `exec-${id}`, node: "worker", status: "completed", output: "", outputBytes: nodeBytes,
       revision: 1, attempt: 1, startedAt: 1, completedAt: 2, sessionId: `session-${id}`, worktree: "/mock", before: "", after: "" }],
@@ -379,7 +384,7 @@ test("actual App preserves scrollback and reuses bounded history on Node/Convers
       case "bootstrap": result = { config, snapshot: empty, runs: Object.keys(runs), conversations: fixtureSummaries(Object.values(runs)), repositoryInfo: { path: config.repository, name: "Cache test", branch: "main", head: "", clean: true }, dataPath: "/mock" }; break;
       case "get_file_changes": result = fixtureFileChanges(body); break;
       case "load_run": case "snapshot": case "history": result = runs[body.runId]; break;
-      case "snapshot_if_changed": result = { version: body.runId, snapshot: null }; break;
+      case "snapshot_if_changed": result = fixturePoll(body, runs[body.runId], body.runId); break;
       case "repository_status": result = { repository: config.repository, valid: true, error: null }; break;
       case "list_plannings": result = []; break;
       case "list_files": result = { files: [] }; break;
@@ -481,13 +486,13 @@ test("actual App preserves scrollback and reuses bounded history on Node/Convers
 
 test("Node navigation keeps history painted after the fade while older pages fill", { timeout: 30_000 }, async () => {
   const config = { repository: "/mock/node-reveal", model: "test/old", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
-    plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
+  const empty = homeFixture();
+
   const prefix = Array.from({ length: 65 }, (_, i) => startTool(`reveal-tool-${i}`, `echo ${i}`) +
     endTool(`reveal-tool-${i}`, `Result ${i}`) + assistant(`OLDER_REVEAL_${i}`)).join("");
   const tail = startTool("reveal-tail", "echo tail") + endTool("reveal-tail", "x".repeat(4000)) + assistant("NODE_REVEAL_BOTTOM");
   const data = Buffer.from(prefix + tail), split = Buffer.byteLength(prefix);
-  const snapshot = { ...empty, runId: "node-reveal", config, planType: "graph", phase: "completed", approved: true,
+  const snapshot = { ...empty, ...settledFixture("node-reveal", 1), config, planType: "graph", phase: "completed", approved: true,
     originalGoal: "Node reveal regression", graph: { nodes: ["short", "paged"].map(name => ({ id: name, task: `Task ${name}` })), edges: [] },
     nodes: Object.fromEntries(["short", "paged"].map(name => [name, { status: "completed", revision: 1, instruction: "", error: null }])),
     executions: ["short", "paged"].map(name => ({ id: name, node: name, status: "completed", output: "",
@@ -501,7 +506,7 @@ test("Node navigation keeps history painted after the fade while older pages fil
       case "bootstrap": result = { config, snapshot: empty, runs: [snapshot.runId], conversations: fixtureSummaries([snapshot]), repositoryInfo: { path: config.repository, name: "Node reveal", branch: "main", head: "", clean: true }, dataPath: "/mock" }; break;
       case "get_file_changes": result = fixtureFileChanges(body); break;
       case "load_run": case "snapshot": case "history": result = snapshot; break;
-      case "snapshot_if_changed": result = { version: "1", snapshot: null }; break;
+      case "snapshot_if_changed": result = fixturePoll(body, snapshot, "1"); break;
       case "repository_status": result = { repository: config.repository, valid: true, error: null }; break;
       case "list_plannings": result = []; break;
       case "list_files": result = { files: [] }; break;
@@ -579,13 +584,13 @@ test("Node navigation keeps history painted after the fade while older pages fil
 
 test("each Node record waits for its own first viewport fill instead of re-laying out mid-fade", { timeout: 30_000 }, async () => {
   const config = { repository: "/mock/node-fill", model: "test/old", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
-    plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
+  const empty = homeFixture();
+
   const prefix = Array.from({ length: 65 }, (_, i) => startTool(`fill-tool-${i}`, `echo ${i}`) +
     endTool(`fill-tool-${i}`, `Result ${i}`) + assistant(`FILLED_OLDER_${i}`)).join("");
   const tail = assistant("FILL_TAIL_ONLY");
   const data = Buffer.from(prefix + tail), split = Buffer.byteLength(prefix);
-  const snapshot = { ...empty, runId: "node-fill", config, planType: "graph", phase: "completed", approved: true,
+  const snapshot = { ...empty, ...settledFixture("node-fill", 1), config, planType: "graph", phase: "completed", approved: true,
     originalGoal: "Node fill regression", graph: { nodes: [{ id: "paged", task: "Task paged" }], edges: [] },
     nodes: { paged: { status: "completed", revision: 1, instruction: "", error: null } },
     executions: [{ id: "paged", node: "paged", status: "completed", output: "", outputBytes: data.length,
@@ -597,7 +602,7 @@ test("each Node record waits for its own first viewport fill instead of re-layin
       case "bootstrap": result = { config, snapshot: empty, runs: [snapshot.runId], conversations: fixtureSummaries([snapshot]), repositoryInfo: { path: config.repository, name: "Node fill", branch: "main", head: "", clean: true }, dataPath: "/mock" }; break;
       case "get_file_changes": result = fixtureFileChanges(body); break;
       case "load_run": case "snapshot": case "history": result = snapshot; break;
-      case "snapshot_if_changed": result = { version: "1", snapshot: null }; break;
+      case "snapshot_if_changed": result = fixturePoll(body, snapshot, "1"); break;
       case "repository_status": result = { repository: config.repository, valid: true, error: null }; break;
       case "list_plannings": result = []; break;
       case "list_files": result = { files: [] }; break;
@@ -660,8 +665,8 @@ test("each Node record waits for its own first viewport fill instead of re-layin
 
 test("switching conversations on a large viewport stays anchored to the newest rows while history fills", { timeout: 45_000 }, async () => {
   const config = { repository: "/mock/large-switch", model: "test/old", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
-    plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
+  const empty = homeFixture();
+
   const longHistory = tag => Array.from({ length: 65 }, (_, i) =>
     startTool(`${tag}-tool-${i}`, `echo ${tag}-${i}`) + endTool(`${tag}-tool-${i}`, `RESULT_${tag}_${i}`) +
     assistant(`${tag} assistant message ${i}`)).join("");
@@ -675,10 +680,10 @@ test("switching conversations on a large viewport stays anchored to the newest r
 
   const runs = {
     "graph-paged": {
-      ...empty, runId: "graph-paged", config, planType: "graph", phase: "completed", approved: true,
+      ...empty, ...runFixture("graph-paged", 2), config, planType: "graph", phase: "completed", approved: true,
       planningId: "plan-latest",
       originalGoal: "TOP_USER_GOAL_graph-paged", graph: { nodes: [{ id: "worker", task: "Worker task" }], edges: [] },
-      plan: { executionBatches: [["worker"]], terminals: ["worker"], warnings: [] },
+      plan: { rootNodes: ["worker"], executionBatches: [["worker"]], terminals: ["worker"], warnings: [] },
       nodes: { worker: { status: "completed", revision: 1, instruction: "", error: null } },
       events: [
         { type: "created", sequence: 1, planning_id: "plan-older", timestamp: 1 },
@@ -686,14 +691,14 @@ test("switching conversations on a large viewport stays anchored to the newest r
       ],
     },
     "serial-paged": {
-      ...empty, runId: "serial-paged", config, planType: "serial", phase: "completed", approved: true,
+      ...empty, ...settledFixture("serial-paged", 1), config, planType: "serial", phase: "completed", approved: true,
       originalGoal: "TOP_USER_GOAL_serial-paged", graph: { nodes: [{ id: "task", task: "TOP_USER_GOAL_serial-paged" }], edges: [] },
       nodes: { task: { status: "completed", revision: 1, instruction: "", error: null } },
       executions: [{ id: "exec-paged", node: "task", status: "completed", output: "", outputBytes: 100_000,
         revision: 1, attempt: 1, startedAt: 1, completedAt: 2, sessionId: "s-1", worktree: "/mock", before: "", after: "" }],
     },
     "serial-multiturn": {
-      ...empty, runId: "serial-multiturn", config, planType: "serial", phase: "completed", approved: true,
+      ...empty, ...runFixture("serial-multiturn", 1), config, planType: "serial", phase: "completed", approved: true,
       originalGoal: "TOP_USER_GOAL_serial-multiturn", graph: { nodes: [{ id: "task", task: "TOP_USER_GOAL_serial-multiturn" }], edges: [] },
       nodes: { task: { status: "completed", revision: 2, instruction: "Follow-up instruction", error: null } },
       executions: [
@@ -724,7 +729,7 @@ test("switching conversations on a large viewport stays anchored to the newest r
         repositoryInfo: { path: config.repository, name: "Large Switch", branch: "main", head: "", clean: true }, dataPath: "/mock" }; break;
       case "get_file_changes": result = fixtureFileChanges(body); break;
       case "load_run": case "snapshot": case "history": result = runs[body.runId] || empty; break;
-      case "snapshot_if_changed": result = { version: body.runId, snapshot: null }; break;
+      case "snapshot_if_changed": result = fixturePoll(body, runs[body.runId], body.runId); break;
       case "repository_status": result = { repository: config.repository, valid: true, error: null }; break;
       case "list_plannings": result = []; break;
       case "list_files": result = { files: [] }; break;

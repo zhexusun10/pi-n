@@ -43,14 +43,10 @@ fn reopen_input_runtime(runtime: Runtime) -> Runtime {
 }
 
 fn existing_input_runtime(mode: &str) -> (TempDir, PathBuf, Runtime) {
-    // Selecting source isolation doesn't undo a PrivateBatchSelected receipt.
-    // Start a real shared run instead of overriding setup()'s private scope.
-    let graph = single();
+    let mut graph = single();
+    graph.nodes[0].isolated_workspace = Some(mode == "private");
     let (temp, source, mut runtime, config) = runtime_fixture(true, &graph);
     runtime.create(graph, config).unwrap();
-    if mode == "private" {
-        record_private_batch(&mut runtime);
-    }
     runtime.set_route(if mode == "serial" { "serial" } else { "graph" }).unwrap();
     runtime.approve().unwrap();
     (temp, source, runtime)
@@ -202,7 +198,7 @@ fn node_message_queue_initial_input_survives_failure_before_pi_session() {
 }
 
 #[test]
-fn node_input_recovery_source_followup_keeps_real_session_anchor_and_pending_input() {
+fn node_input_recovery_private_followup_keeps_real_session_anchor_and_pending_input() {
     for fork_created in [false, true] {
         let (_temp, _source, mut runtime) = setup(true, single());
         let first = complete_first(&mut runtime);
@@ -215,9 +211,13 @@ fn node_input_recovery_source_followup_keeps_real_session_anchor_and_pending_inp
         runtime
             .intervene_with_images("task", "original follow-up", Some(vec![image("original")]))
             .unwrap();
-        let failed = runtime.jobs().unwrap().remove(0);
-        assert!(failed.source_direct && failed.session_fork.is_some());
+        let mut failed = runtime.jobs().unwrap().remove(0);
+        // A standalone turn keeps the node's isolation policy. Its history
+        // forks from the delivered writer into a fresh private checkout.
+        assert!(runtime.state.is_standalone(&failed.execution));
+        assert!(!failed.source_direct && failed.session_fork.is_some());
         if fork_created {
+            prepare_edit_job(&mut runtime, &mut failed);
             let anchor = failed.session_fork.as_ref().unwrap();
             crate::session_branch::fork_session(
                 &runtime.root.join("sessions").join(&anchor.id),
@@ -232,7 +232,7 @@ fn node_input_recovery_source_followup_keeps_real_session_anchor_and_pending_inp
         runtime
             .finish(
                 &failed.execution,
-                Err("startup failed before Pi input".into()),
+                Err(ExecutionFailure::new(FailureKind::ProcessInterrupted, "startup failed before Pi input")),
             )
             .unwrap();
         runtime = reopen_input_runtime(runtime);

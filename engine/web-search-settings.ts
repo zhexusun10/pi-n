@@ -1,6 +1,7 @@
 // Use the pinned extension's preference writer, key store and route availability
 // for both Settings and the runtime. Only the credential source crosses IPC.
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+import { bundled } from './extension-manifest.mjs';
 import { setPublicSearchConsent } from './global-extensions.ts';
 import { loadBundledSearchModules } from './web-search.ts';
 import { publicConsent, readPiNKeenablePublic } from './search-credentials.mjs';
@@ -8,8 +9,7 @@ import type * as Dedicated from '../node_modules/pi-better-web-search/lib/dedica
 
 export async function webSearchSettings(directory: string, change?: Record<string, unknown>) {
   const { local, raw, preferences, searchLoader } = await loadBundledSearchModules();
-  const config = await searchLoader().import<typeof Dedicated>(fileURLToPath(
-    new URL('../node_modules/pi-better-web-search/lib/dedicated-config.ts', import.meta.url)));
+  const config = await searchLoader().import<typeof Dedicated>(join(bundled.search.directory, 'lib/dedicated-config.ts'));
   const base = raw.readProviderPreferences();
   const consent = () => publicConsent(raw.readProviderPreferences().apis, readPiNKeenablePublic(directory));
   const known = (value: unknown): value is Dedicated.DedicatedProvider =>

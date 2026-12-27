@@ -1,4 +1,6 @@
-import type { Snapshot, TranscriptItem } from "../types";
+import { TRANSCRIPT } from "../../engine/contracts/execution.generated";
+import { revokeDecisions } from "../lib/runCapabilities";
+import type { Snapshot, ToolCallEvent, TranscriptItem } from "../types";
 import type { PlannerEdgeEdit, PlannerNodeEdit } from "../lib/plannerGraphEdits";
 import { plannerContentText, stripPlannerContext } from "./plannerText";
 import { closeThinkingItems, finalizeThinkingItems, updateThinkingItems } from "./thinkingTranscript";
@@ -16,6 +18,8 @@ import { finalToolCallIds, pruneToolPlaceholders, upsertToolCall } from "./toolC
 import { toolOutcome, type ToolEnd } from "./toolOutcome";
 import { appendItemDelta, backfillAssistantText, markAssistantReply, markFirstText } from "./transcriptUpdates";
 import { extensionErrorText } from "./extensionErrors";
+
+const RecordType = TRANSCRIPT.records;
 
 export interface PlannerStreamState {
   runId: string;
@@ -101,10 +105,10 @@ export function applyPlannerCompaction(
   prev: PlannerStreamState,
   event: any,
 ): PlannerStreamState {
-  if (event?.type === "compaction_start") {
+  if (event?.type === RecordType.Compacting) {
     return prev.compacting ? prev : { ...prev, compacting: true };
   }
-  if (event?.type === "compaction_end" || event?.type === "compaction") {
+  if (event?.type === RecordType.Compacted || event?.type === RecordType.Compaction) {
     const compaction = extractCompactionInfo(event);
     if (!compaction) {
       return prev.compacting ? { ...prev, compacting: false } : prev;
@@ -138,7 +142,7 @@ export function applyPlannerEntryAppended(
   prev: PlannerStreamState,
   event: any,
 ): PlannerStreamState {
-  const entry = event?.type === "entry_appended" ? event.entry : event;
+  const entry = event?.type === RecordType.Entry ? event.entry : event;
   if (!entry || entry.type !== "usage" || entry.kind !== "cache_warm") return prev;
   const noticeTracker: NoticeTrackerState = { ...prev.noticeTracker };
   const notice = collectCacheWarmNotice(noticeTracker, entry);
@@ -169,7 +173,7 @@ export function applyPlannerUserMessageStart(
   steerId: string | undefined,
   timestamp?: unknown,
 ): PlannerStreamState {
-  if (steerId && prev.items.some(item => item.id === `msg-${steerId}`)) return prev;
+  if (steerId && prev.items.some(item => item.plannerSteerId === steerId)) return prev;
   prev = settlePlannerTurn(prev);
   if (!steerId) return prev;
   const images = Array.isArray(content) ? content.filter((part: any) => part?.type === "image") : [];
@@ -179,6 +183,7 @@ export function applyPlannerUserMessageStart(
       ...prev.items,
       {
         id: `msg-${steerId}`,
+        plannerSteerId: steerId,
         type: "text",
         role: "user",
         content: stripPlannerContext(plannerContentText(content)).trim(),
@@ -192,19 +197,18 @@ export function applyPlannerUserMessageStart(
 
 export function applyPlannerToolCallUpdate(
   prev: PlannerStreamState,
-  aEvent: any,
+  event: ToolCallEvent,
 ): PlannerStreamState {
-  const part = aEvent.type === "toolcall_end" ? aEvent.toolCall : aEvent.partial?.content?.[aEvent.contentIndex];
-  const toolCallId = aEvent.id || part?.id;
-  const toolName = aEvent.toolName || part?.name;
-  const args = aEvent.arguments || part?.arguments;
+  const start = event.type === "toolcall_start";
+  const call = start ? event : event.toolCall;
+  if (!call) return prev;
   const items = upsertToolCall(closeThinkingItems(prev.items, prev.plannerMessageStart), {
-    toolCallId,
-    toolName,
-    args,
-    argsTruncated: !!(aEvent.argsTruncated || part?.argsTruncated),
-    contentIndex: aEvent.contentIndex,
-    phase: aEvent.type === "toolcall_start" ? "generating" : "pending",
+    toolCallId: call.id,
+    toolName: start ? event.toolName : event.toolCall.name,
+    args: start ? undefined : event.toolCall.arguments,
+    argsTruncated: !start && event.toolCall.argsTruncated,
+    contentIndex: event.contentIndex,
+    phase: start ? "generating" : "pending",
   }, prev.plannerMessageStart);
   return { ...prev, items, plannerThinkingActive: false, tools: items.filter(item => item.type === "tool_call") };
 }
@@ -310,7 +314,7 @@ export function applyPlannerToolExecutionStart(
     args: pEvent.args,
     argsTruncated: !!pEvent.argsTruncated,
     phase: "executing",
-    delivery: pEvent.type === "pi_n_bash_backgrounded" ? "background" : undefined,
+    delivery: pEvent.type === RecordType.JobDetached ? "background" : undefined,
   }, prev.plannerMessageStart);
   return {
     ...prev,
@@ -330,14 +334,6 @@ export function applyPlannerToolExecutionEnd(
   let index = pEvent.toolCallId
     ? nextItems.findIndex(item => item.type === "tool_call" && item.toolCallId === pEvent.toolCallId)
     : -1;
-  if (!pEvent.toolCallId) {
-    for (let i = nextItems.length - 1; i >= 0; i--) {
-      if (nextItems[i].type === "tool_call" && nextItems[i].toolName === pEvent.toolName && nextItems[i].status === "running") {
-        index = i;
-        break;
-      }
-    }
-  }
   if (index < 0) {
     nextItems = upsertToolCall(nextItems, {
       toolCallId: pEvent.toolCallId,
@@ -472,7 +468,7 @@ export function applyPlannerGraphEditsToState(
     }
   }
   return {
-    ...prev,
+    ...revokeDecisions(prev),
     graph: {
       ...prev.graph,
       nodes: nextNodes,

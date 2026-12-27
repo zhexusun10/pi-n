@@ -43,13 +43,12 @@ use record::{encode_normalized_value, legacy_normalized_bytes, normalized_bytes,
 use record::{capture_node_view, load, node_view_identity, record_path, ViewRecord};
 pub(crate) use record::{
     capture_source, capture_source_scoped, capture_source_with_inspection, has_record,
-    record_matches, recorded_links, recorded_source_branch, source_record_changed, view_identity,
+    record_matches, recorded_links, source_record_changed, view_identity,
 };
 pub(crate) use runtime_inputs::verify_native_inputs;
 pub(crate) use snapshot_recovery::recover_snapshot_readiness;
 
-const VIEW_SCHEMA: u32 = 7;
-const LEGACY_VIEW_SCHEMA: u32 = 6;
+const VIEW_SCHEMA: u32 = 1;
 
 #[cfg(test)]
 #[path = "workspace_view/scan_bench.rs"]
@@ -93,12 +92,13 @@ pub(crate) struct View {
     entries: BTreeMap<String, Entry>,
     hardlinks: crate::workspace_links::Topology,
     repositories: BTreeMap<String, View>,
+    #[serde(deserialize_with = "Option::deserialize")]
     git_entries: Option<BTreeMap<String, Entry>>,
     git_file: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
     git_file_metadata: Option<(u32, crate::workspace_metadata::Extra)>,
-    #[serde(default)]
     git_link: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     git_link_metadata: Option<(u32, crate::workspace_metadata::Extra)>,
     git_config: Vec<(String, String)>,
     git_files: BTreeMap<String, (String, bool)>,
@@ -125,7 +125,7 @@ fn strip_entry_system_managed(entry: &mut Entry) {
 
 impl View {
     fn validate_schema(&self) -> Result<(), String> {
-        if !matches!(self.schema, LEGACY_VIEW_SCHEMA | VIEW_SCHEMA) {
+        if self.schema != VIEW_SCHEMA {
             return Err("Unsupported project-view schema".into());
         }
         for repository in self.repositories.values() {
@@ -136,8 +136,6 @@ impl View {
 
     /// Host-managed metadata never becomes portable project ownership.
     fn strip_system_managed(&mut self) {
-        // Upgrade only after checksum validation; immutable legacy files stay untouched.
-        self.schema = VIEW_SCHEMA;
         self.root_extra.strip_system_managed();
         if let Some(entries) = self.git_entries.as_mut() {
             entries.retain(|path, _| !workspace::is_host_metadata_path(Path::new(path)));
@@ -1305,7 +1303,18 @@ fn stage_project_entries_inner(
                     "--show-object-format=storage",
                 ],
             )?;
-            if format == "sha256" {
+            // libgit2 can refuse a deep private database even when Git for
+            // Windows can access it. Use the checked CLI importer only for
+            // this slot's writable index, never a read-only source probe.
+            let long_slot = cfg!(windows)
+                && update_index
+                && format == "sha1"
+                && result.as_ref().is_err_and(|e| {
+                    e.class() == git2::ErrorClass::Filesystem
+                        && e.message().starts_with("path too long:")
+                })
+                && workspace::private_git_dir(path).as_deref() == Some(metadata);
+            if format == "sha256" || long_slot {
                 #[cfg(windows)]
                 if let Some(head) = old_head {
                     workspace::git(
@@ -1326,7 +1335,7 @@ fn stage_project_entries_inner(
                         !workspace::is_host_metadata(name) || tracked.matches(name)
                     });
                 }
-                stage_sha256(path, metadata, filtered)?;
+                sha256_stage::stage_cli(path, metadata, filtered, long_slot)?;
                 return workspace::git(
                     path,
                     &[
@@ -1687,14 +1696,6 @@ fn write_missing_blobs(
     Ok(())
 }
 
-fn stage_sha256(
-    path: &Path,
-    metadata: &Path,
-    entries: BTreeMap<String, Entry>,
-) -> Result<(), SourceError> {
-    sha256_stage::stage(path, metadata, entries)
-}
-
 /// Inspect the project exactly as a full source snapshot would, so a caller can
 /// derive the identity and the recorded view from one scan.
 #[cfg(test)]
@@ -1758,7 +1759,7 @@ pub(crate) fn validate_bound(path: &Path, source: &Path) -> Result<(), String> {
     let binding = binding(path)?;
     let root = crate::workspace_state::root(path)?;
     let missing = "Private workspace has no source-equivalent view; start a new Run (existing workspace retained)";
-    // A missing process root is the same legacy/unbound state as a missing
+    // A missing process root leaves a workspace just as unbound as a missing
     // binding file. Report it as such instead of an unrelated OS path error.
     crate::path_safety::real_child_path(&root, &binding, true)
         .map_err(|_| missing.to_string())?
@@ -2148,7 +2149,6 @@ pub(crate) fn verify_result(path: &Path, source: &Path, head: &str) -> Result<()
 }
 
 /// Remove untracked generated artifacts from the caller-owned comparison view.
-/// Older records may include them; tracked artifacts remain authored content.
 /// Both verification views are freshly read and disposable, so filter in place
 /// rather than deep-cloning the whole tree again at every nested repository.
 /// No persisted evidence or shared/cached view is modified.

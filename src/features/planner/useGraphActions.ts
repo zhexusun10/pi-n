@@ -61,15 +61,16 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
   }
 
   const generation = foregroundGeneration.current;
-  const decisions = useMemo(() => captureGraphCommands(state, routeType, selected, generation, config.repository),
-    [state, routeType, selected, generation, config.repository]);
+  const connection = snapshots.connection;
+  const decisions = useMemo(() => captureGraphCommands(state, routeType, selected, generation, config.repository, connection),
+    [state, routeType, selected, generation, config.repository, connection]);
   const { owner, direct } = decisions;
   // A second click can arrive before busy renders, or while a confirmed
   // dialog is animating out. A new opening gets its own claim.
-  const dialog = useMemo(() => ({ kind: inputs.dialog, claimed: false }), [inputs.dialog, generation]);
+  const dialog = useMemo(() => ({ kind: inputs.dialog, claimed: false, owner }), [inputs.dialog, generation]);
   const ownsDialog = useStableCallback((ticket: typeof dialog) => ticket === dialog);
   const submitDialog = async (kind: GraphDialog, work: () => Promise<boolean>) => {
-    if (dialog.kind !== kind || dialog.claimed) return false;
+    if (dialog.kind !== kind || dialog.claimed || !ownsDialog(dialog)) return false;
     dialog.claimed = true;
     let consumed = false;
     try {
@@ -106,7 +107,7 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
     const result = await execute(command);
     return result.status === "accepted" && (!!result.current() || (!!result.missingProjection && current(command.owner)));
   });
-  const confirm = useStableCallback(() => submitDialog("approval", async () => {
+  const confirm = () => submitDialog("approval", async () => {
     const command = review.current;
     if (!command || !current(command.owner)) return false;
     const close = () => {
@@ -114,7 +115,7 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
       review.current = undefined;
       setModal(null);
     };
-    if (!decisions.review) {
+    if (!decisions.review || decisions.review.draftSequence !== command.draftSequence) {
       close();
       setError("The plan changed. Reload and review it before approving.");
       return false;
@@ -123,17 +124,19 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
     if (result.status !== "accepted" || !current(command.owner)) return false;
     close();
     return true;
-  }));
+  });
   const control = useCallback((action: GraphAction, extra?: { node?: string }) =>
     action === "approve" ? confirm() : dispatch(decisions.prepare(action, extra?.node)), [confirm, decisions, dispatch]);
 
   const save = (graph: Graph, draft?: GraphDraft) => submitDialog("editor", async () => {
-    if (draft?.runId !== editableGraphDraft(state)?.runId) {
+    const currentDraft = editableGraphDraft(state);
+    if (draft?.runId !== currentDraft?.runId || draft?.draftSequence !== currentDraft?.draftSequence ||
+        (!draft && state.runId && !state.approved)) {
       setError("Graph changed while editing; reopen the editor and review the current draft");
       return false;
     }
     const result = await execute({
-      owner, action: draft ? "save_graph" : "create_graph",
+      owner: dialog.owner, action: draft ? "save_graph" : "create_graph",
       send: () => commands.saveGraph(graph, config, draft, draft ? undefined : state.originalGoal),
     });
     if (result.status !== "accepted") return false;
@@ -162,7 +165,8 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
     branchSequence: number,
   ) => {
     if (!runId || owner.runId !== runId || selected !== node || runNavigation.pendingId !== null) return false;
-    return dispatch({ owner, action: "update_unstarted_node_task",
+    if (!owner.source || !Number.isSafeInteger(branchSequence) || branchSequence <= 0 || branchSequence > owner.source.version) return false;
+    return dispatch({ owner, node, action: "update_unstarted_node_task",
       send: () => commands.updateUnstartedNodeTask(runId, node, oldTask, task, branchSequence) });
   };
 
@@ -177,10 +181,6 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
   const approveDirect = useStableCallback((command: Approval, retry: boolean) => {
     if (!direct || direct.owner.runId !== command.owner.runId || direct.draftSequence !== command.draftSequence ||
         busy || repositoryBlocked || pending || !current(command.owner)) return Promise.resolve(false);
-    // A detached approval may have committed while this Run was reopened.
-    // Its old draft can still be on screen until the next poll.
-    const latest = snapshots.latest(command.owner.runId);
-    if (latest?.approved) return Promise.resolve(false);
     return approvals.submit(command, retry, async () => (await execute(command)).status, () => {
       const { runId } = command.owner;
       return snapshots.isDeleted(runId) || !!snapshots.latest(runId)?.approved;
@@ -193,6 +193,6 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
   return {
     retryDirectApproval: direct && status === "manual" ? () => approveDirect(direct, true) : undefined,
     openApproval, save, interrupt, control, addManualNode,
-    updateUnstartedNodeTask: useStableCallback(updateUnstartedNodeTask),
+    updateUnstartedNodeTask,
   };
 }

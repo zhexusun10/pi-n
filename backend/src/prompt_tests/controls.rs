@@ -153,6 +153,16 @@ fn completed_node_message_control_does_not_wait_for_planner_or_start_driver() {
         planning: AtomicBool::new(true),
         extension: temp.path().join("unused.ts"),
     });
+    let before = service.runtime.lock().unwrap().state.event_cursor();
+    for field in ["executionId", "planningId"] {
+        let body = serde_json::json!({
+            "action":"message_node", "runId":run_id, "node":"task",
+            "instruction":"wrong attempt", (field):Uuid::new_v4(),
+        });
+        let error = dispatch(&service, "control", body).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert_eq!(service.runtime.lock().unwrap().state.event_cursor(), before);
+    }
     let snap = control(
         "message_node".into(),
         Some("task".into()),
@@ -492,7 +502,7 @@ fn topology_pause_and_node_stop_recover_unlaunched_workers_without_a_phantom_ses
             for job in &jobs {
                 if global || job.execution.node == "left" {
                     runtime
-                        .finish(&job.execution, Err("Pi exited with exit code: 1".into()))
+                        .finish(&job.execution, Err(ExecutionFailure::new(FailureKind::UserPaused, "Pi exited with exit code: 1")))
                         .unwrap();
                 } else {
                     let head = runtime.state.base.clone();
@@ -579,6 +589,7 @@ fn planner_conversation_stop_does_not_pause_running_nodes_and_restart_offers_con
         extension: temp.path().join("unused.ts"),
     });
     let turn = planning_turn::Lifecycle::acquire(&service, true).unwrap();
+    turn.publish_identity(&service.runtime.lock().unwrap().root, &Uuid::new_v4().to_string());
     let stopped = control(
         "stop_planner".into(),
         None,
@@ -1121,7 +1132,7 @@ fn edit_repeated_planner_turns(rewrite: bool, starts: [Option<u64>; 2]) {
         [
             serde_json::json!({"type":"session", "version":3, "piNFormat":1, "piNRunId":run_id, "id":run_id, "cwd":repository}),
             serde_json::json!({"type":"message", "id":"first", "parentId":null,
-          "message":{"role":"user", "content":"User query:\n\noriginal", "timestamp":1}}),
+          "message":{"role":"user", "content":"original", "timestamp":1}}),
             serde_json::json!({"type":"message", "id":"answer", "parentId":"first",
           "message":{"role":"assistant", "content":[]}}),
             serde_json::json!({"type":"message", "id":"command", "parentId":"answer",
@@ -1134,6 +1145,11 @@ fn edit_repeated_planner_turns(rewrite: bool, starts: [Option<u64>; 2]) {
         .collect::<String>(),
     )
     .unwrap();
+    let opening = root.join("planning").join(&id);
+    fs::create_dir_all(&opening).unwrap();
+    fs::write(opening.join("planner.jsonl"), serde_json::json!({
+        "type":"message_start","message":{"role":"user","content":"original","timestamp":1}
+    }).to_string()).unwrap();
     let mut plans = Vec::new();
     let mut inputs = Vec::new();
     // During a revision a steer can arrive before the graph commit.
@@ -1144,20 +1160,16 @@ fn edit_repeated_planner_turns(rewrite: bool, starts: [Option<u64>; 2]) {
         } else {
             "/goal explain"
         };
-        if rewrite {
-            // Both openings now have identical text in Pi. Only the earlier
-            // one had that text when submitted to the application.
-            let dir = root.join("planning").join(&plan);
-            fs::create_dir_all(&dir).unwrap();
-            let message = serde_json::json!({
-                "type":"message_start", "message":{"role":"user","content":"/goal explain","timestamp":at}
-            });
-            fs::write(
-                dir.join("planner.jsonl"),
-                format!("[stderr] prep\n{message}\n"),
-            )
-            .unwrap();
-        }
+        let dir = root.join("planning").join(&plan);
+        fs::create_dir_all(&dir).unwrap();
+        let message = serde_json::json!({
+            "type":"message_start", "message":{"role":"user","content":"/goal explain","timestamp":at}
+        });
+        fs::write(
+            dir.join("planner.jsonl"),
+            format!("[stderr] prep\n{message}\n"),
+        )
+        .unwrap();
         runtime
             .emit(EventKind::PlannerSteerSubmitted {
                 planning_id: plan.clone(),
@@ -1195,7 +1207,13 @@ fn edit_repeated_planner_turns(rewrite: bool, starts: [Option<u64>; 2]) {
             }),
         )
     };
-    if rewrite {
+    if !rewrite {
+        let log = root.join("planning").join(&plans[1]).join("planner.jsonl");
+        let saved = fs::read(&log).unwrap();
+        fs::remove_file(&log).unwrap();
+        assert!(edit_turn(3).is_err(), "a matching goal cannot substitute for a missing log");
+        fs::write(log, saved).unwrap();
+    } else {
         let log = root.join("planning").join(&plans[1]).join("planner.jsonl");
         let saved = fs::read(&log).unwrap();
         let before = fs::read(&path).unwrap();
@@ -1237,7 +1255,7 @@ fn edit_repeated_planner_turns(rewrite: bool, starts: [Option<u64>; 2]) {
     assert_eq!(result["runId"], run_id);
     assert_eq!(result["originalGoal"], "replacement");
     assert!(fs::read_to_string(&path).unwrap().contains("pi-n-edit"));
-    assert!(fs::read_to_string(&path).unwrap().contains("User query:"));
+    assert!(fs::read_to_string(&path).unwrap().contains("original"));
     let edited_event = result["events"].as_array().unwrap().last().unwrap();
     assert_eq!(edited_event["type"], "planner_conversation_edited");
     assert_eq!(edited_event["from_message_timestamp"], 1);
@@ -1302,6 +1320,11 @@ fn edit_failed_planning(has_session: bool) {
 
     let path = session.join(format!("session_{run_id}.jsonl"));
     if has_session {
+        let dir = root.join("planning").join(&id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("planner.jsonl"), serde_json::json!({
+            "type":"message_start","message":{"role":"user","content":"original","timestamp":1}
+        }).to_string()).unwrap();
         fs::write(
             &path,
             [
@@ -1334,7 +1357,7 @@ fn edit_failed_planning(has_session: bool) {
     let before_edit = branch_sequence(&service);
     let count = service.runtime.lock().unwrap().state.events.len();
     assert!(dispatch(&service, "edit_planner", serde_json::json!({
-        "runId":run_id, "branchSequence":branch_sequence(&service), "oldText":"original", "instruction":"cannot guess", "planningId":id, "userTurnOffset":0,
+        "runId":run_id, "branchSequence":branch_sequence(&service), "oldText":"original", "instruction":"cannot guess", "planningId":id, "userTurnOffset":1,
     })).is_err());
     assert_eq!(service.runtime.lock().unwrap().state.events.len(), count);
     let result = dispatch(&service, "edit_planner", serde_json::json!({
@@ -1452,7 +1475,7 @@ fn edit_node_api_branches_the_pi_session_before_driving_a_new_turn() {
 }
 
 #[test]
-fn unscoped_planner_control_routes_only_to_active_planning_run() {
+fn unscoped_planner_control_never_selects_an_active_planning_run() {
     let temp = tempfile::TempDir::new().unwrap();
     let primary = Arc::new(Service {
         runtime: Mutex::new(Runtime::open(temp.path()).unwrap()),
@@ -1465,7 +1488,10 @@ fn unscoped_planner_control_routes_only_to_active_planning_run() {
     assert!(service_for_run(&primary, &unknown_id, false).is_err());
     let child = service_for_run(&primary, &Uuid::new_v4().to_string(), true).unwrap();
     child.planning.store(true, Ordering::SeqCst);
-    let selected = api_service(&primary, "control", &serde_json::json!({"action":"stop"})).unwrap();
+    assert!(api_service(&primary, "control", &serde_json::json!({"action":"stop"})).is_err());
+    let run = child.runtime.lock().unwrap().state.run_id.clone();
+    child.runtime.lock().unwrap().emit(EventKind::ConversationRenamed { title: "active".into() }).unwrap();
+    let selected = api_service(&primary, "control", &serde_json::json!({"action":"stop", "runId":run})).unwrap();
     assert!(Arc::ptr_eq(&selected, &child));
     let other = service_for_run(&primary, &Uuid::new_v4().to_string(), true).unwrap();
     other.planning.store(true, Ordering::SeqCst);
@@ -1550,6 +1576,9 @@ fn user_stopped_node_is_recognized_as_interrupted_and_recoverable() {
         metrics: None,
     });
 
+    // A familiar diagnostic alone cannot authorize interruption recovery.
+    assert!(snapshot.interrupted_nodes().is_empty());
+    snapshot.nodes.get_mut("stopped_worker").unwrap().failure_kind = Some(FailureKind::UserStopped);
     assert_eq!(
         snapshot.interrupted_nodes(),
         vec!["stopped_worker".to_string()]
@@ -1603,8 +1632,6 @@ fn stopping_a_concurrent_planner_does_not_stop_the_other_run() {
     .unwrap();
     let config = |script: &std::path::Path| Config {
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         environment: None,
         repository: repository.to_string_lossy().into(),
         engine: "pi".into(),
@@ -1613,7 +1640,7 @@ fn stopping_a_concurrent_planner_does_not_stop_the_other_run() {
         model: "mock/model".into(),
         thinking_level: "medium".into(),
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         max_parallel: 1,
         max_feedback: 0,
         auto_approve: false,

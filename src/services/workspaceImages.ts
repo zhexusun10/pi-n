@@ -56,7 +56,11 @@ export function workspaceImagePath(source: string): string | undefined {
   }
   // Windows file URI: file:///C:/Users/foo.png (or file:///C%3A/...) -> C:/Users/foo.png
   if (fileUrl && /^\/[a-zA-Z]:[\\/]/.test(decoded)) decoded = decoded.slice(1);
-  decoded = decoded.replace(/\\/g, "/");
+  // Don't repair a mixed shell mount or turn a POSIX filename into a
+  // directory. Only a drive prefix establishes Windows separators here.
+  if (/^[a-z]:[/\\]/i.test(decoded)) decoded = decoded.replaceAll("\\", "/");
+  if (decoded.startsWith("\\") || decoded.includes("\\") &&
+      !validateSegments(decoded.split(/[\\/]/).slice(decoded.startsWith("/") ? 1 : 0), false)) return;
   if (!decoded || /[\x00-\x1f\x7f]/.test(decoded)) return;
 
   // Windows absolute path: C:/Users/name/image.png

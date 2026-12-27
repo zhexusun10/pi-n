@@ -36,7 +36,7 @@ fn ambient_outbox_watcher_retries_unreadable_startup_history_without_new_input()
     }
     stop.store(true, Ordering::Release);
     changes::pending(&root);
-    assert_eq!(pending(&db), [("turn:run:1".into(), "b".into())]);
+    assert_eq!(pending(&db), [("pi:turn:run:1".into(), "b".into())]);
 }
 
 #[test]
@@ -72,7 +72,7 @@ fn ambient_outbox_startup_retry_skips_deleted_and_superseded_turns() {
     assert!(recovery.pending.is_empty());
     assert_eq!(store.unsealed(TURN).unwrap(), [("run".into(), 4)]);
     assert!(store.deliveries(TURN, 32).unwrap().is_empty());
-    seal(&store, root, &state, false).unwrap();
+    seal(&store, root, &state).unwrap();
     forward(&store, &db, 32).unwrap();
     assert_eq!(pending(&db).len(), 4);
 }
@@ -100,7 +100,7 @@ fn ambient_outbox_failed_seal_survives_next_turn_and_restart_in_order() {
     dispatch("run", vec!["a".into()], || {
         store.append(&mut state, created(vec![])).unwrap()
     });
-    assert!(seal(&store, root, &state, true)
+    assert!(seal(&store, root, &state)
         .unwrap_err()
         .contains("seal unavailable"));
     assert!(inbox.take(std::time::Duration::ZERO).drain);
@@ -115,7 +115,7 @@ fn ambient_outbox_failed_seal_survives_next_turn_and_restart_in_order() {
             )
             .unwrap()
     });
-    seal(&store, root, &state, false).unwrap();
+    seal(&store, root, &state).unwrap();
     completed(&store, root, "unrelated");
     drop(store);
     let reopened = Store::open_outbox(&path).unwrap();
@@ -127,7 +127,7 @@ fn ambient_outbox_failed_seal_survives_next_turn_and_restart_in_order() {
     assert_eq!(pending(&db).len(), 2);
     assert!(pending(&db)
         .iter()
-        .all(|(id, _)| id.starts_with("turn:unrelated:")));
+        .all(|(id, _)| id.starts_with("pi:turn:unrelated:")));
     source
         .execute_batch("DROP TRIGGER reject_seal; UPDATE outbox_faults SET next_retry_at=0")
         .unwrap();
@@ -137,7 +137,7 @@ fn ambient_outbox_failed_seal_survives_next_turn_and_restart_in_order() {
     let turns: Vec<(String, String, String)> = db
         .prepare(
             "SELECT event,hook,json_extract(body,'$.payload.status') FROM internal_pending
-         WHERE event LIKE 'turn:run:%' ORDER BY rowid",
+         WHERE event LIKE 'pi:turn:run:%' ORDER BY rowid",
         )
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -147,8 +147,8 @@ fn ambient_outbox_failed_seal_survives_next_turn_and_restart_in_order() {
     assert_eq!(
         turns,
         [
-            ("turn:run:1".into(), "b".into(), "stopped".into()),
-            ("turn:run:2".into(), "a".into(), "failed".into()),
+            ("pi:turn:run:1".into(), "b".into(), "completed".into()),
+            ("pi:turn:run:2".into(), "a".into(), "failed".into()),
         ]
     );
     assert!(reopened.next_outbox_retry().unwrap().is_none());
@@ -167,9 +167,7 @@ fn ambient_outbox_failed_seal_freezes_the_original_log_boundary() {
     let root = temp.path().canonicalize().unwrap();
     let (store, db, _inbox) = setup(&root);
     let run = Uuid::new_v4().to_string();
-    let encoded = json!({"repository":"project", "definition":{
-        "name":"inspect", "wakeEvent":EVENT, "source":{"type":"internal"}, "triggerScript":"scripts/log.cjs"
-    }}).to_string();
+    let encoded = inspect_subscription("project");
     changes::subscription(&root, "inspect", Some(("project", &encoded, true)));
     let dir = root.join("planner-sessions").join(&run);
     fs::create_dir_all(&dir).unwrap();
@@ -182,7 +180,7 @@ fn ambient_outbox_failed_seal_freezes_the_original_log_boundary() {
         ..Default::default()
     };
     store.append(&mut state, created(vec![])).unwrap();
-    assert!(seal(&store, &root, &state, false).is_err());
+    assert!(seal(&store, &root, &state).is_err());
     fs::write(&file, "first\nnext\n").unwrap();
     source.execute_batch("DROP TRIGGER reject_seal").unwrap();
     // Recovery may have read this provisional row just before the live seal froze.
@@ -219,7 +217,7 @@ fn ambient_outbox_failed_seal_retries_without_another_turn_and_deletion_cancels_
             ..Default::default()
         };
         store.append(&mut state, created(vec![])).unwrap();
-        assert!(seal(&store, root, &state, false).is_err());
+        assert!(seal(&store, root, &state).is_err());
         if delete {
             store.delete_run("run").unwrap();
         }
@@ -259,7 +257,7 @@ fn ambient_outbox_quarantines_binary_keys_without_touching_the_text_run() {
     assert!(forward(&store, &db, 1).unwrap());
     assert!(!forward(&store, &db, 32).unwrap());
     assert!(store.deliveries(TURN, 32).unwrap().is_empty());
-    assert_eq!(pending(&db), [("turn:healthy:2".into(), "b".into())]);
+    assert_eq!(pending(&db), [("pi:turn:healthy:2".into(), "b".into())]);
     let quarantined: usize = source
         .query_row(
             "SELECT COUNT(*) FROM outbox_faults WHERE typeof(run_id)='blob' AND next_retry_at IS NULL",
@@ -301,7 +299,7 @@ fn ambient_outbox_invalid_utf8_is_quarantined_per_row_not_per_query() {
     assert_eq!(pending(&db).len(), 2);
     assert!(pending(&db)
         .iter()
-        .all(|(id, _)| id.starts_with("turn:healthy:")));
+        .all(|(id, _)| id.starts_with("pi:turn:healthy:")));
     let count = || {
         source
             .query_row(
@@ -323,16 +321,7 @@ fn ambient_outbox_startup_retry_excludes_the_next_planner_turn() {
         let root = temp.path().canonicalize().unwrap();
         let (store, db, _inbox) = setup(&root);
         let run = Uuid::new_v4().to_string();
-        let encoded = json!({
-            "repository": "project",
-            "definition": {
-                "name": "inspect",
-                "wakeEvent": EVENT,
-                "source": {"type": "internal"},
-                "triggerScript": "scripts/log.cjs"
-            }
-        })
-        .to_string();
+        let encoded = inspect_subscription("project");
         changes::subscription(&root, "inspect", Some(("project", &encoded, true)));
         let dir = root.join("planner-sessions").join(&run);
         fs::create_dir_all(&dir).unwrap();
@@ -403,9 +392,7 @@ fn ambient_outbox_startup_retry_freezes_direct_state_before_accepting_followups(
         let store = Store::open_outbox(&file).unwrap();
         let db = initialize_database(&root).unwrap();
         let _inbox = changes::Inbox::register(&root);
-        let encoded = json!({"repository":repo, "definition":{
-            "name":"inspect", "wakeEvent":EVENT, "source":{"type":"internal"}, "triggerScript":"scripts/log.cjs"
-        }}).to_string();
+        let encoded = inspect_subscription(&repo);
         changes::subscription(&root, "inspect", Some((repo, &encoded, true)));
         let graph = Graph {
             nodes: vec![Node {
@@ -431,7 +418,7 @@ fn ambient_outbox_startup_retry_freezes_direct_state_before_accepting_followups(
             .unwrap();
         runtime.jobs().unwrap();
         let (seq, _) = store.provisional(&run, TURN).unwrap().unwrap();
-        assert_eq!(terminal(&runtime.state, false), Some((seq, "completed")));
+        assert_eq!(terminal(&runtime.state), Some((seq, "completed")));
 
         let follow_up = |rt: &mut Runtime| {
             rt.intervene("task", "next turn").unwrap();
@@ -464,7 +451,7 @@ fn ambient_outbox_startup_retry_freezes_direct_state_before_accepting_followups(
         } else {
             assert_eq!(
                 pending(&db),
-                [(format!("turn:{run}:{seq}"), "inspect".into())]
+                [(format!("pi:turn:{run}:{seq}"), "inspect".into())]
             );
             let path: String = db
                 .query_row("SELECT path FROM internal_pending", [], |r| r.get(0))
@@ -481,15 +468,15 @@ fn ambient_outbox_startup_retry_freezes_direct_state_before_accepting_followups(
         runtime.jobs().unwrap();
         let (next_seq, _) = store.provisional(&run, TURN).unwrap().unwrap();
         assert!(next_seq > seq);
-        seal(&store, &root, &runtime.state, false).unwrap();
+        seal(&store, &root, &runtime.state).unwrap();
         forward(&store, &db, 32).unwrap();
-        assert!(pending(&db).contains(&(format!("turn:{run}:{next_seq}"), "inspect".into())));
+        assert!(pending(&db).contains(&(format!("pi:turn:{run}:{next_seq}"), "inspect".into())));
     }
 }
 
 #[cfg(feature = "fixture")]
 #[test]
-fn ambient_outbox_compile_settles_once_after_review_live_or_recovered() {
+fn ambient_outbox_delivery_is_independent_of_review_live_or_recovered() {
     for restart in [false, true] {
         for (enabled, verified) in [(true, true), (true, false), (false, false)] {
             check_compile_turn(restart, enabled, verified);
@@ -526,7 +513,7 @@ fn check_compile_turn(restart: bool, enabled: bool, verified: bool) {
         fs::write(repo.join("first.txt"), "published").unwrap();
         fs::write(repo.join("second.txt"), "continued").unwrap();
         if !verified {
-            fs::write(repo.join("omit-evidence"), "").unwrap();
+            fs::write(repo.join("interrupt-review"), "").unwrap();
         }
         rt.finish(&job.execution, Ok((String::new(), "done".into())))
             .unwrap();
@@ -553,51 +540,36 @@ fn check_compile_turn(restart: bool, enabled: bool, verified: bool) {
     };
     let view = || snapshot_metadata(&service.runtime.lock().unwrap().state).unwrap();
     let before = view();
-    assert_eq!(
-        before["reviewState"]["status"],
-        if enabled { "pending" } else { "disabled" }
-    );
-    assert_eq!(before["reviewState"]["blocksCompletion"], enabled);
+    assert_eq!(before["turnOutcome"]["status"], "completed");
+    assert_eq!(before["canResume"], false);
     let store = Store::open_outbox(&root.join("events.sqlite")).unwrap();
     if restart {
         recover(&store, &root).unwrap();
     }
     forward(&store, &db, 32).unwrap();
-    if enabled {
-        assert_eq!(before["turnOutcome"]["status"], "pending");
-        assert!(pending(&db).is_empty(), "delivered before review");
-    }
     if !restart {
+        // Hold the Planner in preflight: delivery must already be observable
+        // without a model reply, even if the review subsequently fails.
+        let source = crate::server::source_lock(&repo).unwrap();
+        let guard = source.lock().unwrap();
         crate::server::drive(service.clone());
-    } else if enabled {
-        let seen = service.runtime.lock().unwrap().state.event_cursor();
-        crate::server::dispatch(
-            &service,
-            "control",
-            json!({
-                "action":"resume", "runId":run, "recoverySequence":seen
-            }),
-        )
-        .unwrap();
+        if enabled {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !service.planning.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "review did not start");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let runtime = service.runtime.lock().unwrap();
+            assert_eq!(runtime.store.deliveries(TURN, 2).unwrap().len(), 1);
+        }
+        drop(guard);
     }
     wait_for_driver_exit(&service);
     let after = view();
     forward(&store, &db, 32).unwrap();
-    let expected = if !enabled {
-        "disabled"
-    } else if verified {
-        "passed"
-    } else {
-        "unverified"
-    };
-    assert_eq!(after["reviewState"]["status"], expected);
+    assert_eq!(after["turnOutcome"], before["turnOutcome"]);
     let sequence = after["turnOutcome"]["sequence"].as_i64().unwrap();
-    let status = if !enabled || verified {
-        "completed"
-    } else {
-        "failed"
-    };
-    assert_eq!(after["turnOutcome"]["status"], status);
+    let status = "completed";
     assert_eq!(
         pending(&db),
         [(format!("pi:turn:{run}:{sequence}"), "review".into())]

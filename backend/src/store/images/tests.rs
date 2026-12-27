@@ -50,6 +50,7 @@ fn events_and_checkpoints_share_bytes_without_changing_replay_or_image_metadata(
             vec![
                 EventKind::NodeInputBound {
                     execution_id: "attempt".into(),
+                    replay_of: None,
                     session_bytes: None,
                     literal_slash: false,
                     instruction: "hello".into(),
@@ -58,7 +59,7 @@ fn events_and_checkpoints_share_bytes_without_changing_replay_or_image_metadata(
                 EventKind::QueueWithdrawalRecorded {
                     request_id: "withdraw".into(),
                     node: None,
-                    scope: None,
+                    scope: crate::model::WithdrawalScope::RecoverStopped { execution_id: "attempt".into() },
                     messages: vec![RecalledMessage {
                         text: "hello".into(),
                         images: Some(vec![image("third")]),
@@ -89,9 +90,9 @@ fn events_and_checkpoints_share_bytes_without_changing_replay_or_image_metadata(
     drop(store);
 
     let reader = Store::open_reader(&path).unwrap();
-    let (_, metadata) = reader.read_checkpoint("a", false).unwrap();
+    let (_, metadata) = reader.read_checkpoint("a", false).unwrap().unwrap();
     assert!(metadata.nodes["task"].instruction_images.as_ref().unwrap()[0].data.is_empty());
-    let (_, checkpoint) = reader.load_valid_checkpoint("a").unwrap();
+    let (_, checkpoint) = reader.load_valid_checkpoint("a").unwrap().unwrap();
     assert_eq!(
         checkpoint.nodes["task"].instruction_images,
         Some(vec![image("first")])
@@ -182,7 +183,7 @@ fn image_writes_roll_back_and_corruption_never_borrows_another_runs_data() {
 }
 
 #[test]
-fn opening_an_inline_database_does_not_rewrite_historical_events() {
+fn database_without_image_storage_is_rejected_without_rewriting_events() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("events.sqlite");
     let store = Store::open(&path).unwrap();
@@ -199,17 +200,11 @@ fn opening_an_inline_database_does_not_rewrite_historical_events() {
         )
         .unwrap();
     drop(store);
-    let store = Store::open(&path).unwrap();
-    assert_eq!(count(&store), 0);
-    let mut live = store.load("a").unwrap();
-    store.append(&mut live, routed("new")).unwrap();
-    let replay = store.load("a").unwrap();
-    assert_eq!(
-        serde_json::to_string(&replay.events[0].kind).unwrap(),
-        original
-    );
-    assert_eq!(
-        serde_json::to_value(&live.events).unwrap(),
-        serde_json::to_value(&replay.events).unwrap()
-    );
+    let before = std::fs::read(&path).unwrap();
+    let error = Store::open(&path).err().expect("missing event_images");
+    assert!(error.contains("database schema"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let saved: String = db.query_row("SELECT payload FROM events WHERE run_id='a'", [], |row| row.get(0)).unwrap();
+    assert_eq!(saved, original);
 }

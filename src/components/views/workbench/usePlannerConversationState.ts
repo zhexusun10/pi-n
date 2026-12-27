@@ -22,6 +22,7 @@ import { mergePlannerTurns, plannerTurnSummaries } from "../../../services/sessi
 
 interface UsePlannerConversationStateParams {
   state: Snapshot;
+  inputView: Snapshot | undefined;
   deliveries: ExecutionEventIndex["planner"];
   routeType: PlanRouteType;
   isPlanning: boolean;
@@ -37,6 +38,7 @@ interface UsePlannerConversationStateParams {
 
 export function usePlannerConversationState({
   state,
+  inputView,
   deliveries,
   routeType,
   isPlanning,
@@ -59,9 +61,9 @@ export function usePlannerConversationState({
       completedAt: null, outputBytes: inherited.planner_history_bytes };
   }, [routeType, inherited, branch]);
   // null is a live but unaddressable queue, not permission to start a turn.
-  const plannerQueue = isPlanning && routeType !== "serial" ? resolvePlannerQueue(state, {
+  const plannerQueue = isPlanning && routeType !== "serial" ? (inputView && resolvePlannerQueue(inputView, {
     stream: streamingPlanner ? plannerStream : undefined, recovered: recoveredPlanning, branch,
-  }) ?? null : undefined;
+  })) ?? null : undefined;
   const livePlanningId = plannerQueue?.planningId;
   const followingLog = plannerStream.runId === state.runId ? plannerStream.recoveringPlanningId : undefined;
   const recovery = isPlanning && (streamingPlanner ? followingLog : livePlanningId);
@@ -116,7 +118,6 @@ export function usePlannerConversationState({
   const transcript = useMemo(() => planningTranscript(transcriptRunId, savedPlannerIds, {
     branch, deliveries, livePlanningId: livePlanningId ?? recoveredPlanningId,
   }), [transcriptRunId, savedPlannerIds, branch, deliveries, livePlanningId, recoveredPlanningId]);
-  const plannerReceipts = transcript.receipts;
   // A post-task review continues this Planner conversation as a new section:
   // the saved replay separates its durable output from the graph's turns.
   const reviewPlannerIds = useMemo(() => reviewPlanningIds(state.events, branch), [state.events, branch]);
@@ -131,17 +132,10 @@ export function usePlannerConversationState({
   // Local messages can outlive this mount, while history initially loads only
   // the newest pages. Keep a known follow-up with its own revision rather than
   // appending it after newer replies until the older page is fetched.
-  const plannerMessageSources = useMemo(() => {
-    // A replacement owns the prompt even if a later summary rewrote it.
-    const turns = branch.edits.length ? plannerTurnHistory.map(turn => {
-      const attempt = branch.attempts.get(turn.planningId);
-      return attempt?.replacementIndex !== undefined ? { ...turn, goal: attempt.goal } : turn;
-    }) : plannerTurnHistory;
-    return plannerHistoryMessageSources(plannerMessages, turns,
-      [...savedPlannerIds, ...branch.removedPlanningIds], reviewPlannerIds);
-  }, [plannerMessages, plannerTurnHistory, savedPlannerIds, branch, reviewPlannerIds]);
-  const recorded = useMemo(() => recordedPlannerTurns(activeSavedPlannerOutput, plannerReceipts),
-    [activeSavedPlannerOutput, plannerReceipts]);
+  const plannerMessageSources = useMemo(() => plannerHistoryMessageSources(
+    plannerMessages, [...savedPlannerIds, ...branch.removedPlanningIds], reviewPlannerIds,
+  ), [plannerMessages, savedPlannerIds, branch, reviewPlannerIds]);
+  const recorded = useMemo(() => recordedPlannerTurns(activeSavedPlannerOutput), [activeSavedPlannerOutput]);
   const livePlannerItems = useMemo(() => {
     const items = plannerStream.items ?? [];
     // The first turn is always rendered above the transcript. A continuation
@@ -234,7 +228,6 @@ export function usePlannerConversationState({
     plannerMessages,
     plannerFollowUps: routeType === "serial" ? [] : followUps,
     plannerSourceFallbacks,
-    livePlannerItems,
     plannerActivityRunning,
     displayedLivePlannerItems,
     skipFirstPersistedTurn,

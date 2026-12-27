@@ -75,7 +75,7 @@ impl Problem {
             "Hook name is required" => Self::new("invalid_name","$.name","Blank Hook name","Supply a nonempty name or omit it to use the first event pattern."),
             "Hook definition exceeds 32 KiB" => Self::new("definition_too_large","$",reason,"Reduce the definition and keep program logic in scripts."),
             "Unclosed Hook placeholder" => Self::new("invalid_prompt","$.prompt",reason,"Close each {{...}} placeholder."),
-            s if s.starts_with("Unknown Hook placeholder") || s.starts_with("Script placeholders") =>
+            s if s.starts_with("Unknown Hook placeholder") =>
                 Self::new("invalid_prompt","$.prompt","Unknown or unavailable Hook placeholder",
                     "Check the placeholder and its source. inputs requires a declared input, data requires a handler, and internal payloads provide runId and status."),
             s if s.starts_with("Invalid Hook input") || s.contains("inputs.") =>
@@ -97,18 +97,6 @@ impl Problem {
                     "Check the role, provider/model and supported thinking levels in this draft's model catalog and any environment overrides."),
             _ => reason.into(),
         }
-    }
-
-    pub fn for_format(mut self, legacy: bool) -> Self {
-        if legacy {
-            match self.code {
-                "invalid_target" => self.path = "$.targetRunId".into(),
-                "listener_start" => self.path = "$.source".into(),
-                "invalid_model" => self.path = "$".into(),
-                _ => {}
-            }
-        }
-        self
     }
 }
 

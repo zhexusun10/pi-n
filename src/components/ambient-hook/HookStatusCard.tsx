@@ -22,7 +22,7 @@ interface Props {
 }
 
 const statusLabels = {
-  active: "已启用", degraded: "部分功能异常", paused: "已暂停", finished: "已完成", invalid: "配置有误",
+  active: "已启用", paused: "已暂停", finished: "已完成", invalid: "配置有误",
   pending: "等待激活", stale: "状态未知",
 };
 const outcomes = {
@@ -30,12 +30,14 @@ const outcomes = {
   completed: "脚本已完成", failed: "处理失败", unknown: "结果未知",
 };
 
-function HookSurface({ label, children }: { label: string; children: ReactNode }) {
+function HookSurface({ label, children, surface }: {
+  label: string; children: ReactNode; surface: React.RefObject<HTMLElement | null>;
+}) {
   const present = useIsPresent();
   const reduceMotion = useReducedMotion();
   // Fold the conversation column's flex gap along with the card.
   const closed = { height: 0, marginTop: -12, opacity: 0 };
-  return <motion.section className="ambient-artifacts" aria-label={label} inert={!present}
+  return <motion.section ref={surface} className="ambient-artifacts" aria-label={label} inert={!present}
     initial={reduceMotion ? false : closed} animate={{ height: "auto", marginTop: 0, opacity: 1 }} exit={closed}
     transition={{ duration: reduceMotion ? 0 : present ? 0.2 : 0.14, ease: [0.22, 1, 0.36, 1] }}>
     {children}
@@ -50,7 +52,7 @@ function HookPanel({ expanded, children }: { expanded: boolean; children: ReactN
 
 export function HookStatusBadge({ status }: { status: keyof typeof statusLabels }) {
   return <span className="ambient-hook-status" data-status={status} role="status">
-    {status === "finished" ? <CircleCheck size={12} /> : status === "invalid" || status === "degraded" ? <CircleAlert size={12} /> : <i />}
+    {status === "finished" ? <CircleCheck size={12} /> : status === "invalid" ? <CircleAlert size={12} /> : <i />}
     {t(statusLabels[status])}
   </span>;
 }
@@ -72,14 +74,14 @@ export function listenerWarning(item: HookListenerRuntime) {
 }
 
 export function Activity({ item, openRun }: { item: HookActivity; openRun?: (id: string) => void }) {
-  const time = item.at != null ? new Date(item.at * 1000) : null;
+  const time = new Date(item.at * 1000);
   const text = t(outcomes[item.status] ?? outcomes.unknown);
   const id = item.runId;
   return <span className="ambient-hook-receipt" data-outcome={item.status}>
-    {time && <time dateTime={time.toISOString()} aria-label={time.toLocaleString(locale)}>
+    <time dateTime={time.toISOString()} aria-label={time.toLocaleString(locale)}>
       {time.toLocaleString(locale, { year: time.getFullYear() === new Date().getFullYear() ? undefined : "numeric",
         month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
-    </time>}
+    </time>
     {id && openRun && item.status === "submitted"
       ? <button type="button" onClick={() => openRun(id)}>{text}<ArrowUpRight size={13} /></button>
       : <span>{text}{item.status === "failed" && item.error ? ` · ${item.error}` : ""}</span>}
@@ -102,13 +104,15 @@ export function HookStatusCard({ group, repository, runId, locked, stale, visibl
   // Resume requests revalidation; don't claim activation before the next read.
   const status = confirmedPause === undefined || group.status === "finished" ? group.status
     : confirmedPause ? "paused" : "pending";
-  const [panel, setPanel] = useState<"activity" | "files" | "edit" | null>(status ? null : "files");
+  const [panel, setPanel] = useState<"activity" | "files" | "edit" | null>(null);
   const [operation, setOperation] = useState<"edit" | "pause" | null>(null);
   const busy = confirmedPause === undefined ? operation : "pause";
   const [error, setError] = useState("");
   const [change, setChange] = useState("");
   const editButton = useRef<HTMLButtonElement>(null);
-  const panelArea = useRef<HTMLDivElement>(null);
+  // The surface clips its children during entry. Anchor scroll to that
+  // visible boundary, not the inner panel's already expanded layout.
+  const surface = useRef<HTMLElement>(null);
   const editor = useRef<HTMLTextAreaElement>(null);
   // Focus on an explicit open only. Remounting a saved draft after a turn
   // must not steal focus from the composer or scroll a reader to the bottom.
@@ -116,22 +120,21 @@ export function HookStatusCard({ group, repository, runId, locked, stale, visibl
     if (panel === "edit") editor.current?.focus({ preventScroll: true });
   }, [panel]);
   const definition = files.find(path => path.slice(group.directory.length + 1) === "hook.json");
-  // Older sidecars only report files, and scripts can arrive before the definition.
-  if (!visible || status === "inactive" || (!status && !definition)) return <AnimatePresence />;
+  if (!visible || status === "inactive") return <AnimatePresence />;
 
   const paused = status === "paused";
   const finished = status === "finished";
-  const warnings = !stale && (status === "active" || status === "degraded")
+  const warnings = !stale && status === "active"
     ? group.listenerRuntime?.map(listenerWarning).filter(Boolean) : undefined;
   const badge = stale && !finished ? "stale" : status;
-  const title = name || (status ? "Ambient Hook" : t("Ambient Hook 产物"));
+  const title = name || "Ambient Hook";
   const toggle = (next: NonNullable<typeof panel>) => {
     setError("");
-    if (panelArea.current) onExpandedChange(panel !== next, panelArea.current);
+    if (surface.current) onExpandedChange(panel !== next, surface.current);
     setPanel(panel === next ? null : next);
   };
   const togglePause = async () => {
-    if (!id || busy || locked || finished) return;
+    if (busy || locked || finished) return;
     setOperation("pause");
     setError("");
     try {
@@ -164,13 +167,13 @@ export function HookStatusCard({ group, repository, runId, locked, stale, visibl
   };
 
   const label = name ? `${t("Ambient Hook 产物")} · ${name}` : t("Ambient Hook 产物");
-  return <AnimatePresence><HookSurface label={label}>
+  return <AnimatePresence><HookSurface label={label} surface={surface}>
     <div className="ambient-hook-summary">
       <span className="ambient-hook-mark"><Radio size={18} /></span>
       <div className="ambient-hook-overview">
         <div className="ambient-hook-title">
           <strong dir="auto">{title}</strong>
-          {badge && <HookStatusBadge status={badge} />}
+          <HookStatusBadge status={badge} />
         </div>
         {finished ? <p>{locale === "zh-CN"
           ? "此 Hook 不再接收事件。如需重新运行，请新建 Hook。"
@@ -182,7 +185,7 @@ export function HookStatusCard({ group, repository, runId, locked, stale, visibl
         {warnings?.map(text => <p className="ambient-hook-warning" key={text} role="status">{text}</p>)}
       </div>
     </div>
-    <div ref={panelArea}>
+    <div>
       <div className="ambient-hook-actions">
         {activity.length > 0 && <button type="button" aria-expanded={panel === "activity"} disabled={!!busy} onClick={() => toggle("activity")}>
           <History size={14} />{t("最近活动")}
@@ -191,9 +194,9 @@ export function HookStatusCard({ group, repository, runId, locked, stale, visibl
           <Files size={14} />{files.length === 1 ? t("1 个文件") : t("{0} 个文件", files.length)}
         </button>
         {!finished && <div className="ambient-hook-controls">
-          {id && definition && context?.authorHook && <button type="button" ref={editButton} aria-expanded={panel === "edit"}
+          {definition && context?.authorHook && <button type="button" ref={editButton} aria-expanded={panel === "edit"}
             disabled={locked || !!busy} onClick={() => toggle("edit")}><Pencil size={14} />{t("修改规则")}</button>}
-          {id && (status === "active" || status === "degraded" || paused || busy === "pause") && <button type="button" disabled={locked || !!busy}
+          {(status === "active" || paused || busy === "pause") && <button type="button" disabled={locked || !!busy}
             onClick={togglePause} aria-busy={busy === "pause"} aria-description={paused ? t("恢复接收新事件") : t("停止接收新事件，不中断已开始的任务")}>
             {busy === "pause" ? <LoaderCircle size={14} className="spin" /> : paused ? <Play size={14} /> : <Pause size={14} />}
             {paused ? t("恢复") : t("暂停")}

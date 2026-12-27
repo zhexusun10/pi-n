@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Task, TaskArtifactUpdateEvent, TaskState, TaskStatusUpdateEvent } from '@a2a-js/sdk';
 import { AgentEvent, InMemoryTaskStore } from '@a2a-js/sdk/server';
 import { TaskNotCancelableError } from '@a2a-js/sdk/errors';
+import { turnFailureData } from '../acp/result.mjs';
 
 // One listener = one authenticated principal. Retain a bounded task window;
 // let the SDK own its cursor, filters and history semantics.
@@ -41,6 +42,18 @@ export class TaskWindow {
 }
 
 const timestamp = () => new Date().toISOString();
+
+function failureMessage(error) {
+  const data = turnFailureData(error);
+  switch (data?.code) {
+    case 'publication_failed':
+      return 'Compile write-back failed. After fixing the cause locally, send /retry-publication as a single text part with the same contextId.';
+    case 'tool_failed':
+      return 'Piⁿ tool failed without a final reply.';
+    default:
+      return 'Piⁿ execution failed. Check the local model, worker and runtime configuration.';
+  }
+}
 
 export class Executor {
   constructor(run) {
@@ -105,20 +118,20 @@ export class Executor {
     try {
       status('TASK_STATE_WORKING');
       const text = userMessage.parts.map(part => part.content.value).join('\n');
-      await this.run({ contextId, text, singlePart: userMessage.parts.length === 1, signal, emit });
+      const result = await this.run({ contextId, text, singlePart: userMessage.parts.length === 1, signal, emit });
       signal.throwIfAborted();
-      if (!bytes) throw new Error('No text result');
+      if (result?.stopReason === 'cancelled') return status('TASK_STATE_CANCELED');
+      if (result?.stopReason === 'error') return status('TASK_STATE_FAILED', failureMessage(result.error));
+      // Neither a resolved runner promise nor a streamed chunk alone
+      // proves that the turn delivered an answer.
+      if (result?.stopReason !== 'end_turn' || !bytes) throw new Error('Incomplete text result');
       flush(true);
       status('TASK_STATE_COMPLETED');
-    } catch (error) {
+    } catch {
       // Provider exceptions can contain request bodies, keys and local paths.
       if (bytes > 1024 * 1024) status('TASK_STATE_FAILED', 'Piⁿ response exceeds 1 MiB.');
       else if (signal.aborted) status('TASK_STATE_CANCELED');
-      else if (error?.data?.code === 'publication_failed') {
-        status('TASK_STATE_FAILED', 'Compile write-back failed. After fixing the cause locally, send /retry-publication as a single text part with the same contextId.');
-      } else if (error?.data?.code === 'review_incomplete') {
-        status('TASK_STATE_FAILED', 'Compile review is incomplete. Send /retry-review as a single text part with the same contextId to retry it.');
-      } else status('TASK_STATE_FAILED', 'Piⁿ execution failed. Check the local model, worker and runtime configuration.');
+      else status('TASK_STATE_FAILED', failureMessage());
     } finally {
       clearTimeout(timer);
       this.active = undefined;

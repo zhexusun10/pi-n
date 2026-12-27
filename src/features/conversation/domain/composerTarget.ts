@@ -1,7 +1,6 @@
 import type { Execution, Snapshot } from "../../../types";
 import type { ExecutionQueue, PlannerQueue, QueueOwner } from "../../../services/composerDrafts";
-import { permissionSource } from "../../../lib/runCapabilities";
-import { recoveryTarget } from "../../../services/snapshotOrdering";
+import { captureDecision } from "../../../lib/runCapabilities";
 
 /** The viewed conversation decides the action, not the state at dispatch.
  * A continuation names a failed attempt but does not own its live queue. */
@@ -9,7 +8,7 @@ export type ComposerDestination =
   | { kind: "starting"; target: { runId: string } }
   | { kind: "revision"; target: { runId: string } }
   | { kind: "planner"; target: PlannerQueue }
-  | { kind: "intervene"; target: { runId: string; node: string } }
+  | { kind: "intervene"; target: { runId: string; node: string }; previousId?: string }
   | { kind: "steer"; target: ExecutionQueue; role: "task" | "merger" }
   | { kind: "continue"; target: ExecutionQueue };
 
@@ -34,7 +33,8 @@ export function executionDestination(state: Snapshot, stopped: ReadonlySet<strin
   if (!node && role === "task") return { kind: "starting", target: { runId } };
   if (!node || !runId || runId.startsWith("pending-") || (attempt && attempt.node !== node)) return null;
   if (role === "task" && attempt?.status !== "running") {
-    return state.nodes[node]?.status === "running" ? null : { kind: "intervene", target: { runId, node } };
+    return state.nodes[node]?.status === "running" ? null :
+      { kind: "intervene", target: { runId, node }, previousId: attempt?.id };
   }
   if (!attempt?.id || state.supersededExecutionIds?.includes(attempt.id)) return null;
   const target = { runId, node, executionId: attempt.id };
@@ -45,7 +45,9 @@ export function executionDestination(state: Snapshot, stopped: ReadonlySet<strin
 
 /** Keep the authorization separate from the queue fields sent on the wire.
  * Capture it from the unfiltered snapshot, before a later Pause can arrive. */
-export function conversationCursor(state: Pick<Snapshot, "runId" | "events" | "capabilities">, destination: ComposerDestination | null) {
-  return { ...recoveryTarget(state), destination, source: permissionSource(state) };
+export function conversationCursor(state: Snapshot, destination: ComposerDestination | null, generation = 0) {
+  const source = captureDecision(state, generation);
+  return { runId: state.runId, generation, destination, source, recoverySequence: source?.version,
+    resume: !!source && state.paused && state.capabilities?.resume.allowed === true };
 }
 export type ConversationCursor = ReturnType<typeof conversationCursor>;

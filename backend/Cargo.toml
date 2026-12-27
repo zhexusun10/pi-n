@@ -48,6 +48,7 @@ rusqlite = { version = "0.41", default-features = false, features = ["bundled", 
 git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 # Incremental Git blob verification retains libgit2's collision detection.
 sha1-checked = { version = "0.10.0", default-features = false, features = ["std"] }
+sha2 = "0.10.9"
 libc = "0.2"
 tiny_http = "0.12"
 notify = "9"

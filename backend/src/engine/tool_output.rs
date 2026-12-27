@@ -33,24 +33,12 @@ impl ReadImageStore {
 /// Never derive an outcome from the notification or pass extension metadata
 /// and file evidence from a hidden message into a display event.
 pub(crate) fn project_background_end(frame: &Value) -> Option<Value> {
-    if frame["type"] != "pi_n_bash_result" {
-        return None;
-    }
-    let id = frame["toolCallId"].as_str().filter(|id| !id.is_empty())?;
-    let job = frame["jobId"].as_str().filter(|id| !id.is_empty())?;
-    let tool = frame["toolName"].as_str()?;
-    let result = &frame["result"];
-    let details = &result["details"];
-    let status = details["backgroundStatus"].as_str()?;
-    // The engine owns the verdict. Reject inconsistent envelopes rather than
-    // reconstructing it from an exit code or the text of a notification.
-    let is_error = frame["isError"].as_bool()?;
-    if !matches!((status, is_error), ("completed", false) | ("failed" | "stopped", true)) {
-        return None;
-    }
+    let crate::execution_contract::JobTerminal {
+        call: id, job, tool, status, error: is_error, text, truncated, details,
+    } = crate::execution_contract::job_terminal(frame)?;
     let mut projected = json!({
         "backgroundStatus": status,
-        "truncation": {"truncated": details["truncation"]["truncated"].as_bool()?}
+        "truncation": {"truncated": truncated}
     });
     match tool {
         "codemode" => {
@@ -63,18 +51,7 @@ pub(crate) fn project_background_end(frame: &Value) -> Option<Value> {
             }
         }
         "bash" => {
-            let bash = details["bashStatus"].as_str()?;
-            if !matches!(
-                (status, bash),
-                // Delivery may stop after the command exits, during review.
-                ("stopped", "cancelled" | "completed" | "failed" | "timed_out")
-                    | ("completed", "completed")
-                    // A successful process may have a rejected result.
-                    | ("failed", "completed" | "failed" | "timed_out")
-            ) {
-                return None;
-            }
-            projected["bashStatus"] = bash.into();
+            projected["bashStatus"] = details["bashStatus"].clone();
             projected["exitCode"] = details["exitCode"].as_i64().into();
         }
         _ => return None,
@@ -82,7 +59,7 @@ pub(crate) fn project_background_end(frame: &Value) -> Option<Value> {
     Some(json!({
         "type":"tool_execution_end", "toolName":tool, "toolCallId":id, "jobId":job,
         "durationMs":frame["durationMs"].as_u64(), "isError":is_error,
-        "result":{"content":[{"type":"text","text":result["content"][0]["text"].as_str()?}],
+        "result":{"content":[{"type":"text","text":text}],
             "details":projected}
     }))
 }

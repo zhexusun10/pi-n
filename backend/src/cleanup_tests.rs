@@ -181,7 +181,6 @@ fn workspace_cleanup_refuses_active_mergers_and_result_processes() {
                 code_ref: String::new(),
                 environment_ref: String::new(),
                 launch_ref: String::new(),
-                resource_refs: vec![],
                 layout: None,
                 generation: Uuid::new_v4().to_string(),
                 selected_from: vec![],
@@ -1167,7 +1166,7 @@ fn intermediate_publication_retires_idle_slots_for_4_to_1_and_keeps_hot_slots_fo
             .collect(),
     };
     let mut config = runtime.state.config.clone().unwrap();
-    config.isolate_parallel_nodes = true;
+    config.isolated_workspaces_enabled = true;
     config.max_parallel = 4;
     runtime.create(fan_in_graph, config).unwrap();
     runtime.set_route("graph").unwrap();
@@ -1215,7 +1214,7 @@ fn intermediate_publication_retires_idle_slots_for_4_to_1_and_keeps_hot_slots_fo
         .emit_outputs(vec![
             EventKind::BatchHandoffRequested {
                 recovery_execution_ids: vec![],
-                consumers: None,
+                consumers: vec![],
             },
             EventKind::PublicationStarted {
                 repository: source.to_string_lossy().into_owned(),
@@ -1263,7 +1262,7 @@ fn intermediate_publication_retires_idle_slots_for_4_to_1_and_keeps_hot_slots_fo
         });
     }
     let mut config2 = runtime2.state.config.clone().unwrap();
-    config2.isolate_parallel_nodes = true;
+    config2.isolated_workspaces_enabled = true;
     config2.max_parallel = 4;
     runtime2
         .create_with_goal(
@@ -1314,7 +1313,7 @@ fn intermediate_publication_retires_idle_slots_for_4_to_1_and_keeps_hot_slots_fo
         .emit_outputs(vec![
             EventKind::BatchHandoffRequested {
                 recovery_execution_ids: vec![],
-                consumers: None,
+                consumers: vec![],
             },
             EventKind::PublicationStarted {
                 repository: source2.to_string_lossy().into_owned(),
@@ -1648,7 +1647,7 @@ fn intermediate_publication_retires_installed_publication_dirs_and_keeps_incompl
         }],
     };
     let mut config = runtime.state.config.clone().unwrap();
-    config.isolate_parallel_nodes = true;
+    config.isolated_workspaces_enabled = true;
     runtime.create(fan_in, config).unwrap();
     runtime.set_route("graph").unwrap();
     runtime.approve().unwrap();
@@ -1724,7 +1723,7 @@ fn intermediate_publication_retires_installed_publication_dirs_and_keeps_incompl
         .emit_outputs(vec![
             EventKind::BatchHandoffRequested {
                 recovery_execution_ids: vec![],
-                consumers: None,
+                consumers: vec![],
             },
             EventKind::PublicationStarted {
                 repository: source.to_string_lossy().into_owned(),
@@ -1779,7 +1778,7 @@ fn manual_graph_revision_shrinks_excess_idle_slots() {
             .collect(),
     };
     let mut config = runtime.state.config.clone().unwrap();
-    config.isolate_parallel_nodes = true;
+    config.isolated_workspaces_enabled = true;
     config.max_parallel = 4;
     runtime.create(initial, config).unwrap();
     runtime.set_route("graph").unwrap();
@@ -1822,7 +1821,7 @@ fn manual_graph_revision_shrinks_excess_idle_slots() {
         .emit_outputs(vec![
             EventKind::BatchHandoffRequested {
                 recovery_execution_ids: vec![],
-                consumers: None,
+                consumers: vec![],
             },
             EventKind::PublicationStarted {
                 repository: source.to_string_lossy().into_owned(),
@@ -1944,19 +1943,18 @@ fn completed_run_prunes_stale_environment_snapshots_while_keeping_published_resu
             arch: std::env::consts::ARCH.into(),
             baseline: "base".into(),
             policy: "policy".into(),
-            contract: "native-workspace-v4".into(),
+            contract: "native-workspace-v1".into(),
         },
         code_ref: "head-kept".into(),
         environment_ref: kept_env_ref.clone(),
         launch_ref: launch_ref.clone(),
-        resource_refs: vec![],
         layout: Some(work_a.to_string_lossy().into_owned()),
         generation: Uuid::new_v4().to_string(),
         selected_from: vec![],
         inheritance: None,
     };
     let descriptor = crate::environment::ResultDescriptor {
-        schema: 2,
+        schema: 1,
         run_id: runtime.state.run_id.clone(),
         result: composite.clone(),
         config: policy.clone(),

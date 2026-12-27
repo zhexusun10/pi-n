@@ -28,9 +28,7 @@ fn execute_script_in_mode(script: &str, mode: Option<&str>) -> (Result<String, S
         max_feedback: 3,
         auto_approve: false,
         post_task_review: false,
-        planner_write_tools: true,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
+        isolated_workspaces_enabled: false,
         thinking_level: "medium".into(),
         role_models: Default::default(),
     };
@@ -132,11 +130,9 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
         auto_approve: false,
         thinking_level: "medium".into(),
         role_models: Default::default(),
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         post_task_review: false,
         feedback_enabled: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
     };
     for role in [PiRole::Merger, PiRole::NodeAgent, PiRole::Planner] {
         let mut output = String::new();
@@ -174,6 +170,7 @@ fn planner_and_node_allow_resources_while_merger_disables_skills() {
     let script = r#"cat >/dev/null
 echo "ARGS: $@"
 echo "FEEDBACK_ENABLED: ${PI_N_FEEDBACK_ENABLED:-unset}"
+echo "PRIVATE: ${PI_N_ISOLATED_WORKSPACES_ENABLED:-unset}"
 printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"OK"}]}}'
 "#;
     fs::write(&script_path, script).unwrap();
@@ -184,11 +181,9 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
         engine: "pi".into(),
         pi_command: "/bin/sh".into(),
         pi_args: vec![script_path.to_string_lossy().into()],
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         model: "test-model".into(),
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         max_parallel: 2,
         max_feedback: 3,
         auto_approve: false,
@@ -243,35 +238,34 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
     assert!(!planner_out.contains("--exclude-tools"));
     assert!(!planner_out.contains("--tools"));
     assert!(planner_out.contains("FEEDBACK_ENABLED: false"));
-    // Config excludes only file mutations, not optional search or extension tools.
-    let read_only_config = Config {
+    assert!(planner_out.contains("PRIVATE: false"));
+    let enabled_config = Config {
         feedback_enabled: true,
-        planner_write_tools: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
+        isolated_workspaces_enabled: true,
         ..config.clone()
     };
-    let mut read_only_planner_out = String::new();
+    let mut enabled_planner_out = String::new();
     let _ = run_pi(
         PiRequest {
             role: PiRole::Planner,
-            config: &read_only_config,
+            config: &enabled_config,
             cwd: temp.path(),
             task: "task".into(),
-            session_dir: &temp.path().join("session-planner-read-only"),
+            session_dir: &temp.path().join("session-planner-enabled"),
             extension: None,
             tools: None,
-            session_id: Some("planner-session-read-only"),
+            session_id: Some("planner-session-enabled"),
             extra_args: Vec::new(),
             environment: Vec::new(),
             system_prompt: None,
             images: None,
         },
-        |text| read_only_planner_out.push_str(&text),
+        |text| enabled_planner_out.push_str(&text),
     );
-    assert!(read_only_planner_out.contains("FEEDBACK_ENABLED: true"));
-    assert!(read_only_planner_out.contains("--exclude-tools write,edit "));
-    assert!(!read_only_planner_out.contains("--tools"));
+    assert!(enabled_planner_out.contains("FEEDBACK_ENABLED: true"));
+    assert!(enabled_planner_out.contains("PRIVATE: true"));
+    assert!(!enabled_planner_out.contains("--exclude-tools"));
+    assert!(!enabled_planner_out.contains("--tools"));
     let mut merger_out = String::new();
     let _ = run_pi(
         PiRequest {
@@ -312,11 +306,9 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
         engine: "pi".into(),
         pi_command: "/bin/sh".into(),
         pi_args: vec![script.to_string_lossy().into()],
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         model: "test-model".into(),
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         max_parallel: 2,
         max_feedback: 3,
         auto_approve: false,
@@ -392,14 +384,12 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
         pi_command: "/bin/sh".into(),
         pi_args: vec![script.to_string_lossy().into()],
         model: "test-model".into(),
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         thinking_level: "medium".into(),
         max_parallel: 2,
         max_feedback: 3,
         auto_approve: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         role_models: Default::default(),
     };
     let mut output = String::new();
@@ -462,8 +452,6 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
         engine: "pi".into(),
         pi_command: "/bin/sh".into(),
         pi_args: vec![script_path.to_string_lossy().into()],
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         model: "internal-pi-n-model".into(),
         role_models: Default::default(),
         thinking_level: "medium".into(),
@@ -471,7 +459,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
         max_feedback: 3,
         auto_approve: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
     };
 
     use pi_n::engine::PiModelConfig;

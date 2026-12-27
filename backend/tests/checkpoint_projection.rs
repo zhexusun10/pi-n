@@ -138,26 +138,13 @@ fn compact_checkpoints_preserve_business_history_without_materializing_streams()
         expected
     );
 
-    // A checkpoint without the current envelope/checksum is discarded and replayed.
-    let old = serde_json::to_value(&runtime.state).unwrap();
-    db.execute(
-        "UPDATE checkpoints SET sequence=?1,payload=?2",
-        rusqlite::params![
-            runtime.state.events.last().unwrap().sequence,
-            old.to_string()
-        ],
-    )
-    .unwrap();
-    assert_eq!(
-        snapshot_metadata(&runtime.store.load("run").unwrap()).unwrap(),
-        expected
-    );
-    db.execute("UPDATE checkpoints SET payload='invalid'", [])
-        .unwrap();
-    assert_eq!(
-        snapshot_metadata(&runtime.store.load("run").unwrap()).unwrap(),
-        expected
-    );
+    // Unsupported envelopes cannot be silently replayed or replaced.
+    for invalid in [serde_json::to_string(&runtime.state).unwrap(), "invalid".into()] {
+        db.execute("UPDATE checkpoints SET payload=?1", [&invalid]).unwrap();
+        assert!(runtime.store.load("run").unwrap_err().contains("checkpoint"));
+        let saved: String = db.query_row("SELECT payload FROM checkpoints", [], |row| row.get(0)).unwrap();
+        assert_eq!(saved, invalid);
+    }
     db.execute("DELETE FROM checkpoints", []).unwrap();
     assert_eq!(
         snapshot_metadata(&runtime.store.load("run").unwrap()).unwrap(),
@@ -218,7 +205,7 @@ fn assert_current_delivered_heads_replayed() {
             head: "b".repeat(40),
         })
         .unwrap();
-    // Corrupt the disposable checkpoint; its checksum must force event replay.
+    // Corruption must be reported without changing the event journal.
     runtime.store.select_run(Some("run")).unwrap();
     runtime
         .emit(EventKind::Failed {
@@ -255,6 +242,14 @@ fn assert_current_delivered_heads_replayed() {
         .unwrap();
     drop(connection);
 
+    let error = pi_n::runtime::Runtime::open(temp.path()).err().expect("invalid checkpoint");
+    assert!(error.contains("checkpoint"), "{error}");
+    let db = Connection::open(temp.path().join("events.sqlite")).unwrap();
+    let retained: String = db.query_row("SELECT payload FROM checkpoints", [], |r| r.get(0)).unwrap();
+    assert_eq!(retained, value.to_string());
+    // Explicitly remove the damaged fixture; only now can full replay run.
+    db.execute("DELETE FROM checkpoints", []).unwrap();
+    drop(db);
     let replayed = pi_n::runtime::Runtime::open(temp.path()).unwrap();
     assert_eq!(replayed.state.published_heads, vec![delivered]);
     let connection = Connection::open(temp.path().join("events.sqlite")).unwrap();

@@ -3,15 +3,6 @@
 use super::*;
 
 impl Runtime {
-    pub(crate) fn review_requirements(&self) -> Result<Acceptance, String> {
-        let execution = self
-            .state
-            .planner_projection()
-            .delivery_id()
-            .ok_or("No graph delivery to review")?;
-        Ok(Acceptance::for_delivery(&self.state, execution))
-    }
-
     pub(crate) fn pending_review(&self) -> Option<(ReviewTarget, Config)> {
         Some((self.state.review_target()?, self.state.effective_config()?))
     }
@@ -50,11 +41,11 @@ impl Runtime {
             planning_id: Uuid::new_v4().to_string(),
             run_id: Some(self.state.run_id.clone()),
             status: Some("running".into()),
-            acceptance: Some(self.review_requirements()?),
+            review: Some(ReviewDelivery { execution_id: target.execution.clone() }),
             ..Default::default()
         };
         assert!(self.start_review(planning.clone(), Some(&target))?);
-        // There was no evaluator. The delivery was claimed but has no proof.
+        // The delivery was claimed, but no Planner was run.
         planning.fail("Runtime fixture has no Planner");
         self.emit(EventKind::PlannerReviewFinished {
             planning,

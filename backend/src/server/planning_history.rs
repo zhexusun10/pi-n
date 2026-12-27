@@ -20,12 +20,13 @@ fn validate_planning_summary(summary: &PlanningSummary) -> Result<(), String> {
     Ok(())
 }
 
-fn read_planning_summary(bytes: &[u8]) -> Result<PlanningSummary, String> {
-    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    if value["formatVersion"] != 1 {
+pub(super) fn read_planning_summary(bytes: &[u8]) -> Result<PlanningSummary, String> {
+    let mut value: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if value.as_object_mut().and_then(|obj| obj.remove("formatVersion")) != Some(serde_json::json!(1)) {
         return Err("Unsupported Planner summary format".into());
     }
-    let summary: PlanningSummary = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    let summary: PlanningSummary = serde_json::from_value(value)
+        .map_err(|e| format!("Unsupported Planner summary format: {e}"))?;
     validate_planning_summary(&summary)?;
     Ok(summary)
 }
@@ -54,16 +55,23 @@ pub(super) fn project_committed_planning_summary(directory: &std::path::Path, su
 
 pub(super) fn recover_plannings(service: &Arc<Service>) -> Result<(), String> {
     let mut primary = service.runtime.lock().map_err(|e| e.to_string())?;
-    let Ok(entries) = fs::read_dir(primary.root.join("planning")) else {
+    let planning = primary.root.join("planning");
+    let Ok(entries) = fs::read_dir(&planning) else {
         return Ok(());
     };
     for entry in entries.flatten() {
         let directory = entry.path();
-        let Some(mut summary) = fs::read(directory.join("summary.json"))
-            .ok()
-            .and_then(|bytes| read_planning_summary(&bytes).ok())
-        else {
-            continue;
+        let Ok(Some(path)) = crate::path_safety::real_child_path(&planning, &directory.join("summary.json"), true)
+        else { continue };
+        let mut summary = match fs::read(&path).map_err(|e| e.to_string())
+            .and_then(|bytes| read_planning_summary(&bytes)) {
+            Ok(summary) => summary,
+            Err(error) => {
+                if path.exists() {
+                    eprintln!("Cannot recover {}: {error}", path.display());
+                }
+                continue;
+            }
         };
         // Only interrupted turns and uncommitted failures need recovery. Settled
         // successes need neither ownership lookups nor their original request.
@@ -75,39 +83,40 @@ pub(super) fn recover_plannings(service: &Arc<Service>) -> Result<(), String> {
         // Deferred online deletion can leave planning files on disk across a
         // crash/restart; skip tombstoned Runs before reading logs or rewriting
         // summary.json.
-        if let Some(run_id) = summary.run_id.as_deref() {
-            if !is_valid_planning_id(run_id) || primary.store.run_was_deleted(run_id)? {
-                continue;
-            }
-            // Failure writes the sidecar before the event. Only an exact durable
-            // match lets us skip the request file and Run recovery on restart.
-            if summary.status.as_deref() == Some("failed")
-                && primary.store.terminal_planning_summary(run_id, &summary.planning_id)
-                    .is_ok_and(|committed| committed.as_ref() == Some(&summary))
-            {
-                continue;
-            }
+        let run_id = summary.run_id.clone().ok_or("Missing Planner Run identity")?;
+        if primary.store.run_was_deleted(&run_id)? || !primary.store.contains_run(&run_id)? {
+            continue;
+        }
+        // Failure writes the sidecar before the event. Only an exact durable
+        // match lets us skip the request file and Run recovery on restart.
+        if summary.status.as_deref() == Some("failed")
+            && primary.store.terminal_planning_summary(&run_id, &summary.planning_id)
+                .is_ok_and(|committed| committed.as_ref() == Some(&summary))
+        {
+            continue;
         }
         let recorded = primary.store.run_for_planning_id(&summary.planning_id)?;
-        let request = fs::read(directory.join("request.json"))
-            .ok()
+        let request = crate::path_safety::real_child_path(&planning, &directory.join("request.json"), true)
+            .ok().flatten().and_then(|path| fs::read(path).ok())
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
         let Some(request) = request.filter(|request| {
-            request["formatVersion"] == 1 && request["runId"].as_str() == summary.run_id.as_deref()
+            request["formatVersion"] == 1 && request["runId"] == run_id
+                && request["requiresPlanningStarted"].is_boolean()
+                && request["backgroundReview"].is_boolean()
+                && request["continuationInitial"].is_boolean()
+                && (request["revisionRunId"] == run_id || request.get("revisionRunId").is_some_and(|v| v.is_null()))
         }) else {
+            eprintln!("Unsupported or unattributed Planner request in {}", directory.display());
             continue;
         };
-        // New-format attempt files are provisional until SQLite admits the
-        // turn. A rejected or interrupted publish must not create a Run on
-        // restart. Legacy requests still use their original recovery path.
+        // New turns and review attempts are provisional until admitted.
         if recorded.is_none() && request["requiresPlanningStarted"] == true {
             // A revision's claim is a progress event, not a terminal graph
             // projection. Never promote its provisional files on their own.
-            let Some((sequence, run)) = request["editSequence"].as_i64().zip(summary.run_id.as_deref()) else {
+            let Some(sequence) = request["editSequence"].as_i64() else {
                 continue;
             };
-            if !primary.store.contains_run(run)? || !primary.store.load(run)?
-                .planner_edit_claimed(sequence, &summary.planning_id)
+            if !primary.store.load(&run_id)?.planner_edit_claimed(sequence, &summary.planning_id)
             {
                 continue;
             }
@@ -150,45 +159,13 @@ pub(super) fn recover_plannings(service: &Arc<Service>) -> Result<(), String> {
             write_planning_summary(&directory, &summary)?;
         }
         let unrecorded = recorded.is_none();
-        let run_id = summary
-            .run_id
-            .clone()
-            .ok_or("Missing Planner Run identity")?;
         // A failed revision must not replace its existing compiled graph, but
         // its durable Planner output stays part of the conversation: record the
         // aborted turn once so a reload can replay it. Successful attempts are
         // already identified by their GraphRevised/review events (`recorded`).
         if !request["revisionRunId"].is_null() && request["continuationInitial"] != true {
-            if unrecorded
-                && is_valid_planning_id(&run_id)
-                && !primary.store.run_was_deleted(&run_id)?
-                && primary.store.contains_run(&run_id)?
-            {
+            if unrecorded {
                 let mut recovered = primary.open_run(&run_id)?;
-                // A crash can leave Planner writes in a borrowed node slot.
-                // Keep those bytes/history, snapshot them before any later jobs,
-                // and pause rather than silently scheduling stale inputs on error.
-                if interrupted {
-                    if let Some(id) = &summary.workspace_execution_id {
-                        if let Err(error) = capture_planner_turn_workspaces(
-                            &mut recovered,
-                            &summary.planning_id,
-                            Some(id),
-                        ) {
-                            recovered.pause(true)?;
-                            summary.error = Some(format!(
-                                "{}; workspace recovery failed: {error}",
-                                summary.error.as_deref().unwrap_or("Planner interrupted")
-                            ));
-                            write_planning_summary(&directory, &summary)?;
-                        }
-                    }
-                }
-                // A review that reached this point never recorded its start
-                // (an interrupted one is recovered through its live candidate by
-                // `open_run`), so record the terminal history turn the same way
-                // as any other aborted revision: the conversation replay keeps
-                // the durable output without touching the graph or phase.
                 recovered.emit(EventKind::PlannerTurnAborted { planning: summary })?;
                 if primary.state.run_id == run_id {
                     primary.replace_state(recovered.into_snapshot())?;
@@ -197,29 +174,7 @@ pub(super) fn recover_plannings(service: &Arc<Service>) -> Result<(), String> {
             }
             continue;
         }
-        if !is_valid_planning_id(&run_id) || primary.store.run_was_deleted(&run_id)? {
-            continue;
-        }
-        let exists = primary.store.contains_run(&run_id)?;
-        let mut recovered = primary.open_run(if exists { &run_id } else { "" })?;
-        if !exists {
-            let (Ok(goal), Ok(config)) = (
-                argument::<String>(&request, "goal"),
-                argument::<Config>(&request, "config"),
-            ) else {
-                continue;
-            };
-            recovered.unbound_state_mut()?.run_id = run_id.clone();
-            recovered.emit(EventKind::PlanningStarted {
-                goal,
-                config,
-                planning: summary.clone(),
-                plan_type: fs::read(directory.join("route.json"))
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Route>(&bytes).ok())
-                    .map(|route| route.plan_type),
-            })?;
-        }
+        let mut recovered = primary.open_run(&run_id)?;
         if recovered.state.planning_id.as_ref() == Some(&summary.planning_id)
             && matches!(
                 recovered.state.phase,
@@ -363,8 +318,6 @@ pub(super) fn get_planning_output_with_options(
         Some(crate::compact_transcript::TranscriptProjection::CardShell) if running => None,
         other => other,
     };
-    let summary_only =
-        projection == Some(crate::compact_transcript::TranscriptProjection::Summary);
     let file_path =
         crate::path_safety::real_child_path(&root, &directory.join(format!("{role}.jsonl")), true)?;
     if file_path.is_none() && running && offset == 0 {
@@ -378,7 +331,6 @@ pub(super) fn get_planning_output_with_options(
                 total_bytes: 0,
                 complete: true,
                 running: true,
-                summary_only: summary_only.then_some(true),
                 projection: projection.map(|p| p.as_str().to_string()),
             })
             .map_err(ApiError::internal)?,
@@ -432,7 +384,6 @@ pub(super) fn get_planning_output_with_options(
                 total_bytes,
                 complete: true,
                 running,
-                summary_only: None,
                 projection: Some("hydrated".into()),
             })
             .map_err(ApiError::internal);
@@ -458,7 +409,6 @@ pub(super) fn get_planning_output_with_options(
             return serde_json::to_value(crate::api_contract::PlanningOutputPage {
                 planning_id, role, content: String::new(), start_offset: 0, next_offset: 0,
                 total_bytes, complete: total_bytes == 0, running,
-                summary_only: summary_only.then_some(true),
                 projection: projection.map(|p| p.as_str().to_string()),
             }).map_err(ApiError::internal);
         }
@@ -509,7 +459,6 @@ pub(super) fn get_planning_output_with_options(
                 total_bytes,
                 complete: next_offset >= total_bytes,
                 running,
-                summary_only: summary_only.then_some(true),
                 projection: Some(proj.as_str().to_string()),
             })
             .map_err(ApiError::internal);
@@ -562,7 +511,6 @@ pub(super) fn get_planning_output_with_options(
         return serde_json::to_value(crate::api_contract::PlanningOutputPage {
             planning_id, role, content: content.into(), start_offset: start, next_offset,
             total_bytes, complete: next_offset >= total_bytes, running,
-            summary_only: None,
             projection: None,
         }).map_err(ApiError::internal);
     }
@@ -654,7 +602,6 @@ pub(super) fn get_planning_output_with_options(
             total_bytes: current_total,
             complete: next_offset >= current_total,
             running,
-            summary_only: summary_only.then_some(true),
             projection: Some(proj.as_str().to_string()),
         })
         .map_err(ApiError::internal);
@@ -671,7 +618,6 @@ pub(super) fn get_planning_output_with_options(
     serde_json::to_value(crate::api_contract::PlanningOutputPage {
         planning_id, role, content: content.into(), start_offset: offset, next_offset,
         total_bytes, complete: next_offset >= total_bytes, running,
-        summary_only: None,
         projection: None,
     }).map_err(ApiError::internal)
 }

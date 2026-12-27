@@ -52,7 +52,6 @@ fn fixture() -> (tempfile::TempDir, Environments, PathBuf, CompositeResult) {
             &baseline,
             &Uuid::new_v4().to_string(),
             &code,
-            vec![],
             false,
             false,
         )
@@ -68,7 +67,7 @@ fn record(store: &Environments, path: &Path, input: &CompositeResult) -> Composi
     write(&state, ".agent-home/config", "business config");
     write(&state, ".agent-home/cache/value", "rebuildable cache");
     write(path, ".agent-home/authored", "ordinary W file");
-    store.seal(path, input, &input.code_ref, vec![]).unwrap()
+    store.seal(path, input, &input.code_ref).unwrap()
 }
 
 #[test]
@@ -99,13 +98,12 @@ fn rooted_sealing_unchanged_preparation_and_completion_do_not_grow_dependency_st
                 &result,
                 &generation,
                 &result.code_ref,
-                vec![],
                 false,
                 false,
             )
             .unwrap();
         let sealed = store
-            .seal(&path, &prepared, &prepared.code_ref, vec![])
+            .seal(&path, &prepared, &prepared.code_ref)
             .unwrap();
         assert_eq!(prepared.environment_ref, result.environment_ref);
         assert_eq!(sealed.environment_ref, result.environment_ref);
@@ -158,7 +156,6 @@ fn rooted_history_restores_w_s_inactive_scopes_and_recorded_absence_not_live_nam
             &result,
             &Uuid::new_v4().to_string(),
             &result.code_ref,
-            vec![],
             false,
             true,
         )
@@ -203,7 +200,7 @@ fn rooted_history_restores_w_s_inactive_scopes_and_recorded_absence_not_live_nam
         .environment
         .is_none());
     store
-        .verify_view(&path, &restored.launch_ref, &restored.environment_ref)
+        .verify_view(&path, &restored)
         .unwrap();
 }
 
@@ -237,7 +234,6 @@ fn rooted_history_missing_w_blob_refuses_before_code_or_s_is_reset_and_does_not_
             &result,
             &Uuid::new_v4().to_string(),
             &result.code_ref,
-            vec![],
             false,
             true
         )
@@ -290,7 +286,6 @@ fn rooted_history_skipped_destination_link_preserves_code_state_and_immutable_ev
             &result,
             &Uuid::new_v4().to_string(),
             &result.code_ref,
-            vec![],
             false,
             true
         )
@@ -364,7 +359,6 @@ fn rooted_retry_keeps_partial_roots_without_changing_unbound_layout_rules() {
             &result,
             &Uuid::new_v4().to_string(),
             &result.code_ref,
-            vec![],
             true,
             false,
         )
@@ -379,7 +373,7 @@ fn rooted_retry_keeps_partial_roots_without_changing_unbound_layout_rules() {
         "partial S"
     );
     store
-        .verify_view(&path, &retry.launch_ref, &retry.environment_ref)
+        .verify_view(&path, &retry)
         .unwrap();
     assert!(!store.requires_fixed_layout(&retry.launch_ref).unwrap());
     store.validate_result(&result).unwrap();

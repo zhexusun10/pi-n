@@ -57,8 +57,6 @@ pub struct VerifyTarget {
     pub root: PathBuf,
     /// The execution's baseline commit; empty for Serial/source-direct work.
     pub before: String,
-    /// Physical checkout OID recorded when a source-direct execution started.
-    pub working_tree_base: Option<String>,
     direct_baseline: Option<super::DirectBaseline>,
     pub after: Option<String>,
 }
@@ -87,7 +85,6 @@ pub(super) fn target_for(run: &str, exec: &Execution, repository: &Path) -> Veri
             repository.to_path_buf()
         },
         before: exec.before.clone(),
-        working_tree_base: direct_baseline.as_ref().map(|base| base.head().to_owned()),
         direct_baseline,
         after: exec.after.clone().filter(|sha| !sha.is_empty()),
     }
@@ -98,7 +95,6 @@ fn fallback_target(repository: &Path) -> VerifyTarget {
         execution_id: String::new(),
         root: repository.to_path_buf(),
         before: String::new(),
-        working_tree_base: None,
         direct_baseline: None,
         after: None,
     }
@@ -176,7 +172,7 @@ fn baseline_for(target: &VerifyTarget, paths: &[String], mode: Mode) -> Baseline
         target.before.clone(),
         target.after.clone(),
         paths.to_vec(),
-        target.working_tree_base.clone(),
+        target.direct_baseline.as_ref().map(|baseline| baseline.head.clone()),
     );
     if mode == Mode::Live {
         if let Some(baseline) = live_cached(&key) {
@@ -456,7 +452,9 @@ fn submission_fold(targets: &[VerifyTarget], fallback: &VerifyTarget) -> bool {
     targets
         .iter()
         .chain(std::iter::once(fallback))
-        .any(|target| crate::path_identity::case_insensitive_volume(&target.root))
+        .any(|target| target.direct_baseline.as_ref().map_or_else(
+            || crate::path_identity::case_insensitive_volume(&target.root), |base| base.fold,
+        ))
 }
 
 /// The log rows of a settled execution with its frozen verification applied.
@@ -572,7 +570,7 @@ mod tests {
                 }
             }
         };
-        crate::file_changes::warm_scoped_changes(state, store, Some(root), None, &fence);
+        crate::file_changes::warm_scoped_changes(state, store, Some(root), None, &fence).unwrap();
     }
 
     fn lead(path: &str, status: &str, source: &str) -> FileChangeItem {
@@ -605,14 +603,33 @@ mod tests {
     }
 
     fn fallback(root: &Path) -> VerifyTarget {
+        // These tests start from a clean checkout. Supply that exact starting
+        // point rather than asking verification to look up a later HEAD.
+        let mut direct_baseline = super::super::file_diff::working_tree_baseline(root);
+        if let Some(base) = &mut direct_baseline {
+            base.dirty = Some(HashSet::new());
+        }
         VerifyTarget {
             execution_id: "exec".into(),
             root: root.to_path_buf(),
             before: String::new(),
-            working_tree_base: None,
-            direct_baseline: None,
+            direct_baseline,
             after: None,
         }
+    }
+
+    #[test]
+    fn an_uncaptured_direct_baseline_never_claims_a_later_checkout_edit() {
+        let temp = repo();
+        let root = temp.path();
+        let run = uuid::Uuid::new_v4().to_string();
+        let target = target_for(&run, &settled_execution("exec", root), root);
+        fs::write(root.join("src/tracked.css"), "manual edit").unwrap();
+        let summary = FileChangeSummary::from_files(
+            vec![lead("src/tracked.css", "modified", "bash-candidate")], false, None,
+        );
+        let checked = verify_bash_changes(summary, &[target], &fallback_target(root));
+        assert!(checked.files.is_empty());
     }
 
     #[test]
@@ -959,12 +976,13 @@ mod tests {
         let temp = repo();
         let root = temp.path();
         let work = root.to_str().unwrap();
+        let run = uuid::Uuid::new_v4().to_string();
+        super::super::record_execution_start(&run, &settled_execution("exec", root), work);
         // The append has already happened when the writer consumes the start.
         fs::write(root.join("src/tracked.css"), "a\nb\nc\nd\n").unwrap();
         fs::remove_file(root.join("src/removed.ts")).unwrap();
         let log = bash_lines("a", "echo d >> src/tracked.css && rm -f src/removed.ts scratch.tmp && touch src/untouched.ts", 0);
         let (start, end) = log.split_once('\n').unwrap();
-        let run = uuid::Uuid::new_v4().to_string();
         for chunk in [start, end] {
             super::super::update_from_log_chunk(&run, "exec", "task", work, work, chunk, true);
         }
@@ -1074,7 +1092,7 @@ mod tests {
         // A sibling may checkpoint the Run before this execution emits its first tool.
         super::super::persist_run(data.path(), &run).unwrap();
         super::super::invalidate_run(&run);
-        super::super::hydrate_run(data.path(), &run);
+        super::super::hydrate_run(data.path(), &run).unwrap();
         fs::write(root.join("src/tracked.css"), "a\nB\nc\n").unwrap();
         fs::remove_file(root.join("src/removed.ts")).unwrap();
         git(root, &["commit", "-qam", "agent changes"]);
@@ -1086,7 +1104,7 @@ mod tests {
         git(root, &["checkout", "HEAD^", "--", "src"]);
         super::super::persist_run(data.path(), &run).unwrap();
         super::super::invalidate_run(&run);
-        super::super::hydrate_run(data.path(), &run);
+        super::super::hydrate_run(data.path(), &run).unwrap();
         assert_eq!(rows(&super::super::get_cached_execution_changes(&run, &exec).unwrap()), [
             ("src/removed.ts".into(), "deleted".into(), 0, 2),
             ("src/tracked.css".into(), "modified".into(), 1, 1),
@@ -1291,7 +1309,6 @@ mod tests {
             execution_id: "exec".into(),
             root: root.to_path_buf(),
             before: "0123456789abcdef0123456789abcdef01234567".into(),
-            working_tree_base: None,
             direct_baseline: None,
             after: None,
         };
@@ -1343,7 +1360,6 @@ mod tests {
             execution_id: "exec".into(),
             root: root.to_path_buf(),
             before: before.clone(),
-            working_tree_base: None,
             direct_baseline: None,
             after: Some(after),
         };
@@ -1356,7 +1372,6 @@ mod tests {
             execution_id: "exec".into(),
             root: root.to_path_buf(),
             before,
-            working_tree_base: None,
             direct_baseline: None,
             after: None,
         };
@@ -1375,15 +1390,16 @@ mod tests {
         let temp = repo();
         let root = temp.path();
         let work = root.to_string_lossy().to_string();
+        let run = "frozen-bash-run";
+        let execution = settled_execution("exec", root);
+        crate::file_changes::invalidate_run(run);
+        crate::file_changes::record_execution_start(run, &execution, &work);
         fs::write(root.join("src/tracked.css"), "a\nB\nc\n").unwrap();
         fs::write(root.join("brand-new.md"), "hi\n").unwrap();
         fs::remove_file(root.join("src/removed.ts")).unwrap();
         let command = format!(
             "cd {work} && sed -i 's/b/B/' src/tracked.css && echo hi > brand-new.md && rm src/removed.ts && rm scratch.tmp"
         );
-        let run = "frozen-bash-run";
-        let execution = settled_execution("exec", root);
-        crate::file_changes::invalidate_run(run);
         crate::file_changes::update_from_log_text(
             run,
             "exec",
@@ -1426,7 +1442,7 @@ mod tests {
         warm_run(&state, &store, data.path());
         // A retry saves the original observation, even though HEAD now matches the tree.
         crate::file_changes::invalidate_run(run);
-        crate::file_changes::hydrate_run(data.path(), run);
+        crate::file_changes::hydrate_run(data.path(), run).unwrap();
         let restored = crate::file_changes::get_cached_execution_changes(run, &execution).unwrap();
         assert_eq!(rows(&restored), expected);
         crate::file_changes::invalidate_run(run);

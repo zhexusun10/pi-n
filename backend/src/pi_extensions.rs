@@ -23,7 +23,6 @@ fn speed_directory() -> Option<PathBuf> {
 
 /// Sample Fast once, at the first durable Run event, not at Pi process startup.
 /// A Direct may be restarted and a Compile may launch its first node much later.
-/// Missing records (including older Runs) mean off. Never overwrite a command.
 pub(crate) fn initialize_run_speed(run: &str) {
     let Some(directory) = speed_directory() else {
         return;
@@ -44,9 +43,82 @@ fn read_optional_json(path: PathBuf) -> std::io::Result<Value> {
     }
 }
 
+// Only preference files may fall back on a parse error. Fast session files
+// are Run evidence and must still report malformed input.
+fn extension_settings(directory: &Path) -> std::io::Result<Value> {
+    match read_optional_json(directory.join("extensions.json")) {
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => Ok(Value::Null),
+        result => result,
+    }
+}
+
+fn bundled() -> &'static Value {
+    static DECLARATION: OnceLock<Value> = OnceLock::new();
+    DECLARATION.get_or_init(|| {
+        serde_json::from_str(include_str!("../../engine/contracts/bundled-extensions.json"))
+            .expect("invalid bundled extension declaration")
+    })
+}
+
+pub(crate) fn fast_id() -> &'static str {
+    bundled()["extensions"]["fast"]["id"].as_str().unwrap()
+}
+
+// File content, not size/mtime: installers and atomic settings writers may
+// preserve both. Only the compiled declaration supplies package path segments.
+pub(crate) fn runtime_inputs(root: &Path) -> std::io::Result<Vec<Vec<u8>>> {
+    let mut inputs = vec![
+        fs::read(root.join("engine/contracts/bundled-extensions.json"))?,
+        fs::read(root.join("engine/pi-lock.json"))?,
+        fs::read(root.join("package.json"))?,
+    ];
+    for item in bundled()["extensions"].as_object().unwrap().values() {
+        if item["id"].as_str().unwrap().starts_with("npm:") {
+            let package = root.join("node_modules").join(item["name"].as_str().unwrap());
+            inputs.push(fs::read(package.join("package.json"))?);
+        }
+    }
+    Ok(inputs)
+}
+
+// Do not create agent directories or seed settings while checking a spare.
+// Scope alone is live; changing it must not evict an in-memory Fast draft.
+#[cfg(any(test, not(feature = "fixture")))]
+fn startup_settings(directory: &Path) -> std::io::Result<Value> {
+    let mut settings = extension_settings(directory)?;
+    if let Some(object) = settings.as_object_mut() {
+        object.remove("fastScope");
+    }
+    Ok(settings)
+}
+
+#[cfg(not(feature = "fixture"))]
+#[derive(PartialEq)]
+pub(crate) struct StartupInputs {
+    root: PathBuf,
+    runtime: Vec<Vec<u8>>,
+    directory: Option<PathBuf>,
+    settings: Option<Value>,
+}
+
+#[cfg(not(feature = "fixture"))]
+pub(crate) fn startup_inputs() -> std::io::Result<StartupInputs> {
+    let root = crate::native::installation_root();
+    let directory = speed_directory();
+    Ok(StartupInputs {
+        runtime: runtime_inputs(&root)?,
+        settings: directory.as_deref().map(startup_settings).transpose()?,
+        root,
+        directory,
+    })
+}
+
 fn fast_default(directory: &Path) -> std::io::Result<Option<&'static str>> {
-    let settings = read_optional_json(directory.join("extensions.json"))?;
-    if settings["overrides"]["pi-n:fast"] != true {
+    let settings = extension_settings(directory)?;
+    let enabled = settings["overrides"][fast_id()].as_bool().unwrap_or_else(||
+        bundled()["extensions"]["fast"]["defaultEnabled"] == true
+    );
+    if !enabled {
         return Ok(None);
     }
     Ok(Some(if settings["fastScope"] == "global" {
@@ -103,8 +175,15 @@ fn seed_fast_default(directory: &Path, run: &str) -> std::io::Result<()> {
     }
 }
 
+#[derive(PartialEq)]
+struct CatalogFingerprint {
+    runtime: Vec<Vec<u8>>,
+    settings: Value,
+    watched: Vec<(PathBuf, Option<(u64, i64, u32)>)>,
+}
+
 struct CachedCatalog {
-    fingerprint: Vec<(PathBuf, Option<(u64, i64, u32)>)>,
+    fingerprint: CatalogFingerprint,
     fetched_at: Instant,
     value: Value,
 }
@@ -112,7 +191,7 @@ struct CachedCatalog {
 static CATALOG_CACHE: OnceLock<Mutex<Option<CachedCatalog>>> = OnceLock::new();
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(15);
 
-fn catalog_fingerprint(agent_dir: &Path) -> Vec<(PathBuf, Option<(u64, i64, u32)>)> {
+fn catalog_fingerprint(root: &Path, agent_dir: &Path) -> std::io::Result<CatalogFingerprint> {
     let mut watched = vec![
         agent_dir.join("extensions.json"),
         agent_dir.join("settings.json"),
@@ -139,7 +218,7 @@ fn catalog_fingerprint(agent_dir: &Path) -> Vec<(PathBuf, Option<(u64, i64, u32)
         watched.push(global.join("extensions"));
         watched.push(global.join("skills"));
     }
-    watched
+    let watched = watched
         .into_iter()
         .map(|path| {
             let sig = fs::metadata(&path).ok().map(|meta| {
@@ -153,7 +232,12 @@ fn catalog_fingerprint(agent_dir: &Path) -> Vec<(PathBuf, Option<(u64, i64, u32)
             });
             (path, sig)
         })
-        .collect()
+        .collect();
+    Ok(CatalogFingerprint {
+        runtime: runtime_inputs(root)?,
+        settings: extension_settings(agent_dir)?,
+        watched,
+    })
 }
 
 fn discovery_command(root: &Path, agent_dir: &Path) -> Result<Command, String> {
@@ -212,7 +296,12 @@ pub fn request(body: Value) -> Result<(Value, bool), String> {
         .lock()
         .map_err(|_| "Pi extension lock unavailable")?;
     let agent_dir = crate::native::agent_dir()?;
-    let fingerprint = is_catalog.then(|| catalog_fingerprint(&agent_dir));
+    let root = crate::native::installation_root();
+    let fingerprint = if is_catalog {
+        catalog_fingerprint(&root, &agent_dir).ok()
+    } else {
+        None
+    };
     if let Some(fp) = &fingerprint {
         if let Ok(cache) = CATALOG_CACHE.get_or_init(|| Mutex::new(None)).lock() {
             if let Some(entry) = cache.as_ref() {
@@ -232,10 +321,9 @@ pub fn request(body: Value) -> Result<(Value, bool), String> {
     // adding/removing Fast still changes the commands loaded at startup, but a
     // scope-only write must not retire a home session holding a draft override.
     let scope_only = operation == Some("set_enabled")
-        && body["id"] == "pi-n:fast"
+        && body["id"] == fast_id()
         && body["fastScope"].is_string()
         && fast_default(&agent_dir).is_ok_and(|mode| body["enabled"] == mode.is_some());
-    let root = crate::native::installation_root();
     let mut command = discovery_command(&root, &agent_dir)?;
     crate::process_control::configure_command(&mut command);
     let mut child = command
@@ -284,7 +372,9 @@ pub fn request(body: Value) -> Result<(Value, bool), String> {
         return Err("Pi extension discovery failed".into());
     }
     let result = response["result"].clone();
-    if let Some(fp) = fingerprint {
+    if let Some(fp) = fingerprint.filter(|before| {
+        catalog_fingerprint(&root, &agent_dir).as_ref().is_ok_and(|after| after == before)
+    }) {
         if let Ok(mut cache) = CATALOG_CACHE.get_or_init(|| Mutex::new(None)).lock() {
             *cache = Some(CachedCatalog {
                 fingerprint: fp,
@@ -300,6 +390,58 @@ pub fn request(body: Value) -> Result<(Value, bool), String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn extension_identity_separates_installation_settings_and_live_fast_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let declaration = root.join("engine/contracts/bundled-extensions.json");
+        fs::create_dir_all(declaration.parent().unwrap()).unwrap();
+        fs::write(&declaration, serde_json::to_vec(bundled()).unwrap()).unwrap();
+        fs::write(root.join("engine/pi-lock.json"), "{}").unwrap();
+        fs::write(root.join("package.json"), "{}").unwrap();
+        for item in bundled()["extensions"].as_object().unwrap().values() {
+            let package = root.join("node_modules").join(item["name"].as_str().unwrap());
+            fs::create_dir_all(&package).unwrap();
+            fs::write(package.join("package.json"), r#"{"version":"1"}"#).unwrap();
+        }
+        let settings = root.join("extensions.json");
+        let catalog = || catalog_fingerprint(root, root).unwrap();
+        let startup = || startup_settings(root).unwrap();
+        let replace = |path: &Path, bytes: &[u8]| {
+            let before = fs::metadata(path).unwrap();
+            assert_eq!(bytes.len() as u64, before.len());
+            fs::write(path, bytes).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(before.modified().unwrap())
+                .unwrap();
+        };
+        fs::write(&settings, r#"{"overrides":{"pi-n:fast":true },"fastScope":"global"}"#).unwrap();
+        let initial = catalog();
+        let active = startup();
+        replace(&settings, br#"{"overrides":{"pi-n:fast":false},"fastScope":"global"}"#);
+        assert!(catalog() != initial);
+        assert_ne!(startup(), active);
+        assert_eq!(catalog().runtime, initial.runtime);
+        fs::write(&settings, r#"{"overrides":{"pi-n:fast":true},"fastScope":"session"}"#).unwrap();
+        assert_eq!(startup(), active);
+        assert!(catalog() != initial);
+
+        let before = catalog();
+        let changed = fs::read_to_string(&declaration)
+            .unwrap()
+            .replace("continuity", "CONTINUITY");
+        replace(&declaration, changed.as_bytes());
+        assert!(catalog() != before);
+        let before = catalog();
+        replace(&root.join("node_modules/pi-trim/package.json"), br#"{"version":"2"}"#);
+        assert!(catalog() != before);
+        fs::remove_file(declaration).unwrap();
+        assert!(catalog_fingerprint(root, root).is_err());
+    }
 
     #[test]
     fn fast_default_only_seeds_new_global_runs_and_never_replaces_commands() {
@@ -427,11 +569,10 @@ mod tests {
             serde_json::json!({"version": 1, "operation": "catalog"}),
         );
         let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(!output.status.success());
-        assert!(response["error"]
-            .as_str()
-            .unwrap()
-            .contains("Unsupported pi-trim override"));
+        assert!(output.status.success());
+        assert!(response["result"]["extensions"].as_array().unwrap().iter().any(|item|
+            item["id"] == "npm:pi-trim" && item["enabled"] == true
+        ));
         assert_eq!(
             fs::read_to_string(own.join("extensions.json")).unwrap(),
             r#"{"overrides":{"npm:pi-trim":false}}"#

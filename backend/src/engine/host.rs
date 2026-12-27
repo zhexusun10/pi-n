@@ -11,9 +11,8 @@ pub(super) fn pipe() -> (byte_channel::Sender<Frame>, Pipe) {
 
 #[cfg(not(feature = "fixture"))]
 pub(super) fn requires_fresh_binding(request: &PiRequest<'_>) -> bool {
-    request.environment.iter().any(|(key, value)| {
-        matches!(*key, "PI_N_CONTINUE_INTERRUPTED" | "PI_N_FEEDBACK_SOURCE") && value == "true"
-    })
+    !matches!(request.task, ExecutionInput::Text { .. })
+        || request.binding("PI_N_FEEDBACK_SOURCE") == Some("true")
 }
 
 /// Once a launch strategy has bound a session there is only one execution and
@@ -111,6 +110,11 @@ pub(super) fn start(
         instance: uuid::Uuid::new_v4().to_string(),
         ui,
         run_id,
+        execution_run_id: if request.role == PiRole::Planner {
+            None
+        } else {
+            request.binding("PI_N_ACTIVE_RUN_ID").map(str::to_owned)
+        },
         planning_id: planning_id.map(str::to_owned),
         revision_run_id,
     };
@@ -369,7 +373,7 @@ mod tests {
             role: PiRole::NodeAgent,
             config,
             cwd: Path::new("."),
-            task: PiPrompt { text: "/initial", literal_slash: true },
+            task: ExecutionInput::Text { text: "/initial", literal_slash: true },
             session_dir: Path::new("."),
             session_id: None,
             tools: None,
@@ -379,6 +383,24 @@ mod tests {
             system_prompt: None,
             images: None,
         }
+    }
+
+    #[test]
+    fn execution_contract_rejects_missing_continuation_before_creating_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("absent");
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "repository":directory.path(), "model":"fake/model"
+        })).unwrap();
+        let mut input = request(&config, "attempt");
+        input.role = PiRole::Planner;
+        input.task = ExecutionInput::Continue;
+        input.session_id = Some("11111111-1111-4111-8111-111111111111");
+        input.session_dir = &path;
+        input.cwd = directory.path();
+        let error = run_pi(input, |_| panic!("cannot start an agent")).unwrap_err();
+        assert!(error.contains("retained session"), "{error}");
+        assert!(!path.exists());
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import { fixtureEpoch, routeFixtureApi } from "./ui-api.mjs";
 import { fixtureFileChanges } from "./current-api.mjs";
 import { registerUiFixtureServer } from "./ui-fixture-server.mjs";
 
@@ -16,6 +17,7 @@ export function registerConversationHistory(file) {
     configureServer(vite) {
       vite.middlewares.use(async (req, res, next) => {
         if (req.url === "/api/plan_goal_stream") {
+          res.setHeader("X-Pi-N-Instance", fixtureEpoch);
           let body = "";
           for await (const chunk of req) body += chunk;
           if (stream.onPlanStream) return stream.onPlanStream(JSON.parse(body), res);
@@ -42,7 +44,7 @@ export function registerConversationHistory(file) {
     const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
     await context.addInitScript(value => localStorage.setItem("pi_n_language_v1", value), language);
     const errors = [];
-    await context.route("**/api/*", route => {
+    await routeFixtureApi(context, route => {
       if (new URL(route.request().url()).pathname === "/api/get_file_changes") {
         return route.fulfill({ json: { result: fixtureFileChanges(route.request().postDataJSON()) } });
       }

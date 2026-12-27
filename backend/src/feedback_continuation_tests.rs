@@ -8,7 +8,7 @@ fn configured(shared: bool) -> (TempDir, PathBuf, Runtime) {
         nodes: ["owner", "review", "related", "later", "unrelated"]
             .into_iter()
             .map(|name| Node {
-                isolated_workspace: None,
+                isolated_workspace: Some(!shared),
                 id: name.into(),
                 task: format!("ORIGINAL {name}"),
             })
@@ -33,14 +33,6 @@ fn configured(shared: bool) -> (TempDir, PathBuf, Runtime) {
     config.max_feedback = 2;
     runtime.edit_draft_graph(graph, config).unwrap();
     runtime.approve().unwrap();
-    if shared {
-        runtime
-            .emit(EventKind::WorkspaceIsolationSelected { isolated: false })
-            .unwrap();
-        runtime
-            .emit(EventKind::PrivateBatchSelected { nodes: vec![] })
-            .unwrap();
-    }
     (temp, source, runtime)
 }
 

@@ -100,6 +100,7 @@ type SampledPaths = BTreeMap<String, Option<Sample>>;
 #[derive(Default)]
 struct PendingEvidence {
     paths: Paths,
+    ambiguous: std::collections::HashSet<String>,
     removals: BTreeMap<String, OperationFileSnapshot>,
     removal_dirs: Vec<String>,
     renames: Vec<(String, String)>,
@@ -296,11 +297,11 @@ impl ToolEvidence {
                     before
                         .renames
                         .push((source.path.clone(), item.path.clone()));
-                    self.capture(root, &mut before.paths, source, &mut budget);
-                    self.capture(root, &mut before.paths, item, &mut budget);
+                    self.capture(root, &mut before, source, &mut budget);
+                    self.capture(root, &mut before, item, &mut budget);
                 }
             } else if operation_snapshot_item(&item) {
-                self.capture(root, &mut before.paths, item, &mut budget);
+                self.capture(root, &mut before, item, &mut budget);
             }
         }
         before.incomplete |= before.paths.len() >= MAX_OPERATION_SNAPSHOT_PATHS
@@ -338,28 +339,27 @@ impl ToolEvidence {
     fn capture(
         &mut self,
         root: &Path,
-        paths: &mut Paths,
+        before: &mut PendingEvidence,
         item: FileChangeItem,
         budget: &mut Option<usize>,
     ) {
-        if paths.len() >= MAX_OPERATION_SNAPSHOT_PATHS || paths.contains_key(&item.path) {
+        if before.paths.len() >= MAX_OPERATION_SNAPSHOT_PATHS || before.paths.contains_key(&item.path) {
             return;
         }
-        // Concurrent tool calls touching the same path are ambiguous. Keep
-        // those paths eligible for the legacy baseline check.
-        let mut overlaps = false;
+        // A checkout diff cannot attribute concurrent writes to either tool.
         for pending in self.pending.values_mut() {
             if let Some((_, snapshot)) = pending.paths.get_mut(&item.path) {
                 *snapshot = None;
-                overlaps = true;
+                pending.ambiguous.insert(item.path.clone());
+                before.ambiguous.insert(item.path.clone());
             }
         }
-        let snapshot = if overlaps {
+        let snapshot = if before.ambiguous.contains(&item.path) {
             None
         } else {
             budget.as_mut().and_then(|remaining| probe(root, &item, remaining))
         };
-        paths.insert(item.path.clone(), (item, snapshot));
+        before.paths.insert(item.path.clone(), (item, snapshot));
     }
 
     pub(crate) fn promote_background(&mut self, id: &str) {
@@ -379,7 +379,7 @@ impl ToolEvidence {
         let Some(before) = self.pending.remove(id) else {
             return;
         };
-        let mut result = SampledPaths::new();
+        let mut result: SampledPaths = before.ambiguous.into_iter().map(|path| (path, None)).collect();
         let mut budget = MAX_OPERATION_SNAPSHOT_BYTES;
         let expected = before.paths.len();
         let mut samples: BTreeMap<_, _> = before
@@ -391,21 +391,26 @@ impl ToolEvidence {
                 Some((path, (item, before, after)))
             })
             .collect();
-        // Keep a move on the legacy path when either endpoint lacks a sample.
-        // Removing one endpoint can invalidate another move in the same chain.
+        // Neither half of an unmeasured move is independent evidence. Mark
+        // both as covered so replay cannot reconstruct it from command text.
         loop {
             let before_count = samples.len();
             for (source, target) in &before.renames {
                 if !samples.contains_key(source) || !samples.contains_key(target) {
                     samples.remove(source);
                     samples.remove(target);
+                    result.insert(source.clone(), None);
+                    result.insert(target.clone(), None);
                 }
             }
             if samples.len() == before_count {
                 break;
             }
         }
-        let mut complete = !before.incomplete && samples.len() == expected;
+        for path in result.keys() {
+            self.forget_origin(path);
+        }
+        let mut complete = result.is_empty() && !before.incomplete && samples.len() == expected;
         let mut rename_sources = BTreeMap::new();
         for (source, target) in before.renames {
             let (Some((_, source_before, source_after)), Some((_, target_before, target_after))) =

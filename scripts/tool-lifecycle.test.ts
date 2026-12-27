@@ -8,12 +8,29 @@ import { test } from 'node:test';
 import { ForegroundJobs, type CompletedOutput } from '../engine/foreground-jobs.ts';
 import { SteerLog } from '../engine/bash-capture.ts';
 import { JobLog } from '../engine/job-log.ts';
-import { runBash, startBash } from '../engine/bash-jobs.ts';
+import { bashExecution, runBash } from '../engine/bash-jobs.ts';
+import { timeoutModules } from '../engine/bash-timeout.ts';
 import { jobResult, type Job } from '../engine/job-events.ts';
 import { ToolLifecycle } from '../engine/tool-lifecycle.ts';
 import { executionFacts, resolveResult } from '../engine/tool-outcome.ts';
-import { DEFAULT_MAX_BYTES, truncateTail, type AgentToolResult } from '../engine/pi-compat.ts';
+import { DEFAULT_MAX_BYTES, truncateTail, type AgentToolResult, type ExtensionToolContext } from '../engine/pi-compat.ts';
 import { ResultCharge, type Usage } from '../engine/tool-usage.ts';
+
+const { output: format } = await timeoutModules();
+
+// Drive explicit jobs through the same Pi executor and clipping policy as production.
+function launchBash(jobs: ForegroundJobs, { execute, ...call }: Omit<Parameters<typeof runBash>[1], 'execute' | 'format'> & {
+  execute(signal: AbortSignal, write: (data: Buffer) => void): Promise<number>;
+}) {
+  const bash = bashExecution(process.cwd(), { exposeSessionEnvironment: false, operations: {
+    async exec(_command, _dir, { signal, onData }) { return { exitCode: await execute(signal!, onData) }; },
+  } }, format.BASH_MAX_BYTES);
+  return runBash(jobs, { ...call, background: true, format,
+    execute: (signal, update, capture, onExit) => format.runForeground(
+      progress => bash.foreground(call.toolCallId, { command: call.command }, signal, progress, {} as ExtensionToolContext, capture, onExit),
+      update),
+  });
+}
 
 function usage(input: number): Usage {
   return {
@@ -21,6 +38,39 @@ function usage(input: number): Usage {
     cost: { input: input / 1000, output: 0, cacheRead: 0, cacheWrite: 0, total: input / 1000 },
   };
 }
+
+test('Bash and Code Mode handles avoid restored, concurrent and stopped IDs even on repeated draws', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const jobs = new ForegroundJobs(() => {}, () => assert.fail('unexpected wake'), undefined, () => 999999);
+  t.after(() => jobs.shutdown());
+  jobs.remember('999999');
+  const launch = async (script: boolean) => {
+    const ready = Promise.withResolvers<void>();
+    const result = jobs.run({
+      toolCallId: 'same', command: 'fixture', policy: 'window',
+      script: script ? { toolCallId: 'same', background: true } : undefined,
+      async execute(signal) {
+        ready.resolve();
+        await new Promise<void>(resolve => signal!.addEventListener('abort', () => resolve(), { once: true }));
+        throw new Error('Command aborted');
+      },
+      result: () => assert.fail('unexpected delivery'),
+      receipt(id, _started, path) {
+        if (path) t.after(() => rmSync(path, { force: true }));
+        return { content: [], details: { id } };
+      },
+    });
+    await ready.promise;
+    t.mock.timers.tick(500);
+    return (await result).details.id;
+  };
+  const [bash, script] = await Promise.all([launch(false), launch(true)]);
+  assert.deepEqual([bash, script], ['100000', '100001']);
+  assert.equal(await jobs.stop(bash), true);
+  assert.equal(await launch(true), '100002');
+  assert.equal(await jobs.stop(bash), undefined);
+  await jobs.shutdown();
+});
 
 test('tool charges commit once per invocation, not per receipt, observer or equal amount', () => {
   const entries: [string, number][] = [];
@@ -73,44 +123,84 @@ test('only Bash owns process metadata; filters do not own launch or exit facts',
   assert.deepEqual(other.result.details, { exitCode: 7 });
 });
 
+test('quick background Bash keeps native bytes, exit status and exceptions without a receipt or log', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const jobs = new ForegroundJobs(() => assert.fail('unexpected receipt'), () => assert.fail('unexpected wake'));
+  t.after(() => jobs.shutdown());
+  const output = '\x1b[32m完成\x1b[0m\r\n';
+  const command = { command: 'fixture', toolCallId: 'inline' };
+  for (const code of [0, 7]) {
+    const result = await launchBash(jobs, { ...command, async execute(_, write) {
+      const bytes = Buffer.from(output);
+      write(bytes.subarray(0, 6));
+      write(bytes.subarray(6));
+      return code;
+    } });
+    assert.equal(result.details, undefined);
+    assert.deepEqual(result.content, [{ type: 'text', text: output + (code ? '\n\nCommand exited with code 7' : '') }]);
+    const { wall_time_seconds, ...fields } = result.structuredContent as { wall_time_seconds: number };
+    assert.ok(wall_time_seconds >= 0);
+    assert.deepEqual(fields, { output, exit_code: code, truncated: false });
+  }
+  const failure = new Error('custom failure');
+  await assert.rejects(launchBash(jobs, { ...command, async execute() { throw failure; } }), e => e === failure);
+  await assert.rejects(launchBash(jobs, { ...command, async execute(_, write) {
+    write(Buffer.from('partial'));
+    throw new Error('timeout:0.1');
+  } }), { message: 'partial\n\nCommand timed out after 0.1 seconds' });
+  assert.deepEqual(jobs.list(), []);
+});
+
 for (const [kind, output] of [
-  ['escaped', '&'.repeat(6000)],
+  ['byte limit', '&'.repeat(25000)],
+  ['exact limit', '&'.repeat(format.BASH_MAX_BYTES - 'END_OF_COMMAND'.length)],
   ['line limit', 'line\n'.repeat(2100)],
   ['timeout', '<'.repeat(25000)],
   ['oversized exception', 'partial:'],
-] as const) test(`explicit Bash preserves the status and one log path through ${kind} truncation`, async t => {
+] as const) test(`explicit Bash keeps the producer preview and diagnostic (${kind})`, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const delivered = Promise.withResolvers<{ message: string; result: CompletedOutput }>();
   const jobs = new ForegroundJobs(() => {}, (_, message, result) => delivered.resolve({ message, result }));
   t.after(async () => { release.resolve(); await jobs.shutdown(); });
-  const launch = startBash(jobs, {
-    toolCallId: 'bounded', command: 'fixture', maxBytes: 20 * 1024,
+  const launch = launchBash(jobs, {
+    toolCallId: 'bounded', command: 'fixture',
     async execute(_, write) {
       started.resolve();
       await release.promise;
       write(Buffer.from(output + 'END_OF_COMMAND'));
-      if (kind === 'timeout') throw new Error('Command timed out after 1 second');
-      if (kind === 'oversized exception') throw new Error('&'.repeat(9000));
-      return { content: [], details: undefined, structuredContent: { exit_code: 7 }, isError: true };
+      if (kind === 'timeout') throw new Error('timeout:1');
+      if (kind === 'oversized exception') throw new Error('&'.repeat(format.BASH_MAX_BYTES + 1));
+      return 7;
     },
   });
   await started.promise;
   t.mock.timers.tick(500);
-  const path = (await launch).details.fullOutputPath;
+  const path = (await launch).details?.fullOutputPath;
   assert.ok(path, 'explicit Bash launches include a log path');
   t.after(() => rmSync(path, { force: true }));
   release.resolve();
   const { message, result } = await delivered.promise;
-  assert.equal(result.truncated, true);
-  assert.ok(Buffer.byteLength(message) <= 20 * 1024);
-  assert.equal(message.split(path).length - 1, 1, 'model log path');
-  assert.equal(result.text.split(path).length - 1, 1, 'display log path');
-  const status = kind === 'timeout' ? 'Command timed out after 1 second'
-    : kind === 'oversized exception' ? 'failed' : 'failed (exit code 7)';
-  assert.ok(message.includes(status));
+  assert.equal(result.truncated, kind !== 'exact limit');
+  assert.equal(message.split(path).length - 1, kind === 'exact limit' ? 0 : 1, 'model log path');
+  assert.ok(message.includes('\n' + result.text + '\n</background-result>'));
+  assert.match(message, /^<background-result id="[1-9]\d{5}">\n/);
+  if (kind === 'exact limit') {
+    assert.equal(result.text, output + 'END_OF_COMMAND\n\nCommand exited with code 7');
+    return;
+  }
+  if (kind === 'oversized exception') {
+    assert.match(message, /partial:END_OF_COMMAND[\s\S]*\[Job details truncated\]/);
+    return;
+  }
   assert.ok(message.includes('END_OF_COMMAND'));
-  assert.equal(message.split('[Output truncated; showing tail]').length - 1, 1);
+  if (kind === 'timeout') assert.match(message, /Command timed out after 1 seconds\n<\/background-result>$/);
+  else assert.match(message, /Command exited with code 7\n<\/background-result>$/);
+  if (kind === 'line limit') assert.match(message, /\[Showing lines 102-2101 of 2101\./);
+  else {
+    const retained = (output + 'END_OF_COMMAND').slice(-format.BASH_MAX_BYTES);
+    assert.ok(result.text.startsWith(retained + '\n\n[Showing last 20.0KB of line 1'));
+  }
 });
 
 for (const replaced of [false, true]) test(`a lost live Bash log is not advertised at completion (replaced: ${replaced})`, async t => {
@@ -119,37 +209,30 @@ for (const replaced of [false, true]) test(`a lost live Bash log is not advertis
   const delivered = Promise.withResolvers<{ message: string; result: CompletedOutput }>();
   const jobs = new ForegroundJobs(() => {}, (_, message, result) => delivered.resolve({ message, result }));
   t.after(async () => { finish.resolve(); await jobs.shutdown(); });
-  const launch = startBash(jobs, {
-    toolCallId: 'gone', command: 'fixture', maxBytes: 20 * 1024,
+  const launch = launchBash(jobs, {
+    toolCallId: 'gone', command: 'fixture',
     async execute(_, write) {
       started.resolve();
       await finish.promise;
       write(Buffer.from((replaced ? '&'.repeat(6_000) : '') + 'command output'));
-      return { content: [], details: undefined, structuredContent: { exit_code: 0 } };
+      return 0;
     },
   });
   await started.promise;
   t.mock.timers.tick(500);
-  const path = (await launch).details.fullOutputPath!;
+  const path = (await launch).details!.fullOutputPath!;
   t.after(() => rmSync(path, { force: true }));
   rmSync(path);
   if (replaced) writeFileSync(path, 'unrelated file', { flag: 'wx' });
   finish.resolve();
   const { message, result } = await delivered.promise;
-  if (replaced) {
-    assert.equal(readFileSync(path, 'utf8'), 'unrelated file');
-    const fallback = result.fullOutputPath!;
-    assert.ok(fallback && fallback !== path);
-    t.after(() => rmSync(fallback, { force: true }));
-    assert.equal(readFileSync(fallback, 'utf8'), '&'.repeat(6_000) + 'command output');
-  } else assert.equal(result.fullOutputPath, undefined);
+  if (replaced) assert.equal(readFileSync(path, 'utf8'), 'unrelated file');
+  assert.equal(result.fullOutputPath, undefined);
+  assert.equal(result.truncated, false);
   for (const preview of [message, result.text]) {
     assert.ok(!preview.includes(path));
-    assert.match(preview, /completed.*command output/s);
-    if (replaced) {
-      assert.ok(preview.includes(result.fullOutputPath!));
-      assert.doesNotMatch(preview, /Could not save/);
-    } else assert.match(preview, /Could not save the full output/);
+    assert.match(preview, /command output/);
+    assert.doesNotMatch(preview, /Could not save/);
   }
 });
 
@@ -190,7 +273,7 @@ for (const steered of [false, true]) for (const live of [false, true]) {
         },
       };
       const launch = steered
-        ? runBash(jobs, { ...call, execute(_, _update, capture) {
+        ? runBash(jobs, { format, ...call, execute(_, _update, capture) {
           if (live) capture.append(Buffer.from('raw'), undefined);
           else {
             writeFileSync(spill, 'raw', { flag: 'wx' });
@@ -198,9 +281,10 @@ for (const steered of [false, true]) for (const live of [false, true]) {
           }
           return run();
         } })
-        : startBash(jobs, { ...call, maxBytes: 20 * 1024, execute(_, write) {
+        : launchBash(jobs, { ...call, async execute(_, write) {
           write(Buffer.from('raw'));
-          return run();
+          await run();
+          return 0;
         } });
       await started.promise;
       t.mock.timers.tick(500);
@@ -223,7 +307,9 @@ for (const steered of [false, true]) for (const live of [false, true]) {
         assert.equal(await stop, true);
         assert.equal(notifications.length, 0);
         if (!live && phase === 'review') assert.equal(existsSync(path), false);
-        else assert.equal(readFileSync(path, 'utf8'), live ? 'raw' : '');
+        // The explicit command already wrote a partial result. Only the
+        // reviewed text may reach its public log on stop.
+        else assert.equal(readFileSync(path, 'utf8'), live ? 'raw' : steered ? '' : 'reviewed');
       } else {
         const replace = () => {
           renameSync(path, moved);
@@ -244,7 +330,7 @@ for (const steered of [false, true]) for (const live of [false, true]) {
           assert.equal(result.fullOutputPath, undefined);
           assert.ok(!result.text.includes(path));
           assert.ok(!notifications[0].includes(path));
-          assert.match(notifications[0], /Could not save the full output/);
+          assert.doesNotMatch(notifications[0], /Full output:|Could not save the full output/);
           assert.equal(readFileSync(path, 'utf8'), 'unrelated');
         } else {
           assert.equal(result.fullOutputPath, path);
@@ -261,15 +347,12 @@ for (const live of [false, true]) for (const truncated of [false, true]) {
   test(`inline Bash rechecks the output file after closing (live: ${live}, truncated: ${truncated})`, async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const jobs = new ForegroundJobs(() => assert.fail('unexpected receipt'), () => assert.fail('unexpected wake'));
-    const open = JobLog.prototype.open, release = JobLog.prototype.release;
-    let path: string;
-    t.mock.method(JobLog.prototype, 'open', async function (this: JobLog, target: string) {
-      const output = await open.call(this, target);
-      path = output.path;
-      return output;
-    });
+    const release = JobLog.prototype.release;
+    let path: string | undefined;
     t.mock.method(JobLog.prototype, 'release', async function (this: JobLog, ...args: Parameters<typeof release>) {
       await release.apply(this, args);
+      path = this.publishedPath();
+      if (!path) return;
       renameSync(path, path + '.moved');
       writeFileSync(path, 'unrelated', { flag: 'wx' });
     });
@@ -277,19 +360,23 @@ for (const live of [false, true]) for (const truncated of [false, true]) {
       await jobs.shutdown();
       if (path) for (const file of [path, path + '.moved']) rmSync(file, { force: true });
     });
-    const result = await startBash(jobs, {
-      toolCallId: 'inline', command: 'fixture', maxBytes: 16,
+    const result = await launchBash(jobs, {
+      toolCallId: 'inline', command: 'fixture',
       handoff: { binding: { id: 'inline', raw: 'inline' }, steered: false, liveBashOutput: live,
         promote: () => assert.fail('unexpected promotion') },
       async execute(_, write) {
-        write(Buffer.from((truncated ? 'x'.repeat(24) : '') + 'END'));
-        return { content: [], details: undefined, structuredContent: { exit_code: 0 } };
+        write(Buffer.from((truncated ? 'x'.repeat(30000) : '') + 'END'));
+        return 0;
       },
     });
-    assert.equal(readFileSync(path!, 'utf8'), 'unrelated');
-    assert.equal(result.details.fullOutputPath, undefined);
-    assert.equal(result.structuredContent?.full_output_path, undefined);
-    assert.ok(!JSON.stringify(result).includes(path!));
+    assert.equal(!!path, truncated);
+    if (path) {
+      assert.equal(readFileSync(path, 'utf8'), 'unrelated');
+      assert.ok(!JSON.stringify(result).includes(path));
+    }
+    assert.equal(result.details?.fullOutputPath, undefined);
+    assert.ok(!JSON.stringify(result.structuredContent).includes('full_output_path'));
+    assert.ok(result.content[0].type === 'text');
     assert.match(result.content[0].text, /END/);
     if (truncated) assert.match(result.content[0].text, /Could not save/);
   });
@@ -300,32 +387,22 @@ for (const source of ['native', 'explicit', 'script']) for (const changed of [fa
     const dir = mkdtempSync(join(tmpdir(), 'pi-n-unreserved-'));
     const spill = join(dir, 'pi-codemode-0123456789abcdef.log');
     const path = join(dir, 'missing', 'job.log');
-    const logs = source === 'native' ? new SteerLog(DEFAULT_MAX_BYTES, false) :
-      new JobLog(source === 'script' ? 'codemode' : 'bash');
+    const logs = source === 'script' ? new JobLog('codemode') : new SteerLog(DEFAULT_MAX_BYTES, false);
     const life = new ToolLifecycle(source === 'explicit' ? 'window' : 'steer');
-    let privatePath = spill;
-    t.after(() => { rmSync(privatePath, { force: true }); rmSync(dir, { recursive: true, force: true }); });
-    if (source === 'explicit') {
-      const stream = await logs.open(path);
-      privatePath = stream.path;
-      await stream.file.writeFile('raw');
-    } else {
-      writeFileSync(spill, 'raw', { flag: 'wx' });
-      if (logs instanceof SteerLog) logs.observe({ fullOutputPath: spill });
-      else logs.takeScript({ content: [{ type: 'text', text: `preview
-
-[Full output: ${spill} (read with offset/limit)]` }],
-        details: { calls: [], fullOutputPath: spill } }, join(dir, 'job.log'));
-    }
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    writeFileSync(spill, 'raw', { flag: 'wx' });
+    if (logs instanceof SteerLog) logs.observe({ fullOutputPath: spill });
+    else logs.takeScript({ content: [{ type: 'text', text: `preview\n\n[Full output: ${spill} (read with offset/limit)]` }],
+      details: { calls: [], fullOutputPath: spill } }, join(dir, 'job.log'));
     life.detach(life.policy);
     assert.equal(logs.promote(path), undefined);
     life.settle();
     life.beginReview();
     const result = await logs.publish({ text: changed ? 'reviewed' : 'raw', changed });
     await logs.release(life, false);
-    assert.equal(result, changed ? undefined : privatePath);
-    if (changed) assert.equal(existsSync(privatePath), false);
-    else assert.equal(readFileSync(privatePath, 'utf8'), 'raw');
+    assert.equal(result, changed ? undefined : spill);
+    if (changed) assert.equal(existsSync(spill), false);
+    else assert.equal(readFileSync(spill, 'utf8'), 'raw');
   });
 }
 
@@ -458,7 +535,7 @@ test('a steer can arrive while Pi is still opening its native Bash spill', async
   assert.equal(readFileSync(receipt, 'utf8'), 'before after');
 });
 
-test('Code Mode copy follows the visible output through XML tail truncation', async t => {
+test('Code Mode preserves the full copy range for literal markup', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const ready = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const delivery = Promise.withResolvers<CompletedOutput>();
@@ -485,10 +562,10 @@ test('Code Mode copy follows the visible output through XML tail truncation', as
   await launch;
   release.resolve();
   const result = await delivery.promise;
-  assert.ok(result.truncated && result.scriptOutput);
-  const copied = result.text.slice(...result.scriptOutput);
-  assert.ok(copied.length > 1000 && copied.length < output.length);
-  assert.ok(output.endsWith(copied));
+  assert.equal(result.truncated, false);
+  assert.equal(result.text, report + '\n' + output);
+  assert.ok(result.scriptOutput);
+  assert.equal(result.text.slice(...result.scriptOutput), output);
 });
 
 for (const filtered of [false, true]) test(`Code Mode leaves a spill replaced during review alone (filtered: ${filtered})`, async t => {
@@ -541,7 +618,7 @@ for (const filtered of [false, true]) test(`Code Mode leaves a spill replaced du
   }
 });
 
-test('a filtered background Bash log stays private until review and both previews are bounded', async t => {
+test('a filtered background Bash log stays private and delivery preserves the reviewed replacement', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
   const reviewing = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
@@ -549,8 +626,8 @@ test('a filtered background Bash log stays private until review and both preview
   const jobs = new ForegroundJobs(() => {}, (_, message, result) => delivered.resolve({ message, result }));
   t.after(async () => { finish.resolve(); release.resolve(); await jobs.shutdown(); });
   const safe = 'x'.repeat(200000) + 'END';
-  const launch = startBash(jobs, {
-    toolCallId: 'filtered', maxBytes: 20 * 1024,
+  const launch = launchBash(jobs, {
+    toolCallId: 'filtered',
     handoff: {
       binding: { raw: 'filtered', id: 'filtered' }, steered: false,
       promote: () => async (_, _signal, execution) => {
@@ -565,12 +642,12 @@ test('a filtered background Bash log stays private until review and both preview
       write(Buffer.from('private-output'));
       started.resolve();
       await finish.promise;
-      return { content: [], details: undefined, structuredContent: { exit_code: 0 } };
+      return 0;
     },
   });
   await started.promise;
   t.mock.timers.tick(500);
-  const path = (await launch).details.fullOutputPath!;
+  const path = (await launch).details!.fullOutputPath!;
   t.after(() => rmSync(path, { force: true }));
   finish.resolve();
   await reviewing.promise;
@@ -578,11 +655,9 @@ test('a filtered background Bash log stays private until review and both preview
   release.resolve();
   const { message, result } = await delivered.promise;
   assert.equal(readFileSync(path, 'utf8'), safe);
-  for (const preview of [message, result.text]) {
-    assert.ok(Buffer.byteLength(preview) <= 20 * 1024);
-    assert.match(preview, /END/);
-    assert.doesNotMatch(preview, /private-output/);
-  }
+  assert.equal(result.text, safe);
+  assert.equal(result.truncated, false);
+  assert.ok(message.endsWith('\n' + safe + '\n</background-result>'));
 });
 
 for (const failure of ['missing', 'write error']) test(`promoted Bash drops a failed native log path (${failure})`, async t => {
@@ -634,7 +709,7 @@ for (const timeout of [false, true]) test(`promoted Bash reviews the structured 
   const status = timeout ? 'Default timeout: Command timed out after 1 seconds' : 'Command exited with code 7';
   let reviewed: string | undefined;
   const launch = runBash(jobs, {
-    toolCallId: 'tail', command: 'fixture',
+    format, toolCallId: 'tail', command: 'fixture',
     handoff: {
       binding: { raw: 'tail', id: 'tail' }, steered: true,
       promote: () => async (raw, _, facts) => {
@@ -672,6 +747,27 @@ function* orders<T>(events: readonly T[]): Generator<T[]> {
     for (const rest of orders(events.filter(other => other !== event))) yield [event, ...rest];
   }
 }
+
+test('Bash abort before receipt preserves output only if execution started', async t => {
+  const jobs = new ForegroundJobs(() => assert.fail('unexpected receipt'), () => assert.fail('unexpected wake'));
+  t.after(async () => { await jobs.shutdown(); });
+  for (const output of ['', 'partial']) {
+    const caller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const result = launchBash(jobs, {
+      toolCallId: 'cancel', command: 'fixture', signal: caller.signal,
+      async execute(signal, onData) {
+        if (output) onData(Buffer.from(output));
+        started.resolve();
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        throw new Error('Command aborted');
+      },
+    });
+    await started.promise;
+    caller.abort();
+    await assert.rejects(result, { message: output ? 'partial\n\nCommand aborted' : 'Command aborted' });
+  }
+});
 
 for (const policy of ['window', 'steer'] as const) {
   test(`Code Mode stop during child cleanup keeps only the receipt (${policy})`, async t => {
@@ -768,7 +864,7 @@ for (const policy of ['window', 'steer'] as const) {
       receipt() { throw new Error('unexpected receipt'); },
       result() { throw new Error('unexpected delivery'); },
     });
-    await assert.rejects(run(AbortSignal.abort()), /aborted/);
+    await assert.rejects(run(AbortSignal.abort()), { message: 'Operation aborted' });
     assert.equal(runs, 0);
     const controller = new AbortController();
     const result = run(controller.signal);

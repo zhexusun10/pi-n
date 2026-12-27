@@ -11,38 +11,45 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct FileChangeItem {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub old_path: Option<String>,
-    /// "added" | "modified" | "deleted" | "renamed"
+    #[ts(type = "'added' | 'modified' | 'deleted' | 'renamed'")]
     pub status: String,
     #[serde(default)]
     pub additions: usize,
     #[serde(default)]
     pub deletions: usize,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
     pub is_running: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
     pub nodes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
     pub execution_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "'git' | 'untracked' | 'write' | 'write-delta' | 'edit' | 'bash' | 'bash-candidate' | 'bash-verified' | 'workspace-snapshot' | 'operation'")]
     pub source: Option<String>,
     /// Deterministic revision of the file's changed content (Git OIDs, working
     /// tree content fingerprint, or transcript edit hash) so UI diff caches
     /// invalidate when content changes with identical line counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub content_version: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct FileChangeSummary {
     /// Some tool effects or net counts could not be established.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
     pub incomplete: bool,
     pub files: Vec<FileChangeItem>,
     pub total_files: usize,
@@ -53,8 +60,10 @@ pub struct FileChangeSummary {
     pub total_additions: usize,
     pub total_deletions: usize,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
     pub is_running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub active_file_path: Option<String>,
 }
 
@@ -565,26 +574,21 @@ pub fn clear_all() {
 // Select separator rules from the workspace, since a POSIX filename can
 // contain literal backslashes anywhere in the name.
 fn windows_workspace(root: &str) -> bool {
-    cfg!(windows)
+    pi_n_host::paths::is_windows_drive_path(root)
+        || (cfg!(windows) && pi_n_host::paths::windows_shell_path(root).is_some())
         || root.starts_with(r"\\")
         || root.starts_with("//")
-        || (root.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-            && root.as_bytes().get(1) == Some(&b':'))
+        || (cfg!(windows) && !root.starts_with('/') && !root.is_empty())
 }
 
 fn normalize_slashes(input: &str, windows: bool) -> String {
     if !windows {
         return input.to_owned();
     }
-    let mut s = input.replace('\\', "/");
-    // Strip Windows extended-length prefix (preserving UNC `//server/share`).
-    if s.get(..8)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("//?/unc/"))
-    {
-        s = format!("//{}", &s[8..]);
-    } else if let Some(rest) = s.strip_prefix("//?/") {
-        s = rest.to_string();
-    }
+    let mut s = pi_n_host::paths::ordinary_windows_path(input)
+        .as_deref()
+        .unwrap_or(input)
+        .replace('\\', "/");
     while s.ends_with('/') && s.len() > 1 {
         s.pop();
     }
@@ -596,7 +600,7 @@ fn strip_root_prefix(path: &str, root: &str) -> Option<String> {
         return None;
     }
     #[cfg(windows)]
-    let drive_root = crate::path_identity::file_input::windows_shell_path(root);
+    let drive_root = pi_n_host::paths::windows_shell_path(root);
     #[cfg(windows)]
     let root = drive_root.as_deref().unwrap_or(root);
     let root = normalize_slashes(root, windows_workspace(root));
@@ -686,9 +690,23 @@ pub fn normalize_workspace_path(raw: &str, worktree: &str, repository: &str) -> 
     // Pi executes these paths in drive form, but its stored tool arguments
     // retain the original spelling. Match them before checking the Run roots.
     #[cfg(windows)]
-    let mapped = crate::path_identity::file_input::windows_tool_path(raw)?;
+    let mapped = if windows {
+        crate::path_identity::file_input::windows_tool_path(raw)?
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
     #[cfg(windows)]
     let raw = mapped.as_ref();
+    // Opaque namespaces and drive-relative spellings do not prove ownership.
+    if windows {
+        let bytes = raw.as_bytes();
+        if matches!(bytes, [b'/' | b'\\', b'/' | b'\\', ..])
+            && pi_n_host::paths::ordinary_windows_path(raw).is_none()
+            || bytes.get(1) == Some(&b':') && !pi_n_host::paths::is_windows_drive_path(raw)
+        {
+            return None;
+        }
+    }
     let mut cleaned = normalize_slashes(raw, windows);
     if cleaned.is_empty() {
         return None;
@@ -698,17 +716,6 @@ pub fn normalize_workspace_path(raw: &str, worktree: &str, repository: &str) -> 
         if let Some(rel) = strip_root_prefix(&cleaned, root) {
             cleaned = rel;
             break;
-        }
-    }
-
-    // Also strip `.pi-n-worktrees/<run>/<slot>/` if embedded in an absolute path
-    if let Some(idx) = cleaned.find(".pi-n-worktrees/") {
-        let after = &cleaned[idx + ".pi-n-worktrees/".len()..];
-        let mut parts = after.splitn(3, '/');
-        let _run = parts.next();
-        let _slot = parts.next();
-        if let Some(rest) = parts.next() {
-            cleaned = rest.to_string();
         }
     }
 
@@ -2618,41 +2625,25 @@ pub(crate) fn record_execution_start(run_id: &str, execution: &Execution, reposi
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(untagged)]
-enum DirectBaseline {
-    Captured {
-        head: String,
-        // Older caches stored the Git-reported spellings unfolded; new captures
-        // persist the volume policy explicitly below.
-        #[serde(default)]
-        fold: bool,
-        dirty: Option<HashSet<String>>,
-    },
-    Legacy(String),
+#[serde(deny_unknown_fields)]
+struct DirectBaseline {
+    head: String,
+    fold: bool,
+    // A failed or over-budget status probe is recorded explicitly as null.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    dirty: Option<HashSet<String>>,
 }
 
 impl DirectBaseline {
-    fn head(&self) -> &str {
-        match self {
-            Self::Captured { head, .. } | Self::Legacy(head) => head,
-        }
-    }
-
     fn can_verify(&self, path: &str) -> bool {
-        match self {
-            Self::Captured {
-                fold,
-                dirty: Some(dirty),
-                ..
-            } => !Path::new(path)
+        self.dirty.as_ref().is_some_and(|dirty| {
+            !Path::new(path)
                 .ancestors()
                 .filter_map(Path::to_str)
                 .any(|ancestor| {
-                    dirty.contains(&crate::path_identity::fold_relative_path(ancestor, *fold))
-                }),
-            Self::Captured { dirty: None, .. } => false,
-            Self::Legacy(_) => true,
-        }
+                    dirty.contains(&crate::path_identity::fold_relative_path(ancestor, self.fold))
+                })
+        })
     }
 }
 
@@ -3026,13 +3017,10 @@ fn run_changes(
 }
 
 #[derive(Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PersistedRunChanges {
-    #[serde(default)]
     version: u32,
-    #[serde(default)]
     executions: BTreeMap<String, FileChangeSummary>,
-    #[serde(default)]
     planning: BTreeMap<String, FileChangeSummary>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     direct_baselines: BTreeMap<String, DirectBaseline>,
@@ -3040,14 +3028,13 @@ struct PersistedRunChanges {
     direct_previews: BTreeMap<String, direct_preview::Previews>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     direct_snapshots: BTreeMap<String, direct_snapshot::Report>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     publication: Option<FileChangeSummary>,
 }
 
-/// Derived summaries are a cache, not history. Bump this whenever transcript
-/// parsing or artifact-filtering semantics change so an older sidecar cannot
-/// keep stale rows authoritative.
-const PERSISTED_CHANGES_VERSION: u32 = 8;
+/// The sidecar can be the last copy of a verified change. Unsupported
+/// versions stay intact and are never treated as an empty cache.
+const PERSISTED_CHANGES_VERSION: u32 = 1;
 
 fn read_persisted(path: &Path) -> std::io::Result<Option<PersistedRunChanges>> {
     let bytes = match fs::read(path) {
@@ -3055,9 +3042,21 @@ fn read_persisted(path: &Path) -> std::io::Result<Option<PersistedRunChanges>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    Ok(serde_json::from_slice::<PersistedRunChanges>(&bytes)
-        .ok()
-        .filter(|saved| saved.version == PERSISTED_CHANGES_VERSION))
+    let invalid = |reason: String| std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("Unsupported file-change data at {}: {reason}", path.display()),
+    );
+    let saved: PersistedRunChanges =
+        serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))?;
+    if saved.version != PERSISTED_CHANGES_VERSION {
+        return Err(invalid(format!("format {}, expected {PERSISTED_CHANGES_VERSION}", saved.version)));
+    }
+    if saved.direct_baselines.values().any(|base| {
+        !matches!(base.head.len(), 40 | 64) || !base.head.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }) {
+        return Err(invalid("invalid Direct baseline head".into()));
+    }
+    Ok(Some(saved))
 }
 
 fn safe_run_id(run_id: &str) -> bool {
@@ -3100,9 +3099,9 @@ pub fn persist_run(root: &Path, run_id: &str) -> Result<(), String> {
 
 /// Restore a persisted Run before any log replay, so loading a conversation
 /// after a restart does not re-read megabytes of execution logs.
-pub fn hydrate_run(root: &Path, run_id: &str) {
+pub fn hydrate_run(root: &Path, run_id: &str) -> Result<(), String> {
     let Some(path) = persisted_path(root, run_id) else {
-        return;
+        return Ok(());
     };
     let Some(generation_before) = cache().lock().ok().and_then(|mut guard| {
         if guard.hydrated_runs.contains(run_id) {
@@ -3111,26 +3110,20 @@ pub fn hydrate_run(root: &Path, run_id: &str) {
         }
         Some(guard.run_generation(run_id))
     }) else {
-        return;
+        return Ok(());
     };
-    let Ok(Some(saved)) = read_persisted(&path) else {
-        return;
+    let Some(saved) = read_persisted(&path).map_err(|error| error.to_string())? else {
+        return Ok(());
     };
     let Ok(mut guard) = cache().lock() else {
-        return;
+        return Ok(());
     };
     if guard.run_generation(run_id) != generation_before || guard.hydrated_runs.contains(run_id) {
-        return;
+        return Ok(());
     }
     let key_run = run_id.to_string();
     for (id, baseline) in saved.direct_baselines {
-        let head = baseline.head();
-        if matches!(head.len(), 40 | 64) && head.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            guard
-                .direct_baselines
-                .entry((key_run.clone(), id))
-                .or_insert(baseline);
-        }
+        guard.direct_baselines.entry((key_run.clone(), id)).or_insert(baseline);
     }
     for (id, previews) in saved.direct_previews {
         guard
@@ -3167,6 +3160,7 @@ pub fn hydrate_run(root: &Path, run_id: &str) {
     }
     guard.hydrated_runs.insert(run_id.to_string());
     guard.allow_eviction_if_clean(run_id);
+    Ok(())
 }
 
 /// The caller holds the selected Run mutex, so these tokens and its Snapshot
@@ -3282,10 +3276,9 @@ fn warm_execution_log(
 }
 
 /// Warm cache for a Run (called on load/history and by the summary endpoint).
-pub fn warm_run_changes(state: &Snapshot, store: &crate::store::Store, root: Option<&Path>) {
-    if let Ok(fence) = capture_warm_fence(state, None) {
-        warm_scoped_changes(state, store, root, None, &fence);
-    }
+pub fn warm_run_changes(state: &Snapshot, store: &crate::store::Store, root: Option<&Path>) -> Result<(), String> {
+    let fence = capture_warm_fence(state, None)?;
+    warm_scoped_changes(state, store, root, None, &fence)
 }
 
 pub(crate) fn warm_scoped_changes(
@@ -3294,12 +3287,12 @@ pub(crate) fn warm_scoped_changes(
     root: Option<&Path>,
     scope: Option<&[String]>,
     fence: &WarmFence,
-) {
+) -> Result<(), String> {
     if state.run_id.is_empty() || fence.run_id != state.run_id {
-        return;
+        return Ok(());
     }
     if let Some(root) = root {
-        hydrate_run(root, &state.run_id);
+        hydrate_run(root, &state.run_id)?;
     }
     let repo_str = state
         .config
@@ -3383,6 +3376,7 @@ pub(crate) fn warm_scoped_changes(
     if let Ok(mut guard) = cache().lock() {
         guard.allow_eviction_if_clean(&state.run_id);
     }
+    Ok(())
 }
 
 #[cfg(test)]

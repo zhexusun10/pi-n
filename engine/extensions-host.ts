@@ -6,7 +6,7 @@ import { root, verifyRuntimeBaseline } from '../scripts/pi-baseline.mjs';
 try {
   verifyRuntimeBaseline({ installationRoot: root });
   const directory = configureAgentDir();
-  const { extensionCatalog, globalAgentDir, setExtensionEnabled } = await import('./global-extensions.ts');
+  const { extensionCatalog, globalAgentDir, setExtensionEnabled, webSearchId } = await import('./global-extensions.ts');
   const request = JSON.parse(readFileSync(0, 'utf8'));
   if (!request || typeof request !== 'object' || request.version !== 1) throw new Error('Invalid extension request');
   const { webSearchSettings } = await import('./web-search-settings.ts');
@@ -29,7 +29,9 @@ try {
       codeMode: request.codeMode,
     });
   } else throw new Error('Invalid extension operation');
-  if (request.operation === 'catalog' || request.operation === 'set_enabled') {
+  // Explicit configuration remains available before Add. Passive discovery
+  // must not import disabled search package helpers.
+  if ('extensions' in result && result.extensions.some(item => item.id === webSearchId && item.enabled)) {
     result = { ...result, searchSettings: await webSearchSettings(directory) };
   }
   process.stdout.write(JSON.stringify({ result }));

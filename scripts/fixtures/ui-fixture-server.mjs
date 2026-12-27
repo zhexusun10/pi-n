@@ -14,7 +14,17 @@ export function registerUiFixtureServer(file, fixtureEntries, plugin, { browserO
       // Ignore unrelated HTML in the Pi checkout and desktop build artifacts.
       optimizeDeps: { entries: ["index.html", ...fixtureEntries] },
       server: { host: "127.0.0.1", port: 0, strictPort: false, open: false, hmr: false, watch: null },
-      plugins: [plugin],
+      // Playwright owns HTTP; a fixture plugin can additionally serve SSE.
+      // Never forward an unhandled fixture request to a local dev backend.
+      plugins: [plugin, {
+        name: "offline-ui-api",
+        configureServer(vite) {
+          vite.middlewares.use("/api", (_request, response) => {
+            response.writeHead(404, { "Content-Type": "application/json" });
+            response.end(JSON.stringify({ error: "Unhandled fixture API" }));
+          });
+        },
+      }],
     });
     await server.listen();
     origin = `http://127.0.0.1:${server.httpServer.address().port}`;

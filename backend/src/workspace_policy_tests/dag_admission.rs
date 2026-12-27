@@ -35,7 +35,7 @@ fn dag_admission_does_not_publish_an_unselected_consumers_inputs() {
     let heads = &rt.state.publication.as_ref().unwrap().heads;
     assert_eq!(heads, &[rt.state.nodes["right"].head.clone().unwrap()]);
     let consumers = &rt.state.batch_handoff.as_ref().unwrap().consumers;
-    assert_eq!(consumers.as_ref().unwrap(), &["critical"]);
+    assert_eq!(consumers, &["critical"]);
     deliver_batch(&mut rt);
     assert_eq!(
         fs::read_to_string(source.join("left.txt")).unwrap(),
@@ -69,7 +69,7 @@ fn dag_admission_records_each_selected_reader_even_for_one_shared_input() {
     let replay = rt.store.load(&rt.state.run_id).unwrap();
     assert_eq!(replay.publication.unwrap().heads.len(), 1);
     assert_eq!(
-        replay.batch_handoff.unwrap().consumers.unwrap(),
+        replay.batch_handoff.unwrap().consumers,
         ["first", "second"]
     );
 }

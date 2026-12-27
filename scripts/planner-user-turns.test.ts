@@ -1,49 +1,27 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { legacyPlannerReceipts, plannerMessageSteerId, plannerContentText, stripPlannerContext } from "../src/services/plannerText.ts";
-import { indexExecutionEvents, plannerSteerReceipt } from "../src/services/executionIndex.ts";
+import { plannerMessageSteerId, plannerContentText, stripPlannerContext } from "../src/services/plannerText.ts";
+import { plannerSteerReceipt } from "../src/services/executionIndex.ts";
 import { plannerSteerOwner, withoutSteerIdentity } from "../src/lib/steerDelivery.ts";
 import { plannerRowKey, plannerSteerRows } from "../src/services/plannerSteers.ts";
 import { plannerSteerContext } from "../engine/planner-steer.ts";
 import { plannerConversationMessages, plannerHistoryMessage, plannerHistoryMessageSources, projectPlannerFollowUps, recordedPlannerTurns, skipsFirstPersistedTurn, withoutLiveFirstTurn } from "../src/services/plannerUserTurns.ts";
 import type { TranscriptWindow } from "../src/services/transcriptWindow.ts";
-import type { ChatMessage, PlanningSummary } from "../src/types.ts";
+import type { ChatMessage } from "../src/types.ts";
 
 const plannerUserTurns = (...args: Parameters<typeof recordedPlannerTurns>) => recordedPlannerTurns(...args).map(row => row.text);
 
-test("Planner status context is not shown as conversation text", () => {
-  const rework = "Modifying a completed node's task re-runs that node in a fresh session and invalidates all its downstream dependents (they re-run their previous tasks with the updated dependencies' workspace states); unrelated branches keep their work.";
-  assert.equal(stripPlannerContext("You are now at source's workspace.\n\n继续优化"), "继续优化");
-  assert.equal(stripPlannerContext(`You are now at backend's workspace. You can use the switch_workspace tool to move to another node's latest workspace state.\n\n${rework}\n\n继续优化`), "继续优化");
-  assert.equal(stripPlannerContext(`${rework}\n\n继续优化`), "继续优化");
-  const current = rework.replace("a completed node's task", "the task of a node marked completed or awaiting_integration");
-  assert.equal(stripPlannerContext(`${current}\n\n继续优化`), "继续优化");
-  assert.equal(stripPlannerContext("Current graph node status:\n- worker: completed\n继续优化"), "继续优化");
-  assert.equal(stripPlannerContext("You are now at backend's workspace. You can move to another node's workspace by outputting exactly one line containing only the target node name.\nCurrent graph node status:\n- worker: completed\n\nModifying a completed node's task re-runs that node in a fresh session and invalidates all its downstream dependents (they re-run their previous tasks with the updated dependencies' workspace states); unrelated branches keep their work.\n\n继续优化"), "继续优化");
-  assert.equal(stripPlannerContext("You are now at backend's workspace. This is a retained workspace from a superseded or removed execution, not the pending node's current input. Your writes here are retained separately and are not automatically inherited by current graph nodes.\nCurrent graph node status:\n- worker: waiting\n\n继续优化"), "继续优化");
-  assert.equal(stripPlannerContext("User query:\n\nOriginal"), "Original");
-  // Current and historical rework notes are transport context, not user text.
-  for (const dependencyInput of ["the updated dependencies' project-file results", "the new dependency filesystem state"]) {
-    assert.equal(
-      stripPlannerContext(`Current graph node status:\nModifying a completed node's task re-runs that node in a fresh session and invalidates all its downstream dependents (they re-run their previous tasks with ${dependencyInput}); unrelated branches keep their results and history.\n- worker: completed\n\n继续优化`),
-      "继续优化",
-    );
-  }
-  // Legacy blocks carried the published-nodes paragraph before the status list.
-  assert.equal(
-    stripPlannerContext("Current graph node status:\nAlready published in this run: a, b. These nodes cannot be deleted; change their task to rework them.\n- a: completed\n- b: completed\n\n继续优化"),
-    "继续优化",
-  );
-});
-
-test("Planner status context preserves a follow-up starting with a task list", () => {
-  const status = "You are now at source's workspace.\nCurrent graph node status:\n- worker: running\n\n";
-  const workspace = "You are now at source's workspace.\n\n";
+test("Planner strips only complete current rework notes and preserves quoted prompts", () => {
+  const current = "Modifying the task of a node marked completed or awaiting_integration re-runs that node in a fresh session and invalidates all its downstream dependents (they re-run their previous tasks with the updated dependencies' workspace states); unrelated branches keep their work.";
+  const shared = current.replace(" or awaiting_integration", "").replace(" with the updated dependencies' workspace states", "");
   const instruction = "- API: add pagination\n- UI: show the next page";
-  const note = "Modifying a completed node's task re-runs that node in a fresh session and invalidates all its downstream dependents (they re-run their previous tasks with the updated dependencies' workspace states); unrelated branches keep their work.";
-  for (const prefix of [status, `${status}${note}\n`, workspace, `${workspace}${note}\n\n`, `${note}\n\n`]) {
-    const event = { type: "message_start", message: { role: "user", content: prefix + instruction } };
-    assert.deepEqual(plannerUserTurns(JSON.stringify(event)), [instruction]);
+  for (const prefix of [current, shared]) {
+    assert.equal(stripPlannerContext(prefix + "\n\n" + instruction), instruction);
+  }
+  for (const prefix of ["User query:", "Current graph node status:\n- worker: completed",
+      "You are now at source's workspace.", current.slice(0,-1)]) {
+    const text = prefix + "\n\n" + instruction;
+    assert.equal(stripPlannerContext(text), text);
   }
 });
 
@@ -53,10 +31,10 @@ test("Planner user turns follow the transcript parser's start/end rules", () => 
   });
   // A start/end pair for one message renders once, from its start.
   assert.deepEqual(plannerUserTurns([
-    line("message_start", "User query:\n\nOriginal", "m1"),
-    line("message_end", "User query:\n\nOriginal", "m1"),
-    line("message_start", "Current graph node status:\n- worker: completed\n\n继续优化", "m2"),
-    line("message_end", "Current graph node status:\n- worker: completed\n\n继续优化", "m2"),
+    line("message_start", "Original", "m1"),
+    line("message_end", "Original", "m1"),
+    line("message_start", "继续优化", "m2"),
+    line("message_end", "继续优化", "m2"),
   ].join("\n")), ["Original", "继续优化"]);
   // A message_end without a start is still a rendered turn.
   assert.deepEqual(plannerUserTurns([line("message_end", "继续优化", "m3")].join("\n")), ["继续优化"]);
@@ -64,8 +42,8 @@ test("Planner user turns follow the transcript parser's start/end rules", () => 
   // transcript parser still renders it, so it must count as a replacement for
   // the optimistic bubble instead of rendering the message twice.
   assert.deepEqual(plannerUserTurns([
-    line("message_start", "User query:\n\nOriginal", "m4"),
-    line("message_end", "User query:\n\nOriginal", "m4"),
+    line("message_start", "Original", "m4"),
+    line("message_end", "Original", "m4"),
     line("message_start", "stopped steer", "m5"),
     "{incomplete",
   ].join("\n")), ["Original", "stopped steer"]);
@@ -120,10 +98,8 @@ test("image-only Planner turns reconcile with their header and saved revision", 
   assert.equal(skipsFirstPersistedTurn(turns, ""), true);
   assert.equal(skipsFirstPersistedTurn(turns, undefined), false);
   const entries: ChatMessage[] = [{ id: "goal", role: "user", text: "start" },
-    { id: "follow", role: "user", text: "", images: [image], timestamp: 200 }];
-  const revision: PlanningSummary = { planningId: "second", goal: "", createdAt: 210,
-    roles: {}, totalPlanningDuration: 0, modelDuration: 0 };
-  assert.equal(plannerHistoryMessageSources(entries, [revision], ["second"], new Set()).get("follow"), "second");
+    { id: "follow", role: "user", text: "", images: [image], timestamp: 200, plannerAttemptId: "second" }];
+  assert.equal(plannerHistoryMessageSources(entries, ["second"], new Set()).get("follow"), "second");
 });
 
 test("Planner user start/end matching resets at each revision boundary", () => {
@@ -133,26 +109,15 @@ test("Planner user start/end matching resets at each revision boundary", () => {
     marker("second"), user("message_end", "next")].join("\n")), ["interrupted", "next"]);
 });
 
-test("cached follow-ups are matched only to their own unambiguous saved turn", () => {
+test("cached follow-ups require a bound attempt and never claim a review", () => {
   const messages: ChatMessage[] = [
     { id: "goal", role: "user", text: "Goal", timestamp: 100 },
-    { id: "one", role: "user", text: "same", timestamp: 200 },
-    { id: "two", role: "user", text: "same", timestamp: 400 },
-    { id: "pending", role: "user", text: "same", timestamp: 600 },
-    { id: "unknown-time", role: "user", text: "unknown" },
+    { id: "one", role: "user", text: "same", timestamp: 200, plannerAttemptId: "first" },
+    { id: "two", role: "user", text: "same", timestamp: 200 },
+    { id: "other", role: "user", text: "same", plannerAttemptId: "review" },
   ];
-  const turn = (planningId: string, goal: string, createdAt: number): PlanningSummary => ({
-    planningId, goal, createdAt, roles: {}, totalPlanningDuration: 0, modelDuration: 0,
-  });
-  const turns = [turn("first", "Goal", 110), turn("one", "same", 210), turn("review", "same", 250),
-    turn("two", "<file name=\"a\">body</file>same", 410)];
-  assert.deepEqual([...plannerHistoryMessageSources(messages, turns, turns.map(item => item.planningId), new Set(["review"]))],
-    [["one", "one"], ["two", "two"]]);
-  assert.deepEqual([...plannerHistoryMessageSources(messages, [...turns, turn("ambiguous", "same", 220)],
-    [...turns.map(item => item.planningId), "ambiguous"], new Set(["review"]))], [["two", "two"]],
-    "ambiguous timestamps must not claim an optimistic message");
-  assert.deepEqual([...plannerHistoryMessageSources(messages, turns, ["first", "review"], new Set(["review"]))], [],
-    "a matching review cannot be mistaken for an ordinary turn");
+  assert.deepEqual([...plannerHistoryMessageSources(messages, ["first", "review"], new Set(["review"]))],
+    [["one", "first"]]);
 });
 
 test("live continuation does not repeat the already rendered first turn", () => {
@@ -187,9 +152,10 @@ test("persisted user turns are not duplicated in follow-up message list during l
   ];
   const savedPlannerOutput = [
     JSON.stringify({ type: "message_end", message: { role: "user", content: [{ type: "text", text: "Initial Goal" }] } }),
+    JSON.stringify({ type: "pi_n_planning_source", planningId: "next", startOffset: 0 }),
     JSON.stringify({ type: "message_end", message: { role: "user", content: [{ type: "text", text: "Cut edge 22 to 09" }] } }),
   ].join("\n");
-  const { followUps } = projectPlannerFollowUps(plannerMessages, new Map(), recordedPlannerTurns(savedPlannerOutput), {
+  const { followUps } = projectPlannerFollowUps(plannerMessages, new Map([["msg-1","next"]]), recordedPlannerTurns(savedPlannerOutput), {
     replay: true, skipFirst: true,
     live: [{ id: "msg-2", type: "text", role: "user", content: "Will this affect our task?", timestamp: 0 }],
   });
@@ -215,9 +181,7 @@ test("a completed Planner prompt reserves its source before equal-text guesses, 
     { id: "unconfirmed", role: "user", text: "same", timestamp: 10 },
     { id: "confirmed", role: "user", text: "same", timestamp: 30, plannerAttemptId: "original" },
   ];
-  const turns = [{ planningId: "original", goal: "same", createdAt: 20 },
-    { planningId: "later", goal: "same", createdAt: 40 }] as PlanningSummary[];
-  const sources = plannerHistoryMessageSources(messages, turns, ["original", "later"], new Set());
+  const sources = plannerHistoryMessageSources(messages, ["original", "later"], new Set());
   assert.deepEqual([...sources], [["confirmed", "original"]]);
   const saved = [{ text: "rewritten", timestamp: 21, opening: true, source: "original" }];
   assert.deepEqual(projectPlannerFollowUps(messages, sources, saved, { replay: true, skipFirst: false }).followUps,
@@ -243,7 +207,7 @@ test("a steer persisted only as message_start still suppresses its optimistic bu
     JSON.stringify({ type: "message_start", message: { id: "steer", role: "user", content: [{ type: "text", text: "Stopped steer" }] } }),
   ].join("\n");
   const messages: ChatMessage[] = [{ id: "goal", role: "user", text: "Initial Goal" },
-    { id: "steer", role: "user", text: "Stopped steer" }];
+    { id: "steer", role: "user", text: "Stopped steer", plannerSteerId: "request" }];
   const { followUps } = projectPlannerFollowUps(messages, new Map(), recordedPlannerTurns(savedPlannerOutput),
     { replay: true, skipFirst: true });
   assert.deepEqual(followUps, []);
@@ -258,7 +222,7 @@ test("a partial transcript window keeps a later steer when the header is absent"
   assert.equal(skipsFirstPersistedTurn([], "Initial goal"), false);
   // Editing a saved turn can persist the prompt's attachment XML even though
   // the conversation header shows only the clean text.
-  assert.equal(skipsFirstPersistedTurn(['<file name="a.txt">content</file>Initial goal'], "Initial goal"), true);
+  assert.equal(skipsFirstPersistedTurn(['<file name="a.txt">content</file>Initial goal'], "Initial goal"), false);
   assert.equal(skipsFirstPersistedTurn(['<file name="a.txt">content</file>Steer'], "Initial goal"), false);
 });
 
@@ -273,7 +237,7 @@ test("an ordinary turn quoting a Planner marker stays literal in display and rep
 
 test("Planner transport identity survives replay but is absent from model context", () => {
   const id = "12345678-1234-4234-8234-123456789abc";
-  const text = "Current graph node status:\n- worker: completed\n\ninspect 🚀";
+  const text = "inspect 🚀";
   const image = { type: "image", mimeType: "image/png", data: "abc" };
   const messages = [{ role: "user", piNPlannerSteerId: id, content: [{ type: "text", text }, image] },
     { role: "assistant", content: [{ type: "text", text }] }];
@@ -439,7 +403,9 @@ test("a recorded Planner cut hides only the removed submissions including optimi
     { type: "planner_steer_submitted", sequence: 2, timestamp: 2, planning_id: "p1", request_id: "keep", instruction: "same" },
     { type: "planner_steer_submitted", sequence: 3, timestamp: 3, planning_id: "p1", request_id: "pending", instruction: "queued" },
     { type: "planner_conversation_edited", sequence: 4, timestamp: 4, old_instruction: "same", instruction: "replacement",
-      planner_cut: { removed_planning_ids: [], removed_input_sequences: [1, 3], prefix: { planning_id: "p1", request_id: "drop" } } },
+      planner_cut: {
+        replacement: { planning_id: "p2", request_id: "edit-406" },
+        removed_planning_ids: [], removed_input_sequences: [1, 3], prefix: { planning_id: "p1", request_id: "drop" } } },
     { type: "planner_steer_submitted", sequence: 5, timestamp: 5, planning_id: "p2", request_id: "new", instruction: "same" },
   ];
   const local = [{ id: "local", role: "user" as const, text: "queued", plannerSteerId: "pending", plannerAttemptId: "p1" }];
@@ -459,7 +425,9 @@ test("plannerSteerRows drops steers from branches abandoned by planner_conversat
     { type: "planner_steer_submitted", sequence: 4, timestamp: 4, planning_id: "p2", request_id: s2, instruction: "abandoned steer on p2" },
     { type: "planner_steer_status", sequence: 5, timestamp: 5, planning_id: "p2", request_id: s2, status: "unknown" },
     { type: "graph_revised", sequence: 6, timestamp: 6, planning_id: "p2", planning: { planningId: "p2", goal: "turn 2", createdAt: 4 } as never },
-    { type: "planner_conversation_edited", sequence: 7, timestamp: 7, old_instruction: "turn 2", instruction: "turn 2 revised", first_turn: false },
+    { type: "planner_conversation_edited", sequence: 7, timestamp: 7, old_instruction: "turn 2", instruction: "turn 2 revised", first_turn: false, planner_cut: {
+      replacement: { planning_id: "p3", request_id: "edit-426" },
+      removed_planning_ids: ["p2"], removed_input_sequences: [4] } },
     { type: "planner_steer_submitted", sequence: 8, timestamp: 8, planning_id: "p3", request_id: s3, instruction: "new steer on p3" },
     { type: "planner_steer_status", sequence: 9, timestamp: 9, planning_id: "p3", request_id: s3, status: "queued" },
   ];
@@ -475,7 +443,9 @@ test("plannerSteerRows drops steers from branches abandoned by planner_conversat
   );
   const firstTurnEdited = [
     ...events,
-    { type: "planner_conversation_edited", sequence: 10, timestamp: 10, old_instruction: "initial", instruction: "new initial", first_turn: true },
+    { type: "planner_conversation_edited", sequence: 10, timestamp: 10, old_instruction: "initial", instruction: "new initial", first_turn: true, planner_cut: {
+      replacement: { planning_id: "p4", request_id: "edit-442" },
+      removed_planning_ids: ["p1","p2","p3"], removed_input_sequences: [2,4,7,8] } },
   ];
   assert.deepEqual(
     plannerSteerRows(firstTurnEdited, local, { planning: false, visibleIds: new Set<string>() }),
@@ -484,35 +454,19 @@ test("plannerSteerRows drops steers from branches abandoned by planner_conversat
   );
 });
 
-test("a legacy RPC envelope copied from ordinary prompt text never proves Planner delivery", async () => {
+test("outer RPC IDs and prompt text never prove Planner delivery", async () => {
   const { parseTranscriptChunkLines } = await import("../src/services/transcriptParser.ts");
   const { freshSegmentState } = await import("../src/services/planningSegments.ts");
-  const { activePlannerOutput } = await import("../src/lib/plannerOutput.ts");
   const id = "12345678-1234-4234-8234-123456789abc";
   const content = "literal\n\n<pi-n-steer-id>" + id + "</pi-n-steer-id>";
-  // v2.8.5 stamped piNRequestId even for session.prompt(content, { source: "rpc" }).
   const line = (timestamp?: number) => JSON.stringify({ type: "message_start", piNRequestId: id,
     message: { role: "user", timestamp, content } });
   const output = (source: string, timestamp?: number) => [
     JSON.stringify({ type: "pi_n_planning_source", planningId: source, startOffset: 0 }), line(timestamp),
   ].join("\n");
-  const submitted = { type: "planner_steer_submitted", sequence: 1, timestamp: 10, planning_id: "plan", request_id: id };
-  const consumed = { type: "planner_steer_status", sequence: 2, timestamp: 30, planning_id: "plan", request_id: id, status: "consumed" };
-  const valid = legacyPlannerReceipts(indexExecutionEvents([submitted, consumed]).planner);
-  for (const events of [[], [submitted], [consumed], [consumed, submitted],
-    [submitted, { ...consumed, status: "accepted" }], [submitted, { ...consumed, planning_id: "other" }],
-    [{ ...submitted, receipt_in_metadata: true }, consumed]]) {
-    assert.equal(legacyPlannerReceipts(indexExecutionEvents(events).planner), undefined);
-  }
-  for (const [raw, receipts] of [
-    [output("plan", 20), undefined], [output("plan", 9), valid], [output("plan", 31), valid],
-    [output("plan"), valid], [output("other", 20), valid], [line(20), valid],
-  ] as const) {
-    assert.deepEqual(plannerUserTurns(raw, receipts), [content]);
-    assert.equal(recordedPlannerTurns(raw, receipts)[0].steerId, undefined);
-    assert.equal(recordedPlannerTurns(raw, receipts).filter(row => row.steerId).length, 0);
-    assert.equal(activePlannerOutput(raw, [{ old_instruction: "literal" }], { receipts }), raw);
-    assert.deepEqual(plannerUserTurns(activePlannerOutput(raw, [{ old_instruction: content }], { receipts })), []);
+  for (const raw of [output("plan", 20), output("plan"), line(20)]) {
+    assert.deepEqual(plannerUserTurns(raw), [content]);
+    assert.equal(recordedPlannerTurns(raw)[0].steerId, undefined);
   }
   const state = freshSegmentState({ source: "plan", startOffset: 0, text: line(20) });
   const parsed = parseTranscriptChunkLines([line(20)], [], state.pendingTools, state, { showUserTurns: true, skipFirstUser: false });
@@ -524,62 +478,4 @@ test("a legacy RPC envelope copied from ordinary prompt text never proves Planne
     { showUserTurns: true, skipFirstUser: false, executionId: "execution" });
   assert.equal(execution.currentItems[0].content, content);
   assert.equal(execution.currentItems[0].steerRequestId, id);
-});
-
-test("confirmed legacy Planner steers survive paging, edits and parse caching without shifting raw offsets", async () => {
-  const { parseTranscriptChunkLines } = await import("../src/services/transcriptParser.ts");
-  const { freshSegmentState, splitPlanningSegments } = await import("../src/services/planningSegments.ts");
-  const { activePlannerOutput } = await import("../src/lib/plannerOutput.ts");
-  const { windowFromPage, prependTranscriptPage } = await import("../src/services/transcriptWindow.ts");
-  const { composePlanningOutput } = await import("../src/services/transcriptCache.ts");
-  const { readTranscriptParse, writeTranscriptParse } = await import("../src/services/transcriptParseCache.ts");
-  const id = "12345678-1234-4234-8234-123456789abc";
-  const receipts = legacyPlannerReceipts(indexExecutionEvents([
-    { type: "planner_steer_submitted", sequence: 1, timestamp: 10, planning_id: "plan", request_id: id },
-    { type: "planner_steer_status", sequence: 2, timestamp: 30, planning_id: "plan", request_id: id, status: "consumed" },
-  ]).planner);
-  assert.ok(receipts);
-  const marker = "\n\n<pi-n-steer-id>" + id + "</pi-n-steer-id>";
-  const hint = "\n\n[Image: original 3000x2000, displayed at 1500x1000.]";
-  const text = "检查" + marker;
-  const image = { type: "image", mimeType: "image/png", data: "abc" };
-  const message = { role: "user", timestamp: 20, content: [{ type: "text", text: text + marker + hint }, image] };
-  const start = JSON.stringify({ type: "message_start", piNRequestId: id, message });
-  const end = JSON.stringify({ type: "message_end", piNRequestId: id, message });
-  const modern = JSON.stringify({ type: "message_start", piNRequestId: id, message: { ...message, piNPlannerSteerId: id } });
-  const raw = [start, end, modern, ""].join("\n");
-  const at = start.lastIndexOf(id) + 7;
-  const totalBytes = Buffer.byteLength(raw);
-  const offset = Buffer.byteLength(raw.slice(0, at));
-  const tail = windowFromPage({ content: raw.slice(at), startOffset: offset, nextOffset: totalBytes, totalBytes }, true);
-  const compose = (window: typeof tail) => composePlanningOutput(["plan"], new Map([["plan", window]]));
-  assert.deepEqual(plannerUserTurns(compose(tail), receipts), [text, text + marker], "an end-only tail still restores the row");
-  const joined = prependTranscriptPage(tail, { content: raw.slice(0, at), startOffset: 0, nextOffset: offset, totalBytes });
-  const output = compose(joined);
-  assert.deepEqual(plannerUserTurns(output, receipts), [text, text + marker]);
-  assert.equal(recordedPlannerTurns(output, receipts)[0].steerId, id);
-  const revision = (content: string) => compose(windowFromPage({
-    content, startOffset: 0, nextOffset: Buffer.byteLength(content), totalBytes: Buffer.byteLength(content),
-  }, true));
-  assert.deepEqual(recordedPlannerTurns(revision(start), receipts).map(row => row.steerId), [id]);
-  const extended = JSON.stringify({ type: "message_start",
-    message: { ...message, content: [...message.content, { type: "text", text: "extension note" }] } });
-  const extensionOutput = revision(extended);
-  assert.deepEqual(plannerUserTurns(extensionOutput, receipts), [text + "\nextension note"]);
-  assert.deepEqual(plannerUserTurns(activePlannerOutput(extensionOutput,
-    [{ old_instruction: text + "\nextension note" }], { receipts })), []);
-  const [segment] = splitPlanningSegments(output)!;
-  assert.equal(segment.text, raw);
-  const state = freshSegmentState(segment);
-  const options = { showUserTurns: true, skipFirstUser: false, legacyPlannerSteers: receipts.plan };
-  const parsed = parseTranscriptChunkLines(segment.text.trimEnd().split("\n"), [], state.pendingTools, state, options);
-  assert.deepEqual(parsed.currentItems.map(item => item.content), [text, text + marker]);
-  assert.equal(parsed.currentItems[0].id, "msg-" + id);
-  assert.deepEqual(parsed.currentItems[0].images, [image]);
-  assert.equal(parsed.currentItems[1].userTurnOffset, Buffer.byteLength(start + "\n" + end + "\n"));
-  assert.equal(parsed.endByteOffset, totalBytes);
-  writeTranscriptParse("legacy:planning", "plan", { text: raw, startOffset: 0,
-    parsedChars: raw.length, items: parsed.currentItems, state }, options);
-  assert.ok(readTranscriptParse("legacy:planning", "plan", raw, 0, options));
-  assert.equal(readTranscriptParse("legacy:planning", "plan", raw, 0, { ...options, legacyPlannerSteers: undefined }), undefined);
 });

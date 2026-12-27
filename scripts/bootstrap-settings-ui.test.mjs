@@ -1,3 +1,6 @@
+import { fixtureFileChanges } from "./fixtures/current-api.mjs";
+import { homeFixture, planningActivity, runFixture, settledFixture, workerActivity } from "./fixtures/run-snapshot.ts";
+import { emptyMcpCatalog, fixturePoll, completeFrame, missingRun, routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import test, { before, after, describe } from "node:test";
 import { connectOrLaunchBrowser } from "./fixtures/ui-browser.mjs";
@@ -8,9 +11,10 @@ let server, browser, origin;
 const repository = "/responsiveness";
 const config = { repository, model: "test/old", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, autoApprove: false };
 const info = { path: repository, name: "Responsiveness", branch: "main", clean: true, head: "" };
-const empty = { runId: "", config: null, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
-  executions: [], events: [], mergers: [], plan: null, approved: false, paused: false, base: "", feedbackCounts: {} };
-const fast = { ...empty, runId: "fast", config, phase: "completed", originalGoal: "Available conversation", graph: empty.graph };
+const empty = homeFixture();
+
+const fast = { ...empty, ...settledFixture("fast", 1), config, phase: "completed", originalGoal: "Available conversation", graph: empty.graph };
+const directDraft = (runId, cursor) => runFixture(runId, cursor, { approvalSequence: 7, allow: ["approve"] });
 const summary = snapshot => ({ runId: snapshot.runId, repository: snapshot.config?.repository ?? repository,
   title: snapshot.title || snapshot.originalGoal, phase: snapshot.phase, planType: snapshot.planType,
   hasActiveExecutions: snapshot.executions.some(execution => execution.status === "running") });
@@ -37,7 +41,7 @@ async function app(handler, projects = [{ id: repository, path: repository, name
     localStorage.setItem("pi_n_language_v1", "en");
     localStorage.setItem("pi_n_data_path", "/mock");
     const scoped = key => ["pi_n_workspace_runs", "pi_n_run_labels", "pi_n_run_modes", "pi_n_config"].includes(key)
-      ? `pi-n-format-1:/mock:${key}` : key;
+      ? `pi-n-format-v1:/mock:${key}` : key;
     if (projects !== null) localStorage.setItem("pi_n_projects", JSON.stringify(projects));
     if (cachedRuns) localStorage.setItem(scoped("pi_n_workspace_runs"), JSON.stringify(cachedRuns));
     localStorage.setItem(scoped("pi_n_config"), JSON.stringify({ ...config, model: "stale/browser-model" }));
@@ -56,20 +60,19 @@ async function app(handler, projects = [{ id: repository, path: repository, name
     }
   }, { projects, config, cachedRuns, connectedEvents, storageHints });
   const errors = [], calls = [];
-  await context.route("**/api/*", async route => {
+  await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     calls.push({ command, body });
     if (await handler(route, command, body)) return;
-    const defaults = { bootstrap, history: fast, snapshot: fast, load_run: fast, snapshot_if_changed: { version: "fixed", snapshot: null },
-      conversation_revisions: body.runIds?.map(() => 0),
+    const defaults = { bootstrap, history: fast, snapshot: fast, load_run: fast, snapshot_if_changed: fixturePoll(body, fast),
+      conversation_revisions: body.runIds?.map(() => 1),
       get_execution_output: { runId: body.runId, executionId: body.executionId, content: "", startOffset: 0,
         nextOffset: 0, totalBytes: 0, complete: true, status: "completed" },
-      get_file_changes: { runId: body.runId, executionId: null, executionIds: body.executionIds ?? null,
-        summary: { files: [], totalFiles: 0, addedCount: 0, modifiedCount: 0, deletedCount: 0, renamedCount: 0,
-          totalAdditions: 0, totalDeletions: 0, isRunning: false } },
+      get_file_changes: fixtureFileChanges(body),
       repository_status: { repository, valid: true, error: null }, list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
       storage_usage: { dataBytes: 1024, workspaceBytes: 0, engineBytes: 0, partial: false },
-      provider_auth: catalog, extension_command: { instance: "standalone", commands: [] }, pi_extensions: { globalDirectory: "mock", extensions: [] } };
+      provider_auth: catalog, extension_command: { instance: "standalone", commands: [] }, pi_extensions:
+        body.operation === "mcp_catalog" ? emptyMcpCatalog : { globalDirectory: "mock", extensions: [] } };
     if (!Object.hasOwn(defaults, command)) errors.push(`Unexpected API: ${command}`);
     await route.fulfill({ headers: connectedEvents ? { "x-pi-n-events": "1" } : {}, json: { result: defaults[command] ?? null } });
   });
@@ -118,11 +121,11 @@ function recoveryGraph(status = "running") {
   const planning = { planningId: "graph-followup", runId, repository, status, planType: "graph",
     createdAt: 2, goal: "Continue the existing graph", roles: {}, modelDuration: 0, totalPlanningDuration: 0 };
   const graph = { nodes: Array.from({ length: 80 }, (_, i) => ({ id: `task-${i}`, task: `Task ${i}` })), edges: [] };
-  return { ...empty, runId, config, phase: "running", planType: "graph", approved: true, originalGoal: "Existing large graph", graph,
+  return { ...empty, ...runFixture(runId, 2, status === "running" ? planningActivity : {}), config, phase: "running", planType: "graph", approved: true, originalGoal: "Existing large graph", graph,
     planningId: planning.planningId, planning,
     nodes: Object.fromEntries(graph.nodes.map(node => [node.id, { status: "completed", revision: 2 }])),
     executions: Array.from({ length: 148 }, (_, i) => ({ id: `attempt-${i}`, node: `task-${i % 80}`, status: "success", output: "", startedAt: 1, endedAt: 2 })),
-    events: [{ type: "planning_started", sequence: 1, plan_type: "graph" }, { type: "routed", sequence: 2, plan_type: "graph" }] };
+    events: [{ type: "planning_started", sequence: 1, timestamp: 1, plan_type: "graph" }, { type: "routed", sequence: 2, timestamp: 2, plan_type: "graph" }] };
 }
 
 function planningPage(body, planningId) {
@@ -140,7 +143,7 @@ test("Desktop appearance follows system changes until a saved or sidebar overrid
   const { context, page, errors } = await app(async (route, command, body) => {
     if (command !== "save_config") return false;
     assert.equal("theme" in body.config, false);
-    await route.fulfill({ json: { result: { ...bootstrap, config: body.config } } });
+    await route.fulfill({ json: { result: { ...bootstrap, snapshot: body.runId ? fast : empty, config: body.config } } });
     return true;
   });
   const desktop = page.getByRole("region", { name: "Desktop settings" });
@@ -707,10 +710,30 @@ test('Integrations adds T3 only on click and offers a single executable in deskt
   } finally { await context.close(); }
 });
 
+test("a mismatched project MCP reply leaves Settings usable and retryable", async () => {
+  let malformed = true;
+  const { context, page } = await app(async (route, command, body) => {
+    if (!malformed || command !== "pi_extensions" || body.operation !== "mcp_catalog") return false;
+    await route.fulfill({ json: { result: { globalDirectory: "mock", extensions: [] } } });
+    return true;
+  });
+  try {
+    await openSettings(page);
+    const error = page.locator(".project-mcp-settings [role=alert]");
+    await error.waitFor();
+    assert.ok(await page.locator(".save-config-btn").isEnabled());
+    malformed = false;
+    await page.getByRole("button", { name: "Refresh MCP server list" }).click();
+    await error.waitFor({ state: "detached" });
+    await page.locator(".settings-cancel-btn").click();
+    await page.locator(".settings-modal").waitFor({ state: "detached" });
+  } finally { await context.close(); }
+});
+
 test("Settings dropdowns close on a second click without changing the selection", async () => {
   const { context, page } = await app(async (route, command, body) => {
     if (command !== "pi_extensions") return false;
-    const result = body.operation === "mcp_catalog" ? { servers: [] } : { extensions: [], codeMode: "auto" };
+    const result = body.operation === "mcp_catalog" ? emptyMcpCatalog : { globalDirectory: "test", extensions: [], codeMode: "auto" };
     await route.fulfill({ json: { result } });
     return true;
   });
@@ -752,7 +775,7 @@ test("Harness offers four Code Mode options and persists the OpenAI override ind
       const override = reads >= 2;
       await route.fulfill({ json: { result: { errorCount: 0, autoEnableCodemode: !override,
         policySource: override ? "project" : undefined, needsManualDiscovery: override, servers: [
-          { name: "docs", enabled: false, sources: ["global", "project"], exposure: "direct" },
+          { name: "docs", enabled: false, sources: ["global", "project"], exposure: "direct", hasToolOverrides: false },
           { name: "search", enabled: true, sources: ["dedicated"], exposure: "codemode", hasToolOverrides: true },
         ] } } });
       return true;
@@ -765,7 +788,7 @@ test("Harness offers four Code Mode options and persists the OpenAI override ind
       writes.push([body.codeMode, body.enabled]);
       codeMode = body.codeMode;
     }
-    await route.fulfill({ json: { result: { extensions: [], mcpAutoCodemode: codeMode !== "off", codeMode, openaiCodeModeOnly } } });
+    await route.fulfill({ json: { result: { globalDirectory: "test", extensions: [], codeMode, openaiCodeModeOnly } } });
     return true;
   });
   try {
@@ -833,7 +856,7 @@ test("Harness offers four Code Mode options and persists the OpenAI override ind
 });
 
 test("Fast uses the standard extension actions and configures scope separately from Add", async () => {
-  const entry = { id: "pi-n:fast", name: "pi-n-fast", source: "pi-n:fast", bundled: true, enabled: false, fastScope: "session" };
+  const entry = { id: "pi-n:fast", name: "pi-n-fast", source: "pi-n:fast", path: "fast.ts", required: false, bundled: true, enabled: false, fastScope: "session" };
   const writes = [];
   const { context, page } = await app(async (route, command, body) => {
     if (command !== "pi_extensions" || body.operation === "mcp_catalog") return false;
@@ -875,7 +898,7 @@ test("Fast uses the standard extension actions and configures scope separately f
 });
 
 test("Web Search dropdown skips unavailable routes and stays clickable above the extension dialog", async () => {
-  const extension = { id: "npm:pi-better-web-search", name: "Web Search", source: "npm", bundled: true, enabled: true };
+  const extension = { id: "npm:pi-better-web-search", name: "Web Search", source: "npm", path: "search.ts", required: false, bundled: true, enabled: true };
   const settings = { providers: [{ id: "exa", name: "Exa", available: true, enabled: true, fetch: true }],
     search: "exa", fetch: "keenable", locked: null, publicAllowed: false };
   const changes = [];
@@ -914,11 +937,11 @@ test("Web Search dropdown skips unavailable routes and stays clickable above the
 });
 
 test("extension toggles preview independently and retry only the failed selection", async () => {
-  const entries = ['A', 'B'].map(name => ({ id: name, name, source: 'fixture', path: name, enabled: false }));
+  const entries = ['A', 'B'].map(name => ({ id: name, name, source: 'fixture', path: name, enabled: false, required: false, bundled: false }));
   const result = () => ({ globalDirectory: 'test', extensions: entries });
   const writes = [];
   const { context, page } = await app(async (route, command, body) => {
-    if (command !== 'pi_extensions') return false;
+    if (command !== 'pi_extensions' || body.operation === 'mcp_catalog') return false;
     if (body.operation === 'catalog') await route.fulfill({ headers: { 'x-pi-n-instance': '11111111-1111-1111-1111-111111111111' }, json: { result: result() } });
     else writes.push(route);
     return true;
@@ -1134,6 +1157,7 @@ test("startup restores a running Graph follow-up from its own snapshot without r
     else if (command === "list_plannings") result = [hint];
     else if (command === "get_planning") result = hint;
     else if (command === "snapshot") result = current;
+    else if (command === "snapshot_if_changed") result = fixturePoll(body, current);
     else if (command === "get_planning_output") result = planningPage(body, hint.planningId);
     else return false;
     await route.fulfill({ json: { result } }); return true;
@@ -1160,8 +1184,8 @@ test("startup restores a running Graph follow-up from its own snapshot without r
 test("authoritative polling resolves a recovered route without a browser routed event", { timeout: 30_000 }, async () => {
   const graph = recoveryGraph();
   const { planType: _route, ...hint } = graph.planning;
-  let current = { ...empty, runId: graph.runId, config, phase: "planning", planningId: hint.planningId, planning: hint,
-    events: [{ type: "planning_started", sequence: 1 }] };
+  let current = { ...empty, ...runFixture(graph.runId, 1, planningActivity), config, phase: "planning", planningId: hint.planningId, planning: hint,
+    events: [{ type: "planning_started", sequence: 1, timestamp: 1 }] };
   const { context, page, errors } = await app(async (route, command, body) => {
     let result;
     if (command === "bootstrap") result = { ...recoveryBootstrap(current), snapshot: current };
@@ -1178,7 +1202,7 @@ test("authoritative polling resolves a recovered route without a browser routed 
   try {
     await page.getByRole("region", { name: "Planning activity" }).getByText("Recovered Graph follow-up", { exact: true }).waitFor();
     assert.equal(await page.locator(".route-decision-pill").count(), 0);
-    current = { ...graph, approved: false, phase: "awaiting_approval", planning: { ...graph.planning, status: "success" } };
+    current = { ...graph, ...runFixture(graph.runId, 2, { approvalSequence: 2, turnOutcome: { status: "awaiting_approval", sequence: 2 } }), approved: false, phase: "awaiting_approval", planning: { ...graph.planning, status: "success" } };
     await page.clock.runFor(2500);
     await until(async () => await page.locator(".graph-canvas .task-node").count() === 80);
     assert.equal(await page.locator(".route-decision-pill").count(), 0);
@@ -1321,7 +1345,7 @@ for (const withdrawn of [false, true]) test(
         await until(() => !!pendingSave);
         assert.equal(pendingSave.config.model, "test/new");
         assert.equal(await confirming.isDisabled(), true, "don't send before the chosen model is persisted");
-        await pendingSave.route.fulfill({ json: { result: { ...bootstrap, config: pendingSave.config } } });
+        await pendingSave.route.fulfill({ json: { result: { ...bootstrap, snapshot: empty, config: pendingSave.config } } });
         await reopened.waitForFunction(() => !document.querySelector('[data-testid="composer-model-selector"]').hasAttribute("aria-busy"));
         await selector.getByText("new", { exact: true }).waitFor();
         assert.equal(await reopened.getByRole("button", { name: "Send message", exact: true }).isEnabled(), true);
@@ -1334,13 +1358,13 @@ for (const withdrawn of [false, true]) test(
   },
 );
 
-test("Feedback defaults on and is staged until saved, then survives reopening and reload", { timeout: 30_000 }, async () => {
+test("Feedback defaults off and is staged until saved, then survives reopening and reload", { timeout: 30_000 }, async () => {
   let saved = { ...config };
   let saves = 0;
   const { context, page, errors } = await app(async (route, command, body) => {
     if (command === "bootstrap" || command === "save_config") {
       if (command === "save_config") { saved = body.config; saves++; }
-      await route.fulfill({ json: { result: { ...bootstrap, config: saved } } });
+      await route.fulfill({ json: { result: { ...bootstrap, snapshot: command === "bootstrap" || body.runId ? fast : empty, config: saved } } });
       return true;
     }
     return false;
@@ -1349,25 +1373,25 @@ test("Feedback defaults on and is staged until saved, then survives reopening an
     await openSettings(page);
     const feedback = () => page.getByRole("checkbox", { name: "Enable Feedback", exact: true });
     const budget = () => page.getByRole("spinbutton", { name: "Feedback rework budget", exact: true });
-    assert.equal(await feedback().isChecked(), true);
-    assert.equal(await budget().isEnabled(), true);
-    await feedback().uncheck();
+    assert.equal(await feedback().isChecked(), false);
     assert.equal(await budget().isDisabled(), true);
+    await feedback().check();
+    assert.equal(await budget().isEnabled(), true);
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await openSettings(page);
-    assert.equal(await feedback().isChecked(), true);
-    assert.equal(saves, 0);
-    await feedback().uncheck();
-    await page.getByRole("button", { name: "Save", exact: true }).click();
-    await page.locator(".settings-modal").waitFor({ state: "hidden" });
-    assert.equal(saved.feedbackEnabled, false);
-    await page.reload({ waitUntil: "domcontentloaded" });
-    await openSettings(page);
     assert.equal(await feedback().isChecked(), false);
+    assert.equal(saves, 0);
     await feedback().check();
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await page.locator(".settings-modal").waitFor({ state: "hidden" });
     assert.equal(saved.feedbackEnabled, true);
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await openSettings(page);
+    assert.equal(await feedback().isChecked(), true);
+    await feedback().uncheck();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await page.locator(".settings-modal").waitFor({ state: "hidden" });
+    assert.equal(saved.feedbackEnabled, false);
     assert.equal(saved.maxFeedback, config.maxFeedback);
     assert.equal(saves, 2);
     assert.deepEqual(errors, []);
@@ -1377,7 +1401,7 @@ test("Feedback defaults on and is staged until saved, then survives reopening an
 test("Feedback opt-out preserves old session edges and hides the legend only for disabled sessions", { timeout: 30_000 }, async () => {
   let saved = { ...config, feedbackEnabled: true };
   const makeRun = (runId, enabled, legacy = false) => ({
-    ...empty, runId, config: { ...config, ...(legacy ? {} : { feedbackEnabled: enabled }) },
+    ...empty, ...runFixture(runId, 1), config: { ...config, ...(legacy ? {} : { feedbackEnabled: enabled }) },
     planType: "graph", approved: true, paused: true, phase: "paused",
     originalGoal: `Goal ${runId}`, graph: { nodes: [{ id: "a", task: "Build" }, { id: "b", task: "Review" }],
       edges: [{ from: "a", to: "b", feedback: false }, ...(enabled ? [{ from: "b", to: "a", feedback: true }] : [])] },
@@ -1389,9 +1413,10 @@ test("Feedback opt-out preserves old session edges and hides the legend only for
     let result;
     if (command === "bootstrap") result = { ...bootstrap, config: saved, snapshot: runs.fast, runs: Object.keys(runs), conversations: Object.values(runs).map(summary) };
     else if (["history", "snapshot", "load_run"].includes(command)) result = runs[body.runId] ?? runs.fast;
+    else if (command === "snapshot_if_changed") result = fixturePoll(body, runs[body.runId]);
     else if (command === "save_config") {
       saved = body.config;
-      result = { ...bootstrap, config: saved, snapshot: runs[body.runId], runs: Object.keys(runs) };
+      result = { ...bootstrap, config: saved, snapshot: body.runId ? runs[body.runId] : empty, runs: Object.keys(runs) };
     } else return false;
     await route.fulfill({ json: { result } }); return true;
   });
@@ -1479,7 +1504,7 @@ test("prewarmed summaries render every sidebar card without histories or reposit
     assert.equal(await page.locator('[data-run-id="blank"] .is-resolving').count(), 0, "a blank title is resolved");
     assert.equal(calls.filter(call => call.command === "history").length, 0);
     assert.equal(calls.filter(call => call.command === "detect_repository").length, 0, "restoring a workspace needs no repository detection");
-    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-1:/mock:pi_n_workspace_runs"))), {
+    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock:pi_n_workspace_runs"))), {
       [repository]: ["slow", "blank"], "/other": ["foreign"],
     });
     assert.deepEqual(errors, []);
@@ -1488,9 +1513,9 @@ test("prewarmed summaries render every sidebar card without histories or reposit
 
 test("sidebar summaries seed live status and watchdogs without polling settled Runs", { timeout: 30_000 }, async () => {
   const snapshots = {
-    done: { ...fast, runId: "done" },
-    background: { ...fast, runId: "background", phase: "running" },
-    standalone: { ...fast, runId: "standalone", mergers: [{ id: "merger", status: "running", output: "" }] },
+    done: { ...fast, ...settledFixture("done", 1) },
+    background: { ...fast, ...runFixture("background", 1, { active: true, live: true, scheduling: true }), phase: "running" },
+    standalone: { ...fast, ...runFixture("standalone", 1, { active: true, live: true, activity: ["mergerRunning"] }), mergers: [{ id: "merger", node: "merger", status: "running", output: "" }] },
   };
   const summaries = Object.values(snapshots).map(snapshot => ({
     runId: snapshot.runId, repository, title: snapshot.runId, phase: snapshot.phase,
@@ -1513,7 +1538,7 @@ test("sidebar summaries seed live status and watchdogs without polling settled R
   try {
     await page.locator('[data-run-id="background"] .running-pulse').waitFor();
     const withDotWidth = await page.locator('[data-run-id="background"] .run-title-text').evaluate(el => el.getBoundingClientRect().width);
-    snapshots.background = { ...snapshots.background, phase: "completed" };
+    snapshots.background = { ...snapshots.background, ...settledFixture("background", 2), phase: "completed" };
     // No SSE change is delivered: the bounded watchdog must see completion.
     await page.clock.runFor(4500);
     await until(async () => await page.locator('[data-run-id="background"] .run-dot').count() === 0);
@@ -1530,7 +1555,7 @@ test("sidebar summaries seed live status and watchdogs without polling settled R
 });
 
 test('background Bash wait changes the footer and pauses the sidebar pulse until wake without a snapshot change', { timeout: 30_000 }, async () => {
-  const direct = { ...fast, runId: 'direct', planType: 'serial', phase: 'running',
+  const direct = { ...fast, ...runFixture('direct', 1, workerActivity), planType: 'serial', phase: 'running',
     graph: { ...fast.graph, nodes: [{ id: 'task', task: 'Run command' }] }, nodes: { task: { status: 'running' } },
     executions: [{ id: 'current', node: 'task', status: 'running', output: '' }] };
   let activity = [];
@@ -1602,14 +1627,14 @@ test("sidebar keeps the live dot through planning, follow-ups and standalone Mer
   const running = { id: "merger", node: "merger", status: "running", output: "" };
   const snapshots = {
     // The Planner turn owns the card before any node executes.
-    planning: { ...fast, runId: "planning", phase: "planning" },
+    planning: { ...fast, ...runFixture("planning", 1, { active: true, live: true }), phase: "planning" },
     // Source-direct work keeps `followup` while its executions still write.
-    followup: { ...fast, runId: "followup", phase: "followup", executions: [{ ...running, node: "edit" }] },
+    followup: { ...fast, ...runFixture("followup", 1, { live: true, active: true, activity: ["executionRunning"] }), phase: "followup", executions: [{ ...running, node: "edit" }] },
     // A settled source-direct edit also leaves `followup` behind it.
-    edited: { ...fast, runId: "edited", phase: "followup" },
+    edited: { ...fast, ...runFixture("edited", 1), phase: "followup" },
     // A standalone publication Merger leaves the Run phase `completed`.
-    standalone: { ...fast, runId: "standalone", mergers: [running] },
-    settled: { ...fast, runId: "settled" },
+    standalone: { ...fast, ...runFixture("standalone", 1, { active: true, live: true, activity: ["mergerRunning"] }), mergers: [running] },
+    settled: { ...fast, ...settledFixture("settled", 1) },
   };
   const summaries = [
     { runId: "planning", phase: "planning", hasActiveExecutions: false },
@@ -1663,11 +1688,11 @@ test("sidebar shows the pulse immediately on submit, clears it on detached compl
     }
     if (command === "plan_goal_stream") {
       await planGate;
-      const doneSnapshot = { ...fast, runId: "fresh-run", phase: "awaiting_approval", approved: false,
+      const doneSnapshot = { ...fast, ...runFixture("fresh-run", 1, { approvalSequence: 1, turnOutcome: { status: "awaiting_approval", sequence: 1 } }), phase: "awaiting_approval", approved: false,
         originalGoal: body.goal, graph: fast.graph };
       await route.fulfill({
         contentType: "text/event-stream",
-        body: `event: run_started\ndata: ${JSON.stringify({ runId: "fresh-run" })}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot: doneSnapshot })}\n\n`,
+        body: `event: run_started\ndata: ${JSON.stringify({ runId: "fresh-run" })}\n\nevent: complete\ndata: ${completeFrame(doneSnapshot)}\n\n`,
       });
       return true;
     }
@@ -1719,11 +1744,11 @@ test("sidebar shows the pulse immediately on submit, clears it on detached compl
 });
 
 test("paused sidebar cards stop pulsing after writers drain even with dirty descendants", { timeout: 30_000 }, async () => {
-  const paused = { ...fast, runId: "paused", phase: "paused", paused: true, approved: true,
+  const paused = { ...fast, ...runFixture("paused", 1), phase: "paused", paused: true, approved: true,
     originalGoal: "Paused work", graph: { nodes: [{ id: "qa", task: "Review" }], edges: [] },
     nodes: { qa: { status: "dirty", revision: 2 } } };
   const running = { id: "worker", node: "qa", status: "running", output: "" };
-  const snapshots = { paused, draining: { ...paused, runId: "draining", executions: [running] } };
+  const snapshots = { paused, draining: { ...paused, ...runFixture("draining", 1, { active: true, live: true, activity: ["executionRunning"] }), executions: [running] } };
   const summaries = Object.values(snapshots).map(snapshot => ({
     runId: snapshot.runId, repository, title: snapshot.runId, phase: snapshot.phase,
     hasActiveExecutions: snapshot.runId === "draining",
@@ -1748,7 +1773,7 @@ test("paused sidebar cards stop pulsing after writers drain even with dirty desc
     await page.locator('[data-run-id="paused"][aria-current="true"]').waitFor();
     assert.equal(await page.locator('[data-run-id="paused"] .running-pulse').count(), 0,
       "opening the paused snapshot must not turn the pulse back on");
-    snapshots.draining = { ...snapshots.draining, executions: [{ ...running, status: "paused" }] };
+    snapshots.draining = { ...snapshots.draining, ...runFixture("draining", 2), executions: [{ ...running, status: "paused" }] };
     await page.clock.runFor(2500);
     await until(async () => await page.locator('[data-run-id="draining"] .running-pulse').count() === 0);
     const drainPolls = () => calls.filter(call => call.command === "snapshot_if_changed" && call.body.runId === "draining").length;
@@ -1761,7 +1786,7 @@ test("paused sidebar cards stop pulsing after writers drain even with dirty desc
 });
 
 test("an unavailable card stays dormant until opened and then reports live publication phases", { timeout: 30_000 }, async () => {
-  const restored = { ...fast, runId: "damaged", planType: "graph", phase: "publishing", approved: true,
+  const restored = { ...fast, ...runFixture("damaged", 1, { live: true, active: true, activity: ["publishing"] }), planType: "graph", phase: "publishing", approved: true,
     originalGoal: "Publish", graph: { nodes: [{ id: "task", task: "Publish" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1 } },
     publication: { repository, heads: ["task"], status: "publishing", startedAt: 1 } };
@@ -1772,7 +1797,7 @@ test("an unavailable card stays dormant until opened and then reports live publi
     } } });
     else if (command === "snapshot" && body.runId === "damaged") await route.fulfill({ json: { result: restored } });
     else if (command === "snapshot_if_changed" && body.runId === "damaged") await route.fulfill({ json: { result: {
-      version: phase, snapshot: null, activity: [{ kind: "publication", nodes: [], phase }],
+      version: phase, snapshot: restored, activity: [{ kind: "publication", nodes: [], phase }],
     } } });
     else return false;
     return true;
@@ -1811,7 +1836,7 @@ test("first-launch workspace discovery is asynchronous and restores the detected
     assert.equal(await page.locator(".sidebar-skeleton-wrap").count(), 0, "discovery cannot block the sidebar");
     await discovery.fulfill({ json: { result: { path: "/discovered", name: "Discovered workspace" } } });
     await page.locator('[data-run-id="discovered"]').waitFor();
-    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-1:/mock:pi_n_config")).repository), "/discovered");
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock:pi_n_config")).repository), "/discovered");
     assert.equal(calls.filter(call => call.command === "save_config").length, 0, "discovery must not overwrite model defaults");
     assert.equal(await page.locator(".project-workspace-item").count(), 1);
     assert.deepEqual(errors, []);
@@ -1863,10 +1888,10 @@ test("first-launch discovery cannot be overwritten by an older settings response
     await until(() => !!saving);
     assert.equal(saving.config.maxFeedback, 3, "saving preserves the configured feedback budget");
     await discovery.fulfill({ json: { result: { path: "/discovered", name: "Discovered" } } });
-    await page.waitForFunction(() => JSON.parse(localStorage.getItem("pi-n-format-1:/mock:pi_n_config")).repository === "/discovered");
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock:pi_n_config")).repository === "/discovered");
     await saving.route.fulfill({ json: { result: { ...fresh, config: saving.config } } });
     await page.waitForFunction(() => document.querySelector(".save-config-btn")?.disabled === false);
-    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-1:/mock:pi_n_config")).repository), "/discovered");
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock:pi_n_config")).repository), "/discovered");
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
@@ -1879,7 +1904,7 @@ test("first-launch discovery never restores a deliberately empty workspace list"
     return true;
   }, []);
   try {
-    await page.waitForFunction(() => JSON.parse(localStorage.getItem("pi-n-format-1:/mock:pi_n_config")).repository === "");
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock:pi_n_config")).repository === "");
     assert.equal(calls.filter(call => call.command === "detect_repository").length, 0);
     assert.equal(await page.locator(".project-workspace-item").count(), 0);
     assert.deepEqual(errors, []);
@@ -1895,7 +1920,7 @@ test("sending without a workspace shows a working-folder banner and keeps Settin
     return true;
   }, []);
   try {
-    await page.waitForFunction(() => JSON.parse(localStorage.getItem("pi-n-format-1:/mock:pi_n_config"))?.repository === "");
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock:pi_n_config"))?.repository === "");
     const composer = page.locator(".landing-screen textarea");
     const draft = "Start a conversation";
     await composer.fill(draft);
@@ -1943,7 +1968,7 @@ test("empty authoritative summary index removes stale cached cards without reque
 
 test("conversation settings stay scoped and new conversations use defaults", { timeout: 30_000 }, async () => {
   const globalConfig = { ...config, model: "test/plain" };
-  const other = { ...fast, runId: "other", phase: "completed",
+  const other = { ...fast, ...settledFixture("other", 1), phase: "completed",
     originalGoal: "Other conversation", graph: fast.graph,
     config: { ...config, model: "test/old" },
     modelConfig: { model: "test/new", thinkingLevel: "high" } };
@@ -2002,7 +2027,7 @@ test("Settings outside a conversation changes defaults but not existing Runs", {
     if (command === "save_config") {
       assert.equal(body.runId, undefined);
       defaults = body.config;
-      await route.fulfill({ json: { result: { ...bootstrap, config: defaults } } }); return true;
+      await route.fulfill({ json: { result: { ...bootstrap, snapshot: body.runId ? fast : empty, config: defaults } } }); return true;
     }
     return false;
   });
@@ -2073,7 +2098,7 @@ test("a delayed Settings snapshot cannot overwrite newly saved role models", { t
     if (command !== "save_config") return false;
     assert.equal(body.runId, "fast");
     savedConfigs.push(body.config);
-    current = { ...current, modelConfig: { model: body.config.model, thinkingLevel: body.config.thinkingLevel, roleModels: body.config.roleModels } };
+    current = { ...current, ...runFixture("fast", current.eventCursor + 1, { turnOutcome: current.turnOutcome }), modelConfig: { model: body.config.model, thinkingLevel: body.config.thinkingLevel, roleModels: body.config.roleModels } };
     await route.fulfill({ json: { result: { ...bootstrap, snapshot: current } } });
     return true;
   });
@@ -2107,12 +2132,12 @@ test("a delayed Settings snapshot cannot overwrite newly saved role models", { t
 
 for (const action of ["Settings save", "conversation reopen"]) test(`a delayed ${action} cannot roll back a newer Run snapshot`, { timeout: 30_000 }, async () => {
   const saving = action === "Settings save";
-  const running = { ...fast, planType: "graph", phase: "running", approved: true,
+  const running = { ...fast, ...runFixture(fast.runId, 1, { active: true, live: true, scheduling: true, activity: ["nodeRunning"] }), planType: "graph", phase: "running", approved: true,
     graph: { ...fast.graph, nodes: [{ id: "task", task: "Work" }] },
     nodes: { task: { status: "running", revision: 1 } },
-    events: [{ type: "routed", sequence: 1, plan_type: "graph" }] };
-  const completed = { ...running, phase: "completed", nodes: { task: { status: "completed", revision: 1 } },
-    events: [...running.events, { type: "completed", sequence: 2 }] };
+    events: [{ type: "routed", sequence: 1, timestamp: 1, plan_type: "graph" }] };
+  const completed = { ...running, ...runFixture(fast.runId, 2, { turnOutcome: { status: "completed", sequence: 2 } }), phase: "completed", nodes: { task: { status: "completed", revision: 1 } },
+    events: [...running.events, { type: "completed", sequence: 2, timestamp: 2 }] };
   let pending, holdReopen = false, current = running;
   const { context, page, errors } = await app(async (route, command, body) => {
     if (command === "save_config" || (holdReopen && command === "snapshot" && body.runId === "fast")) {
@@ -2174,7 +2199,9 @@ test("only the latest Settings opening may adopt its refreshed role models", { t
     await until(() => pendingReads.length === 1);
     await page.getByRole("button", { name: "Close dialog", exact: true }).click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
-    current = { ...fast, modelConfig: { model: "test/new", thinkingLevel: "high", roleModels: {
+    current = { ...fast, ...runFixture(fast.runId, 2, { turnOutcome: fast.turnOutcome }),
+      events: [...fast.events, { type: "conversation_models_updated", sequence: 2, timestamp: 2, nodes: [] }],
+      modelConfig: { model: "test/new", thinkingLevel: "high", roleModels: {
       nodeAgent: { model: "test/new", thinkingLevel: "high" }, planner: { model: "test/plain", thinkingLevel: "off" },
     } } };
     await openSettings(page);
@@ -2216,7 +2243,7 @@ test("a stalled settings save releases busy state, preserves its draft and can r
   const { context, page, errors, calls } = await app(async (route, command, body) => {
     if (command !== "save_config") return false;
     saves++;
-    if (!stall) await route.fulfill({ json: { result: { ...bootstrap, config: body.config, repositoryInfo: null } } });
+    if (!stall) await route.fulfill({ json: { result: { ...bootstrap, snapshot: body.runId ? fast : empty, config: body.config, repositoryInfo: null } } });
     return true;
   });
   try {
@@ -2230,26 +2257,31 @@ test("a stalled settings save releases busy state, preserves its draft and can r
     await page.clock.fastForward(15_001);
     await page.waitForFunction(() => document.querySelector(".save-config-btn")?.disabled === false);
     assert.equal(await modelValue(page), "test/new", "timed-out save retains the model draft");
-    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-1:/mock:pi_n_config")).model), "test/old");
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock:pi_n_config")).model), "test/old");
     assert.match(await page.locator(".settings-modal").innerText(), /Saving settings timed out/);
     stall = false;
     await page.locator(".save-config-btn").click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
     assert.equal(saves, 2);
-    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-1:/mock:pi_n_config")).model), "test/new", "Settings outside a conversation commits global defaults");
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock:pi_n_config")).model), "test/new", "Settings outside a conversation commits global defaults");
     await openSettings(page);
     assert.equal(await modelValue(page), "test/new", "the accepted draft remains visible in Settings");
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
 
+const failedRun = (cursor, allow = []) => ({
+  ...runFixture("fast", cursor, { canResume: true, allow, turnOutcome: { status: "failed", sequence: 1 } }),
+  events: [{ type: "failed", sequence: 1, timestamp: 2, node: "task" }],
+});
+
 test("saving a Node Agent model synchronizes the failed Run before explicit Continue", { timeout: 30_000 }, async () => {
   const failedExecution = { id: "old-attempt", node: "task", revision: 1, attempt: 1, sessionId: "same-session",
     worktree: "/same-workspace", before: "base", after: null, status: "failed", output: "", outputBytes: 0,
     metrics: { model: "test/old", thinkingLevel: "off" }, startedAt: 1, completedAt: 2 };
-  let current = { ...empty, runId: "fast", config, planType: "graph", approved: true, phase: "needs_attention", canResume: true,
+  let current = { ...empty, ...failedRun(1, ["resume"]), config, planType: "graph", approved: true, phase: "needs_attention",
     originalGoal: "Recover with another model", graph: { nodes: [{ id: "task", task: "Finish the task" }], edges: [] },
-    plan: { executionBatches: [["task"]], terminals: ["task"], warnings: [] },
+    plan: { rootNodes: ["task"], executionBatches: [["task"]], terminals: ["task"], warnings: [] },
     nodes: { task: { status: "failed", revision: 1, head: null, instruction: "", error: "Provider quota exhausted" } },
     executions: [failedExecution] };
   let saved, resumes = 0;
@@ -2257,14 +2289,15 @@ test("saving a Node Agent model synchronizes the failed Run before explicit Cont
     let result;
     if (command === "bootstrap") result = { ...bootstrap, snapshot: current };
     else if (command === "history" || command === "snapshot" || command === "load_run") result = current;
+    else if (command === "snapshot_if_changed") result = fixturePoll(body, current, String(current.eventCursor));
     else if (command === "save_config") {
       assert.equal(body.runId, "fast", "settings target the visible conversation, not a backend default selection");
       saved = body.config;
-      current = { ...current, canResume: true, nodes: { task: { ...current.nodes.task, modelConfig: saved.roleModels.nodeAgent, modelRetry: true } } };
+      current = { ...current, ...failedRun(2, ["resume"]), nodes: { task: { ...current.nodes.task, modelConfig: saved.roleModels.nodeAgent } } };
       result = { ...bootstrap, config: saved, snapshot: current };
     } else if (command === "control") {
       assert.equal(body.action, "resume"); assert.equal(body.runId, "fast"); resumes++;
-      current = { ...current, canResume: false, phase: "running", nodes: { task: { ...current.nodes.task, status: "running", error: null } },
+      current = { ...current, ...runFixture("fast", 3, workerActivity), phase: "running", nodes: { task: { ...current.nodes.task, status: "running", error: null } },
         executions: [...current.executions, { ...failedExecution, id: "new-attempt", attempt: 2, status: "running",
           metrics: { model: saved.model, thinkingLevel: saved.thinkingLevel }, startedAt: 3, completedAt: null }] };
       result = current;
@@ -2302,17 +2335,18 @@ test("serial failure displays the saved retry model without rewriting the failed
   const failedExecution = { id: "old-attempt", node: "task", revision: 1, attempt: 1, sessionId: "same-session",
     worktree: repository, before: "base", after: null, status: "failed", output: "", outputBytes: 0,
     metrics: { model: "test/old", thinkingLevel: "off" }, startedAt: 1, completedAt: 2 };
-  let current = { ...empty, runId: "fast", config, planType: "serial", approved: true, phase: "needs_attention", canResume: true,
+  let current = { ...empty, ...failedRun(1), config, planType: "serial", approved: true, phase: "needs_attention",
     originalGoal: "Retry serial", graph: { nodes: [{ id: "task", task: "Finish the task" }], edges: [] },
-    nodes: { task: { status: "failed", revision: 1, head: null, instruction: "", error: "Provider failure" } },
+    nodes: { task: { status: "failed", canResume: true, revision: 1, head: null, instruction: "", error: "Provider failure" } },
     executions: [failedExecution] };
   const { context, page, errors } = await app(async (route, command, body) => {
     let result;
     if (command === "bootstrap") result = { ...bootstrap, snapshot: current };
     else if (command === "history" || command === "snapshot" || command === "load_run") result = current;
+    else if (command === "snapshot_if_changed") result = fixturePoll(body, current, String(current.eventCursor));
     else if (command === "save_config") {
       assert.equal(body.runId, "fast");
-      current = { ...current, nodes: { task: { ...current.nodes.task, modelConfig: body.config.roleModels.nodeAgent, modelRetry: true } } };
+      current = { ...current, ...failedRun(2), nodes: { task: { ...current.nodes.task, modelConfig: body.config.roleModels.nodeAgent } } };
       result = { ...bootstrap, snapshot: current };
     } else if (command === "get_execution_output") {
       result = { runId: "fast", executionId: body.executionId, content: "", startOffset: 0, nextOffset: 0, totalBytes: 0,
@@ -2336,18 +2370,19 @@ test("serial failure displays the saved retry model without rewriting the failed
 for (const planType of ["graph", "serial"]) {
  test(`${planType}: an unrecognized failure offers the appropriate continuation control despite a size warning`, { timeout: 30_000 }, async () => {
   const failed = { id: "unknown-attempt", node: "task", revision: 1, attempt: 1, sessionId: "session",
-    worktree: "/workspace", before: "base", after: null, status: "failed", output: "", outputBytes: 0,
+    worktree: "/workspace", before: "base", after: null, status: "failed", failureKind: "unknown", output: "", outputBytes: 0,
     startedAt: 1, completedAt: 2 };
-  let current = { ...empty, runId: "fast", config, planType, approved: true, phase: "needs_attention", canResume: true,
+  let current = { ...empty, ...failedRun(1, planType === "graph" ? ["resume"] : []), config, planType, approved: true, phase: "needs_attention",
     originalGoal: "Recover unknown failure", graph: { nodes: [{ id: "task", task: "Finish the task" }], edges: [] },
-    plan: { executionBatches: [["task"]], terminals: ["task"], warnings: [] },
-    nodes: { task: { status: "failed", canResume: true, revision: 1, head: null, instruction: "", error: "Unrecognized frobnicator error #843" } },
+    plan: { rootNodes: ["task"], executionBatches: [["task"]], terminals: ["task"], warnings: [] },
+    nodes: { task: { status: "failed", failureKind: "unknown", canResume: true, revision: 1, head: null, instruction: "", error: "Unrecognized frobnicator error #843" } },
     executions: [failed] };
   let resumes = 0;
   const { context, page, errors } = await app(async (route, command, body) => {
     let result;
     if (command === "bootstrap") result = { ...bootstrap, snapshot: current };
     else if (command === "history" || command === "snapshot" || command === "load_run") result = current;
+    else if (command === "snapshot_if_changed") result = fixturePoll(body, current, String(current.eventCursor));
     else if (command === "repository_status") result = { repository, valid: true, sizeLimitExceeded: true,
       error: "Legacy workspace size warning" };
     else if (command === "control") {
@@ -2356,7 +2391,7 @@ for (const planType of ["graph", "serial"]) {
       assert.equal(body.node, planType === "serial" ? "task" : undefined);
       assert.equal(body.instruction, undefined, "continuation does not append a user message");
       resumes++;
-      current = { ...current, canResume: false, phase: "running", nodes: { task: { ...current.nodes.task, canResume: false, status: "running", error: null } },
+      current = { ...current, ...runFixture("fast", 2, workerActivity), phase: "running", nodes: { task: { ...current.nodes.task, canResume: false, status: "running", error: null } },
         executions: [...current.executions, { ...failed, id: "retry", attempt: 2, status: "running", startedAt: 3, completedAt: null }] };
       result = current;
     } else if (command === "get_execution_output") {
@@ -2409,17 +2444,18 @@ test("a resumed failed node keeps virtualized tool cards evenly spaced", { timeo
   const failed = { id: "failed-attempt", node: "task", revision: 1, attempt: 1, sessionId: "session",
     worktree: "/workspace", before: "base", after: null, status: "failed", output: "", outputBytes: 0,
     startedAt: 1, completedAt: 2 };
-  let current = { ...empty, runId: "fast", config, planType: "graph", approved: true, phase: "needs_attention", canResume: true,
+  let current = { ...empty, ...failedRun(1, ["resume"]), config, planType: "graph", approved: true, phase: "needs_attention",
     originalGoal: "Recover", graph: { nodes: [{ id: "task", task: "Finish the task" }], edges: [] },
-    plan: { executionBatches: [["task"]], terminals: ["task"], warnings: [] },
+    plan: { rootNodes: ["task"], executionBatches: [["task"]], terminals: ["task"], warnings: [] },
     nodes: { task: { status: "failed", revision: 1, head: null, instruction: "", error: "Provider failed" } }, executions: [failed] };
   const { context, page, errors } = await app(async (route, command, body) => {
     let result;
     if (command === "bootstrap") result = { ...bootstrap, snapshot: current };
     else if (command === "history" || command === "snapshot" || command === "load_run") result = current;
+    else if (command === "snapshot_if_changed") result = fixturePoll(body, current, String(current.eventCursor));
     else if (command === "control") {
       assert.equal(body.action, "resume");
-      current = { ...current, canResume: false, phase: "running", nodes: { task: { ...current.nodes.task, status: "running", error: null } },
+      current = { ...current, ...runFixture("fast", 2, workerActivity), phase: "running", nodes: { task: { ...current.nodes.task, status: "running", error: null } },
         executions: [failed, { ...failed, id: "retry", attempt: 2, status: "running", outputBytes: bytes.length, startedAt: 3, completedAt: null }] };
       result = current;
     } else if (command === "get_execution_output") {
@@ -2461,7 +2497,7 @@ for (const phase of ["planning", "draft"]) test(
   `Direct startup keeps the follow-up in the composer while awaiting its task (${phase})`, { timeout: 30_000 }, async () => {
   // run_started retags the provisional draft before the first committed
   // snapshot. An interrupted stream may leave it there until the next poll.
-  const current = { ...empty, runId: "fast", config, planType: "serial", phase,
+  const current = { ...empty, ...runFixture("fast", 1, phase === "planning" ? planningActivity : {}), config, planType: "serial", phase,
     originalGoal: "First question", graph: empty.graph,
     ...(phase === "planning" ? { planningId: "routing", planning: { runId: "fast", planningId: "routing", planType: "serial",
       status: "running", repository, goal: "First question", createdAt: 1, roles: {} } } : {}) };
@@ -2559,7 +2595,7 @@ for (const outcome of ["unknown", "deleted", "malformed", "gateway", "empty-erro
         : { state: "completed", outcome: { status: 200, runId: "gone", planningId: "turn", projection: "planner" } }) };
       await route.fulfill({ json: { result } });
     } else if (command === "snapshot" && body.runId === "gone") {
-      await route.fulfill({ status: 404, json: { error: "Run not found" } });
+      await route.fulfill(missingRun);
     } else return false;
     return true;
   });
@@ -2599,7 +2635,7 @@ for (const outcome of ["unknown", "deleted", "malformed", "gateway", "empty-erro
 
 test("Direct approval waits for pending navigation to select its owner", { timeout: 30_000 }, async () => {
   const next = Promise.withResolvers();
-  let direct = { ...fast, runId: "direct", planType: "serial", phase: "planning", originalGoal: "Preparing",
+  let direct = { ...fast, ...runFixture("direct", 1, { active: true, live: true }), planType: "serial", phase: "planning", originalGoal: "Preparing",
     events: [{ type: "created", sequence: 1, timestamp: 1 }] };
   let loading = false, polled = false;
   const approvals = [];
@@ -2617,7 +2653,7 @@ test("Direct approval waits for pending navigation to select its owner", { timeo
       result = { version: direct.phase, snapshot: direct };
     } else if (command === "control") {
       approvals.push([body.action, body.runId, body.draftSequence]);
-      direct = { ...direct, approved: true, phase: "running" };
+      direct = { ...direct, ...runFixture(direct.runId, 8, { active: true, live: true }), approved: true, phase: "running" };
       result = direct;
     } else return false;
     await route.fulfill({ json: { result } });
@@ -2629,7 +2665,7 @@ test("Direct approval waits for pending navigation to select its owner", { timeo
     await page.locator('[data-run-id="direct"][aria-current="true"]').waitFor();
     await page.locator('[data-run-id="fast"]').click();
     await until(() => loading);
-    direct = { ...direct, phase: "awaiting_approval", approvalSequence: 7,
+    direct = { ...direct, ...directDraft(direct.runId, 7), phase: "awaiting_approval",
       graph: { nodes: [{ id: "task", task: "Late draft" }], edges: [] },
       nodes: { task: { status: "waiting", revision: 1 } },
       events: [...direct.events, { type: "draft_edited", sequence: 7, timestamp: 2 }] };
@@ -2649,8 +2685,8 @@ test("Direct approval waits for pending navigation to select its owner", { timeo
 
 for (const delayed of [false, true]) test(`Direct failed approval remains manual across another draft's approval (delayed=${delayed})`, { timeout: 30_000 }, async () => {
   const gate = Promise.withResolvers();
-  const runs = ["first", "second"].map(runId => ({ ...fast, runId, originalGoal: runId, planType: "serial",
-    phase: "awaiting_approval", approvalSequence: 7, graph: { nodes: [{ id: "task", task: runId }], edges: [] },
+  const runs = ["first", "second"].map(runId => ({ ...fast, ...directDraft(runId, 7), originalGoal: runId, planType: "serial",
+    phase: "awaiting_approval", graph: { nodes: [{ id: "task", task: runId }], edges: [] },
     nodes: { task: { status: "waiting", revision: 1 } }, events: [{ type: "created", sequence: 7, timestamp: 1 }] }));
   const approvals = [];
   const { context, page, errors } = await app(async (route, command, body) => {
@@ -2667,6 +2703,7 @@ for (const delayed of [false, true]) test(`Direct failed approval remains manual
         current.phase = "running";
         current.approved = true;
         current.events.push({ type: "approved", sequence: 8, timestamp: 2 });
+        Object.assign(current, runFixture(current.runId, 8, { active: true, live: true }));
         await route.fulfill({ json: { result: current } });
       }
     } else return false;
@@ -2699,11 +2736,15 @@ for (const action of ["create", "edit", "approve", "reopened"]) {
     const switching = action === "reopened";
     const creating = action === "create" || switching;
     const target = creating ? "created" : fast.runId;
-    const source = { ...fast, planType: "graph", approved: creating, phase: creating ? "completed" : "awaiting_approval",
-      approvalSequence: creating ? undefined : 1, graph: { nodes: [{ id: "task", task: "Work" }], edges: [] },
+    const graphSource = runId => runFixture(runId, 1, creating
+      ? { allow: ["editGraph"], turnOutcome: { status: "completed", sequence: 1 } }
+      : { allow: action === "approve" ? ["approve"] : ["editGraph"], approvalSequence: 1,
+        turnOutcome: { status: "awaiting_approval", sequence: 1 } });
+    const source = { ...fast, ...graphSource(fast.runId), planType: "graph", approved: creating, phase: creating ? "completed" : "awaiting_approval",
+      graph: { nodes: [{ id: "task", task: "Work" }], edges: [] },
       nodes: { task: { status: creating ? "completed" : "waiting", revision: 1 } },
       events: [{ type: "created", sequence: 1, timestamp: 1 }] };
-    const other = { ...source, runId: "other", originalGoal: "Other graph" };
+    const other = { ...source, ...graphSource("other"), originalGoal: "Other graph" };
     const gate = Promise.withResolvers();
     const writes = [], reads = [], refreshes = [];
     const { context, page, errors } = await app(async (route, command, body) => {
@@ -2721,8 +2762,8 @@ for (const action of ["create", "edit", "approve", "reopened"]) {
         await route.fulfill({ status: 503, json: { error: "Projection temporarily unavailable" } });
       } else if (command === "snapshot_if_changed") {
         if (reads.length) refreshes.push(body.runId);
-        await reply({ version: "pending", snapshot: null, activity: [] });
-      } else if (["history", "snapshot", "load_run"].includes(command)) await reply({ ...source, runId: body.runId });
+        await reply({ version: body.version ?? "", busy: true, snapshot: null, activity: [] });
+      } else if (["history", "snapshot", "load_run"].includes(command)) await reply(body.runId === other.runId ? other : source);
       else return false;
       return true;
     });
@@ -2765,9 +2806,9 @@ for (const action of ["create", "edit", "approve", "reopened"]) {
 }
 
 test("Direct approval confirmed without its projection only requests a fresh read", { timeout: 30_000 }, async () => {
-  const draft = { ...fast, planType: "serial", phase: "awaiting_approval",
+  const draft = { ...fast, ...directDraft(fast.runId, 7), planType: "serial", phase: "awaiting_approval",
     graph: { nodes: [{ id: "task", task: fast.originalGoal }], edges: [] },
-    nodes: { task: { status: "waiting", revision: 1 } }, approvalSequence: 7,
+    nodes: { task: { status: "waiting", revision: 1 } },
     events: [{ type: "created", sequence: 7, timestamp: 1 }] };
   const approvals = [];
   let reads = 0;
@@ -2795,9 +2836,9 @@ test("Direct approval confirmed without its projection only requests a fresh rea
 });
 
 test("Direct approval rejection becomes a manual Continue, not an automatic retry loop", { timeout: 30_000 }, async () => {
-  let current = { ...fast, planType: "serial", phase: "awaiting_approval",
+  let current = { ...fast, ...directDraft(fast.runId, 8), planType: "serial", phase: "awaiting_approval",
     graph: { nodes: [{ id: "task", task: fast.originalGoal }], edges: [] },
-    nodes: { task: { status: "waiting", revision: 1 } }, approvalSequence: 7,
+    nodes: { task: { status: "waiting", revision: 1 } },
     events: [{ type: "created", sequence: 7, timestamp: 1 }, { type: "conversation_renamed", sequence: 8, timestamp: 2 }] };
   const approvals = [];
   let retry = false;
@@ -2807,8 +2848,8 @@ test("Direct approval rejection becomes a manual Continue, not an automatic retr
       approvals.push(body.draftSequence);
       if (!retry) await route.fulfill({ status: 400, json: { error: "Approval rejected" } });
       else {
-        current = { ...current, phase: "running", approved: true,
-          approvalSequence: undefined, events: [...current.events, { type: "approved", sequence: 9, timestamp: 3 }] };
+        current = { ...current, ...runFixture(current.runId, 9, { active: true, live: true }), phase: "running", approved: true,
+          events: [...current.events, { type: "approved", sequence: 9, timestamp: 3 }] };
         await route.fulfill({ json: { result: current } });
       }
     } else return false;
@@ -2833,8 +2874,8 @@ test("Direct editing into a fresh Run does not consume the Home composer", { tim
     graph: { nodes: [{ id: "task", task: fast.originalGoal }], edges: [] }, nodes: { task: { status: "waiting", revision: 1 } } };
   const { context, page, errors, calls } = await app(async (route, command, body) => {
     if (command === "plan_goal_stream") {
-      const snapshot = { ...current, runId: "edited", originalGoal: body.goal };
-      await route.fulfill({ contentType: "text/event-stream", body: `event: complete\ndata: ${JSON.stringify({ snapshot })}\n\n` });
+      const snapshot = { ...current, ...settledFixture("edited", 1), originalGoal: body.goal };
+      await route.fulfill({ contentType: "text/event-stream", body: `event: complete\ndata: ${completeFrame(snapshot)}\n\n` });
     } else if (["snapshot", "history", "load_run"].includes(command)) await route.fulfill({ json: { result: current } });
     else return false;
     return true;
@@ -2870,6 +2911,14 @@ test("Direct opening editor preserves literal addresses and Markdown when resend
       startedAt: 1, completedAt: 2, output: "", status: "completed", before: "", after: "" }] };
   let sent;
   const { context, page, errors } = await app(async (route, command, body) => {
+    if (command === "bootstrap") {
+      await route.fulfill({ json: { result: { ...bootstrap, snapshot: current, conversations: [summary(current)] } } });
+      return true;
+    }
+    if (command === "snapshot_if_changed") {
+      await route.fulfill({ json: { result: fixturePoll(body, current) } });
+      return true;
+    }
     if (command === "edit_node") sent = body;
     else if (!["snapshot", "history", "load_run"].includes(command)) return false;
     await route.fulfill({ json: { result: current } });
@@ -2893,11 +2942,11 @@ for (const detach of [false, true]) test(detach
   : "Direct startup Stop waits for its own Run identity and retains the queued turn", { timeout: 30_000 }, async () => {
   const gate = Promise.withResolvers();
   const goal = "Stop before admission";
-  const started = { ...empty, runId: "direct-start", planType: "serial", config, approved: true, phase: "running",
+  const started = { ...empty, ...runFixture("direct-start", 1, { active: true, live: true }), planType: "serial", config, approved: true, phase: "running",
     originalGoal: goal, graph: { nodes: [{ id: "task", task: goal }], edges: [] },
     nodes: { task: { status: "waiting", revision: 1 } },
     events: [{ type: "approved", sequence: 1, timestamp: 1 }] };
-  const paused = { ...started, paused: true, phase: "paused", stopRequested: true,
+  const paused = { ...started, ...runFixture(started.runId, 2, { canResume: true }), paused: true, phase: "paused", stopRequested: true,
     nodes: { task: { ...started.nodes.task, canResume: true } },
     events: [...started.events, { type: "paused", paused: true, sequence: 2, timestamp: 2 }] };
   const actions = [];
@@ -2906,10 +2955,10 @@ for (const detach of [false, true]) test(detach
       await gate.promise;
       await route.fulfill({ contentType: "text/event-stream",
         body: (detach ? "" : 'event: run_started\ndata: {"runId":"direct-start"}\n\n') +
-          `event: complete\ndata: ${JSON.stringify({ snapshot: started })}\n\n` });
+          `event: complete\ndata: ${completeFrame(started)}\n\n` });
     } else if (command === "control") {
       actions.push([body.action, body.runId, body.node, body.directStartIndex, body.directStartSequence]);
-      await route.fulfill({ json: { result: body.action === "stop" ? paused : { ...started, events: [...paused.events,
+      await route.fulfill({ json: { result: body.action === "stop" ? paused : { ...started, ...runFixture(started.runId, 3, { active: true, live: true }), events: [...paused.events,
         { type: "paused", paused: false, sequence: 3, timestamp: 3 }] } } });
     } else return false;
     return true;
@@ -2947,14 +2996,14 @@ test("Direct startup Stop can address an older pending conversation after anothe
     if (command === "plan_goal_stream") {
       await gates.get(body.goal).promise;
       const runId = `run-${body.goal}`;
-      const snapshot = { ...empty, runId, config, planType: "serial", approved: true, phase: "running",
+      const snapshot = { ...empty, ...runFixture(runId, 1, { active: true, live: true }), config, planType: "serial", approved: true, phase: "running",
         originalGoal: body.goal, graph: { nodes: [{ id: "task", task: body.goal }], edges: [] },
         nodes: { task: { status: "waiting", revision: 1 } } };
       await route.fulfill({ contentType: "text/event-stream",
-        body: `event: run_started\ndata: ${JSON.stringify({ runId })}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot })}\n\n` });
+        body: `event: run_started\ndata: ${JSON.stringify({ runId })}\n\nevent: complete\ndata: ${completeFrame(snapshot)}\n\n` });
     } else if (command === "control") {
       actions.push([body.action, body.runId]);
-      await route.fulfill({ json: { result: { ...empty, runId: body.runId, config, planType: "serial", paused: true, phase: "paused" } } });
+      await route.fulfill({ json: { result: { ...empty, ...runFixture(body.runId, 2), config, planType: "serial", paused: true, phase: "paused" } } });
     } else return false;
     return true;
   });
@@ -2984,17 +3033,18 @@ test("Direct startup Stop can address an older pending conversation after anothe
 test("Compile startup Stop waits for its own Planner instead of choosing another active Run", { timeout: 30_000 }, async () => {
   const gate = Promise.withResolvers();
   const goal = "Cancel before run_started";
-  const admitted = { ...empty, runId: "compile-start", planType: "graph", config, phase: "planning",
+  const admitted = { ...empty, ...runFixture("compile-start", 1, planningActivity), planType: "graph", config, phase: "planning",
+    planningId: "compile-turn", planning: { planningId: "compile-turn", status: "running" },
     originalGoal: goal, graph: empty.graph };
   const actions = [];
   const { context, page, errors } = await app(async (route, command, body) => {
     if (command === "plan_goal_stream") {
       await gate.promise;
       await route.fulfill({ contentType: "text/event-stream",
-        body: `event: run_started\ndata: {"runId":"compile-start"}\n\nevent: run_started\ndata: {"runId":"compile-start","planningId":"compile-turn"}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot: admitted })}\n\n` });
+        body: `event: run_started\ndata: {"runId":"compile-start"}\n\nevent: run_started\ndata: {"runId":"compile-start","planningId":"compile-turn"}\n\nevent: complete\ndata: ${completeFrame(admitted)}\n\n` });
     } else if (command === "control") {
       actions.push([body.action, body.runId, body.planningId]);
-      await route.fulfill({ json: { result: { ...admitted, phase: "planning_failed" } } });
+      await route.fulfill({ json: { result: { ...admitted, ...runFixture(admitted.runId, 2, { turnOutcome: { status: "failed", sequence: 2 } }), planning: { ...admitted.planning, status: "failed" }, phase: "planning_failed", events: [{ type: "planning_failed", sequence: 2, timestamp: 2 }] } } });
     } else return false;
     return true;
   });
@@ -3015,7 +3065,7 @@ test("Compile startup Stop waits for its own Planner instead of choosing another
 test("serial continuation waits for writer drain and targets only its agent", { timeout: 30_000 }, async () => {
   const execution = { id: "worker", node: "task", revision: 1, attempt: 1, sessionId: "session", worktree: "/workspace",
     before: "", after: null, status: "running", output: "", outputBytes: 0, startedAt: 10, completedAt: null };
-  let current = { ...empty, runId: "fast", config, planType: "serial", approved: true, paused: true, phase: "paused", canResume: false,
+  let current = { ...empty, ...runFixture("fast", 1, workerActivity), config, planType: "serial", approved: true, paused: true, phase: "paused",
     originalGoal: "Pause safely", graph: { nodes: [{ id: "task", task: "Work" }], edges: [] },
     nodes: { task: { status: "running", revision: 1, head: null, instruction: "", error: null } }, executions: [execution] };
   let polls = 0, resumes = 0;
@@ -3028,7 +3078,7 @@ test("serial continuation waits for writer drain and targets only its agent", { 
       assert.equal(body.action, "resume_node"); assert.equal(body.node, "task"); assert.equal(body.runId, "fast");
       assert.equal(body.instruction, undefined);
       resumes++;
-      current = { ...current, paused: false, canResume: false, phase: "running",
+      current = { ...current, ...runFixture("fast", 3, workerActivity), paused: false, phase: "running",
         nodes: { task: { ...current.nodes.task, canResume: false, status: "running", error: null } },
         // The system clock moved back between Stop and Continue. The final
         // appended execution, not the largest timestamp, owns the controls.
@@ -3048,8 +3098,8 @@ test("serial continuation waits for writer drain and targets only its agent", { 
     assert.equal(await page.getByRole("button", { name: "Resume", exact: true }).count(), 0);
     const button = page.getByRole("button", { name: "Continue this agent (without adding a message)", exact: true });
     assert.equal(await button.count(), 0, "a draining writer cannot be resumed yet");
-    current = { ...current, canResume: true, nodes: { task: { ...current.nodes.task, canResume: true, status: "paused", error: "Execution paused by the user" } },
-      executions: [{ ...execution, status: "paused", completedAt: 11 }] };
+    current = { ...current, ...runFixture("fast", 2, { canResume: true }), nodes: { task: { ...current.nodes.task, canResume: true, status: "paused", failureKind: "user_paused", error: "Execution paused by the user" } },
+      executions: [{ ...execution, status: "paused", failureKind: "user_paused", completedAt: 11 }] };
     await page.clock.runFor(5_000);
     await until(() => polls > 0);
     await button.waitFor();
@@ -3073,12 +3123,13 @@ for (const rejectResume of [false, "draining", "upload", "confirmed"]) test(
   { timeout: 30_000 }, async () => {
   const execution = (id, node, status) => ({ id, node, revision: 1, attempt: 1, sessionId: id,
     worktree: "/workspace", before: "base", after: null, status, output: "", outputBytes: 0, startedAt: 1, completedAt: 2 });
-  let current = { ...empty, runId: "fast", config, planType: "graph", approved: true, paused: true, phase: "paused", canResume: true,
+  const pausedDecision = cursor => runFixture("fast", cursor, { canResume: true, allow: ["resume"] });
+  let current = { ...empty, ...pausedDecision(1), config, planType: "graph", approved: true, paused: true, phase: "paused",
     events: [{ type: "paused", paused: true, sequence: 1, timestamp: 1 }],
     originalGoal: "Recover one node", graph: { nodes: [{ id: "task", task: "Work" }, { id: "other", task: "Other" }], edges: [] },
-    plan: { executionBatches: [["task", "other"]], terminals: ["task", "other"], warnings: [] },
-    nodes: { task: { status: "paused", revision: 1, head: null, instruction: "", error: "Execution paused by the user" },
-      other: { status: "failed", revision: 1, head: null, instruction: "", error: "Unrecognized failure" } },
+    plan: { rootNodes: ["task", "other"], executionBatches: [["task", "other"]], terminals: ["task", "other"], warnings: [] },
+    nodes: { task: { status: "paused", failureKind: "user_paused", revision: 1, head: null, instruction: "", error: "Execution paused by the user" },
+      other: { status: "failed", failureKind: "unknown", revision: 1, head: null, instruction: "", error: "Unrecognized failure" } },
     executions: [execution("stopped", "task", "paused"), execution("failed", "other", "failed")] };
   const actions = [], resumeVersions = [];
   const upload = Promise.withResolvers();
@@ -3099,8 +3150,8 @@ for (const rejectResume of [false, "draining", "upload", "confirmed"]) test(
         assert.ok(body.requestId);
         // Runtime records the exact human intervention. A dirty node alone
         // cannot distinguish our accepted turn from unrelated invalidation.
-        current = { ...current, nodes: { ...current.nodes, task: { ...current.nodes.task, status: "dirty", error: null } },
-          events: [...current.events, { type: "invalidated", sequence: current.events.length + 1, timestamp: Date.now(),
+        current = { ...current, ...pausedDecision(current.eventCursor + 1), nodes: { ...current.nodes, task: { ...current.nodes.task, status: "dirty", error: null } },
+          events: [...current.events, { type: "invalidated", sequence: current.eventCursor + 1, timestamp: Date.now(),
             nodes: ["task"], target: "task", human: true, instruction: body.instruction, request_id: body.requestId }] };
       } else {
         assert.equal(body.action, "resume_after_intervention");
@@ -3114,7 +3165,7 @@ for (const rejectResume of [false, "draining", "upload", "confirmed"]) test(
           } else await route.fulfill({ status: 400, json: { error: "Wait for paused executions to stop before continuing" } });
           return true;
         }
-        current = { ...current, paused: false, canResume: false, phase: "running",
+        current = { ...current, ...runFixture("fast", current.eventCursor + 1, workerActivity), paused: false, phase: "running",
           nodes: { ...current.nodes, task: { ...current.nodes.task, status: "running" } },
           executions: [...current.executions, { ...execution("retry", "task", "running"), attempt: 2, completedAt: null }] };
       }
@@ -3139,7 +3190,7 @@ for (const rejectResume of [false, "draining", "upload", "confirmed"]) test(
     if (rejectResume === "upload") {
       await until(() => uploading);
       // Hold the upload until the replacement pause is visibly committed.
-      current = { ...current, events: [...current.events,
+      current = { ...current, ...pausedDecision(2), events: [...current.events,
         { type: "dispatch_paused", sequence: 2, timestamp: 2, error: "New pause during upload" }] };
       await page.clock.runFor(5_000);
       await page.locator(".graph-bottom").getByRole("alert").filter({ hasText: "New pause during upload" }).waitFor();
@@ -3177,11 +3228,11 @@ test("queued input for waiting or feedback-dirty nodes never resumes the Run or 
     const planning = { planningId: "revision", status: "running", goal: "Revise the graph", planType: "graph",
       runId: "fast", repository, createdAt: 2, roles: {}, totalPlanningDuration: 0, modelDuration: 0 };
     // completed is a stale browser: feedback has made it dirty by acceptance.
-    let current = { ...empty, runId: "fast", config, planType: "graph", approved: true, paused: true, phase: "paused",
+    let current = { ...empty, ...runFixture("fast", 1), config, planType: "graph", approved: true, paused: true, phase: "paused",
       ...(status === "waiting" ? { planningId: planning.planningId, planning } : {}),
       originalGoal: "Wait for upstream", graph: { nodes: [{ id: "parent", task: "Parent" }, { id: "task", task: "Original task" }],
         edges: [{ from: "parent", to: "task", feedback: false }] },
-      plan: { executionBatches: [["parent"], ["task"]], terminals: ["task"], warnings: [] },
+      plan: { rootNodes: ["parent"], executionBatches: [["parent"], ["task"]], terminals: ["task"], warnings: [] },
       nodes: { parent: { status: "dirty", revision: 2, instruction: "Feedback: repair" },
         task: { status, revision: 2, head: null, instruction: "", pendingMessages: [], error: null } } };
     const actions = [];
@@ -3198,8 +3249,8 @@ test("queued input for waiting or feedback-dirty nodes never resumes the Run or 
         actions.push(body.action);
         assert.equal(body.action, "intervene");
         assert.equal(body.node, "task");
-        const sequence = current.events.length + 1;
-        current = { ...current, nodes: { ...current.nodes, task: { ...current.nodes.task,
+        const sequence = current.eventCursor + 1;
+        current = { ...current, ...runFixture("fast", sequence + 1), nodes: { ...current.nodes, task: { ...current.nodes.task,
           status: status === "completed" ? "dirty" : status,
           pendingMessages: [...current.nodes.task.pendingMessages, { sequence, instruction: body.instruction }] } },
           events: [...current.events,
@@ -3230,10 +3281,10 @@ test("queued input for waiting or feedback-dirty nodes never resumes the Run or 
 });
 
 test("a successful node instruction clears the composer after a newer poll arrives first", { timeout: 30_000 }, async () => {
-  let current = { ...empty, runId: "fast", config, planType: "graph", approved: true, paused: true, phase: "paused",
+  let current = { ...empty, ...runFixture("fast", 1), config, planType: "graph", approved: true, paused: true, phase: "paused",
     originalGoal: "Wait for upstream", graph: { nodes: [{ id: "parent", task: "Parent" }, { id: "task", task: "Task" }],
       edges: [{ from: "parent", to: "task", feedback: false }] },
-    plan: { executionBatches: [["parent"], ["task"]], terminals: ["task"], warnings: [] },
+    plan: { rootNodes: ["parent"], executionBatches: [["parent"], ["task"]], terminals: ["task"], warnings: [] },
     nodes: { parent: { status: "dirty", revision: 1 }, task: { status: "waiting", revision: 1, pendingMessages: [] } } };
   const reply = Promise.withResolvers();
   const { context, page, errors } = await app(async (route, command, body) => {
@@ -3243,12 +3294,12 @@ test("a successful node instruction clears the composer after a newer poll arriv
     else if (command === "snapshot_if_changed") result = { version: String(current.events.length), snapshot: current };
     else if (command === "control") {
       assert.equal(body.action, "intervene");
-      const receipt = { ...current, nodes: { ...current.nodes, task: { ...current.nodes.task,
-        pendingMessages: [{ sequence: 1, instruction: body.instruction }] } },
-        events: [{ type: "node_messaged", sequence: 1, timestamp: 1, node: "task", instruction: body.instruction,
+      const receipt = { ...current, ...runFixture("fast", 2), nodes: { ...current.nodes, task: { ...current.nodes.task,
+        pendingMessages: [{ sequence: 2, instruction: body.instruction }] } },
+        events: [{ type: "node_messaged", sequence: 2, timestamp: 1, node: "task", instruction: body.instruction,
           queued: true, request_id: body.requestId }] };
-      current = { ...receipt, title: "Newer Run title", events: [...receipt.events,
-        { type: "conversation_renamed", sequence: 2, timestamp: 2, title: "Newer Run title" }] };
+      current = { ...receipt, ...runFixture("fast", 3), title: "Newer Run title", events: [...receipt.events,
+        { type: "conversation_renamed", sequence: 3, timestamp: 2, title: "Newer Run title" }] };
       await reply.promise;
       result = receipt;
     } else return false;
@@ -3283,14 +3334,15 @@ test("Graph and Serial replay place the shared response after all pre-dispatch q
       worktree: "/workspace", before: "", after: "", status: "completed", output, outputBytes: Buffer.byteLength(output),
       startedAt: 3, completedAt: 4 };
     const messages = ["First pre-start constraint", "Second pre-start constraint"];
-    const current = { ...empty, runId: "fast", config, planType, approved: true, phase: "completed",
+    const current = { ...empty, ...runFixture("fast", 4, { turnOutcome: { status: "completed", sequence: 4 } }), config, planType, approved: true, phase: "completed",
       originalGoal: "Queued constraints", graph: { nodes: [{ id: "task", task: "Original task" }], edges: [] },
-      plan: { executionBatches: [["task"]], terminals: ["task"], warnings: [] },
+      plan: { rootNodes: ["task"], executionBatches: [["task"]], terminals: ["task"], warnings: [] },
       nodes: { task: { status: "completed", revision: 1, instruction: "", head: "", error: null, pendingMessages: [] } },
       executions: [execution], events: [
         ...messages.map((instruction, index) => ({ type: "node_messaged", sequence: index + 1,
           timestamp: index + 1, node: "task", instruction, queued: true })),
         { type: "started", sequence: 3, timestamp: 3, execution, message_sequences: [1, 2] },
+        { type: "settled", sequence: 4, timestamp: 4 },
       ] };
     const { context, page, errors } = await app(async (route, command, body) => {
       let result;
@@ -3333,7 +3385,7 @@ test("model-specific thinking levels update global defaults when Settings is out
     }
     if (command !== "save_config") return false;
     saved = body.config;
-    await route.fulfill({ json: { result: { ...bootstrap, config: saved } } }); return true;
+    await route.fulfill({ json: { result: { ...bootstrap, snapshot: body.runId ? fast : empty, config: saved } } }); return true;
   });
   try {
     await page.locator('[data-run-id="fast"]').waitFor(); await openSettings(page);
@@ -3373,13 +3425,13 @@ test("saving an incompatible legacy level updates defaults to the Pi-adjusted va
     }
     if (command !== "save_config") return false;
     saved = body.config;
-    await route.fulfill({ json: { result: { ...bootstrap, config: saved } } }); return true;
+    await route.fulfill({ json: { result: { ...bootstrap, snapshot: body.runId ? fast : empty, config: saved } } }); return true;
   });
   try {
     await page.locator('[data-run-id="fast"]').waitFor(); await openSettings(page);
     const thinking = roleField(page, 0, "Reasoning level");
     assert.equal(await thinking.getAttribute("value"), "high");
-    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-1:/mock:pi_n_config")).thinkingLevel), "max", "opening settings must not persist corrections");
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock:pi_n_config")).thinkingLevel), "max", "opening settings must not persist corrections");
     await page.locator(".save-config-btn").click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
     assert.equal(saved.thinkingLevel, "high");
@@ -3392,7 +3444,7 @@ test("saving an incompatible legacy level updates defaults to the Pi-adjusted va
 
 test("Settings edits the conversation profile even while a node with an override is selected", { timeout: 30_000 }, async () => {
   const node = { status: "failed", revision: 1, head: null, instruction: "", error: "quota" };
-  let current = { ...empty, runId: "fast", config, planType: "graph", approved: true, phase: "needs_attention",
+  let current = { ...empty, ...runFixture("fast", 1), config, planType: "graph", approved: true, phase: "needs_attention",
     originalGoal: "Node scope", graph: { nodes: [{ id: "a", task: "a" }, { id: "b", task: "b" }], edges: [] },
     plan: { executionBatches: [["a", "b"]], rootNodes: ["a", "b"], terminals: ["a", "b"], warnings: [] },
     nodes: { a: { ...node }, b: { ...node } },
@@ -3401,15 +3453,16 @@ test("Settings edits the conversation profile even while a node with an override
     let result;
     if (command === "bootstrap") result = { ...bootstrap, snapshot: current };
     else if (["history", "snapshot", "load_run"].includes(command)) result = current;
+    else if (command === "snapshot_if_changed") result = fixturePoll(body, current, String(current.eventCursor));
     else if (command === "composer_command") { await route.fulfill({ status: 400, json: { error: "Pi session is not active" } }); return true; }
     else if (command === "composer_models") {
       assert.equal(body.runId, "fast"); assert.equal(body.node, "a"); assert.equal(body.role, "nodeAgent");
-      current = { ...current, nodes: { ...current.nodes, a: { ...current.nodes.a, modelConfig: body.settings, modelOverride: true } } };
+      current = { ...current, ...runFixture(current.runId, current.eventCursor + 1), nodes: { ...current.nodes, a: { ...current.nodes.a, modelConfig: body.settings, modelOverride: true } } };
       result = current;
     } else if (command === "save_config") {
       assert.equal(body.runId, "fast");
       assert.equal(body.config.model, "test/plain", "Settings changes the Run profile, not the selected node");
-      current = { ...current, modelConfig: { model: body.config.model, thinkingLevel: body.config.thinkingLevel, roleModels: body.config.roleModels } };
+      current = { ...current, ...runFixture(current.runId, current.eventCursor + 1), modelConfig: { model: body.config.model, thinkingLevel: body.config.thinkingLevel, roleModels: body.config.roleModels } };
       result = { ...bootstrap, snapshot: current };
     } else return false;
     await route.fulfill({ json: { result } }); return true;
@@ -3428,7 +3481,7 @@ test("Settings edits the conversation profile even while a node with an override
     assert.equal(current.nodes.a.modelConfig.model, "test/new", "an explicit node override remains independent");
     assert.equal(current.modelConfig.roleModels.nodeAgent.model, "test/plain");
     assert.equal(current.config.model, "test/old", "original execution config remains historical");
-    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-1:/mock:pi_n_config")).model), "test/old", "conversation edits do not change global defaults");
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock:pi_n_config")).model), "test/old", "conversation edits do not change global defaults");
     await page.locator('.graph-canvas .react-flow__node[data-id="b"]').click();
     await openSettings(page);
     assert.equal(await modelValue(page), "test/plain", "the same Run profile appears from another node");
@@ -3602,7 +3655,7 @@ test("slash model menu matches all Settings choices and tracks catalog refresh w
   })), { ...catalog.models[0], id: "unavailable", available: false }];
   const { context, page, errors } = await app(async (route, command, body) => {
     if (command === "save_config") {
-      await route.fulfill({ json: { result: { ...bootstrap, config: body.config } } });
+      await route.fulfill({ json: { result: { ...bootstrap, snapshot: body.runId ? fast : empty, config: body.config } } });
       return true;
     }
     if (command !== "provider_auth") return false;
@@ -3682,7 +3735,7 @@ test("home extension state accompanies the first Direct or Compile message witho
       if (command === "plan_goal_stream") {
         if (body.goal === "Retry first message") {
           await route.fulfill({ contentType: "text/event-stream", body:
-            `event: run_started\ndata: ${JSON.stringify({ runId: fast.runId })}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot: fast })}\n\n` });
+            `event: run_started\ndata: ${JSON.stringify({ runId: fast.runId })}\n\nevent: complete\ndata: ${completeFrame(fast)}\n\n` });
           return true;
         }
         await route.fulfill({ status: 400, json: { error: "fixture rejected before dispatch" } });
@@ -3728,7 +3781,7 @@ test("home slash model changes are reflected in Settings and persist as global d
   const { context, page, errors, calls } = await app(async (route, command, body) => {
     if (command === "save_config") {
       savedConfig = body.config;
-      await route.fulfill({ json: { result: { ...bootstrap, config: savedConfig } } });
+      await route.fulfill({ json: { result: { ...bootstrap, snapshot: body.runId ? fast : empty, config: savedConfig } } });
       return true;
     }
     return false;
@@ -3752,7 +3805,7 @@ test("home slash model changes are reflected in Settings and persist as global d
     assert.equal(await modelValue(page, 1), "test/plain");
     assert.equal(await modelValue(page), "test/new");
     assert.equal(calls.filter(call => call.command === "save_config").length, 2);
-    const stored = await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-1:/mock:pi_n_config")));
+    const stored = await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock:pi_n_config")));
     assert.equal(stored.model, "test/new");
     assert.equal(stored.roleModels?.planner?.model, "test/plain");
     assert.deepEqual(errors, []);
@@ -3770,7 +3823,7 @@ for (const secondSaveFails of [false, true]) test(
     else if (secondSaveFails) await route.fulfill({ status: 400, json: { error: "Unable to save model" } });
     else {
       savedModel = body.config.model;
-      await route.fulfill({ json: { result: { ...bootstrap, config: body.config } } });
+      await route.fulfill({ json: { result: { ...bootstrap, snapshot: body.runId ? fast : empty, config: body.config } } });
     }
     return true;
   });
@@ -3795,11 +3848,11 @@ for (const secondSaveFails of [false, true]) test(
     assert.equal(await modelValue(page), "test/plain");
     assert.deepEqual(await page.evaluate(() => window.modelSaves), ["test/new"]);
     savedModel = firstSave.config.model;
-    await firstSave.route.fulfill({ json: { result: { ...bootstrap, config: firstSave.config } } });
+    await firstSave.route.fulfill({ json: { result: { ...bootstrap, snapshot: empty, config: firstSave.config } } });
     await page.getByRole("button", { name: "Close dialog", exact: true }).click();
     await page.getByTestId("composer-model-selector").getByText(secondSaveFails ? "new" : "plain", { exact: true }).waitFor();
     const expected = secondSaveFails ? "test/new" : "test/plain";
-    await page.waitForFunction(model => JSON.parse(localStorage.getItem("pi-n-format-1:/mock:pi_n_config")).model === model, expected);
+    await page.waitForFunction(model => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock:pi_n_config")).model === model, expected);
     assert.deepEqual(await page.evaluate(() => window.modelSaves), ["test/new", "test/plain"]);
     assert.equal(savedModel, expected);
   } finally { await context.close(); }
@@ -3812,7 +3865,7 @@ test("a queued Planner selection does not persist a rejected Node default", { ti
     if (!body.config.roleModels?.planner) nodeSave = route;
     else {
       plannerConfig = body.config;
-      await route.fulfill({ json: { result: { ...bootstrap, config: plannerConfig } } });
+      await route.fulfill({ json: { result: { ...bootstrap, snapshot: body.runId ? fast : empty, config: plannerConfig } } });
     }
     return true;
   });
@@ -3832,8 +3885,8 @@ test("a queued Planner selection does not persist a rejected Node default", { ti
     await until(() => !!plannerConfig);
     assert.equal(plannerConfig.model, "test/old");
     assert.equal(plannerConfig.roleModels.planner.model, "test/plain");
-    await page.waitForFunction(() => JSON.parse(localStorage.getItem("pi-n-format-1:/mock:pi_n_config")).roleModels?.planner?.model === "test/plain");
-    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-1:/mock:pi_n_config")).model), "test/old");
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock:pi_n_config")).roleModels?.planner?.model === "test/plain");
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("pi-n-format-v1:/mock:pi_n_config")).model), "test/old");
   } finally { await context.close(); }
 });
 
@@ -3914,13 +3967,13 @@ test("home and workbench sends show the bubble without a flight overlay", { time
   let release;
   const gate = new Promise(resolve => { release = resolve; });
   const first = Array.from({ length: 14 }, (_, i) => `First turn, line ${i + 1}`).join("\n");
-  const done = { ...fast, runId: "fresh", planType: "serial", approved: true,
+  const done = { ...fast, ...settledFixture("fresh", 1), planType: "serial", approved: true,
     originalGoal: first, graph: { nodes: [{ id: "task", task: first }], edges: [] },
     nodes: { task: { status: "completed", revision: 1 } } };
   const { context, page } = await app(async (route, command) => {
     if (command === "plan_goal_stream") {
       await gate;
-      await route.fulfill({ contentType: "text/event-stream", body: `event: run_started\ndata: {"runId":"fresh"}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot: done })}\n\n` });
+      await route.fulfill({ contentType: "text/event-stream", body: `event: run_started\ndata: {"runId":"fresh"}\n\nevent: complete\ndata: ${completeFrame(done)}\n\n` });
     } else if (command === "control" || command === "history") await route.fulfill({ json: { result: done } });
     else return false;
     return true;

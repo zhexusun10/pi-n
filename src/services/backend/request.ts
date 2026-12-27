@@ -1,9 +1,11 @@
 import { t } from "../../i18n";
-import { emptySnapshot, type Bootstrap, type Snapshot } from "../../types";
-import type { ApiCommand, OperationOutcome } from "../apiContract.generated";
-import { requestPolicy } from "../apiClient";
+import { emptySnapshot, type WireSnapshot } from "../../types";
+import type { OperationOutcome } from "../apiContract.generated";
+import type { ApiContract, ApiRequest, ApiResult, JsonCommand } from "../apiTypes";
+import { requestContract } from "../apiClient";
+import { recordProjectionRead } from "../observationOrder";
 import { CompletedWithoutResultError } from "../apiErrors";
-import { validateSnapshot } from "../snapshotDelta";
+import { checkSnapshotOrder, isHomeSnapshot, validateRunSnapshot, validateSnapshot, validWireConfig, wireId, wireSequence } from "../snapshotDelta";
 import { sendMetadata } from "./metadata";
 
 // The history adapter owns its pending reads. Writers only advance a fence:
@@ -23,94 +25,121 @@ export function beginSnapshotWrite() {
   };
 }
 
-function normalizeSnapshotResult<T>(result: T): T {
-  if (!result || typeof result !== "object") return result;
-  if ("snapshot" in result) {
-    const envelope = result as T & { snapshot: Snapshot | null };
-    if (!envelope.snapshot) return result;
-    const snapshot = validateSnapshot(envelope.snapshot);
-    return snapshot === envelope.snapshot ? result : { ...result, snapshot };
+function checkOwner(view: ApiContract["view"], requested: unknown, runId: string | null) {
+  if (runId !== null && !wireId(runId)) throw new Error("Invalid operation Run");
+  if (requested === undefined && (view === "Draft" || view === "Created")) {
+    if (runId) return;
+  } else if (view === "Settings" && requested === undefined) {
+    if (runId === null) return;
+  } else if (wireId(requested) && runId && (view === "Fork" ? runId !== requested : runId === requested)) {
+    return;
   }
-  if ("runId" in result && "graph" in result && "nodes" in result) {
-    return validateSnapshot(result) as T;
-  }
-  return result;
+  throw new Error(t("执行记录与请求不匹配"));
 }
 
-async function readSnapshot(runId: string, signal?: AbortSignal) {
-  const snapshot = await sendMetadata<Snapshot>("snapshot", { runId }, { signal, validate: validateSnapshot });
-  if (snapshot.runId !== runId) throw new Error(t("执行记录与请求不匹配"));
-  return snapshot;
+function readSnapshot(runId: string, signal?: AbortSignal, original?: WireSnapshot | null) {
+  return sendMetadata("snapshot", { runId }, { signal, validate(value, readStart) {
+    const next = validateRunSnapshot(value, runId);
+    if (original) checkSnapshotOrder(original, next);
+    recordProjectionRead(next, readStart);
+    return next;
+  } });
 }
 
-type Projection = Pick<OperationOutcome, "runId" | "projection">;
+// Decode by the requested shape, not by guessing from keys in a successful
+// reply. In particular {} or {snapshot:null} cannot stand for a Run write.
+// The read-only snapshot/poll variants are decoded by createRunQueries.
+function projectionPolicy(contract: ApiContract, body: Record<string, unknown>) {
+  const { view } = contract;
+  const direct = view === "Run" || view === "Draft" || view === "Created" || view === "Fork";
+  const requested = body.runId;
+  const queue = view === "Queue" || view === "StoppedQueue";
+  const settings = view === "Settings";
+  let original: WireSnapshot | null | undefined;
 
-// Both a cached response and a compact receipt identify the original write.
-// Refresh by command and named Run, never by whichever Run is selected now.
-function receiptReads<T>(command: ApiCommand, requestedRun: unknown) {
-  async function refresh({ runId, projection }: Projection, signal?: AbortSignal, home?: Snapshot | null) {
-    if (runId !== null && (typeof runId !== "string" || !runId.trim())) throw new Error("Invalid operation Run");
-    if (typeof requestedRun === "string" && requestedRun &&
-        (command === "branch_conversation" ? runId === requestedRun : runId !== requestedRun)) {
-      throw new Error(t("执行记录与请求不匹配"));
-    }
-    if (command === "save_config") {
-      // A Settings save omits the conversations catalog. Refresh the global
-      // defaults even for a full receipt and keep Home detached from other Runs.
-      if (projection !== "bootstrap") throw new Error("Invalid settings projection");
-      const bootstrap = await request<Bootstrap>("bootstrap", {}, signal);
-      if (!bootstrap?.config || typeof bootstrap.dataPath !== "string" || !("snapshot" in bootstrap)) {
+  function validate(result: unknown, readStart?: number) {
+    if (view === "Bootstrap" || settings || queue) {
+      if (view === "StoppedQueue" && result && typeof result === "object" &&
+          "pending" in result && result.pending === true && !("snapshot" in result)) return result;
+      if (!result || typeof result !== "object" || !("snapshot" in result)) throw new Error("Missing snapshot envelope");
+      if (settings && (!("config" in result) || !validWireConfig(result.config))) {
         throw new Error("Invalid settings result");
       }
-      if (runId) return { ...bootstrap, snapshot: await readSnapshot(runId, signal) };
-      const detached = home === undefined ? bootstrap.snapshot : home;
-      return { ...bootstrap, snapshot: detached?.runId ? emptySnapshot : detached };
+      // A detached settings receipt can explicitly carry no view. Never use
+      // that case for a named save or for the startup Bootstrap.
+      original = settings && requested === undefined && result.snapshot === null
+        ? null : validateSnapshot(result.snapshot);
+      if (view !== "Bootstrap") checkOwner(view, requested, original?.runId || null);
+      else if (original) recordProjectionRead(original, readStart);
+      if ("runId" in result && result.runId !== original?.runId) throw new Error("Conflicting snapshot envelope");
+      if (queue && ((view === "StoppedQueue" && (!("pending" in result) || result.pending !== false)) ||
+          !("messages" in result) || !Array.isArray(result.messages) ||
+          ("executionId" in result ? result.executionId : undefined) !== body.executionId ||
+          ("planningId" in result ? result.planningId : undefined) !== body.planningId)) {
+        throw new Error(t("执行记录与请求不匹配"));
+      }
+    } else if (view === "Home") {
+      if (!isHomeSnapshot(validateSnapshot(result))) throw new Error(t("执行记录与请求不匹配"));
+    } else if (direct || (view === "History" && body.view === undefined)) {
+      original = validateRunSnapshot(result);
+      checkOwner(view, requested, original.runId);
     }
-    if (projection !== "snapshot" || !runId || command === "reset_workspace") throw new Error("Invalid operation projection");
-    if (command !== "save_graph" || requestedRun) return readSnapshot(runId, signal);
-    // A new graph has no request Run. A validated compact or full receipt
-    // identifies it even if the following read fails. Preserve only that ID.
-    try { return await readSnapshot(runId, signal); }
+    return result;
+  }
+
+  async function refresh(runId: string | null, signal?: AbortSignal) {
+    checkOwner(view, requested, runId);
+    if (settings) {
+      const bootstrap = await request("bootstrap", {}, signal);
+      if (!validWireConfig(bootstrap.config) || typeof bootstrap.dataPath !== "string") throw new Error("Invalid settings result");
+      if (runId) return { ...bootstrap, snapshot: await readSnapshot(runId, signal, original) };
+      const home = original === undefined ? bootstrap.snapshot : original;
+      return { ...bootstrap, snapshot: home?.runId ? emptySnapshot : home };
+    }
+    if (!runId || (!direct && !queue)) throw new Error("Invalid operation projection");
+    try { return await readSnapshot(runId, signal, original); }
     catch (error) {
       signal?.throwIfAborted();
-      throw new CompletedWithoutResultError(error, runId);
+      // Only creation can pin a new Run when the subsequent read fails.
+      if (view === "Draft" && requested === undefined) throw new CompletedWithoutResultError(error, runId);
+      throw error;
     }
   }
 
   return {
-    recoverProjection: async (outcome: OperationOutcome, signal?: AbortSignal) => await refresh(outcome, signal) as T,
-    async revalidateReplay(result: T, signal?: AbortSignal): Promise<T> {
-      // Reset returns its own empty view. A default snapshot read could instead
-      // resurrect an unrelated conversation that started after the reset.
-      if (command === "reset_workspace") {
-        if (validateSnapshot(result).runId) throw new Error(t("执行记录与请求不匹配"));
-        return result;
-      }
-      const wrapped = !!result && typeof result === "object" && "snapshot" in result;
-      const state = (wrapped ? result.snapshot : result) as Snapshot | null;
-      if (command === "save_config") {
-        if (!wrapped || (state !== null && typeof state?.runId !== "string")) throw new Error("Invalid settings result");
-        return await refresh({ projection: "bootstrap", runId: state?.runId || null }, signal, state) as T;
-      }
-      if (!state || typeof state !== "object" || !("graph" in state) || !("nodes" in state)) return result;
-      const snapshot = await refresh({ projection: "snapshot", runId: state.runId }, signal);
-      return (wrapped ? { ...result, snapshot } : snapshot) as T;
+    validate,
+    recoverProjection(outcome: OperationOutcome, signal?: AbortSignal) {
+      // The transport already matched the permitted compact projection.
+      if (outcome.planningId != null && !wireId(outcome.planningId)) throw new Error("Invalid compact receipt");
+      return refresh(outcome.runId, signal);
+    },
+    async revalidateReplay(result: unknown, signal?: AbortSignal) {
+      if (original === undefined) return result; // Reset retains its validated Home.
+      // The full reply, unlike a compact receipt, still owns the queue data.
+      const next = await refresh(original?.runId || null, signal);
+      return queue && result && typeof result === "object" ? { ...result, snapshot: next } : next;
     },
   };
 }
 
-export async function request<T>(command: ApiCommand, body: Record<string, unknown> = {}, signal?: AbortSignal, timeoutMs?: number | null): Promise<T> {
-  const { mutatesSnapshot } = requestPolicy(command, body);
+export function request<C extends JsonCommand, const B extends ApiRequest<C>>(
+  command: C, body: B, signal?: AbortSignal, timeoutMs?: number | null,
+): Promise<ApiResult<C, B>>;
+export async function request(command: JsonCommand, body: Record<string, unknown>, signal?: AbortSignal, timeoutMs?: number | null): Promise<unknown> {
+  const contract = requestContract(command, body);
+  const { input, policy: { mutatesSnapshot } } = contract;
+  if ((input === "PlannerEdit" || input === "NodeEdit" || input === "UpdateTask") &&
+      (!wireId(body.runId) || !wireSequence(body.branchSequence))) throw new Error("Invalid branch target");
   const settle = mutatesSnapshot ? beginSnapshotWrite() : undefined;
   try {
-    return await sendMetadata<T>(command, body, {
+    const { validate, ...receipts } = projectionPolicy(contract, body);
+    return await sendMetadata(command, body, {
       signal, timeoutMs,
-      timeoutMessage: command === "save_config" || command === "composer_models"
+      timeoutMessage: input === "SaveConfig" || input === "ModelSelection"
         ? t("保存设置请求超时，请刷新确认是否已生效后再重试。") : undefined,
       operationKey: typeof body.requestId === "string" ? JSON.stringify([command, body.operation, body.action,
         body.runId, body.node, body.executionId, body.planningId, body.queuedMessageId, body.requestId]) : undefined,
-      validate: result => normalizeSnapshotResult(result as T),
-      ...(mutatesSnapshot && receiptReads<T>(command, body.runId)),
+      validate, ...(mutatesSnapshot && receipts),
     });
   } finally {
     settle?.();

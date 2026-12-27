@@ -5,6 +5,69 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { ask, connect, fixture, reply } from './fixtures/acp.mjs';
 
+test('ACP Compile rejects unknown or contradictory review and execution evidence without a retry hint', async () => {
+  const { compileResult, turnError } = await import('../engine/acp/result.mjs');
+  const { RequestError } = await import('@agentclientprotocol/sdk/unstable');
+  const diagnostic = 'private /retry-review /retry-publication';
+  for (const data of [
+    { code: 'review_blocked' }, { code: 'review_blocked', reason: 'unknown' },
+    { code: 'review_blocked', reason: ['paused'] }, { code: 'review_blocked', reason: 'paused', failureKind: 'unknown' },
+    { code: 'review_incomplete', reason: 'paused' }, { code: 'execution_failed', failureKind: 'paused' },
+    { code: 'tool_failed' }, { code: 'future_code' },
+  ]) {
+    assert.throws(() => compileResult({ type: 'error', ...data, error: diagnostic }), error => {
+      assert.equal(error.data, undefined);
+      assert.doesNotMatch(error.message, /private|retry/);
+      assert.equal(turnError(error).error.data, undefined);
+      return true;
+    });
+  }
+  const forged = RequestError.internalError({ code: 'review_blocked', reason: 'paused' }, diagnostic);
+  assert.equal(turnError(forged).error.data, undefined);
+});
+
+test('ACP strict Compile terminal rejects mixed outcomes and non-wire records', async () => {
+  const { compileResult, turnError } = await import('../engine/acp/result.mjs');
+  const { RequestError } = await import('@agentclientprotocol/sdk/unstable');
+  const diagnostic = 'private /retry-review /retry-publication';
+  const retry = { type: 'error', code: 'publication_failed', error: diagnostic };
+  for (const frame of [
+    { type: 'complete', code: 'review_blocked', reason: 'paused' },
+    { type: 'complete', failureKind: 'protocol' },
+    { type: 'stopped', code: 'review_incomplete' },
+    { type: 'complete', error: diagnostic }, { type: 'stopped', reason: 'paused' },
+    { type: 'stopped', error: undefined }, { type: 'complete', extra: true },
+    null, undefined, 'complete', Object.assign([], { type: 'complete' }),
+    Object.create({ type: 'complete' }), Object.assign(Object.create({ code: 'review_incomplete' }), { type: 'stopped' }),
+    Object.assign(Object.create({ reason: 'paused' }), retry),
+    Object.defineProperty({ type: 'complete' }, 'error', { value: diagnostic }),
+    new Proxy({ type: 'complete' }, {}), { get type() { throw new Error(diagnostic); } },
+    { type: 'future', error: diagnostic }, { type: 'error', code: 'review_incomplete' },
+    { ...retry, error: [diagnostic] }, { ...retry, error: ' ' },
+    { ...retry, reason: undefined }, { ...retry, extra: diagnostic },
+    { ...retry, code: undefined }, { type: 'error', error: diagnostic, reason: 'paused' },
+    { ...retry, code: 'publication_failed', failureKind: 'protocol' },
+    { ...retry, code: 'execution_failed' }, { ...retry, code: 'execution_failed', failureKind: ['protocol'] },
+    { ...retry, code: 'execution_failed', failureKind: 'protocol', reason: 'paused' },
+    { ...retry, code: 'review_blocked', reason: 'paused', failureKind: 'protocol' },
+  ]) {
+    assert.throws(() => compileResult(frame), error => {
+      assert.ok(error instanceof RequestError);
+      assert.equal(error.code, -32603);
+      assert.equal(error.data, undefined);
+      assert.match(error.message, /Invalid Piⁿ Compile result/);
+      const result = turnError(error);
+      assert.equal(result.stopReason, 'error');
+      assert.equal(result.error.data, undefined);
+      assert.doesNotMatch(JSON.stringify(result), /private|retry|paused|cancelled|end_turn/i);
+      return true;
+    });
+  }
+  // Native Other is an uncoded ACP error, not a malformed frame or a retry grant.
+  assert.throws(() => compileResult({ type: 'error', error: 'native failure' }),
+    { code: -32603, message: /native failure/, data: undefined });
+});
+
 test('ACP v2 Compile gates the entire turn and resumes the same Planner messages without rerunning them', { timeout: 45000 }, async t => {
   const f = await fixture();
   const api = await connect(f, 2);
@@ -133,38 +196,30 @@ test('ACP Compile auto-approves real graphs and only streams Planner, including 
   }
 });
 
-test('ACP Compile refuses a textual success without goal evidence', { timeout: 90000 }, async t => {
+test('ACP Compile keeps the delivered result after an interrupted Planner review', { timeout: 90000 }, async t => {
   const f = await fixture();
   const api = await connect(f);
   t.after(async () => { try { await api.close(); } finally { await f.close(); } });
   f.allow = true;
-  f.omitReviewEvidence = true;
+  f.interruptReview = true;
   const { sessionId } = await api.call('session/new', { cwd: f.project, mcpServers: [] });
   await api.call('session/set_mode', { modeId: 'compile', sessionId });
-  await assert.rejects(ask(api, sessionId, 'compile-proof'), /did not submit a goal review/);
+  assert.equal((await ask(api, sessionId, 'compile-proof')).stopReason, 'end_turn');
   assert.equal(readFileSync(join(f.project, 'compiled.txt'), 'utf8'), 'Executed by Runtime\n');
-  assert.equal(f.requests.filter(request => JSON.stringify(request.messages.findLast(m => m.role === 'user').content)
-    .includes('All nodes are completed')).length, 1, 'do not loop on an unverified review');
-  f.omitReviewEvidence = false;
-  const calls = f.requests.length;
-  const retry = () => ask(api, sessionId, '/retry-review');
-  f.allow = false;
-  assert.equal((await retry()).stopReason, 'cancelled');
-  assert.equal(f.requests.length, calls);
-  f.allow = true;
-  assert.equal((await retry()).stopReason, 'end_turn');
-  assert.match(reply(api), /Planner:reviewed$/);
-  const review = f.requests.slice(calls);
-  assert.equal(review.length, 4);
-  assert.ok(review.every(request => JSON.stringify(request.messages.findLast(m => m.role === 'user').content)
-    .includes('All nodes are completed')), 'continue the review without a synthetic user goal or worker');
-  assert.doesNotMatch(JSON.stringify(review), /\/retry-review/);
-  await assert.rejects(retry(), /No pending or unverified/);
-  assert.equal(f.requests.length, calls + review.length);
+  const reviews = f.requests.filter(request => JSON.stringify(request.messages.findLast(m => m.role === 'user').content)
+    .includes('All nodes are completed'));
+  assert.equal(reviews.length, 1);
+  assert.doesNotMatch(JSON.stringify(reviews), /review_goals/);
+  const before = f.requests.length;
+  f.interruptReview = false;
+  assert.equal((await ask(api, sessionId, 'what changed?')).stopReason, 'end_turn');
+  assert.equal(f.requests.length, before + 1, 'no recheck or worker restart');
+  assert.match(reply(api), /Planner:continued$/);
 });
 
 test('ACP retries a failed write-back only on explicit authorization, without repeating the node', { timeout: 120000 }, async t => {
   const f = await fixture();
+  f.env.PI_N_ISOLATED_WORKSPACES_ENABLED = 'true';
   const api = await connect(f);
   t.after(async () => { try { await api.close(); } finally { await f.close(); } });
   const git = (...args) => execFileSync('git', ['-c', 'user.name=ACP', '-c', 'user.email=acp@localhost', ...args],
@@ -177,7 +232,9 @@ test('ACP retries a failed write-back only on explicit authorization, without re
   const send = text => ask(api, sessionId, text);
   const delivered = join(f.project, 'compiled.txt');
   f.onNodeStart = () => git('switch', '-qc', 'other');
-  await assert.rejects(send('compile-proof private-proof'), /publication_failed.*\/retry-publication/s);
+  await assert.rejects(send('compile-proof private-proof'), {
+    message: /publication_failed.*\/retry-publication/s, data: { code: 'publication_failed' },
+  });
   git('switch', '-q', 'main');
   const calls = f.requests.length;
   await assert.rejects(send('what happened?'), /\/retry-publication/);
@@ -199,10 +256,9 @@ test('ACP retries a failed write-back only on explicit authorization, without re
   assert.equal((await send('/retry-publication')).stopReason, 'end_turn');
   assert.equal(readFileSync(delivered, 'utf8'), 'Executed by Runtime\n');
   const review = f.requests.slice(calls);
-  assert.equal(review.length, 4, 'read requirements, verify delivery, submit evidence, reply');
+  assert.equal(review.length, 1, 'the Planner can reply directly');
   assert.ok(review.every(request => JSON.stringify(request.messages.findLast(m => m.role === 'user').content)
     .includes('All nodes are completed')), 'a retry must never rerun a worker');
-  assert.match(JSON.stringify(review.at(-1).messages.at(-1).content), /submitted/);
   assert.match(reply(api), /Planner:reviewed$/);
   await assert.rejects(send('/retry-publication'), /Only failed publication/);
   assert.equal((await send('follow-up')).stopReason, 'end_turn');

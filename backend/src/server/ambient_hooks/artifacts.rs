@@ -17,11 +17,10 @@ pub(super) fn for_each_author(
         if crate::path_identity::path_key(Path::new(&repo)) != project {
             continue;
         }
-        // The request may itself quote a different Hook. Only inspect the
-        // generated guide, including older slash drafts with no summary.
-        let guide = prompt
-            .rsplit_once("\n\n---\n\n")
-            .map_or(prompt.as_str(), |(_, tail)| tail);
+        // Only the generated guide can identify a writer. Never claim a
+        // Hook merely because an ordinary message quotes a path.
+        let Some((_, guide)) = prompt.strip_prefix("Ambient Hook · ")
+            .and_then(|body| body.rsplit_once("\n\n---\n\n")) else { continue };
         if !guide.contains("PI_N_LOCAL_DATA") {
             continue;
         }
@@ -108,7 +107,7 @@ fn read_hooks(
         )
         .map_err(|e| e.to_string())?;
     // Newest claims first, including quiet decisions. Never return event payloads,
-    // script output or the worker instance identifier. Older receipts have no date.
+    // script output or the worker instance identifier.
     let mut activity = db
         .prepare(
             "SELECT d.received_at, d.status, r.run_id,
@@ -147,7 +146,7 @@ fn read_hooks(
         let status = match status.as_deref() {
             Some(state @ ("paused" | "finished")) => state,
             _ if !has_manifest => "inactive",
-            Some(value @ ("invalid" | "degraded" | "active")) => value,
+            Some(value @ ("invalid" | "active")) => value,
             _ => "pending",
         };
         if overview && status == "inactive" {
@@ -158,21 +157,21 @@ fn read_hooks(
             // SQLite json_valid accepts some strings that aren't UTF-8. A damaged
             // historical label must not hide all other activity or Hook cards.
             let event = row.get_ref(3)?.as_str().ok();
-            let mut item = json!({"at":row.get::<_, Option<i64>>(0)?, "status":receipt_status(&status),
+            let mut item = json!({"at":row.get::<_, i64>(0)?, "status":receipt_status(&status),
                 "runId":row.get::<_, Option<String>>(2)?, "event":event});
             if let Some(error) = row.get::<_, Option<String>>(4)? {
                 item["error"] = json!(delivery_error(&error));
             }
             Ok(item)
         }).and_then(|rows| rows.collect::<Result<Vec<_>, _>>()).map_err(|e| e.to_string())?;
-        let runtime = if matches!(status, "active" | "degraded") {
+        let runtime = if status == "active" {
             listeners::observations(&dir)
         } else {
             Vec::new()
         };
         let mut group = json!({
             "id":id, "name":name, "status":status, "activity":recent, "listenerRuntime":runtime,
-            "error":error.filter(|_| matches!(status,"invalid" | "degraded"))
+            "error":error.filter(|_| status == "invalid")
         });
         if overview {
             group["authorRunId"] = json!(authors.get(id));
@@ -344,7 +343,7 @@ fn collect_scripts(
             if name.starts_with('.')
                 || matches!(
                     name,
-                    "__pycache__" | "node_modules" | "connection.json" | STATUS_FILE
+                    "__pycache__" | "node_modules" | "connection.json"
                 )
             {
                 continue;

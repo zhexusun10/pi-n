@@ -8,18 +8,12 @@ use crate::scheduler::DispatchMode;
 /// Recompute placement, pinned heads, ownership and free slots at admission.
 /// A pause/resume or graph edit must fence the old probe even if the new
 /// inputs look identical. Unrelated worker progress must not restart it.
-fn preflight_generation(state: &Snapshot, dag: bool) -> Option<i64> {
+fn preflight_generation(state: &Snapshot) -> Option<i64> {
     state
         .events
         .iter()
         .rev()
         .find(|event| {
-            if !dag {
-                return !matches!(
-                    event.kind,
-                    EventKind::PlannerTurnProgress { .. } | EventKind::ConversationRenamed { .. }
-                );
-            }
             if invalidates_source_snapshot(&event.kind) || event.changes_scheduling(state) {
                 return true;
             }
@@ -50,7 +44,6 @@ struct Request {
     directory_id: u128,
     git_marker: bool,
     mode: DispatchMode,
-    dag: bool,
     new_batch: bool,
     sealed_fallback: bool,
     worktrees: PathBuf,
@@ -58,7 +51,6 @@ struct Request {
     source_binding: Option<workspace::SourceBinding>,
     capture: bool,
     // DAG dispatch seals each source epoch before starting any worker.
-    // Legacy private batches retain lazy materialization.
     pin_exclusions: Option<Vec<String>>,
     inputs: disk::Inputs,
     automatic: bool,
@@ -262,10 +254,9 @@ impl BatchPreflight {
         if self.active.is_empty() && !matches!(self.stage, Stage::Prepared(..)) {
             return probes;
         }
-        let generation = preflight_generation(state, true);
+        let generation = preflight_generation(state);
         let matches = |request: &Request| {
-            request.dag
-                && request.run == state.run_id
+            request.run == state.run_id
                 && request.epoch == epoch
                 && request.mode == mode
                 && request.planning_id == state.planning_id
@@ -318,7 +309,7 @@ impl BatchPreflight {
             _ => None,
         };
         dag::ProbeResult::Pending {
-            shared: requested.is_some_and(|request| request.dag && !request.owns_source()),
+            shared: requested.is_some_and(|request| !request.owns_source()),
             capture: requested.is_some_and(|request| request.owns_source()),
         }
     }
@@ -329,9 +320,6 @@ impl BatchPreflight {
         let Stage::Requested(request) = &self.stage else {
             return None;
         };
-        if !request.dag {
-            return None;
-        }
         self.active.push(Arc::clone(request));
         self.discard_unclaimed();
         let mut work = Self::default();
@@ -354,6 +342,7 @@ impl BatchPreflight {
     }
 
     /// A result not claimed on the next pass (e.g. after pause) is discarded.
+    #[cfg(test)]
     pub(crate) fn run_pending(&mut self) -> bool {
         self.execute_pending(false)
     }
@@ -404,14 +393,13 @@ impl Runtime {
         new_batch: bool,
         ready: &[Node],
         alternatives: &[Node],
-        dag: Option<&dag::Batch>,
+        dag: &dag::Batch,
         slot: &mut BatchPreflight,
     ) -> Result<Availability, String> {
-        let planned_private = dag.map(|batch| &batch.private);
         let config = self.state.config.as_ref().ok_or("Missing config")?;
         let automatic = config.environment.is_none()
             && self.state.environment_policy.is_some()
-            && (planned_private.is_none() || new_batch);
+            && new_batch;
         let has_baseline = self.state.environment_baseline.is_some();
         let head = if new_batch {
             ""
@@ -429,7 +417,7 @@ impl Runtime {
             run: self.state.run_id.clone(),
             epoch: self.epoch,
             planning_id: self.state.planning_id.clone(),
-            sequence: preflight_generation(&self.state, planned_private.is_some()),
+            sequence: preflight_generation(&self.state),
             repository: repository.to_owned(),
             directory_id: crate::workspace_metadata::file_identity(repository, &metadata)?.0,
             git_marker: repository
@@ -437,19 +425,18 @@ impl Runtime {
                 .try_exists()
                 .map_err(|e| e.to_string())?,
             mode,
-            dag: planned_private.is_some(),
             new_batch,
-            sealed_fallback: dag.is_some_and(|inputs| inputs.sealed_fallback),
+            sealed_fallback: dag.sealed_fallback,
             worktrees: self.run_workspace_root(),
             head: head.to_owned(),
             source_binding: self.source_binding(),
-            capture: head.is_empty() && (!self.active() || planned_private.is_some()),
-            pin_exclusions: if new_batch && planned_private.is_some() {
+            capture: head.is_empty(),
+            pin_exclusions: if new_batch {
                 Some(self.exclusions()?)
             } else {
                 None
             },
-            inputs: disk::Inputs::for_batch(self, ready, alternatives, planned_private),
+            inputs: disk::Inputs::for_batch(self, ready, alternatives, &dag.private),
             automatic,
             policy: config.environment.clone(),
             has_baseline,
@@ -463,7 +450,7 @@ impl Runtime {
             }
         };
         if !matches!(result, Ok(Prepared::Ready(..) | Prepared::Sealed(..))) {
-            if let Some(fallback) = dag.and_then(|batch| batch.fallback(new_batch)) {
+            if let Some(fallback) = dag.fallback(new_batch) {
                 if let Err(error) = result {
                     eprintln!("[Pi^n] [Dispatch] Deferring private work: {error}");
                 }
@@ -516,7 +503,8 @@ mod ownership_tests {
         fs::create_dir(&source).unwrap();
         fs::write(source.join("input.txt"), "input").unwrap();
         let config: Config = serde_json::from_value(serde_json::json!({
-            "repository": source, "model": "test/model", "maxParallel": 1, "maxFeedback": 1
+            "repository": source, "model": "test/model", "maxParallel": 1, "maxFeedback": 1,
+            "isolatedWorkspacesEnabled": true
         }))
         .unwrap();
         let mut rt = Runtime::open(&temp.path().join("runtime")).unwrap();

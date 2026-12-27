@@ -37,11 +37,11 @@ Open **Manual setup** in Piⁿ to copy the actual path for this installation. In
 | macOS desktop | `/Applications/Pi^n.app/Contents/Resources/runtime/pi-n-acp` | None |
 | Windows desktop | `runtime\pi-n-acp.exe` inside the installation | None |
 | Release archive (system Node.js on PATH) | `pi-n-acp` or `pi-n-acp.exe` inside the archive | None |
-| Checkout / older versions without a launcher | Absolute Node.js path from Piⁿ | Absolute `engine/entrypoint.mjs` path, then `acp`, one literal argument per row |
+| Source checkout | Absolute Node.js path from Piⁿ | Absolute `engine/entrypoint.mjs` path, then `acp`, one literal argument per row |
 
 On **Identity**, set **Label** to `Piⁿ`, then explicitly set **Instance ID** to `pi-n`. **Accent color** is `#2B66E5` (optional). **Advanced settings** includes a JSON snippet for manual merging only.
 
-在 Piⁿ 的「手动接入」中复制当前安装路径，填到 T3 的 **Local ACP command → Executable**。安装包使用 `pi-n-acp` 启动器时，**Arguments 留空**。源码或旧版若显示两项参数，请逐行点击 **Add argument** 填入，按 Tab 等待保存，不要加引号。已有实例报 **Not found** 可直接修改 **Runtime**，不必删除实例。新建时在 **Identity** 页填 `Piⁿ`、`pi-n` 和 `#2B66E5`。高级设置里的 JSON 仅用于合并配置文件，不要粘贴到 Executable。
+在 Piⁿ 的「手动接入」中复制当前安装路径，填到 T3 的 **Local ACP command → Executable**。安装包使用 `pi-n-acp` 启动器时，**Arguments 留空**。源码运行时若显示两项参数，请逐行点击 **Add argument** 填入，按 Tab 等待保存，不要加引号。已有实例报 **Not found** 可直接修改 **Runtime**，不必删除实例。新建时在 **Identity** 页填 `Piⁿ`、`pi-n` 和 `#2B66E5`。高级设置里的 JSON 仅用于合并配置文件，不要粘贴到 Executable。
 
 **Existing threads / 已有对话：** T3 generates `acpRegistry_local_acp` from the default label `Local ACP`. If you already use that ID, keep it so existing threads still resolve their provider. Edit the display name and color under **Settings → Providers** instead. T3 v0.1.16 shows an accent badge, not a custom icon for local ACP commands.
 
@@ -68,10 +68,10 @@ node scripts/cargo.mjs build --manifest-path backend/Cargo.toml --bin pi-n
 - **Authorize the whole turn.** Supervised can decline before Planner starts. With Full Access on a trusted project, no separate click is needed. Once authorized, Planner and workers can execute commands and change files without further tool prompts. Piⁿ automatically approves **validated, nonempty** graphs for this conversation only. This does not toggle the workbench's Auto Approve preference.
 - **Only Planner replies stream to the client.** The runtime dispatches nodes, integrates changes and returns to Planner for review, including any further planning and execution. The turn stays open until that work settles. No graph editor, node or merger output, or synthetic review prompt is sent to chat. A clarification without a graph starts no nodes. Stop cancels the current turn, not changes already written. After a stop, ask Planner to revise the graph to run new work. A question alone does not resume stopped nodes.
 - **Retry a failed write-back.** Correct the reported cause, then send `/retry-publication` alone in the same Compile thread. This retries the saved results and resumes scheduling and review without repeating the completed nodes. An ordinary message does not authorize a retry.
-- **Retry an incomplete review.** Send `/retry-review` alone in the same Compile thread. This checks the existing delivery against the current requirements. If the checks reveal missing work, the Planner can schedule repairs.
+- An interrupted post-task review does not invalidate a delivery. The Planner can still schedule repairs by editing the graph.
 - **Keep talking in the same thread.** The selected model and thinking level apply to Planner and workers. The runtime and Planner context persist under `acp-compile/` in the agent directory. `acp-planner-sessions/` holds only a replayable conversation. Switching modes keeps Direct and Compile contexts separate. Reload restores the last active transcript; only Direct can fork. Client MCP, Direct commands and skills are not forwarded to Compile.
 
-**写回失败时**，修复报错原因后，在同一 Compile 会话中单独发送 `/retry-publication`，用已保存的结果重试写回，再继续调度和复盘。普通消息不会触发写回。若提示验收未完成，在原会话中单独发送 `/retry-review` 即可按当前要求重新验收。如果发现遗漏，Planner 可以安排返工。
+**写回失败时**，修复报错原因后，在同一 Compile 会话中单独发送 `/retry-publication`，用已保存的结果重试写回，再继续调度和复盘。普通消息不会触发写回。复盘中断不影响已交付的结果。如果发现遗漏，Planner 可以安排返工。
 
 **中文：** 在 T3 模型选择器中选择 **Piⁿ Mode → Compile**，不是 T3 的 Plan。源码环境先执行上面的构建命令，安装包已带运行时。**Supervised** 可在启动前拒绝整轮任务；可信项目选择 **Full Access** 后，只需与 Planner 对话。授权覆盖本轮的命令和文件修改，Piⁿ 会自动批准通过校验的非空任务图，执行节点、交付变更，再由 Planner 复查；不会修改工作台的审批偏好。对话中只流式展示 Planner，不展示节点、合并器和内部提示。停止会中断本轮，不回滚已写入的文件。继续在原线程发送即可沿用 Planner 上下文；请 Planner 修改任务图可重新调度，单纯提问不会自动重启已停止的节点。Direct 与 Compile 的上下文独立，重新打开时恢复最后使用的对话，只有 Direct 支持分支。
 
@@ -86,7 +86,7 @@ node scripts/cargo.mjs build --manifest-path backend/Cargo.toml --bin pi-n
 
 ## Scope and permissions / 能力与权限
 
-- The same stdio launcher negotiates **ACP v2 Preview** when offered, or **ACP v1** for older clients. No new flags or T3 settings are needed. For other ACP clients use the same executable and arguments, or `npm run --silent acp` from the checkout. Only JSON-RPC goes to stdout.
+- The same stdio launcher negotiates **ACP v2 Preview** when offered, or **ACP v1**. No new flags or T3 settings are needed. For other ACP clients use the same executable and arguments, or `npm run --silent acp` from the checkout. Only JSON-RPC goes to stdout.
 - In v2, `session/prompt` returns a `messageId` on insertion. Watch `state_update` for completion (`idle`), cancellation or errors. Additional prompts wait in order. Retry the same submission with the same `idempotencyKey` to avoid repeating retained work. `session/resume` returns current state; include `replayFrom: { type: "start" }` to replay the transcript through `replay_complete` first. Only Direct supports whole-session forks.
 - In v2, `$/cancel_request` withdraws a waiting prompt and all pending retries with the same key, not a message already inserted. `session/cancel` stops the active turn and withdraws all earlier waiting prompts. `session/close` also releases the session and, if it interrupted a turn, sends the final `idle` update with `stopReason: "cancelled"` before replying.
 - Models and thinking levels come from Piⁿ Direct. Model IDs too long for T3's 128-character limit, or with `/` in the provider name, use stable `pi-n-…` aliases in the picker protocol. Pi still sends the original ID to the model provider.

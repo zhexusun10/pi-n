@@ -1,6 +1,7 @@
 // Current-format acceptance. Every Run is created through the fixture backend;
 // all mutations are confined to a fresh evidence directory. No user DB is read.
 import assert from 'node:assert/strict';
+import { apiPost } from './fixtures/api-post.ts';
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -64,9 +65,7 @@ async function backend() {
   }, stdio: ['ignore', 'pipe', 'pipe'] });
   children.add(child); child.stdout.pipe(log); child.stderr.pipe(log); child.on('exit', () => log.end());
   const api = async (name, body = {}) => {
-    const response = await fetch(`http://127.0.0.1:${apiPort}/api/${name}`, { method: 'POST',
-      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, detail: 'metadata', compact: true }),
-      signal: AbortSignal.timeout(120_000) });
+    const response = await apiPost(apiPort, name, { ...body, detail: 'metadata', compact: true }, AbortSignal.timeout(120_000));
     const value = await response.json();
     assert.equal(response.status, 200, `${name}: ${value.error}`);
     if (value.error) throw new Error(value.error);
@@ -119,10 +118,15 @@ async function browserChecks(server, workers) {
       if (req.url.startsWith('/api/')) {
         let body = ''; for await (const chunk of req) body += chunk;
         const headers = { 'Content-Type': req.headers['content-type'] };
-        if (req.headers['x-pi-n-request-id']) headers['X-Pi-N-Request-Id'] = req.headers['x-pi-n-request-id'];
+        for (const name of ['x-pi-n-request-id', 'x-pi-n-operation', 'sec-fetch-site']) {
+          if (req.headers[name]) headers[name] = req.headers[name];
+        }
         const response = await fetch(`http://127.0.0.1:${server.apiPort}${req.url}`, {
           method: req.method, headers, body,
         });
+        for (const name of ['x-pi-n-instance', 'x-pi-n-request-id', 'x-pi-n-replayed']) {
+          if (response.headers.has(name)) res.setHeader(name, response.headers.get(name));
+        }
         res.writeHead(response.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(Buffer.from(await response.arrayBuffer()));
       } else {

@@ -3,16 +3,14 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolveAgentDir } from '../agent-dir.mjs';
 import { compileControl, Session } from '../acp/session.mjs';
+import { turnError } from '../acp/result.mjs';
 import { DirectToolCatalog } from './catalog.mjs';
 
 // Reuse Pi's Direct worker and native Compile lifecycle, not the ACP wire
 // protocol. Only local launch options set permissions; the peer has no vote.
 class AgentTurn extends Session {
   prepare({ text, control }) {
-    // Native Compile already treats slash input as literal. Keep transport
-    // labels and ACP skill expansion out of the user's review checklist.
-    if (this.mode === 'compile') return { message: text, images: [], control };
-    return super.prepare([{ type: 'text', text: `A2A user message:\n${text}` }]);
+    return { message: text, images: [], control };
   }
 
   settings() {
@@ -63,8 +61,9 @@ export function createRunner({ cwd, mode, model }) {
       await session.open();
       if (model) session.configure({ configId: 'model', value: model });
       signal.throwIfAborted();
-      const result = await session.prompt({ text, control }, signal);
-      if (result.stopReason !== 'end_turn') throw new Error('Incomplete Piⁿ turn');
+      return await session.prompt({ text, control }, signal);
+    } catch (error) {
+      return turnError(error);
     } finally {
       signal.removeEventListener('abort', close);
       await session.close();

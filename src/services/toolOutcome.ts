@@ -44,15 +44,6 @@ export function toolBody(event: ToolEnd, knownName?: string) {
     if (start !== undefined && Number.isSafeInteger(start) && Number.isSafeInteger(end) &&
         start >= 0 && start <= end && end <= text.length) {
       codeModeOutput = [start, end];
-    } else if (start === undefined && !phase && !result.piNResultBody &&
-        (details?.piNCalls || Array.isArray(details?.calls)) &&
-        Array.isArray(result.content) && result.content.length > 1) {
-      // Older native results still have separate report and output blocks.
-      // Leave a single flattened or replaced block intact.
-      const first = result.content[0];
-      if (first?.type === "text" && typeof first.text === "string") {
-        codeModeOutput = [Math.min(first.text.length + 1, text.length), text.length];
-      }
     }
   }
   return { toolName, phase, kind, text, truncated, codeModeOutput };

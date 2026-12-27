@@ -23,14 +23,15 @@ import { root } from './ensure-deps.mjs';
 import { resolveTauriCliEntry } from './tauri-cli.mjs';
 import { assertTagMatchesVersion, assertVersionsSynced } from './release-version.mjs';
 import { writeSha256File } from './sha256-file.mjs';
+import { compareResourceTrees, verifyBuiltPackages } from './verify-desktop-package.mjs';
+import { inventory, under } from './desktop-payload.mjs';
 import { signMacosAppBundle } from './desktop-sign-macos.mjs';
 import {
-  hostTargetMatches,
+  desktopBuildInputs,
   resolveDesktopTarget,
   stageDesktopResources,
   usesExplicitTarget,
-  verifyStagedDesktopResources,
-  verifyStagedRuntimeWithNode,
+  sha256File,
 } from './desktop-stage.mjs';
 import {
   verifyMinisignSignatureAgainstPayload,
@@ -524,7 +525,7 @@ export function locateWindowsNsisInstaller(nsisDir, expectedName, version) {
   );
 }
 
-export function exportDesktopArtifacts(outputDir, { installerPath, updaterPath, signaturePath, names }) {
+export function exportDesktopArtifacts(outputDir, { installerPath, updaterPath, signaturePath, names, verification }) {
   const resolvedOut = resolve(outputDir);
   mkdirSync(resolvedOut, { recursive: true });
   const staging = mkdtempSync(join(resolvedOut, '.pi-n-export-'));
@@ -535,6 +536,9 @@ export function exportDesktopArtifacts(outputDir, { installerPath, updaterPath, 
     for (const [source, name] of artifacts) {
       const staged = join(staging, name);
       cpSync(source, staged);
+      if (verification && sha256File(staged) !== verification.artifacts[source === installerPath ? 0 : 1].sha256) {
+        throw new Error('Export differs from verified desktop artifact: ' + name);
+      }
       writeSha256File(staged);
       filenames.push(name, `${name}.sha256`);
     }
@@ -569,6 +573,7 @@ export async function buildDesktopBundle({
   skipBuild = false,
   verifyTag = null,
   outputDir = null,
+  proofPath = null,
   explicitNodeBinary = process.env.PI_N_DESKTOP_NODE_BINARY || null,
   signingIdentity = process.env.APPLE_SIGNING_IDENTITY || '-',
   env: baseEnv = process.env,
@@ -619,16 +624,17 @@ export async function buildDesktopBundle({
     );
   }
 
+  let fresh;
   if (!skipStage) {
-    await stageDesktopResources({
+    const stage = await stageDesktopResources({
       targetSpec: target.id,
       skipBuild,
       explicitNodeBinary,
       env: buildEnv,
     });
-  } else {
-    verifyStagedDesktopResources(target, version);
+    fresh = stage.files;
   }
+  const inputs = desktopBuildInputs(target, version, { env: buildEnv, fresh, explicitNodeBinary });
 
   const configTempDir = mkdtempSync(join(tmpdir(), 'pi-n-tauri-config-'));
   const tauriConfigOverridePath = join(configTempDir, 'tauri.override.json');
@@ -669,14 +675,11 @@ export async function buildDesktopBundle({
       const tauriConf = JSON.parse(readFileSync(join(root, 'src-tauri', 'tauri.conf.json'), 'utf8'));
       const productName = tauriConf.productName || 'Pi^n';
       const appPath = join(bundleDir, 'macos', `${productName}.app`);
+      // Nested signing changes Node, Rust, native Pi modules and the Pi seal.
+      // Check the unsigned resources now and compare the signed app byte for
+      // byte with BOTH delivery formats after notarization.
+      compareResourceTrees(inputs, under(inventory(appPath), 'Contents/Resources/'));
       signMacosAppBundle(appPath, { identity: normalizedIdentity });
-
-      if (hostTargetMatches(target)) {
-        const bundledRuntime = join(appPath, 'Contents', 'Resources', 'runtime');
-        const bundledNode = join(appPath, 'Contents', 'Resources', target.nodeRelPath);
-        console.log(`[desktop:build] Verifying bundled ${productName}.app runtime with bundled Node...`);
-        verifyStagedRuntimeWithNode(bundledNode, bundledRuntime, buildEnv);
-      }
 
       const notarizationConfig = resolveMacosNotarizationConfig(baseEnv, normalizedIdentity);
       if (notarizationConfig) {
@@ -713,13 +716,17 @@ export async function buildDesktopBundle({
         );
       }
 
+      const verification = verifyBuiltPackages({
+        target, version, installerPath: dmgPath, updaterPath, bundleDir, inputs, appPath, proofPath,
+      });
       const outputFiles = outputDir
-        ? exportDesktopArtifacts(outputDir, { installerPath: dmgPath, updaterPath, signaturePath, names })
+        ? exportDesktopArtifacts(outputDir, { installerPath: dmgPath, updaterPath, signaturePath, names, verification })
         : [];
       return {
         target,
         version,
         appPath,
+        verification,
         installerPath: dmgPath,
         updaterPath,
         signaturePath,
@@ -745,8 +752,6 @@ export async function buildDesktopBundle({
     }
     const bundleDir = tauriTargetBundleDir(target, buildEnv);
     const nsisDir = join(bundleDir, 'nsis');
-    // Remove stale installers/signatures so a previous version's bundle cannot
-    // be mistaken for this build's output.
     if (existsSync(nsisDir)) {
       for (const name of readdirSync(nsisDir)) {
         if (/\.(exe|sig)$/i.test(name)) rmSync(join(nsisDir, name), { force: true });
@@ -770,13 +775,15 @@ export async function buildDesktopBundle({
       );
     }
 
+    const verification = verifyBuiltPackages({ target, version, installerPath, updaterPath, bundleDir, inputs, proofPath });
     const outputFiles = outputDir
-      ? exportDesktopArtifacts(outputDir, { installerPath, updaterPath, signaturePath, names })
+      ? exportDesktopArtifacts(outputDir, { installerPath, updaterPath, signaturePath, names, verification })
       : [];
     return {
       target,
       version,
       installerDir: nsisDir,
+      verification,
       installerPath,
       updaterPath,
       signaturePath,
@@ -809,11 +816,13 @@ function parseCliArgs(argv) {
       options.verifyTag = argv[++i];
     } else if (arg === '--output-dir' && argv[i + 1]) {
       options.outputDir = argv[++i];
+    } else if (arg === '--proof' && argv[i + 1]) {
+      options.proofPath = argv[++i];
     } else if (arg === '--node-binary' && argv[i + 1]) {
       options.explicitNodeBinary = argv[++i];
     } else if (arg === '--help' || arg === '-h') {
       console.log(
-        'Usage: node scripts/desktop-build.mjs [--target macos-arm64|macos-x64|windows-x64] [--skip-stage] [--skip-build] [--verify-tag <tag>] [--output-dir <dir>] [--node-binary <path>]',
+        'Usage: node scripts/desktop-build.mjs [--target macos-arm64|macos-x64|windows-x64] [--skip-stage] [--skip-build] [--verify-tag <tag>] [--output-dir <dir>] [--proof <new-receipt.json>] [--node-binary <path>]',
       );
       process.exit(0);
     } else {

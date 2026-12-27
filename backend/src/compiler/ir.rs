@@ -1,34 +1,45 @@
 //! Graph inputs and compiled output are independent of Run state and replay.
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, ts_rs::TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(rename = "GraphNode")]
 pub struct Node {
     pub id: String,
     pub task: String,
-    /// Absent in graphs saved before per-node workspace selection.
+    /// Omitted workspace choices resolve to the shared source.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "workspace_choice"
+        with = "workspace_choice"
     )]
+    #[ts(optional, type = "boolean")]
     pub isolated_workspace: Option<bool>,
 }
 
-// Missing is a legacy node, but a supplied Graph IR value must be a boolean.
-fn workspace_choice<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
-    bool::deserialize(d).map(Some)
+// Only omission can select a default. A present choice is a boolean, not null.
+mod workspace_choice {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+        bool::deserialize(d).map(Some)
+    }
+
+    pub fn serialize<S: Serializer>(choice: &Option<bool>, serializer: S) -> Result<S::Ok, S::Error> {
+        choice.serialize(serializer)
+    }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
+#[ts(rename = "GraphEdge")]
 pub struct Edge {
     pub from: String,
     pub to: String,
     pub feedback: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, ts_rs::TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Graph {
     pub nodes: Vec<Node>,
@@ -36,24 +47,14 @@ pub struct Graph {
 }
 
 impl Graph {
-    pub(crate) fn planner_workspaces(&self) -> bool {
-        self.nodes
-            .iter()
-            .any(|node| node.isolated_workspace.is_some())
-    }
-
-    /// Keep an existing DAG distinguishable from an unannotated legacy import
-    /// even when an edit removes the last explicit workspace choice.
-    pub(crate) fn normalize_workspaces(&mut self, planned: bool) {
-        if planned && !self.planner_workspaces() {
-            for node in &mut self.nodes {
-                node.isolated_workspace = Some(false);
-            }
+    pub(crate) fn normalize_workspaces(&mut self, allow_private: bool) {
+        for node in &mut self.nodes {
+            node.isolated_workspace = Some(allow_private && node.isolated_workspace == Some(true));
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Plan {
     pub execution_batches: Vec<Vec<String>>,

@@ -35,14 +35,8 @@ export const ApprovalModal: React.FC<ApprovalModalProps> = React.memo(({
   const run = state.config ?? config;
   const maxParallel = normalizeMaxParallel(run.maxParallel);
   const count = state.graph.nodes.length;
-  const planned = state.graph.nodes.some(node => node.isolatedWorkspace !== undefined);
-  const privateNodes = planned ? state.graph.nodes.filter(node => node.isolatedWorkspace) : [];
-  const sharedNodes = planned ? state.graph.nodes.filter(node => !node.isolatedWorkspace) : [];
-  // Only unannotated historical runs can still have a frozen batch policy.
-  const legacyRun = !planned ? state.config : null;
-  const sharedOnly = legacyRun && "isolateParallelNodes" in legacyRun && legacyRun.isolateParallelNodes === false;
-  const privateOnly = legacyRun && !sharedOnly && "strictWorkspaceIsolation" in legacyRun && legacyRun.strictWorkspaceIsolation === true;
-  const legacy = !planned && !sharedOnly && !privateOnly && Math.min(count, maxParallel) >= 4;
+  const privateNodes = state.graph.nodes.filter(node => node.isolatedWorkspace);
+  const sharedNodes = state.graph.nodes.filter(node => !node.isolatedWorkspace);
   const feedbackActive = state.graph.edges.some(edge => edge.feedback);
 
   const content = (
@@ -84,21 +78,17 @@ export const ApprovalModal: React.FC<ApprovalModalProps> = React.memo(({
             <span><Gauge size={14} aria-hidden="true" />{t("并发上限")} <strong>{maxParallel}</strong></span>
           </div>
           <div className="approval-policy">
-            {!privateOnly && (!planned || sharedNodes.length > 0) && <div>
+            {sharedNodes.length > 0 && <div>
               <h3><FolderPen size={16} aria-hidden="true" />{t("共享源项目")}
-                {planned && <small title={sharedNodes.map(node => node.id).join(", ")}>{t("节点数：{0}", sharedNodes.length)}</small>}
-                {legacy && <small>{t("同批可启动 1–3 个节点")}</small>}
+                <small title={sharedNodes.map(node => node.id).join(", ")}>{t("节点数：{0}", sharedNodes.length)}</small>
               </h3>
               <p>{t("节点直接修改项目文件，执行失败时不会自动回滚。")}</p>
             </div>}
-            {(privateOnly || privateNodes.length > 0 || legacy) && <div>
+            {privateNodes.length > 0 && <div>
               <h3><Layers size={16} aria-hidden="true" />{t("独立工作区")}
-                {planned && <small title={privateNodes.map(node => node.id).join(", ")}>{t("节点数：{0}", privateNodes.length)}</small>}
-                {legacy && <small>{t("同批可启动 4 个及以上节点")}</small>}
+                <small title={privateNodes.map(node => node.id).join(", ")}>{t("节点数：{0}", privateNodes.length)}</small>
               </h3>
-              <p>{planned
-                ? t("节点基于私有源快照工作。共享节点需要上游成果时按需写回，执行结束时写回成功分支的其余成果。")
-                : t("节点基于私有源快照工作，整批成功后统一写回项目文件。")}</p>
+              <p>{t("节点基于私有源快照工作。共享节点需要上游成果时按需写回，执行结束时写回成功分支的其余成果。")}</p>
               <p>{t("写回跳过 Git 和 Pi^n 内部文件，不创建提交，不改变分支或暂存区。")}</p>
             </div>}
           </div>
@@ -113,16 +103,16 @@ export const ApprovalModal: React.FC<ApprovalModalProps> = React.memo(({
           <button
             type="button"
             className="secondary"
-            disabled={busy || permissions?.editGraph.allowed === false}
-            title={capabilityReason(permissions?.editGraph)}
+            disabled={busy || !permissions.editGraph.allowed}
+            title={capabilityReason(permissions.editGraph)}
             onClick={onAdjustPlan}
           >
             {t("调整计划")}</button>
           <button
             type="button"
             className="primary"
-            disabled={busy || permissions?.approve.allowed === false}
-            title={capabilityReason(permissions?.approve)}
+            disabled={busy || !permissions.approve.allowed}
+            title={capabilityReason(permissions.approve)}
             onClick={onApprove}
           >
             <Play size={14} aria-hidden="true" />{t("批准并启动")}</button>

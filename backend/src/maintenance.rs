@@ -305,7 +305,6 @@ pub fn cleanup_workspaces(args: Vec<String>) -> Result<(), String> {
     let _lease = crate::runtime_lock::acquire(&root)?;
     crate::native::check_retired_leases(&root)?;
     let store = Store::open(&database)?;
-    store.backfill_cleanup_sources()?;
     let explicit_parent = parent.is_some();
     let parent = parent.unwrap_or_else(|| crate::workspace::workspaces_parent(&root));
     if !explicit_parent {
@@ -524,7 +523,6 @@ mod tests {
             legacy.to_string_lossy().as_bytes(),
         )
         .unwrap();
-        // Even a matching tombstone cannot override a surviving legacy reference.
         store.delete_run(&alias_id).unwrap();
         let plan = workspace_plan(&root, &store, &temp.path().canonicalize().unwrap()).unwrap();
         assert_eq!(

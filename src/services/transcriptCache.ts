@@ -12,7 +12,6 @@ export type CachedTranscript = {
   /** Complete means all bytes of a terminal log, not merely its current EOF. */
   complete: boolean;
   status?: string;
-  summaryOnly?: boolean;
   projection?: TranscriptProjectionMode;
   steerOffsets?: Record<string, number>;
   steerOffsetsAuthoritative?: boolean;
@@ -20,17 +19,15 @@ export type CachedTranscript = {
 // Validated contiguous windows already carry their retained UTF-8 byte count.
 // Projected windows (`summary` / `cards`) carry far less text than their raw
 // byte span, so charge their actual string size instead of raw offsets.
-const transcriptBytes = (entry: CachedTranscript) => (entry.summaryOnly || entry.projection)
+const transcriptBytes = (entry: CachedTranscript) => entry.projection
   ? utf8Bytes(entry.text)
   : (entry.startOffset !== undefined && entry.offset >= entry.startOffset
     ? entry.offset - entry.startOffset : utf8Bytes(entry.text));
 export const executionTranscriptCache = new BoundedLruCache<string, CachedTranscript>(transcriptBytes);
 // Each revision is independently reusable, including when the revision list grows.
 export const planningTranscriptCache = new BoundedLruCache<string, CachedTranscript>(transcriptBytes);
-export const planningTranscriptKey = (runId: string, planningId: string, mode: boolean | TranscriptProjectionMode = false) =>
-  mode === true || mode === "summary" ? `${runId}:${planningId}:summary`
-    : mode === "cards" ? `${runId}:${planningId}:cards`
-    : `${runId}:${planningId}`;
+export const planningTranscriptKey = (runId: string, planningId: string, mode?: TranscriptProjectionMode) =>
+  executionTranscriptKey(`${runId}:${planningId}`, mode);
 
 export function executionTranscriptKey(baseKey: string, projection?: TranscriptProjectionMode): string {
   return projection ? `${baseKey}:${projection}` : baseKey;
@@ -45,7 +42,6 @@ export function transcriptFromCache(entry: CachedTranscript | undefined): Transc
     end: entry.offset,
     total: entry.totalBytes ?? entry.offset,
     settled: entry.complete || (!!entry.status && entry.status !== "running"),
-    ...(projection === "summary" ? { summaryOnly: true } : {}),
     ...(projection ? { projection } : {}),
     ...(entry.steerOffsets !== undefined ? { steerOffsets: entry.steerOffsets } : {}),
     ...(entry.steerOffsetsAuthoritative !== undefined ? { steerOffsetsAuthoritative: entry.steerOffsetsAuthoritative } : {}),
@@ -61,7 +57,6 @@ export function cacheTranscriptWindow(window: TranscriptWindow): CachedTranscrip
     totalBytes: window.total,
     complete: window.start === 0 && window.end === window.total && window.settled,
     status: window.settled ? "completed" : "running",
-    ...(projection === "summary" ? { summaryOnly: true } : {}),
     ...(projection ? { projection } : {}),
     ...(window.steerOffsets !== undefined ? { steerOffsets: window.steerOffsets } : {}),
     ...(window.steerOffsetsAuthoritative !== undefined ? { steerOffsetsAuthoritative: window.steerOffsetsAuthoritative } : {}),

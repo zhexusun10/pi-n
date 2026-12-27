@@ -102,7 +102,7 @@ function collapseTranscriptCards(rows: TranscriptItem[], starts: Map<string, num
     // group (including any transcript starting at byte zero, or an actively
     // live tail) anchors on its leading item so settling or adding tools never
     // renames an expanded strip mid-view.
-    // Prefer a stable `toolCallId` when present so upgrading `summaryOnly` to
+    // Prefer a stable `toolCallId` when present so upgrading a summary to
     // full output (which changes offset-based `think_`/`err_` IDs) keeps the
     // exact same summary identity.
     const anchorFromEnd = canPrepend && index === 0 && !(end === rows.length && (live || hasRunning));

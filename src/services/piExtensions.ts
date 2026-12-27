@@ -1,5 +1,7 @@
+import manifest from '../../engine/contracts/bundled-extensions.json' with { type: 'json' };
 import type { WebSearchSettings } from './webSearchSettings';
 import { jsonRequest, type ApiRequestOptions } from './apiClient';
+import type { ApiRequest } from './apiTypes';
 import { ApiRequestError } from './apiErrors';
 import { createUuid } from '../lib/uuid';
 
@@ -7,7 +9,9 @@ export const MCP_AUTO_CODEMODE_ID = 'pi-n:mcp-auto-codemode';
 export const OPENAI_CODEMODE_ONLY_ID = 'pi-n:openai-codemode-only';
 export type CodeMode = 'off' | 'auto' | 'on' | 'only';
 
-export const FAST_ID = 'pi-n:fast';
+export const FAST_ID = manifest.extensions.fast.id;
+export const WEB_SEARCH_ID = manifest.extensions.search.id;
+export const bundledDescriptions = new Map(Object.values(manifest.extensions).map(item => [item.id, item.description]));
 export type FastScope = 'session' | 'global';
 export type FastMode = 'off' | 'fast' | 'ultra';
 
@@ -41,20 +45,47 @@ export interface WebSearchExtensionStatus {
   hasDedicatedApi: boolean;
 }
 export interface ExtensionCatalog {
+  extensionRevision?: string;
   globalDirectory: string;
   extensions: PiExtension[];
   codeMode?: CodeMode;
-  mcpAutoCodemode?: boolean;
   openaiCodeModeOnly?: boolean;
   webSearch?: WebSearchExtensionStatus;
   searchSettings?: WebSearchSettings;
 }
-export function catalogCodeMode(catalog: ExtensionCatalog): CodeMode | undefined {
-  if (catalog.codeMode !== undefined) return catalog.codeMode;
-  if (catalog.mcpAutoCodemode !== undefined) return catalog.mcpAutoCodemode ? 'auto' : 'off';
+export function catalogCodeMode(catalog: ExtensionCatalog): CodeMode {
+  const mode = catalog.codeMode;
+  return mode === 'on' || mode === 'off' || mode === 'only' ? mode : 'auto';
 }
-function call(operation: string, fields: Record<string, unknown> = {}, options: ApiRequestOptions<ExtensionCatalog> = {}) {
-  return jsonRequest<ExtensionCatalog>('pi_extensions', { version: 1, operation, ...fields }, { timeoutMs: 15_000, ...options });
+// The same endpoint serves unrelated catalogs. Reject a mismatched result
+// before it can poison the page-session cache or take down the entire dialog.
+function extensionCatalog(value: unknown): ExtensionCatalog {
+  const catalog = value as ExtensionCatalog;
+  if (typeof catalog?.globalDirectory !== 'string' || !Array.isArray(catalog.extensions) ||
+      !catalog.extensions.every(row => typeof row?.id === 'string' && !!row.id && typeof row.name === 'string' &&
+        typeof row.source === 'string' && typeof row.path === 'string' && typeof row.enabled === 'boolean' &&
+        typeof row.bundled === 'boolean' && typeof row.required === 'boolean')) {
+    throw new Error('Invalid extension catalog');
+  }
+  return catalog;
+}
+
+function projectCatalog(value: unknown): ProjectMcpCatalog {
+  const catalog = value as ProjectMcpCatalog;
+  const scope = (key: unknown) => key === 'global' || key === 'dedicated' || key === 'project';
+  if (!Array.isArray(catalog?.servers) || !Number.isSafeInteger(catalog.errorCount) || catalog.errorCount < 0 ||
+      typeof catalog.autoEnableCodemode !== 'boolean' || typeof catalog.needsManualDiscovery !== 'boolean' ||
+      (catalog.policySource !== undefined && !scope(catalog.policySource)) ||
+      !catalog.servers.every(row => typeof row?.name === 'string' && typeof row.enabled === 'boolean' &&
+        Array.isArray(row.sources) && row.sources.every(scope) && typeof row.hasToolOverrides === 'boolean' &&
+        ['codemode', 'deferred', 'direct', 'hidden'].includes(row.exposure))) {
+    throw new Error('Invalid project MCP catalog');
+  }
+  return catalog;
+}
+
+function call(body: ApiRequest<'pi_extensions', { result: 'ExtensionCatalog' }>, options: ApiRequestOptions<ExtensionCatalog> = {}) {
+  return jsonRequest('pi_extensions', body, { timeoutMs: 15_000, ...options, validate: extensionCatalog });
 }
 // Settings unmounts while it is closed, so every reopen started from a one-line
 // "reading extensions" placeholder and only then built the real rows. That late
@@ -105,14 +136,14 @@ const remember = (catalog: ExtensionCatalog, settled?: SelectionChange) => {
   for (const [id, change] of changes) {
     const row = catalog.extensions.find(item => item.id === id);
     const resolved = id === MCP_AUTO_CODEMODE_ID
-      ? codeMode === undefined || codeMode === change.codeMode
+      ? codeMode === change.codeMode
       : id === OPENAI_CODEMODE_ONLY_ID
         ? openaiCodeModeOnly === change.enabled
         : !row || (row.enabled === change.enabled && (change.fastScope === undefined || row.fastScope === change.fastScope));
     if (change === settled || (change.error && resolved)) changes.delete(id);
   }
   publish(changes);
-  const fingerprint = JSON.stringify([codeMode, openaiCodeModeOnly, catalog.extensions.map(({ id, path, enabled, fastScope }) => [id, path, enabled, fastScope])]);
+  const fingerprint = JSON.stringify([catalog.extensionRevision, codeMode, openaiCodeModeOnly, catalog.extensions.map(({ id, path, enabled, fastScope }) => [id, path, enabled, fastScope])]);
   if (fingerprint !== selectionFingerprint) {
     selectionFingerprint = fingerprint;
     selectionRevision++;
@@ -123,12 +154,12 @@ const remember = (catalog: ExtensionCatalog, settled?: SelectionChange) => {
 
 export const piExtensions = {
   fastStatus: (runId: string | undefined, sessionId: string | undefined, draftId: string | undefined, signal: AbortSignal) =>
-    jsonRequest<{ mode: FastMode | null }>('pi_extensions', {
+    jsonRequest('pi_extensions', {
       version: 1, operation: 'fast_status', runId, sessionId, draftId,
     }, { signal, timeoutMs: 5_000 }),
-  projectMcpCatalog: (repository: string, signal: AbortSignal) => jsonRequest<ProjectMcpCatalog>('pi_extensions', {
+  projectMcpCatalog: (repository: string, signal: AbortSignal) => jsonRequest('pi_extensions', {
     version: 1, operation: 'mcp_catalog', repository,
-  }, { signal, timeoutMs: 15_000 }),
+  }, { signal, timeoutMs: 15_000, validate: projectCatalog }),
   rememberSearchSettings: (searchSettings: WebSearchSettings) => {
     if (cachedCatalog) {
       catalogGeneration++;
@@ -153,7 +184,7 @@ export const piExtensions = {
     if (!refresh && cachedCatalog) return Promise.resolve(cachedCatalog);
     if (inFlightCatalog) return inFlightCatalog;
     const generation = catalogGeneration;
-    const task: Promise<ExtensionCatalog> = call('catalog').then(
+    const task: Promise<ExtensionCatalog> = call({ version: 1, operation: 'catalog' }).then(
       value => generation === catalogGeneration ? remember(value) : piExtensions.catalog(),
       error => {
         if (generation !== catalogGeneration) return piExtensions.catalog();
@@ -173,9 +204,9 @@ export const piExtensions = {
     // The backend serializes edits to one settings file and returns the *whole*
     // catalog. Queue only the writes, not the user's clicks or their previews.
     const task = writeQueue.then(async () => {
-      const value = await call('set_enabled', {
+      const value = await call({ version: 1, operation: 'set_enabled',
         id, enabled, keenablePublic: change.keenablePublic, fastScope: change.fastScope, codeMode: change.codeMode,
-      }, { operationKey, operationId: retry?.operationId, revalidateReplay: (_, signal) => call('catalog', {}, { signal }) });
+      }, { operationKey, operationId: retry?.operationId, revalidateReplay: (_, signal) => call({ version: 1, operation: 'catalog' }, { signal }) });
       catalogGeneration++;
       inFlightCatalog = null;
       return remember(value, change);

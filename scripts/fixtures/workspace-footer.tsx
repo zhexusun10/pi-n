@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { GraphWorkbench } from "../../src/components/views/GraphWorkbench";
 import { executionFixture } from "./execution";
 import { workbenchDefaults } from "./workbench";
-import { defaultConfig, emptySnapshot, publicationMergerCardId, type ChatMessage, type Execution, type Snapshot, type PlanningSummary, type RuntimeActivity, type SessionContext, type TokenUsage } from "../../src/types";
+import { defaultConfig, emptySnapshot, publicationMergerCardId, type ChatMessage, type Execution, type LocalSnapshot, type Snapshot, type PlanningSummary, type RuntimeActivity, type SessionContext, type TokenUsage } from "../../src/types";
 import { tokens } from "../../src/tokens";
 import "../../src/styles.css";
 import "../../src/styles-workbench.css";
@@ -20,7 +20,7 @@ const graph = mode === "graph" || planner || merger;
 const followUp = params.get("turn") === "follow-up";
 const provisional = params.get("turn") === "provisional";
 const execution = (id: string, status: string, outputBytes: number): Execution => executionFixture({
-  id, node: "task", status, output: "", outputBytes, revision: 0, attempt: id === "previous" ? 1 : followUp ? 2 : 1,
+  id, node: "task", status, output: "", outputBytes, revision: 1, attempt: id === "previous" ? 1 : followUp ? 2 : 1,
   startedAt: 1, completedAt: status === "running" ? null : 2,
   sessionId: "session", worktree: "/mock", before: "", after: "",
 });
@@ -31,7 +31,7 @@ const zeroUsage = (): TokenUsage => ({ input: 0, output: 0, cacheRead: 0, cacheW
 const emptyRunMetrics = (): NonNullable<Snapshot["runMetrics"]> => ({
   totalDurationSeconds: 0, planningDurationSeconds: 0, executionDurationSeconds: 0,
   assistantMessages: 0, tools: 0, toolErrors: 0,
-  totalUsage: zeroUsage(), planningUsage: zeroUsage(), executionUsage: zeroUsage(),
+  totalUsage: zeroUsage(), planningUsage: zeroUsage(), executionUsage: zeroUsage(), sessionContext: {}, sessionUsage: {},
 });
 
 function WorkspaceFooterFixture() {
@@ -54,7 +54,7 @@ function WorkspaceFooterFixture() {
   const [mergerId, setMergerId] = useState("");
   const [publication, setPublication] = useState<Snapshot["publication"]>();
   const [publicationMergers, setPublicationMergers] = useState<Execution[]>([]);
-  const [batchSnapshot, setBatchSnapshot] = useState<Partial<Snapshot>>({});
+  const [batchSnapshot, setBatchSnapshot] = useState<Partial<LocalSnapshot>>({});
   const [activity, setActivity] = useState<RuntimeActivity[]>([]);
   audit.setBatchSnapshot = setBatchSnapshot;
   audit.setPending = setPending;
@@ -103,7 +103,7 @@ function WorkspaceFooterFixture() {
     }
   }
   const hasSessionData = hasSessionUsage || Object.keys(sessionContext).length > 0;
-  const state: Snapshot = { ...emptySnapshot, runId: hasRunId ? "footer-run" : "pending-footer-run", config,
+  const state: LocalSnapshot = { ...emptySnapshot, runId: hasRunId ? "footer-run" : "pending-footer-run", config,
     phase: runPhase ?? (hasNode ? "running" : "draft"), approved: hasNode,
     // Keep an explicit null from the footer audit so "unknown" stays unknown.
     runMetrics: runMetrics === undefined
@@ -111,7 +111,7 @@ function WorkspaceFooterFixture() {
       : runMetrics === null ? null : { ...runMetrics, sessionUsage, sessionContext },
     planType: graph ? "graph" : "serial",
     originalGoal: "Initial task", graph: { nodes: hasNode ? [{ id: "task", task: "Initial task" }] : [], edges: [] },
-    nodes: hasNode ? { task: { status, revision: 0, head: null, instruction: "", error: null } } : {},
+    nodes: hasNode ? { task: { status, revision: 1, head: null, instruction: "", error: null } } : {},
     executions: merger ? [] : executions,
     mergers: [...mergers, ...publicationMergers],
     publication,

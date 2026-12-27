@@ -19,7 +19,10 @@ impl<'a> Transition<'a> {
             .as_deref()
             .filter(|id| !id.trim().is_empty())
             .ok_or_else(|| ApiError::invalid("Missing Run identity"))?;
-        if request.execution_id.is_some() || request.planning_id.is_some() {
+        if request.execution_id.is_some() || request.planning_id.is_some()
+            || request.direct_start_index.is_some() || request.direct_start_sequence.is_some()
+            || request.draft_sequence.or(request.recovery_sequence).is_some_and(|v| v <= 0)
+        {
             return Err(ApiError::invalid("Inconsistent control owner"));
         }
         let node = request.node.as_deref();
@@ -97,40 +100,49 @@ impl RecoveryAction<'_> {
         seen: i64,
         before_resolution: impl FnOnce() -> ApiResult<()>,
     ) -> ApiResult<Vec<EventKind>> {
-        if runtime.state.run_id != owner
+        if !runtime.state.observed(owner, seen)
             || !RunDecision::Recovery(self).is_current(&runtime.state, seen)
         {
             return Err(ApiError::conflict(
                 "Recovery target changed; reload and review before continuing",
             ));
         }
-        if self == Self::Publication
-            && service.driving.load(Ordering::SeqCst)
-            && !runtime.can_overlap_publication_retry()
-        {
-            return Err(ApiError::conflict(
-                "Wait for active executions to finish before retrying publication",
-            ));
-        }
+        Transition::Recover(self, seen).check_busy(service)?;
+        let state = &runtime.state;
+        let unavailable = || ApiError::conflict("This recovery is no longer available");
         Ok(match self {
             Self::Run => {
-                if let Some(request) = runtime.state.planner_projection().recheck_request() {
-                    if service.planning.load(Ordering::SeqCst)
-                        || !RunDecision::PlannerContinuation.is_current(&runtime.state, seen) {
-                        return Err(ApiError::conflict("Review target changed. Reload before continuing."));
-                    }
-                    vec![request]
-                } else {
-                    runtime.pause_events(false)?
+                let view = state.run_projection();
+                if !view.capabilities.resume.allowed {
+                    return Err(unavailable());
                 }
+                runtime.pause_events(false)?
             }
-            Self::AfterIntervention => runtime.intervention_resume_events()?,
-            Self::ResumeNode(node) => runtime.resume_node_events(node)?,
+            Self::AfterIntervention => {
+                if !state.paused || !state.run_projection().capabilities.resume.allowed {
+                    return Err(unavailable());
+                }
+                runtime.intervention_resume_events()?
+            }
+            // Runtime checks the same indexed node hint plus physical
+            // workspace ownership. Don't build the whole projection twice.
+            Self::ResumeNode(node) => runtime.resume_node_events(node).map_err(ApiError::conflict)?,
             Self::Resolve(node) => {
+                let resolve = runtime.prepare_resolution(node).map_err(ApiError::conflict)?;
                 before_resolution()?;
-                runtime.resolution_events(node)?
+                resolve()?
             }
-            Self::Publication => runtime.publication_retry_events()?,
+            Self::Publication => {
+                if !state.run_projection().capabilities.retry_publication.allowed {
+                    return Err(unavailable());
+                }
+                if service.driving.load(Ordering::SeqCst) && !runtime.can_overlap_publication_retry() {
+                    return Err(ApiError::conflict(
+                        "Wait for active executions to finish before retrying publication",
+                    ));
+                }
+                runtime.publication_retry_events()?
+            }
         })
     }
 }
@@ -144,6 +156,9 @@ impl RunCommand<'_> {
                 // Approval releases the Run while waiting for the source lock.
                 // The draft is checked again before publishing the whole batch.
                 let draft = PendingDraft::reviewed(&runtime.state, seen)?;
+                if !draft.approvable {
+                    return Err(ApiError::conflict("This plan is no longer approvable"));
+                }
                 drop(runtime);
                 let service = self.service;
                 draft.approve_manually(service, |runtime| {
@@ -155,6 +170,16 @@ impl RunCommand<'_> {
                 self.publish(runtime, vec![EventKind::Rejected], AfterCommit::Return)
             }
             Transition::Pause => {
+                // A user can take over an internal Planner drain pause.
+                // Its new scheduling event prevents the revision's automatic
+                // release; it must not bypass any other pause blocker.
+                let state = &runtime.state;
+                let take_over = self.service.planning.load(Ordering::SeqCst)
+                    && state.has_version() && state.phase == RunPhase::Paused
+                    && !state.stop_requested && state.pause_blocker(true).is_none();
+                if !state.run_projection().capabilities.pause.allowed && !take_over {
+                    return Err(ApiError::conflict("This Run cannot be paused"));
+                }
                 let events = runtime.pause_events(true)?;
                 self.stop_workers(runtime, events, None, false)
             }
@@ -170,6 +195,115 @@ impl RunCommand<'_> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn two_windows_cannot_commit_the_same_draft_or_release_another_pause() {
+        use crate::server::service_responsiveness_tests::primary;
+        let root = tempfile::tempdir().unwrap();
+        let service = primary(root.path());
+        let mut rt = service.runtime.lock().unwrap();
+        let graph = serde_json::from_value(json!({"nodes":[{"id":"task","task":"work"}],"edges":[]})).unwrap();
+        let config = serde_json::from_value(json!({"repository":root.path(),"model":"test/model"})).unwrap();
+        rt.create(graph, config).unwrap();
+        rt.set_route("graph").unwrap();
+        let owner = rt.state.run_id.clone();
+        let draft = rt.state.approval_sequence().unwrap();
+        let saved = PendingDraft::capture(&rt.state).unwrap();
+        rt.emit(EventKind::ConversationRenamed { title: "view".into() }).unwrap();
+        assert!(rt.state.event_cursor() > draft);
+        assert!(PendingDraft::reviewed(&rt.state, draft).is_ok());
+        assert!(PendingDraft::reviewed(&rt.state, rt.state.event_cursor()).is_err());
+        drop(rt);
+
+        let decide = |run: &str, action: &str| {
+            let request = serde_json::from_value(json!({
+                "action":action, "runId":run, "draftSequence":draft
+            })).unwrap();
+            RunCommand::new(&service, None).transition(&request)
+        };
+        assert_eq!(decide("other", "reject").unwrap_err().code, ErrorCode::Conflict);
+        let rejected = decide(&owner, "reject").unwrap();
+        assert_eq!(decide(&owner, "approve").unwrap_err().code, ErrorCode::Conflict);
+        assert_eq!(decide(&owner, "reject").unwrap_err().code, ErrorCode::Conflict);
+        assert!(saved.approve_if_enabled(&service).unwrap().is_none());
+        let mut rt = service.runtime.lock().unwrap();
+        assert_eq!(rt.store.load(&owner).unwrap().event_cursor(), rejected.event_cursor());
+
+        rt.emit(EventKind::DraftEdited {
+            graph: rejected.graph, config: rejected.config.unwrap(), invalidated: Some(vec![]),
+        }).unwrap();
+        assert!(PendingDraft::reviewed(&rt.state, draft).is_err());
+        rt.emit(EventKind::Approved { base: "base".into() }).unwrap();
+        rt.emit(EventKind::Paused { paused: true }).unwrap();
+        let seen = rt.state.event_cursor();
+        rt.emit(EventKind::ConversationRenamed { title: "still paused".into() }).unwrap();
+        let prepare = |rt: &Runtime, run: &str, version| {
+            RecoveryAction::Run.prepare(rt, &service, run, version, || panic!("unexpected Git intent"))
+        };
+        assert!(prepare(&rt, "other", seen).is_err());
+        assert!(prepare(&rt, &owner, seen + 99).is_err());
+        let resume = prepare(&rt, &owner, seen).unwrap();
+        rt.emit_outputs(resume).unwrap();
+        let committed = rt.state.event_cursor();
+        assert!(prepare(&rt, &owner, seen).is_err());
+        assert!(prepare(&rt, &owner, committed).is_err(), "no recovery root");
+        rt.emit(EventKind::Paused { paused: true }).unwrap();
+        assert!(prepare(&rt, &owner, seen).is_err());
+        let replay = rt.store.load(&owner).unwrap();
+        assert!(replay.paused);
+        assert_eq!(replay.event_cursor(), rt.state.event_cursor());
+    }
+
+    #[test]
+    fn resume_never_reopens_a_review_after_a_followup() {
+        let root = tempfile::tempdir().unwrap();
+        let service = crate::server::service_responsiveness_tests::primary(root.path());
+        let mut rt = service.runtime.lock().unwrap();
+        rt.create(
+            serde_json::from_value(json!({"nodes":[{"id":"task","task":"work"}],"edges":[]})).unwrap(),
+            serde_json::from_value(json!({
+                "repository":root.path(), "model":"test/model", "postTaskReview":true
+            })).unwrap(),
+        ).unwrap();
+        rt.set_route("graph").unwrap();
+        let owner = rt.state.run_id.clone();
+        rt.emit_outputs(vec![
+            EventKind::Approved { base: "base".into() },
+            EventKind::Started {
+                execution: serde_json::from_value(json!({
+                    "id":"e","node":"task","sessionId":"e","attempt":1,"revision":1,
+                    "worktree":"project","before":"base","status":"running","startedAt":1
+                })).unwrap(),
+                message_sequences: None, fresh_restart: false,
+            },
+            EventKind::Finished {
+                execution_id: "e".into(), head: "result".into(), output: String::new(),
+                output_bytes: 0, metrics: None,
+            },
+            EventKind::Settled,
+        ]).unwrap();
+        let pending = rt.state.event_cursor();
+        rt.take_shared_workspace_review().unwrap().unwrap();
+        rt.emit(EventKind::GraphRevised {
+            graph: None, planning_id: "answer".into(), invalidated: vec![], source_head: None,
+            planning: PlanningSummary {
+                planning_id: "answer".into(), run_id: Some(owner.clone()),
+                status: Some("success".into()), ..Default::default()
+            },
+        }).unwrap();
+        let seen = rt.state.event_cursor();
+        let prepare = |rt: &Runtime, version| {
+            RecoveryAction::Run.prepare(rt, &service, &owner, version, || panic!("unexpected Git intent"))
+        };
+        assert!(prepare(&rt, pending).is_err());
+        service.planning.store(true, Ordering::SeqCst);
+        assert!(prepare(&rt, seen).is_err());
+        service.planning.store(false, Ordering::SeqCst);
+        assert_eq!(rt.state.event_cursor(), seen);
+        assert!(prepare(&rt, seen).is_err());
+        assert!(rt.pending_review().is_none());
+        assert_eq!(rt.state.event_cursor(), seen);
+    }
 
     #[test]
     fn graph_controls_require_their_own_version_and_owner() {
@@ -197,6 +331,10 @@ mod tests {
                 ("executionId", json!("other")),
                 ("planningId", json!("other")),
                 (version, json!(null)),
+                (version, json!(0)),
+                (version, json!(-1)),
+                ("directStartIndex", json!(0)),
+                ("directStartSequence", json!(1)),
                 (
                     if version == "draftSequence" {
                         "recoverySequence"

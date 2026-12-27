@@ -6,7 +6,7 @@ export interface ProviderUsage {
   weekly: UsageWindow | null;
   fiveHour: UsageWindow | null;
   plan?: string | null;
-  credits?: number | "unlimited" | null;
+  credits?: number | "unlimited" | "available" | null;
   sonnet?: UsageWindow | null;
   opus?: UsageWindow | null;
   extra?: { currency: string; used: number; limit: number | null } | null;

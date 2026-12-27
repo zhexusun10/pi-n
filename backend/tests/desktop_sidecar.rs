@@ -72,6 +72,25 @@ fn wait_for_exit(child: &mut Child, timeout: Duration) -> std::process::ExitStat
 }
 
 #[test]
+fn mismatched_shell_fails_before_selecting_a_data_directory() {
+    let release = pi_n::api_contract::application_version();
+    let media = pi_n::api_contract::browser_api_media_type();
+    let wrong_contract = format!("application/vnd.pi-n.v1.{}+json", "0".repeat(64));
+    for args in [vec![], vec!["wrong-release", media], vec![release, &wrong_contract]] {
+        let temp = TempDir::new().unwrap();
+        let data = temp.path().join("must-not-exist");
+        let output = Command::new(env!("CARGO_BIN_EXE_pi-n"))
+            .arg("--desktop-sidecar").args(args)
+            .env("PI_N_DATA_DIR", &data).env("PI_N_PORT", "0")
+            .output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Incompatible Pi^n desktop"));
+        assert!(output.stdout.is_empty());
+        assert!(!data.exists());
+    }
+}
+
+#[test]
 fn desktop_sidecar_binds_dynamic_port_validates_tauri_origins_and_shuts_down_on_stdin_eof() {
     let media_type = pi_n::api_contract::browser_api_media_type();
     let temp = TempDir::new().unwrap();
@@ -87,7 +106,8 @@ fn desktop_sidecar_binds_dynamic_port_validates_tauri_origins_and_shuts_down_on_
 
     let mut child = SidecarGuard(
         Command::new(env!("CARGO_BIN_EXE_pi-n"))
-            .arg("--desktop-sidecar")
+            .args(["--desktop-sidecar", pi_n::api_contract::application_version(),
+                pi_n::api_contract::browser_api_media_type()])
             .env("PI_N_PORT", "0")
             .env("PI_N_DATA_DIR", &data)
             .env("PI_N_INSTALLATION_ROOT", &resources)
@@ -278,7 +298,8 @@ fn desktop_sidecar_shuts_down_cleanly_on_stdin_shutdown_command() {
 
     let mut child = SidecarGuard(
         Command::new(env!("CARGO_BIN_EXE_pi-n"))
-            .arg("--desktop-sidecar")
+            .args(["--desktop-sidecar", pi_n::api_contract::application_version(),
+                pi_n::api_contract::browser_api_media_type()])
             .env("PI_N_PORT", "0")
             .env("PI_N_DATA_DIR", &data)
             .env("PI_N_DEV_LAZY_PRIMARY", "1")
@@ -416,7 +437,8 @@ fn desktop_sidecar_first_launch_reports_actionable_git_preflight_when_host_git_a
 
     let mut child = SidecarGuard(
         Command::new(env!("CARGO_BIN_EXE_pi-n"))
-            .arg("--desktop-sidecar")
+            .args(["--desktop-sidecar", pi_n::api_contract::application_version(),
+                pi_n::api_contract::browser_api_media_type()])
             .env("PI_N_PORT", "0")
             .env("PI_N_DATA_DIR", &data)
             .env("PI_N_TRUSTED_GIT", &missing_git)

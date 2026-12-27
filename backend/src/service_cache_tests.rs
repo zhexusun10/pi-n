@@ -177,13 +177,13 @@ fn private_checkout_space_does_not_gate_graph_creation_or_draft_isolation() {
     );
     let status = repository_status(repository.clone()).unwrap();
     assert_eq!(status["valid"], true);
-    assert_eq!(status["sizeLimitExceeded"], false);
+    assert!(status.get("sizeLimitExceeded").is_none());
     assert_eq!(status["missing"], false);
     assert!(status["error"].is_null());
 
     let isolated_config: Config = serde_json::from_value(serde_json::json!({
         "repository": repository, "model": "mock/model", "maxParallel": 1,
-        "isolateParallelNodes": true, "strictWorkspaceIsolation": true
+        "isolatedWorkspacesEnabled": true
     }))
     .unwrap();
     let draft_service = service_for_run(&primary, "draft-space-check", true).unwrap();
@@ -205,7 +205,7 @@ fn private_checkout_space_does_not_gate_graph_creation_or_draft_isolation() {
     .unwrap();
     assert_eq!(created.phase, "awaiting_approval");
     let mut shared = isolated_config.clone();
-    shared.isolate_parallel_nodes = false;
+    shared.isolated_workspaces_enabled = false;
     let shared_draft = save_graph(
         None,
         draft_graph.clone(),
@@ -222,7 +222,7 @@ fn private_checkout_space_does_not_gate_graph_creation_or_draft_isolation() {
         &draft_service,
     )
     .unwrap();
-    assert!(edited.config.unwrap().isolate_parallel_nodes);
+    assert!(edited.config.unwrap().isolated_workspaces_enabled);
     assert!(edited.executions.is_empty());
     assert!(crate::workspace::shadow_repo_if_exists(&source)
         .unwrap()
@@ -235,7 +235,7 @@ fn private_checkout_space_does_not_gate_graph_creation_or_draft_isolation() {
     let status = repository_status(repository).unwrap();
     assert_eq!(status["valid"], false);
     assert_eq!(status["missing"], true);
-    assert_eq!(status["sizeLimitExceeded"], false);
+    assert!(status.get("sizeLimitExceeded").is_none());
     let root = primary.runtime.lock().unwrap().root.clone();
     invalidate_service_cache(&root, None);
 }

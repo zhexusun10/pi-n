@@ -87,7 +87,7 @@ fn new_runs_force_collect_gitignored_project_files_without_creating_run_file_sna
     let run_root = runtime.run_workspace_root();
     assert!(!run_root.join(".files").exists());
     let mut job = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut job);
+    assert_admitted_source(&mut runtime, &mut job);
     let workspace_path = Path::new(&job.execution.worktree);
     workspace::prepare(&source, workspace_path, &job.execution.before, &[]).unwrap();
     workspace::copy_ordinary_files(&source, workspace_path, &[], &runtime.root).unwrap();
@@ -129,7 +129,7 @@ fn approval_captures_planner_files_before_allocating_graph_workspaces() {
         runtime.approve().unwrap();
         assert_ne!(runtime.state.base, old_head);
         let mut job = runtime.jobs().unwrap().remove(0);
-        attach(&mut runtime, &mut job);
+        assert_admitted_source(&mut runtime, &mut job);
         let node = Path::new(&job.execution.worktree);
         assert_ne!(node, source);
         assert!(!node.exists());
@@ -259,10 +259,9 @@ fn first_graph_dispatch_materializes_once() {
     let (_temp, source, mut runtime) = setup(false, single());
     workspace::remove_shadow_repo(&source).unwrap();
     runtime.approve().unwrap();
-    let mut job = runtime.jobs().unwrap().remove(0);
-    assert!(job.materialize_source);
-    assert!(job.execution.before.is_empty());
-    attach(&mut runtime, &mut job);
+    let job = runtime.jobs().unwrap().remove(0);
+    assert!(!job.expected_source_head.is_empty());
+    assert_eq!(job.execution.before, job.expected_source_head);
     let snapshots = |runtime: &Runtime| {
         runtime
             .state
@@ -282,8 +281,7 @@ fn first_graph_dispatch_materializes_once() {
         })
         .unwrap();
     assert_eq!(runtime.state.executions[0].before, head);
-    // A second worker reuses the snapshot without another event.
-    attach(&mut runtime, &mut job);
+    // The worker acknowledgement does not take another snapshot.
     assert_eq!(snapshots(&runtime), 1);
 }
 
@@ -296,7 +294,6 @@ fn serial_run_never_materializes_a_plain_directory() {
     assert_eq!(runtime.state.base, "");
     let job = runtime.jobs().unwrap().remove(0);
     assert_eq!(Path::new(&job.execution.worktree), source);
-    assert!(!job.materialize_source);
     assert_eq!(
         workspace::snapshot_execution(Path::new(&job.execution.worktree), &source, "task").unwrap(),
         ""
@@ -388,62 +385,4 @@ fn fresh_workspace_path_uses_short_node_name_and_avoids_collisions() {
         Path::new(&same_as_repo).file_name().and_then(|n| n.to_str()),
         Some(repo_name.as_str())
     );
-}
-
-#[test]
-fn record_job_source_preserves_history_edit_base_and_clears_materialize_source() {
-    let (_temp, source, mut runtime) = setup(
-        false,
-        Graph {
-            nodes: vec![Node {
-                isolated_workspace: None,
-                id: "worker".into(),
-                task: "do work".into(),
-            }],
-            edges: vec![],
-        },
-    );
-    workspace::remove_shadow_repo(&source).unwrap();
-    runtime.approve().unwrap();
-    let mut job = runtime.jobs().unwrap().remove(0);
-
-    // Simulate a history-edit job whose anchor base happened to match
-    // `expected_source_head`. `EventKind::Started` already cleared
-    // `node.edit_execution_id` during dispatch, so `record_job_source` must
-    // consult `job.history_edit` rather than the cleared node field.
-    assert!(runtime.state.nodes["worker"].edit_execution_id.is_none());
-    let pinned_base = "1111111111111111111111111111111111111111";
-    let refreshed_head = "2222222222222222222222222222222222222222";
-    job.history_edit = true;
-    job.materialize_source = true;
-    job.execution.before = pinned_base.into();
-    job.expected_source_head = pinned_base.into();
-
-    runtime
-        .record_job_source(&mut job, &source, refreshed_head, None)
-        .unwrap();
-    assert_eq!(
-        job.execution.before, pinned_base,
-        "history-edit job must keep its pinned anchor base"
-    );
-    assert_eq!(job.expected_source_head, refreshed_head);
-    assert!(
-        !job.materialize_source,
-        "record_job_source must clear materialize_source so perform() does not re-collect outside source_lock"
-    );
-
-    // A non-pinned source-based job adopts the refreshed source snapshot and
-    // also clears materialize_source.
-    let mut source_job = job.clone();
-    source_job.history_edit = false;
-    source_job.feedback_workspace = None;
-    source_job.materialize_source = true;
-    source_job.execution.before = pinned_base.into();
-    source_job.expected_source_head = pinned_base.into();
-    runtime
-        .record_job_source(&mut source_job, &source, refreshed_head, None)
-        .unwrap();
-    assert_eq!(source_job.execution.before, refreshed_head);
-    assert_eq!(source_job.expected_source_head, refreshed_head);
-    assert!(!source_job.materialize_source);
 }

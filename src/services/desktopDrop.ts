@@ -23,6 +23,12 @@ export async function installDesktopDrop() {
   return getCurrentWindow().onDragDropEvent(({ payload }) => routeDesktopDrop(payload));
 }
 
+export function desktopDropName(path: string): string {
+  // A native POSIX drop can include literal backslashes in its basename.
+  const separator = /^\/(?!\/)/.test(path) ? "/" : /[\\/]/;
+  return path.split(separator).pop()!;
+}
+
 /** Reference requests return metadata only. The shell never enumerates folders. */
 export async function readDesktopDrop(path: string, limit: number, referenceOnly = false, mimeType?: string | null) {
   const invoke = getTauriInvoke();
@@ -40,5 +46,5 @@ export async function readDesktopDrop(path: string, limit: number, referenceOnly
   } else {
     throw new Error("Unexpected desktop drop response");
   }
-  return new File([bytes], path.split(/[\\/]/).pop()!, { type: mimeType ?? "" });
+  return new File([bytes], desktopDropName(path), { type: mimeType ?? "" });
 }

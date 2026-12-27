@@ -54,10 +54,10 @@ interface ForegroundView {
   };
 }
 
-/** For dispatch only. Once a write has started its receipt still belongs
- * to its original Run even after navigation selects another conversation. */
+/** Dispatch and visible effects require a stable visit. A pending reload of
+ * this very Run is not a claim on the incoming editor. The acknowledgement
+ * itself still belongs to the original command. */
 export function ownsForegroundRun(view: ForegroundView, { runId, generation }: ForegroundOwner) {
-  const pending = view.runNavigation.pendingId;
-  return generation === view.foregroundGeneration.current && (pending === null || pending === runId) &&
+  return generation === view.foregroundGeneration.current && view.runNavigation.pendingId === null &&
     view.snapshots.getView().runId === runId && !view.snapshots.isDeleted(runId);
 }

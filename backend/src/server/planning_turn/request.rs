@@ -14,6 +14,13 @@ pub(in crate::server) enum TurnTarget {
         run: String,
         planning: String,
     },
+    // Internal only. Once selection resolves a review, no subsequent lock
+    // acquisition may reinterpret its ID as a normal Planner continuation.
+    ContinueReview {
+        run: String,
+        planning: String,
+        seen: i64,
+    },
     Replacement {
         run: String,
         sequence: i64,
@@ -28,6 +35,7 @@ impl TurnTarget {
             Self::Revision(run)
             | Self::Review(run)
             | Self::Continue { run, .. }
+            | Self::ContinueReview { run, .. }
             | Self::Replacement { run, .. } => Some(run),
         }
     }
@@ -40,10 +48,20 @@ impl TurnTarget {
     }
 
     pub(super) fn continuation(&self) -> Option<&str> {
-        if let Self::Continue { planning, .. } = self {
+        if let Self::Continue { planning, .. } | Self::ContinueReview { planning, .. } = self {
             Some(planning)
         } else {
             None
+        }
+    }
+
+    pub(in crate::server) fn pin_review(&mut self, seen: i64) {
+        if let Self::Continue { run, planning } = self {
+            *self = Self::ContinueReview {
+                run: std::mem::take(run),
+                planning: std::mem::take(planning),
+                seen,
+            };
         }
     }
 
@@ -55,7 +73,7 @@ impl TurnTarget {
         }
     }
 
-    pub(super) fn is_review(&self) -> bool {
+    pub(super) fn is_automatic_review(&self) -> bool {
         matches!(self, Self::Review(_))
     }
 }
@@ -148,17 +166,8 @@ impl TryFrom<PlannerRequest> for TurnRequest {
 
 impl TurnRequest {
     pub(in crate::server) fn decode(body: &Value) -> Result<Self, String> {
-        use serde::{de::value::MapDeserializer, Deserialize};
-        // Projection options belong to the envelope. Deserialize the same
-        // strict DTO that generates the client, without copying image data.
-        let fields = body
-            .as_object()
-            .ok_or("Expected a Planner request")?
-            .iter()
-            .filter(|(key, _)| !matches!(key.as_str(), "compact" | "detail"))
-            .map(|(key, value)| (key.as_str(), value));
-        PlannerRequest::deserialize(MapDeserializer::new(fields))
-            .map_err(|err: serde_json::Error| {
+        commands::decode_request::<PlannerRequest>(body)
+            .map_err(|err| {
                 // Keep the name of a malformed selector in the diagnostic.
                 for key in ["revisionRunId", "continuePlanningId", "extensionDraftId"] {
                     if !body[key].is_null() && !body[key].is_string() {
@@ -245,7 +254,7 @@ mod tests {
             assert_eq!(target.run_id(), run);
             assert_eq!(target.continuation(), attempt);
             assert_eq!(target.edit_sequence(), sequence);
-            assert!(!target.is_review());
+            assert!(!target.is_automatic_review());
         }
     }
 
@@ -255,6 +264,10 @@ mod tests {
             json!({"mode":"other"}),
             json!({"revision_run_id":"r"}),
             json!({"editSequnce":4}),
+            json!({"revisionRunId":null}),
+            json!({"revisionRunId":"r","continuePlanningId":null}),
+            json!({"revisionRunId":"r","editSequence":null}),
+            json!({"extensionDraftId":null}),
             json!({"revisionRunId":""}),
             json!({"revisionRunId":[]}),
             json!({"runId":"r"}),

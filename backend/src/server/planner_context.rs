@@ -9,7 +9,19 @@ pub(super) const PLANNER_REVIEW_RULE: &str =
     "Once all nodes you assigned have completed, the harness will resume your session.";
 pub(super) const POST_TASK_REVIEW_PROMPT: &str = "All nodes are completed. Consider your next move.";
 
-const LEGACY_REWORK_NOTE: &str = "Modifying a completed node's task re-runs that node in a fresh session and invalidates all its downstream dependents (they re-run their previous tasks with the updated dependencies' workspace states); unrelated branches keep their work.";
+pub(super) fn bundled_planner_prompt(isolated_workspaces_enabled: bool) -> String {
+    let prompt = PLANNER_PROMPT.trim();
+    if isolated_workspaces_enabled {
+        return prompt.to_owned();
+    }
+    // Delete only the workspace handoff sentences and placement rule. Keep
+    // punctuation, whitespace, and the remaining instructions verbatim.
+    prompt.split_inclusive('\n')
+        .flat_map(|line| line.split_inclusive(". "))
+        .filter(|part| !part.starts_with("Dependency edges only pass workspaces,")
+            && !part.contains("isolated workspace"))
+        .collect()
+}
 
 pub(super) fn planner_system_prompt(prompt: &str, post_task_review: bool) -> Result<String, String> {
     if !post_task_review {
@@ -31,19 +43,26 @@ pub(super) fn planner_system_prompt(prompt: &str, post_task_review: bool) -> Res
     })
 }
 
-pub(super) fn post_task_review_task(include_rework_note: bool) -> String {
-    if include_rework_note {
-        format!("{POST_TASK_REVIEW_PROMPT}\n\n{PLANNER_REWORK_NOTE}")
+pub(super) fn planner_rework_note(snapshot: &Snapshot) -> &'static str {
+    if snapshot.config.as_ref().is_some_and(|config| config.isolated_workspaces_enabled) {
+        PLANNER_REWORK_NOTE
+    } else {
+        SHARED_REWORK_NOTE
+    }
+}
+
+pub(super) fn post_task_review_task(rework_note: Option<&str>) -> String {
+    if let Some(note) = rework_note {
+        format!("{POST_TASK_REVIEW_PROMPT}\n\n{note}")
     } else {
         POST_TASK_REVIEW_PROMPT.to_string()
     }
 }
 
 fn is_post_task_review_task(task: &str) -> bool {
-    // A resumed session can contain a synthetic review from an earlier version.
     task == POST_TASK_REVIEW_PROMPT || task.strip_prefix(POST_TASK_REVIEW_PROMPT)
         .and_then(|tail| tail.strip_prefix("\n\n"))
-        .is_some_and(|note| note == PLANNER_REWORK_NOTE || note == LEGACY_REWORK_NOTE)
+        .is_some_and(|note| matches!(note, PLANNER_REWORK_NOTE | SHARED_REWORK_NOTE))
 }
 
 // Keep the synthetic turn in Pi's own session, not in the UI transcript.
@@ -136,7 +155,7 @@ pub(super) fn planner_followup_prompt_text(
     include_rework_note: bool,
 ) -> String {
     if include_rework_note && snapshot.approved && snapshot.phase != RunPhase::AwaitingApproval {
-        format!("{PLANNER_REWORK_NOTE}\n\n{instruction}")
+        format!("{}\n\n{instruction}", planner_rework_note(snapshot))
     } else {
         instruction.to_string()
     }
@@ -158,69 +177,18 @@ pub(super) fn planner_followup_prompt(
     }
 }
 
-fn matches_planner_workspace(workspace: &Path, cwd: &Path) -> Result<bool, String> {
-    if !crate::path_identity::same_path(cwd, workspace) {
-        return Ok(false);
-    }
-    // Only a recorded node checkout may still match after publication
-    // reclaimed it. A redirected path is not a reclaimed checkout.
-    let Some(bucket) = workspace
-        .parent()
-        .and_then(Path::parent)
-        .filter(|dir| crate::workspace_state::is_managed_worktrees_bucket(dir))
-    else {
-        return Ok(workspace.canonicalize().is_ok());
-    };
-    let root = bucket.parent().ok_or("Missing workspace parent")?;
-    if crate::path_safety::real_child_path(root, workspace, false)?.is_some() {
-        return Ok(true);
-    }
-    let owner = workspace
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str());
-    let leaf = workspace
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    Ok(owner.is_some_and(|id| Uuid::parse_str(id).is_ok())
-        && crate::cleanup::valid_workspace_checkout(leaf)
-        && !crate::cleanup::is_publication_workspace_checkout(leaf)
-        && !leaf.starts_with('.'))
-}
-
 pub(super) fn validate_planner_cwd(
     header: &serde_json::Value,
-    snapshot: &Snapshot,
     repository: &Path,
-    original: &Path,
 ) -> Result<(), String> {
     let cwd = Path::new(header["cwd"].as_str().ok_or("Missing Planner cwd")?);
-    if crate::path_identity::same_path(cwd, repository) {
-        return Ok(());
+    if !crate::path_identity::same_path(cwd, repository) {
+        return Err("Planner session belongs to another repository or is invalid".into());
     }
-    // Only a recorded workspace can explain a previous (possibly reclaimed)
-    // checkout. Read the session once, not once per historical candidate.
-    let recorded = snapshot
-        .events
-        .iter()
-        .rev()
-        .filter_map(|event| match &event.kind {
-            EventKind::PlannerWorkspaceSelected { planning } => {
-                planning.worktree.as_deref().map(Path::new)
-            }
-            _ => None,
-        });
-    for workspace in recorded.chain([original]) {
-        if matches_planner_workspace(workspace, cwd)? {
-            return Ok(());
-        }
-    }
-    Err("Planner session belongs to another repository or is invalid".into())
+    Ok(())
 }
 
-/// A header alone does not prove Pi received the task. Restore the body
-/// cursor: a cwd rebind must copy the same bytes we just checked.
+/// A header alone does not prove Pi received the task. Preserve the reader's position.
 pub(super) fn validate_planner_continuation_history(
     session: &mut session_branch::Session,
 ) -> Result<(), String> {
@@ -240,16 +208,15 @@ pub(super) fn validate_planner_continuation_history(
 }
 
 /// Attempts have separate logs and drafts, but each Run owns one Planner
-/// session. Keep the checked handle for validation or rebind within this phase.
+/// session. Only the source repository is a valid Planner cwd.
 pub(super) fn planner_session_for_workspace(
     root: &Path,
     repository: &Path,
-    workspace: &Path,
     snapshot: &Snapshot,
 ) -> Result<(PathBuf, Option<session_branch::Session>), String> {
     let session = session_branch::files::planner_directory(root, &snapshot.run_id)?;
     if let Some(file) = session_branch::find_session_file(&session, &snapshot.run_id)? {
-        validate_planner_cwd(&file.2, snapshot, repository, workspace)?;
+        validate_planner_cwd(&file.2, repository)?;
         return Ok((session, Some(file)));
     }
     // A transfer already owns a session before the first Planner turn.

@@ -1,4 +1,5 @@
 import type { ChatMessage, Config, FileAttachment, ImageAttachment, PlanMode } from "../../../types";
+import type { Decision } from "../../../lib/runCapabilities";
 import type { PlannerRequest } from "../../../services/apiContract.generated";
 
 // The caller chooses an owner when the user acts. A later view or graph
@@ -25,6 +26,7 @@ export interface PlannerStartOptions {
 export interface PlannerLaunch {
   goal: string;
   target: PlannerTarget;
+  source?: Decision;
   options: PlannerStartOptions;
   editedMessage?: ChatMessage;
 }

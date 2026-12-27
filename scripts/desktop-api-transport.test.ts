@@ -43,7 +43,8 @@ import {
 } from "../src/services/runtimeEvents.ts";
 import { piExtensions } from "../src/services/piExtensions.ts";
 import { providerAuth } from "../src/services/providerAuth.ts";
-import { defaultConfig, emptySnapshot } from "../src/types.ts";
+import { defaultConfig } from "../src/types.ts";
+import { wireSnapshot } from "./fixtures/wire-snapshot.ts";
 
 const { getDesktopBackendState, subscribeDesktopBackendState } = connectionApi;
 
@@ -141,7 +142,7 @@ const jsonResponse = (result: unknown, headers?: Record<string, string>) =>
   });
 
 function completedPlan(): Response {
-  const snapshot = { ...emptySnapshot, runId: "run-1" };
+  const snapshot = wireSnapshot("run-1");
   return new Response(`event: complete\ndata: ${JSON.stringify({ snapshot })}\n\n`, {
     headers: { "Content-Type": "text/event-stream" },
   });
@@ -200,7 +201,7 @@ test("browser protocol prevents legacy JSON-only admission, including edits and 
     const url = String(input);
     requests.push(url);
     const media = new Headers(init.headers).get("Content-Type");
-    if (!legacy) return jsonResponse({ conversations: [] }, { "X-Pi-N-Instance": crypto.randomUUID() });
+    if (!legacy) return jsonResponse({ conversations: [], snapshot: wireSnapshot("") }, { "X-Pi-N-Instance": crypto.randomUUID() });
     // v2.9.1 strips media parameters and rejects non-JSON POSTs before
     // decoding their fields. Simulate replacement without changing origin.
     if (media?.split(";")[0].trim().toLowerCase() === "application/json") admitted.push(url);
@@ -216,6 +217,31 @@ test("browser protocol prevents legacy JSON-only admission, including edits and 
   assert.deepEqual(admitted, []);
   assert.deepEqual(requests, ["/api/bootstrap", "/api/bootstrap", "/api/edit_node", "/api/plan_goal_stream",
     "/api/get_workspace_image"], "a refused command cannot be retried or read back as an uncertain write");
+});
+
+test("a same-port desktop downgrade rejects identified JSON and Planner writes without a second dispatch", async t => {
+  const base = "http://127.0.0.1:41904";
+  const instance = crypto.randomUUID();
+  let lookups = 0;
+  installTauriInvoke(async () => { lookups++; return base; });
+  t.after(clearTauriGlobals);
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init: RequestInit) => {
+    const url = new URL(String(input));
+    const headers = new Headers(init.headers);
+    assert.equal(url.origin, base);
+    assert.equal(headers.get("Content-Type"), BROWSER_API_MEDIA_TYPE);
+    calls.push(url.pathname);
+    if (calls.length === 1) return jsonResponse({ conversations: [], snapshot: wireSnapshot("") }, { "X-Pi-N-Instance": instance });
+    assert.ok(headers.get("X-Pi-N-Operation")?.startsWith(instance + ":"));
+    assert.ok(headers.has("X-Pi-N-Request-Id"));
+    return Response.json({ errorInfo: { code: "PROTOCOL_MISMATCH" } }, { status: 415 });
+  });
+  await settingsApi.bootstrap();
+  await assert.rejects(conversationApi.editNode(branch), mismatch);
+  await assert.rejects(plannerApi.planGoalStream({ goal: "Plan", config: defaultConfig }, () => {}), mismatch);
+  assert.deepEqual(calls, ["/api/bootstrap", "/api/edit_node", "/api/plan_goal_stream"]);
+  assert.equal(lookups, 1);
 });
 
 test("browser protocol stays attached across Tauri port rotation and opaque CORS failures", async t => {
@@ -271,7 +297,7 @@ test("browser mode retains exact relative /api URLs across all services without 
     if (url === "/api/provider_auth") {
       return jsonResponse(validProviderCatalog);
     }
-    return jsonResponse(emptySnapshot, { "x-pi-n-events": "1" });
+    return jsonResponse(wireSnapshot(""), { "x-pi-n-events": "1", "x-pi-n-instance": crypto.randomUUID() });
   }) as typeof fetch;
 
   const unsub = subscribeSnapshotChanges(() => {});
@@ -355,7 +381,7 @@ test("Tauri mode waits for narrow backend_url IPC once and routes every service 
     if (url.endsWith("/api/provider_auth")) {
       return jsonResponse(validProviderCatalog);
     }
-    return jsonResponse(emptySnapshot, { "X-Pi-N-Instance": crypto.randomUUID() });
+    return jsonResponse(wireSnapshot(""), { "X-Pi-N-Instance": crypto.randomUUID() });
   }) as typeof fetch;
 
   try {
@@ -503,7 +529,7 @@ test("desktop startup shares slow readiness and lets the cold model catalog fini
     return new Promise<string>(resolve => { ready = resolve; });
   });
   globalThis.fetch = async (input) => {
-    if (String(input).endsWith("/api/bootstrap")) return jsonResponse({ conversations: [] });
+    if (String(input).endsWith("/api/bootstrap")) return jsonResponse({ conversations: [], snapshot: wireSnapshot("") });
     catalogReads++;
     return new Promise<Response>(resolve => { finishCatalog = resolve; });
   };
@@ -667,11 +693,11 @@ test("Tauri fetch failure probes backend_url to report closed sidecar or transpa
         currentUrl = "http://127.0.0.1:42002";
         throw new TypeError("Failed to fetch");
       }
-      return jsonResponse(emptySnapshot);
+      return jsonResponse(wireSnapshot(""));
     }) as typeof fetch;
 
     const snap = await runQueries.snapshot();
-    assert.deepEqual(snap, emptySnapshot);
+    assert.deepEqual(snap, wireSnapshot(""));
     assert.deepEqual(seenUrls, [
       "http://127.0.0.1:42001/api/snapshot",
       "http://127.0.0.1:42002/api/snapshot",
@@ -960,9 +986,9 @@ for (const stale of ["completed", "missing"]) {
     await resolveBackendBaseUrl();
     const late = Promise.withResolvers<Response>();
     context.mock.method(globalThis, "fetch", async () => ++reads === 1 ? late.promise :
-      jsonResponse({ snapshot: null, version: "fresh", activity: [] }));
+      jsonResponse({ snapshot: { ...wireSnapshot(runId), phase: "running" }, version: "fresh", activity: [] }));
     const runId = "active";
-    const store = new RunSnapshotStore({ ...emptySnapshot, runId, phase: "running" });
+    const store = new RunSnapshotStore({ ...wireSnapshot(runId), phase: "running" });
     const scheduler = startSnapshotPolling(store);
     context.after(() => {
       scheduler.stop();
@@ -979,8 +1005,8 @@ for (const stale of ["completed", "missing"]) {
     assert.equal(reads, 1);
 
     await connectionApi.retryDesktopBackend();
-    late.resolve(stale === "missing" ? Response.json({ error: "Run not found" }, { status: 404 })
-      : jsonResponse({ version: "old", activity: [], snapshot: { ...emptySnapshot, runId, phase: "completed",
+    late.resolve(stale === "missing" ? Response.json({ errorInfo: { code: "RUN_NOT_FOUND", message: "Run not found" } }, { status: 404 })
+      : jsonResponse({ version: "old", activity: [], snapshot: { ...wireSnapshot(runId, 2), phase: "completed", turnOutcome: { status: "completed", sequence: 1 },
         events: [{ type: "finished", sequence: 1, timestamp: 1 }] } }));
     await flushMicrotasks();
     assert.equal(store.status(runId).suspended, false);
@@ -1021,11 +1047,11 @@ test("same-port desktop Retry separates history reads and workspace catalogs", a
   assert.deepEqual(await workspaceCatalog.listFiles(repo), ["new"]);
   assert.equal((await workspaceCatalog.listSkills(repo))[0].name, "skill-2");
   oldFiles.resolve(jsonResponse({ files: ["old"] }));
-  oldHistory.resolve(jsonResponse({ ...emptySnapshot, runId, title: "old" }));
+  oldHistory.resolve(jsonResponse({ ...wireSnapshot(runId), title: "old" }));
   assert.deepEqual(await delayed, ["old"]);
   assert.equal((await before).title, "old");
   assert.equal(historyApi.history(runId), after);
-  newHistory.resolve(jsonResponse({ ...emptySnapshot, runId, title: "new" }));
+  newHistory.resolve(jsonResponse({ ...wireSnapshot(runId), title: "new" }));
   assert.equal((await after).title, "new");
   assert.deepEqual(await workspaceCatalog.listFiles(repo), ["new"]);
   assert.deepEqual({ histories, files, skills }, { histories: 2, files: 2, skills: 2 });
@@ -1041,8 +1067,22 @@ test("a cancelled bootstrap cannot enable SSE through late HTTP headers", async 
   const loading = settingsApi.bootstrap(controller.signal);
   controller.abort();
   await assert.rejects(loading, error => error === controller.signal.reason);
-  late.resolve(jsonResponse({ conversations: [] }, { "x-pi-n-events": "1" }));
+  late.resolve(jsonResponse({ conversations: [], snapshot: wireSnapshot("") }, { "x-pi-n-events": "1" }));
   await flushMicrotasks();
+  assert.equal(sources.length, 0);
+});
+
+test("a delayed same-origin response cannot advertise events after a newer instance was observed", async context => {
+  const sources = mockEventSources(context);
+  clearTauriGlobals();
+  const late = Promise.withResolvers<Response>();
+  context.mock.method(globalThis, "fetch", (url: string) => url.endsWith("/snapshot") ? late.promise :
+    Promise.resolve(jsonResponse({ conversations: [], snapshot: wireSnapshot("") }, { "x-pi-n-instance": crypto.randomUUID() })));
+  context.after(subscribeSnapshotChanges(() => {}));
+  const read = runQueries.snapshot();
+  await settingsApi.bootstrap();
+  late.resolve(jsonResponse(wireSnapshot(""), { "x-pi-n-events": "1" }));
+  assert.deepEqual(await read, wireSnapshot(""));
   assert.equal(sources.length, 0);
 });
 
@@ -1061,8 +1101,8 @@ test("a late relative response cannot enable desktop events when the shell attac
   // Attaching IPC at runtime doesn't reset the module or explicitly invalidate.
   (globalThis as TauriGlobal).__TAURI_INTERNALS__ = { invoke: async () => "http://127.0.0.1:43200" };
   await resolveBackendBaseUrl();
-  late.resolve(jsonResponse(emptySnapshot, { "x-pi-n-events": "1" }));
-  assert.deepEqual(await read, emptySnapshot);
+  late.resolve(jsonResponse(wireSnapshot(""), { "x-pi-n-events": "1" }));
+  assert.deepEqual(await read, wireSnapshot(""));
   assert.equal(sources.length, 0);
 });
 

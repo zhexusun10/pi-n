@@ -168,7 +168,6 @@ console.log(JSON.stringify({node:probe(process.execPath,['-p','JSON.stringify(pr
                 "PLAYWRIGHT_BROWSERS_PATH".into(),
             ],
             inherit_ambient: true,
-            managed_scopes: vec![],
             owned_scopes: Some(vec![]),
             ambient_hints: vec![],
             hook: None,

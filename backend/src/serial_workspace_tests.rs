@@ -98,7 +98,6 @@ fn assert_source_only(runtime: &Runtime, source: &Path, git: &Option<GitState>) 
 
 fn run_agent(runtime: &mut Runtime, temp: &TempDir, fail: bool) -> Job {
     let mut job = runtime.jobs().unwrap().remove(0);
-    assert!(!job.materialize_source);
     assert!(job.expected_source_head.is_empty());
     agent(&mut job, temp, fail);
     let result = perform(
@@ -192,7 +191,7 @@ fn serial_runs_do_not_keep_published_graph_snapshots_alive() {
         let (temp, source, mut graph) = setup(false, single());
         graph.approve().unwrap();
         let mut job = graph.jobs().unwrap().remove(0);
-        attach(&mut graph, &mut job);
+        assert_admitted_source(&mut graph, &mut job);
         let path = Path::new(&job.execution.worktree);
         workspace::prepare(&source, path, &job.execution.before, &[]).unwrap();
         fs::write(path.join("result.txt"), "published").unwrap();

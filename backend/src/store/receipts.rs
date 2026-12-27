@@ -4,25 +4,19 @@ use super::{params, store_write_guard, Connection, OptionalExtension, Store};
 
 pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS operation_receipts (
+        "CREATE TABLE operation_receipts (
             token TEXT UNIQUE NOT NULL, run_id TEXT, expires INTEGER NOT NULL, payload TEXT NOT NULL,
             sealed INTEGER NOT NULL DEFAULT 0
          );
-         CREATE INDEX IF NOT EXISTS receipt_expiry ON operation_receipts(expires);
-         CREATE INDEX IF NOT EXISTS receipt_run ON operation_receipts(run_id);",
-    )?;
-    if !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('operation_receipts') WHERE name='sealed')",
-        [],
-        |row| row.get::<_, bool>(0),
-    )? {
-        db.execute_batch(
-            "ALTER TABLE operation_receipts ADD COLUMN sealed INTEGER NOT NULL DEFAULT 0;",
-        )?;
-    }
+         CREATE INDEX receipt_expiry ON operation_receipts(expires);
+         CREATE INDEX receipt_run ON operation_receipts(run_id);",
+    )
+}
+
+pub(super) fn expire(db: &Connection, at: u64) -> rusqlite::Result<()> {
     db.execute(
         "DELETE FROM operation_receipts WHERE expires <= ?1",
-        [super::now()],
+        [at],
     )?;
     Ok(())
 }
@@ -33,6 +27,9 @@ pub(crate) struct CommandReceipt {
     pub(crate) token: String,
     pub(crate) run: String,
     pub(crate) payload: String,
+    // Synchronous handoff only. This bit is never serialized; on restart
+    // only the sealed row can speak for the transaction.
+    pub(crate) committed: std::cell::Cell<bool>,
     pub(crate) retention_ms: u64,
     pub(crate) capacity: usize,
 }
@@ -130,36 +127,16 @@ impl Store {
 mod tests {
     use super::*;
     #[test]
-    fn migrated_journal_preserves_existing_rows_and_blocks_late_transport_errors() {
+    fn committed_receipt_blocks_late_transport_errors() {
         let temp = tempfile::tempdir().unwrap();
         let db = temp.path().join("events.sqlite");
         let store = Store::open(&db).unwrap();
         let now = super::super::now();
-        store
-            .connection
-            .execute_batch(
-                "DROP TABLE operation_receipts;
-             CREATE TABLE operation_receipts(token TEXT UNIQUE NOT NULL, run_id TEXT,
-                    expires INTEGER NOT NULL, payload TEXT NOT NULL);",
-            )
-            .unwrap();
-        store
-            .connection
-            .execute(
-                "INSERT INTO operation_receipts VALUES('old','run',?1,'previous')",
-                [now + 60_000],
-            )
-            .unwrap();
-        drop(store);
-        let store = Store::open(&db).unwrap();
-        assert_eq!(
-            store.read_receipt("old", now).unwrap().as_deref(),
-            Some("previous")
-        );
         let committed = CommandReceipt {
             token: "key".into(),
             run: "run".into(),
             payload: "success".into(),
+            committed: Default::default(),
             retention_ms: 60_000,
             capacity: 16,
         };

@@ -12,7 +12,7 @@ import { indexTranscriptSteers, type SteersForExecution } from "../../../feature
 import { AnimatedUserTurn } from "../../AnimatedUserTurn";
 import { requestKey } from "../../../lib/steerDelivery";
 import {
-  type ExecutionWithdrawals, projectLiveSteerWithdrawals, isPendingSteer, liveSteerConsumed,
+  type ExecutionWithdrawals, projectLiveSteerWithdrawals, isPendingSteer,
   type InlineUserTurnWindow, type LiveSteerMarker,
 } from "../../../lib/pendingSteers";
 import { EditableUserBubble } from "../ChatBubbles";
@@ -57,9 +57,8 @@ const EMPTY_WINDOWS: Windows = {};
 // reports by view rather than clearing the first report on every remount.
 function useInlineTurns(view: string) {
   const [report, setReport] = useState({ view, windows: EMPTY_WINDOWS });
-  const handleInlineUserTurns = useCallback((execId: string, texts: string[], complete: boolean,
-    turns: { text: string; offset?: number; requestId?: string }[], end?: number, start?: number,
-    steerOffsets?: Readonly<Record<string, number>>, steerOffsetsAuthoritative?: boolean) => {
+  const handleInlineUserTurns = useCallback((execId: string, window: InlineUserTurnWindow) => {
+    const { start, steerOffsets, steerOffsetsAuthoritative, visibleRequests } = window;
     setReport(prev => {
       const windows = prev.view === view ? prev.windows : EMPTY_WINDOWS;
       const previous = windows[execId];
@@ -68,12 +67,11 @@ function useInlineTurns(view: string) {
         Object.keys(previous.steerOffsets).length === Object.keys(steerOffsets).length &&
         Object.entries(steerOffsets).every(([key, value]) => previous.steerOffsets?.[key] === value)
       );
-      return previous && previous.complete === complete && previous.start === start && previous.end === end &&
+      return previous && previous.start === start &&
         previous.steerOffsetsAuthoritative === steerOffsetsAuthoritative && sameOffsets &&
-        previous.texts.length === texts.length && previous.texts.every((text, i) => text === texts[i]) &&
-        previous.turns?.length === turns.length && previous.turns.every((turn, i) =>
-          turn.text === turns[i].text && turn.offset === turns[i].offset && turn.requestId === turns[i].requestId)
-        ? prev : { view, windows: { ...windows, [execId]: { texts, complete, turns, start, end, steerOffsets, steerOffsetsAuthoritative } } };
+        previous.visibleRequests.size === visibleRequests.size &&
+        [...visibleRequests].every(id => previous.visibleRequests.has(id))
+        ? prev : { view, windows: { ...windows, [execId]: window } };
     });
   }, [view]);
   return { windows: report.view === view ? report.windows : EMPTY_WINDOWS, handleInlineUserTurns };
@@ -89,13 +87,13 @@ export function useSteerPresentation({ state, withdrawals, index, turns,
   const composerDraftKey = ComposerDrafts.viewKey(selected, selectedMerger?.id);
   const readOnly = selectedMerger?.status === "completed";
   const owner = liveQueue(destination);
-  const previousWithdrawals = useRef({ runId: state.runId, removed: new Set<number>() });
+  const previousWithdrawals = useRef<{ runId: string; removed: ReadonlySet<number> }>({ runId: state.runId, removed: new Set() });
   useEffect(() => {
     const previous = previousWithdrawals.current;
     const { removed } = withdrawals;
     if (previous.runId !== state.runId) setLiveSteers([]);
     else if ([...removed].some(sequence => !previous.removed.has(sequence))) {
-      setLiveSteers(markers => projectLiveSteerWithdrawals(markers, withdrawals, previous.removed));
+      setLiveSteers(markers => projectLiveSteerWithdrawals(markers, withdrawals));
     }
     previousWithdrawals.current = { runId: state.runId, removed };
   }, [state.runId, withdrawals]);
@@ -158,12 +156,7 @@ export function useSteerPresentation({ state, withdrawals, index, turns,
     if (destination.kind === "steer" && (text || options.images?.length)) {
       const { executionId } = destination.target;
       const key = requestKey(executionId, requestId);
-      const window = windows[executionId];
-      const attempts = destination.role === "merger" ? state.mergers : state.executions;
-      const afterOffset = window?.end ?? attempts?.find(item => item.id === executionId)?.outputBytes ?? 0;
-      const occurrence = 1 + liveSteers.filter(item => item.executionId === executionId && item.text === text &&
-        item.afterOffset <= afterOffset && !liveSteerConsumed(item, window)).length;
-      marker = { key, requestId, executionId, text, afterOffset, occurrence, images: options.images,
+      marker = { key, requestId, executionId, text, images: options.images,
         files: options.files?.map(file => ({ name: file.name, size: file.size, type: file.type })) };
       setLiveSteers(previous => [...previous.filter(item => item.key !== key), marker!]);
     }
@@ -174,7 +167,7 @@ export function useSteerPresentation({ state, withdrawals, index, turns,
     } finally {
       if (!accepted && marker) setLiveSteers(previous => previous.filter(item => item !== marker));
     }
-  }, [onSendMessage, state.executions, state.mergers, windows, liveSteers]);
+  }, [onSendMessage]);
   return {
     onPlannerQueueAction: owner?.planningId && queueAction ? (id: string, action: QueuedMessageAction) => queueAction({ id, action }) : undefined,
     conversation: {

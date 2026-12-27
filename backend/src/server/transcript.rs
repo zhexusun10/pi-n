@@ -1,6 +1,6 @@
-//! Byte reads do not hold a Run's projection mutex while reading SQLite,
-//! parsing derived counters, or serializing the page.
+//! Transcript reads use a captured reader and never mutate the Run projection.
 use super::*;
+use crate::api_contract::{MAX_HYDRATE_RANGES, MAX_HYDRATE_RAW_BYTES};
 use crate::store::Reader;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -10,11 +10,6 @@ pub(super) struct ExecutionOutputRead {
     run_id: String,
     execution_id: String,
     status: String,
-    started_at: u64,
-    completed_at: Option<u64>,
-    output_bytes: usize,
-    missing_metrics: bool,
-    missing_context: bool,
     has_steers: bool,
 }
 
@@ -55,28 +50,19 @@ fn execution_output_read_from_state(
     else {
         // A Compile transfer owns one immutable Direct log, but no task.
         // Authorize only its exact Run-local ID and never derive new usage.
-        let (timestamp, output_bytes) = state
-            .events
-            .iter()
-            .find_map(|event| match &event.kind {
-                EventKind::ConversationBranched {
-                    execution_id: id,
-                    planner_history_bytes: Some(bytes),
-                    ..
-                } if id == &execution_id => Some((event.timestamp, *bytes)),
-                _ => None,
-            })
-            .ok_or_else(|| ApiError::missing("Execution not found in run"))?;
+        if !state.events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::ConversationBranched {
+                execution_id: id, planner_history_bytes: Some(_), ..
+            } if id == &execution_id
+        )) {
+            return Err(ApiError::missing("Execution not found in run"));
+        }
         return Ok(ExecutionOutputRead {
             reader,
             run_id,
             execution_id,
             status: "completed".into(),
-            started_at: timestamp,
-            completed_at: Some(timestamp),
-            output_bytes,
-            missing_metrics: false,
-            missing_context: false,
             has_steers: false,
         });
     };
@@ -85,13 +71,6 @@ fn execution_output_read_from_state(
         run_id,
         execution_id,
         status: execution.status.clone(),
-        started_at: execution.started_at,
-        completed_at: execution.completed_at,
-        output_bytes: execution.output_bytes,
-        missing_metrics: execution.metrics.is_none(),
-        missing_context: execution.metrics.as_ref().is_some_and(|metrics| {
-            metrics.context_usage.is_none() && metrics.assistant_messages > 0
-        }),
         has_steers: state.events.iter().any(|event| {
             matches!(&event.kind, EventKind::Steered { execution_id, .. } if execution_id == &execution.id)
         }),
@@ -103,11 +82,9 @@ pub(super) fn get_execution_output(
     service: &Arc<Service>,
 ) -> ApiResult<serde_json::Value> {
     let read = capture_execution_output(body, service)?;
-    read_execution_output(body, service, read).map_err(Into::into)
+    read_execution_output(body, read).map_err(Into::into)
 }
 
-const MAX_HYDRATE_RANGES: usize = 64;
-const MAX_HYDRATE_RAW_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STEER_CACHE_ENTRIES: usize = 256;
 
 struct SteerOffsetCacheEntry {
@@ -286,29 +263,21 @@ pub(super) fn parse_hydrate_ranges(
 pub(super) fn parse_requested_projection(
     body: &serde_json::Value,
     settled: bool,
-) -> Option<crate::compact_transcript::TranscriptProjection> {
-    if body.get("full").and_then(serde_json::Value::as_bool) == Some(true) {
-        return None;
-    }
-    if body
-        .get("summaryOnly")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Some(crate::compact_transcript::TranscriptProjection::Summary);
-    }
-    match body.get("projection").and_then(serde_json::Value::as_str) {
-        Some("summary") => Some(crate::compact_transcript::TranscriptProjection::Summary),
-        Some("cards") if settled => {
-            Some(crate::compact_transcript::TranscriptProjection::CardShell)
+) -> Result<Option<crate::compact_transcript::TranscriptProjection>, String> {
+    use crate::compact_transcript::TranscriptProjection::{CardShell, Summary};
+    match body.get("projection") {
+        None => Ok(None),
+        Some(_) if body["full"] == true || body.get("ranges").is_some() => {
+            Err("Cannot combine a transcript projection with a full or range read".into())
         }
-        _ => None,
+        Some(value) if value == "summary" => Ok(Some(Summary)),
+        Some(value) if value == "cards" => Ok(settled.then_some(CardShell)),
+        _ => Err("Unsupported transcript projection".into()),
     }
 }
 
 pub(super) fn read_execution_output(
     body: &serde_json::Value,
-    service: &Arc<Service>,
     read: ExecutionOutputRead,
 ) -> Result<serde_json::Value, String> {
     let offset: usize = body
@@ -325,9 +294,7 @@ pub(super) fn read_execution_output(
         .map(|_| argument(body, "before"))
         .transpose()?;
     let settled = read.status != "running";
-    let projection = parse_requested_projection(body, settled);
-    let summary_only =
-        projection == Some(crate::compact_transcript::TranscriptProjection::Summary);
+    let projection = parse_requested_projection(body, settled)?;
     let store = read.reader;
     store.ensure_not_deleted(&read.run_id)?;
     let total = store.log_bytes(&read.run_id, &read.execution_id)?;
@@ -370,7 +337,6 @@ pub(super) fn read_execution_output(
             status: read.status,
             steer_offsets: None,
             steer_offsets_authoritative: None,
-            summary_only: None,
             projection: Some("hydrated".into()),
         })
         .map_err(|e| e.to_string());
@@ -503,40 +469,6 @@ pub(super) fn read_execution_output(
     };
     page.total_bytes = end;
     page.complete = page.next_offset == end;
-    let terminal_eof = projection.is_none() && end == total && settled && page.complete;
-    let metrics = (terminal_eof && page.start_offset == 0 && read.missing_metrics).then(|| {
-        parse_execution_metrics(
-            &page.content,
-            read.started_at,
-            read.completed_at.unwrap_or_else(now),
-        )
-    });
-    let context = if terminal_eof && read.missing_context {
-        crate::model::parse_context_from_tail(&page.content).or_else(|| {
-            store
-                .execution_log_tail_page(&read.run_id, &read.execution_id, total, 1024 * 1024)
-                .ok()
-                .and_then(|wide| crate::model::parse_context_from_tail(&wide.content))
-        })
-    } else {
-        None
-    };
-    // File changes have their own fenced, scoped API. Reading a transcript
-    // must not also parse tools or refresh a file-change cache as a side effect.
-    if settled && (metrics.is_some() || context.is_some() || total > read.output_bytes) {
-        publish_read_metadata(
-            service,
-            ReadMetadata {
-                run_id: read.run_id.clone(),
-                execution_id: read.execution_id.clone(),
-                started_at: read.started_at,
-                completed_at: read.completed_at,
-                total,
-                metrics,
-                context,
-            },
-        );
-    }
     let (steer_offsets, steer_offsets_authoritative) = if read.has_steers {
         let offsets =
             cached_steer_offsets(&store, &read.run_id, &read.execution_id, end)?;
@@ -556,87 +488,7 @@ pub(super) fn read_execution_output(
         status: read.status,
         steer_offsets,
         steer_offsets_authoritative,
-        summary_only: summary_only.then_some(true),
         projection: projection.map(|p| p.as_str().to_string()),
     })
     .map_err(|e| e.to_string())
-}
-
-struct ReadMetadata {
-    run_id: String,
-    execution_id: String,
-    started_at: u64,
-    completed_at: Option<u64>,
-    total: usize,
-    metrics: Option<ExecutionMetrics>,
-    context: Option<SessionContext>,
-}
-
-fn apply_read_metadata(runtime: &mut Runtime, update: ReadMetadata) {
-    if runtime.state.run_id != update.run_id {
-        return;
-    }
-    let Some(execution) = runtime
-        .executions_mut()
-        .find(|execution| {
-            execution.id == update.execution_id
-                && execution.status != "running"
-                && execution.started_at == update.started_at
-                && execution.completed_at == update.completed_at
-        })
-    else {
-        return;
-    };
-    let mut changed = false;
-    if update.total > execution.output_bytes {
-        execution.output_bytes = update.total;
-        changed = true;
-    }
-    if execution.metrics.is_none() && update.metrics.is_some() {
-        execution.metrics = update.metrics;
-        changed = true;
-    }
-    if let (Some(metrics), Some(mut context)) = (execution.metrics.as_mut(), update.context) {
-        if metrics.context_usage.is_none() && metrics.assistant_messages > 0 {
-            metrics.context_tokens = context.tokens;
-            metrics.context_peak = metrics.context_peak.max(context.peak);
-            context.peak = metrics.context_peak;
-            metrics.context_usage = Some(context);
-            changed = true;
-        }
-    }
-    if changed {
-        runtime.refresh_run_metrics();
-        runtime.touch();
-    }
-}
-
-fn publish_read_metadata(service: &Arc<Service>, update: ReadMetadata) {
-    if let Ok(mut runtime) = service.runtime.try_lock() {
-        apply_read_metadata(&mut runtime, update);
-        return;
-    }
-    // Derived legacy counters must not put the HTTP reader back behind a long
-    // Run operation. One bounded worker carries counters only, never log text.
-    // A saturated queue is best-effort; another read can recover those counters.
-    type Pending = (Weak<Service>, ReadMetadata);
-    static UPDATES: OnceLock<Option<std::sync::mpsc::SyncSender<Pending>>> = OnceLock::new();
-    if let Some(sender) = UPDATES.get_or_init(|| {
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<Pending>(64);
-        thread::Builder::new()
-            .name("transcript-metadata".into())
-            .spawn(move || {
-                while let Ok((service, update)) = receiver.recv() {
-                    if let Some(service) = service.upgrade() {
-                        if let Ok(mut runtime) = service.runtime.lock() {
-                            apply_read_metadata(&mut runtime, update);
-                        }
-                    }
-                }
-            })
-            .ok()
-            .map(|_| sender)
-    }) {
-        let _ = sender.try_send((Arc::downgrade(service), update));
-    }
 }

@@ -180,10 +180,13 @@ test("Code Mode groups live executions with replayed calls without losing eviden
     { type: "tool_execution_start", ...child, args: { path: "a.ts" } },
     { type: "tool_execution_update", ...child },
     { type: "tool_execution_end", ...child, durationMs: 100, piNBodyOmitted: true, piNRawRange: [130, 210],
-      piNFileChanges: [{ path: "src/a.ts", status: "added" }] },
+      result: { details: { piNCreatedFile: true } }, piNFileChanges: [{ path: "src/a.ts", status: "added" }] },
     { type: "tool_execution_end", ...script, result: { content: "done" } },
     { type: "message_end", message: result },
   ];
+  const observed = parseItems(events.map((event, i) => i === 3 ? { ...event, result: undefined } : event));
+  assert.equal(visibleTranscriptRows(observed).rows[0].codeModeChildren?.[0].createdFile, undefined,
+    "an observed addition alone does not identify its creator");
   const live = parseItems(events.slice(0, 2));
   assert.equal(visibleTranscriptRows(live).rows[0].codeModeChildren?.[0].status, "running");
   const raw = parseItems(events);

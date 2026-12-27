@@ -17,10 +17,8 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     let mut runtime = Runtime::open(&root).unwrap();
     let config = Config {
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         environment: None,
         repository: repo.to_string_lossy().into(),
         engine: "pi".into(),
@@ -56,7 +54,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     );
     assert_eq!(
         planner_followup_prompt("Follow up", Some(&run_id), &runtime.state),
-        format!("{PLANNER_REWORK_NOTE}\n\nFollow up")
+        format!("{SHARED_REWORK_NOTE}\n\nFollow up")
     );
     let base = runtime.state.base.clone();
     let service = Arc::new(Service {
@@ -129,10 +127,8 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     .unwrap();
     let config = Config {
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         environment: None,
         repository: repo.to_string_lossy().into(),
         engine: "pi".into(),
@@ -374,15 +370,13 @@ fn manually_created_graph_uses_one_planner_session_even_before_first_revision_su
                 auto_approve: false,
                 role_models: Default::default(),
                 post_task_review: false,
-                planner_write_tools: true,
-                isolate_parallel_nodes: true,
-                strict_workspace_isolation: false,
+                isolated_workspaces_enabled: false,
             },
         )
         .unwrap();
     runtime.set_route("graph").unwrap();
     let expected = root.join("planner-sessions").join(&runtime.state.run_id);
-    let session = || planner_session_for_workspace(&root, &repo, &repo, &runtime.state).unwrap();
+    let session = || planner_session_for_workspace(&root, &repo, &runtime.state).unwrap();
     let (directory, existing) = session();
     assert_eq!(directory, expected);
     assert!(existing.is_none());
@@ -449,12 +443,14 @@ fn planner_node_status_distinguishes_user_paused_and_failed_nodes() {
 
     let paused_node = NodeState {
         status: "failed".into(),
+        failure_kind: Some(crate::model::FailureKind::UserStopped),
         error: Some("用户已停止本次执行；可以修改消息或重新运行。".into()),
         ..NodeState::default()
     };
 
     let interrupted_node = NodeState {
         status: "failed".into(),
+        failure_kind: Some(crate::model::FailureKind::HostInterrupted),
         error: Some("Application stopped during this execution. Inspect and rerun.".into()),
         ..NodeState::default()
     };
@@ -507,7 +503,7 @@ fn planner_node_status_distinguishes_user_paused_and_failed_nodes() {
     let followup = planner_followup_prompt("Please replan", Some("test-run"), &snapshot);
     assert_eq!(
         followup,
-        format!("{PLANNER_REWORK_NOTE}\n\nPlease replan")
+        format!("{SHARED_REWORK_NOTE}\n\nPlease replan")
     );
 }
 
@@ -546,11 +542,11 @@ fn planner_followup_context_is_omitted_when_there_is_no_active_work() {
     // follow-up, and sends the bare instruction afterwards.
     assert_eq!(
         planner_followup_prompt_text("Please review", &snapshot, true),
-        format!("{PLANNER_REWORK_NOTE}\n\nPlease review")
+        format!("{SHARED_REWORK_NOTE}\n\nPlease review")
     );
     assert_eq!(
         planner_followup_prompt_text("/goal Please review", &snapshot, true),
-        format!("{PLANNER_REWORK_NOTE}\n\n/goal Please review")
+        format!("{SHARED_REWORK_NOTE}\n\n/goal Please review")
     );
     assert_eq!(
         planner_followup_prompt_text("Please review", &snapshot, false),
@@ -566,7 +562,6 @@ fn planner_followup_context_is_omitted_when_there_is_no_active_work() {
         "Draft feedback"
     );
 
-    // Legacy snapshots may still carry approval while showing a draft phase.
     snapshot.approved = true;
     assert_eq!(
         planner_followup_prompt_text("Still a draft", &snapshot, true),
@@ -607,8 +602,13 @@ fn planner_source_availability_tracks_the_current_result_not_previous_publicatio
     let node = runtime.state.nodes.entry("source".into()).or_default();
     node.status = "completed".into();
     node.head = Some("old".into());
+    runtime.state.executions.push(serde_json::from_value(serde_json::json!({
+        "id":"attempt", "node":"source", "revision":1, "attempt":1, "sessionId":"session",
+        "worktree":"work", "before":"base", "after":"old", "status":"completed", "startedAt":1
+    })).unwrap());
     assert_eq!(runtime.planner_node_statuses(&candidate)["source"], "completed");
     runtime.state.nodes.get_mut("source").unwrap().head = Some("new".into());
+    runtime.state.executions[0].after = Some("new".into());
     for phase in ["running", "publishing", "merging", "publication_failed"] {
         runtime.state.phase = phase.into();
         assert_eq!(runtime.planner_node_statuses(&candidate)["source"], "awaiting_integration");
@@ -641,7 +641,7 @@ fn retired_planner_sessions_cannot_replace_or_rewrite_a_current_run_conversation
         ..Default::default()
     };
     let (directory, session) =
-        planner_session_for_workspace(&root, &repository, &repository, &snapshot).unwrap();
+        planner_session_for_workspace(&root, &repository, &snapshot).unwrap();
     assert_eq!(directory, root.join("planner-sessions").join(&snapshot.run_id));
     assert!(session.is_none());
     assert!(crate::session_branch::find_session_file(&old_sessions, &old_id).is_err());
@@ -682,10 +682,8 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     let root = temp.path().join("runtime");
     let config = Config {
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
         environment: None,
         repository: repo.to_string_lossy().into(),
         engine: "pi".into(),
@@ -758,13 +756,11 @@ fn planner_revises_without_waiting_for_a_running_node() {
 printf '%s' "$input" | grep -q "You are now at " && exit 11
 printf '%s' "$input" | grep -q 'Current graph node status:' && exit 12
 printf '%s' "$input" | grep -q 'Update pending' || exit 13
-printf '%s' '{"nodes":[{"id":"keep","task":"keep"},{"id":"pending","task":"updated"}],"edges":[{"from":"keep","to":"pending","feedback":false}]}' > "$PI_N_GRAPH_PATH"
+printf '%s' '{"nodes":[{"id":"keep","task":"keep","isolatedWorkspace":true},{"id":"pending","task":"updated","isolatedWorkspace":true}],"edges":[{"from":"keep","to":"pending","feedback":false}]}' > "$PI_N_GRAPH_PATH"
 printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Updated"}]}}'
 "#).unwrap();
     let config = Config {
         feedback_enabled: false,
-        isolate_parallel_nodes: true,
-        strict_workspace_isolation: false,
         environment: None,
         repository: repo.to_string_lossy().into(),
         engine: "pi".into(),
@@ -777,7 +773,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         auto_approve: false,
         role_models: Default::default(),
         post_task_review: false,
-        planner_write_tools: true,
+        isolated_workspaces_enabled: false,
     };
     let mut runtime = Runtime::open(&temp.path().join("runtime")).unwrap();
     create_private_run(
@@ -807,13 +803,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     runtime.set_route("graph").unwrap();
     runtime.approve().unwrap();
     let run_id = runtime.state.run_id.clone();
-    let mut running_job = runtime.jobs().unwrap().remove(0);
-    if running_job.materialize_source {
-        let exclusions = runtime.exclusions().unwrap();
-        runtime
-            .attach_job_source(&mut running_job, &exclusions)
-            .unwrap();
-    }
+    let running_job = runtime.jobs().unwrap().remove(0);
     let running = running_job.execution;
     // An active writer already has a prepared directory; Planner must be able
     // to launch there without draining it.
@@ -858,7 +848,6 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     );
     assert_eq!(snapshot.nodes["pending"].status, "waiting");
     let planning = snapshot.planning.as_ref().unwrap();
-    assert_eq!(planning.workspace_execution_id, None);
     assert_eq!(
         PathBuf::from(planning.worktree.as_deref().unwrap())
             .canonicalize()

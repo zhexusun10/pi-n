@@ -1,5 +1,5 @@
 import type { ChatMessage, GraphEvent, Snapshot } from "../types";
-import { isExecutionSteer, recordedInputs, requestKey } from "../lib/steerRecords";
+import { isExecutionSteer, recordedInputs, requestKey, requireExecutionDelivery } from "../lib/steerRecords";
 import type { ExecutionQueue, PlannerQueue } from "./composerDrafts";
 import { verifiedEventPrefix } from "./snapshotDelta";
 
@@ -35,7 +35,6 @@ export interface ExecutionEventIndex {
   readonly withdrawals?: {
     readonly removed: ReadonlySet<number>;
     readonly requests: ReadonlySet<string>;
-    readonly anonymous: Groups;
     readonly visibleEvents: GraphEvent[];
     readonly lookup: Lookup;
   };
@@ -69,7 +68,6 @@ function fold(events: readonly GraphEvent[], facts?: Snapshot["deliveryFacts"]):
   const inputs = recordedInputs();
   const removed = new Set<number>();
   const requests = new Set<string>();
-  const anonymous = new Map<string, GraphEvent[]>();
   const claims = new Map<string, Map<number, string>>();
   const waitingEdits = new Map<string, GraphEvent[]>();
   const steers = new Map<string, GraphEvent[]>();
@@ -81,18 +79,13 @@ function fold(events: readonly GraphEvent[], facts?: Snapshot["deliveryFacts"]):
   let serialImages: GraphEvent["images"];
   function removeSubmission(sequence: number) {
     const sent = bySequence.get(sequence);
-    if (sent?.type !== "steered" || !sent.execution_id) return;
-    const execution = sent.execution_id;
+    if (sent?.type !== "steered") return;
+    requireExecutionDelivery(sent);
+    const key = requestKey(sent.execution_id, sent.request_id);
     removed.add(sequence);
     bySequence.delete(sequence);
-    if (sent.request_id) {
-      const key = requestKey(execution, sent.request_id);
-      requests.add(key);
-      deliveries.delete(key);
-    } else {
-      // Legacy ordinals count prior anonymous Steers on this execution.
-      anonymous.set(execution, steers.get(execution)!);
-    }
+    requests.add(key);
+    deliveries.delete(key);
   }
   for (const event of events) {
     const { type, request_id: id, execution_id: execution } = event;
@@ -103,8 +96,6 @@ function fold(events: readonly GraphEvent[], facts?: Snapshot["deliveryFacts"]):
     append(byNode, event.execution?.node, event);
     append(byNode, event.from, event);
     append(byNode, event.to, event);
-    append(byNode, event.requested_node, event);
-    append(byNode, event.actual_node, event);
     if (execution) append(byNode, owners.get(execution), event);
     for (const node of event.nodes ?? []) append(byNode, node, event);
     for (const node of event.invalidated ?? []) append(byNode, node, event);
@@ -129,30 +120,21 @@ function fold(events: readonly GraphEvent[], facts?: Snapshot["deliveryFacts"]):
         break;
       }
       case "steered":
-        inputs.add(event, id);
-        if (execution) {
-          append(steers, execution, event);
-          if (id) record(deliveries, requestKey(execution, id), event, true);
+      case "node_steer_status": {
+        requireExecutionDelivery(event);
+        const key = requestKey(event.execution_id, event.request_id);
+        if (type === "steered") {
+          inputs.add(event, event.request_id);
+          append(steers, event.execution_id, event);
+          record(deliveries, key, event, true);
+        } else if (event.status !== "withdrawn") {
+          record(deliveries, key, event, false);
+        } else if (!facts) {
+          const sent = deliveries.get(key)?.submission;
+          if (sent && sent.sequence < event.sequence) removeSubmission(sent.sequence);
         }
         break;
-      case "node_steer_status":
-        if (execution && id) {
-          const key = requestKey(execution, id);
-          if (event.status !== "withdrawn") record(deliveries, key, event, false);
-          else if (!facts) {
-            const sent = deliveries.get(key)?.submission;
-            if (sent && sent.sequence < event.sequence) removeSubmission(sent.sequence);
-          }
-        }
-        break;
-      case "steers_withdrawn":
-        // Old sidecars have no final receipt projection. Never apply this
-        // legacy inference on top of the server's (possibly empty) decision.
-        if (facts || !execution || !Array.isArray(event.message_sequences)) break;
-        for (const sequence of event.message_sequences) {
-          if (sequence < event.sequence && bySequence.get(sequence)?.execution_id === execution) removeSubmission(sequence);
-        }
-        break;
+      }
       case "execution_stop_requested":
         for (const id of event.execution_ids ?? []) {
           stopped.add(id);
@@ -206,7 +188,7 @@ function fold(events: readonly GraphEvent[], facts?: Snapshot["deliveryFacts"]):
     }
     const visibleEvents = Array.from(bySequence.values());
     Object.freeze(visibleEvents);
-    withdrawals = { removed, requests, anonymous, visibleEvents, lookup: originalLookup };
+    withdrawals = { removed, requests, visibleEvents, lookup: originalLookup };
   }
   const queueOwners = new Set(facts?.queueOwners);
   if (!facts) for (const { submission, status } of deliveries.values()) {

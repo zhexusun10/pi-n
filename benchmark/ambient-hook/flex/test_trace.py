@@ -19,7 +19,7 @@ class Trace(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.backend = self.run_module.Observed(SimpleNamespace(base=Path(tmp.name), url=None))
+        self.backend = self.run_module.Observed(SimpleNamespace(base=Path(tmp.name), client=None))
         self.backend.begin(self.backend.base / "hook.json")
         self.backend.started_wall = 0
         self.backend.sessions.add("author")
@@ -45,6 +45,7 @@ class Trace(unittest.TestCase):
                         hasHandler=True, hasPrompt=False, onEmptyHandlerOutput="finish", name=secret)
             if key == "a":
                 data = dict(status="invalid", error=secret, hint=secret, code="missing_on", path="$.on")
+            data["format"] = "v1"
             text = secret + "\n" + json.dumps(data, ensure_ascii=False, indent=2) + "\nCommand exited"
             self.write(i, role="toolResult", toolCallId=key, isError=key == "a",
                        content=[dict(type="text", text=text)])
@@ -56,7 +57,7 @@ class Trace(unittest.TestCase):
         task = SimpleNamespace(r={}, b=self.backend, check="'pi-n' --check-hook 123 our-id")
         self.assertEqual(trace_trial.trial.observe(task), {"command": 2, "seen": 1})
         a, b, c, d = task.r["tools"]
-        self.assertEqual(a["report"], dict(status="invalid", code="missing_on", path="$.on"))
+        self.assertEqual(a["report"], dict(status="invalid", format="v1", code="missing_on", path="$.on"))
         self.assertFalse(a["ok"])
         self.assertEqual(a["returned"], 6)
         self.assertEqual(b["tool"], "unbound-check")
@@ -65,14 +66,16 @@ class Trace(unittest.TestCase):
         self.assertNotIn("private", json.dumps(task.r))
         self.assertEqual(trace_events.counts(task.r["tools"], 3), {"command":2})
 
-    def test_fallback_and_product_inputs(self):
+    def test_only_current_command_reports_prove_activation(self):
         status = self.backend.manifest.with_name("hook-status.json")
         self.write(1, role="assistant", content=[dict(type="toolCall", name="read", id="r",
                                                       arguments=dict(path=str(status)))])
         self.write(2, role="toolResult", toolCallId="r",
                    content=[dict(type="text", text='{\n  "status": "active",\n  "defaultTarget": "existing"\n}')])
         task = SimpleNamespace(r={}, b=self.backend, check="x --check-hook 123 our-id")
-        self.assertEqual(trace_trial.trial.observe(task), {"read": 1, "seen": 1})
+        self.assertEqual(trace_trial.trial.observe(task), {})
+        for value in ({"status": "active"}, {"status": "active", "format": "foreign"}):
+            self.assertIsNone(trace_events.report(json.dumps(value)))
         inputs = trace_trial.inputs()
         self.assertIn("src/services/ambientHook.zh.txt", inputs)
         self.assertIn("src/services/ambientHook.ts", inputs)
@@ -94,7 +97,7 @@ class Trace(unittest.TestCase):
         self.assertFalse(output.exists())
 
     def test_product_renderer_and_separate_milestones(self):
-        draft = dict(definitionPath="/a/hook.json", statusPath="/a/hook-status.json",
+        draft = dict(definitionPath="/a/hook.json",
                      scriptsDirectory="/a/scripts", localData="/a/local", referenceDirectory="/a/ref",
                      checkCommand="pi-n --check-hook 123 our-id", currentRunId="selected", currentMode="direct")
         prompt = trace_trial.render(draft, "product", "任务 $1 和 @@CURRENT@@", True)
@@ -112,15 +115,15 @@ class Trace(unittest.TestCase):
         path.write_text('{"name":"private","listen":{"stdout":"private"},"private":true}')
         self.backend.tick()
         path.write_text('{"listen":{"stdout":"private"},"on":"private","handler":"private"}')
-        path.with_name("hook-status.json").write_text('{"status":"active","targetTitle":"private"}')
+        path.with_name("connection.json").write_text('{"status":"active","token":"private"}')
         self.backend.tick()
         steps = self.backend.diagnostics["definition"]
         self.assertEqual(steps[-2][1]["unknown"], 1)
         self.assertEqual(steps[-1][1]["fields"], ["handler", "listen", "on"])
         self.assertEqual(steps[-1][2], {"status":"active"})
         self.assertNotIn("private", json.dumps(steps))
-        report = trace_events.report('{"status":"invalid","path":"$.listen[0].private","code":"private"}')
-        self.assertEqual(report, {"status":"invalid", "path":"$.listen[].?"})
+        report = trace_events.report('{"status":"invalid","format":"v1","path":"$.listen[0].private","code":"private"}')
+        self.assertEqual(report, {"status":"invalid", "format":"v1", "path":"$.listen[].?"})
 
     def test_secondary_error_does_not_replace_timeout(self):
         self.log.write_text("{", encoding="utf8")

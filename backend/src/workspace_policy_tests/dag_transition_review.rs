@@ -99,7 +99,7 @@ fn withdrawing_the_only_review_does_not_restart_an_unchanged_completed_sibling()
     .unwrap();
     finish_private(&mut rt, &review, "review.txt", "please fix\n<FEEDBACK>");
     let mut during_edit = Vec::new();
-    rt.collect_jobs(DispatchMode::CurrentPrivateBatch, &[], &mut during_edit)
+    rt.collect_jobs(DispatchMode::PublicationOnly, &[], &mut during_edit)
         .unwrap();
     assert!(during_edit.is_empty() && rt.state.publication.is_none());
     assert_eq!(rt.state.nodes["a"].feedback_inputs.len(), 1);
@@ -249,7 +249,7 @@ fn preview_can_observe_a_finished_private_followup_without_starting_new_work() {
     finish_private(&mut rt, &question, "details.txt", "");
     assert_eq!(rt.state.phase, "followup");
     let mut jobs = vec![];
-    rt.collect_jobs(DispatchMode::CurrentPrivateBatch, &[], &mut jobs)
+    rt.collect_jobs(DispatchMode::PublicationOnly, &[], &mut jobs)
         .unwrap();
     assert_eq!(rt.state.phase, "followup", "hold an invalidated result");
     assert_eq!(rt.planner_node_statuses(&plan)["a"], "awaiting_integration");
@@ -258,7 +258,7 @@ fn preview_can_observe_a_finished_private_followup_without_starting_new_work() {
         graph: plan.clone(),
     })
     .unwrap();
-    rt.collect_jobs(DispatchMode::CurrentPrivateBatch, &[], &mut jobs)
+    rt.collect_jobs(DispatchMode::PublicationOnly, &[], &mut jobs)
         .unwrap();
     assert!(jobs.is_empty());
     deliver_batch(&mut rt);
@@ -285,7 +285,7 @@ fn changing_the_only_reader_to_private_in_preview_defers_source_writeback() {
     .unwrap();
     finish_private(&mut rt, &a, "private-only.txt", "");
     let mut next = Vec::new();
-    rt.collect_jobs(DispatchMode::CurrentPrivateBatch, &[], &mut next)
+    rt.collect_jobs(DispatchMode::PublicationOnly, &[], &mut next)
         .unwrap();
     assert!(next.is_empty());
     assert!(rt.state.publication.is_none());
@@ -325,7 +325,7 @@ fn preview_delivers_independent_terminal_without_exposing_a_revised_branch() {
     .unwrap();
     finish_private(&mut rt, &child, "obsolete.txt", "");
     let mut jobs = vec![];
-    rt.collect_jobs(DispatchMode::CurrentPrivateBatch, &[], &mut jobs)
+    rt.collect_jobs(DispatchMode::PublicationOnly, &[], &mut jobs)
         .unwrap();
     assert!(jobs.is_empty());
     deliver_batch(&mut rt);
@@ -364,7 +364,7 @@ fn preview_keeps_unaffected_readers_of_the_same_input() {
         .unwrap();
     finish_private(&mut rt, &a, "a.txt", "");
     let mut jobs = Vec::new();
-    rt.collect_jobs(DispatchMode::CurrentPrivateBatch, &[], &mut jobs)
+    rt.collect_jobs(DispatchMode::PublicationOnly, &[], &mut jobs)
         .unwrap();
     assert!(jobs.is_empty());
     assert_eq!(
@@ -372,9 +372,7 @@ fn preview_keeps_unaffected_readers_of_the_same_input() {
             .batch_handoff
             .as_ref()
             .unwrap()
-            .consumers
-            .as_ref()
-            .unwrap(),
+            .consumers.as_slice(),
         &["kept"]
     );
 }
@@ -716,11 +714,10 @@ fn clearing_and_refilling_a_dag_draft_keeps_the_shared_default() {
     let (_tmp, _source, mut rt) = setup(false, plan.clone());
     let mut config = rt.state.config.clone().unwrap();
     config.max_parallel = 4;
-    config.isolate_parallel_nodes = true;
-    config.strict_workspace_isolation = false;
+    config.isolated_workspaces_enabled = true;
     rt.create(plan, config.clone()).unwrap();
     rt.set_route("graph").unwrap();
-    assert!(rt.state.planner_workspaces() && rt.state.private_batch.is_empty());
+    assert!(rt.state.planner_workspaces());
     rt.edit_draft_graph(graph(&[], &[]), config.clone())
         .unwrap();
     rt.state = rt.store.load(&rt.state.run_id).unwrap();
@@ -731,9 +728,8 @@ fn clearing_and_refilling_a_dag_draft_keeps_the_shared_default() {
     assert_eq!(jobs.len(), 4);
     assert!(
         jobs.iter().all(|j| j.source_direct),
-        "dag = {}, isolated = {:?}, private_batch = {:?}",
+        "dag = {}, isolated = {:?}",
         rt.state.planner_workspaces(),
-        rt.state.isolated_workspaces,
-        rt.state.private_batch
+        rt.state.isolated_workspaces
     );
 }

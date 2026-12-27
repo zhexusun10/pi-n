@@ -216,7 +216,7 @@ impl Routes {
                     work.ids.insert(id.clone());
                     work.manifests.insert(id.clone());
                 });
-            } else if kind.is_remove() && (name == "connection.json" || name == STATUS_FILE) {
+            } else if kind.is_remove() && name == "connection.json" {
                 inbox.send(|work| {
                     work.ids.insert(id.clone());
                 });

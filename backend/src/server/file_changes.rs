@@ -13,6 +13,18 @@ use std::{path::Path, sync::Arc};
 
 const MAX_FILE_CHANGES_PAGE_LIMIT: usize = 500;
 
+#[derive(serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct FileChangesPage<'a> {
+    run_id: &'a str,
+    execution_id: Option<&'a str>,
+    execution_ids: Option<Vec<String>>,
+    offset: usize,
+    limit: usize,
+    order_version: &'a str,
+    summary: changes::FileChangeSummary,
+}
+
 pub(super) fn get_file_changes(
     body: &serde_json::Value,
     service: &Arc<Service>,
@@ -97,19 +109,19 @@ pub(super) fn get_file_changes(
                 Some(reader) => reader,
                 None => &super::history_reader(&scope.root).map_err(ApiError::internal)?,
             };
-            Ok(build_projection(&scope, state, &fence, reader))
+            build_projection(&scope, state, &fence, reader)
         },
     )?;
 
-    Ok(serde_json::json!({
-        "runId": scope.run,
-        "executionId": execution_id,
-        "executionIds": execution_ids,
-        "offset": offset,
-        "limit": limit,
-        "orderVersion": projection.order,
-        "summary": projection.page(offset, limit),
-    }))
+    serde_json::to_value(FileChangesPage {
+        run_id: &scope.run,
+        execution_id,
+        execution_ids,
+        offset,
+        limit,
+        order_version: &projection.order,
+        summary: projection.page(offset, limit),
+    }).map_err(ApiError::internal)
 }
 
 fn with_runtime<T>(
@@ -156,14 +168,14 @@ fn build_projection(
     state: Snapshot,
     fence: &changes::WarmFence,
     reader: &Store,
-) -> Projection {
+) -> ApiResult<Projection> {
     changes::warm_scoped_changes(
         &state,
         reader,
         Some(&scope.root),
         scope.executions.as_deref(),
         fence,
-    );
+    ).map_err(ApiError::internal)?;
 
     let summary = if let Some(ids) = &scope.executions {
         let selected = fence.history.select(
@@ -191,5 +203,5 @@ fn build_projection(
         fence.run_changes(&state, &scope.root, reader).unwrap_or_default()
     };
     let verified = changes::verify_snapshot_changes(summary, &state);
-    Projection::new(changes::filter_display_ignored(verified, &state), state)
+    Ok(Projection::new(changes::filter_display_ignored(verified, &state), state))
 }

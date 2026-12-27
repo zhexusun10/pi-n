@@ -21,7 +21,7 @@ const NO_FINAL_NEWLINE: &str = "No newline at end of file";
 const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "lowercase")]
 pub enum DiffLineKind {
     Hunk,
@@ -31,23 +31,26 @@ pub enum DiffLineKind {
     Note,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct FileDiffLine {
     pub kind: DiffLineKind,
     pub text: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct FileDiffResult {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
     pub snapshot_unavailable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
     pub partial: bool,
     pub run_id: String,
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub old_path: Option<String>,
     pub binary: bool,
     pub truncated: bool,
@@ -532,7 +535,7 @@ pub(super) fn working_tree_baseline(root: &Path) -> Option<super::DirectBaseline
         }
         Some(dirty)
     })();
-    Some(super::DirectBaseline::Captured { head, fold, dirty })
+    Some(super::DirectBaseline { head, fold, dirty })
 }
 
 pub(super) fn direct_tree_diff(
@@ -570,8 +573,8 @@ const BASELINE_PATH_CHUNK: usize = 200;
 const BASELINE_UNTRACKED_LIMIT: usize = 2_000;
 
 /// Compare `paths` with the baseline: the execution's `before` snapshot when it
-/// has one (to `after`, or the live tree), otherwise the real working-tree
-/// `HEAD`. Ignored paths never appear. `None` means no usable Git baseline,
+/// has one (to `after`, or the live tree), otherwise the captured Direct
+/// baseline. Ignored paths never appear. `None` means no usable Git baseline,
 /// which callers must treat as unknown rather than as "unchanged".
 pub(super) fn path_baseline(
     root: &Path,
@@ -613,7 +616,9 @@ fn path_baseline_inner(
     };
     let base = match (mode, working_tree_base) {
         (Some(_), Some(oid)) => oid.to_owned(),
-        (Some(mode), None) => head_base(mode, root).ok_or(())?,
+        // The checkout may have changed after execution. Its current HEAD
+        // is not evidence of the original baseline.
+        (Some(_), None) => return Ok(None),
         (None, _) => before.to_string(),
     };
     if after == Some(base.as_str()) {
@@ -1547,7 +1552,7 @@ rename to new.txt
         assert!(may_discover_git(&physical));
         fs::write(sub.join("new.txt"), "before").unwrap();
         let unborn = working_tree_baseline(&sub).unwrap();
-        assert!(matches!(unborn.head(), EMPTY_TREE_SHA1 | EMPTY_TREE_SHA256));
+        assert!(matches!(unborn.head.as_str(), EMPTY_TREE_SHA1 | EMPTY_TREE_SHA256));
         assert!(!unborn.can_verify("new.txt"));
         crate::workspace::git(repo, &["add", "."]).unwrap();
         crate::workspace::git(repo, &["commit", "-qm", "base"]).unwrap();
@@ -1556,7 +1561,7 @@ rename to new.txt
         assert_eq!(checkout_head_and_prefix(&sub), Some((head.clone(), " app folder/".into())));
         fs::write(sub.join("new.txt"), "after").unwrap();
         let baseline = working_tree_baseline(&sub).unwrap();
-        assert_eq!(baseline.head(), head);
+        assert_eq!(baseline.head, head);
         assert!(!baseline.can_verify("new.txt"));
         assert!(baseline.can_verify("clean.txt"));
     }

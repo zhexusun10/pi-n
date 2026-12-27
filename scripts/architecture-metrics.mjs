@@ -4,12 +4,13 @@
 // One --feature per reviewed set of commits. Without --compare, --feature
 // shows change breadth versus HEAD. With no options, Git is not needed.
 // Tests share the same walkers. Never check out or execute historical code.
-import { execFileSync } from 'node:child_process';
+// --graph REV --graph REV compares local imports only (no working tree or Pi types).
 import { readdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import ts from 'typescript';
+import { git as runGit, readBlobs, workspaceChanges } from './architecture-churn.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const rel = file => relative(root, file).replaceAll('\\', '/');
@@ -187,16 +188,16 @@ const adapterCapabilities = {
   ambient: ['metadata'],
   attachments: ['metadata'],
   catalog: ['getApiTransportSignal', 'metadata'],
-  connection: ['getApiTransportSignal', 'getDesktopBackendState', 'resolveBackendBaseUrl', 'subscribeDesktopBackendState'],
+  connection: ['getBackendInstance', 'getDesktopBackendState', 'resolveBackendBaseUrl', 'subscribeDesktopBackendState'],
   conversation: ['request'],
   files: ['metadata'],
   graph: ['request'],
   history: ['getApiTransportSignal', 'jsonRequest', 'currentHistoryRevision', 'request'],
-  images: ['fetchApi', 'requestHeaders', 'retryLookupRead'],
-  metadata: ['jsonRequest'],
+  images: ['apiOperation', 'retryLookupRead'],
+  metadata: ['sendApiJson'],
   planner: ['postPlanningStream', 'beginSnapshotWrite', 'request'],
   repositories: ['metadata'],
-  request: ['sendMetadata', 'requestPolicy'],
+  request: ['sendMetadata', 'requestContract'],
   retention: ['request'],
   runs: ['request'],
   settings: ['resolveBackendBaseUrl', 'waitForRetry', 'request'],
@@ -216,7 +217,7 @@ export function browserPortViolations(files, edges = runtimeGraph(files)) {
   // Keep the former runtime path measurable on historical snapshots.
   const ports = new Set(['apiClient', 'runtime', 'runtimeEvents', 'providerAuth', 'webTerminal',
     'a2aSettings', 'acpSettings', 'webSearchSettings', 'piExtensions', 'planningTransport'].map(service));
-  const raw = new Set([...http, 'apiContract.generated']);
+  const raw = new Set([...http, 'apiPolicy', 'apiContract.generated']);
   const internal = new Set(['backend/metadata', 'backend/request', 'planningTransport']);
   const active = new Set([...raw, ...streams, 'sseFrames']);
   // View state machines receive effects from callers. Keep them usable in
@@ -241,7 +242,7 @@ export function browserPortViolations(files, edges = runtimeGraph(files)) {
         }
       }
     }
-    for (const { target, typeOnly, names, reExport, forwarded } of imports) {
+    for (const { target, typeOnly, names, reExport, forwarded, sideEffect } of imports) {
       if (typeOnly) continue;
       const name = serviceName(target);
       // A namespace or lazy load of desktopPlatform carries the IPC getter too.
@@ -249,7 +250,10 @@ export function browserPortViolations(files, edges = runtimeGraph(files)) {
       const forwardsInvoke = reExport || forwarded?.includes('getTauriInvoke') || forwarded?.includes('*');
       const forwards = reExport || forwarded?.length;
       const granted = names?.length && names.every(key => grants.get(entry)?.has(key));
-      if ((raw.has(name) && ((!ports.has(entry) && !granted) || forwards)) ||
+      const policyTable = entry === service('apiPolicy') && name === 'apiContract.generated';
+      const rawJson = name === 'apiClient' && !sideEffect && (!names || names.includes('sendApiJson'));
+      if ((rawJson && !granted) ||
+          (raw.has(name) && ((!ports.has(entry) && !granted && !policyTable) || forwards)) ||
           (internal.has(name) && (!granted || forwards)) ||
           (name?.startsWith('backend/') && forwards) ||
           (invoke && (!entry.startsWith('src/services/') || forwardsInvoke))) {
@@ -368,7 +372,7 @@ function piImports(files) {
   };
 }
 
-export function analyzeModules(files) {
+export function analyzeModules(files, { includePi = true } = {}) {
   const edges = runtimeGraph(files);
   const consumers = new Map();
   for (const name of edges.keys()) consumers.set(name, new Set());
@@ -386,7 +390,7 @@ export function analyzeModules(files) {
       runtime: bindingBreadth(edges), runtimeConsumers: bindingBreadth(consumers),
       localRuntime: { engine: local('engine/'), browser: local('src/') },
       browserPorts: browserPorts(files, edges, consumers),
-      piImports: piImports(files),
+      ...(includePi ? { piImports: piImports(files) } : {}),
     },
   };
 }
@@ -656,7 +660,7 @@ export function replayImports(snapshot) {
   const files = snapshot?.keys() ?? sourceFiles('backend/src', ['.rs']);
   for (const file of files) {
     if (!deliverySource(file)) continue;
-    const layer = /^backend\/src\/(model|capabilities|scheduler|compiler|environment_contract|attachment_mentions|path_identity|engine\/request)(?:\/|\.rs$)/.exec(file)?.[1];
+    const layer = /^backend\/src\/(model|capabilities|scheduler|compiler|environment_contract|attachment_mentions|path_identity|execution_contract|session_metadata|transcript|engine\/request)(?:\/|\.rs$)/.exec(file)?.[1];
     if (!layer) continue;
     const targets = result[layer] ??= new Set();
     const code = productionRust(snapshot ? snapshot.get(file) : readFileSync(join(root, file), 'utf8'));
@@ -710,58 +714,64 @@ function measure(snapshot) {
   };
 }
 
-function runGit(args, input) {
-  return execFileSync('git', args, {
-    cwd: root, input, stdio: 'pipe', maxBuffer: 32 << 20,
-    env: { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0' },
-  });
-}
-const git = (...args) => runGit(args).toString().trimEnd();
+const git = (...args) => runGit(root, args).toString().trimEnd();
 const commit = ref => git('rev-parse', '--verify', '--end-of-options', ref + '^{commit}');
 
-// Read only source blobs. Batch by object ID, not revision:path strings, so
-// whitespace in filenames and UTF-8 byte lengths don't affect framing.
 export function sourcesAt(rev) {
-  const blobs = git('ls-tree', '-rz', rev, '--', ...roots).split('\0')
-    .map(row => row.match(/^100\d+ blob (\w+)\t(.+)$/s))
-    .filter(row => row && (localModule(row[2]) || deliverySource(row[2])));
-  const data = runGit(['cat-file', '--batch'], blobs.map(row => row[1] + '\n').join(''));
-  let offset = 0;
-  const sources = new Map();
-  for (const [, , path] of blobs) {
-    const start = data.indexOf(10, offset) + 1;
-    const size = Number(data.toString('ascii', offset, start - 1).split(' ')[2]);
-    if (!Number.isSafeInteger(size)) throw new Error('Missing source blob');
-    sources.set(path, data.toString('utf8', start, start + size));
-    offset = start + size + 1;
-  }
-  return sources;
+  return readBlobs(root, rev, roots, file => localModule(file) || deliverySource(file));
+}
+
+function graphAt(ref) {
+  const revision = commit(ref);
+  const snapshot = readBlobs(root, revision, moduleRoots, file => localModule(file));
+  const { metrics, edges } = analyzeModules(sourceModules({ snapshot }), { includePi: false });
+  return { edges, report: { revision, pi: git('rev-parse', revision + ':pi'), ...metrics } };
+}
+
+function edgeCounts(before, after) {
+  const { added, removed } = browserEdgeChanges(before, after);
+  return { added: added.length, removed: removed.length };
 }
 
 export function changeBreadth(...groups) {
-  const files = [...new Set(groups.flat().filter(production))];
+  const files = [...new Set(groups.flat().map(file => file.replaceAll('\\', '/')).filter(production))];
   const count = dir => files.filter(file => file.startsWith(dir + '/')).length;
   return { files: files.length, engine: count('engine'), frontend: count('src'), backend: count('backend/src') };
 }
 
-function comparison({ compare, feature }) {
+function comparison({ compare, feature, 'exclude-path': exclude }) {
   const base = commit(compare ?? 'HEAD');
+  const { tracked, untracked, churn } = workspaceChanges(root, base, exclude);
   const names = (...args) => git(...args, '-z', '--', ...roots).split('\0');
-  const tracked = names('diff', '--no-renames', '--name-only', base);
-  const untracked = names('ls-files', '--others', '--exclude-standard');
   const features = feature.map(group => {
     const commits = group.split(',').map(commit);
     const paths = names('show', '--format=', '--no-renames', '--name-only', '--diff-merges=first-parent', ...commits);
     return { commits, touched: changeBreadth(paths) };
   });
-  return { base, changed: changeBreadth(tracked, untracked), untracked: changeBreadth(untracked), features };
+  return { base, changed: changeBreadth(tracked, untracked), untracked: changeBreadth(untracked), features, churn };
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (process.argv[1] === fileURLToPath(import.meta.url)) main();
+
+function main() {
   try {
     const { values } = parseArgs({ options: {
       compare: { type: 'string' }, feature: { type: 'string', multiple: true, default: [] },
+      graph: { type: 'string', multiple: true, default: [] },
+      'exclude-path': { type: 'string', multiple: true, default: [] },
     } });
+    if (values.graph.length) {
+      if (values.graph.length !== 2 || values.compare || values.feature.length || values['exclude-path'].length) {
+        throw new Error('Expected two graph revisions');
+      }
+      const [before, after] = values.graph.map(graphAt);
+      console.log(JSON.stringify({
+        schemaVersion: 1, graphs: [before.report, after.report], browserEdges: edgeCounts(before.edges, after.edges),
+        caveats: ['Git blobs only. Static local JS/TS pairs under current guard rules; no Pi resolution, type checks or execution.'],
+      }, null, 2));
+      return;
+    }
+    if (values['exclude-path'].length && !values.compare) throw new Error('Expected --compare');
     const { report: workingTree, edges } = measure();
     const result = {
       schemaVersion: 1,
@@ -778,8 +788,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         'Manager lookup proxy: calls outside the owner returning a full Pi AgentSession from a non-session input.',
         'Rust status literals and replayImports are source patterns, not a Rust parse. Only explicit crate:: paths are counted; review macros, aliases and inline tests.',
         'Git change breadth counts distinct source paths including inline tests, not standalone tests or generated files. Renames count both paths. Feature commits use first-parent diffs.',
+        'git.churn compares the same Git object to scoped worktree text including non-ignored untracked files. --exclude-path removes exact relative paths from churn only, not legacy breadth or graphs.',
+        'Churn covers src, engine, backend source, src-tauri, crates/host, reviewed packaging scripts, release workflow and test sources. Only touched areas appear. It is not a whole-repository diff.',
+        'Production excludes tests, generated code, configuration and locks. Deleted modules are existing. Exact moves count once with zero lines; edited moves count both paths. CRLF is normalized.',
+        'Rust test lines use test-only item patterns on each side, not macro expansion. Mixed files count once in each affected group, once overall. Untracked and byArea are overlapping views.',
         'git.browserEdges compares actual local runtime pairs from src, including generated code, with the requested baseline.',
-        'Historical sources use current compiler settings, pinned Pi and review rules. Run boundary tests separately for type errors.',
+        'Historical sources use current compiler settings and review rules. Different Pi pin: baselineGraph is local imports only, not Pi types. Run boundary tests separately for type errors.',
         'Logical duplication requires review. Recurrence requires a verified pass then failure of the same invariant; neither is inferred.',
       ],
     };
@@ -790,7 +804,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         if (values.compare) {
           const { base } = result.git;
           if (git('rev-parse', base + ':pi') === git('-C', 'pi', 'rev-parse', 'HEAD')) snapshot = sourcesAt(base);
-          else result.git.baseline = { unavailable: 'Different Pi revision' };
+          else {
+            result.git.baseline = { unavailable: 'Different Pi revision' };
+            const graph = graphAt(base);
+            result.git.baselineGraph = graph.report;
+            result.git.browserEdges = edgeCounts(graph.edges, edges);
+          }
         }
       } catch {
         result.git = { unavailable: 'Git, requested history or comparison sources unavailable' };
@@ -798,14 +817,13 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       if (snapshot) {
         const baseline = measure(snapshot);
         result.git.baseline = baseline.report;
-        const { added, removed } = browserEdgeChanges(baseline.edges, edges);
-        result.git.browserEdges = { added: added.length, removed: removed.length };
+        result.git.browserEdges = edgeCounts(baseline.edges, edges);
       }
     }
     console.log(JSON.stringify(result, null, 2));
   } catch {
     // Never print Git stderr, user-provided references, local paths or source.
-    console.log(JSON.stringify({ error: 'Check the pinned sources and arguments: [--compare REV] [--feature REV[,REV...]]' }));
+    console.log(JSON.stringify({ error: 'Check the pinned sources and arguments: [--compare REV [--exclude-path FILE]] [--feature REV[,REV...]] or --graph REV --graph REV' }));
     process.exitCode = 1;
   }
 }

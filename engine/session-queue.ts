@@ -2,6 +2,7 @@
 // tool runners or retries. The session owner supplies their lifecycle callbacks.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AgentSession } from './pi-compat.ts';
+import { continuationMessage, type openingAdmission } from './execution-host.ts';
 import { decodeMailboxFrame, type MailboxAction, type MailboxInput } from './rpc-prompt.ts';
 import { bindQueueAccess, type PiQueue, type QueueIdentity, type UserMessage } from './queue-access.ts';
 import { bundledGoalRail, goalTask } from './goal.ts';
@@ -10,9 +11,10 @@ import type { InputAdmission } from './session-startup.ts';
 type Agent = AgentSession['agent'];
 type AgentMessage = Parameters<Agent['steer']>[0];
 type PromptOptions = NonNullable<Parameters<AgentSession['prompt']>[1]>;
-export type Transport = 'rpc' | 'mailbox';
+export type Transport = 'rpc' | 'literal-rpc' | 'mailbox';
 interface QueuePolicy {
   admission: InputAdmission;
+  opening: ReturnType<typeof openingAdmission>;
   transport(): Transport | undefined;
   run(work: () => Promise<void>): Promise<void>;
   isRpc(): boolean;
@@ -166,10 +168,35 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
 
     const transport = policy.transport();
     let input: MailboxInput | undefined;
-    if (transport === 'mailbox' && options?.source === 'rpc') {
+    if (transport === 'literal-rpc' && options?.source === 'rpc') {
+      // The host supplies the literal flag. Never decode peer text as a mailbox frame.
+      input = { kind: 'text', text, literal: true };
+    } else if (transport === 'mailbox' && options?.source === 'rpc') {
       const frame = decodeMailboxFrame(text);
       if (frame?.kind === 'refresh' || frame?.kind === 'promote') throw new Error('Expected a home draft');
-      if (frame?.kind === 'text' || frame?.kind === 'queue') input = frame;
+      if (frame?.kind === 'continue') {
+        const role = policy.opening.resume(!!options.streamingBehavior, !!options.images?.length);
+        return admission.commit(() => inOrder('opening', async release => {
+          if (!session.isIdle) throw new Error('Expected an idle session for continuation');
+          const message = continuationMessage(role);
+          // Acknowledge the actual run, not just receipt of the control.
+          let started = false;
+          const unsubscribe = session.subscribe(event => {
+            if (event.type !== 'agent_start' || started) return;
+            started = true;
+            options.preflightResult?.('started');
+            release();
+          });
+          try {
+            await session.sendCustomMessage(message, { triggerTurn: true });
+            if (!started) throw new Error('Continuation did not start');
+          } finally { unsubscribe(); }
+        }));
+      }
+      if (!frame || 'text' in frame) {
+        policy.opening.prompt(frame?.kind === 'feedback' ? frame.deliveryId : undefined, !!options.streamingBehavior);
+      }
+      if (frame?.kind === 'text' || frame?.kind === 'queue' || frame?.kind === 'feedback') input = frame;
       else if (frame) {
         // For a withdrawal, 'handled' certifies actual removal. Propagate
         // cancellation to Pi's RPC error path, even while awaiting preflight.
@@ -182,7 +209,8 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
   };
 
   function markedPrompt(text: string, options?: PromptOptions, frame?: MailboxInput) {
-    const identity = frame?.kind === 'queue' ? { requestId: frame.requestId, planner: frame.planner } : undefined;
+    const identity = frame?.kind === 'queue' ? { requestId: frame.requestId, planner: frame.planner }
+      : frame?.kind === 'feedback' ? { feedbackId: frame.deliveryId } : undefined;
     const input: QueueInput | undefined = identity || options?.streamingBehavior ? { agent, identity } : undefined;
     const prepared: PromptOptions = handoff(options ?? {}, input);
     if (input) {
@@ -194,7 +222,7 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
         input.opening = disposition === 'started';
       };
     }
-    if (frame?.literal) {
+    if (frame?.kind === 'feedback' || frame?.literal) {
       prepared.expandPromptTemplates = false;
       prepared.source = 'extension';
     }
@@ -223,7 +251,7 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
         options.preflightResult?.(disposition);
         release();
       };
-      const task = input?.literal ? undefined : goalTask(text, process.env.PI_N_MODE === 'planner');
+      const task = input?.kind === 'feedback' || input?.literal ? undefined : goalTask(text, process.env.PI_N_MODE === 'planner');
       const command = task === undefined ? undefined : session.extensionRunner.getCommand('goal');
       if (command?.sourceInfo.path !== bundledGoalRail) return markedPrompt(text, { ...options, preflightResult }, input);
       if (order !== 'opening' || !task) throw new Error('Use /goal <task> in an idle conversation');

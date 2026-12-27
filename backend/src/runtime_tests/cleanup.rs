@@ -1,7 +1,8 @@
 use super::*;
 
+#[cfg(feature = "fixture")]
 #[test]
-fn legacy_created_runs_keep_their_unmanaged_contract_on_replay_and_approval() {
+fn fixture_runs_remain_unmanaged_on_replay_and_approval() {
     let (_temp, _source, runtime) = setup(true, single());
     let root = runtime.root.clone();
     let run_id = runtime.state.run_id.clone();
@@ -34,10 +35,10 @@ fn new_graph_runs_require_composite_evidence_and_retain_managed_workspaces() {
     let mut config = runtime.state.config.clone().unwrap();
     config.max_parallel = 0;
     let mut graph = single();
-    // Unannotated batches of up to three run in source, without a managed environment.
+    graph.nodes[0].isolated_workspace = Some(true);
     for name in ["parallel-a", "parallel-b", "parallel-c"] {
         graph.nodes.push(Node {
-            isolated_workspace: None,
+            isolated_workspace: Some(true),
             id: name.into(),
             task: name.into(),
         });
@@ -59,7 +60,7 @@ fn new_graph_runs_require_composite_evidence_and_retain_managed_workspaces() {
     assert_eq!(jobs.len(), 4);
     assert!(jobs.iter().all(|job| !job.source_direct && job.environment_input.is_some()));
     let mut job = jobs.remove(0);
-    attach(&mut runtime, &mut job);
+    assert_admitted_source(&mut runtime, &mut job);
     for other in jobs {
         runtime
             .finish(&other.execution, Err("test admission only".into()))
@@ -97,7 +98,7 @@ fn cached_graph_workspaces_keep_durable_cleanup_when_the_source_moves() {
     let (temp, source, mut runtime) = setup(true, single());
     runtime.approve().unwrap();
     let mut job = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut job);
+    assert_admitted_source(&mut runtime, &mut job);
     let checkout = PathBuf::from(&job.execution.worktree);
     assert!(checkout.starts_with(
         crate::native::host_path(&workspace::workspaces_parent(&runtime.root))
@@ -582,7 +583,7 @@ fn check_publication_reclaims_shadow(git: bool) {
     workspace::remove_shadow_repo(&source).unwrap();
     runtime.approve().unwrap();
     let mut job = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut job);
+    assert_admitted_source(&mut runtime, &mut job);
     let path = Path::new(&job.execution.worktree);
     workspace::prepare(&source, path, &job.execution.before, &[]).unwrap();
     fs::write(path.join("result.txt"), "completed").unwrap();
@@ -625,7 +626,7 @@ fn shared_source_reclaims_after_last_incomplete_run() {
     workspace::remove_shadow_repo(&source).unwrap();
     runtime.approve().unwrap();
     let mut job = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut job);
+    assert_admitted_source(&mut runtime, &mut job);
     let path = Path::new(&job.execution.worktree);
     workspace::prepare(&source, path, &job.execution.before, &[]).unwrap();
     fs::write(path.join("result.txt"), "completed").unwrap();
@@ -694,7 +695,7 @@ fn completed_runs_release_only_snapshots_with_no_pending_downstream() {
     workspace::remove_shadow_repo(&source).unwrap();
     runtime.approve().unwrap();
     let mut job = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut job);
+    assert_admitted_source(&mut runtime, &mut job);
     // An unfinished Run never releases its snapshot.
     assert!(!runtime.shadow_reclaimable(&source).unwrap());
     // A Graph Run that completed without publishing keeps its only copy.
@@ -727,7 +728,6 @@ fn clear_history_rejects_active_merger_and_launching_result_runs() {
         code_ref: "code".into(),
         environment_ref: "env".into(),
         launch_ref: "launch".into(),
-        resource_refs: vec![],
         layout: None,
         generation: "generation".into(),
         selected_from: vec![],

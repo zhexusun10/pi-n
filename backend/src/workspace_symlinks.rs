@@ -21,17 +21,7 @@ pub(crate) struct Link {
     pub kind: Kind,
 }
 
-pub(crate) fn is_link(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
-    }
-}
+pub(crate) use pi_n_host::paths::is_link;
 fn text(path: &Path) -> Result<String, String> {
     let path = path.to_str().ok_or("Project link target is not UTF-8")?;
     Ok(if cfg!(windows) {
@@ -422,8 +412,9 @@ mod windows {
         if !target.is_absolute() {
             return Err("Directory junction target must be absolute".into());
         }
-        let target = crate::native::host_path(target)
-            .to_string_lossy()
+        let target = target.to_str()
+            .and_then(pi_n_host::paths::ordinary_windows_path)
+            .ok_or("Unsupported Windows directory junction target")?
             .replace('/', "\\");
         let substitute = if let Some(unc) = target.strip_prefix("\\\\") {
             format!("\\??\\UNC\\{unc}")

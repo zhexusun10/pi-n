@@ -1,6 +1,26 @@
 //! Hook resource paths shared by the manifest writer and engine launch.
 use std::path::{Path, PathBuf};
 
+pub(crate) const DATABASE_FORMAT: i64 = 1;
+pub(crate) const APPLICATION_ID: i32 = i32::from_be_bytes(*b"PINH");
+
+pub(crate) fn require_database_format(db: &rusqlite::Connection) -> Result<(), String> {
+    let (application, version, dated): (i32, i64, bool) = db.query_row(
+        "SELECT application_id, user_version, EXISTS(
+            SELECT 1 FROM pragma_table_info('deliveries')
+            WHERE name='received_at' AND type='INTEGER' AND [notnull]=1
+        ) FROM pragma_application_id, pragma_user_version",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).map_err(|e| e.to_string())?;
+    if (application, version) != (APPLICATION_ID, DATABASE_FORMAT) {
+        return Err(format!("Unsupported Ambient Hooks database format (application_id={application}, user_version={version})"));
+    }
+    if !dated {
+        return Err("Unsupported Ambient Hooks receipt format: required received_at missing or nullable".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn hook_directory(root: &Path, project: &str, id: &str) -> Result<PathBuf, String> {
     let id = uuid::Uuid::parse_str(id).map_err(|e| e.to_string())?;
     let key = git2::Oid::hash_object(git2::ObjectType::Blob, project.as_bytes())
@@ -27,6 +47,7 @@ pub(crate) fn run_script_directories(
     };
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| e.to_string())?;
+    require_database_format(&db)?;
     let project = crate::path_identity::path_key(Path::new(repository));
     let mut query = db
         .prepare(

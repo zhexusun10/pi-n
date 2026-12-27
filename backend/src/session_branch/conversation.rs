@@ -9,11 +9,15 @@ use std::borrow::Cow;
 mod background;
 mod call_ids;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(rename = "ReplyCheckpoint")]
 pub(crate) struct Checkpoint {
+    #[ts(optional)]
     pub execution_id: Option<String>,
+    #[ts(optional)]
     pub entry_id: Option<String>,
+    #[ts(optional, type = "number")]
     pub timestamp: Option<u64>,
 }
 
@@ -257,9 +261,9 @@ impl Prefix<'_> {
             }
             writeln!(file, "{line}").map_err(|e| e.to_string())?;
             // Like live output, the display log must not expose Pi's delivery envelopes.
-            if !is_opening && user.is_some() && line.contains("<pi-n-feedback-id>") {
+            if !is_opening && user.is_some() && line.contains(crate::session_metadata::FEEDBACK_ID) {
                 let mut display: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-                crate::engine::feedback_input::project_event(&mut display);
+                crate::session_metadata::project_display(&mut display);
                 line = std::borrow::Cow::Owned(display.to_string());
             }
             let mut background_end = None;

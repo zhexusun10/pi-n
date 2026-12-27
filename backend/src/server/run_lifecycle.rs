@@ -37,10 +37,17 @@ impl Service {
 pub(super) enum RunLifecycle {
     Schedule,
     Settle,
-    PlannerStopped,
 }
 
 impl RunLifecycle {
+    /// Seal under the Run lock, before a background Planner can replace the
+    /// delivery or append to the file used for the Hook's log boundary.
+    pub(super) fn seal_turn(runtime: &Runtime) {
+        if let Err(e) = ambient_hooks::internal::seal_turn(runtime) {
+            eprintln!("Cannot record settled Hook event for {}: {e}", runtime.state.run_id);
+        }
+    }
+
     pub(super) fn finalize(
         self,
         service: &Arc<Service>,
@@ -58,11 +65,7 @@ impl RunLifecycle {
         {
             // A notification failure must not turn a committed operation into
             // a failed request. The watcher retries the frozen seal in order.
-            if let Err(e) =
-                ambient_hooks::internal::seal_turn(&runtime, matches!(self, Self::PlannerStopped))
-            {
-                eprintln!("Cannot record settled Hook event for {owner}: {e}");
-            }
+            Self::seal_turn(&runtime);
         }
     }
 

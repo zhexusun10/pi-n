@@ -1,13 +1,12 @@
 import type { ChatMessage } from "../../../types";
 import type { ConversationExecution, ConversationTurnShape } from "../../../services/conversationBranch";
 import type { ExecutionEventIndex } from "../../../services/executionIndex";
-import { inlineSteerKey, isExecutionSteer, nodeInstructionText, requestKey } from "../../../lib/steerDelivery";
+import { inlineSteerKey, isExecutionSteer, requestKey } from "../../../lib/steerDelivery";
 import { steerFallbackPosition,
   type InlineSteerAttachment, type InlineUserTurnWindow, type LiveSteerMarker } from "../../../lib/pendingSteers";
 import { retainedExecutionSteers } from "./conversationProjection";
 
 interface TranscriptSteers {
-  inlineUserTurnTexts: string[];
   inlineUserTurnRequestIds: string[];
   inlineSteerAttachments: InlineSteerAttachment[];
   liveSteers: LiveSteerMarker[];
@@ -21,7 +20,7 @@ export type SteersForExecution = (execution: ConversationExecution, expanded: bo
 /** Direct and graph views use the same transcript identities. Index the stable
  * part separately: a window loading or expanding only changes fallback rows. */
 export function indexTranscriptSteers(index: ExecutionEventIndex, turns: ConversationTurnShape[], live: LiveSteerMarker[]) {
-  const markers = new Map(live.map(marker => [marker.requestId ? requestKey(marker.executionId, marker.requestId) : marker.key, marker]));
+  const markers = new Map(live.map(marker => [requestKey(marker.executionId, marker.requestId), marker]));
   const byExecution = new Map<string, ChatMessage[]>();
   for (const turn of turns) {
     for (const message of turn.steerMessages ?? []) {
@@ -35,17 +34,15 @@ export function indexTranscriptSteers(index: ExecutionEventIndex, turns: Convers
     }
   }
   const transcripts = new Map<string, TranscriptSteers>();
-  const empty: TranscriptSteers = { inlineUserTurnTexts: [], inlineUserTurnRequestIds: [], inlineSteerAttachments: [], liveSteers: [] };
+  const empty: TranscriptSteers = { inlineUserTurnRequestIds: [], inlineSteerAttachments: [], liveSteers: [] };
   for (const [id, messages] of byExecution) {
-    const data: TranscriptSteers = { inlineUserTurnTexts: [], inlineUserTurnRequestIds: [], inlineSteerAttachments: [], liveSteers: [] };
+    const data: TranscriptSteers = { inlineUserTurnRequestIds: [], inlineSteerAttachments: [], liveSteers: [] };
     for (const message of messages) {
-      const { steerRequestId: requestId, images, files, inlineSteerOrdinal } = message;
-      const text = message.steerRequestId ? message.text.trim() : nodeInstructionText(message.text);
-      if (requestId) data.inlineUserTurnRequestIds.push(requestId);
-      else if (text || images?.length) data.inlineUserTurnTexts.push(text);
-      if (requestId || images?.length || (text && files?.length)) {
-        data.inlineSteerAttachments.push({ requestId, text, images, files, inlineSteerOrdinal });
-      }
+      const { steerRequestId: requestId, images, files } = message;
+      const text = message.text.trim();
+      if (!requestId) continue;
+      data.inlineUserTurnRequestIds.push(requestId);
+      data.inlineSteerAttachments.push({ requestId, text, images, files });
       const key = inlineSteerKey(message);
       const marker = key && markers.get(key);
       if (marker) data.liveSteers.push(marker);

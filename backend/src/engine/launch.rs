@@ -89,6 +89,19 @@ pub(super) fn run_pi_inner(
     operation: Option<&process_control::OperationControl>,
     planning_id: Option<&str>,
 ) -> Result<String, ExecutionFailure> {
+    crate::execution_contract::verify_binding()?;
+    match request.task {
+        ExecutionInput::Feedback { delivery_id, .. } if request.role != PiRole::NodeAgent
+            || request.binding("PI_N_NODE_EXECUTION_ID") != Some(delivery_id)
+            || uuid::Uuid::parse_str(delivery_id).is_err() => {
+            return Err("Feedback identity does not match the execution".into());
+        }
+        ExecutionInput::Continue if request.role == PiRole::Merger || request.session_id.is_none()
+            || request.images.is_some_and(|images| !images.is_empty()) => {
+            return Err("Continuation requires a retained session and no new input".into());
+        }
+        _ => {}
+    }
     // Only unscoped protocol probes may run a Planner without admission.
     // Fail before claiming a Home host, launching a process or writing a prompt.
     if request.role == PiRole::Planner
@@ -176,6 +189,10 @@ pub(super) fn run_pi_inner(
         .map(|(path, _)| path)
         .collect();
     let resuming_existing_session = !existing_sessions.is_empty();
+    if matches!(request.task, ExecutionInput::Continue) && !resuming_existing_session {
+        return Err(ExecutionFailure::new(FailureKind::SessionStart,
+            "Cannot continue without the retained session"));
+    }
     fs::create_dir_all(request.session_dir).map_err(|error| error.to_string())?;
     // Source-native conversations stay resident: reuse a parked shell for this
     // session before any cold launch. Graph node agents are never parked, so
@@ -388,7 +405,10 @@ pub(super) fn run_pi_inner(
             // Closing stdin asks RPC Pi to shut down cleanly after agent_end.
         });
     } else {
-        let task = request.task.text.as_bytes().to_vec();
+        let task = match request.task {
+            ExecutionInput::Text { text, .. } => text.as_bytes().to_vec(),
+            input => mailbox::rpc_prompt(input).into_owned().into_bytes(),
+        };
         // Large tasks can fill the pipe before an unresponsive child reads stdin.
         thread::spawn(move || {
             let _ = input_sender.send(stdin.write_all(&task));

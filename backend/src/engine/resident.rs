@@ -28,15 +28,39 @@ use std::{
 /// services) if a newer generation is active when the next turn starts.
 static RUNTIME_RESOURCE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+fn resource_generation(invalidate: bool) -> u64 {
+    // Catch edits outside HTTP without re-entering pool invalidation. Publish
+    // the new generation under the same lock as its startup inputs.
+    #[cfg(not(feature = "fixture"))]
+    static LAST: std::sync::Mutex<Option<crate::pi_extensions::StartupInputs>> =
+        std::sync::Mutex::new(None);
+    #[cfg(not(feature = "fixture"))]
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(not(feature = "fixture"))]
+    let invalidate = match crate::pi_extensions::startup_inputs() {
+        Ok(inputs) => {
+            let changed = last.as_ref().is_some_and(|prior| prior != &inputs);
+            *last = Some(inputs);
+            invalidate || changed
+        }
+        Err(_) => true,
+    };
+    if invalidate {
+        RUNTIME_RESOURCE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
+    } else {
+        RUNTIME_RESOURCE_GENERATION.load(Ordering::Acquire)
+    }
+}
+
 pub fn current_resource_generation() -> u64 {
-    RUNTIME_RESOURCE_GENERATION.load(Ordering::Acquire)
+    resource_generation(false)
 }
 
 /// Unified invalidation entrypoint for runtime resource mutations (extension
 /// enable/disable, provider auth changes). Bumps the resource generation for
 /// resident Serial shells and invalidates prepared & warm-node caches together.
 pub fn invalidate_runtime_resources() -> u64 {
-    let next = RUNTIME_RESOURCE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    let next = resource_generation(true);
     #[cfg(not(feature = "fixture"))]
     {
         super::invalidate_prepared_processes();
@@ -45,35 +69,39 @@ pub fn invalidate_runtime_resources() -> u64 {
     next
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ParkedAgentStatus {
     pub run_id: String,
     pub session_id: String,
     pub repository: String,
+    #[ts(type = "number")]
     pub idle_secs: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BackgroundServiceStatus {
     pub run_id: String,
     pub count: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ResidentProcessStatus {
+    #[ts(type = "number")]
     pub resource_generation: u64,
     /// Target only: protected sessions may exceed this count.
     pub max_parked_agents: usize,
     /// Zero means no automatic expiration by age.
+    #[ts(type = "number")]
     pub idle_ttl_secs: u64,
     pub parked_agents: Vec<ParkedAgentStatus>,
     pub background_services: Vec<BackgroundServiceStatus>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "lowercase")]
 pub enum ResidentReleaseScope {
     /// Reclaim idle parked Pi agents while preserving any running background services.
     Agents,
@@ -83,18 +111,7 @@ pub enum ResidentReleaseScope {
     All,
 }
 
-impl ResidentReleaseScope {
-    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
-        match raw.unwrap_or("all") {
-            "agents" => Ok(Self::Agents),
-            "services" => Ok(Self::Services),
-            "all" => Ok(Self::All),
-            other => Err(format!("Unsupported resident release scope: {other}")),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ResidentReleaseResult {
     pub released_agents: usize,
@@ -381,10 +398,9 @@ pub fn resident_process_status() -> ResidentProcessStatus {
 
 #[cfg(not(feature = "fixture"))]
 pub fn release_resident_processes(
-    run_id: Option<&str>,
+    target_run: Option<&str>,
     scope: ResidentReleaseScope,
 ) -> ResidentReleaseResult {
-    let target_run = run_id.filter(|value| !value.is_empty());
     let mut released_agents = 0;
     let mut released_services = 0;
     match scope {

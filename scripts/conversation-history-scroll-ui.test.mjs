@@ -901,7 +901,7 @@ for (const interrupt of [false, true]) {
       if (!route.request().url().endsWith("/get_execution_output")) return route.fulfill({ json: { result: {} } });
       const body = route.request().postDataJSON();
       const result = fixtureExecutionPage(body, [{ runId: "footer-run", executions: [{ id: "current", status: "completed", output }] }]);
-      return route.fulfill({ json: { result: { ...result, projection: body.summaryOnly ? "summary" : "cards" } } });
+      return route.fulfill({ json: { result: { ...result, projection: body.projection } } });
     });
     try {
       await page.emulateMedia({ reducedMotion: "no-preference" });

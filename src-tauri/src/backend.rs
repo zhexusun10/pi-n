@@ -3,7 +3,6 @@
 use crate::terminal;
 use crate::{
     managed_git::{existing_managed_git, expected_managed_git_path, GitBootstrapManager},
-    migration::{default_legacy_candidates, migrate_legacy_data_if_needed, MigrationOutcome},
     paths::{resolve_desktop_user_path, resolve_runtime_paths_with_path, ResolvedRuntimePaths},
     sidecar::{BackendSidecar, SidecarConfig, DEFAULT_STARTUP_TIMEOUT},
 };
@@ -105,25 +104,6 @@ fn initialize_backend(
         require_bundled_node,
         desktop_user_path.as_deref(),
     )?;
-
-    let (explicit_legacy, implicit_legacy) =
-        default_legacy_candidates(current_exe, &resolved.installation_root);
-    match migrate_legacy_data_if_needed(app_data_dir, explicit_legacy.as_deref(), &implicit_legacy)?
-    {
-        MigrationOutcome::Migrated {
-            source,
-            destination,
-            files_copied,
-            bytes_copied,
-        } => {
-            eprintln!(
-                "[Pi^n-desktop] Migrated legacy store from {} to {} ({files_copied} files, {bytes_copied} bytes; source preserved).",
-                source.display(),
-                destination.display()
-            );
-        }
-        MigrationOutcome::SkippedDestinationExists | MigrationOutcome::SkippedNoLegacySource => {}
-    }
 
     let effective_git = resolved
         .trusted_git

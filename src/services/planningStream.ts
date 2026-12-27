@@ -1,11 +1,11 @@
 import { t } from "../i18n";
-import { admitPlanner, plannerIdentity, type PlannerAdmission } from "../lib/plannerAdmission";
+import { admitPlanner, type PlannerAdmission } from "../lib/plannerAdmission";
 import type { PlannerRequest } from "./apiContract.generated";
-import type { PlanStreamEvent, PlanningSummary, Snapshot } from "../types";
+import type { PlanStreamEvent, PlanningSummary, Snapshot, WireSnapshot } from "../types";
 import type { postPlanningStream } from "./planningTransport";
 import { CompletedWithoutResultError, RunNotFoundError } from "./apiErrors";
 import { PlanningRequestError } from "./planningErrors";
-import { validateSnapshot } from "./snapshotDelta";
+import { checkSnapshotOrder, validateRunSnapshot, wireId } from "./snapshotDelta";
 
 type Failure = { runId?: string; planningId?: string; summary?: PlanningSummary; error?: string; errorInfo?: { message?: string } };
 
@@ -18,16 +18,17 @@ export function createPlanningStream(
 ) {
   return async function planGoalStream(
     request: PlannerRequest, onEvent: (event: PlanStreamEvent) => void, signal?: AbortSignal,
-  ): Promise<Snapshot> {
+  ): Promise<WireSnapshot> {
     const { revisionRunId, mode } = request;
     let owner: PlannerAdmission = { runId: revisionRunId };
     const direct = mode === "serial";
     let following = false;
     const start = (runId?: string, planningId?: string) => {
+      if (!wireId(runId) || (planningId != null && !wireId(planningId))) throw new Error("Invalid planning receipt Run or attempt");
       const previous = owner.started;
       owner = admitPlanner(owner, "run_started", { runId, planningId });
       if (owner.started === previous || (direct && previous)) return;
-      onEvent({ type: "run_started", runId: owner.runId!, ...(!direct && planningId && { planningId }) });
+      onEvent({ type: "run_started", runId, ...(!direct && planningId && { planningId }) });
     };
     const follow = (runId?: string, planningId?: string) => {
       signal?.throwIfAborted();
@@ -78,21 +79,35 @@ export function createPlanningStream(
       // A successful terminal operation is confirmed even if its result is
       // unusable. Validate its evidence before a read can project a later turn.
       let completed: PlannerAdmission | undefined;
-      let snapshot: Snapshot;
+      let snapshot: WireSnapshot;
       try {
-        let liveSnapshot: Snapshot | undefined;
+        let original: WireSnapshot | undefined;
         if ("outcome" in frame) {
-          if (frame.outcome.projection !== "planner") throw new Error("Invalid planning receipt projection");
+          if (frame.outcome.projection !== "planner" || !wireId(frame.outcome.runId) ||
+              (frame.outcome.planningId != null && !wireId(frame.outcome.planningId))) throw new Error("Invalid planning receipt projection");
           completed = admitPlanner(owner, "complete", frame.outcome);
         } else {
           const live = "event" in frame;
-          const result = live ? JSON.parse(frame.data) : frame.body?.result;
-          const original = validateSnapshot(result?.snapshot ?? (live ? result : undefined));
-          completed = admitPlanner(owner, "complete", original, result, live ? undefined : frame.body);
-          if (live) liveSnapshot = original;
+          if (!live && (frame.status !== 200 || !frame.body || typeof frame.body !== "object" ||
+              !Object.hasOwn(frame.body, "result") || Object.keys(frame.body).length !== 1)) {
+            throw new Error("Invalid Planner Run response envelope");
+          }
+          const result: unknown = live ? JSON.parse(frame.data) : frame.body.result;
+          if (!result || typeof result !== "object" || !("snapshot" in result) || Object.keys(result).length !== 1) {
+            throw new Error("Invalid Planner Run result");
+          }
+          original = validateRunSnapshot(result.snapshot);
+          const admission = admitPlanner(owner, "complete", original);
+          if (admission.planningId !== undefined && !wireId(admission.planningId)) throw new Error("Invalid planning receipt attempt");
+          completed = admission;
         }
-        snapshot = liveSnapshot ?? await snapshotForRun(completed.runId!, signal);
-        if (!liveSnapshot) plannerIdentity(snapshot); // A later revision must agree with itself, not the original attempt.
+        if ("event" in frame && original) snapshot = original;
+        else {
+          // A later revision may have a different attempt, never an earlier cursor.
+          if (!completed.runId) throw new Error("Missing Planner receipt Run");
+          snapshot = validateRunSnapshot(await snapshotForRun(completed.runId, signal), completed.runId);
+          if (original) checkSnapshotOrder(original, snapshot);
+        }
       } catch (error) {
         signal?.throwIfAborted();
         if (error instanceof RunNotFoundError) throw error;

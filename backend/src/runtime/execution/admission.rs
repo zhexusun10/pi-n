@@ -13,7 +13,6 @@ pub(super) struct Request<'a> {
     pub parents: Vec<String>,
     pub pipelined: bool,
     pub feedback_undelivered: bool,
-    pub materialize_source: bool,
 }
 
 pub(super) enum Admission {
@@ -34,7 +33,7 @@ pub(super) struct Recovery<'a> {
     pub input_mode: InputPlan,
     pub source: InputSource,
     pub recover_input: bool,
-    pub edit_seal: Option<[u8; 20]>,
+    pub writer_seal: Option<[u8; 20]>,
 }
 
 impl<'a> Recovery<'a> {
@@ -56,7 +55,6 @@ pub(super) struct Location {
 pub(super) enum WorkspaceInput<'a> {
     CurrentSource,
     Previous(&'a Execution),
-    Terminal(&'a Execution),
     Dependencies,
 }
 
@@ -65,7 +63,6 @@ pub(super) struct Workspace<'a> {
     pub feedback: Option<FeedbackWorkspace>,
     pub plan: WorkspacePlan<Execution>,
     pub copy_from: Option<String>,
-    pub materialize: bool,
     pub source_head: String,
 }
 
@@ -154,7 +151,7 @@ impl Runtime {
             // A preflight-only replacement still needs its dependency heads.
             history_edit: state.edit_execution_id.is_some()
                 && !matches!(workspace.input, WorkspaceInput::Dependencies),
-            edit_seal: recovery.edit_seal,
+            writer_seal: recovery.writer_seal,
             feedback_source: state.pending_intent() == TurnIntent::Graph
                 && self
                     .state
@@ -163,7 +160,6 @@ impl Runtime {
                     .iter()
                     .any(|edge| edge.feedback && edge.from == node.id),
             feedback_delivery_id,
-            materialize_source: workspace.materialize,
             source_direct,
             expected_source_head: workspace.source_head,
             environment_input: environment.selected,

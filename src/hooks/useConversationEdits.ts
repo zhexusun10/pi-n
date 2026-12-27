@@ -15,24 +15,24 @@ import {
   sessionEntriesAfterNodeEdit,
 } from "../services/conversationBranch";
 import { directStopTarget } from "../services/runControls";
-import { canDispatchFrom, runPermissions, permissionSource, capabilityReason } from "../lib/runCapabilities";
+import { sameVisit, captureDecision, runPermissions, capabilityReason } from "../lib/runCapabilities";
 import { withoutSteerIdentity } from "../lib/steerDelivery";
 
 import type { PlannerStartOptions, StartPlanner } from "../features/planner/application/launch";
 
 // Only the server knows whether the reserved writer has claimed this cut.
-// Old edits without a reservation must never be replayed after an upgrade.
 function pendingPlannerEdit(state: Snapshot) {
   const pending = state.plannerHistory?.pendingEditSequence;
-  if (pending === undefined) return;
-  return state.events.find(event => event.sequence === pending && event.type === "planner_conversation_edited");
+  if (pending === undefined || !Number.isSafeInteger(pending) || pending <= 0 || !state.eventCursor || pending > state.eventCursor) return;
+  return state.events.find(event => event.sequence === pending && event.type === "planner_conversation_edited" &&
+    !!event.planner_cut?.replacement?.request_id);
 }
 
 interface ConversationEditsOptions extends Pick<RunReceipts, "publishRunReceipt" | "resumeAcceptedConversation"> {
   conversation: Pick<ConversationPort, "editNode" | "editPlanner" | "control" | "snapshotForRun">;
   state: Snapshot;
   routeType: PlanRouteType;
-  ownsEdit: (session: EditSession) => boolean;
+  ownsEdit: (session: EditSession, cursor: ReturnType<typeof conversationCursor>) => boolean;
   setSelectedMergerId: (id: string) => void;
   sessionEntries: ChatMessage[];
   effectiveMessages: ChatMessage[];
@@ -62,16 +62,20 @@ export function useConversationEdits({
   const stillOwns = useStableCallback(ownsEdit);
   // A poll can revoke editing while the repository is being checked.
   const canEditPlanner = useStableCallback(() => {
-    const restriction = capabilityReason(runPermissions(state)?.editPlanner);
+    const action = runPermissions(state).editPlanner;
+    const restriction = capabilityReason(action);
     if (restriction) setError(restriction);
-    return !restriction;
+    return action.allowed;
   });
-  const pending = routeType === "graph" && !plannerRunning && permissionSource(state) !== "revoked" ? pendingPlannerEdit(state) : undefined;
+  const visit = foregroundGeneration.current;
+  const source = captureDecision(state, visit);
+  const pending = routeType === "graph" && !plannerRunning && source ? pendingPlannerEdit(state) : undefined;
   // Retry the saved input by sequence, never by repeating the edit or
   // reconstructing images from an optimistic row in this window.
   const retryPlannerReplacement = pending && typeof pending.instruction === "string" ? () => {
     const text = pending.instruction!;
-    startPlanGoal({ goal: text, options: { displayText: text, literalSlash: pending.literal_slash },
+    if (visit !== foregroundGeneration.current) return;
+    startPlanGoal({ goal: text, source, options: { displayText: text, literalSlash: pending.literal_slash },
       target: { kind: "replacement", runId: state.runId, editSequence: pending.sequence },
       editedMessage: {
         id: pending.first_turn ? "msg-initial-goal" : `planner-edit-${pending.sequence}`,
@@ -85,8 +89,12 @@ export function useConversationEdits({
     edit: MessageEdit,
   ) => {
     const { cursor, session } = edit;
-    if (!cursor || !session || !canDispatchFrom(cursor.source, state) ||
-        !stillOwns(session) || edit.isCurrent?.() === false) return false;
+    if (!cursor || !session || cursor.generation !== foregroundGeneration.current ||
+        session.generation !== cursor.generation || edit.isCurrent?.() === false) return false;
+    const localOpening = session.target.kind === "fresh" && !session.runId && !state.runId;
+    if (!localOpening && (!cursor.recoverySequence || !session.branchSequence ||
+        !sameVisit(cursor.source, state, foregroundGeneration.current))) return false;
+    if (!stillOwns(session, cursor)) return false;
     const { runId, branchSequence, message: targetMsg, target: bound, opening: isInitialGoal } = session;
     if (runId !== state.runId || cursor.runId !== runId || row.id !== targetMsg.id ||
         session.routeType !== routeType || (targetMsg.runId && targetMsg.runId !== runId)) return false;
@@ -102,22 +110,22 @@ export function useConversationEdits({
     const isCurrent = () => generation === foregroundGeneration.current;
     const requireEditRepository = async () => {
       await requireRepository(state.config?.repository || repository);
-      return isCurrent() && stillOwns(session) && edit.isCurrent?.() !== false;
+      return isCurrent() && stillOwns(session, cursor) && edit.isCurrent?.() !== false;
     };
     const acceptReceipt = (snapshot: Snapshot) => publishRunReceipt(snapshot, { runId, generation }).current();
     const finishAcceptedEdit = async (receipt: Snapshot, merger?: { id: string; node: string }) => {
       // The accepted branch is durable even if resuming it later fails.
       closeEditor();
-      const snapshot = await resumeAcceptedConversation(receipt, generation, cursor);
+      const snapshot = await resumeAcceptedConversation(receipt, generation, { runId, recoverySequence: cursor.recoverySequence! }, cursor.resume);
       if (!isCurrent()) return false;
-      if (merger && stillOwns(session)) {
+      if (merger && stillOwns(session, cursor)) {
         const next = snapshot.mergers?.filter(item => item.node === merger.node).at(-1);
         if (next?.id === merger.id) setSelectedMergerId(next.id);
       }
       return true;
     };
     const reportEditError = (error: unknown) => {
-      if (isCurrent() && stillOwns(session) && edit.isCurrent?.() !== false) setError(String(error));
+      if (isCurrent() && stillOwns(session, cursor) && edit.isCurrent?.() !== false) setError(String(error));
       return false;
     };
     const content = editContent(targetMsg, newText, edit);
@@ -189,7 +197,7 @@ export function useConversationEdits({
       }
 
       const node = bound.kind === "node" ? bound.selector.node : undefined;
-      if (isInitialGoal && !selectedVersion) assertOpeningUnchanged(state, branchSequence, node);
+      if (branchSequence && isInitialGoal && !selectedVersion) assertOpeningUnchanged(state, branchSequence, node);
 
       // An unadmitted opening has no durable turn to branch. Only a fresh
       // launch may replace the visible draft, after its own preflight passes.
@@ -199,8 +207,10 @@ export function useConversationEdits({
           throw new Error(t("执行记录与请求不匹配"));
         }
         if (runId && active) {
-          await conversation.control("stop", { runId, ...(routeType === "serial" && directStopTarget(state)) });
-          if (!isCurrent() || !stillOwns(session) || edit.isCurrent?.() === false) return false;
+          const stop = routeType === "serial" ? directStopTarget(state) : {};
+          if (!stop) return false;
+          await conversation.control("stop", { runId, ...stop });
+          if (!isCurrent() || !stillOwns(session, cursor) || edit.isCurrent?.() === false) return false;
         }
         const entry = editedMessage(targetMsg, replacement);
         const launch = startPlanGoal({ goal: instruction, options: { displayText: instruction, files, images,
@@ -214,6 +224,7 @@ export function useConversationEdits({
         return true;
       }
 
+      if (!branchSequence) return false;
       if (bound.kind === "planner") {
         if (routeType !== "graph" || !runId) throw new Error(t("当前没有可回退的 Planner 会话。"));
         if (!await requireEditRepository() || !canEditPlanner()) return false;
@@ -226,7 +237,7 @@ export function useConversationEdits({
         if (!latest) return false;
         const receipt = pendingPlannerEdit(snapshot);
         // A later projection can already refer to another client's same-text edit.
-        if (!receipt || receipt.request_id !== edit.requestId || receipt.sequence <= branchSequence ||
+        if (!receipt || receipt.planner_cut?.replacement.request_id !== edit.requestId || receipt.sequence <= branchSequence ||
             receipt.instruction !== instruction.trim()) {
           throw new Error(t("执行记录与请求不匹配"));
         }
@@ -258,7 +269,7 @@ export function useConversationEdits({
         }
         const options: PlannerStartOptions = { displayText: instruction, files, images };
         if (instruction.trimStart().startsWith("/")) options.literalSlash = receipt.literal_slash !== false;
-        if (isCurrent()) startPlanGoal({ goal: instruction, options, editedMessage: edited,
+        if (isCurrent()) startPlanGoal({ goal: instruction, source: captureDecision(snapshot, generation), options, editedMessage: edited,
           target: { kind: "replacement", runId, editSequence: receipt.sequence } });
         closeEditor();
         return true;
@@ -294,10 +305,10 @@ export function useConversationEdits({
          ?? (state.mergers ?? []).find(item => item.id === version.executionId))
       : undefined;
     const row = { ...message, executionId: execution?.id ?? message.executionId };
-    const session = openEditSession(state, routeType, row, null, effectiveMessages[0]?.id, "version", index);
+    const session = openEditSession(state, routeType, row, null, effectiveMessages[0]?.id, "version", index, visit);
     void handleEditMessageSubmit(row, version.text,
-      { kind: "version", index, session, ...submissionId(conversationCursor(state, null)) });
-  }, [handleEditMessageSubmit, state, routeType, effectiveMessages]);
+      { kind: "version", index, session, ...submissionId(conversationCursor(state, null, visit)) });
+  }, [handleEditMessageSubmit, state, routeType, effectiveMessages, visit]);
 
   return { handleEditMessageSubmit, handleSwitchMessageVersion, retryPlannerReplacement };
 }

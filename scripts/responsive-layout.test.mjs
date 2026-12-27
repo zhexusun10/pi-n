@@ -1,3 +1,5 @@
+import { homeFixture, runFixture } from "./fixtures/run-snapshot.ts";
+import { routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import { fixtureSummaries, fixtureFileChanges, fixtureExecutionPage } from "./fixtures/current-api.mjs";
 import test from "node:test";
@@ -53,12 +55,12 @@ test(`desktop workbench adapts to available width and short windows (${reducedMo
     { id: "second", task: "Inspect the second task", isolatedWorkspace: false },
   ], edges: [{ from: "first", to: "second", feedback: false }] };
   const snapshot = {
-    runId: "responsive-run", config, planType: "graph", phase: "completed", approved: true, paused: false,
+    ...runFixture("responsive-run", 1), config, planType: "graph", phase: "completed", approved: true, paused: false,
     originalGoal: "Responsive layout test", graph, nodes: { first: { status: "completed" }, second: { status: "completed" } },
     plan: null, executions: [], events: [], base: "", feedbackCounts: {},
   };
-  const empty = { ...snapshot, runId: "", config: null, phase: "draft", approved: false,
-    originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {} };
+  const empty = homeFixture();
+
   const repositoryInfo = { path: repository, name: "Project", branch: "main", head: "", clean: true };
   const errors = [];
   const server = await createServer({ cacheDir: "node_modules/.vite-responsive-layout",
@@ -74,12 +76,12 @@ test(`desktop workbench adapts to available width and short windows (${reducedMo
       localStorage.setItem("pi_n_projects", JSON.stringify(projects));
       localStorage.setItem("pi_n_workbench_split_ratio", "0.15");
     }, { projects });
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
       let result;
       switch (command) {
-        case "bootstrap": case "save_config": result = { config, snapshot: empty, runs: [snapshot.runId], conversations: fixtureSummaries([snapshot]), repositoryInfo, dataPath: "/mock/.pi-n" }; break;
+        case "bootstrap": case "save_config": result = { config, snapshot: body.runId ? snapshot : empty, runs: [snapshot.runId], conversations: fixtureSummaries([snapshot]), repositoryInfo, dataPath: "/mock/.pi-n" }; break;
         case "get_file_changes": result = fixtureFileChanges(body); break;
         case "get_execution_output": result = fixtureExecutionPage(body, [snapshot]); break;
         case "load_run": case "history": case "snapshot": result = body.runId === snapshot.runId ? snapshot : empty; break;

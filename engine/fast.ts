@@ -2,7 +2,8 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fastId, readExtensionPreferences } from './extension-preferences.mjs';
+import { bundled } from './extension-manifest.mjs';
+import { enabledFor, fastId, readExtensionPreferences } from './extension-preferences.mjs';
 import type { ExtensionAPI } from './pi-compat.ts';
 import { renameWithRetry } from './atomic-file.mjs';
 
@@ -68,8 +69,8 @@ export default function fastExtension(pi: ExtensionAPI) {
   function selection(manager: { getHeader(): unknown }, onDraftChange?: (mode: Selection) => void):
     { mode: Selection; set(next: Selection): void } | undefined {
     const directory = process.env.PI_CODING_AGENT_DIR;
-    const settings = directory && readExtensionPreferences(directory);
-    if (settings && settings.overrides?.[fastId] !== true) return;
+    const settings = directory ? readExtensionPreferences(directory) : undefined;
+    if (settings && !enabledFor(bundled.fast, settings.overrides)) return;
     const standalone = process.env.PI_N_COMMAND_PROJECT !== undefined;
     const node = !standalone && process.env.PI_N_MODE === 'node' && process.env.PI_N_AGENT_KIND === 'node';
     // A warmed Direct process has the saved session header before Run binding.

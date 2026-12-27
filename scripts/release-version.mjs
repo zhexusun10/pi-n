@@ -31,9 +31,20 @@ export function assertVersionsSynced(installationRoot = root) {
     );
   }
   const generated = readFileSync(join(installationRoot, 'src/services/apiContract.generated.ts'), 'utf8');
-  const apiVersion = generated.match(/^export const BROWSER_API_MEDIA_TYPE = "application\/vnd\.pi-n\.v\d+\.(.+)\+json";$/m)?.[1];
-  if (apiVersion !== versions.packageJson) {
-    throw new Error(`Browser API version mismatch. Run npm run api:generate for ${versions.packageJson} before tagging.`);
+  // The protocol is a wire property, not a release number. The sidecar
+  // checks the desktop release separately before opening any application data.
+  const major = generated.match(/^export const API_MAJOR = ([1-9]\d*);$/m)?.[1];
+  const id = generated.match(/^export const API_CONTRACT_ID = "([a-f0-9]{64})";$/m)?.[1];
+  const media = generated.match(/^export const BROWSER_API_MEDIA_TYPE = "([^"]+)";$/m)?.[1];
+  const reviewed = readFileSync(join(installationRoot, 'api-contract.lock'), 'utf8').trim();
+  if (!major || !id || media !== `application/vnd.pi-n.v${major}.${id}+json` || media !== reviewed) {
+    throw new Error('Browser API contract mismatch. Run npm run api:generate and review api-contract.lock before tagging.');
+  }
+  const host = readFileSync(join(installationRoot, 'engine/contracts/execution.generated.ts'), 'utf8');
+  const binding = host.match(/^export const HOST_BINDING = "([^"]+)";$/m)?.[1];
+  if (!binding || !/^execution\.v1\.[a-f0-9]{64}:transcript\.v1\.[a-f0-9]{64}:session\.v1\.[a-f0-9]{64}$/.test(binding) ||
+      binding !== readFileSync(join(installationRoot, 'execution-contract.lock'), 'utf8').trim()) {
+    throw new Error('Execution contract mismatch. Run npm run api:generate and review execution-contract.lock before tagging.');
   }
   return versions.packageJson;
 }

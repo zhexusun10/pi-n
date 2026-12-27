@@ -131,7 +131,7 @@ impl Runtime {
         // that projection and its version untouched until SQLite commits.
         let reserved = self.state.events.is_empty() && !self.state.run_id.is_empty();
         if let Creation::ManualGraph(Some(receipt)) = &creation {
-            if !reserved || receipt.run != self.state.run_id {
+            if !reserved || receipt.run.as_deref() != Some(self.state.run_id.as_str()) {
                 return Err("Graph creation receipt belongs to a different Run".into());
             }
         }

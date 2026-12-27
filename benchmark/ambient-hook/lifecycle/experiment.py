@@ -114,7 +114,7 @@ def install(run):
 
         def grade(self,arm):
             b=self.b
-            b.api('save_config',config=dict(repository=str(self.repo),**PROFILE))
+            b.save_profile(self.repo, PROFILE)
             if 'continue' in DESTINATIONS[self.case]: b.author=self.start(self.repo)
             if self.case=='handover': self.source=self.start(self.repo)
             with feed() as web:

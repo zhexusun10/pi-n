@@ -5,6 +5,8 @@ import json
 import pathlib
 import sqlite3
 
+RUN_SCHEMA_ID = (pathlib.Path(__file__).resolve().parents[1] / 'store-schema.lock').read_text().strip()
+
 
 def log_digest(db, run, execution):
     digest = hashlib.md5()
@@ -31,8 +33,12 @@ def main():
     path = pathlib.Path(args.path).resolve()
     writable = args.command in ['guards', 'unguard', 'worker-guard']
     with sqlite3.connect(path.as_uri() + ('?mode=rw' if writable else '?mode=ro'), uri=True, timeout=30) as db:
-        assert db.execute('PRAGMA application_id').fetchone()[0] == int.from_bytes(b'PINR', 'big'), 'Unexpected database'
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 1, 'Unsupported acceptance database format'
+        if db.execute('PRAGMA application_id').fetchone()[0] != int.from_bytes(b'PINR', 'big'):
+            raise ValueError('Unexpected database')
+        if db.execute('PRAGMA user_version').fetchone()[0] != 1:
+            raise ValueError('Unsupported acceptance database format')
+        if db.execute('SELECT version,schema_id FROM transcript_format WHERE id=1').fetchone() != (1, RUN_SCHEMA_ID):
+            raise ValueError('Unsupported acceptance database schema or transcript format')
         if args.command == 'events':
             digest = hashlib.sha256()
             count = 0

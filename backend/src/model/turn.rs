@@ -207,8 +207,6 @@ impl Snapshot {
         if !self.only_standalone_work() {
             return false;
         }
-        // Historical batch Runs may predate Settled. Keep their explicit
-        // follow-up phase, but use the same event fence after pause/resume.
         if !self.planner_workspaces()
             && matches!(self.phase, RunPhase::Followup | RunPhase::NeedsAttention)
         {

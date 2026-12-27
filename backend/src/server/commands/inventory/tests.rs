@@ -138,9 +138,9 @@ fn inherited_operations_share_the_policy_but_the_default_is_not_callable() {
     // Include actual dispatch branches even if none override the policy.
     for (name, count, inherited) in [
         ("composer_command", 8, "respond"),
-        ("extension_command", 6, "poll"),
+        ("extension_command", 7, "poll"),
         ("pi_extensions", 6, "configure_web_search"),
-        ("provider_auth", 16, "extension_command"),
+        ("provider_auth", 15, "configure_acp"),
         ("sync_workspace_branch", 2, "pull"),
     ] {
         let cmd = lookup(name).unwrap();
@@ -157,6 +157,32 @@ fn inherited_operations_share_the_policy_but_the_default_is_not_callable() {
     assert_eq!(row(&inventory, "composer_command", "poll")["retry"], "Read");
     assert_eq!(row(&inventory, "provider_auth", "poll")["retry"], "Read");
     assert_eq!(row(&inventory, "extension_command", "poll")["retry"], "StatusOnly");
+    assert_eq!(row(&inventory, "extension_command", "pending_opening")["retry"], "Read");
+}
+
+#[test]
+fn provider_transport_cannot_bypass_extension_admission() {
+    let wrapped = json!({"version":1, "operation":"extension_command",
+        "command":{"operation":"catalog", "repository":"relative"}});
+    assert!(lookup("provider_auth").unwrap().contract(&wrapped).is_err());
+    assert!(contracts()["provider_auth"].get("extension_command").is_none());
+}
+
+#[test]
+fn settings_replacements_require_explicit_choices_before_admission() {
+    let cmd = lookup("save_config").unwrap();
+    let complete = json!({"config": Config::default()});
+    cmd.validate_request(&complete, |_| Ok(())).unwrap();
+    for name in ["repository", "model", "thinkingLevel", "maxParallel", "maxFeedback", "autoApprove"] {
+        let mut incomplete = complete.clone();
+        incomplete["config"].as_object_mut().unwrap().remove(name);
+        assert!(cmd.validate_request(&incomplete, |_| Ok(())).is_err(), "{name}");
+    }
+    for invalid in [Value::Null, json!("false"), json!(1)] {
+        let mut body = complete.clone();
+        body["config"]["autoApprove"] = invalid;
+        assert!(cmd.validate_request(&body, |_| Ok(())).is_err());
+    }
 }
 
 #[test]

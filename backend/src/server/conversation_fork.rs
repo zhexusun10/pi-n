@@ -54,13 +54,13 @@ fn import_admitted(
     // Keep the source project and model choices, but honor current Compile
     // permissions and isolation settings, not a possibly stale Direct snapshot.
     if planner {
-        if let Some(saved) = runtime.app.settings.load()? {
+        if let Some(saved) = runtime.store.settings()? {
             config = Config {
                 repository: config.repository,
                 model: config.model,
                 thinking_level: config.thinking_level,
                 role_models: config.role_models,
-                ..saved
+                ..saved.config
             };
         }
     }

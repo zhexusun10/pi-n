@@ -8,6 +8,7 @@ import { RequestTimeoutError, withRequestTimeout } from "./requestTimeout";
 import { createRunControl } from "./runControls";
 import type { ApiRequest, ApiSend } from "./apiTypes";
 import type { Results } from "./apiPayloads";
+import type { CommandInvocation } from "./composerCommands";
 import type { RunQueries } from "./runQueries";
 
 type Command = "control" | "edit_planner" | "edit_node" | "branch_conversation" |
@@ -22,6 +23,10 @@ export type ConversationPort = Pick<ReturnType<typeof createConversationCommands
 // polling state. Only the backend adapter binds these operations to HTTP.
 export function createConversationCommands(request: Send) {
   const metadataTimeoutMs = 15_000;
+  const composerCommand = <const B extends ApiRequest<"composer_command", { view: "None" }>>(fields: B) =>
+    withRequestTimeout(signal => request("composer_command", fields, signal, null),
+      fields.operation === "execute" ? 310_000 : metadataTimeoutMs,
+      t("Pi 指令请求超时，请确认执行结果后再重试。"));
   return {
     control: createRunControl(body => request("control", body)),
     editPlanner: (input: ApiRequest<"edit_planner">) => request("edit_planner", input),
@@ -97,10 +102,36 @@ export function createConversationCommands(request: Send) {
       request("branch_conversation", { runId, checkpoint, mode }),
     composerRename: (fields: ApiRequest<"composer_rename">) => request("composer_rename", fields),
     extensionCommand: <const B extends ApiRequest<"extension_command">>(fields: B) => withRequestTimeout(
-      signal => request("extension_command", fields, signal, null), fields.operation === 'catalog' ? 35_000 : metadataTimeoutMs,
+      signal => request("extension_command", fields, signal, null),
+      fields.operation === "catalog" ? (fields.home || fields.sessionRunId ? 310_000 : 35_000) : metadataTimeoutMs,
       t("Pi 指令请求超时，请确认执行结果后再重试。")),
-    composerCommand: <const B extends ApiRequest<"composer_command", { view: "None" }>>(fields: B) => withRequestTimeout(
-      signal => request("composer_command", fields, signal, null), fields.operation === "execute" ? 310_000 : metadataTimeoutMs,
-      t("Pi 指令请求超时，请确认执行结果后再重试。")),
+    composerCommand,
+    // One consumer owns each invocation. A lost response or rejected delivery
+    // leaves the cursor unchanged, even when interval ticks overlap.
+    composerEvents(address: QueueOwner & CommandInvocation,
+      consume: (events: Results["CommandEvents"]) => void | Promise<void>) {
+      const owner = { ...address };
+      let cursor = 0;
+      let pending: Promise<void> | undefined;
+      const poll = () => pending ??= composerCommand({ ...owner, operation: "poll", cursor })
+        .then(async events => {
+          if (!Array.isArray(events)) throw new Error("Invalid composer events");
+          const count = events.length;
+          await consume(events);
+          cursor += count;
+        }).finally(() => { pending = undefined; });
+      return {
+        poll,
+        async finish() {
+          // The last RPC acknowledgement may race an earlier, empty poll.
+          await pending?.catch(() => {});
+          try { await poll(); }
+          catch (error) {
+            if (!isTransientReadError(error)) throw error;
+            await poll();
+          }
+        },
+      };
+    },
   };
 }

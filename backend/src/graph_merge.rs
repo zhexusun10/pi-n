@@ -697,34 +697,8 @@ pub(crate) fn resolve_with_merger_for_node_revision(
             return Err(error);
         }
     };
-    // A bound project view keeps its composition merge (MERGE_HEAD and the
-    // unmerged index) in graph Git, separate from the project's own index.
-    // Point the Merger's Git at the graph metadata so
-    // its `git` commands see MERGE_HEAD and can resolve the merge.
-    let environment_vars: Vec<(&str, String)> =
-        if let Some(metadata) = workspace::private_git_dir(repository) {
-            vec![
-                (
-                    "GIT_DIR",
-                    crate::native::host_path(&metadata).to_string_lossy().into(),
-                ),
-                (
-                    "GIT_WORK_TREE",
-                    crate::native::host_path(repository)
-                        .to_string_lossy()
-                        .into(),
-                ),
-            ]
-        } else {
-            Vec::new()
-        };
     let merger_model_cfg = PiModelConfig::resolve(PiRole::Merger, config);
     let merger_config = merger_model_cfg.effective_config(config);
-    let mut extra_args = vec!["--no-context-files"];
-    if let Some(thinking) = &merger_model_cfg.thinking {
-        extra_args.push("--thinking");
-        extra_args.push(thinking.as_str());
-    }
     let result = run_validated_merger(
         &operation,
         PiRequest {
@@ -736,8 +710,12 @@ pub(crate) fn resolve_with_merger_for_node_revision(
             extension: None,
             tools: None,
             session_id: Some(&id),
-            extra_args,
-            environment: environment_vars,
+            thinking: merger_model_cfg.thinking.as_deref(),
+            binding: crate::engine::ExecutionBinding {
+                execution_id: Some(id.clone()),
+                git_dir: workspace::private_git_dir(repository),
+                ..Default::default()
+            },
             system_prompt: Some(&prompt),
             images: None,
         },
@@ -928,24 +906,6 @@ pub(crate) fn continue_merger_for_node_scoped(
             repository,
         )?;
     }
-    // A bound project view keeps its composition merge (MERGE_HEAD and the
-    // unmerged index) in the graph Git, exactly like the initial Merger. Point
-    // the continued Merger's own Git at the graph metadata so `git add` stages
-    // the resolution there, leaving the project's own index alone.
-    let mut environment: Vec<(&str, String)> = Vec::new();
-    if let Some(metadata) = workspace::private_git_dir(repository) {
-        environment.push((
-            "GIT_DIR",
-            crate::native::host_path(&metadata).to_string_lossy().into(),
-        ));
-        environment.push((
-            "GIT_WORK_TREE",
-            crate::native::host_path(repository)
-                .to_string_lossy()
-                .into(),
-        ));
-    }
-    environment.push(("PI_N_NODE_EXECUTION_ID", id.clone()));
     // Retain this ancestry requirement across validation turns, even when a
     // model commits/aborts the pending merge during its first turn.
     let incoming = if git_backed {
@@ -965,11 +925,6 @@ pub(crate) fn continue_merger_for_node_scoped(
     };
     let merger_model_cfg = PiModelConfig::resolve(PiRole::Merger, config);
     let merger_config = merger_model_cfg.effective_config(config);
-    let mut extra_args = vec!["--no-context-files"];
-    if let Some(thinking) = &merger_model_cfg.thinking {
-        extra_args.push("--thinking");
-        extra_args.push(thinking.as_str());
-    }
     let result = run_validated_merger(
         operation,
         PiRequest {
@@ -981,8 +936,12 @@ pub(crate) fn continue_merger_for_node_scoped(
             extension: None,
             tools: None,
             session_id: Some(&previous.session_id),
-            extra_args,
-            environment,
+            thinking: merger_model_cfg.thinking.as_deref(),
+            binding: crate::engine::ExecutionBinding {
+                execution_id: Some(id.clone()),
+                git_dir: workspace::private_git_dir(repository),
+                ..Default::default()
+            },
             system_prompt: None,
             images,
         },

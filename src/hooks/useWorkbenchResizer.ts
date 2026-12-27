@@ -4,7 +4,8 @@ import { useStableCallback } from "./useStableCallback";
 export const DEFAULT_SPLIT_RATIO = 0.6;
 export const MIN_SPLIT_RATIO = 0.15;
 export const MAX_SPLIT_RATIO = 0.85;
-export const DEFAULT_CHANGES_SPLIT_RATIO = MAX_SPLIT_RATIO;
+// Let CSS reserve the responsive sidebar width rather than a percentage.
+export const DEFAULT_CHANGES_SPLIT_RATIO = 1;
 export const GRAPH_COLLAPSE_OVERSHOOT_PX = 48;
 const MIN_GRAPH_PANE_WIDTH = 320;
 
@@ -22,8 +23,10 @@ export function getStoredRatio(
     const savedRatio = store.getItem(storageKey);
     if (savedRatio !== null) {
       const parsed = parseFloat(savedRatio);
-      if (Number.isFinite(parsed) && parsed > 0 && parsed < 1) {
-        return Math.max(MIN_SPLIT_RATIO, Math.min(MAX_SPLIT_RATIO, parsed));
+      const standalone = storageKey === CHANGES_SPLIT_RATIO_STORAGE_KEY;
+      if (parsed > 0 && (parsed < 1 || (standalone && parsed === 1))) {
+        const max = standalone ? DEFAULT_CHANGES_SPLIT_RATIO : MAX_SPLIT_RATIO;
+        return Math.max(MIN_SPLIT_RATIO, Math.min(max, parsed));
       }
     }
   } catch {
@@ -46,23 +49,29 @@ export function persistRatio(
   }
 }
 
-export function clampSplitRatio(ratio: number, containerWidth?: number): number {
+function rightMinimum(container: HTMLElement, storageKey: string) {
+  if (storageKey !== CHANGES_SPLIT_RATIO_STORAGE_KEY) return undefined;
+  return parseFloat(getComputedStyle(container).getPropertyValue("--sidebar-default-width"));
+}
+
+function maxLeftWidth(width: number, sidebarWidth?: number) {
+  return width - (sidebarWidth ?? Math.max(width * MIN_SPLIT_RATIO, MIN_GRAPH_PANE_WIDTH));
+}
+
+export function clampSplitRatio(ratio: number, containerWidth?: number, sidebarWidth?: number): number {
   if (containerWidth && containerWidth > 0) {
     const minLeftWidth = 280;
-    const minRightWidth = MIN_GRAPH_PANE_WIDTH;
     const minRatio = Math.min(0.5, Math.max(MIN_SPLIT_RATIO, minLeftWidth / containerWidth));
-    const maxRatio = Math.max(0.5, Math.min(MAX_SPLIT_RATIO, (containerWidth - minRightWidth) / containerWidth));
+    const maxRatio = Math.max(0.5, maxLeftWidth(containerWidth, sidebarWidth) / containerWidth);
     return Math.max(minRatio, Math.min(maxRatio, ratio));
   }
   return Math.max(MIN_SPLIT_RATIO, Math.min(MAX_SPLIT_RATIO, ratio));
 }
 
 /** Require deliberate overshoot past the actual minimum graph width. */
-export function shouldCollapseGraphPane(pointerX: number, containerWidth: number): boolean {
+export function shouldCollapseGraphPane(pointerX: number, containerWidth: number, sidebarWidth?: number): boolean {
   if (!Number.isFinite(pointerX) || !Number.isFinite(containerWidth) || containerWidth <= 0) return false;
-  // Match .conversation-pane.split's CSS max-width even in a narrow window,
-  // where its 320px graph minimum takes precedence over a balanced 50/50 split.
-  const boundary = Math.min(MAX_SPLIT_RATIO * containerWidth, Math.max(0, containerWidth - MIN_GRAPH_PANE_WIDTH));
+  const boundary = Math.max(0, maxLeftWidth(containerWidth, sidebarWidth));
   return pointerX >= boundary + GRAPH_COLLAPSE_OVERSHOOT_PX;
 }
 
@@ -147,12 +156,13 @@ export function useWorkbenchResizer({
       const rect = workbenchRef.current.getBoundingClientRect();
       if (rect.width <= 0) return;
       const pointerX = moveEvent.clientX - rect.left;
-      if (onCollapse && shouldCollapseGraphPane(pointerX, rect.width)) {
+      const minimum = rightMinimum(workbenchRef.current, dragStorageKey);
+      if (onCollapse && shouldCollapseGraphPane(pointerX, rect.width, minimum)) {
         collapse();
         finish(true, true);
         return;
       }
-      applyRatio(clampSplitRatio(pointerX / rect.width, rect.width));
+      applyRatio(clampSplitRatio(pointerX / rect.width, rect.width, minimum));
     };
     const onPointerUp = (event: PointerEvent) => {
       if (event.pointerId === pointerId) finish(false);
@@ -177,7 +187,9 @@ export function useWorkbenchResizer({
   }, [applyRatio, collapse, onCollapse, storageKey, workbenchRef]);
 
   const handleResizeKeyDown = useCallback((event: ReactKeyboardEvent) => {
-    const width = workbenchRef.current?.getBoundingClientRect().width;
+    const container = workbenchRef.current;
+    if (!container) return;
+    const width = container.getBoundingClientRect().width;
     if (!width) return;
     if (event.key === "Enter" && onCollapse) {
       event.preventDefault();
@@ -186,10 +198,11 @@ export function useWorkbenchResizer({
     }
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
-    const baseRatio = clampSplitRatio(currentRatioRef.current, width);
+    const minimum = rightMinimum(container, storageKey);
+    const baseRatio = clampSplitRatio(currentRatioRef.current, width, minimum);
     const ratio = event.key === "Home" ? 0 : event.key === "End" ? 1
       : baseRatio + (event.key === "ArrowRight" ? 24 : -24) / width;
-    const next = clampSplitRatio(ratio, width);
+    const next = clampSplitRatio(ratio, width, minimum);
     applyRatio(next);
     setRatiosByKey(prev => ({ ...prev, [storageKey]: next }));
     persistRatio(next, undefined, storageKey);

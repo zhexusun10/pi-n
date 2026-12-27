@@ -65,11 +65,11 @@ export function RunSelectionBar({ ids, total, moveAction, onToggleAll, onCancel,
           {allSelected ? t("取消全选") : t("全选")}</button>
         {moveAction}
         <button type="button" className="icon-tiny-btn" disabled={!ids.length} title={t("导出")} aria-label={t("导出")}
-          onClick={() => { setFormat("markdown"); setError(""); setNotice(""); setExportIds(ids); }}><Download size={16} /></button>
+          onClick={() => { setFormat("markdown"); setError(""); setNotice(""); setExportIds(ids); }}><Download size={17} /></button>
         <button type="button" className="icon-tiny-btn selection-delete" disabled={!ids.length} title={t("删除对话")} aria-label={t("删除对话")}
-          onClick={() => onDelete(ids, onCancel)}><Trash2 size={15} /></button>
+          onClick={() => onDelete(ids, onCancel)}><Trash2 size={16} /></button>
         <span className="selection-divider" aria-hidden="true" />
-        <button type="button" className="icon-tiny-btn" title={t("退出多选")} aria-label={t("退出多选")} onClick={onCancel}><X size={16} /></button>
+        <button type="button" className="icon-tiny-btn" title={t("退出多选")} aria-label={t("退出多选")} onClick={onCancel}><X size={17} /></button>
       </div>
     </div>
     {notice && createPortal(<div role="status" className="selection-toast"><Check size={15} />{notice}</div>, document.body)}

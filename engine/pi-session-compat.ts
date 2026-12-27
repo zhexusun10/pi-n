@@ -1,6 +1,7 @@
 // Only the host composition root imports this binding at runtime. Keep all
 // hooks on the admitted session, never on the SDK's shared prototypes.
 import { overrideMethods, restoreSlot } from './contracts/instance-methods.ts';
+import { startPreparedTurn } from './command-opening.ts';
 import { runToolCall, type AgentToolCallOutcome } from '../pi/packages/agent/src/index.ts';
 import type {
   ToolExecutionStartEvent, ToolExecutionUpdateEvent, ToolExecutionEndEvent,
@@ -124,8 +125,10 @@ export function bindPiQueue(session: AgentSession, hooks: {
     throw new Error('Unsupported Pi session input boundary');
   }
   // An attempt may be cancelled while before_agent_start is awaiting.
-  const startRun: typeof start = (trigger, started) => hooks.commit(() =>
-    start.call(session, trigger, started && (() => { if (hooks.allowed()) started(); })));
+  const startRun: typeof start = (trigger, started) => startPreparedTurn(session, trigger, accepted =>
+    hooks.commit(() => start.call(session, trigger, () => {
+      if (hooks.allowed()) { started?.(); accepted?.(); }
+    })));
   const queueSteer: typeof steer = (...args) => hooks.commit(() => hooks.post('steering', () => steer.call(session, ...args)));
   const queueFollowUp: typeof followUp = (...args) => hooks.commit(() => hooks.post('followUp', () => followUp.call(session, ...args)));
 

@@ -1,5 +1,8 @@
 /* ChatGPT Prompt Box 全新独立与缩放组件 */
 .prompt-box-container {
+  --prompt-divider-gap: 8px;
+  --prompt-editor-inset: 4px;
+  --prompt-line-height: var(--conversation-line-height);
   width: 100%;
   background: var(--bg-canvas);
   border: var(--border-width) solid var(--border-default);
@@ -27,6 +30,9 @@
 }
 
 .prompt-box-container.compact {
+  --prompt-divider-gap: 6px;
+  --prompt-editor-inset: 2px;
+  --prompt-line-height: calc(1.45 * var(--conversation-font-size));
   max-width: 100%;
   border-radius: var(--radius-surface);
   padding: 5px 10px;
@@ -127,6 +133,150 @@
   opacity: calc(0.45 * var(--action-presence, 1));
 }
 
+/* Pi session widgets and status lines */
+.prompt-session-panel {
+  flex: none;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  /* A fractional track can be shorter than the panel mid-animation.
+     Anchor both the track and its contents to the editor edge. */
+  align-content: end;
+  align-items: end;
+  overflow: clip;
+}
+
+/* Keep the content at its natural height as the panel opens above the editor. */
+.prompt-session-content {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-height: min(420px, 42dvh);
+  gap: 6px;
+  padding: 3px 0 var(--prompt-divider-gap);
+  /* Include the editor's existing inset in the gap below the divider. */
+  margin-bottom: calc(var(--prompt-divider-gap) - var(--prompt-editor-inset));
+  border-bottom: var(--border-width) solid var(--border-subtle);
+}
+
+/* A consumed request may render nothing until the next session snapshot. */
+.prompt-session-panel:has(> .prompt-session-content:empty) { display: none; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .prompt-session-panel {
+    animation: prompt-session-open 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}
+
+@keyframes prompt-session-open {
+  from {
+    grid-template-rows: minmax(0, 0fr);
+    opacity: 0;
+  }
+}
+
+.prompt-session-widgets {
+  max-height: min(16vh, 130px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  user-select: text;
+  cursor: text;
+}
+
+.prompt-session-item, .prompt-session-stale {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 2px 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.prompt-session-widgets .prompt-session-item:last-child,
+.prompt-session-stale:last-child {
+  padding-bottom: 0;
+}
+
+.prompt-session-role {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: var(--font-weight-medium);
+  line-height: 1.5;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--bg-surface);
+}
+
+.prompt-session-item[data-background] .prompt-session-role, .prompt-session-stale {
+  color: var(--text-primary);
+  background: var(--composer-accent-subtle);
+}
+
+/* Consume only remaining flex space. Cancel the extra gap so a zero-width
+   slot cannot shrink the model picker or change the wrap threshold. */
+.prompt-session-status-slot {
+  display: flex;
+  align-items: center;
+  flex: 1 1 0;
+  height: 0;
+  min-width: 0;
+  margin-right: calc(-1 * var(--action-gap));
+}
+
+.prompt-session-status {
+  --edge-scrollbar-color: transparent;
+  width: max-content;
+  max-width: max(0px, calc(100% - var(--action-gap)));
+  overflow: auto hidden;
+  overscroll-behavior-x: contain;
+  user-select: text;
+  scrollbar-color: var(--edge-scrollbar-color) transparent;
+  scrollbar-width: thin;
+  transition: --edge-scrollbar-color 260ms ease;
+}
+
+.prompt-session-status-content {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: max-content;
+}
+
+.prompt-session-status:focus-visible {
+  outline: 1px solid var(--composer-accent);
+  outline-offset: 1px;
+}
+
+.prompt-session-status .prompt-session-item {
+  flex: none;
+  white-space: pre;
+  font: 12px/20px var(--font-sans, system-ui);
+}
+
+.prompt-session-status:is(:hover, :focus-within, [data-scrolling]) {
+  --edge-scrollbar-color: var(--scrollbar-thumb-active);
+  transition-duration: 80ms;
+}
+
+@supports selector(::-webkit-scrollbar) {
+  .prompt-session-status { scrollbar-color: auto; scrollbar-width: auto; }
+  .prompt-session-status::-webkit-scrollbar { height: 4px; }
+  .prompt-session-status::-webkit-scrollbar-thumb {
+    --edge-scrollbar-color: inherit;
+    min-width: 8px;
+    border: none;
+    border-radius: 4px;
+    background-color: var(--edge-scrollbar-color);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .prompt-session-status { transition: none; }
+}
+
 /* 文本域 */
 .prompt-box-textarea-row {
   width: 100%;
@@ -173,7 +323,7 @@
   font-family: inherit;
   font-size: var(--conversation-font-size);
   font-weight: var(--font-weight-medium);
-  line-height: var(--conversation-line-height);
+  line-height: var(--prompt-line-height);
   resize: none;
   min-width: 0;
   word-break: normal;
@@ -183,7 +333,7 @@
      height cannot narrow the text and visibly rewrap it. */
   scrollbar-gutter: stable;
   /* Reserve the top-right toggle's space even while hidden so its arrival cannot rewrap text. */
-  padding: 4px 36px 2px 2px;
+  padding: var(--prompt-editor-inset) 36px 2px 2px;
   box-sizing: border-box;
 }
 
@@ -204,8 +354,7 @@
 }
 
 .prompt-box-container.compact .prompt-box-textarea {
-  line-height: 1.45;
-  padding: 2px 30px 0 2px;
+  padding: var(--prompt-editor-inset) 30px 0 2px;
 }
 
 .prompt-box-textarea::placeholder {
@@ -872,6 +1021,7 @@
 
 .composer-tools-pill {
   --tool-size: 32px;
+  --expanded-width: calc(var(--tool-count) * var(--tool-size) + 4px);
   position: relative;
   width: var(--tool-size);
   height: var(--tool-size);
@@ -879,11 +1029,22 @@
   flex: none;
 }
 .compact .composer-tools-pill { --tool-size: 26px; }
-.composer-tools-pill[data-expanded] {
-  width: calc(var(--tool-count) * var(--tool-size) + 4px);
+.composer-tools-pill[data-expanded] { width: var(--expanded-width); }
+/* Lay out the toolbar once. Only the backdrop stretches, never the glyphs. */
+.composer-tools-pill::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--expanded-width);
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  transform-origin: left center;
+  transform: scaleX(calc(var(--closed-tools, 1) / var(--tool-count)));
   background: var(--bg-surface);
   box-shadow: 0 1px 2px rgb(0 0 0 / 5%), 0 2px 8px rgb(0 0 0 / 6%);
 }
+.composer-tools-pill[data-expanded]::before { opacity: 1; transform: none; }
 .composer-tools-pill .composer-tools-trigger {
   position: absolute;
   inset: 0;
@@ -895,7 +1056,10 @@
   background-clip: content-box;
 }
 .composer-tools-pill[data-expanded] .composer-tools-trigger { opacity: 0; pointer-events: none; }
-.prompt-box-left-actions[data-terminal-pinned] .composer-tools-pill { width: calc(2 * var(--tool-size) + var(--action-gap)); }
+.prompt-box-left-actions[data-terminal-pinned] .composer-tools-pill {
+  --closed-tools: 2;
+  width: calc(2 * var(--tool-size) + var(--action-gap));
+}
 .composer-tool-items { position: absolute; inset: 0; pointer-events: none; }
 .composer-tool-items button {
   --tool-left: calc(2px + var(--tool-index) * var(--tool-size));
@@ -916,7 +1080,11 @@
   opacity: 0;
   pointer-events: none;
 }
-.composer-tool-items button:is(:hover, :focus-visible):enabled { background: rgb(var(--neutral-ink-rgb) / 6%); color: var(--text-primary); }
+.composer-tool-items button:is(:hover, :focus-visible):enabled {
+  background: rgb(var(--neutral-ink-rgb) / 6%);
+  color: var(--text-primary);
+  filter: none;
+}
 .composer-tool-items button:disabled:not([inert]) { opacity: 0.4; cursor: default; }
 .composer-tool-tip {
   position: absolute; z-index: 3; left: 50%; bottom: calc(100% + 5px);
@@ -932,22 +1100,24 @@
 @media (prefers-reduced-motion: no-preference) {
   .composer-tools-pill {
     --collapse-ease: cubic-bezier(.4, 0, .2, 1);
-    --tool-duration: 350ms;
-    --tool-travel: var(--tool-duration) cubic-bezier(.22,1,.36,1);
+    --tool-travel: var(--tool-duration, 240ms) cubic-bezier(.2, .75, .3, 1);
     --tool-fade-out: 250ms;
-    transition: width var(--tool-duration) var(--collapse-ease), background-color 300ms var(--collapse-ease), box-shadow 300ms var(--collapse-ease);
   }
-  .composer-tools-pill[data-expanded] {
-    transition: width var(--tool-travel), background-color 200ms, box-shadow 200ms;
+  .composer-tools-pill[data-expanded] { --tool-duration: 300ms; }
+  .composer-tools-pill::before {
+    transition: transform 300ms var(--collapse-ease), opacity var(--tool-fade-out) var(--collapse-ease);
+  }
+  .composer-tools-pill[data-expanded]::before {
+    transition: transform var(--tool-travel), opacity 140ms ease-out;
   }
   .composer-tools-pill .composer-tools-trigger {
     transition: opacity 185ms ease-out 140ms;
   }
-  .composer-tools-pill[data-expanded] .composer-tools-trigger { transition: opacity 140ms; }
+  .composer-tools-pill[data-expanded] .composer-tools-trigger { transition: opacity 100ms ease-out; }
   .composer-tool-items button {
-    --reveal-delay: calc(var(--tool-index) * 30ms);
+    --reveal-delay: calc(40ms + var(--tool-index) * 24ms);
     transition: background-color 160ms,
-      opacity 175ms ease-out var(--reveal-delay),
+      opacity 150ms ease-out var(--reveal-delay),
       transform var(--tool-travel);
   }
   /* Show items immediately for keyboard focus. Only delay hiding on exit.

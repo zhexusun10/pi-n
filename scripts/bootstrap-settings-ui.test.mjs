@@ -139,6 +139,60 @@ function planningPage(body, planningId) {
 const recoveryBootstrap = snapshot => ({ ...bootstrap, snapshot: empty, runs: [snapshot.runId],
   conversations: [{ runId: snapshot.runId, repository, title: snapshot.originalGoal, phase: snapshot.phase, hasActiveExecutions: false }] });
 
+test("only 3.0.0 shows the previous data folder once after a store switch", async () => {
+  let version = "3.0.0";
+  let previousDataPath;
+  const { context, page, errors } = await app(async (route, command) => {
+    if (command !== "bootstrap") return false;
+    await route.fulfill({ json: { result: { ...bootstrap, previousDataPath } } });
+    return true;
+  });
+  try {
+    // Substitute the build's package version, never a runtime preference.
+    await page.route(/\/package\.json(?:\?|$)/, route => route.fulfill({
+      contentType: "text/javascript", body: `export const version = ${JSON.stringify(version)};`,
+    }));
+    const dialog = page.getByRole("alertdialog", { name: "Welcome to Piⁿ 3.0" });
+    const reload = async () => {
+      await page.reload({ waitUntil: "domcontentloaded" });
+      // The sidebar is collapsed at the narrow viewport used below.
+      await page.getByText("Available conversation", { exact: true }).first().waitFor({ state: "attached" });
+    };
+    await reload();
+    assert.equal(await dialog.count(), 0, "no switch on a clean install");
+    previousDataPath = "C:\\Users\\测试\\Pi data\\" + "long-folder-".repeat(12);
+    for (version of ["2.9.1", "3.0.0-rc.1", "3.0.1", "3.1.0", "4.0.0"]) {
+      await reload();
+      assert.equal(await dialog.count(), 0, version);
+    }
+    version = "3.0.0";
+    await reload();
+    await dialog.waitFor();
+    const done = dialog.getByRole("button", { name: "Got it" });
+    assert.equal(await dialog.locator("code").textContent(), previousDataPath);
+    assert.equal(await dialog.getByRole("button").count(), 2);
+    assert.ok(await dialog.locator("h2 svg path").evaluateAll(paths =>
+      paths.length > 0 && paths.every(p => p.getAttribute("fill") === "currentColor")));
+    assert.ok((await dialog.boundingBox()).width > 480);
+    assert.equal(await done.evaluate(el => getComputedStyle(el).outlineStyle), "none");
+    await page.setViewportSize({ width: 390, height: 650 });
+    assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth));
+    await page.evaluate(() => Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: async text => { window.copied = text; } },
+    }));
+    await dialog.getByRole("button", { name: "Copy path" }).click();
+    await dialog.getByRole("button", { name: "Copied" }).waitFor();
+    assert.equal(await page.evaluate(() => window.copied), previousDataPath);
+    await page.keyboard.press("Tab");
+    assert.ok(await done.evaluate(el => document.activeElement === el && getComputedStyle(el).outlineStyle === "none"));
+    await done.press("Enter");
+    await dialog.waitFor({ state: "hidden" });
+    await reload();
+    assert.equal(await dialog.count(), 0, "acknowledgement survives a reload");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("Desktop appearance follows system changes until a saved or sidebar override", async () => {
   const { context, page, errors } = await app(async (route, command, body) => {
     if (command !== "save_config") return false;
@@ -3533,14 +3587,15 @@ test("scoped models persist globally, hide Settings choices and reject manual hi
     await scope.getByRole("button", { name: "Save", exact: true }).click();
     await scope.waitFor({ state: "detached" });
     await submit("/model test/new");
-    const notice = page.locator('.prompt-command-popover[role="alert"]');
+    const notice = page.locator('.prompt-command-notice[role="alert"]');
     await notice.waitFor();
     assert.match(await notice.innerText(), /unique, available provider\/model/);
     assert.equal(await input.inputValue(), "/model test/new");
     assert.equal(await page.locator(".prompt-box-attachment-error").count(), 0);
     const noticeBox = await notice.boundingBox();
     const inputBox = await page.locator(".prompt-box-container").boundingBox();
-    assert.ok(noticeBox.y + noticeBox.height <= inputBox.y, "command errors float above the composer");
+    assert.ok(noticeBox.y >= inputBox.y && noticeBox.y + noticeBox.height <= (await input.boundingBox()).y,
+      "command errors stay inside the composer above the input");
     await openSettings(page);
     assert.deepEqual(await choices(roleField(page)), ["test/plain"]);
     assert.equal(await modelValue(page), "test/old", "hiding never rewrites existing model configuration");
@@ -3723,12 +3778,54 @@ test("slash model menu matches all Settings choices and tracks catalog refresh w
   } finally { await context.close(); }
 });
 
-test("home extension state accompanies the first Direct or Compile message without changing settings", { timeout: 30_000 }, async () => {
+test("a Home extension opening keeps its role and ticket across the application boundary", { timeout: 30000 }, async () => {
   for (const mode of ["serial", "graph"]) {
     const { context, page, calls } = await app(async (route, command, body) => {
       if (command === "extension_command") {
-        const result = body.operation === "catalog" ? { instance: "home:live", draftId: "home:live", commands: [{ name: "codex-fast", source: "extension" }] }
-          : body.operation === "poll" ? { status: "complete", events: [] } : {};
+        const result = body.operation === "catalog"
+          ? { instance: "home:app", draftId: "home:app", commands: [{ name: "sample", source: "extension" }] }
+          : body.operation === "poll"
+            ? { status: "complete", events: [], opening: { instance: "home:app", ticket: "home:app/input", goal: "/literal from Pi" } }
+            : body.operation === "pending_opening" ? null : { status: "pending" };
+        await route.fulfill({ json: { result } });
+        return true;
+      }
+      if (command !== "plan_goal_stream") return false;
+      await route.fulfill({ contentType: "text/event-stream", body:
+        `event: run_started\ndata: ${JSON.stringify({ runId: fast.runId })}\n\nevent: complete\ndata: ${completeFrame(fast)}\n\n` });
+      return true;
+    });
+    try {
+      const input = page.locator(".landing-composer textarea").first();
+      await input.waitFor();
+      if (mode === "graph") await page.getByRole("button", { name: "Compile", exact: true }).click();
+      await until(() => calls.some(call => call.command === "extension_command" &&
+        call.body.mode === mode && call.body.operation === "catalog"));
+      assert.ok(!calls.some(c => c.command === "plan_goal_stream"));
+      await input.fill("/sample private-arguments");
+      await input.press("Enter");
+      await until(() => calls.some(call => call.command === "plan_goal_stream"));
+      const requests = calls.filter(call => call.command === "plan_goal_stream");
+      assert.equal(requests.length, 1);
+      const { body } = requests[0];
+      assert.equal(body.mode, mode);
+      assert.equal(body.extensionDraftId, "home:app/input");
+      assert.equal(body.literalSlash, true);
+      assert.equal(body.goal, "/literal from Pi");
+      assert.ok(!JSON.stringify(body).includes("private-arguments"));
+      assert.equal(calls.filter(c => c.command === "extension_command" && c.body.operation === "execute").length, 1);
+    } finally { await context.close(); }
+  }
+});
+
+test("home extension state accompanies the first Direct or Compile message without changing settings", { timeout: 30_000 }, async () => {
+  for (const mode of ["serial", "graph"]) {
+    let next = 0;
+    const { context, page, calls } = await app(async (route, command, body) => {
+      if (command === "extension_command") {
+        const id = body.draftId ?? (body.operation === "catalog" ? `home:${++next}` : body.instance);
+        const result = body.operation === "catalog" ? { instance: id, draftId: id, commands: [{ name: "codex-fast", source: "extension" }] }
+          : body.operation === "pending_opening" ? null : body.operation === "poll" ? { status: "complete", events: [] } : {};
         await route.fulfill({ json: { result } });
         return true;
       }
@@ -3747,7 +3844,7 @@ test("home extension state accompanies the first Direct or Compile message witho
       await page.locator('[data-run-id="fast"]').waitFor();
       if (mode === "graph") await page.getByRole("button", { name: "Compile", exact: true }).click();
       const input = page.locator(".landing-composer textarea").first();
-      await input.fill("/codex fast"); await input.press("Enter");
+      await input.fill("/codex-fast"); await input.press("Escape"); await input.press("Enter");
       await until(async () => await input.inputValue() === "");
       assert.equal(calls.find(call => call.command === "extension_command" && call.body.operation === "execute")?.body.text, "/codex-fast");
       assert.ok(!calls.some(call => call.command === "save_config" || call.command === "plan_goal_stream"));
@@ -3756,7 +3853,7 @@ test("home extension state accompanies the first Direct or Compile message witho
       const { body } = calls.find(call => call.command === "plan_goal_stream");
       assert.equal(body.mode, mode);
       assert.equal(body.goal, "First message");
-      assert.equal(body.extensionDraftId, "home:live");
+      assert.equal(body.extensionDraftId, "home:1");
       assert.equal(body.config.extensionDraftId, undefined);
       // Admission failures keep the failed attempt mounted until we return home.
       await page.getByText(/fixture rejected before dispatch/).first().waitFor();
@@ -3765,13 +3862,14 @@ test("home extension state accompanies the first Direct or Compile message witho
       await input.fill("Retry first message");
       await input.press("Enter");
       await until(() => calls.filter(call => call.command === "plan_goal_stream").length === 2);
-      assert.equal(calls.filter(call => call.command === "plan_goal_stream")[1].body.extensionDraftId, "home:live",
+      assert.equal(calls.filter(call => call.command === "plan_goal_stream")[1].body.extensionDraftId, "home:1",
         "a pre-dispatch failure restores the draft for retry");
       await page.locator('.pane-bottom-chat textarea').first().waitFor();
       await page.getByRole("button", { name: "New conversation", exact: true }).click();
       await input.fill("Independent conversation"); await input.press("Enter");
       await until(() => calls.filter(call => call.command === "plan_goal_stream").length === 3);
-      assert.equal(calls.filter(call => call.command === "plan_goal_stream")[2].body.extensionDraftId, undefined);
+      const third = calls.filter(call => call.command === "plan_goal_stream")[2].body.extensionDraftId;
+      assert.ok(third && third !== body.extensionDraftId, "a new Home cannot reuse the admitted session");
     } finally { await context.close(); }
   }
 });

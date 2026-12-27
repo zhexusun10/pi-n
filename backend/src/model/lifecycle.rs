@@ -129,8 +129,6 @@ impl Snapshot {
     }
 }
 
-// Checkpoints may come from an older writer. A syntactically valid phase
-// with contradictory authority must be discarded and rebuilt from events.
 impl<'de> Deserialize<'de> for RunState {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use RunPhase::*;

@@ -174,12 +174,15 @@ def retain_trace(data_dir, logs):
     trace = logs / "trace"
     trace.mkdir(exist_ok=True)
     manifest = []
+    def linked(path):
+        return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
     for directory in ("planning", "planner-sessions", "sessions", "mergers"):
         origin = source / directory
-        if not origin.is_dir() or origin.is_symlink():
+        if not origin.is_dir() or linked(origin):
             continue
         for base, dirs, files in os.walk(origin, followlinks=False):
-            dirs[:] = [d for d in dirs if d != "jiti" and not (Path(base) / d).is_symlink()]
+            dirs[:] = [d for d in dirs if d != "jiti" and not linked(Path(base) / d)]
             for filename in files:
                 item = Path(base) / filename
                 if not item.is_file() or item.is_symlink():
@@ -191,11 +194,19 @@ def retain_trace(data_dir, logs):
     database = source / "events.sqlite"
     if database.is_file() and not database.is_symlink():
         dest = trace / "events.sqlite"
+        # Sanitize a private snapshot before exposing any bytes to the trace.
+        # VACUUM INTO also excludes free pages from earlier preference edits.
         with contextlib.closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as original, \
-             contextlib.closing(sqlite3.connect(dest)) as backup:
+             contextlib.closing(sqlite3.connect("")) as backup, \
+             tempfile.TemporaryDirectory(dir=trace) as stage:
             original.backup(backup)
+            backup.execute("DELETE FROM settings")
+            backup.commit()
+            clean = Path(stage) / "events.sqlite"
+            backup.execute("VACUUM INTO ?", (str(clean),))
+            clean.replace(dest)
         manifest.append(dest)
-    # Do not archive config.json, shadow_repos, runtime.lock or the private Pi
+    # Do not archive preferences, shadow_repos, runtime.lock or the private Pi
     # directory. Hashes make it possible to detect incomplete log transfers.
     entries = []
     for item in sorted(manifest):

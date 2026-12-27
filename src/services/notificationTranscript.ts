@@ -1,9 +1,10 @@
 import type { Execution, Snapshot, TranscriptItem } from "../types";
+import { utf8Bytes } from "../lib/BoundedLruCache";
 import { parseTranscriptChunkLines, type ParseTranscriptChunkState } from "./transcriptParser";
 import { runCompletionEvidence } from "./runCompletion";
 
 export type OutputSource =
-  | { kind: "execution"; execution: Execution }
+  | { kind: "execution"; execution: Execution; role: "worker" | "merger" }
   | { kind: "planning"; planningId: string };
 
 /** Only the designated reply can supply text. A missing/unreadable reply
@@ -14,12 +15,14 @@ export function selectFinalOutputSources(snapshot: Snapshot | null): OutputSourc
   if (!source) return [];
   if (source.kind === "planning") return [source];
   const matches = (row: Execution) => row.id === source.executionId;
-  const execution = snapshot.executions.find(matches) ?? snapshot.mergers?.find(matches);
-  return execution ? [{ kind: "execution", execution }] : [];
+  const worker = snapshot.executions.find(matches);
+  if (worker) return [{ kind: "execution", execution: worker, role: "worker" }];
+  const merger = snapshot.mergers?.find(matches);
+  return merger ? [{ kind: "execution", execution: merger, role: "merger" }] : [];
 }
 
 /** Read only the final visible assistant reply from a notification tail. */
-export function extractLastAssistantTextFromTranscript(content: string, leadingFragment = false): string {
+export function extractLastAssistantTextFromTranscript(content: string, leadingFragment = false, source?: OutputSource): string {
   if (!content || !content.trim()) return "";
   const lines = content.split("\n");
   const items: TranscriptItem[] = [];
@@ -38,9 +41,15 @@ export function extractLastAssistantTextFromTranscript(content: string, leadingF
     compacting: false,
   };
   const parsed = parseTranscriptChunkLines(lines, items, pendingTools, state, {
+    singleSource: true,
     showUserTurns: true,
     skipFirstUser: false,
   });
+  // Runtime::finish appends a prose suffix to completed workers. If the
+  // entire window starts inside it, even a valid message_end can be an example.
+  // Planner and Merger logs are JSONL and have no such terminal delimiter.
+  if (source?.kind === "execution" && source.role === "worker" && !state.inFinalResponse &&
+      (leadingFragment || (source.execution.outputBytes ?? 0) > utf8Bytes(content))) return "";
   for (let i = parsed.currentItems.length - 1; i >= 0; i -= 1) {
     const item = parsed.currentItems[i];
     // A tail can span multiple turns. Never headline an earlier answer.

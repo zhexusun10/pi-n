@@ -1,0 +1,56 @@
+.confirm-dialog.upgrade-notice {
+  width: 560px;
+  gap: 16px;
+  color: var(--text-primary);
+  outline: none;
+}
+
+.upgrade-notice h2 {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.2px;
+}
+
+.upgrade-description p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.7;
+}
+
+.upgrade-folder {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 8px 11px 14px;
+  border-radius: var(--radius-compact);
+  background: rgb(var(--neutral-ink-rgb) / 4%);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.upgrade-folder code {
+  display: block;
+  margin-top: 3px;
+  color: var(--text-primary);
+  font: 12px/1.5 var(--font-mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+.upgrade-notice .primary-btn {
+  border: 0;
+  min-width: 76px;
+}
+
+.upgrade-notice .primary-btn:focus-visible {
+  outline: none;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}

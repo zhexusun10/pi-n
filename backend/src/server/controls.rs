@@ -35,6 +35,7 @@ impl ControlAction {
 /// and literal-slash behavior are not a second identity for a retry.
 struct Input {
     action: ControlAction,
+    command_instance: Option<String>,
     run_id: String,
     request_id: String,
     instruction: String,
@@ -66,6 +67,7 @@ impl Input {
             })?;
         Ok(Self {
             action,
+            command_instance: request.command_instance,
             run_id,
             request_id,
             instruction: instruction.into(),
@@ -79,9 +81,9 @@ impl Input {
         matches!(self.action, ControlAction::InterruptSteer | ControlAction::InterruptSteerPlanner)
     }
 
-    fn queued(&self, slot: InputSlot, message: &str) -> Reservation {
+    fn queued(&self, slot: InputSlot, message: &str, rework: Option<&str>) -> Reservation {
         let lane = if self.interrupt() { StreamingBehavior::Steer } else { self.behavior };
-        slot.queued(message, self.literal_slash, self.images.as_deref(), lane)
+        slot.queued_with_context(message, self.literal_slash, self.images.as_deref(), lane, rework)
     }
 
     fn runtime<'a>(&self, service: &'a Service) -> ApiResult<MutexGuard<'a, Runtime>> {
@@ -109,6 +111,7 @@ impl ControlRequest {
     pub(super) fn new(action: ControlAction, run_id: Option<String>) -> Self {
         Self {
             action,
+            command_instance: None,
             run_id,
             node: None,
             instruction: None,

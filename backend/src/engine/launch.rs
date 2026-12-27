@@ -52,7 +52,7 @@ pub(crate) fn run_planner_turn(
 ) -> Result<String, ExecutionFailure> {
     if request.role != PiRole::Planner
         || planning_id.trim().is_empty()
-        || request.binding("PI_N_ACTIVE_RUN_ID").is_none()
+        || request.binding.run_id.is_none()
     {
         return Err("Expected an admitted Planner turn with a Run and planning ID".into());
     }
@@ -60,6 +60,8 @@ pub(crate) fn run_planner_turn(
 }
 
 mod command;
+#[cfg(not(feature = "fixture"))]
+pub(super) use command::restored;
 #[cfg(any(test, not(feature = "fixture")))]
 pub(super) use command::bind_session_environment;
 
@@ -90,9 +92,13 @@ pub(super) fn run_pi_inner(
     planning_id: Option<&str>,
 ) -> Result<String, ExecutionFailure> {
     crate::execution_contract::verify_binding()?;
+    request.binding.validate(request.role)
+        .map_err(|message| ExecutionFailure::new(FailureKind::Protocol, message))?;
     match request.task {
+        ExecutionInput::PlannerRework { .. } | ExecutionInput::PlannerReview { .. }
+            if request.role != PiRole::Planner => return Err("Expected a Planner input".into()),
         ExecutionInput::Feedback { delivery_id, .. } if request.role != PiRole::NodeAgent
-            || request.binding("PI_N_NODE_EXECUTION_ID") != Some(delivery_id)
+            || request.binding.execution_id.as_deref() != Some(delivery_id)
             || uuid::Uuid::parse_str(delivery_id).is_err() => {
             return Err("Feedback identity does not match the execution".into());
         }
@@ -106,17 +112,13 @@ pub(super) fn run_pi_inner(
     // Fail before claiming a Home host, launching a process or writing a prompt.
     if request.role == PiRole::Planner
         && planning_id.is_none_or(|id| id.trim().is_empty())
-        && (request.binding("PI_N_ACTIVE_RUN_ID").is_some()
-            || request.binding("PI_N_PLANNER_RUN_ID").is_some())
+        && (request.binding.run_id.is_some() || request.binding.planner.is_some())
     {
         return Err("Run-scoped Planner requires an admitted planning ID".into());
     }
     let launch_started = Instant::now();
     if matches!(request.role, PiRole::NodeAgent | PiRole::Merger)
-        && !request
-            .environment
-            .iter()
-            .any(|(key, _)| *key == "PI_N_ACTIVE_RUN_ID")
+        && request.binding.run_id.is_none()
     {
         let database = request
             .session_dir
@@ -124,17 +126,13 @@ pub(super) fn run_pi_inner(
             .and_then(Path::parent)
             .map(|root| root.join("events.sqlite"));
         if let Some(database) = database.filter(|path| path.is_file()) {
-            let id = request
-                .environment
-                .iter()
-                .find(|(key, _)| *key == "PI_N_NODE_EXECUTION_ID")
-                .map(|(_, id)| id.as_str())
+            let id = request.binding.execution_id.as_deref()
                 .or(request.session_id)
                 .ok_or("Missing execution identity for Pi session")?;
             let run = crate::store::Store::open_reader(&database)?
                 .run_for_execution(id)?
                 .ok_or("Missing Run ownership for Pi session")?;
-            request.environment.push(("PI_N_ACTIVE_RUN_ID", run));
+            request.binding.run_id = Some(run);
         } else if !cfg!(feature = "fixture") {
             return Err("Missing Run database for Pi session".into());
         }
@@ -148,7 +146,7 @@ pub(super) fn run_pi_inner(
     } else {
         None
     };
-    let access = writer_session
+    let access = request.session_id
         .map(process_control::session_access)
         .transpose()?;
     let gate = access
@@ -156,6 +154,8 @@ pub(super) fn run_pi_inner(
         .map(|gate| gate.lock().map_err(|error| error.to_string()))
         .transpose()?;
     process_control::check_current_owner_stop_typed()?;
+    #[cfg(not(feature = "fixture"))]
+    let pending_attempt = idle::prepare_turn(&request)?;
     if let Some(session) = writer_session {
         process_control::check_session_writer_stop(session)?;
     }
@@ -168,8 +168,7 @@ pub(super) fn run_pi_inner(
             if let Some((path, _, header)) =
                 crate::session_branch::find_session_file(request.session_dir, id)?
             {
-                if request
-                    .binding("PI_N_ACTIVE_RUN_ID")
+                if request.binding.run_id.as_deref()
                     .is_some_and(|run| header["piNRunId"] != run)
                 {
                     return Err("Pi session belongs to another Run".into());
@@ -199,6 +198,11 @@ pub(super) fn run_pi_inner(
     // this is a miss for them.
     #[cfg(not(feature = "fixture"))]
     if let Some(host) = claim_matching_serial(&request) {
+        if let Err(error) = host.commands.check_resume(&request) {
+            let key = serial_linger_key(&request).expect("claimed serial session");
+            lingering_pool().park(key, host.run_id.clone(), host);
+            return Err(error.into());
+        }
         if let Some(session) = writer_session {
             if let Err(error) =
                 process_control::drain_session_prewarm(session, Duration::from_secs(2))
@@ -223,6 +227,13 @@ pub(super) fn run_pi_inner(
         rpc_agent,
         managed,
     } = command::BoundCommand::build(&request)?;
+    #[cfg(not(feature = "fixture"))]
+    if let Some(key) = pending_attempt {
+        if !resuming_existing_session { return Err("Pending Pi session is missing".into()); }
+        let host = idle::claim_attempt(&request, key, &command)?;
+        drop(gate);
+        return run_resumed(host, &request, planning_id, on_output, timeout, launch_started, false);
+    }
     let started = Instant::now();
     let launch_resource_generation = current_resource_generation();
     #[cfg(not(feature = "fixture"))]
@@ -248,12 +259,7 @@ pub(super) fn run_pi_inner(
         && request.tools.is_none()
         && request.system_prompt.is_none()
         && request.session_id.is_some()
-        && request.extra_args.iter().all(|arg| {
-            matches!(
-                *arg,
-                "--thinking" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-            )
-        }))
+        && request.thinking.is_none_or(|level| Config::THINKING_LEVELS.contains(&level)))
     .then(|| {
         claim_warm_node(
             config,
@@ -366,9 +372,11 @@ pub(super) fn run_pi_inner(
         serde_json::json!({"type":"pi_n_process_started", "pid":child.as_mut().id(), "sessionId":request.session_id, "cwd":request.cwd, "prewarmed":prewarmed, "prewarmStage":prewarm_stage, "prewarmReadyMs":prewarm_ready_ms, "taskBindingMs":task_binding_ms, "launchPreparationMs":launch_preparation_ms, "timestamp":crate::model::now()})
     ));
     let usage_owner = cache_usage::Owner::for_request(&request);
+    let display = Arc::new(session_ui::Display::default());
+    let observer = SessionObserver { display: Arc::downgrade(&display), ..Default::default() };
     #[cfg(not(feature = "fixture"))]
     for line in warm_startup_output {
-        if !usage_owner
+        if !display.observe(&line) && !usage_owner
             .as_ref()
             .is_some_and(|owner| owner.observe(&line))
         {
@@ -380,7 +388,7 @@ pub(super) fn run_pi_inner(
     let mut rpc_sender = None;
     let mut rpc_guard = None;
     let mut rpc_pending = None;
-    let rpc_ui = Arc::new(Mutex::new(composer::CommandUi::default()));
+    let rpc_ui = Arc::new(Mutex::new(composer::CommandUi::attached(&display)));
     let initial_rpc_id = uuid::Uuid::new_v4().to_string();
     if rpc_agent {
         let (tx, rx) = mpsc::channel::<String>();
@@ -392,8 +400,10 @@ pub(super) fn run_pi_inner(
             pending.clone(),
             rpc_ui.clone(),
             &initial_rpc_id,
+            false,
         )?);
         rpc_pending = Some(pending);
+        display.attach(tx.clone());
         rpc_sender = Some(tx);
         thread::spawn(move || {
             for command in rx {
@@ -428,6 +438,7 @@ pub(super) fn run_pi_inner(
             Arc::clone(&parked),
             keep_draining,
             usage_owner,
+            observer.clone(),
         )
     } else {
         let stderr = child
@@ -441,6 +452,7 @@ pub(super) fn run_pi_inner(
             Arc::clone(&parked),
             keep_draining,
             usage_owner,
+            observer.clone(),
         )
     };
     #[cfg(feature = "fixture")]
@@ -457,6 +469,7 @@ pub(super) fn run_pi_inner(
             Arc::clone(&parked),
             keep_draining,
             usage_owner,
+            observer.clone(),
         )
     };
     let host = host::AgentHost {
@@ -471,6 +484,9 @@ pub(super) fn run_pi_inner(
             rpc_sender,
             rpc_pending,
             rpc_ui,
+            display,
+            #[cfg(not(feature = "fixture"))]
+            opening: observer.opening,
             parked,
         },
     };
@@ -499,11 +515,11 @@ fn begin_resumed_turn(
     planning_id: Option<&str>,
 ) -> Result<(NodeRpcGuard, String), String> {
     if request.role == PiRole::Planner
-        && request.binding("PI_N_ACTIVE_RUN_ID") != Some(host.run_id.as_str())
+        && request.binding.run_id.as_deref() != Some(host.run_id.as_str())
     {
         return Err("Resumed Planner does not belong to this Run".into());
     }
-    *host.channels.rpc_ui.lock().map_err(|e| e.to_string())? = composer::CommandUi::default();
+    *host.channels.rpc_ui.lock().map_err(|e| e.to_string())? = composer::CommandUi::attached(&host.channels.display);
     let pending = host
         .channels
         .rpc_pending
@@ -522,11 +538,12 @@ fn begin_resumed_turn(
         pending,
         host.channels.rpc_ui.clone(),
         &initial_rpc_id,
+        host.commands.admitted(),
     )?;
     Ok((rpc_guard, initial_rpc_id))
 }
 
-/// Reuse a parked Serial shell or a just-promoted home session.
+/// Resume the selected Pi writer after its current attempt is bound.
 #[cfg(not(feature = "fixture"))]
 fn run_resumed(
     mut host: ParkedSerial,
@@ -590,8 +607,8 @@ fn run_resumed(
         child: ChildReaper::new(host.child, host.tree.clone()),
         tree: host.tree,
         channels: host.channels,
-        managed: false,
-        source_role: true,
+        managed: request.role == PiRole::NodeAgent && request.config.environment.is_some(),
+        source_role: crate::path_identity::same_path(request.cwd, Path::new(&request.config.repository)),
         resource_generation: host.resource_generation,
     }
     .drive(request, binding, &mut on_output, None)

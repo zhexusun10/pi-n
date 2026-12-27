@@ -413,10 +413,11 @@ fn delayed_planner_commands_cannot_cross_attempts_or_replay_on_a_new_owner() {
     );
     assert_eq!(commands[1]["id"], follow["requestId"]);
     assert_eq!(commands[1]["streamingBehavior"], "followUp");
-    assert!(envelope(&commands[1])["text"]
-        .as_str()
-        .unwrap()
-        .starts_with(SHARED_REWORK_NOTE));
+    let rework = envelope(&commands[1]);
+    assert_eq!(rework["kind"], "plannerRework");
+    assert_eq!(rework["text"], follow["instruction"]);
+    assert_eq!(rework["requestId"], follow["requestId"]);
+    assert_eq!(rework["note"], SHARED_REWORK_NOTE);
     assert_eq!(commands[2]["type"], "abort");
     assert_eq!(commands[3]["id"], interrupt["requestId"]);
     assert_eq!(commands[3]["streamingBehavior"], "steer");

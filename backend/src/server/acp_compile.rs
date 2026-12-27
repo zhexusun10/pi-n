@@ -215,8 +215,6 @@ fn bind_turn(
     })
 }
 
-// Pre-admission errors must not borrow an earlier attempt's retry hint.
-// A failed continuation has a new durable identity.
 fn planner_failure(
     service: &Service,
     plan: Option<&PlanningSummary>,
@@ -297,6 +295,8 @@ fn execute() -> Result<(), CompileError> {
         continue_planning_id: None,
         edit_sequence: None,
         extension_draft_id: None,
+        command_instance: None,
+        request_id: None,
         literal_slash: Some(true),
     })?;
     let state = turn

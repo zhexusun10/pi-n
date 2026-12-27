@@ -37,6 +37,8 @@ let boundDocument: Pick<Document, "hidden" | "addEventListener" | "removeEventLi
 
 const planningListeners = new Set<(event: { runId: string; planningId: string }) => void>();
 const hookRunListeners = new Set<(event: void) => void>();
+const sessionUiListeners = new Set<() => void>();
+const openingListeners = new Set<() => void>();
 const hookActivityListeners = new Set<(id: string) => void>();
 const snapshotListeners = new Set<(event: SnapshotChangedEvent) => void>();
 const outputListeners = new Map<string, Set<(event: OutputAvailableEvent) => void>>();
@@ -77,7 +79,9 @@ function detachVisibilityListener(): void {
 }
 
 function hasSubscribers(): boolean {
-  return hookActivityListeners.size > 0 || hookRunListeners.size > 0 || snapshotListeners.size > 0 || outputListeners.size > 0 || planningListeners.size > 0 || settledOutputListeners.size > 0;
+  return openingListeners.size > 0 || sessionUiListeners.size > 0 || hookActivityListeners.size > 0 ||
+    hookRunListeners.size > 0 || snapshotListeners.size > 0 || outputListeners.size > 0 ||
+    planningListeners.size > 0 || settledOutputListeners.size > 0;
 }
 
 function dispatch<T>(
@@ -152,6 +156,8 @@ function openEventSource(url: string, signal: AbortSignal): void {
       else disconnected(); // The browser is already reconnecting this EventSource.
     };
     es.addEventListener("hook_runs_changed", () => dispatch(signal, hookRunListeners, undefined));
+    es.addEventListener("session_ui_changed", () => dispatch(signal, sessionUiListeners, undefined));
+    es.addEventListener("command_opening", () => dispatch(signal, openingListeners, undefined));
     es.addEventListener("hook_activity", (event: MessageEvent) => {
       if (!hookActivityListeners.size) return;
       try {
@@ -260,6 +266,14 @@ export function subscribeHookActivity(listener: (id: string) => void): () => voi
 
 export function subscribeHookRunChanges(listener: () => void): () => void {
   return subscribe(hookRunListeners, listener);
+}
+
+export function subscribeSessionUi(listener: () => void): () => void {
+  return subscribe(sessionUiListeners, listener);
+}
+
+export function subscribeCommandOpenings(listener: () => void): () => void {
+  return subscribe(openingListeners, listener);
 }
 
 export function subscribeSnapshotChanges(listener: (event: SnapshotChangedEvent) => void): () => void {

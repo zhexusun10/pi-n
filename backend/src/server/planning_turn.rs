@@ -100,8 +100,25 @@ fn run_reserved(
     let process_owner = crate::process_control::planning_owner(&lifecycle.owner);
     let result = crate::process_control::with_owner(&process_owner, || {
         // Rejected admission must leave the previous draft eligible for retry.
-        let mut turn = admission::admit(&lifecycle, request)
-            .and_then(|input| preparation::prepare(&lifecycle, input))
+        let input = admission::admit(&lifecycle, request)
+            .map_err(|error| (error.before_planning_admission(), None))?;
+        // Keep the held native call pinned through preparation and execution.
+        // Dropping the reservation on failure allows the same input to retry.
+        let _opening = match &input.request.target {
+            #[cfg(not(feature = "fixture"))]
+            TurnTarget::CommandRevision { run, instance, ticket } => {
+                crate::engine::idle::reserve_session(run, &input.repository, run, Some(instance),
+                    ticket, &input.request.goal, input.request.images.as_deref())
+                    .map_err(|error| (ApiError::conflict(error).before_planning_admission(), None))?
+            }
+            #[cfg(feature = "fixture")]
+            TurnTarget::CommandRevision { .. } => return Err((ApiError::conflict("No resident Pi host"), None)),
+            #[cfg(not(feature = "fixture"))]
+            _ => None,
+            #[cfg(feature = "fixture")]
+            _ => (),
+        };
+        let mut turn = preparation::prepare(&lifecycle, input)
             .map_err(|error| (error.before_planning_admission(), None))?;
         // From publication onward every failure has a durable turn identity.
         let result = execution::execute(&lifecycle, &mut turn, &mut callbacks)

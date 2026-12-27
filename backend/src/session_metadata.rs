@@ -1,18 +1,54 @@
 //! Metadata on the native session, not a second message store. Run association
 //! and inheritance are checked before any writable manager can open a file.
 use serde_json::{json, Value};
+use ts_rs::TS;
 
 pub const VERSION: u16 = 1;
 pub(crate) const MAX_INHERITED: u64 = (1 << 53) - 1;
 pub(crate) const NATIVE_VERSION: u16 = 3;
 pub(crate) const FEEDBACK_ID: &str = "piNFeedbackId";
 pub(crate) const PLANNER_ID: &str = "piNPlannerSteerId";
+pub(crate) const PLANNER_CONTEXT: &str = "piNPlannerContext";
+
+/// Private provenance on one native user entry. The editable content never
+/// includes a Rework note. Review entries have no editable user content.
+#[derive(serde::Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) enum PlannerContext {
+    Rework { note: String },
+    Review {},
+}
+
+impl PlannerContext {
+    pub(crate) fn from_message(message: &Value) -> Result<Option<Self>, &'static str> {
+        message.get(PLANNER_CONTEXT).map(Self::decode).transpose()
+    }
+
+    pub(crate) fn decode(value: &Value) -> Result<Self, &'static str> {
+        use serde::Deserialize;
+        let context = Self::deserialize(value).map_err(|_| "Unsupported Planner message context")?;
+        context.validate()?;
+        Ok(context)
+    }
+
+    pub(crate) fn is_review(&self) -> bool {
+        matches!(self, Self::Review {})
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if matches!(self, Self::Rework { note } if note.trim().is_empty()) {
+            return Err("Empty Planner context");
+        }
+        Ok(())
+    }
+}
 
 pub(crate) fn descriptor() -> Value {
     json!({
         "version": VERSION, "nativeVersion": NATIVE_VERSION,
         "format": "piNFormat", "owner": "piNRunId", "inherited": "piNInheritedEntries",
         "feedbackId": FEEDBACK_ID, "plannerId": PLANNER_ID, "aliases": "piNToolIds",
+        "plannerContext": {"field": PLANNER_CONTEXT, "schema": PlannerContext::decl()},
         "job": "piNJobResult", "acpId": "piNAcpMessageId",
         "terminal": "pi-n:background-result", "stop": "pi-n:background-stop",
     })
@@ -35,24 +71,4 @@ pub(crate) fn validate(header: &Value) -> Result<(), String> {
         return Err("Invalid Pi session inheritance boundary".into());
     }
     Ok(())
-}
-
-// The durable receipt is not provider input, a display key or an RPC receipt.
-pub(crate) fn project_display(event: &mut Value) {
-    fn strip(message: &mut Value) {
-        if let Some(fields) = message.as_object_mut() {
-            fields.remove(FEEDBACK_ID);
-        }
-    }
-    if let Some(message) = event.get_mut("message") {
-        strip(message);
-    }
-    if let Some(message) = event.get_mut("entry").and_then(|e| e.get_mut("message")) {
-        strip(message);
-    }
-    if let Some(messages) = event.get_mut("messages").and_then(Value::as_array_mut) {
-        for msg in messages {
-            strip(msg);
-        }
-    }
 }

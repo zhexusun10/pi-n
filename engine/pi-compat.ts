@@ -21,7 +21,7 @@ export type {
   AgentSession, ExtensionFactory, SessionManager,
   AgentSessionEvent, AgentSessionServices, AgentToolResult, BashToolDetails, BashToolInput, BashToolOptions, CodemodeToolDetails,
   CreateAgentSessionFromServicesOptions, CreateAgentSessionServicesOptions, ExtensionAPI, ExtensionContext,
-  ExtensionToolContext, InlineExtension, LoadedMcpConfig, MainOptions, McpServerEntry, ToolDefinition,
+  ExtensionToolContext, InlineExtension, LoadedMcpConfig, LoadExtensionsResult, MainOptions, McpServerEntry, ToolDefinition,
 } from '../pi/packages/coding-agent/src/index.ts';
 
 export { obj } from '../pi/packages/schema/src/index.ts';
@@ -32,6 +32,9 @@ export {
 export type { AgentToolCall, AgentToolCallOutcome } from '../pi/packages/agent/src/index.ts';
 export { isMcpServerOverride, mcpNamespace } from '../pi/packages/mcp/src/index.ts';
 export { writeRawStdout } from '../pi/packages/coding-agent/src/core/output-guard.ts';
+export { KeybindingsManager as PiKeybindings } from '../pi/packages/coding-agent/src/core/keybindings.ts';
+export { CombinedAutocompleteProvider, matchesKey, setKeybindings,
+  type AutocompleteItem, type AutocompleteProvider, type AutocompleteSuggestions } from '@earendil-works/pi-tui';
 
 // Use Pi's public codemode/source entry, not the root that also loads the sandbox.
 export { CODEMODE_OPTIONS_PREFIX } from '../pi/packages/codemode/src/source.ts';

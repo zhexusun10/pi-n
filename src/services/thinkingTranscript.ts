@@ -1,7 +1,10 @@
+import { TRANSCRIPT } from "../../engine/contracts/execution.generated";
 import type { TranscriptItem } from "../types";
 
+const DeltaType = TRANSCRIPT.delta.types;
+
 export interface ThinkingUpdate {
-  type: "thinking_start" | "thinking_delta" | "thinking_end";
+  type: (typeof DeltaType)["ThinkingStart" | "Thinking" | "ThinkingEnd"];
   contentIndex: number;
   delta?: string;
   // Compact frames can carry the already-generated text on thinking_start.
@@ -75,21 +78,21 @@ function findThinkingInsertIndex(items: TranscriptItem[], contentIndex: number |
 export function updateThinkingItems(items: TranscriptItem[], update: ThinkingUpdate, messageStart = 0, id?: string): TranscriptItem[] {
   if (!Number.isSafeInteger(update.contentIndex) || update.contentIndex < 0) return items;
   let index = blockIndex(items, update.contentIndex, messageStart);
-  const closed = update.type === "thinking_start" && index < 0 ? closeThinkingItems(items, messageStart) : items;
+  const closed = update.type === DeltaType.ThinkingStart && index < 0 ? closeThinkingItems(items, messageStart) : items;
   const next = closed === items ? items.slice() : closed;
   if (index < 0) {
     index = findThinkingInsertIndex(next, update.contentIndex, messageStart);
     next.splice(index, 0, thinkingItem(update.contentIndex, id));
   }
   const item = { ...next[index] };
-  if (update.type === "thinking_delta") {
+  if (update.type === DeltaType.Thinking) {
     item.content = (item.content || "") + (update.delta || "");
   } else {
     const content = typeof update.content === "string" ? update.content
       : update.content?.type === "thinking" ? update.content.thinking : undefined;
     item.content = backfillThinkingContent(item.content, content);
   }
-  item.status = update.type === "thinking_end" ? "success" : "running";
+  item.status = update.type === DeltaType.ThinkingEnd ? "success" : "running";
   next[index] = item;
   return next;
 }
@@ -122,7 +125,7 @@ export function finalizeThinkingItems(
       };
     } else {
       const id = meta?.makeId?.(contentIndex);
-      next = updateThinkingItems(next, { type: "thinking_end", contentIndex, content: part.thinking }, messageStart, id);
+      next = updateThinkingItems(next, { type: DeltaType.ThinkingEnd, contentIndex, content: part.thinking }, messageStart, id);
       const inserted = blockIndex(next, contentIndex, messageStart);
       if (inserted >= 0) {
         const stillOmitted = omitted && !next[inserted].content?.trim();

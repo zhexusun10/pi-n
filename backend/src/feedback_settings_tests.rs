@@ -167,36 +167,26 @@ fn feedback_enabled(runtime: &Runtime, fallback: bool) -> Result<bool, String> {
 }
 
 #[test]
-fn feedback_settings_only_missing_files_may_use_the_initial_configuration() {
+fn feedback_settings_only_absent_rows_may_use_the_initial_configuration() {
     let (temp, mut runtime, config) = setup(true);
     assert!(feedback_enabled(&runtime, true).unwrap());
     assert!(!feedback_enabled(&runtime, false).unwrap());
-    let path = temp.path().join("config.json");
     for content in ["", "{", "{}"] {
-        fs::write(&path, content).unwrap();
+        runtime.store.seed_settings(content);
         assert!(!feedback_enabled(&runtime, true).unwrap());
         assert!(runtime.create(candidate(true), config.clone())
             .unwrap_err().contains("Enable Feedback"));
         assert!(runtime.state.events.is_empty());
     }
-    fs::write(&path, r#"{"repository":"","model":""}"#).unwrap();
+    runtime.store.seed_settings(r#"{"repository":"","model":""}"#);
     assert!(
         !feedback_enabled(&runtime, true).unwrap(),
         "global settings without a Feedback preference default off"
     );
-    fs::remove_file(&path).unwrap();
-    fs::create_dir(&path).unwrap();
-    assert!(
-        feedback_enabled(&runtime, true).is_err(),
-        "unreadable is not absent"
-    );
+    rusqlite::Connection::open(temp.path().join("events.sqlite")).unwrap()
+        .execute_batch("DROP TABLE settings").unwrap();
+    assert!(feedback_enabled(&runtime, true).is_err(), "unreadable is not absent");
     assert!(runtime.save_default_config(&config).is_err());
-    assert!(path.is_dir());
-    assert!(!fs::read_dir(temp.path()).unwrap().any(|entry| entry
-        .unwrap()
-        .file_name()
-        .to_string_lossy()
-        .starts_with(".config-")));
 }
 
 #[test]
@@ -222,13 +212,8 @@ fn feedback_settings_concurrent_saves_never_reenable_a_stale_run() {
         "readers must see only complete disabled settings: {:?}",
         reads.iter().find(|value| value != &&Ok(false))
     );
-    let saved: Config =
-        serde_json::from_slice(&fs::read(temp.path().join("config.json")).unwrap()).unwrap();
+    let saved = runtime.store.settings().unwrap().unwrap().config;
     assert_eq!(saved.model, "model/299");
     assert!(!saved.feedback_enabled);
-    assert!(!fs::read_dir(temp.path()).unwrap().any(|entry| entry
-        .unwrap()
-        .file_name()
-        .to_string_lossy()
-        .starts_with(".config-")));
+    assert!(!temp.path().join("config.json").exists());
 }

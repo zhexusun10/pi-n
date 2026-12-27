@@ -25,7 +25,7 @@ pub(super) fn expire(db: &Connection, at: u64) -> rusqlite::Result<()> {
 /// response shapes. The event writer supplies the actual Run and transaction.
 pub(crate) struct CommandReceipt {
     pub(crate) token: String,
-    pub(crate) run: String,
+    pub(crate) run: Option<String>,
     pub(crate) payload: String,
     // Synchronous handoff only. This bit is never serialized; on restart
     // only the sealed row can speak for the transaction.
@@ -35,15 +35,15 @@ pub(crate) struct CommandReceipt {
 }
 
 impl CommandReceipt {
-    pub(super) fn insert(&self, tx: &rusqlite::Transaction<'_>, run: &str) -> Result<(), String> {
-        if self.run != run || run.is_empty() {
+    pub(super) fn insert(&self, tx: &rusqlite::Transaction<'_>, run: Option<&str>) -> Result<(), String> {
+        if self.run.as_deref() != run || run.is_some_and(str::is_empty) {
             return Err("Command receipt belongs to another Run".into());
         }
         let now = super::now();
         if !write(
             tx,
             &self.token,
-            Some(run),
+            run,
             &self.payload,
             now..now.saturating_add(self.retention_ms),
             self.capacity,
@@ -134,14 +134,14 @@ mod tests {
         let now = super::super::now();
         let committed = CommandReceipt {
             token: "key".into(),
-            run: "run".into(),
+            run: Some("run".into()),
             payload: "success".into(),
             committed: Default::default(),
             retention_ms: 60_000,
             capacity: 16,
         };
         let tx = store.connection.unchecked_transaction().unwrap();
-        committed.insert(&tx, "run").unwrap();
+        committed.insert(&tx, Some("run")).unwrap();
         tx.commit().unwrap();
         let late = Store::open_writer(&db).unwrap();
         assert!(!late

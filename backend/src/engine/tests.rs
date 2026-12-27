@@ -28,51 +28,6 @@ fn empty_feedback_verdict_is_rejected_and_uses_rule_prompt() {
 }
 
 #[test]
-fn process_failure_tail_keeps_exception_cause_before_runtime_trailers() {
-    let lines: Vec<_> = [
-        "file:///private/agent.mjs:7",
-        "throw new Error('startup failed')",
-        "",
-        "Error: startup failed",
-        "    at file:///private/agent.mjs:7:1",
-        "",
-        "Node.js v24.16.0",
-        "",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-    let detail = process_failure_tail(&lines);
-    assert!(detail.contains("Error: startup failed"));
-    assert!(detail.ends_with("Node.js v24.16.0"));
-    assert!(detail.find("Error: startup failed") < detail.find("Node.js v24.16.0"));
-    assert!(process_failure_tail(&[]).is_empty());
-    assert!(process_failure_tail(&["  \n".into()]).is_empty());
-}
-
-#[test]
-fn process_failure_tail_is_bounded_and_preserves_utf8() {
-    let lines = vec![
-        "old noise".repeat(4096),
-        "中文🚀".repeat(4096),
-        "Error: managed startup failed".into(),
-        "Node.js v24.16.0".into(),
-    ];
-    let detail = process_failure_tail(&lines);
-    assert!(detail.len() <= PROCESS_FAILURE_TAIL_BYTES);
-    assert!(detail.contains("Error: managed startup failed"));
-    assert!(detail.ends_with("Node.js v24.16.0"));
-    assert!(!detail.contains("old noise"));
-    let lines: Vec<_> = (0..100)
-        .map(|index| format!("diagnostic {index}"))
-        .collect();
-    let detail = process_failure_tail(&lines);
-    assert_eq!(detail.lines().count(), PROCESS_FAILURE_TAIL_LINES);
-    assert!(detail.starts_with("diagnostic 36\n"));
-    assert!(detail.ends_with("diagnostic 99"));
-}
-
-#[test]
 fn cold_and_resumed_hosts_drop_parent_state_before_binding_a_task() {
     let mut command = std::process::Command::new("pi");
     command
@@ -458,7 +413,7 @@ args = {'command':'echo new >> file.txt'}
 observe('begin')
 Path('file.txt').write_bytes(b'old\nnew\n')
 observe('finish')
-emit(type='tool_execution_end', toolCallId='tool', toolName='bash')
+emit(type='tool_execution_end', toolCallId='tool', toolName='bash', isError=False)
 args = {'command':'cat input > late.txt', 'background':False}
 emit(type='tool_execution_start', toolCallId='later', toolName='bash', args=args)
 observe('begin', 'later')
@@ -467,8 +422,8 @@ for _ in range(2): emit(type='pi_n_bash_jobs', pending=1, waking=False, toolCall
 # A third-party hook can replace the receipt and request an early finish.
 observe('finish', 'later')
 receipt = {'details':{}, 'content':[{'type':'text','text':'receipt-only'}]}
-emit(type='tool_execution_end', toolCallId='later', toolName='bash', result=receipt)
-emit(type='message_end', message=dict(role='toolResult', toolName='bash', toolCallId='later', **receipt))
+emit(type='tool_execution_end', toolCallId='later', toolName='bash', result=receipt, isError=False)
+emit(type='message_end', message=dict(role='toolResult', toolName='bash', toolCallId='later', isError=False, **receipt))
 emit(type='agent_settled')
 # Force the host to process the receipt before the late write.
 observe('discard', 'barrier')
@@ -499,13 +454,14 @@ sys.stdin.read()
             extension: None,
             tools: None,
             session_id: None,
-            extra_args: vec![],
+            thinking: None,
             system_prompt: None,
             images: None,
-            environment: vec![
-                ("PI_N_TEST_NODE_RPC", "1".into()),
-                ("PI_N_AGENT_KIND", "serial".into()),
-            ],
+            binding: ExecutionBinding {
+                agent_kind: Some(AgentKind::Serial),
+                test_environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+                ..Default::default()
+            },
         },
         |line| output.push_str(&line),
     );
@@ -564,8 +520,8 @@ print(json.dumps({'type':'tool_execution_start','toolCallId':'one','toolName':'b
 for i in range(200):
     print(json.dumps({'type':'tool_execution_update','toolCallId':'one','toolName':'bash','partialResult':{'content':[{'type':'text','text':text[:32000]}]}}), flush=True)
 result = {'content':[{'type':'text','text':text}],'details':{'exitCode':0}}
-print(json.dumps({'type':'tool_execution_end','toolCallId':'one','toolName':'bash','durationMs':42,'result':result}), flush=True)
-message = {'role':'toolResult','toolCallId':'one','content':result['content']}
+print(json.dumps({'type':'tool_execution_end','toolCallId':'one','toolName':'bash','durationMs':42,'result':result,'isError':False}), flush=True)
+message = {'role':'toolResult','toolCallId':'one','isError':False,'content':result['content']}
 print(json.dumps({'type':'message_end','message':message}), flush=True)
 print(json.dumps({'type':'agent_end','messages':[message]}), flush=True)
 print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[{'type':'text','text':'FINAL_UNCHANGED'}],'usage':{'totalTokens':42},'model':'mock/model'}}), flush=True)
@@ -599,8 +555,11 @@ sys.stdin.read()
             extension: None,
             tools: Some(""),
             session_id: None,
-            extra_args: vec![],
-            environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+            thinking: None,
+            binding: ExecutionBinding {
+                test_environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+                ..Default::default()
+            },
             system_prompt: None,
             images: None,
         },
@@ -736,6 +695,9 @@ fn finish_turn_parks_a_settled_serial_shell() {
         rpc_sender: Some(rpc_tx),
         rpc_pending: Some(Arc::new(Mutex::new(HashMap::new()))),
         rpc_ui: Arc::new(Mutex::new(composer::CommandUi::default())),
+        display: Default::default(),
+        #[cfg(not(feature = "fixture"))]
+        opening: Default::default(),
         parked: Arc::new(AtomicBool::new(true)),
     };
     let session_dir = temp.path().join("session");
@@ -761,8 +723,8 @@ fn finish_turn_parks_a_settled_serial_shell() {
         extension: None,
         tools: None,
         session_id: Some("linger-session"),
-        extra_args: vec!["--thinking", "medium"],
-        environment: vec![("PI_N_AGENT_KIND", "serial".into())],
+        thinking: Some("medium"),
+        binding: ExecutionBinding { agent_kind: Some(AgentKind::Serial), ..Default::default() },
         system_prompt: None,
         images: None,
     };
@@ -770,7 +732,7 @@ fn finish_turn_parks_a_settled_serial_shell() {
         is_source_native_agent(&request),
         "Serial source execution keeps host Bash environment setup"
     );
-    request.environment[0].1 = "node".into();
+    request.binding.agent_kind = Some(AgentKind::Node);
     assert!(
         is_source_native_agent(&request),
         "source-direct Graph Node Agents also retain host temp bindings"
@@ -779,7 +741,7 @@ fn finish_turn_parks_a_settled_serial_shell() {
         serial_linger_key(&request).is_none(),
         "source-bound Node Agents are not Serial"
     );
-    request.environment[0].1 = "serial".into();
+    request.binding.agent_kind = Some(AgentKind::Serial);
     let outcome = TurnOutcome {
         final_text: "done".into(),
         agent_error: None,
@@ -787,9 +749,8 @@ fn finish_turn_parks_a_settled_serial_shell() {
         timed_out: false,
         settled: true,
         allow_lru: true,
-        stderr_tail: String::new(),
-        stderr_lines: vec![],
-        raw_stdout_lines: vec![],
+        stderr: Default::default(),
+        raw_stdout: Default::default(),
         first_output_ms: None,
     };
     let mut output = String::new();
@@ -817,13 +778,13 @@ fn finish_turn_parks_a_settled_serial_shell() {
     assert!(lingering_pool().has_live(&key), "a settled Serial shell must be parked");
     let claimed =
         claim_matching_serial(&request).expect("the same selection must reuse the parked shell");
-    request.extra_args = vec!["--thinking", "high"];
+    request.thinking = Some("high");
     assert_ne!(
         claimed.selection,
         serial_selection(&request),
         "thinking-only changes must be detected by selection comparison"
     );
-    request.extra_args = vec!["--thinking", "medium"];
+    request.thinking = Some("medium");
     lingering_pool().park(key.clone(), "linger-run".into(), claimed);
     let mut replacement = config.clone();
     replacement.model = "replacement/model".into();
@@ -960,8 +921,8 @@ fn parked_serial_switches_model_and_thinking_in_place_via_rpc() {
             extension: None,
             tools: None,
             session_id: Some(session_id),
-            extra_args: vec!["--thinking", thinking],
-            environment: vec![("PI_N_AGENT_KIND", "serial".into())],
+            thinking: Some(thinking),
+            binding: ExecutionBinding { agent_kind: Some(AgentKind::Serial), ..Default::default() },
             system_prompt: None,
             images: None,
         }
@@ -978,6 +939,7 @@ fn parked_serial_switches_model_and_thinking_in_place_via_rpc() {
         key.clone(),
         run_id.clone(),
         ParkedSerial {
+            commands: Default::default(),
             child,
             tree,
             channels: SessionChannels {
@@ -986,6 +948,9 @@ fn parked_serial_switches_model_and_thinking_in_place_via_rpc() {
                 rpc_sender: Some(rpc_tx),
                 rpc_pending: Some(Arc::new(Mutex::new(HashMap::new()))),
                 rpc_ui: Arc::new(Mutex::new(composer::CommandUi::default())),
+                display: Default::default(),
+                #[cfg(not(feature = "fixture"))]
+                opening: Default::default(),
                 parked: Arc::new(AtomicBool::new(true)),
             },
             selection: ("openai/gpt-5".into(), Some("medium".into())),
@@ -1132,12 +1097,16 @@ fn direct_lru_keeps_a_dependent_localhost_server_and_its_in_memory_state() {
         let (sender, rx) = mpsc::channel::<String>();
         thread::spawn(move || { let _ = rx.recv(); drop(stdin); });
         let host = ParkedSerial {
+            commands: Default::default(),
             child, tree, run_id: run_id.clone(), selection: Default::default(),
             resource_generation: current_resource_generation(),
             allow_lru: true,
             channels: SessionChannels {
                 receiver: host::pipe().1, input_receiver: mpsc::channel().1,
                 rpc_sender: Some(sender), rpc_pending: None, rpc_ui: Default::default(),
+                display: Default::default(),
+                #[cfg(not(feature = "fixture"))]
+                opening: Default::default(),
                 parked: Arc::new(AtomicBool::new(true)),
             },
         };
@@ -1252,6 +1221,7 @@ fn assert_settled_service_handoff(role: PiRole) {
         Arc::clone(&parked),
         true,
         None,
+        Default::default(),
     );
     let (_input_tx, input_receiver) = mpsc::channel::<Result<(), std::io::Error>>();
     let (rpc_tx, _rpc_rx) = mpsc::channel::<String>();
@@ -1261,6 +1231,9 @@ fn assert_settled_service_handoff(role: PiRole) {
         rpc_sender: Some(rpc_tx),
         rpc_pending: Some(Arc::new(Mutex::new(HashMap::new()))),
         rpc_ui: Arc::new(Mutex::new(composer::CommandUi::default())),
+        display: Default::default(),
+        #[cfg(not(feature = "fixture"))]
+        opening: Default::default(),
         parked,
     };
     let session_dir = temp.path().join("planner-session");
@@ -1277,10 +1250,6 @@ fn assert_settled_service_handoff(role: PiRole) {
         isolated_workspaces_enabled: false,
         environment: None,
     };
-    let mut environment = vec![("PI_N_ACTIVE_RUN_ID", run_id.clone())];
-    if role == PiRole::NodeAgent {
-        environment.push(("PI_N_AGENT_KIND", "serial".into()));
-    }
     let request = PiRequest {
         role,
         config: &config,
@@ -1290,8 +1259,12 @@ fn assert_settled_service_handoff(role: PiRole) {
         extension: None,
         tools: None,
         session_id: Some("service-session"),
-        extra_args: vec![],
-        environment,
+        thinking: None,
+        binding: ExecutionBinding {
+            run_id: Some(run_id.clone()),
+            agent_kind: (role == PiRole::NodeAgent).then_some(AgentKind::Serial),
+            ..Default::default()
+        },
         system_prompt: None,
         images: None,
     };
@@ -1302,9 +1275,8 @@ fn assert_settled_service_handoff(role: PiRole) {
         timed_out: false,
         settled: true,
         allow_lru: false,
-        stderr_tail: String::new(),
-        stderr_lines: vec![],
-        raw_stdout_lines: vec![],
+        stderr: Default::default(),
+        raw_stdout: Default::default(),
         first_output_ms: None,
     };
     let mut output = String::new();
@@ -1434,7 +1406,7 @@ fn stale_resource_generation_rotates_parked_serial_agent_while_preserving_backgr
         drop(stdin);
     });
     let parked = Arc::new(AtomicBool::new(true));
-    let out_rx = process_output_channels(stdout, stderr, parked.clone(), true, None);
+    let out_rx = process_output_channels(stdout, stderr, parked.clone(), true, None, Default::default());
 
     let config: Config = serde_json::from_value(serde_json::json!({
         "repository": temp.path().to_string_lossy(),
@@ -1448,10 +1420,10 @@ fn stale_resource_generation_rotates_parked_serial_agent_while_preserving_backgr
         session_dir: &session_dir,
         session_id: Some(&session_id),
         task: "follow up".into(),
-        extra_args: vec![],
+        thinking: None,
         extension: None,
         tools: None,
-        environment: vec![("PI_N_AGENT_KIND", "serial".into())],
+        binding: ExecutionBinding { agent_kind: Some(AgentKind::Serial), ..Default::default() },
         system_prompt: None,
         images: None,
     };
@@ -1461,6 +1433,7 @@ fn stale_resource_generation_rotates_parked_serial_agent_while_preserving_backgr
         key,
         run_id.clone(),
         ParkedSerial {
+            commands: Default::default(),
             child,
             tree: tree.clone(),
             channels: SessionChannels {
@@ -1469,6 +1442,9 @@ fn stale_resource_generation_rotates_parked_serial_agent_while_preserving_backgr
                 rpc_sender: Some(rpc_tx),
                 rpc_pending: Some(Arc::new(Mutex::new(HashMap::new()))),
                 rpc_ui: Arc::new(Mutex::new(composer::CommandUi::default())),
+                display: Default::default(),
+                #[cfg(not(feature = "fixture"))]
+                opening: Default::default(),
                 parked,
             },
             selection: ("openai/gpt-5".into(), None),
@@ -1572,8 +1548,11 @@ sys.exit(2) # No message_end/agent_settled: the partial text must still survive.
             extension: None,
             tools: Some(""),
             session_id: None,
-            extra_args: vec![],
-            environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+            thinking: None,
+            binding: ExecutionBinding {
+                test_environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+                ..Default::default()
+            },
             system_prompt: None,
             images: None,
         },
@@ -1585,10 +1564,9 @@ sys.exit(2) # No message_end/agent_settled: the partial text must still survive.
         },
         Some(Duration::from_secs(5)),
     );
-    assert!(
-        result.is_err(),
-        "failed children must not become successful completions"
-    );
+    let error = result.expect_err("failed children must not become successful completions");
+    assert!(error.contains("stderr diagnostic"), "{error}");
+    assert!(!error.contains("raw output barrier"), "{error}");
     assert!(
         temp.path().join("idle-observed").exists(),
         "idle delta was not delivered before EOF"
@@ -1640,8 +1618,11 @@ time.sleep(10)
             extension: None,
             tools: Some(""),
             session_id: None,
-            extra_args: vec![],
-            environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+            thinking: None,
+            binding: ExecutionBinding {
+                test_environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+                ..Default::default()
+            },
             system_prompt: None,
             images: None,
         },
@@ -1698,8 +1679,11 @@ sys.stdin.read() # RPC shutdown is requested by closing stdin.
             extension: None,
             tools: Some(""),
             session_id: None,
-            extra_args: vec![],
-            environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+            thinking: None,
+            binding: ExecutionBinding {
+                test_environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+                ..Default::default()
+            },
             system_prompt: None,
             images: None,
         },
@@ -1749,8 +1733,11 @@ sys.exit(3)  # Windows fail-fast teardown cannot be represented portably; any no
             extension: None,
             tools: Some(""),
             session_id: None,
-            extra_args: vec![],
-            environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+            thinking: None,
+            binding: ExecutionBinding {
+                test_environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+                ..Default::default()
+            },
             system_prompt: None,
             images: None,
         },
@@ -1919,16 +1906,17 @@ sys.stdin.read()
             "merger" => PiRole::Merger,
             _ => PiRole::Planner,
         };
-        let mut environment = vec![("PI_N_TEST_NODE_RPC", "1".into()), ("PI_N_ACTIVE_RUN_ID", run.clone())];
-        if scenario == "graph" {
-            environment.push(("PI_N_AGENT_KIND", "node".into()));
-        }
         let result = run_pi_inner(PiRequest {
             role,
             config: &config, cwd: temp.path(), task: scenario.into(),
             session_dir: &temp.path().join(&run), extension: None, tools: None,
-            session_id: None, extra_args: vec![], system_prompt: None, images: None,
-            environment,
+            session_id: None, thinking: None, system_prompt: None, images: None,
+            binding: ExecutionBinding {
+                run_id: Some(run.clone()),
+                agent_kind: (scenario == "graph").then_some(AgentKind::Node),
+                test_environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+                ..Default::default()
+            },
         }, |line| output.push_str(&line), Some(Duration::from_secs(8)), None,
             (role == PiRole::Planner).then_some(scenario)).map_err(ExecutionFailure::into_message);
         assert!(!output.contains("pi_n_bash_jobs"));
@@ -1948,7 +1936,7 @@ sys.stdin.read()
         composer::execute_owned(&id, &instance, &command, serde_json::json!({
             "type":"prompt", "message":"/bg", "streamingBehavior":"steer"
         })).unwrap();
-        assert_eq!(composer::poll(&id, &instance, &command).unwrap()[0]["message"], "running job");
+        assert_eq!(composer::poll(&id, &instance, &command, 0).unwrap()[0]["message"], "running job");
         assert_eq!(handle.join().unwrap().unwrap(), "resumed");
     });
     assert!(composer::session(&id).is_err());
@@ -2015,12 +2003,13 @@ sys.stdin.read()
                     extension: None,
                     tools: None,
                     session_id: None,
-                    extra_args: vec![],
-                    environment: vec![
-                        ("PI_N_TEST_NODE_RPC", "1".into()),
-                        ("PI_N_PLANNER_RUN_ID", "run-test".into()),
-                        ("PI_N_ACTIVE_RUN_ID", "run-test".into()),
-                    ],
+                    thinking: None,
+                    binding: ExecutionBinding {
+                        planner: Some(PlannerBinding { revision_run_id: Some("run-test".into()), ..Default::default() }),
+                        run_id: Some("run-test".into()),
+                        test_environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+                        ..Default::default()
+                    },
                     system_prompt: None,
                     images: None,
                 },
@@ -2106,12 +2095,13 @@ sys.stdin.read()
                         extension: None,
                         tools: None,
                         session_id: None,
-                        extra_args: vec![],
-                        environment: vec![
-                            ("PI_N_TEST_NODE_RPC", "1".into()),
-                            ("PI_N_PLANNER_RUN_ID", run_id.into()),
-                            ("PI_N_ACTIVE_RUN_ID", run_id.into()),
-                        ],
+                        thinking: None,
+                        binding: ExecutionBinding {
+                            planner: Some(PlannerBinding { revision_run_id: Some(run_id.into()), ..Default::default() }),
+                            run_id: Some(run_id.into()),
+                            test_environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+                            ..Default::default()
+                        },
                         system_prompt: None,
                         images: None,
                     },
@@ -2150,14 +2140,14 @@ fn node_rpc_consecutive_steers_preserve_order_images_and_current_execution() {
     fs::write(&script, r#"import json, sys
 first = json.loads(sys.stdin.readline())
 assert first['type'] == 'prompt' and first['message'] == 'original'
-print(json.dumps({'type':'response','command':'prompt','success':True}), flush=True)
+print(json.dumps({'type':'response','command':'prompt','id':first['id'],'success':True,'data':{'disposition':'started'}}), flush=True)
 print(json.dumps({'type':'tool_execution_start'}), flush=True)
 for index, expected in enumerate(['new instruction', 'same instruction', 'same instruction']):
     second = json.loads(sys.stdin.readline())
     assert second['type'] == 'prompt' and second['streamingBehavior'] == 'steer'
     assert second['message'] == expected
     assert second['images'][0]['data'] == str(index)
-    print(json.dumps({'type':'response','id':second['id'],'command':'prompt','success':True}), flush=True)
+    print(json.dumps({'type':'response','id':second['id'],'command':'prompt','success':True,'data':{'disposition':'queued'}}), flush=True)
 print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[{'type':'text','text':'steered result'}]}}), flush=True)
 print(json.dumps({'type':'agent_settled'}), flush=True)
 sys.stdin.read()
@@ -2195,8 +2185,11 @@ sys.stdin.read()
                     extension: None,
                     tools: None,
                     session_id: None,
-                    extra_args: vec![],
-                    environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+                    thinking: None,
+                    binding: ExecutionBinding {
+                        test_environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+                        ..Default::default()
+                    },
                     system_prompt: None,
                     images: None,
                 },
@@ -2241,7 +2234,7 @@ fn node_rpc_steer_transmits_images_properly() {
     fs::write(&script, r#"import json, sys
 first = json.loads(sys.stdin.readline())
 assert first['type'] == 'prompt' and first['message'] == 'original'
-print(json.dumps({'type':'response','command':'prompt','success':True}), flush=True)
+print(json.dumps({'type':'response','command':'prompt','id':first['id'],'success':True,'data':{'disposition':'started'}}), flush=True)
 print(json.dumps({'type':'tool_execution_start'}), flush=True)
 second = json.loads(sys.stdin.readline())
 assert second['type'] == 'prompt' and second['streamingBehavior'] == 'steer'
@@ -2250,7 +2243,7 @@ assert 'images' in second and len(second['images']) == 1
 assert second['images'][0]['mimeType'] == 'image/png'
 assert second['images'][0]['data'] == 'ZmFrZQ=='
 assert 'originalPath' not in second['images'][0]
-print(json.dumps({'type':'response','id':second['id'],'command':'prompt','success':True}), flush=True)
+print(json.dumps({'type':'response','id':second['id'],'command':'prompt','success':True,'data':{'disposition':'queued'}}), flush=True)
 print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[{'type':'text','text':'image received'}]}}), flush=True)
 print(json.dumps({'type':'agent_settled'}), flush=True)
 sys.stdin.read()
@@ -2288,8 +2281,11 @@ sys.stdin.read()
                     extension: None,
                     tools: None,
                     session_id: None,
-                    extra_args: vec![],
-                    environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+                    thinking: None,
+                    binding: ExecutionBinding {
+                        test_environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+                        ..Default::default()
+                    },
                     system_prompt: None,
                     images: None,
                 },
@@ -2355,8 +2351,11 @@ sys.stdin.read()
             extension: None,
             tools: None,
             session_id: None,
-            extra_args: vec![],
-            environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+            thinking: None,
+            binding: ExecutionBinding {
+                test_environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+                ..Default::default()
+            },
             system_prompt: None,
             images: None,
         },
@@ -2409,8 +2408,8 @@ fn timeout_settles_silent_and_streaming_children() {
                 extension: None,
                 tools: Some(""),
                 session_id: None,
-                extra_args: vec![],
-                environment: vec![],
+                thinking: None,
+                binding: Default::default(),
                 system_prompt: None,
                 images: None,
             },
@@ -2459,8 +2458,8 @@ fn node_agent_has_no_deadline_even_if_timeout_env_is_set() {
             extension: None,
             tools: None,
             session_id: None,
-            extra_args: vec![],
-            environment: vec![],
+            thinking: None,
+            binding: Default::default(),
             system_prompt: None,
             images: None,
         },
@@ -2507,8 +2506,8 @@ fn other_roles_ignore_legacy_timeout_environment() {
                 extension: None,
                 tools: None,
                 session_id: None,
-                extra_args: vec![],
-                environment: vec![],
+                thinking: None,
+                binding: Default::default(),
                 system_prompt: None,
                 images: None,
             },
@@ -2791,8 +2790,8 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[
             extension: None,
             tools: None,
             session_id: Some(&session_id),
-            extra_args: vec![],
-            environment: vec![],
+            thinking: None,
+            binding: Default::default(),
             system_prompt: None,
             images: None,
         },
@@ -2825,8 +2824,8 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[
             extension: None,
             tools: None,
             session_id: Some(&session_id),
-            extra_args: vec![],
-            environment: vec![],
+            thinking: None,
+            binding: Default::default(),
             system_prompt: None,
             images: None,
         },
@@ -2851,7 +2850,12 @@ fn generic_launch_rejects_run_scoped_planners_before_opening_the_session() {
     let temp = tempfile::tempdir().unwrap();
     let config = serde_json::from_value(serde_json::json!({"repository": temp.path(), "model": "fake/model"})).unwrap();
     let session = temp.path().join("unopened");
-    for key in ["PI_N_ACTIVE_RUN_ID", "PI_N_PLANNER_RUN_ID"] {
+    for binding in [
+        ExecutionBinding { run_id: Some("scope".into()), ..Default::default() },
+        ExecutionBinding { planner: Some(PlannerBinding {
+            revision_run_id: Some("scope".into()), ..Default::default()
+        }), ..Default::default() },
+    ] {
         let result = run_pi(PiRequest {
             role: PiRole::Planner,
             config: &config,
@@ -2861,8 +2865,8 @@ fn generic_launch_rejects_run_scoped_planners_before_opening_the_session() {
             extension: None,
             tools: None,
             session_id: None,
-            extra_args: vec![],
-            environment: vec![(key, "scope".into())],
+            thinking: None,
+            binding,
             system_prompt: None,
             images: None,
         }, |_| panic!("launched without an attempt"));
@@ -2887,18 +2891,22 @@ pub(super) fn register_test_rpc(
         extension: None,
         tools: None,
         session_id: Some(id),
-        extra_args: vec![],
-        environment: if role == PiRole::Planner {
-            vec![("PI_N_ACTIVE_RUN_ID", id.into()), ("PI_N_PLANNER_RUN_ID", id.into())]
+        thinking: None,
+        binding: if role == PiRole::Planner {
+            ExecutionBinding {
+                run_id: Some(id.into()),
+                planner: Some(PlannerBinding { revision_run_id: Some(id.into()), ..Default::default() }),
+                ..Default::default()
+            }
         } else {
-            vec![("PI_N_NODE_EXECUTION_ID", id.into())]
+            ExecutionBinding { execution_id: Some(id.into()), ..Default::default() }
         },
         system_prompt: None,
         images: None,
     };
     let (sender, receiver) = mpsc::channel();
     let guard = host::start(
-        &request, planning_id, sender, pending.clone(), Default::default(), "initial",
+        &request, planning_id, sender, pending.clone(), Default::default(), "initial", false,
     ).unwrap();
     let opening: Value = serde_json::from_str(&receiver.try_recv().unwrap()).unwrap();
     assert_eq!(opening, serde_json::json!({"id":"initial","type":"prompt","message":"open"}));

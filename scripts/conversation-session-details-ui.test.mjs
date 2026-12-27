@@ -72,7 +72,12 @@ for (const [mode, language] of [["graph", "en"], ["serial", "zh-CN"], ["planner"
         await page.getByRole("button", { name, exact: true }).click();
         const details = page.locator(".workspace-details-body");
         await details.getByText("Context Used: —", { exact: true }).waitFor();
-        const labels = (await details.locator("p").allTextContents()).map(text => text.split(":")[0]);
+        const labels = (await details.innerText()).split("\n").map(text => text.split(":")[0]);
+        const gap = await details.evaluate(body => {
+          const summary = body.closest(".workspace-details").querySelector(".workspace-details-summary");
+          return body.firstElementChild.getBoundingClientRect().top - summary.getBoundingClientRect().bottom;
+        });
+        assert.equal(gap, 4, "the first field has a single row gap below the summary");
         for (const label of labels) assert.match(label, /^[A-Z]\w*(?: [A-Z]\w*)*$/, `${mode}: ${label}`);
         for (const label of [
           ...(mode === "serial" ? [] : ["Workspace"]),
@@ -348,7 +353,7 @@ for (const mode of ["serial", "planner", "merger"]) {
         [cacheRow, ["Cached Input", "Output", "Hit Rate"]],
         [modelRow, ["Model", "Thinking Level", "Context Used"]],
       ]) {
-        const fields = await row.locator("p").evaluateAll(elements => elements.map(element => {
+        const fields = await row.locator(":scope > span").evaluateAll(elements => elements.map(element => {
           const { top, left, right } = element.getBoundingClientRect();
           return { label: element.textContent.split(":")[0], top, left, right };
         }));

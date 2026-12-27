@@ -95,7 +95,7 @@ def install(run):
             context.rng = random.Random(f'{SEED}:{self.case}:{self.r["rep"]}')
             if self.case in fixtures.NAMES:
                 return super().grade(arm)
-            self.b.api('save_config',config=dict(repository=str(self.repo),**lab.PROFILE))
+            self.b.save_profile(self.repo, lab.PROFILE)
             if self.case=='journal': self.source=self.start(self.repo)
             else: self.b.author=self.start(self.repo)
             (self.repo/'out').mkdir()

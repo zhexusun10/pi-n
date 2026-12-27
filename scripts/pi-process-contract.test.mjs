@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, readdirSyn
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve as resolvePath } from 'node:path';
 import { test } from 'node:test';
-import { HOST_BINDING } from '../engine/contracts/execution.generated.ts';
+import { EXECUTION, HOST_BINDING } from '../engine/contracts/execution.generated.ts';
 import { root, lock } from './pi-baseline.mjs';
 
 // Exercise the same CLI and IPC entrypoints the Rust host launches, without
@@ -1042,6 +1042,56 @@ for (const [scenario, name] of [
   }
 });
 
+test('a Home session can request a turn from session_start without a command or a model request', { timeout: 20000 }, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'pi-n-start-input-'));
+  const agent = join(directory, 'agent');
+  const sessions = join(directory, 'sessions');
+  mkdirSync(join(agent, 'extensions'), { recursive: true });
+  writeFileSync(join(agent, 'models.json'), JSON.stringify({ providers: { local: {
+    baseUrl: 'http://127.0.0.1:1/v1', api: 'openai-completions', apiKey: 'fixture',
+    models: [{ id: 'test', contextWindow: 32000, maxTokens: 4096 }],
+  } } }));
+  writeFileSync(join(agent, 'extensions/input.ts'), `export default pi => {
+    pi.on('input', event => event.text === 'local only' ? { action:'handled' }
+      : { action:'transform', text:'prepared ' + event.text });
+    pi.on('session_start', () => {
+      pi.sendUserMessage('local only');
+      pi.sendUserMessage('open from startup');
+      pi.sendMessage({ customType:'watch', content:'private payload', display:false }, {triggerTurn:true});
+    });
+  }`);
+  const child = spawn(process.execPath, [join(root, 'engine/entrypoint.mjs'), '--pi-n-home', '--mode', 'rpc',
+    '--no-session', '--session-id', crypto.randomUUID(), '--session-dir', sessions, '--offline', '--approve',
+    '--no-prompt-templates', '--no-themes', '--model', 'local/test'], {
+    cwd: directory, timeout: 14000, env: { ...process.env, PI_CODING_AGENT_DIR: agent, PI_N_GLOBAL_PI_AGENT_DIR: directory,
+      PI_N_ISOLATED_PI_MODELS: '1', PI_N_EXECUTION_CONTRACT: HOST_BINDING, PI_N_MODE: 'node',
+      PI_N_EXECUTION_KIND: 'source', PI_OFFLINE: '1' },
+  });
+  const close = new Promise(resolve => child.once('close', resolve));
+  try {
+    let errors = '';
+    child.stderr.on('data', data => { errors += data; });
+    const events = [];
+    createInterface({ input: child.stdout }).on('line', line => {
+      const event = JSON.parse(line);
+      events.push(event);
+      if (event.id === 'catalog' && event.type === 'response') child.stdin.end();
+    });
+    child.stdin.write(JSON.stringify({ id: 'catalog', type: 'get_commands' }) + '\n');
+    assert.equal(await close, 0, errors);
+    const openings = events.filter(event => event.type === EXECUTION.opening.home);
+    assert.deepEqual(openings, [{ type: EXECUTION.opening.home, late: true, goal: 'prepared open from startup' }]);
+    assert.ok(events.some(event => event.id === 'catalog' && event.success));
+    assert.ok(!events.some(event => ['agent_start', 'extension_error'].includes(event.type)));
+    assert.ok(!JSON.stringify(events).includes('private payload'));
+    assert.ok(!readdirSync(directory).includes('sessions'));
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await close;
+    rmSync(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
 test('bundled /goal rechecks a Direct or Planner task before settling', { timeout: 45000 }, async () => {
   const directory = mkdtempSync(join(tmpdir(), 'pi-n-goal-'));
   const agent = join(directory, 'agent');
@@ -1063,12 +1113,21 @@ test('bundled /goal rechecks a Direct or Planner task before settling', { timeou
       baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions', apiKey: 'fixture',
       models: [{ id: 'local', contextWindow: 32000, maxTokens: 4096 }],
     } } }));
-    for (const role of ['node', 'planner']) {
+    const note = '补充上下文。\n\nThis wording can change.';
+    const quoted = readFileSync(join(root, 'backend/src/planner_protocol.rs'), 'utf8').match(/PLANNER_REWORK_NOTE: &str = "([^"]+)"/)[1];
+    for (const [name, role, text, context, goal] of [
+      ['direct', 'node', '/goal check this task', undefined, true],
+      ['revision', 'planner', '/goal check this task', { kind: 'rework', note }, true],
+      ['quoted', 'planner', quoted + '\n\n/goal check this task', undefined, false],
+      ['literal', 'planner', '/goal check this task', { kind: 'rework', note }, false],
+      ['review', 'planner', 'Review the work.', { kind: 'review' }, false],
+    ]) {
       requests.length = 0;
-      const note = readFileSync(join(root, 'backend/src/planner_protocol.rs'), 'utf8').match(/PLANNER_REWORK_NOTE: &str = "([^"]+)"/)[1];
-      const message = role === 'planner' ? `${note}\n\n/goal\ncheck this task` : '/goal check this task';
+      const message = !context ? text : EXECUTION.prefix + JSON.stringify(context.kind === 'review'
+        ? { kind: 'plannerReview', text }
+        : { kind: 'plannerRework', note, text, literal: !goal, requestId: null });
       const users = [], responses = [];
-      const sessions = join(directory, `sessions-${role}`);
+      const sessions = join(directory, 'sessions-' + name);
       mkdirSync(sessions);
       const child = spawn(process.execPath, [join(root, 'engine/entrypoint.mjs'), '--mode', 'rpc', '--session-dir', sessions,
         '--no-context-files', '--no-skills', '--no-prompt-templates', '--model', 'goal-audit/local',
@@ -1091,18 +1150,26 @@ test('bundled /goal rechecks a Direct or Planner task before settling', { timeou
       child.stdin.write(`${JSON.stringify({ id: 'goal', type: 'prompt', message })}\n`);
       const code = await new Promise((resolve, reject) => child.once('error', reject).once('close', resolve));
       assert.equal(code, 0, `${role}: ${stderr}`);
-      assert.deepEqual(users, [message], `${role}: preserve the original turn for history and edits`);
+      assert.deepEqual(users, [text], name + ': preserve the original turn for history and edits');
       const file = readdirSync(sessions).find(name => name.endsWith('.jsonl'));
       const saved = readFileSync(join(sessions, file), 'utf8').trim().split('\n').map(line => JSON.parse(line))
         .find(entry => entry.message?.role === 'user');
-      assert.equal(saved?.message.piNGoal, true, `${role}: editing needs durable command intent`);
-      assert.deepEqual(responses, ['started'], `${role}: acknowledge actual inference, not slash dispatch: ${stderr}`);
-      assert.equal(requests.length, 2, `${role}: ${stderr}`);
-      assert.match(JSON.stringify(requests[0]), /completion_signal/);
-      assert.match(JSON.stringify(requests[0]), /check this task/);
-      if (role === 'planner') assert.ok(JSON.stringify(requests[0]).includes(note));
-      assert.doesNotMatch(JSON.stringify(requests), /\/goal/);
-      assert.match(JSON.stringify(requests[1]), /re-check the task/);
+      assert.equal(saved.message.content[0].text, text);
+      assert.deepEqual(saved.message.piNPlannerContext, context, name);
+      assert.equal(saved.message.piNGoal, goal ? true : undefined, name);
+      assert.deepEqual(responses, ['started'], stderr);
+      assert.equal(requests.length, goal ? 2 : 1, name + ': ' + stderr);
+      for (const messages of requests) {
+        assert.doesNotMatch(JSON.stringify(messages), /piNPlannerContext|piNGoal/);
+        const expected = (context?.note ? note + '\n\n' : '') + (goal ? 'check this task' : text);
+        const user = messages.find(message => message.role === 'user');
+        assert.equal(typeof user.content === 'string' ? user.content : user.content[0].text, expected, name);
+      }
+      if (goal) {
+        assert.match(JSON.stringify(requests[0]), /completion_signal/);
+        assert.doesNotMatch(JSON.stringify(requests), /\/goal/);
+        assert.match(JSON.stringify(requests[1]), /re-check the task/);
+      }
     }
   } finally {
     server.closeAllConnections();

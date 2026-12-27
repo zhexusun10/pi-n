@@ -11,6 +11,8 @@ export type PlannerTarget =
   | { kind: "replacement"; runId: string; editSequence: number };
 
 export interface PlannerStartOptions {
+  preserveComposer?: boolean;
+  commandInstance?: string;
   sentAt?: number;
   fromHome?: boolean;
   onRunStarted?: () => void;
@@ -40,7 +42,8 @@ export function plannerRequest({ goal, target, options }: PlannerLaunch, config:
   const input = { images: options.images, literalSlash: options.literalSlash };
   switch (target.kind) {
     case "new": return { ...base, ...input, mode: target.mode, extensionDraftId: options.extensionDraftId };
-    case "revision": return { ...base, ...input, mode: "graph", revisionRunId: target.runId };
+    case "revision": return { ...base, ...input, mode: "graph", revisionRunId: target.runId,
+      ...(options.commandInstance && { commandInstance: options.commandInstance, requestId: options.requestId }) };
     case "continue": return { ...base, mode: "graph", revisionRunId: target.runId, continuePlanningId: target.planningId };
     case "replacement": return { ...base, mode: "graph", revisionRunId: target.runId, editSequence: target.editSequence };
   }

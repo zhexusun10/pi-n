@@ -249,6 +249,13 @@ test('only the bound outcome distinguishes completed turns, manual approval, aut
     turnOutcome: { status: 'awaiting_approval', sequence: 2 } });
   assert.equal(runCompletionEvidence(automatic), undefined);
   assert.equal(runCompletionEvidence({ ...automatic, turnOutcome: draft.turnOutcome }), undefined, 'forged automatic approval');
+  const review = (autoApprove: boolean, approval_required?: boolean): WireSnapshot => ({
+    ...draft, config: { ...draft.config!, autoApprove },
+    events: [{ type: 'planner_review_finished', sequence: 2, timestamp: 1, planning, approval_required }],
+  });
+  assert.equal(runCompletionEvidence(review(true, true))?.key, 'event:2', 'review committed a manual gate');
+  assert.equal(runCompletionEvidence(review(false, false)), undefined, 'review did not require approval');
+  assert.equal(runCompletionEvidence(review(false)), undefined, 'review lacks gate evidence');
   assert.equal(runCompletionEvidence(makeSnapshot({ ...draft, planType: 'serial', turnOutcome: { status: 'pending' } })), undefined);
   for (const phase of ['completed', 'followup'] as const) {
     const turn = makeSnapshot({ ...draft, ...runFixture('run-1', 4, { turnOutcome: planningTurn(2, 'plan') }), phase });
@@ -300,6 +307,17 @@ test('a notification tail cannot reuse an earlier reply for a later user message
   tail.push(message('assistant', 'New answer'), 'unrelated process output');
   assert.equal(extractLastAssistantTextFromTranscript(tail.join('\n')), 'New answer');
   assert.equal(extractLastAssistantTextFromTranscript('── Final response ──\nNew answer'), 'New answer');
+});
+
+test('a notification reads one log even when the reply quotes Planner source and message events', () => {
+  const assistant = (text: string) => JSON.stringify({
+    type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text }] },
+  });
+  const answer = ['Example:', JSON.stringify({ type: 'pi_n_planning_source', planningId: 'example', startOffset: 0 }),
+    assistant('inner example')].join('\n');
+  const tail = '── Final response ──\n' + answer + '\n';
+  assert.equal(extractLastAssistantTextFromTranscript(tail, true), answer);
+  assert.equal(extractLastAssistantTextFromTranscript(assistant(answer) + '\n' + tail), answer);
 });
 
 test('completion banners headline the reply once and use status for an empty body', () => {
@@ -387,6 +405,11 @@ test('selectFinalOutputSources and resolveFinalAgentOutput read only the designa
     async getPlanningOutput(id) { inlineReads.push(id); return ''; },
   }), 'Fallback execution reply');
   assert.deepEqual(inlineReads, ['exec-new']);
+  const clipped = { content: "inside a long answer\n" + output, leadingFragment: true };
+  assert.equal(await resolveFinalAgentOutput(snapshot.runId, snapshot, {
+    async getExecutionOutput() { return clipped; },
+    async getPlanningOutput() { throw new Error("unexpected Planner read"); },
+  }), '', 'a clipped worker reply cannot turn quoted JSON into a headline');
 });
 
 test('Compile keeps one delivery notification across live, failed and successful background reviews', () => {
@@ -468,7 +491,7 @@ test('completion notifications keep the delivery before a Planner review that co
       { type: 'publication_completed', sequence: 7, timestamp: 720 }] };
   assert.equal(runCompletionEvidence(merged)?.key, 'event:7');
   assert.equal(await resolveFinalAgentOutput(merged.runId, merged, {
-    async getExecutionOutput(_run, id) { return answer(id); },
+    async getExecutionOutput(_run, id) { return { content: "fragment\n" + answer(id), leadingFragment: true }; },
     async getPlanningOutput(id) { return answer(id); },
   }), 'merge');
 });
@@ -657,7 +680,7 @@ test('sendCompletionNotification delegates to send_desktop_notification IPC in T
       status: 'Conversation completed',
       runId: 'run-42',
       sound: false,
-      isOtherWorkspace: true,
+      foregroundReason: 'otherConversation',
     });
     assert.equal(sent, true);
     assert.deepEqual(calls, [{
@@ -667,7 +690,7 @@ test('sendCompletionNotification delegates to send_desktop_notification IPC in T
         body: 'Do you want me to rebuild the bundle?',
         runId: 'run-42',
         sound: false,
-        isOtherWorkspace: true,
+        foregroundReason: 'otherConversation',
       },
     }]);
   });
@@ -741,7 +764,7 @@ test('desktop notification permission helpers delegate to native IPC and normali
   });
 });
 
-test('sendCompletionNotification uses Web Notification API in browser mode only when unfocused and granted', async () => {
+test('browser notifications require permission and an unfocused tab or another open conversation', async () => {
   const host = globalThis as Record<string, unknown>;
   const prevDoc = host.document;
   const prevNotification = host.Notification;
@@ -762,9 +785,10 @@ test('sendCompletionNotification uses Web Notification API in browser mode only 
   try {
     host.Notification = FakeNotification;
     await withDesktopGlobal(null, async () => {
-      // A focused browser tab is suppressed even for other workspaces.
+      // A focused tab stays quiet on the current conversation or landing page.
       host.document = { hidden: false, visibilityState: 'visible', hasFocus: () => true };
-      assert.equal(await sendCompletionNotification({ reply: 'Ready?', status: 'Conversation completed', isOtherWorkspace: true }), false);
+      assert.equal(await sendCompletionNotification({ reply: 'Ready?', status: 'Conversation completed' }), false);
+      assert.equal(await sendCompletionNotification({ reply: 'Ready?', status: 'Conversation completed', foregroundReason: 'otherWorkspace' }), false);
       assert.equal(created.length, 0);
 
       // Unfocused tab + granted permission: sent with sound option and click callback.
@@ -788,10 +812,12 @@ test('sendCompletionNotification uses Web Notification API in browser mode only 
       assert.deepEqual(clickedRuns, ['run-7']);
       assert.equal(created[0].instance.closed, true);
 
-      // Denied permission: suppressed.
+      host.document = { hidden: false, visibilityState: 'visible', hasFocus: () => true };
+      const other = { reply: 'Another?', status: 'Conversation completed', runId: 'run-8', foregroundReason: 'otherConversation' } as const;
+      assert.equal(await sendCompletionNotification(other), true);
       FakeNotification.permission = 'denied';
-      assert.equal(await sendCompletionNotification({ reply: 'Another?', status: 'Conversation completed' }), false);
-      assert.equal(created.length, 1);
+      assert.equal(await sendCompletionNotification(other), false);
+      assert.equal(created.length, 2);
     });
   } finally {
     if (prevDoc === undefined) delete host.document;

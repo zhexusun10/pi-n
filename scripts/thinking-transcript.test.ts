@@ -199,20 +199,22 @@ test("session JSONL toolCall and toolResult records replay as tool cards", () =>
 test("Code Mode reports handled child failures separately from the successful script verdict", () => {
   const parent = { toolName: "codemode", toolCallId: "script" };
   const child = { toolName: "read", toolCallId: "script/1", parentToolCallId: "script" };
-  const calls = [{ status: "ok", args: "PRIVATE_ARGS" }, { status: "error" }, { status: "cancelled" }];
-  const finish = { type: "tool_execution_end", ...parent, durationMs: 510, result: { details: { calls } } };
+  const piNCalls = { total: 3, failed: 2 };
+  const finish = { type: "tool_execution_end", isError: false, ...parent, durationMs: 510, result: { details: { piNCalls } } };
   const replay = (events: unknown[]) => parseTranscriptChunkLines(events.map(line), [], new Map(), freshState("planner"), { showUserTurns: false, skipFirstUser: false }).currentItems;
   const items = replay([
     { type: "tool_execution_start", ...parent, args: { code: "const n = 1;\nreturn n" } },
     { type: "tool_execution_start", ...child, args: { path: "file" } },
-    { type: "tool_execution_end", toolCallId: child.toolCallId, toolName: "read", durationMs: 9 },
+    { type: "tool_execution_end", isError: false, toolCallId: child.toolCallId, toolName: "read", durationMs: 9 },
     finish,
   ]);
   assert.equal(items.length, 2);
   assert.equal(items[1].parentToolCallId, parent.toolCallId);
   assert.equal(items[0].status, "success");
   assert.deepEqual(items[0].codeModeCalls, { total: 3, failed: 2 });
-  assert.ok(!JSON.stringify(items).includes("PRIVATE_ARGS"));
+  const unprojected = replay([{ ...finish, result: { details: { calls: [{ status: "error", args: "PRIVATE_ARGS" }] } } }]);
+  assert.equal(unprojected[0].codeModeCalls, undefined);
+  assert.ok(!JSON.stringify(unprojected).includes("PRIVATE_ARGS"));
   const card = (item: TranscriptItem) => renderToStaticMarkup(createElement(ToolCallCard, { item, expanded: true }));
   assert.ok(card(items[1]).includes(t("父调用 ID 为 {0}", "script")));
   assert.match(card(items[1]), /9 ms/);
@@ -226,8 +228,8 @@ test("Code Mode reports handled child failures separately from the successful sc
   assert.match(html, /0.5s/);
   assert.match(html, /const n = 1;\nreturn n/);
 
-  const compact = replay([{ type: "message", message: { ...parent, role: "toolResult",
-    details: { piNCalls: { total: 3, failed: 2 } } } }, { type: "tool_execution_end", ...child }]);
+  const compact = replay([{ type: "message", message: { ...parent, role: "toolResult", isError: false,
+    details: { piNCalls: { total: 3, failed: 2 } } } }, { type: "tool_execution_end", isError: false, ...child }]);
   assert.deepEqual(compact[0].codeModeCalls, items[0].codeModeCalls);
   assert.equal(compact[1].parentToolCallId, parent.toolCallId);
   const live = applyPlannerToolExecutionStart(initialPlannerStream, child);
@@ -490,7 +492,7 @@ for (const tool of ["Bash", "Code Mode"]) test(`background ${tool} launch receip
   const start = { type: "tool_execution_start" as const, ...call, args };
   const details = { jobId: "abc", backgroundStatus: "launched" };
   const text = bash ? "Started background bash job abc.\nFull output: /log" : "Started background codemode job abc.\nFull output: /log";
-  const receipt = { type: "tool_execution_end" as const, ...call, durationMs: 501,
+  const receipt = { type: "tool_execution_end" as const, isError: false, ...call, durationMs: 501,
     result: { details, content: [{ type: "text", text }] } };
   const parse = (events: unknown[], tail?: TranscriptItem[]) => parseTranscriptChunkLines(
     events.map(event => JSON.stringify(event)), [], new Map(), freshState(), { showUserTurns: false, skipFirstUser: false }, tail).currentItems;
@@ -597,8 +599,8 @@ for (const tool of ["Bash", "Code Mode"]) test(`background ${tool} launch receip
       assert.equal(rows[0].codeModeChildren?.[0], nested);
       assert.equal(groupCodeModeCalls([script, user, nested], new Map([["next", 1]])).rows.length, 3);
     }
-    const end = [...run, { type: "tool_execution_end" as const, ...child },
-      { type: "tool_execution_end" as const, ...call, result: { details: { backgroundStatus: "completed", piNCalls: { total: 1, failed: 0 } } } }];
+    const end = [...run, { type: "tool_execution_end" as const, isError: false, ...child },
+      { type: "tool_execution_end" as const, isError: false, ...call, result: { details: { backgroundStatus: "completed", piNCalls: { total: 1, failed: 0 } } } }];
     for (const [script, nested] of [parse(end), live(end)]) {
       assert.equal(script.status, "success");
       assert.deepEqual(script.codeModeCalls, { total: 1, failed: 0 });
@@ -661,7 +663,7 @@ test("tool output edited at message_end beats an older execution page and a late
 });
 
 test("tool-reported result truncation still marks the card", () => {
-  const result = parseTranscriptChunkLines([line({ type: "tool_execution_end", toolCallId: "tool-truncated", toolName: "bash",
+  const result = parseTranscriptChunkLines([line({ type: "tool_execution_end", isError: false, toolCallId: "tool-truncated", toolName: "bash",
     result: { content: [{ type: "text", text: "partial output\n\n[Showing lines 1-10 of 20. Full output: /tmp/out]" }],
       details: { exitCode: 0, truncation: { truncated: true } } },
   }).trimEnd()], [], new Map(), freshState(), { showUserTurns: false, skipFirstUser: false });
@@ -681,7 +683,7 @@ test("tool-reported result truncation still marks the card", () => {
 });
 
 test("display projection markers do not present a truncated tool call", () => {
-  const result = parseTranscriptChunkLines([line({ type: "tool_execution_end", toolCallId: "projected-tool", toolName: "bash",
+  const result = parseTranscriptChunkLines([line({ type: "tool_execution_end", isError: false, toolCallId: "projected-tool", toolName: "bash",
     result: { content: [{ type: "text", text: "bounded display preview\n..." }],
       details: { exitCode: 0, truncated: true, displayTruncated: true } },
   }).trimEnd()], [], new Map(), freshState(), { showUserTurns: false, skipFirstUser: false });
@@ -695,10 +697,10 @@ test("display projection markers do not present a truncated tool call", () => {
 });
 
 test("a leading split JSONL record is buffered, not rendered as assistant plaintext", () => {
-  const full = line({ type: "tool_execution_end", toolCallId: "huge-result", toolName: "read",
+  const full = line({ type: "tool_execution_end", isError: false, toolCallId: "huge-result", toolName: "read",
     result: { content: [{ type: "text", text: "FRAGMENT_PAYLOAD中文🚀".repeat(100) }] } });
   const startOffset = full.indexOf("FRAGMENT_PAYLOAD") + 8;
-  const final = line({ type: "tool_execution_end", toolCallId: "visible-result", toolName: "bash",
+  const final = line({ type: "tool_execution_end", isError: false, toolCallId: "visible-result", toolName: "bash",
     result: { content: [{ type: "text", text: "small output" }] } });
   const tail = renderToStaticMarkup(createElement(VirtualizedTranscript, { output: full.slice(startOffset) + final, compact: true, startOffset }));
   assert.equal(toolCount(tail), 1);

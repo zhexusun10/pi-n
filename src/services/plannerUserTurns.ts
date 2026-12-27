@@ -2,7 +2,7 @@ import type { ChatMessage, TranscriptItem } from "../types";
 import { plannerLogEnd, type PlannerBranch } from "../lib/plannerHistory";
 import { normalizeTranscriptProjection, type TranscriptWindow } from "./transcriptWindow";
 import { stripLeadingAttachmentPrefix } from "../utils/attachmentPath";
-import { plannerUserRows, plannerContentText, stripPlannerContext } from "./plannerText";
+import { plannerUserRows, plannerContentText } from "./plannerText";
 
 /** Planner inputs have no node address. Even "planner" can be a literal task ID. */
 export function plannerConversationMessages(messages: readonly ChatMessage[]) {
@@ -38,7 +38,7 @@ export function plannerHistoryMessage(runId: string, item: TranscriptItem,
 export function recordedPlannerTurns(output: string) {
   const turns: { text: string; source?: string; opening: boolean; steerId?: string; timestamp?: number }[] = [];
   for (const { content, source, opening, steerId, timestamp } of plannerUserRows(output.split("\n"))) {
-    const text = stripPlannerContext(plannerContentText(content)).trim();
+    const text = plannerContentText(content).trim();
     if (text || (Array.isArray(content) && content.some(part => part?.type === "image" &&
       typeof part.mimeType === "string" && typeof part.data === "string"))) turns.push({ text, source, opening, steerId, timestamp });
   }
@@ -47,7 +47,7 @@ export function recordedPlannerTurns(output: string) {
 
 /** Compare a local prompt with the same prompt in a planning summary or log. */
 export function plannerUserTurnKey(text: string): string {
-  return stripLeadingAttachmentPrefix(stripPlannerContext(text).trim());
+  return stripLeadingAttachmentPrefix(text.trim());
 }
 
 /** Only an explicit attempt binding can associate a local prompt with a saved log. */

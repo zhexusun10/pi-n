@@ -2,7 +2,7 @@ import { TRANSCRIPT } from "../../engine/contracts/execution.generated";
 import type { ImageAttachment, TranscriptItem } from "../types";
 import { utf8Bytes } from "../lib/BoundedLruCache";
 import { extensionErrorText } from "./extensionErrors";
-import { plannerMessageSteerId, plannerContentText, stripPlannerContext } from "./plannerText";
+import { plannerMessageSteerId, plannerContentText } from "./plannerText";
 import { closeThinkingItems, finalizeThinkingItems, finishThinkingTags, updateThinkingItems, visitThinkingTagDelta, type ThinkingTagState } from "./thinkingTranscript";
 import { createCompactionTranscriptItem, extractCompactionInfo } from "./compactionEvent";
 import {
@@ -22,6 +22,7 @@ import { settleInterruptedItems } from "./transcriptSettle";
 import { backfillAssistantText, lastMessagePartIndex, markAssistantReply, markFirstText } from "./transcriptUpdates";
 
 const RecordType = TRANSCRIPT.records;
+const DeltaType = TRANSCRIPT.delta.types;
 
 function imageContent(content: unknown): ImageAttachment[] | undefined {
   if (!Array.isArray(content)) return undefined;
@@ -59,6 +60,8 @@ function finalResponseText(text: string): string {
 export interface TranscriptParseOptions {
   showUserTurns: boolean;
   skipFirstUser: boolean;
+  /** A single log never contains workbench-inserted Planner source boundaries. */
+  singleSource?: boolean;
   /** Tasks and continuations are rendered outside an execution log.
    * Imported session history and Planner logs also show untagged turns. */
   onlyTaggedUserTurns?: boolean;
@@ -267,7 +270,7 @@ export function parseTranscriptChunkLines(
     toolCallId: string | undefined,
     toolName: string,
     result: any,
-    isError: boolean,
+    isError: boolean | undefined,
     durationMs?: number,
     resultMeta?: {
       parentToolCallId?: string;
@@ -279,20 +282,12 @@ export function parseTranscriptChunkLines(
       fileEvidence?: unknown;
     },
   ) => {
-    let matched: TranscriptItem | undefined;
+    if (typeof toolCallId !== "string" || !toolCallId) return;
+    let matched = currentItems.find(item => item.type === "tool_call" && item.toolCallId === toolCallId);
     let inTail = false;
-    if (toolCallId) {
-      matched = currentItems.find(item => item.type === "tool_call" && item.toolCallId === toolCallId);
-      if (!matched && tailItems) {
-        matched = tailItems.find(item => item.type === "tool_call" && item.toolCallId === toolCallId);
-        if (matched) inTail = true;
-      }
-    } else {
-      matched = [...currentItems].reverse().find(item => item.type === "tool_call" && item.toolName === toolName && item.status === "running");
-      if (!matched && tailItems) {
-        matched = [...tailItems].reverse().find(item => item.type === "tool_call" && item.toolName === toolName && item.status === "running");
-        if (matched) inTail = true;
-      }
+    if (!matched && tailItems) {
+      matched = tailItems.find(item => item.type === "tool_call" && item.toolCallId === toolCallId);
+      if (matched) inTail = true;
     }
     if (!matched) {
       matched = addToolCall(toolCallId, toolName, {});
@@ -328,10 +323,11 @@ export function parseTranscriptChunkLines(
     } else {
       currentItems[currentItems.indexOf(matched)] = updated;
     }
-    if (toolCallId) pendingTools.delete(toolCallId);
+    pendingTools.delete(toolCallId);
   };
 
   const execution = options.executionId !== undefined || options.userTurnRequestIds !== undefined;
+  const singleSource = execution || options.singleSource;
   // A full export can contain thousands of tagged users in a single log.
   // Do not build the lookup on assistant-only streaming chunks.
   let ids: Set<string> | undefined;
@@ -350,7 +346,7 @@ export function parseTranscriptChunkLines(
       settleTurn();
       if (!options.showUserTurns || options.onlyTaggedUserTurns) return;
       const steerId = plannerMessageSteerId(message);
-      const text = stripPlannerContext(plannerContentText(message.content)).trim();
+      const text = plannerContentText(message.content).trim();
       const id = entryId && (execution ? `session_user_${entryId}` : `session_user_${state.source}_${entryId}`);
       if (id && currentItems.some(item => item.id === id)) return;
       const images = imageContent(message.content);
@@ -370,7 +366,7 @@ export function parseTranscriptChunkLines(
     if (message.role === "toolResult") {
       const result = { content: message.content, details: message.details, piNResultBody: message.piNResultBody };
       const rawResultRange = parseRawRange(message.piNRawRange) ?? envelopeRawRange;
-      settleToolCall(message.toolCallId, message.toolName || "tool", result, !!message.isError, message.durationMs, {
+      settleToolCall(message.toolCallId, message.toolName || "tool", result, message.isError, message.durationMs, {
         parentToolCallId: message.parentToolCallId,
         codeModeChildren: recordedNestedTools(message),
         rawResultRange,
@@ -430,12 +426,14 @@ export function parseTranscriptChunkLines(
     if (!line && !state.inFinalResponse) continue;
     const leadingFragment = state.leadingFragment;
     state.leadingFragment = false;
+    if (state.inFinalResponse && singleSource) {
+      appendFinalResponseLine(rawLine);
+      continue;
+    }
     let parsedJson = false;
     try {
       const event = JSON.parse(line);
-      // Final response is the terminal plain-text suffix of an execution, not
-      // JSONL. Even valid JSON (including event-shaped examples) is Markdown
-      // content here; only an explicit source boundary can resume event parsing.
+      // Only a composed Planner history can switch to another source.
       if (state.inFinalResponse && event?.type !== RecordType.Source) {
         appendFinalResponseLine(rawLine);
         continue;
@@ -447,6 +445,7 @@ export function parseTranscriptChunkLines(
           event.type === RecordType.ProcessExited || event.type === RecordType.Source ||
           (event.type === RecordType.MessageEnd && event.message?.role !== "assistant"))) state.leadingToolIds = null;
       if (event.type === RecordType.Source) {
+        if (singleSource) continue;
         resetThinkingTags();
         state.source = event.planningId || "planner";
         state.pendingUserStart = false;
@@ -478,7 +477,7 @@ export function parseTranscriptChunkLines(
           ? event.piNRequestId : undefined;
         if (!piNRequestId && options.onlyTaggedUserTurns) continue;
         const content = user.content;
-        const display = stripPlannerContext(plannerContentText(content)).trim();
+        const display = plannerContentText(content).trim();
         if (event.type === RecordType.MessageEnd) {
           if (state.pendingUserStart || (messageId && state.userMessageStarts.has(messageId))) {
             state.pendingUserStart = false;
@@ -526,7 +525,7 @@ export function parseTranscriptChunkLines(
       }
 
       const thinkingEvent = event[TRANSCRIPT.delta.body];
-      if (event.type === RecordType.MessageDelta && thinkingEvent?.type === "toolcall_start") {
+      if (event.type === RecordType.MessageDelta && thinkingEvent?.type === DeltaType.CallStart) {
         currentItems = closeThinkingItems(currentItems, state.assistantStartIndex);
         resetThinkingTags();
         addToolCall(thinkingEvent.id, thinkingEvent.toolName || "tool", {},
@@ -534,7 +533,7 @@ export function parseTranscriptChunkLines(
         continue;
       }
 
-      if (event.type === RecordType.MessageDelta && thinkingEvent?.type === "toolcall_end" && thinkingEvent.toolCall) {
+      if (event.type === RecordType.MessageDelta && thinkingEvent?.type === DeltaType.CallEnd && thinkingEvent.toolCall) {
         currentItems = closeThinkingItems(currentItems, state.assistantStartIndex);
         resetThinkingTags();
         const tool = thinkingEvent.toolCall;
@@ -546,13 +545,13 @@ export function parseTranscriptChunkLines(
       }
 
       if (event.type === RecordType.MessageDelta &&
-        ["thinking_start", "thinking_delta", "thinking_end"].includes(thinkingEvent?.type)) {
+        [DeltaType.ThinkingStart, DeltaType.Thinking, DeltaType.ThinkingEnd].includes(thinkingEvent?.type)) {
         const thinkId = rowId("think");
         currentItems = updateThinkingItems(currentItems, thinkingEvent, state.assistantStartIndex, thinkId);
         continue;
       }
 
-      if (event.type === RecordType.MessageDelta && thinkingEvent?.type === "text_delta") {
+      if (event.type === RecordType.MessageDelta && thinkingEvent?.type === DeltaType.Text) {
         visitThinkingTagDelta(thinkingEvent.delta || "", state, appendAssistantPart);
         markFirstText(currentItems, state.assistantStartIndex, event.piNTiming);
         continue;
@@ -590,7 +589,7 @@ export function parseTranscriptChunkLines(
       }
 
       if (event.type === RecordType.ToolOutcome) {
-        settleToolCall(event.toolCallId, event.toolName || "tool", event.result, !!event.isError, event.durationMs, {
+        settleToolCall(event.toolCallId, event.toolName || "tool", event.result, event.isError, event.durationMs, {
           parentToolCallId: event.parentToolCallId,
           fileEvidence: event,
           rawResultRange: parseRawRange(event.piNRawRange),
@@ -617,7 +616,7 @@ export function parseTranscriptChunkLines(
           const orphanResult = typeof id === "string" && id &&
             (toolReadImage(message.toolName, message.content) ||
               (message.toolName === "codemode" && (message.details?.backgroundStatus ||
-                message.details?.piNCalls?.issues?.length || message.details?.piNCalls?.models?.length || message.details?.calls?.length)))
+                message.details?.piNCalls?.issues?.length || message.details?.piNCalls?.models?.length || message.details?.piNCalls?.tools?.length)))
             && findToolCallIndex(currentItems, id) < 0 && (!tailItems || findToolCallIndex(tailItems, id) < 0);
           if (message.piNResultBody || pendingTools.has(id) || orphanResult) {
             pushSessionMessage(message, undefined, undefined, rawRange);
@@ -736,7 +735,7 @@ export function parseTranscriptChunkLines(
         continue;
       }
       const cleanLine = line.replace(/\u001b\[[0-9;]*m/g, "").trim();
-      if (cleanLine === "── Final response ──") {
+      if (cleanLine === TRANSCRIPT.finalResponseMarker) {
         resetThinkingTags();
         const lastUserIndex = currentItems.map(item => item.role).lastIndexOf("user");
         const currentTurnItems = lastUserIndex >= 0 ? currentItems.slice(lastUserIndex + 1) : currentItems;

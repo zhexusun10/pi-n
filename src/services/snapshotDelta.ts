@@ -196,7 +196,14 @@ function validSource(snapshot: WireSnapshot, index: number, source: NonNullable<
   if (source.kind === 'planning') {
     const id = source.planningId;
     if (snapshot.plannerHistory?.removedPlanningIds.includes(id)) return false;
-    const first = snapshot.turnOutcome.status === 'awaiting_approval' ? index : 0;
+    const approval = snapshot.turnOutcome.status === 'awaiting_approval';
+    if (approval) {
+      const proposal = snapshot.events[index];
+      if (proposal.type === 'planner_review_finished'
+        ? proposal.approval_required !== true
+        : snapshot.config?.autoApprove !== false) return false;
+    }
+    const first = approval ? index : 0;
     for (let i = index; i >= first; i--) {
       const event = snapshot.events[i], plan = event.planning;
       if (plan?.planningId !== id) continue;
@@ -238,12 +245,12 @@ function checkOutcome(snapshot: WireSnapshot, base?: Evidence) {
   if (notification === undefined) return;
   if (!record(notification) || notification.sequence !== key || Object.keys(notification).some(k => k !== 'sequence' && k !== 'source') ||
       (status !== 'completed' && status !== 'awaiting_approval') ||
-      (status === 'awaiting_approval' && (snapshot.config?.autoApprove !== false || !notification.source))) {
+      (status === 'awaiting_approval' && !notification.source)) {
     throw new Error('Invalid turn notification');
   }
   if (notification.source === undefined) return;
   const identity = replyKey(outcome);
-  if (base && base.replyKey === identity && snapshot.runId === base.runId && snapshot.executions === base.executions &&
+  if (status === 'completed' && base && base.replyKey === identity && snapshot.runId === base.runId && snapshot.executions === base.executions &&
       snapshot.mergers === base.mergers && snapshot.supersededExecutionIds === base.supersededExecutionIds &&
       snapshot.plannerHistory === base.plannerHistory && snapshot.executionHistory === base.executionHistory) return;
   const index = visibleEventIndex(snapshot.events, notification.sequence, snapshot.runId);

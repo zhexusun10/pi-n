@@ -197,6 +197,9 @@ pub struct Bootstrap {
     #[ts(optional, as = "Option<_>")]
     unavailable_conversation_ids: Vec<String>,
     data_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    previous_data_path: Option<String>,
     repository_info: Option<crate::workspace::WorkspaceDirectory>,
     #[ts(type = "Record<string, string>")]
     pub effective_role_models: std::collections::HashMap<String, String>,
@@ -294,7 +297,7 @@ fn bootstrap_projection(
     discover_repository: bool,
     include_conversations: bool,
 ) -> Result<Bootstrap, String> {
-    let (root, snapshot, runs, event_config, app, active_id) = {
+    let (root, previous_data_path, snapshot, runs, event_config, saved, active_id) = {
         let runtime = service.runtime.lock().map_err(|error| error.to_string())?;
         // Capture the owner with its snapshot. Other services can run newer
         // Planners for entirely different projects in the same data directory.
@@ -306,10 +309,13 @@ fn bootstrap_projection(
         let snapshot = snapshot_wire(&runtime.state, metadata)?;
         (
             runtime.root.clone(),
+            runtime.app.previous_data_dir.as_deref()
+                .filter(|_| include_conversations)
+                .map(|path| crate::native::host_path(path).to_string_lossy().into_owned()),
             snapshot,
             runtime.store.runs()?,
             runtime.state.config.clone(),
-            runtime.app.clone(),
+            runtime.store.settings()?,
             active_id,
         )
     };
@@ -318,7 +324,7 @@ fn bootstrap_projection(
     let detected_repo = discover_repository
         .then(|| crate::workspace::inspect_directory(None).ok().flatten())
         .flatten();
-    let saved_settings = app.settings.startup(|| {
+    let saved_settings = crate::runtime::startup_settings(saved, || {
         active_id.and_then(|id| {
             let path = root.join("planning").join(id).join("request.json");
             let bytes = fs::read(crate::path_safety::real_child_path(&root, &path, true).ok()??).ok()?;
@@ -412,6 +418,7 @@ fn bootstrap_projection(
         conversations,
         unavailable_conversation_ids,
         data_path: crate::native::host_path(&root).to_string_lossy().into(),
+        previous_data_path,
         repository_info,
         effective_role_models,
         env_overrides,
@@ -801,9 +808,11 @@ fn watch_stdin_for_shutdown<R: BufRead>(mut reader: R) {
 /// and large snapshot serialization are not prerequisites for warming engines.
 #[cfg(any(not(feature = "fixture"), test))]
 fn configured_prewarm_config(runtime: &Runtime) -> Option<Config> {
-    runtime.app.settings.startup(|| runtime.state.config.clone())
-        .filter(|s| s.prewarm)
-        .map(|s| s.config)
+    let settings = crate::runtime::startup_settings(runtime.store.settings().ok()?, || runtime.state.config.clone())?;
+    let config = settings.config;
+    let has_model = !config.model.is_empty()
+        || config.role_models.get("planner").is_some_and(|s| !s.model.is_empty());
+    (!settings.hide_compile_mode && !config.repository.trim().is_empty() && has_model).then_some(config)
 }
 
 #[cfg(not(feature = "fixture"))]
@@ -879,8 +888,7 @@ pub fn run_with_options(options: ServerOptions) -> Result<(), String> {
     std::env::set_var("PI_N_DATA_DIR", &directory.root);
     let runtime = directory.open(!lazy_primary)?;
     #[cfg(not(feature = "fixture"))]
-    crate::engine::set_compile_prewarm_enabled(!runtime.app.settings.load_settings()
-        .ok().flatten().is_some_and(|s| s.hide_compile_mode));
+    crate::engine::set_compile_prewarm_enabled(!runtime.store.settings()?.is_some_and(|s| s.hide_compile_mode));
     let root = runtime.root.clone();
     let extension = root.join("pi-n-planner.ts");
     // Format refusal precedes replacement of any persisted adapter resource.

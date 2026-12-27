@@ -13,7 +13,7 @@ try {
   const directory = String.raw`D:\用户 文件\@@CURRENT@@\$1\ambient-hooks\owner\draft-42`;
   const destination = {
     definitionPath: `${directory}\\hook.json`, scriptsDirectory: `${directory}\\scripts`,
-    localData: `${directory}\\localData`, statusPath: `${directory}\\hook-status.json`, dataRoot: '/unrelated/root',
+    localData: `${directory}\\localData`, dataRoot: '/unrelated/root',
     referenceDirectory: `${directory}\\reference`, modelCatalogPath: `${directory}\\models.jsonl`,
   };
   const description = '保留 @@DATA@@、$& 和 {{payload.ref}}\n\n---\n\n不要替换 @@CHECK@@';
@@ -22,11 +22,13 @@ try {
     const render = (context, form = {}) => ambientHookPrompt(
       { ...destination, checkCommand, ...context }, { description, ...form }, language);
     const prompt = render({});
-    assert.equal(ambientHookSummary(prompt), `Ambient Hook · ${description}`);
+    const prefix = `Ambient Hook · ${description}\n\n---\n\n`;
+    assert.ok(prompt.startsWith(prefix));
+    assert.equal(ambientHookSummary(prompt), description);
     assert.equal(authoredHookId(prompt), 'draft-42');
-    const guide = prompt.slice(ambientHookSummary(prompt).length);
+    const guide = prompt.slice(prefix.length);
     assert.equal(guide.split('\n').filter(line => line === checkCommand).length, 1);
-    assert.ok(!guide.includes(destination.statusPath));
+    assert.doesNotMatch(guide, /hook-status\.json/);
     assert.match(guide, /(?:必须有 on.*至少设置 handler 或 prompt|include on and at least one of handler or prompt)/);
     assert.ok(guide.includes(language === 'zh-CN' ? '"handler":"处理脚本路径"' : '"handler":"path to handler script"'));
     assert.ok(guide.includes(language === 'zh-CN' ? '"listen":{"stdout":"监听脚本路径"}' : '"listen":{"stdout":"path to listener script"}'));
@@ -59,8 +61,7 @@ try {
     assert.doesNotMatch(guide, /undefined|wakeEvent|triggerScript|dynamicPrompt|matchFields|targetRunId|thinkingLevels|\/unrelated\/root/);
     assert.doesNotMatch(guide, /models\.jsonl|PI_N_HOOK_TOKEN|Authorization:/);
 
-    const fallback = render({ checkCommand: undefined });
-    assert.ok(fallback.includes(destination.statusPath) && !fallback.includes('--check-hook'));
+    assert.throws(() => render({ checkCommand: undefined }), /missing check command/);
     const compile = render({ currentRunId: 'compile-42', currentMode: 'compile' });
     assert.ok(compile.includes('compile-42') && compile.includes('"target":"current"') && compile.includes('PI_N_ACTIVE_RUN_ID'));
     assert.match(compile, /Compile.*(?:不是本次编写的|not the writing) Direct/);
@@ -76,5 +77,5 @@ try {
     assert.match(selected, /run-42.*(?:不是本次编写的|not the writing) Direct/);
     assert.ok(selected.includes('"target":"current"') && !selected.includes('PI_N_ACTIVE_RUN_ID'));
   }
-  console.log('Live Hook prompts: literal requests, binding, check command and status fallback verified.');
+  console.log('Live Hook prompts: literal requests, binding and required check command verified.');
 } finally { await server.close(); }

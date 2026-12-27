@@ -375,7 +375,7 @@ fn node_message_delivery_stale_intervene_and_consecutive_steers_use_one_live_wri
     fs::write(&script, r#"import json, sys, time
 first = json.loads(sys.stdin.readline())
 assert first['message'] == 'original'
-print(json.dumps({'type':'response','command':'prompt','success':True}), flush=True)
+print(json.dumps({'type':'response','command':'prompt','id':first['id'],'success':True,'data':{'disposition':'started'}}), flush=True)
 print(json.dumps({'type':'tool_execution_start'}), flush=True)
 for index, expected in enumerate(['stale browser message', 'same', 'same']):
     message = json.loads(sys.stdin.readline())
@@ -386,7 +386,7 @@ for index, expected in enumerate(['stale browser message', 'same', 'same']):
     # A long tool turn may not acknowledge promptly. Control must return after
     # delivery instead of blocking the HTTP worker on this response.
     time.sleep(1.2)
-    print(json.dumps({'type':'response','id':message['id'],'command':'prompt','success':True}), flush=True)
+    print(json.dumps({'type':'response','id':message['id'],'command':'prompt','success':True,'data':{'disposition':'queued'}}), flush=True)
 print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[{'type':'text','text':'all received'}]}}), flush=True)
 print(json.dumps({'type':'agent_settled'}), flush=True)
 sys.stdin.read()
@@ -440,11 +440,12 @@ sys.stdin.read()
                 extension: None,
                 tools: None,
                 session_id: None,
-                extra_args: vec![],
-                environment: vec![
-                    ("PI_N_TEST_NODE_RPC", "1".into()),
-                    ("PI_N_NODE_EXECUTION_ID", job.execution.id.clone()),
-                ],
+                thinking: None,
+                binding: crate::engine::ExecutionBinding {
+                    execution_id: Some(job.execution.id.clone()),
+                    test_environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+                    ..Default::default()
+                },
                 system_prompt: None,
                 images: None,
             },
@@ -716,9 +717,13 @@ for line in sys.stdin:
             crate::engine::run_pi(crate::engine::PiRequest {
                 role: PiRole::NodeAgent, config: &config, cwd: &root, task: "original".into(),
                 session_dir: &root.join("session"), extension: None, tools: None, session_id: None,
-                extra_args: vec![], system_prompt: None, images: None,
-                environment: vec![("PI_N_TEST_NODE_RPC","1".into()), ("PI_N_NODE_EXECUTION_ID",b),
-                    ("PI_N_ACTIVE_RUN_ID", run)],
+                thinking: None, system_prompt: None, images: None,
+                binding: crate::engine::ExecutionBinding {
+                    execution_id: Some(b),
+                    run_id: Some(run),
+                    test_environment: vec![("PI_N_TEST_NODE_RPC","1".into())],
+                    ..Default::default()
+                },
             }, |line| {
                 if line.contains("tool_execution_start") {
                     signal.send(()).unwrap();

@@ -19,18 +19,17 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 let input = ''; for await (const chunk of process.stdin) input += chunk;
   if (process.env.PI_N_MODE === 'planner') {
-  const rework = `Modifying the task of a node marked completed or awaiting_integration re-runs that node in a fresh session and invalidates all its downstream dependents (they re-run their previous tasks with the updated dependencies' workspace states); unrelated branches keep their work.`;
+  const frame = input.startsWith('\0pi-n-v1:') ? JSON.parse(input.slice('\0pi-n-v1:'.length)) : undefined;
+  const withRework = frame?.kind === 'plannerRework' && !!frame.note && frame.requestId === null;
   if (input.includes('Current graph node status:') || input.includes('You are now at '))
     throw Error('Planner follow-up must not inject workspace announcements or node status lists');
-  const withRework = input === `${rework}\n\nadditional information`;
-  const bare = input === 'additional information';
-  if (!withRework && !bare)
-    throw Error('Planner follow-up must be either the one-shot rework note or a bare instruction');
+  if ((withRework ? frame.text : input) !== 'additional information')
+    throw Error('Planner follow-up must preserve the user text');
   const arg = name => process.argv[process.argv.indexOf(name)+1];
   const directory = arg('--session-dir'), id = arg('--session-id');
   const file = path.join(directory, `pi_n_${id}.jsonl`);
   const priorTurn = fs.existsSync(file) && fs.readFileSync(file, 'utf8').includes('preserved history');
-  if (input.includes(rework) !== !priorTurn)
+  if (withRework !== !priorTurn)
     throw Error('Planner rework note must appear only on the first follow-up');
   if (!fs.existsSync(file)) fs.writeFileSync(file, JSON.stringify({type:'session',version:3,piNFormat:1,piNRunId:process.env.PI_N_ACTIVE_RUN_ID,id,cwd:process.cwd()})+'\n');
   const header = JSON.parse(fs.readFileSync(file,'utf8').split('\n')[0]);

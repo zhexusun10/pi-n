@@ -37,8 +37,8 @@ pub struct PreparedBranch {
     /// Chronological position of the edited turn among every user turn in the
     /// session tree whose text matched, abandoned branches included.
     pub selected_occurrence: usize,
-    /// Only the goal extension's actual launch marks the persisted user entry.
-    selected_goal: bool,
+    /// The invocation recorded by a marked task, including Pi's disambiguator.
+    selected_task: Option<String>,
 }
 
 /// Editing text must never turn a quoted command into a new invocation. Only
@@ -49,12 +49,10 @@ pub(crate) fn literal_slash_for_edit(
     has_images: bool,
 ) -> bool {
     let text = instruction.trim();
-    let repeat_goal = branch.is_some_and(|entry| entry.selected_goal)
-        && !has_images
-        && text.strip_prefix("/goal").is_some_and(|args| {
-            args.starts_with([' ', '\t']) && !args.trim().is_empty()
-        });
-    text.starts_with('/') && !repeat_goal
+    let selected = branch.and_then(|entry| entry.selected_task.as_deref());
+    let repeat = !has_images && text.split_once([' ', '\t'])
+        .is_some_and(|(name, args)| selected == Some(name) && !args.trim().is_empty());
+    text.starts_with('/') && !repeat
 }
 
 impl PreparedBranch {
@@ -559,7 +557,9 @@ pub(crate) struct PlannerUser {
 }
 
 fn planner_user(message: &Value) -> Option<PlannerUser> {
-    if message["role"] != "user" {
+    if message["role"] != "user"
+        || crate::session_metadata::PlannerContext::from_message(message).ok()?.is_some_and(|c| c.is_review())
+    {
         return None;
     }
     let timestamp = message["timestamp"].as_u64();
@@ -834,7 +834,7 @@ pub(crate) fn execution_users(output: &str) -> Result<Vec<ExecutionUser>, String
     for line in output.split_inclusive('\n') {
         let offset = cursor;
         cursor += line.len();
-        if line.trim_end() == "── Final response ──" {
+        if crate::transcript::is_final_response(line) {
             break;
         }
         if !line.contains("\"user\"") {
@@ -922,7 +922,7 @@ pub struct UserBranch {
     writer: SessionPin,
     writer_index: edit_tree::WriterIndex,
     ancestors: Vec<SessionPin>,
-    selected_goal: bool,
+    selected_task: Option<String>,
     pub(crate) selected_id: String,
     /// None keeps the entire tip for an input which never reached Pi.
     selected_index: Option<usize>,
@@ -987,7 +987,7 @@ fn retain_tip(tree: EditTree, run: &str, first_turn: bool) -> Result<UserBranch,
     Ok(UserBranch {
         writer: tree.pin,
         ancestors: Vec::new(),
-        selected_goal: false,
+        selected_task: None,
         selected_id: leaf.clone().unwrap_or_else(|| "root".into()),
         selected_index: None,
         selected_timestamp: None,
@@ -1033,11 +1033,8 @@ fn matches_user_text(text: &str, old_text: &str, planner: bool) -> bool {
     if !planner {
         return false;
     }
-    // Only exact current transport notes can be removed from a user turn.
-    let body = normalized.split_once("\n\n")
-        .filter(|(note, _)| matches!(*note,
-            crate::planner_protocol::PLANNER_REWORK_NOTE | crate::planner_protocol::SHARED_REWORK_NOTE))
-        .map_or(normalized, |(_, body)| body).trim();
+    // Model-only Planner context is never part of the editable message.
+    let body = normalized.trim();
     body == old_text || crate::attachment_mentions::strip_leading_managed_mentions(body) == old_text
 }
 
@@ -1198,7 +1195,7 @@ fn prepare_user_branch(
     Ok(UserBranch {
         writer: tree.pin,
         ancestors: Vec::new(),
-        selected_goal: user.goal,
+        selected_task: user.goal.then(|| old_text.split_whitespace().next().unwrap_or_default().to_owned()),
         selected_id: selected.id.to_string(),
         selected_index: Some(candidate),
         selected_timestamp: user.timestamp,
@@ -1268,7 +1265,7 @@ impl UserBranch {
             first_user_turn: self.first_user_turn,
             selected_timestamp: self.selected_timestamp,
             selected_occurrence: self.selected_occurrence,
-            selected_goal: self.selected_goal,
+            selected_task: self.selected_task,
         })
     }
 }
@@ -1799,22 +1796,79 @@ mod tests {
     }
 
     #[test]
-    fn planner_rework_notes_do_not_break_history_edits() {
-        for note in [crate::planner_protocol::PLANNER_REWORK_NOTE, crate::planner_protocol::SHARED_REWORK_NOTE] {
+    fn planner_edits_match_the_actual_turn_independently_of_model_context() {
+        for (text, context) in [
+            ("revise".to_string(), Some(json!({"kind":"rework","note":"arbitrary guidance"}))),
+            (format!("{}\n\nrevise", crate::planner_protocol::SHARED_REWORK_NOTE), None),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let id = Uuid::new_v4().to_string();
             let path = dir.path().join(format!("test_{id}.jsonl"));
+            let mut message = json!({"role":"user","content":text,"timestamp":1});
+            if let Some(context) = context { message["piNPlannerContext"] = context; }
             fs::write(&path, [
                 json!({"type":"session", "id":id, "cwd":dir.path()}),
-                json!({"type":"message", "id":"turn", "parentId":null,
-                    "message":{"role":"user", "content":format!("{note}\n\nrevise"), "timestamp":1}}),
+                json!({"type":"message", "id":"turn", "parentId":null, "message":message}),
             ].iter().map(|entry| format!("{entry}\n")).collect::<String>()).unwrap();
-            prepare_planner_user_branch(dir.path(), &id, dir.path(), "revise", None)
-                .unwrap()
-                .commit()
-                .unwrap()
-                .rollback()
-                .unwrap();
+            if text != "revise" {
+                assert!(prepare_planner_user_branch(dir.path(), &id, dir.path(), "revise", None).is_err());
+            }
+            prepare_planner_user_branch(dir.path(), &id, dir.path(), &text, None)
+                .unwrap().commit().unwrap().rollback().unwrap();
+        }
+    }
+
+    #[test]
+    fn planner_context_survives_native_forks_but_never_becomes_editable_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let id = Uuid::new_v4().to_string();
+        let path = dir.join(format!("pi_n_{id}.jsonl"));
+        let review = json!({"role":"user","piNPlannerContext":{"kind":"review"},"content":"host-only"});
+        let input = json!({"role":"user","timestamp":2,"piNPlannerContext":{"kind":"rework","note":"model-only"},"content":"human"});
+        assert!(planner_user(&review).is_none(), "review cannot prove delivery of a replacement");
+        assert_eq!(planner_user(&input).unwrap().text, "human");
+        let source = [
+            json!({"type":"session","id":id,"version":3,"piNFormat":1,"piNRunId":id,"cwd":dir}),
+            json!({"type":"message","id":"first","parentId":null,"message":{"role":"user","timestamp":1,"content":"opening"}}),
+            json!({"type":"message","id":"review","parentId":"first","message":review}),
+            json!({"type":"message","id":"input","parentId":"review","message":input}),
+            json!({"type":"message","id":"answer","parentId":"input","message":{"role":"assistant","timestamp":3,"stopReason":"stop","content":[]}}),
+        ].iter().map(|entry| format!("{entry}\n")).collect::<String>();
+        fs::write(&path, &source).unwrap();
+        let fork = Uuid::new_v4().to_string();
+        let mut prefix = conversation::parse_prefix(&source, &path, &id, &id, None, &[]).unwrap();
+        let history = prefix.save(dir, dir, &path, dir, &fork, conversation::Destination::Planner, |_| Ok(())).unwrap();
+        assert!(history.output.contains("human"));
+        assert!(!history.output.contains("piNPlannerContext") && !history.output.contains("host-only")
+            && !history.output.contains("model-only"));
+        let native = fs::read_to_string(dir.join(format!("pi_n_{fork}.jsonl"))).unwrap();
+        assert!(native.contains("model-only") && native.contains("host-only"));
+        let unsupported = source.replace("\"kind\":\"rework\"", "\"kind\":\"unknown\"");
+        assert!(conversation::parse_prefix(&unsupported, &path, &id, &id, None, &[]).is_err());
+        let before = conversation::Checkpoint { execution_id: None, entry_id: Some("answer".into()), timestamp: None };
+        let suffix = format!("{source}{}\n", json!({"id":"later","parentId":"answer","type":"message",
+            "message":{"role":"user","piNPlannerContext":{"kind":"unknown"}}}));
+        assert!(conversation::parse_prefix(&suffix, &path, &id, &id, Some(&before), &[]).is_ok());
+        assert_eq!(fs::read_to_string(path).unwrap(), source);
+    }
+
+    #[test]
+    fn planner_review_cannot_be_edited_by_quoting_its_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4().to_string();
+        let path = dir.path().join(format!("test_{id}.jsonl"));
+        for context in [json!({"kind":"review"}), json!({"kind":"unrecognized"}),
+            json!({"kind":"rework","note":""}), json!({"kind":"review","note":"ambiguous"})] {
+            fs::write(&path, [
+                json!({"type":"session", "id":id, "cwd":dir.path()}),
+                json!({"type":"message", "id":"turn", "parentId":null, "message":{
+                    "role":"user", "content":"same", "timestamp":1, "piNPlannerContext":context
+                }}),
+            ].iter().map(|entry| format!("{entry}\n")).collect::<String>()).unwrap();
+            let before = fs::read(&path).unwrap();
+            assert!(prepare_planner_user_branch(dir.path(), &id, dir.path(), "same", None).is_err());
+            assert_eq!(fs::read(&path).unwrap(), before);
         }
     }
 

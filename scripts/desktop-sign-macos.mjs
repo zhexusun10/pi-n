@@ -67,16 +67,6 @@ export function isMachOBinary(filePath) {
   }
 }
 
-/**
- * Returns true if `filePath` is a Git-tracked file inside a live `pi/` Git
- * checkout (outside `pi/node_modules/`). Mutating tracked `pi` files in place
- * with `codesign` would dirty `git status` and fail `pi-baseline.mjs verify`.
- *
- * Lean desktop bundles omit `runtime/pi/.git` and verify `runtime/pi/` via
- * `.pi-n-pi-runtime-manifest.json`, so native prebuilds such as
- * `darwin-platform.node` MUST be signed for Apple notarization and the bundled
- * manifest re-sealed before signing the outer `.app` bundle.
- */
 export function isTrackedPiCheckoutFile(filePath) {
   const normalized = filePath.replaceAll('\\', '/');
   const marker = '/runtime/pi/';
@@ -88,12 +78,6 @@ export function isTrackedPiCheckoutFile(filePath) {
   return existsSync(join(piRoot, '.git'));
 }
 
-/**
- * Re-seal `Contents/Resources/runtime/pi/.pi-n-pi-runtime-manifest.json`
- * after signing nested Mach-O binaries (such as `darwin-platform.node`) so
- * bundled Pi integrity verification matches the signed bytes and the outer
- * `.app` signature covers the updated manifest.
- */
 export function resealBundledPiManifest(appBundlePath) {
   const bundledPiDir = join(resolve(appBundlePath), 'Contents', 'Resources', 'runtime', 'pi');
   const manifestPath = join(bundledPiDir, BUNDLED_PI_MANIFEST_FILE);

@@ -377,6 +377,40 @@ fn deletion_removes_sessions_mergers_planning_and_planner_sessions_only_for_its_
     assert!(runtime.store.pending_cleanups().unwrap().is_empty());
 }
 
+#[cfg(not(feature = "fixture"))]
+#[test]
+fn published_command_checkout_reopens_only_a_released_slot_for_its_last_writer() {
+    use crate::{model::RunPhase, workspace};
+    let (_temp, source, mut runtime) = setup();
+    workspace::git(&source, &["add", "-A"]).unwrap();
+    workspace::git(&source, &["commit", "-q", "-m", "base"]).unwrap();
+    let head = workspace::git(&source, &["rev-parse", "HEAD"]).unwrap();
+    let root = workspace::workspaces_parent(&runtime.root)
+        .join(".pi-n-worktrees").join(&runtime.state.run_id);
+    let slot = root.join("task");
+    let mut writer = execution(&runtime, "owner");
+    writer.worktree = workspace::normalize_workspace_display_path(&slot);
+    writer.status = "completed".into();
+    writer.after = Some(head.clone());
+    runtime.state.executions.push(writer.clone());
+    runtime.state.phase = RunPhase::Completed;
+    assert!(runtime.command_checkout(&writer, &source).is_err());
+    runtime.state.published_heads.push(head);
+    let reopen = runtime.command_checkout(&writer, &source).unwrap().unwrap();
+    fs::write(source.join("user.txt"), "changed since publication").unwrap();
+    reopen().unwrap();
+    assert!(workspace::has_private_git(&slot));
+    assert_eq!(fs::read_to_string(slot.join("user.txt")).unwrap(), "changed since publication");
+    fs::write(slot.join("user.txt"), "private change").unwrap();
+    assert!(runtime.command_checkout(&writer, &source).unwrap().is_none());
+    let mut next = writer.clone();
+    next.id = "replacement".into();
+    runtime.state.executions.push(next);
+    assert!(runtime.command_checkout(&writer, &source).is_err());
+    assert_eq!(fs::read_to_string(slot.join("user.txt")).unwrap(), "private change");
+    assert_eq!(fs::read_to_string(source.join("user.txt")).unwrap(), "changed since publication");
+}
+
 #[cfg(feature = "fixture")]
 #[test]
 fn completed_git_graphs_release_the_shadow_while_conversations_still_exist() {
@@ -1238,9 +1272,6 @@ fn intermediate_publication_retires_idle_slots_for_4_to_1_and_keeps_hot_slots_fo
     crate::cleanup::detached::drain(&runtime.root, &runtime.store).unwrap();
     assert!(runtime.store.detached_workspaces().unwrap().is_empty());
 
-    // Case 2: 8 -> 4. After 8 nodes deliver, 4 downstream nodes are immediately
-    // ready as a private batch, so 4 hot slots are preserved and 4 excess slots
-    // are retired.
     let (_temp2, source2, mut runtime2) = setup();
     let parents: Vec<String> = (1..=8).map(|i| format!("p{i}")).collect();
     let children: Vec<String> = (1..=4).map(|i| format!("c{i}")).collect();
@@ -1832,7 +1863,6 @@ fn manual_graph_revision_shrinks_excess_idle_slots() {
             },
         ])
         .unwrap();
-    // With 4 ready children (c1..c4), all 4 slots are kept hot.
     runtime.retire_idle_workspace_slots().unwrap();
     assert_eq!(slots.iter().filter(|s| s.is_dir()).count(), 4);
 

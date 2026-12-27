@@ -19,6 +19,7 @@ import { useComposerCommands } from "../../hooks/useComposerCommands";
 import { ComposerModels, parseSlashCommand } from "../../services/composerCommands";
 import { ExtensionCommandUI } from "./ExtensionCommandUI";
 import { ComposerNotice } from "./ComposerNotice";
+import { SessionDisplay, SessionPanel, SessionStatus } from "./SessionDisplay";
 import { ComposerModelSelector } from "./ComposerModelSelector";
 import { ComposerTools } from "./prompt-input/ComposerTools";
 import { ImagePreviewModal } from "../modals/ImagePreviewModal";
@@ -26,7 +27,7 @@ import { LazyScopedModelsModal } from "../modals/lazyDialogs";
 import { ImageContextMenu } from "./ImageContextMenu";
 import type { ContextMenuAnchor } from "./context-menu";
 import { prepareSubmission } from "./prompt-input/prepareSubmission";
-import { beginSubmission } from "../../features/conversation/application/submission";
+import { beginSubmission, commandSubmission } from "../../features/conversation/application/submission";
 import type { ImageAttachment } from "../../types";
 import {
   ModeSelectorSlot,
@@ -41,8 +42,8 @@ import {
 } from "./prompt-input/shared";
 import { usePromptLayoutMotion } from "./prompt-input/usePromptLayoutMotion";
 import { usePromptSuggestions } from "./prompt-input/usePromptSuggestions";
+import { usePiEditor } from "./prompt-input/usePiEditor";
 import { usePromptAttachments } from "./prompt-input/usePromptAttachments";
-import { PromptSuggestionsPopover } from "./prompt-input/PromptSuggestionsPopover";
 import { PromptAttachmentsPreview } from "./prompt-input/PromptAttachmentsPreview";
 
 export { PROMPT_BOX_RESIZE_DURATION };
@@ -195,11 +196,12 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     const animateSendArrowRef = useRef(false);
     const submittedWithTextRef = useRef(false);
     const composingRef = useRef(false);
+    const [composing, setComposing] = useState(false);
     const compositionEndedAtRef = useRef(0);
     const mountedRef = useRef(true);
     const [attachmentError, setAttachmentError] = useState("");
     const [commandError, setCommandError] = useState("");
-    const [dismissedTrigger, setDismissedTrigger] = useState<{ mode: "@" | "/"; start: number; query?: string } | null>(null);
+    const [dismissedTrigger, setDismissedTrigger] = useState<{ mode: "@" | "/" | "plugin"; start: number; query?: string } | null>(null);
     useEffect(() => {
       mountedRef.current = true;
       return () => {
@@ -277,21 +279,26 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     const hasDraft = hasText || hasAttachment;
     const actionPending = isSubmitting || isPreparing || recall.pending;
     const inputLocked = disabled || busyProp || actionPending;
-    const setCommandText = (text: string) => {
+    const piEditor = usePiEditor(currentText, cursorPos, inputLocked || isTogglingFast || composing,
+      internalTextareaRef, setCommandError);
+    const setCommandText = (text: string, caret = text.length) => {
+      piEditor.setSelectionEnd(null);
       setInternalValue(text);
       onChange?.({ target: { value: text } } as React.ChangeEvent<HTMLTextAreaElement>);
-      setCursorPos(text.length);
+      setCursorPos(caret);
       setDismissedTrigger(null);
       requestAnimationFrame(() => {
-        internalTextareaRef.current?.focus();
-        internalTextareaRef.current?.setSelectionRange(text.length, text.length);
+        const el = internalTextareaRef.current;
+        if (!el || el.value !== text) return;
+        el.focus();
+        el.setSelectionRange(caret, caret);
       });
     };
-    const extensionKey = ComposerDrafts.extensionKey(key, planMode);
+    const extensionKey = JSON.stringify([key, planMode]);
     const textRef = useRef(currentText);
     textRef.current = currentText;
-    // Only typed slashes open suggestions or enable other commands. A complete
-    // /goal task survives paste, undo and remounts even when keystroke state doesn't.
+    // Only typed slashes open suggestions. The catalog decides whether a
+    // complete task can also be invoked after paste, undo or remounting.
     const [typedSlashKey, setTypedSlashKey] = useState<string | null>(null);
     const typedSlash = typedSlashKey === (draftKey ?? "");
     const commandText = typedSlash ? currentText : "";
@@ -299,7 +306,20 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
       if (!draftText.startsWith("/")) setTypedSlashKey(null);
     }, [draftText]);
     const commands = useComposerCommands({ text: commandText, repository, runId, node, nodeSessionId, isMerger, planMode, liveOwner,
-      conversationModel, extensionDraftIds: drafts.extensionDraftIds, draftKey: extensionKey, setText: setCommandText,
+      conversationModel, drafts, draftKey: key, setText: setCommandText, idle: !busyProp && !disabled,
+      receive: !isSubmitting && !isBusy && !isTogglingFast && liveOwner === undefined && onSubmit ? async opening => {
+        if (submittingRef.current || !mountedRef.current) return false;
+        const generation = attachmentGenerationRef.current;
+        const current = () => mountedRef.current && generation === attachmentGenerationRef.current;
+        submittingRef.current = true;
+        setIsSubmitting(true);
+        try {
+          return await beginSubmission("send", {}, current, captureView).dispatch(request =>
+            onSubmit(opening.goal, { ...commandSubmission(request, opening, runId), preserveComposer: true }));
+        } finally {
+          if (current()) { submittingRef.current = false; setIsSubmitting(false); }
+        }
+      } : undefined,
     });
 
     const {
@@ -316,10 +336,11 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
       suggestionsListRef,
       keyboardNavRef,
       applySuggestion,
+      forceCompletion,
     } = usePromptSuggestions({
+      piEditor, typedSlash, composing,
       repository,
       draftText,
-      commandText,
       currentText,
       cursorPos,
       disabled,
@@ -367,6 +388,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
       setCommandError("");
       commands.clearNotice();
       const nextPos = e.target.selectionStart ?? nextVal.length;
+      piEditor.setSelectionEnd(null);
       const input = e.nativeEvent as InputEvent;
       if (!nextVal.startsWith("/")) setTypedSlashKey(null);
       else if (input.inputType === "insertText" && input.data?.startsWith("/") && nextPos === input.data.length) {
@@ -440,7 +462,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
       setCommandError("");
       commands.clearNotice();
       try {
-        await commands.execute(enabled ? "/fast on" : "/fast off", { fromFastToggle: true });
+        await commands.execute(enabled ? "on" : "off", { fromFastToggle: true });
       } catch (error) {
         if (isCurrent()) setCommandError(errorMessage(error));
       } finally {
@@ -516,25 +538,36 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
       // Capture the rendered attempt and draft before any command, upload or
       // image conversion can yield to another turn in the very same Run.
       const submission = beginSubmission("send", {
-        extensionDraftId: !runId && !node ? submitDrafts.extensionDraftIds.get(extensionKey) : undefined,
         interrupt: interrupt && !!liveOwner,
         mode: liveOwner ? (interrupt ? "steer" as const : streamingBehavior) : undefined,
       }, isCurrent, captureView);
       const clearSubmitted = submitDrafts.captureSubmission(submitKey);
       const parsed = parseSlashCommand(currentText);
-      const goalTask = parsed?.name === "goal" && !!parsed.args;
-      const slash = typedSlash || goalTask ? parsed : null;
+      const slash = typedSlash || (parsed?.args && commands.taskCandidate(parsed.name)) ? parsed : null;
+      let literal = !slash;
       if (slash && !slash.name.startsWith("skill:")) {
         commands.clearNotice();
         let promptCommand = false;
         try {
           const isDraftCurrent = () => isCurrent() && textRef.current === currentText;
-          const result = await commands.execute(trimmed, { hasAttachment, busy: isWorking, isDraftCurrent });
-          promptCommand = result === "prompt";
-          if (result === "handled") {
+          const result = await commands.execute(trimmed, { hasAttachment, busy: isWorking, isDraftCurrent, pasted: !typedSlash,
+            async startTurn(opening) {
+              if (!isDraftCurrent() || !onSubmit || destination === null ||
+                  ((runId || node) && destination?.kind !== "intervene" && destination?.kind !== "revision")) return false;
+              setIsAwaitingAcceptance(true);
+              try {
+                return await submission.dispatch(request =>
+                  onSubmit(opening.goal, commandSubmission(request, opening, runId)));
+              } finally {
+                if (isCurrent()) setIsAwaitingAcceptance(false);
+              }
+            },
+          });
+          literal = result === "literal";
+          promptCommand = result === "prompt" || literal;
+          if (result === "handled" || result === "submitted") {
             if (isDraftCurrent()) setCommandText("");
-            // Compile may have switched to a separate Direct before acknowledgement.
-            else if (slash.name === "ambienthook" && !isCurrent() && runId) clearSubmitted();
+            else if (result === "submitted" && !isCurrent() && runId) clearSubmitted();
           }
         } catch (error) {
           if (isCurrent()) setCommandError(errorMessage(error));
@@ -590,13 +623,16 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
         if (!isCurrent()) return;
         if (onSubmit) {
           setIsAwaitingAcceptance(true);
+          const extensionDraftId = await commands.sessionForSend();
+          if (!isCurrent()) return;
           if (wasExpandedBeforeSubmit) changeExpanded(false);
           const accepted = await submission.dispatch(request => onSubmit(combinedPrompt, {
             ...request,
+            extensionDraftId,
             files: externalFiles,
             images: combinedImages,
             rawText: trimmed,
-            literalSlash: !slash && combinedPrompt.startsWith("/") ? true : undefined,
+            literalSlash: literal && combinedPrompt.startsWith("/") ? true : undefined,
             displayText,
           }));
           if (accepted === false) {
@@ -746,6 +782,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
       }
       restProps.onKeyDown?.(e);
       if (e.defaultPrevented || composingRef.current) return;
+      if (!(e.key === "Enter" && Date.now() - compositionEndedAtRef.current < 50) && piEditor.handle(e)) return;
       const shortcut = composerShortcutKey(e.nativeEvent);
       if ((shortcut === "KeyQ" && onWithdraw) || shortcut === "KeyS") {
         e.preventDefault();
@@ -763,6 +800,11 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
       if (e.key === "Enter" && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
         e.preventDefault();
         if (!e.repeat && hasDraft) void handleSubmitAction(false, true);
+        return;
+      }
+      if (forceCompletion && e.key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        forceCompletion();
         return;
       }
       if (showSuggestions) {
@@ -832,6 +874,10 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     }, [sendButtonVisualKey]);
 
     const prompt = (
+      <SessionDisplay instance={commands.displayHome} repository={commands.commandRepository} mode={commands.commandMode}
+        onBinding={piEditor.onBinding}
+        editor={{ text: currentText, locked: inputLocked || isTogglingFast || composing, revision: piEditor.revision, write: setCommandText }}
+        runId={runId} node={node} sessionId={nodeSessionId} busy={isSubmitting || isTogglingFast}>
       <div
         ref={containerRef}
         className={`prompt-box-container ${compact ? "compact" : "landing"} ${isExpanded ? "expanded" : ""} ${disabled && !actionPending ? "disabled" : ""} ${isDraggingOver ? "dragging-over" : ""} ${className}`}
@@ -867,30 +913,6 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
             <LazyScopedModelsModal key="scoped-models-modal" onClose={commands.closeScopedModels} />
           )}
         </AnimatePresence>
-        {(commandError || commands.notice || commands.ui) && (
-          <div className="prompt-command-popover-stack" onClick={(e) => e.stopPropagation()}>
-            {(commandError || commands.notice) && <ComposerNotice text={commandError || commands.notice} error={!!commandError}
-              onClose={() => { setCommandError(""); commands.clearNotice(); }} />}
-            {commands.ui && <ExtensionCommandUI key={commands.ui.id} request={commands.ui} respond={commands.respond} />}
-          </div>
-        )}
-        {/* Floating Suggestion Popover above the PromptBox */}
-        <PromptSuggestionsPopover
-          showSuggestions={showSuggestions}
-          triggerMode={triggerMode}
-          triggerStart={triggerStart}
-          suggestions={suggestions}
-          activeIndex={activeIndex}
-          setActiveIndex={setActiveIndex}
-          activeItemRef={activeItemRef}
-          suggestionsListRef={suggestionsListRef}
-          commandsLoading={commands.commandsLoading}
-          commandsError={commands.commandsError}
-          refreshCommands={commands.refreshCommands}
-          dismissSuggestions={dismissSuggestions}
-          applySuggestion={applySuggestion}
-        />
-
         {/* Hidden File Input: allows text, code (ipynb, py, etc.), images, any single file */}
         <input
           type="file"
@@ -918,6 +940,17 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
           handleRemoveAttachment={handleRemoveAttachment}
           setRestoredImages={setRestoredImages}
         />
+        <SessionPanel
+          suggestions={showSuggestions ? {
+            triggerMode, triggerStart, suggestions, activeIndex, setActiveIndex, activeItemRef, suggestionsListRef,
+            commandsLoading: commands.commandsLoading, commandsError: commands.commandsError,
+            refreshCommands: commands.refreshCommands, dismissSuggestions, applySuggestion,
+          } : undefined}
+          notice={(commandError || commands.notice) && <ComposerNotice text={commandError || commands.notice}
+            severity={commandError ? "error" : commands.noticeSeverity}
+            onClose={() => { setCommandError(""); commands.clearNotice(); }} />}
+          dialog={commands.ui && <ExtensionCommandUI key={commands.ui.id} request={commands.ui} respond={commands.respond} />}
+        />
         {/* Textarea Input */}
         <div ref={textareaRowRef} className="prompt-box-textarea-row">
           <textarea
@@ -941,6 +974,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
               restProps.onKeyUp?.(e);
             }}
             onSelect={(e) => {
+              piEditor.setSelectionEnd(e.currentTarget.selectionEnd === e.currentTarget.selectionStart ? null : e.currentTarget.selectionEnd);
               if (e.currentTarget.selectionStart !== e.currentTarget.value.length ||
                   e.currentTarget.selectionEnd !== e.currentTarget.value.length) followInputEndRef.current = false;
               setCursorPos(e.currentTarget.selectionStart || 0);
@@ -969,8 +1003,8 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
               }
               restProps.onBlur?.(e);
             }}
-            onCompositionStart={() => { composingRef.current = true; }}
-            onCompositionEnd={() => { composingRef.current = false; compositionEndedAtRef.current = Date.now(); }}
+            onCompositionStart={() => { composingRef.current = true; setComposing(true); }}
+            onCompositionEnd={() => { composingRef.current = false; setComposing(false); compositionEndedAtRef.current = Date.now(); }}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
             placeholder={placeholder}
@@ -1000,6 +1034,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
           )}
         </div>
 
+
         {/* The shared bottom anchor owns navigation motion. Controls stay in
             normal flow: nested projections would add independent transforms
             that also compete with the buttons' CSS hover transitions. */}
@@ -1011,12 +1046,13 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
 
           {/* Right Action Button: Model Selector + Mode Selector + Send/Interrupt Button */}
           <div className="prompt-box-right-actions">
+            <SessionStatus />
             <ComposerModelSelector
               runId={runId}
               node={node}
-              nodeSessionId={nodeSessionId}
+              nodeSessionId={conversationModel ? undefined : nodeSessionId}
               extensionDraftKey={extensionKey}
-              extensionDraftId={!runId && !node ? drafts.extensionDraftIds.get(extensionKey) : undefined}
+              extensionDraftId={commands.homeId}
               fastRevision={commands.fastRevision}
               onToggleFast={commands.fastAvailable ? handleToggleFast : undefined}
               isWorking={isWorking}
@@ -1145,6 +1181,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
           onClose={() => setPreviewIndex(null)}
         />
       </div>
+      </SessionDisplay>
     );
 
     if (!layoutId) return prompt;

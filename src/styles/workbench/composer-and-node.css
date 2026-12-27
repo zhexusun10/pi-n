@@ -1,19 +1,9 @@
-/* =============================================================================
-   PromptBox 智能补全与联想弹窗（@ 文件/智能体，/ Skills）
-   ============================================================================= */
-.prompt-box-suggestions-popover {
-  position: absolute;
-  bottom: calc(100% + 8px);
-  left: 0;
-  right: 0;
-  max-height: 320px;
-  background: var(--bg-canvas);
-  border: var(--border-width) solid var(--border-default);
-  border-radius: inherit;
-  box-shadow: inherit;
+/* Completion rows share the composer's session panel. */
+.prompt-session-suggestions {
   display: flex;
   flex-direction: column;
-  z-index: 1000;
+  min-width: 0;
+  max-height: min(30dvh, 210px);
   overflow: hidden;
   user-select: none;
 }
@@ -24,9 +14,9 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 7px 14px;
+  padding: 2px 5px;
   border-bottom: var(--border-width) solid var(--border-default);
-  background: var(--bg-surface);
+  background: transparent;
   font-size: 12px;
   color: var(--text-secondary);
   gap: 8px;
@@ -130,12 +120,15 @@
 }
 
 .prompt-box-suggestions-list {
+  --suggestion-gap: 6px;
+  --suggestion-inset: 3px;
   flex: 1 1 auto;
   min-height: 0;
-  max-height: 250px;
+  max-height: calc(5 * var(--prompt-line-height) + 4 * var(--suggestion-gap) + var(--suggestion-inset));
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 6px;
+  padding: var(--suggestion-inset) 0 0;
+  overscroll-behavior: contain;
   /* Keep block layout on the scroller itself: WebKit flex-direction: column
      skips re-stretching children after overflow-y: auto adds the custom 10px
      scrollbar, clipping each item's right edge until hover forces relayout.
@@ -153,33 +146,31 @@
   position: relative;
   display: flex;
   align-items: center;
+  box-sizing: border-box;
+  line-height: var(--prompt-line-height);
   min-width: 0;
-  padding: 8px 12px;
-  border-radius: 14px;
+  padding: 0 4px 0 18px;
   cursor: pointer;
   background: transparent;
-  transition: background 0.12s ease;
 }
 
 .prompt-box-suggestion-item + .prompt-box-suggestion-item {
-  margin-top: 2px;
+  margin-top: var(--suggestion-gap);
 }
 
-.prompt-box-suggestion-item:hover,
-.prompt-box-suggestion-item.active {
-  background: var(--bg-surface-hover);
+.prompt-box-suggestion-item:hover .suggestion-item-title {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
 }
 
 .prompt-box-suggestion-item.active::before {
-  content: "";
+  content: ">";
   position: absolute;
-  left: 5px;
-  top: 50%;
-  width: 2px;
-  height: 16px;
-  border-radius: 999px;
-  background: var(--composer-accent);
-  transform: translateY(-50%);
+  left: 2px;
+  color: var(--composer-accent);
+  font-size: 14px;
+  font-weight: 600;
   pointer-events: none;
 }
 
@@ -187,16 +178,20 @@
   flex: 1;
   min-width: 0;
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: baseline;
+  gap: 12px;
 }
 
 .suggestion-item-title-row {
   display: flex;
+  min-width: 0;
+  flex: 0 0 auto;
+  max-width: 55%;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
+.suggestion-item-title-row:only-child { max-width: 100%; }
 
 .suggestion-item-title {
   font-size: 13px;
@@ -223,25 +218,16 @@
 .suggestion-item-badge {
   flex-shrink: 0;
   font-size: 11px;
-  font-weight: 500;
-  padding: 2px 7px;
-  border-radius: 4px;
+  color: var(--text-secondary);
 }
 
 .suggestion-item-badge.skill {
-  background: var(--status-warning-subtle);
   color: var(--status-warning-text);
-  border: var(--border-width) solid var(--status-warning-border);
-}
-
-.suggestion-item-badge.file {
-  background: var(--bg-surface);
-  color: var(--text-secondary);
-  border: var(--border-width) solid var(--border-default);
 }
 
 .prompt-box-suggestions-empty {
-  padding: 24px 16px;
+  padding: 6px 8px 0;
+  line-height: var(--prompt-line-height);
   text-align: center;
   font-size: 12px;
   color: var(--text-secondary);

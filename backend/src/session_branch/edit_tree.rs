@@ -228,6 +228,7 @@ struct Message<'a> {
     request: Option<Cow<'a, str>>,
     feedback: Option<Cow<'a, str>>,
     invalid_receipt: bool,
+    planner_context: Option<crate::session_metadata::PlannerContext>,
     goal: bool,
 }
 
@@ -369,6 +370,14 @@ impl<'de> de::Visitor<'de> for Pick<'_, 'de> {
                     map.next_value_seed(Pick::Content(&mut msg.parts))?;
                 }
                 (Self::Message(msg), "piNGoal") => map.next_value_seed(Pick::Goal(&mut msg.goal))?,
+                (Self::Message(msg), crate::session_metadata::PLANNER_CONTEXT) => {
+                    if msg.planner_context.is_some() {
+                        return Err(de::Error::duplicate_field(crate::session_metadata::PLANNER_CONTEXT));
+                    }
+                    let context: crate::session_metadata::PlannerContext = map.next_value()?;
+                    context.validate().map_err(de::Error::custom)?;
+                    msg.planner_context = Some(context);
+                }
                 (Self::Message(msg), "timestamp") => {
                     map.next_value_seed(Pick::Time(&mut msg.timestamp))?;
                     msg.invalid_receipt |= msg.timestamp.is_none();
@@ -617,7 +626,9 @@ impl EditTree {
                     row.message.ok_or(CHANGED)?.verify_delivery(&id, delivered)?;
                 }
             } else if let (Some((text, planner)), Some(message)) = (selection, row.message) {
-                if kind == "message" && message.role.as_deref() == Some("user") {
+                if kind == "message" && message.role.as_deref() == Some("user")
+                    && !message.planner_context.as_ref().is_some_and(|context| context.is_review())
+                {
                     users.insert(position, message.project(text, planner));
                 }
             }

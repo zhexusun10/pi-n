@@ -374,9 +374,6 @@ fn write_profile(
         // is shared host state. An execution may load from the prepared engine
         // copy but must not modify the installation, exactly as Linux mounts it
         // read-only. Reads stay allowed so linked dependency targets resolve.
-        // The default runtime data root (`<installation>/.pi-n`) lives inside
-        // the installation, so its writable session/workspace exceptions are
-        // carved out of this write denial just as they are elsewhere.
         let installation_rule = format!(
             "(require-all (subpath {installation}) (require-not (subpath {session})) (require-not (subpath {current})){state_exception})",
             installation = quote(installation)?,

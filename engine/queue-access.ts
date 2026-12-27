@@ -3,6 +3,7 @@
 // this Agent. Only Pi owns the unread objects (including custom messages).
 import type { AgentSession, contentText } from './pi-compat.ts';
 import type { bindPiQueue, QueueUpdate } from './pi-session-compat.ts';
+import { SESSION, type PlannerContext } from './contracts/execution.generated.ts';
 
 type Agent = AgentSession['agent'];
 type Modes = Pick<Agent, 'steeringMode' | 'followUpMode'>;
@@ -10,8 +11,9 @@ type Lane = ReturnType<Agent['peekQueuedMessages']>;
 type LaneName = 'steering' | 'followUp';
 export type UserMessage = Extract<Lane[number], { role: 'user' }>;
 export type QueueIdentity =
-  | { requestId: string; planner: boolean; feedbackId?: never }
-  | { feedbackId: string; requestId?: never; planner?: never };
+  | { requestId: string; planner: boolean; feedbackId?: never; plannerContext?: PlannerContext }
+  | { feedbackId: string; requestId?: never; planner?: never; plannerContext?: never }
+  | { plannerContext: PlannerContext; requestId?: never; planner?: never; feedbackId?: never };
 
 function modes(agent: Modes, steering: Modes['steeringMode'], followUp: Modes['followUpMode']) {
   if (agent.steeringMode !== steering) agent.steeringMode = steering;
@@ -98,6 +100,11 @@ export function bindQueueAccess(session: AgentSession, pi: PiQueue, policy: {
   // replacements in place before notifying subscribers and persisting.
   function stamp(message: UserMessage, identity?: QueueIdentity) {
     Reflect.deleteProperty(message, 'piNRequestId');
+    const field = SESSION.plannerContext.field;
+    if (!identity?.plannerContext) Reflect.deleteProperty(message, field);
+    else if (Reflect.get(message, field) !== identity.plannerContext) {
+      Object.assign(message, { [field]: Object.freeze(identity.plannerContext) });
+    }
     if (!identity?.feedbackId) Reflect.deleteProperty(message, 'piNFeedbackId');
     else if (!('piNFeedbackId' in message) || message.piNFeedbackId !== identity.feedbackId) {
       Object.assign(message, { piNFeedbackId: identity.feedbackId });
@@ -124,6 +131,7 @@ export function bindQueueAccess(session: AgentSession, pi: PiQueue, policy: {
   function tracked(item: UserMessage) {
     // Reopening a branch restores untagged users by reference, without weak marks.
     return reserved.has(item) || 'piNRequestId' in item || 'piNPlannerSteerId' in item || 'piNFeedbackId' in item ||
+      SESSION.plannerContext.field in item ||
       (!Object.isFrozen(item) && agent.state.messages.includes(item));
   }
   // Keep the original (including Pi's queued-image registration) for its

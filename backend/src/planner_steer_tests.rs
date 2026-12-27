@@ -275,7 +275,7 @@ while command['type'] == 'abort':
 pathlib.Path({received:?}).write_text(json.dumps([aborts, command]))
 print(json.dumps({{'type':'response','command':'prompt','id':command['id'],'success':True,'data':{{'disposition':'queued'}}}}), flush=True)
 while not pathlib.Path({release:?}).exists(): time.sleep(0.01)
-print(json.dumps({{'type':'tool_execution_end','toolCallId':'tool','toolName':'bash'}}), flush=True)
+print(json.dumps({{'type':'tool_execution_end','toolCallId':'tool','toolName':'bash','isError':False}}), flush=True)
 body = json.loads(command['message'].removeprefix('\0pi-n-v1:'))['text']
 message = {{'role':'user','piNPlannerSteerId':command['id'],'content':[{{'type':'text','text':body}}]}}
 for event in ['message_start', 'message_end']:
@@ -304,11 +304,12 @@ sys.stdin.read()
                     extension: None,
                     tools: None,
                     session_id: None,
-                    extra_args: vec![],
-                    environment: vec![
-                        ("PI_N_TEST_NODE_RPC", "1".into()),
-                        ("PI_N_ACTIVE_RUN_ID", run.clone()),
-                    ],
+                    thinking: None,
+                    binding: crate::engine::ExecutionBinding {
+                        run_id: Some(run.clone()),
+                        test_environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+                        ..Default::default()
+                    },
                     system_prompt: None,
                     images: None,
                 },
@@ -422,12 +423,12 @@ fn delivery_identity_sdk_branch_contract() {
         session_id: Some(&run),
         extension: None,
         tools: None,
-        extra_args: vec![],
-        environment: vec![
-            ("PI_N_TEST_NODE_RPC", "1".into()),
-            ("PI_N_ACTIVE_RUN_ID", run.clone()),
-            ("PI_OFFLINE", "1".into()),
-        ],
+        thinking: None,
+        binding: crate::engine::ExecutionBinding {
+            run_id: Some(run.clone()),
+            test_environment: vec![("PI_N_TEST_NODE_RPC", "1".into()), ("PI_OFFLINE", "1".into())],
+            ..Default::default()
+        },
         system_prompt: None,
         images: None,
     };

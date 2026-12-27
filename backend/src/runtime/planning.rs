@@ -635,9 +635,18 @@ impl Runtime {
     /// Synchronize this conversation's model selection to unstarted and failed
     /// nodes. Never dispatch jobs, rewrite history, or touch another Run's settings.
     pub fn update_node_models(&mut self, config: &Config) -> Result<(), String> {
+        if let Some(event) = self.model_update_event(config)? {
+            self.emit(event)?;
+        }
+        Ok(())
+    }
+
+    /// Prepare one event for the selection and its affected nodes. A command can
+    /// seal its receipt in the same transaction without a second reconciliation.
+    pub(crate) fn model_update_event(&self, config: &Config) -> Result<Option<EventKind>, String> {
         crate::runtime::validate_run_settings(config)?;
         let Some(original) = self.state.config.as_ref() else {
-            return Ok(());
+            return Ok(None);
         };
         // The event only records the conversation selection and never rewrites
         // results, publication evidence, or already-executed nodes, so it is
@@ -651,55 +660,16 @@ impl Runtime {
         if settings == previous {
             // A previous save may have happened while a node was still running.
             // Reconcile it once failed even when this save is otherwise unchanged.
-            return self.sync_failed_node_models(None);
+            return Ok(self.failed_node_models_event(None));
         }
         let node_settings = settings.node_agent_settings();
         let previous_node = previous.node_agent_settings();
         if node_settings.model.is_empty() && !previous_node.model.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        // A Compile conversation can have a Planner before it has a saved
-        // execution model. Persist the role selection without retargeting nodes.
-        let nodes = if node_settings.model.is_empty() || node_settings == previous_node {
-            // Planner changes are conversation settings only; they
-            // must never opt a failed Node Agent attempt into Continue.
-            Vec::new()
-        } else {
-            let started: BTreeSet<_> = self
-                .state
-                .executions
-                .iter()
-                .map(|execution| execution.node.as_str())
-                .collect();
-            // A node's own composition failure is projected as blocked, unlike
-            // descendants blocked only by an upstream failure.
-            let preparation_failures = self.state.own_blocked_failures();
-            self.state
-                .nodes
-                .iter()
-                .filter_map(|(name, node)| {
-                    let unstarted = matches!(node.status.as_str(), "waiting" | "blocked" | "dirty")
-                        && !started.contains(name.as_str());
-                    let failed = node.status == "failed"
-                        && self
-                            .state
-                            .executions
-                            .iter()
-                            .rev()
-                            .find(|execution| {
-                                execution.node == *name
-                                    && !self.state.superseded_execution_ids.contains(&execution.id)
-                            })
-                            .is_some_and(|execution| execution.status == "failed");
-                    (!node.model_override
-                        && (unstarted || failed || preparation_failures.contains(name.as_str()))
-                        && node.model_config.as_ref().unwrap_or(&previous_node) != &node_settings)
-                        .then(|| name.clone())
-                })
-                .collect()
-        };
-        self.emit(EventKind::ConversationModelsUpdated { settings, nodes })?;
-        self.sync_failed_node_models(None)
+        let changed = (node_settings != previous_node).then_some(&previous_node);
+        let nodes = self.model_targets(&node_settings, changed, None);
+        Ok(Some(EventKind::ConversationModelsUpdated { settings, nodes }))
     }
 
     /// A model change saved while an attempt was running must take effect if
@@ -716,20 +686,42 @@ impl Runtime {
 
     pub(super) fn failed_node_models_event(&self, only: Option<&[String]>) -> Option<EventKind> {
         let settings = self.state.model_config.clone()?;
-        let original = self.state.config.as_ref()?;
-        let node_settings = settings.node_agent_settings();
-        if node_settings.model.is_empty() {
-            return None;
+        let nodes = self.model_targets(&settings.node_agent_settings(), None, only);
+        (!nodes.is_empty()).then_some(EventKind::ConversationModelsUpdated { settings, nodes })
+    }
+
+    fn model_targets(
+        &self,
+        selection: &RoleModelConfig,
+        previous: Option<&RoleModelConfig>,
+        only: Option<&[String]>,
+    ) -> Vec<String> {
+        let Some(original) = self.state.config.as_ref() else { return Vec::new() };
+        if selection.model.is_empty() {
+            return Vec::new();
         }
         let original_node = original.node_agent_settings();
+        // Only a change in the execution model can affect unstarted nodes.
+        // Reconciliation alone considers failed attempts and their own blocks.
+        let started = previous.map(|prior| {
+            let names: BTreeSet<_> = self.state.executions.iter().map(|e| e.node.as_str()).collect();
+            (prior, names)
+        });
         let preparation_failures = std::cell::OnceCell::new();
-        let nodes: Vec<_> = self
-            .state
+        self.state
             .nodes
             .iter()
             .filter_map(|(name, node)| {
                 if node.model_override || only.is_some_and(|names| !names.contains(name)) {
                     return None;
+                }
+                if let Some((prior, names)) = &started {
+                    if matches!(node.status.as_str(), "waiting" | "blocked" | "dirty")
+                        && !names.contains(name.as_str())
+                        && node.model_config.as_ref().unwrap_or(prior) != selection
+                    {
+                        return Some(name.clone());
+                    }
                 }
                 let failed = node.status == "failed"
                     && self
@@ -746,13 +738,9 @@ impl Runtime {
                     .get_or_init(|| self.state.own_blocked_failures())
                     .contains(name.as_str());
                 ((failed || blocked)
-                    && node.model_config.as_ref().unwrap_or(&original_node) != &node_settings)
+                    && node.model_config.as_ref().unwrap_or(&original_node) != selection)
                     .then(|| name.clone())
             })
-            .collect();
-        if nodes.is_empty() {
-            return None;
-        }
-        Some(EventKind::ConversationModelsUpdated { settings, nodes })
+            .collect()
     }
 }

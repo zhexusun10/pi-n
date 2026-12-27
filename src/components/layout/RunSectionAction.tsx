@@ -51,7 +51,7 @@ export function RunSectionAction({ toolbar, names, ids, runSections, onCreate, o
         const trigger = event.currentTarget;
         const { left, bottom } = trigger.getBoundingClientRect();
         setAnchor(anchor ? null : { trigger, x: left, y: bottom });
-      }}><FolderInput size={16} /></button>
+      }}><FolderInput size={17} /></button>
     {anchor && <ContextMenu anchor={anchor} placement="above-trigger" label={label} onClose={() => setAnchor(null)}>
       {choices}
     </ContextMenu>}

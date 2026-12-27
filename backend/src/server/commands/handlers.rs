@@ -162,16 +162,63 @@ pub(super) fn extensions(request: Request<'_>) -> ApiResult<Value> {
     Ok(result)
 }
 
-pub(super) fn extension_command(Request { body, .. }: Request<'_>) -> ApiResult<Value> {
+pub(super) fn session_ui(Request { body, .. }: Request<'_>) -> ApiResult<Value> {
+    if body["operation"] == "editor" {
+        return crate::engine::session_ui::editor(&argument::<String>(&body, "key")?, &body["request"])
+            .map_err(ApiError::conflict);
+    }
+    if body["operation"] == "respond" {
+        crate::engine::session_ui::respond(&argument::<String>(&body, "key")?, &body["response"])
+            .map_err(ApiError::conflict)?;
+        return Ok(Value::Null);
+    }
+    if body["operation"] == "home" {
+        #[cfg(not(feature = "fixture"))]
+        return value(crate::engine::home::display(
+            argument::<String>(&body, "instance")?.as_str(),
+            std::path::Path::new(body["repository"].as_str().unwrap_or_default()),
+        )?);
+        #[cfg(feature = "fixture")]
+        return value(crate::api_contract::HomeDisplay::default());
+    }
+    value(crate::engine::session_ui::for_run(
+        &argument::<String>(&body, "runId")?,
+        body["sessionId"].as_str(),
+    ))
+}
+
+pub(super) fn extension_command(Request { body, service, .. }: Request<'_>) -> ApiResult<Value> {
+    #[cfg(feature = "fixture")]
+    let _ = service;
     let repository: Option<String> = argument(&body, "repository")?;
+    if body["operation"] == "pending_opening" {
+        let home = body["instance"].as_str().is_some_and(|id| id.starts_with("home:"));
+        let saved = body["sessionRunId"].is_string() && repository.is_some()
+            && (body["mode"] == "graph" || body["sessionId"].is_string());
+        if !(home && !body["sessionRunId"].is_string() && !body["sessionId"].is_string()
+            || saved && !body["instance"].is_string()) {
+            return Err(ApiError::invalid("Expected one idle Pi session"));
+        }
+    }
     if matches!(body["operation"].as_str(), Some("catalog" | "execute")) {
         if let Some(repository) = repository.as_deref().filter(|value| !value.is_empty()) {
             crate::workspace::validate_binding(std::path::Path::new(repository))?;
         }
     }
     #[cfg(not(feature = "fixture"))]
+    if body.get("sessionRunId").is_some() && matches!(body["operation"].as_str(), Some("catalog" | "execute")) {
+        return composer::idle_command(service, &body);
+    }
+    #[cfg(not(feature = "fixture"))]
     if crate::engine::home::handles(&body) {
-        return Ok(crate::engine::home::dispatch(&body)?);
+        return crate::engine::home::dispatch(&body);
+    }
+    #[cfg(not(feature = "fixture"))]
+    if let Some(reply) = crate::engine::idle::dispatch(&body)? {
+        return Ok(reply);
+    }
+    if body["operation"] == "pending_opening" {
+        return Ok(Value::Null);
     }
     Ok(crate::provider_auth::request(serde_json::json!({
         "version": 1, "operation": "extension_command", "command": body,

@@ -16,6 +16,7 @@ import {
 
 type Update<T> = (previous: T) => T;
 const RecordType = TRANSCRIPT.records;
+const DeltaType = TRANSCRIPT.delta.types;
 
 type PreviewEvent = Extract<PlanStreamEvent, { type: "planner" | "graph_preview" }>;
 interface TurnEffects {
@@ -67,19 +68,19 @@ export function createPlannerTurn() {
       case RecordType.MessageDelta: {
         const update = event[TRANSCRIPT.delta.body];
         switch (update?.type) {
-          case "toolcall_start":
-          case "toolcall_end": {
-            if (update.type === "toolcall_end") {
+          case DeltaType.CallStart:
+          case DeltaType.CallEnd: {
+            if (update.type === DeltaType.CallEnd) {
               const part = update.toolCall;
               if (part?.id) pending.set(part.id, part.arguments ?? {});
             }
             return { immediate: true, stream: prev => applyPlannerToolCallUpdate(prev, update) };
           }
-          case "thinking_start":
-          case "thinking_delta":
-          case "thinking_end":
+          case DeltaType.ThinkingStart:
+          case DeltaType.Thinking:
+          case DeltaType.ThinkingEnd:
             return { stream: prev => applyPlannerThinkingUpdate(prev, update) };
-          case "text_delta": {
+          case DeltaType.Text: {
             // A single coalesced frame may alternate between text and reasoning.
             const parts: { chunk: string; thinking: boolean; active: boolean }[] = [];
             visitThinkingTagDelta(update.delta || "", tags, (chunk, thinking, ended) => {
@@ -132,17 +133,18 @@ export function createPlannerTurn() {
       }
       case RecordType.ToolOutcome: {
         const { toolName, toolCallId } = event;
+        if (typeof toolCallId !== "string" || !toolCallId) break;
         // Only edits need a verdict before the stream update can resolve
         // a missing/generic tool name against the existing card.
         const outcome = toolName === "edit_graph" ? toolOutcome(event) : undefined;
-        const args = event.args ?? (toolCallId ? pending.get(toolCallId) : undefined) ?? {};
-        if (toolCallId) pending.delete(toolCallId);
+        const args = event.args ?? pending.get(toolCallId) ?? {};
+        pending.delete(toolCallId);
         const effects: TurnEffects = { immediate: true,
           stream: prev => applyPlannerToolExecutionEnd(prev, event, args, outcome) };
         // Tool cards settle immediately. Only topology changes wait for earlier
         // writes; a server preview supersedes all local replay for this turn.
         if (!outcome || authoritative) return effects;
-        const ready = edits.finish(toolCallId, { toolName, args, isError: outcome.failed });
+        const ready = edits.finish(toolCallId, { toolName, args, isError: !outcome.successful });
         if (!previewAllowed) return effects;
         const batches = ready.filter(result => !result.isError).map(result => ({
           nodes: plannerNodeEdits(result.args), edges: plannerEdgeEdits(result.args),

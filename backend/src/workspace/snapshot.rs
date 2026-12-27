@@ -337,8 +337,6 @@ pub fn snapshot_repository(path: &Path) -> Result<String, String> {
     snapshot_repository_scoped(path, &[]).map_err(SourceError::into_message)
 }
 
-/// A private Planner/node slot owns its own Git database (visible or hidden).
-/// Never route it through the source shadow used for source capture.
 fn snapshot_private_workspace_scoped(path: &Path, exclusions: &[String]) -> Result<String, String> {
     if !git(path, &["diff", "--name-only", "--diff-filter=U"])?.is_empty() {
         return Err("Unresolved merge conflicts remain".into());

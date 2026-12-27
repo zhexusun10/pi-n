@@ -18,6 +18,8 @@ pub(in crate::server) fn fixture_graph(goal: String, config: Config) -> FixtureP
             continue_planning_id: None,
             edit_sequence: None,
             extension_draft_id: None,
+            command_instance: None,
+            request_id: None,
         },
     }
 }

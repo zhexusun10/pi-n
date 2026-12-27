@@ -1,3 +1,4 @@
+import { TRANSCRIPT } from "../../engine/contracts/execution.generated";
 import type { TranscriptItem } from "../types";
 import { createUuid } from "../lib/uuid";
 
@@ -60,53 +61,43 @@ export function pruneToolPlaceholders(items: TranscriptItem[], start: number, id
   return kept ?? items;
 }
 
-/** Match the compact projection for raw Pi session entries, including pending
- * MCP failures and model calls that never produced child execution events. */
+/** Rust projects the same summary for the live pipe and the selected
+ * session branch. Never reclassify provider IDs or charge child calls here. */
 export function codeModeSummary(toolName: string, details?: {
-  calls?: unknown; piNCalls?: { total: number; failed: number; issues?: unknown; models?: unknown; tools?: unknown; descendants?: unknown };
+  piNCalls?: { total: number; failed: number; issues?: unknown; models?: unknown; tools?: unknown; descendants?: unknown };
 }): TranscriptItem["codeModeCalls"] {
-  if (toolName !== "codemode") return;
-  const raw = Array.isArray(details?.calls) ? details.calls : undefined;
   const counts = details?.piNCalls;
-  if (!raw && (!counts || !Number.isSafeInteger(counts.total) || !Number.isSafeInteger(counts.failed) ||
-      counts.failed < 0 || counts.failed > counts.total)) return;
-  const total = raw?.length ?? counts!.total;
-  let failed = raw ? 0 : counts!.failed;
-  const issues: NonNullable<TranscriptItem["codeModeCalls"]>["issues"] = [];
-  const models: NonNullable<TranscriptItem["codeModeCalls"]>["models"] = [];
-  const tools: NonNullable<TranscriptItem["codeModeCalls"]>["tools"] = [];
-  const records = raw ?? [...(Array.isArray(counts?.issues) ? counts.issues : []),
-    ...(Array.isArray(counts?.models) ? counts.models : []), ...(Array.isArray(counts?.tools) ? counts.tools : [])];
-  for (const [index, call] of records.entries()) {
-    if (call?.status === "ok") {
-      const position = raw ? index : call.index;
-      if (models.length + tools.length >= 256 || !Number.isSafeInteger(position) || position < 0 || position >= total) continue;
-      const model = call.name === "models.classify" || call.name === "models.generateImages";
-      if (!model && (raw || typeof call.name !== "string" || !Number.isSafeInteger(call.ordinal) || call.ordinal <= 0)) continue;
-      const row = { index: position, name: call.name.slice(0, 200), status: "ok" as const,
-        durationMs: Number.isFinite(call.durationMs) && call.durationMs >= 0 ? Math.round(call.durationMs) : undefined };
-      if (model) models.push(row);
-      else tools.push({ ...row, ordinal: call.ordinal });
-      continue;
+  if (toolName !== "codemode" || !counts || !Number.isSafeInteger(counts.total) ||
+      !Number.isSafeInteger(counts.failed) || counts.failed < 0 || counts.failed > counts.total) return;
+  const { total, failed } = counts;
+  const limit = TRANSCRIPT.payload.maxCalls;
+  type Summary = NonNullable<TranscriptItem["codeModeCalls"]>;
+  const issues: NonNullable<Summary["issues"]> = [];
+  const models: NonNullable<Summary["models"]> = [];
+  const tools: NonNullable<Summary["tools"]> = [];
+  const duration = (ms: unknown) => typeof ms === "number" && Number.isSafeInteger(ms) && ms >= 0 ? ms : undefined;
+  const validSlot = (index: unknown) => typeof index === "number" && Number.isSafeInteger(index) && index >= 0 && index < total;
+  for (const field of ["issues", "models", "tools"] as const) {
+    const rows = counts[field];
+    if (!Array.isArray(rows)) continue;
+    for (const call of rows.slice(0, limit)) {
+      if (!validSlot(call?.index) || typeof call.name !== "string") continue;
+      const row = { index: call.index, name: call.name.slice(0, 200), durationMs: duration(call.durationMs) };
+      const ordinal = Number.isSafeInteger(call.ordinal) && call.ordinal > 0 ? call.ordinal : undefined;
+      if (field === "issues") {
+        if (issues.length >= failed || (call.status !== "error" && call.status !== "cancelled")) continue;
+        issues.push({ ...row, status: call.status, ...(ordinal && { ordinal }),
+          error: typeof call.error === "string" ? call.error.slice(0, 500) : undefined });
+      } else if (call.status === "ok" && models.length + tools.length < Math.min(total - failed, limit)) {
+        if (field === "models") models.push({ ...row, status: "ok" });
+        else if (ordinal) tools.push({ ...row, ordinal, status: "ok" });
+      }
     }
-    if (call?.status !== "error" && call?.status !== "cancelled") continue;
-    if (raw) failed++;
-    if (issues.length >= Math.min(failed, 256) || typeof call.name !== "string") continue;
-    if (typeof call.id === "string" && !call.id.endsWith("/?") && !call.name.startsWith("models.")) continue;
-    const ordinal = raw ? index : call.index;
-    if (!Number.isSafeInteger(ordinal) || ordinal < 0 || ordinal >= total) continue;
-    issues.push({
-      index: ordinal, name: call.name.slice(0, 200), status: call.status,
-      ...(!raw && Number.isSafeInteger(call.ordinal) && call.ordinal > 0 ? { ordinal: call.ordinal } : {}),
-      error: typeof call.error === "string" ? call.error.slice(0, 500) : undefined,
-      durationMs: Number.isFinite(call.durationMs) && call.durationMs >= 0 ? Math.round(call.durationMs) : undefined,
-    });
   }
-  const descendants = !raw && Array.isArray(counts?.descendants) ? counts.descendants.slice(0, 256).flatMap(row => {
+  const descendants = Array.isArray(counts.descendants) ? counts.descendants.slice(0, limit).flatMap(row => {
     if (typeof row?.path !== "string" || row.path.length > 1024 || !/^[1-9]\d*(?:\/[1-9]\d*)+$/.test(row.path) ||
         typeof row.name !== "string" || (row.status !== "ok" && row.status !== "error")) return [];
-    return [{ path: row.path, name: row.name.slice(0, 200), status: row.status,
-      durationMs: Number.isSafeInteger(row.durationMs) && row.durationMs >= 0 ? row.durationMs : undefined }];
+    return [{ path: row.path, name: row.name.slice(0, 200), status: row.status, durationMs: duration(row.durationMs) }];
   }) : [];
   return { total, failed, ...(descendants.length ? { descendants } : {}), ...(issues.length ? { issues } : {}), ...(models.length ? { models } : {}),
     ...(tools.length ? { tools } : {}) };

@@ -10,6 +10,10 @@ Please report security issues privately through [GitHub Security Advisories](htt
 
 ## Security Considerations
 
-Pi^n can execute commands and modify project files, including during planning. Use trusted projects and extensions, and keep the local API private. Git isolation is not a security sandbox, and rejecting a graph does not undo earlier changes.
+**Open only trusted projects.** Direct can load project extensions and MCP servers on Home, before you send a message. Extensions can run local code and request model turns. Keep the local API private.
+
+Compile’s **Auto Approve** is on by default. Even with it off, the Planner can execute commands and modify project files before approval. Rejecting a graph does not undo those changes. Private node workspaces do not isolate the Planner or provide a general security sandbox.
+
+An [A2A listener](docs/a2a.md) is optional and separate from the workbench. Treat its bearer token like shell access: holders can use tools with the server user’s permissions.
 
 Before running important work, read the [user safety guide](docs/user-guide.md#before-you-approve).

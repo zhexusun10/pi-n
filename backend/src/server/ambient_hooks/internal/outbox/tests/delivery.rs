@@ -236,6 +236,37 @@ fn ambient_corrupt_pending_receipts_are_safe_for_activity_and_external_ids() {
 }
 
 #[test]
+fn ambient_reconcile_pause_between_queue_read_and_claim_keeps_the_turn() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().canonicalize().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let service = crate::server::service_responsiveness_tests::primary(&root);
+    let draft = draft(&json!({"repository":project.path()}), &service).unwrap();
+    let file = PathBuf::from(draft["definitionPath"].as_str().unwrap());
+    let id = file.parent().unwrap().file_name().unwrap().to_str().unwrap();
+    let db = database(&root).unwrap();
+    let store = Store::open_outbox(&root.join("events.sqlite")).unwrap();
+    let encoded = inspect_subscription(project.path().to_str().unwrap());
+    db.execute("UPDATE file_hooks SET active_definition=?1 WHERE id=?2", params![encoded, id]).unwrap();
+    let seal = Seal {
+        repository: project.path().to_string_lossy().into_owned(),
+        status: "completed".into(),
+        source_log: None,
+    };
+    enqueue(&db, "source", 1, &seal, vec![(id.into(), encoded)], BTreeSet::new()).unwrap();
+
+    // Freeze the watcher's read of the batch. The separate claim connection
+    // must see the pause, just as if it committed after the SELECT.
+    db.execute_batch("CREATE TEMP TABLE file_hooks AS SELECT * FROM main.file_hooks").unwrap();
+    artifacts::set_paused(
+        &json!({"repository":project.path(),"hookId":id,"paused":true}), &service,
+    ).unwrap();
+    drain(&db, &service, &root, &store, |_| true).unwrap();
+    assert_eq!(pending(&db), [("pi:turn:source:1".into(), id.into())]);
+    assert_eq!(db.query_row("SELECT count(*) FROM deliveries", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}
+
+#[test]
 fn ambient_finishing_or_malformed_backlog_does_not_hide_other_hooks() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

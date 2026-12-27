@@ -69,10 +69,10 @@
 
 </details>
 
-多项独立基准研究同样印证了 **Harness Tax** 的存在以及 Pi 极简框架的优势：
+以下两项独立研究比较的是**上游 Pi** 与其他 Harness，并未直接评测 Pi<sup>n</sup>：
 
-- **[Coding Agents Harness Tax](https://arena.ai/blog/coding-agents-harness-tax)** *（Arena.ai, 2026）* 在 SWE-bench Lite 与 Terminal-Bench 2.0 上评测了 Claude Code、Codex CLI 与 Pi 的 21 组模型–Harness 组合：Claude Code 的平均初始上下文超过 Pi 的 **10×**，在任务成功率基本持平的前提下成本高达 Pi 的 **1.5–2.0×**；在 12 组 Anthropic/OpenAI 对比中，非原生 Harness 在 **9 组**里取得了更高成功率（例如 GPT-5.6 Sol 在 Terminal-Bench 2.0 上用 Pi 达到 **83.3% vs. Codex 78.9%**，而成本仅约一半）。
-- **[Finding the Right Fit: Model-Harness Interactions across Agent Tasks](https://arxiv.org/html/2610.00917v1)** *（Li et al., arXiv:2610.00917, 2026）* 在 TUA-Bench、ALE-CLI 与 Terminal-Bench 4 上评测了 66 组配置：GPT-6 Astra 凭借 **Pi 的极简框架**拿下 ALE-CLI 与 Terminal-Bench 4 最高分——两项均超越原生 Codex（`+2.15` 与 `+4.76` 分），并在 Terminal-Bench 4 上以**不到 1/4 的单任务成本**（`$4.66` vs. `$19.94`）反超 DeepSeek Harness（`60.32%` vs. `52.38%`）。
+- **[HarnessTax](https://arena.ai/blog/coding-agents-harness-tax)** *（Arena.ai, 2026）* 从 SWE-bench Lite 与 Terminal-Bench 2.0 各随机抽取 30 道题，每题运行 3 次，评测了 Claude Code、Codex CLI 与 Pi 的 21 组模型–Harness 组合：Claude Code 的平均初始上下文超过 Pi 的 **10×**，在任务成功率基本持平的前提下成本高达 Pi 的 **1.5–2.0×**；在 12 组 Anthropic/OpenAI 对比中，非原生 Harness 在 **9 组**里取得了实测最高成功率（例如 GPT-5.6 Sol 在 Terminal-Bench 2.0 上用 Pi 达到 **83.3% vs. Codex 78.9%**，而成本仅约一半）。
+- **[Finding the Right Fit: Model-Harness Interactions across Agent Tasks](https://arxiv.org/html/2610.00917v1)** *（Li et al., arXiv:2610.00917, 2026）* 在 TUA-Bench、ALE-CLI 与 Terminal-Bench 4 的非 H100 子集（63 道题）上评测了 66 组配置：GPT-6 Astra 在后两项测试中均搭配 **Pi** 取得了该模型的最高分——两项均超越原生 Codex（`+2.15` 与 `+4.76` 分），并在 Terminal-Bench 4 上以**不到 1/4 的单任务预估模型成本**（`$4.66` vs. `$19.94`）反超 DeepSeek Harness（`60.32%` vs. `52.38%`）。
 
 **但 Pi 是一个极简运行时，而不是能直接开箱即用的产品。** Pi 仓库有着极其克制的边界——任何不属于最简 Agent Loop 的能力都不进入核心源码。这让 Pi 保持纯净，却也在真实工程中留下了五个高频痛点：
 
@@ -87,8 +87,8 @@
 - **五款插件默认启用** — `pi-trim` 精简系统提示词，`pi-simple-timeout` 和 `pi-continuity` 负责命令超时与中断续跑，`pi-better-web-search` 提供联网检索。使用 `/goal` 时，`pi-goal-rail` 会在模型首次声明完成后，驱动它按原始目标逐项复查。
 - **[Bash 和 Code Mode 异步执行](#code-mode)** — Pi<sup>n</sup> 让任务在后台继续运行，模型可以同时处理新指令。任务完成后，结果自动送回原对话，无需模型反复查询进度。
 - **原生桌面端，开箱即用** — macOS / Windows 安装包内置 Rust 后端、Pi 和私有 Node.js `22.19.0`，并按需提供便携 Git。当前源码锁定 Pi `1.12.0`，已发布的安装包仍使用各自发布时的 Pi 版本。沿用 Pi 的 OAuth / API Key、`models.json`、MCP、Skills 与外部扩展。Linux 提供免编译浏览器发布包。
-- **[用 T3 Code 远程编程](docs/t3-code.md)** — Piⁿ 支持 **ACP v1 和 v2 预览版**，在运行 T3 Code 服务的电脑上接入 Piⁿ 后，就能从其他设备远程使用 **Direct** 和 **Compile**，无需保持 Piⁿ 工作台打开。
-- **[A2A 双向接入](docs/a2a.md#中文)** — 在 Direct、Planner 和图节点中用 `a2a` 工具调用已配置的 Agent，或单独启动带身份验证的 A2A 1.0 服务，让其他 Agent 调用 Piⁿ。Direct 会公开可用工具名并允许令牌持有人使用工具。默认关闭，在 **设置 → 集成** 打开「启用 A2A 接入」查看配置路径和启动命令。
+- **[用 T3 Code 远程编程](docs/t3-code.zh-CN.md)** — Piⁿ 支持 **ACP v1 和 v2 预览版**，在运行 T3 Code 服务的电脑上接入 Piⁿ 后，就能从其他设备远程使用 **Direct** 和 **Compile**，无需保持 Piⁿ 工作台打开。
+- **[A2A 双向接入](docs/a2a.zh-CN.md)** — 在 Direct、Planner 和图节点中用 `a2a` 工具调用已配置的 Agent，或单独启动带身份验证的 A2A 1.0 服务，让其他 Agent 调用 Piⁿ。Direct 会公开可用工具名并允许令牌持有人使用工具。默认关闭，在 **设置 → 集成** 打开「启用 A2A 接入」查看配置路径和启动命令。
 - **阅读时极度克制，审查时纤毫毕现** — 一键在“完整思维链 + 工具卡片 + 语法高亮内联 Diff”与“单行简约摘要”之间切换，配合停靠式原生终端、可翻阅图表堆叠与执行中随时打断引导。
 - **按需无摩擦扩展至 `n` 个 Pi（`Compile` 模式）** — 当任务能拆分为数据库、API、前端、Worker 与测试等独立工作流时，将其编译为 **确定性（Deterministic）Rust 执行图**——**No more lost in translation**，**No Supervisor in the Execution Loop**，以真实 Git 工作区交接状态。
 - **[Ambient Hook（实验性）](#ambient-hook-experimental)** — 让 Pi 这个 Coding Agent 也能像 **Ambient Agent** 一样工作：**在后台监听，由事件驱动。** 通过监听脚本接入你日常使用的工具，Pi 就能根据发生的变化，判断该做什么、值不值得打扰你。
@@ -249,11 +249,11 @@ Pi 和 Codex CLI 都会向 GPT-6.3 Astra 发送一段描述脚本输入格式的
 | **[`pi-trim`](https://github.com/zhexusun10/pi-trim)** | 始终启用 | 系统提示词重复工具描述和 Pi 自身文档索引 | *"Less Pi in Pi."* `aggressive` 模式将 Pi 1.9.0 默认系统文本从 **459 降至 124 tokens（−73.0%）**，保留工具 Schema、`<rules>` 与你的指令。 |
 | **[`pi-continuity`](https://github.com/zhexusun10/pi-continuity)** | 默认启用 | 触及 output limit、流式中断或瞬时失败时直接报错，无法优雅断点续跑 | 通过 Pi 公共会话边界自动恢复输出截断、流式断连、冷却等待、额度轮询、空回复与工具调用尾挂，绝不注入伪造的 `"Continue"` 提示词。 |
 | **[`pi-goal-rail`](https://github.com/zhexusun10/pi-goal-rail)** | 默认启用 | 模型可能在验证结果之前就停下 | `/goal <任务>` 让模型在首次声明完成后，对照原始目标复查。默认连续确认两次或达到 6 轮时结束。作用于 Direct 和 Compile Planner。 |
-| **[`pi-simple-timeout`](https://github.com/zhexusun10/pi-timeout)** | 默认启用 | 模型漏写超时参数时，测试或命令行可能无限挂起卡死整个任务 | 前台 `bash` 命令默认 **120 秒**超时。`/timeout` 修改当前会话的超时和新会话的默认值，其他已有会话保持不变。未激活 Code Mode 时，Direct 和 Planner 支持后台 Bash 任务。用 `/bg` 查看、`/bg stop <id>` 停止，`/bg on` 和 `/bg off` 设置新会话的默认值。 |
+| **[`pi-simple-timeout`](https://github.com/zhexusun10/pi-timeout)** | 默认启用 | 模型漏写超时参数时，测试或命令行可能无限挂起卡死整个任务 | 前台 `bash` 命令默认 **120 秒**超时。`/timeout` 修改当前会话的超时和新会话的默认值，其他已有会话保持不变。未激活 Code Mode 时，Direct、Planner 和图节点均支持后台 Bash 任务。在 Direct 或 Planner 输入框用 `/bg` 查看、`/bg stop <id>` 停止，`/bg on` 和 `/bg off` 设置新会话的默认值。 |
 | **[`pi-better-web-search`](https://github.com/zhexusun10/pi-better-web-search)** | 默认启用 | 出厂不带 `web_search`，无法检索最新文档、规范与报错信息 | 统一的 `web_search` 与网页抓取工具，支持 **Parallel、Octen、Keenable、Exa、Perplexity、DeepSeek**；Parallel 和 Octen 使用独立 schema 且不跨源回退，其他路由支持自动回退。Keenable 免费公共端点默认开启，发送到该端点的搜索词和网址可能公开。可在**设置 → 扩展 → pi-better-web-search → 配置**的 Keenable 行关闭，也可在此管理 Key、为搜索与抓取选择同一个首选服务商。 |
-| **`pi-n-fast`** | 默认不挂载 | 按会话切换 OpenAI 加速档位 | 对支持加速的 OpenAI 模型（含 Codex 接入），点击模型名左侧的闪电切换 Fast，或用 `/fast`、`/ultra` 切换服务档位。选择「全局」后，新会话默认开启 Fast。 |
+| **`pi-n-fast`** | 默认不挂载 | 按会话请求加速档位 | 使用 `/fast` 或在支持的接口上用 `/ultra`。`openai` 和 `openai-codex` 还可点击模型名左侧的闪电切换 Fast。是否支持及如何计费取决于服务商。选择「全局」后，新会话默认开启 Fast。 |
 
-> **完整兼容 Pi 生态：** 自动发现 `~/.pi/agent` 外部扩展（Settings 中按需启用），支持 Pi 内置 **MCP** 客户端（在 `mcp.json` 或 `.pi/mcp.json` 配置后通过 `/mcp` 管理），加载工作区与全局 **Skills**（`/skill:...`），并与 `~/.pi/agent/models.json` 保持同步。
+> **Pi 生态集成：** 在设置中按需启用 `~/.pi/agent` 下的扩展。Piⁿ 读取 `~/.pi/agent/models.json`，支持 **Skills**（`/skill:...`）与 **MCP**（`/mcp`）。Direct 可加载项目扩展和 `.pi/mcp.json`，Planner 不加载这两项。若扩展指令重名，请使用 `/` 菜单显示的[完整指令名](docs/user-guide.md#pi-slash-commands)。
 
 ---
 
@@ -293,7 +293,7 @@ Pi 和 Codex CLI 都会向 GPT-6.3 Astra 发送一段描述脚本输入格式的
 1. **节点任务可独立理解** — 依赖边传递工作区成果，不传递对话。[默认 Planner](backend/resources/prompts/planner.md) 会把关键决策、具体做法和检查方法写进任务。负责集成或验收的节点还会拿到预期的端到端行为，知道各部分实现不一致时该以什么为准。[查看示例](docs/user-guide.md#what-a-node-receives)。
 2. **No Supervisor in the Execution Loop（执行循环零主管）** — Planner 编译出执行图后即彻底退出调度循环，没有居中传话、反复总结或消耗 Token 的“主管 LLM”。
 3. **Deterministic（全链路确定性）** — 依赖解析、有界并发（2–40 并发）、按节点分配工作区（独立工作区使用 macOS Seatbelt / Linux `bubblewrap` 沙箱）、重试、失效重算与按需写回全部由确定性 Rust 状态机驱动。
-4. **自主闭环与有界反馈** — **Auto Approve** 与 **任务后 Planner 复盘** 默认开启，交付后自动审查仓库并推进后续迭代；**Feedback** 默认关闭，开启后支持在执行图中添加反馈回路，让节点根据下游反馈优化。
+4. **自主闭环与有界反馈** — **Auto Approve** 与 **任务后 Planner 复盘** 默认开启。交付后，Planner 可以直接回复或提出后续任务；复盘失败不影响已交付的结果。**Feedback** 默认关闭，开启后支持在执行图中添加反馈回路，让节点根据下游反馈优化。
 5. **节点级恢复** — 独立工作区内，单个节点失败或暂停时，无依赖关系的分支继续执行。重试复用原会话和工作区。共享节点需要的上游成果按需写回，不必等待无关的独立分支。[恢复与重试 →](docs/user-guide.md#recover-without-starting-over)
 6. **拒绝预定义“角色扮演”** — 每个节点都是全能力的通用 Pi Coding Agent，专业化完全源于任务目标与继承的代码状态。
 
@@ -307,7 +307,7 @@ Pi 和 Codex CLI 都会向 GPT-6.3 Astra 发送一段描述脚本输入格式的
 | **工作区策略** | 直接操作源项目 | 默认所有节点共享源工作区。开启「独立工作区」后，Planner 可为每个节点选择工作区。 |
 | **调度引擎** | 顺序执行 | Rust 依赖感知、有界并发调度（2–40 并发） |
 
-> **提示：** 可在 **Settings → Compile模式设置** 中调整反馈预算或关闭 **启用 Feedback**。
+> **执行前注意：** 如需先审查任务图，请在**设置 → Compile** 中关闭 **Auto Approve**。即使关闭，Planner 仍能在审批前修改项目文件，拒绝任务图不会撤销这些改动。[安全与工作区隔离 →](docs/user-guide.md#before-you-approve)
 
 ---
 
@@ -349,6 +349,8 @@ Hook 卡片支持查看最近活动、修改规则、暂停与恢复。一次性
 
 ## 快速开始
 
+> **升级前请备份数据目录。** 如果当前构建检测到不支持的 Run 数据库格式，会保留原始数据，改用独立数据库，不导入旧对话和设置。请在**设置 → 存储**中确认当前路径，并检查 **Auto Approve**（默认开启）。[数据与备份 →](docs/user-guide.md#data-and-removal)
+
 ### 1. 原生桌面端安装包（推荐 — macOS 与 Windows）
 
 从 **[GitHub Releases](https://github.com/zhexusun10/pi-n/releases/latest)** 下载对应平台安装包，并使用 `SHA256SUMS.txt` 校验 SHA-256：
@@ -363,13 +365,13 @@ Hook 卡片支持查看最近活动、修改规则、暂停与恢复。一次性
 <summary>数据目录与签名应用内更新</summary>
 
 - **数据存储：** 桌面端运行数据保存在系统应用数据目录（macOS 为 `~/Library/Application Support/io.github.zhexusun10.pi-n/data`，Windows 为 `%APPDATA%\io.github.zhexusun10.pi-n\data`），模型凭据共享 `~/.pi-n/pi-agent`。
-- **应用内更新：** 已签名发布版本可在 **Settings → 应用更新** 中完成签名校验并自动更新（macOS 原地替换并重启；Windows 交由已签名 NSIS 安装程序完成）。
+- **应用内更新：** 在**设置 → 应用更新**中安装更新前，应用会校验更新包签名。macOS 原地替换并重启，Windows 启动 NSIS 安装程序。Windows 的 Authenticode 代码签名是独立的可选项。
 
 </details>
 
 ### 2. 免编译 CLI / 浏览器发布包（macOS、Linux 与 Windows）
 
-从 [GitHub Releases](https://github.com/zhexusun10/pi-n/releases/latest) 下载 `pi-n-*.tar.gz` 或 `pi-n-windows-x64.zip`，校验 `SHA256SUMS.txt` 并解压后运行 `./start.sh`（macOS / Linux）或 `start.bat`（Windows）。*（需在 `PATH` 中具备 Node.js 22.19+ 与 Git。）*
+从 [GitHub Releases](https://github.com/zhexusun10/pi-n/releases/latest) 下载 `pi-n-macos-arm64.tar.gz`、`pi-n-macos-x64.tar.gz`、`pi-n-linux-x64.tar.gz` 或 `pi-n-windows-x64.zip`，校验 `SHA256SUMS.txt` 并解压后运行 `./start.sh`（macOS / Linux）或 `start.bat`（Windows）。打开 <http://127.0.0.1:1421>。需在 `PATH` 中提供 Node.js 22.19+ 和 Git（Windows 请安装含 Git Bash 的 Git for Windows）。Linux 上启动 Compile 还需要 `bubblewrap` 和非特权命名空间，即使所有节点共享工作区也一样。
 
 ### 3. 从源码运行或构建桌面端
 
@@ -383,15 +385,15 @@ npm run dev
 
 - **浏览器工作台：** 开发模式访问 <http://127.0.0.1:1420>；生产构建运行 `npm run build && npm start` 并访问 <http://127.0.0.1:1421>。
 - **桌面端开发模式（Tauri v2）：** `npm run desktop:dev`
-- **构建桌面端安装包：** `npm run desktop:build` *（支持在对应系统指定 `--target macos-arm64`、`macos-x64` 或 `windows-x64`）*。
+- **构建桌面端安装包：** `npm run desktop:build`。指定目标时需用 `--` 转交参数，例如 `npm run desktop:build -- --target macos-arm64`（在对应系统上选择 `macos-arm64`、`macos-x64` 或 `windows-x64`）。
 
 ### 在 T3 Code 中使用 Piⁿ（ACP）
 
-**可选，默认关闭，不需要安装 T3 Code。** 在 **设置 → 集成** 开启「启用 ACP 接入」，点击「添加到 T3 Code」即可。只添加本机 Provider，不安装或启动 T3，也不覆盖已有配置。安装包还提供独立的 `pi-n-acp` 启动器，手动接入只填一个可执行文件路径，参数留空。默认使用 **Direct**。切换到 **Compile** 后只显示 Planner 的流式对话与复查；客户端授权本轮执行后，Piⁿ 自动批准通过校验的任务图，调度节点并发布结果。两种模式都不需要保持工作台打开。[命令行启用、权限和验收 →](docs/t3-code.md)
+**可选，默认关闭，不需要安装 T3 Code。** 在 **设置 → 集成** 开启「启用 ACP 接入」，点击「添加到 T3 Code」即可。只添加本机 Provider，不安装或启动 T3，也不覆盖已有配置。安装包还提供独立的 `pi-n-acp` 启动器，手动接入只填一个可执行文件路径，参数留空。默认使用 **Direct**。切换到 **Compile** 后只显示 Planner 的流式对话与复查；客户端授权本轮执行后，Piⁿ 自动批准通过校验的任务图，调度节点并发布结果。两种模式都不需要保持工作台打开。[命令行启用、权限和验收 →](docs/t3-code.zh-CN.md)
 
 ### 60 秒开启第一个任务
 
-1. **绑定项目与服务商** — 在侧栏 **Workspace → +** 选择项目目录，在 **Settings** 完成服务商认证（OAuth 浏览器/设备码登录、API Key 或 `npm run pi`）并选择默认 `provider/model`。
+1. **绑定项目与服务商** — 在侧栏 **Workspace → +** 选择可信项目目录。Direct 在发送消息前就可能加载项目扩展。在**设置**中完成服务商认证（OAuth 浏览器/设备码登录、API Key 或 `npm run pi`）并选择默认 `provider/model`。
 2. **在 Direct 模式开工** — 直接发送任务，或用 `/goal` 写明验收条件。展开 **文件变更** 审查内联 Diff，在停靠终端复跑测试。
 3. **按需切换 Compile 并行加速** — 将独立工作流编译为执行图，完成后直接在项目目录审查变更并提交。
 
@@ -405,8 +407,8 @@ npm run dev
 <details>
 <summary>系统依赖与平台隔离说明</summary>
 
-- **桌面端安装包：** 仅需网络与模型服务商认证。
-- **源码构建：** 需 Node.js 22.19+、Git 与 npm；源码构建另需稳定版 Rust 及本机编译工具（macOS 需 Xcode Command Line Tools；Windows 需 MSVC Build Tools）。
+- **桌面端安装包：** 支持 macOS 12+（Apple Silicon 或 Intel）和 Windows x64。请登录模型服务商；若本机没有 Git，应用需联网下载。
+- **源码构建：** 需 Node.js 22.19+、Git、npm、稳定版 Rust 及本机编译工具（macOS 需 Xcode Command Line Tools；Windows 需 MSVC Build Tools 和 Git Bash）。
 - **[工作区隔离](docs/user-guide.md#choose-node-workspace-isolation)：** Compile 启动时不限制项目大小。需要独立工作区时，系统根据快照和工作区所在磁盘的可用空间调整并发数。空间不足时，满足条件的共享节点仍可启动。若执行暂停，释放空间后点击「继续」即可重新检查。macOS 使用 Seatbelt，Linux 使用 `bubblewrap` 和非特权 namespace，Windows 按目录隔离工作区，沿用当前用户的文件访问权限。
 - **保持屏幕常亮：** macOS 和 Windows 客户端可在「设置 → 桌面 → 保持屏幕常亮」中开启，避免系统自动休眠导致 Agent 暂停。默认关闭。
 
@@ -425,9 +427,9 @@ npm run dev
 
 ## 参考文献
 
-- Pan, M. Z., Yang, S., Arabzadeh, N., Chiang, W.-L., Stoica, I., & Zaharia, M. (2026). *Coding Agents Harness Tax* (*HarnessTax: How Much Does Harness Matter for Coding Agents?*). Arena.ai. <https://arena.ai/blog/coding-agents-harness-tax>
+- Pan, M. Z., Yang, S., Arabzadeh, N., Chiang, W.-L., Stoica, I., & Zaharia, M. (2026). *HarnessTax: How Much Does Harness Matter for Coding Agents?* Arena.ai. <https://arena.ai/blog/coding-agents-harness-tax>
 - Li, Y., Zhou, Y., Teng, Y. L., Yang, F., Deng, Y., Lyu, Z., Dong, X., Chen, F., & An, B. (2026). *Finding the Right Fit: Model-Harness Interactions across Agent Tasks*. arXiv:2610.00917v1. <https://arxiv.org/html/2610.00917v1>
 
 ## 许可证
 
-Pi<sup>n</sup> 原创代码采用 [MIT 许可证](LICENSE)，版权所有 © 2026 Sun Zhe-xu。上游 `pi/` 子模块遵循其自身的 [MIT 许可证](pi/LICENSE)；内置插件与第三方依赖遵循各自的许可证。
+Pi<sup>n</sup> 原创代码采用 [MIT 许可证](LICENSE)，版权所有 © 2026 Sun Zhe-xu。上游 `pi/` 子模块遵循其自身的 [MIT 许可证](https://github.com/earendil-works/pi/blob/145f6b3a1f9239e82e587ad60a17290227ae1b55/LICENSE)；内置插件与第三方依赖遵循各自的许可证。

@@ -3,12 +3,20 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { invalidateBackendBaseUrl, resetApiBaseForTest } from "../src/services/apiBase";
 import { apiOperation, isReadRequest, sendApiJson as jsonRequest, requestPolicy } from "../src/services/apiClient";
-import { hasUnknownOutcome } from "../src/services/apiErrors";
+import { ApiRequestError, hasUnknownOutcome, ReadTransportError } from "../src/services/apiErrors";
+import { workspaceCatalog } from "../src/services/backend/catalog";
+import { conversationApi } from "../src/services/backend/conversation";
+import { wireSnapshot } from "./fixtures/wire-snapshot";
 import { connectionApi } from "../src/services/backend/connection";
 import { plannerApi } from "../src/services/backend/planner";
+import { settingsApi } from "../src/services/backend/settings";
+import { projectionReadStart } from "../src/services/observationOrder";
+import { RunSnapshotStore } from "../src/services/runSnapshotStore";
+import { snapshotBelongsToWorkspace } from "../src/services/workspaceConversations";
+import { fixtureConfig, planningActivity, runFixture } from "./fixtures/run-snapshot";
 import { planningFailureDisposition } from "../src/services/planningErrors";
 import { createWebTerminal, killWebTerminal, subscribeWebTerminalEvents } from "../src/services/webTerminal";
-import { defaultConfig } from "../src/types";
+import { defaultConfig, emptySnapshot, type Snapshot } from "../src/types";
 
 const before = "11111111-1111-4111-8111-111111111111";
 const after = "22222222-2222-4222-8222-222222222222";
@@ -343,6 +351,267 @@ test("a business retry after reconnect never mints a second identity", async t =
   assert.ok(tokens[0].startsWith(before + ":"));
   assert.equal(tokens[0], tokens[1]);
   assert.ok(tokens[2].startsWith(after + ":"));
+});
+
+for (const desktop of [false, true]) {
+  test(`first bootstrap after a same-port restart restores the active Planner (desktop=${desktop})`, async t => {
+    setup(t, desktop);
+    const config = fixtureConfig({ repository: "/workspace" });
+    const runId = "active", planningId = "turn";
+    const snapshot = {
+      ...wireSnapshot(runId), ...runFixture(runId, 1, planningActivity), phase: "planning", config, planningId,
+      planning: { runId, planningId, status: "running", roles: {}, totalPlanningDuration: 1,
+        modelDuration: 1, repository: config.repository },
+    };
+    const bootstrap = (epoch: string, title: string) =>
+      reply(epoch, { config, conversations: [], snapshot: { ...snapshot, title } });
+    const first = Promise.withResolvers<Response>(), late = Promise.withResolvers<Response>();
+    let reads = 0;
+    globalThis.fetch = async url => {
+      if (String(url).endsWith("/operation_epoch")) return reply(before);
+      if (++reads === 1) return first.promise;
+      if (reads === 2) return late.promise;
+      return bootstrap(after, "fresh");
+    };
+    await jsonRequest("operation_epoch");
+    const store = new RunSnapshotStore(emptySnapshot);
+    const restore = settingsApi.bootstrap();
+    const delayed = settingsApi.bootstrap();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(reads, 2);
+    first.resolve(bootstrap(after, "detected restart"));
+    const { snapshot: current } = await restore;
+    const since = projectionReadStart(current);
+    const belongs = (value: Snapshot) => snapshotBelongsToWorkspace(value, config.repository);
+    late.resolve(bootstrap(before, "retired"));
+    const { snapshot: stale } = await delayed;
+    assert.ok(since !== undefined && since >= connectionApi.started);
+    assert.ok(store.selectRead(current, since, belongs));
+    assert.equal(store.getView().title, "fresh");
+    const earlier = projectionReadStart(stale);
+    assert.ok(earlier !== undefined && earlier < connectionApi.started);
+    assert.equal(store.selectRead(stale, earlier, belongs), null);
+    assert.equal(store.getView().title, "fresh");
+    assert.equal(reads, 3);
+  });
+
+  test(`observed same-origin replacement retires caches and reads once (desktop=${desktop})`, async t => {
+    setup(t, desktop);
+    let epoch = before, files = 0;
+    const late = Promise.withResolvers<Response>();
+    const tokens: string[] = [];
+    globalThis.fetch = async (url, init) => {
+      const command = String(url).split("/").at(-1);
+      if (command === "list_files") return reply(epoch, { files: [++files === 1 ? "old" : "new"] });
+      if (command === "snapshot") return late.promise;
+      if (command === "control") tokens.push(new Headers(init?.headers).get("X-Pi-N-Operation")!);
+      return reply(epoch);
+    };
+    const prior = connectionApi.lifetime;
+    const repo = "/same-port";
+    assert.deepEqual(await workspaceCatalog.listFiles(repo), ["old"]);
+    assert.equal(connectionApi.lifetime, prior, "first handshake preserves readers");
+    const delayed = jsonRequest("snapshot");
+    epoch = after;
+    await jsonRequest("operation_epoch");
+    assert.ok(prior.aborted);
+    const active = connectionApi.lifetime;
+    assert.notEqual(active, prior);
+    late.resolve(reply(before));
+    await delayed;
+    assert.deepEqual(await workspaceCatalog.listFiles(repo), ["new"]);
+    assert.deepEqual(await workspaceCatalog.listFiles(repo), ["new"]);
+    assert.equal(files, 2);
+    assert.equal(connectionApi.lifetime, active);
+    await jsonRequest("control", {});
+    assert.ok(tokens[0].startsWith(after + ":"));
+  });
+}
+
+test("shared catalog readers discard a late file list even if the menu was empty at restart", async t => {
+  setup(t, false);
+  const repo = "/pending-at-restart";
+  let epoch = before, reads = 0;
+  const delayed = Promise.withResolvers<Response>();
+  globalThis.fetch = async url => {
+    if (String(url).endsWith("/list_files")) {
+      return ++reads === 1 ? delayed.promise : reply(epoch, { files: ["current"] });
+    }
+    return reply(epoch);
+  };
+  await jsonRequest("operation_epoch");
+  const empty = workspaceCatalog.snapshot(repo);
+  const observed: Array<readonly string[] | undefined> = [];
+  t.after(workspaceCatalog.subscribe(() => observed.push(workspaceCatalog.snapshot(repo).files)));
+  const first = workspaceCatalog.listFiles(repo);
+  const second = workspaceCatalog.listFiles(repo);
+  assert.equal(reads, 1);
+  epoch = after;
+  await jsonRequest("operation_epoch");
+  assert.notEqual(workspaceCatalog.snapshot(repo), empty);
+  assert.deepEqual(await workspaceCatalog.listFiles(repo), ["current"]);
+  delayed.resolve(reply(before, { files: ["retired"] }));
+  await Promise.all([first, second]);
+  assert.deepEqual(observed, [undefined, ["current"]]);
+  assert.deepEqual(workspaceCatalog.snapshot(repo).files, ["current"]);
+  assert.equal(reads, 2);
+});
+
+test("repeated same-port replacements allow one fresh read and never replay writes", async t => {
+  setup(t, false);
+  const epochs = [before, after, replacement, before];
+  const calls: string[] = [];
+  globalThis.fetch = async url => {
+    calls.push(String(url).split("/").at(-1)!);
+    return reply(epochs.shift()!);
+  };
+  await jsonRequest("operation_epoch");
+  await assert.rejects(jsonRequest("bootstrap"), ReadTransportError);
+  await jsonRequest("control", { action: "pause", runId: "run" });
+  assert.deepEqual(calls, ["operation_epoch", "bootstrap", "bootstrap", "control"]);
+});
+
+test("a lost write retains the same request binding without Web Crypto and across digest providers", async t => {
+  setup(t, false);
+  const operationKey = crypto.randomUUID();
+  const body = { action: "steer", runId: "run", node: "worker", executionId: "attempt",
+    requestId: crypto.randomUUID(), instruction: "继续 🚀" };
+  const tokens: string[] = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith("/operation_epoch")) return reply(before);
+    if (String(url).endsWith("/operation_status")) return reply(before, { operationId: tokens[0], state: "unknown" });
+    tokens.push(new Headers(init?.headers).get("X-Pi-N-Operation")!);
+    if (tokens.length === 1) throw new TypeError("lost reply");
+    return reply(before, "accepted");
+  };
+  const original = Object.getOwnPropertyDescriptor(crypto, "subtle");
+  const restore = () => {
+    if (original) Object.defineProperty(crypto, "subtle", original);
+    else Reflect.deleteProperty(crypto, "subtle");
+  };
+  t.after(restore);
+  const send = (instruction = body.instruction) => jsonRequest("control", { ...body, instruction }, { operationKey });
+  Object.defineProperty(crypto, "subtle", { configurable: true, value: undefined });
+  await assert.rejects(send(), hasUnknownOutcome);
+  assert.equal(await send(), "accepted");
+  await assert.rejects(send("changed"), e => e instanceof ApiRequestError && e.code === "IDEMPOTENCY_CONFLICT");
+  Object.defineProperty(crypto, "subtle", { configurable: true, value: {
+    digest: async () => { throw new Error("digest unavailable"); },
+  } });
+  assert.equal(await send(), "accepted");
+  restore();
+  assert.equal(await send(), "accepted");
+  assert.ok(tokens[0].startsWith(before + ":"));
+  assert.deepEqual(tokens, Array(4).fill(tokens[0]));
+});
+
+test("a token minted without a business key only recovers its original request", async t => {
+  setup(t, false);
+  const runId = "run", original = { runId, title: "A" };
+  const calls: string[] = [];
+  const first = apiOperation("composer_rename", original);
+  globalThis.fetch = async (url, init) => {
+    const name = String(url).split("/").at(-1)!;
+    calls.push(name);
+    if (name === "operation_epoch") return reply(before);
+    if (name === "operation_status") return reply(after, { operationId: first.operationId, state: "completed",
+      response: { status: 200, body: { result: original } } });
+    assert.equal(new Headers(init?.headers).get("X-Pi-N-Operation"), first.operationId);
+    if (calls.length === 2) return reply(before, original);
+    throw new TypeError("response lost");
+  };
+  await first.send();
+  const operationId = first.operationId;
+  assert.ok(operationId);
+  invalidateBackendBaseUrl();
+  await assert.rejects(jsonRequest("composer_rename", { runId, title: "B" }, { operationId }),
+    e => e instanceof ApiRequestError && e.code === "IDEMPOTENCY_CONFLICT" && !hasUnknownOutcome(e));
+  assert.deepEqual(calls, ["operation_epoch", "composer_rename"]);
+  assert.deepEqual(await jsonRequest("composer_rename", { title: "A", runId }, { operationId }), original);
+  assert.deepEqual(calls, ["operation_epoch", "composer_rename", "composer_rename", "operation_status"]);
+});
+
+test("repeating an unverified token after a lost conflict cannot claim a prior receipt", async t => {
+  setup(t, false);
+  const operationId = `${before}:${Date.now()}:${crypto.randomUUID()}`;
+  const calls: string[] = [];
+  globalThis.fetch = async url => {
+    const name = String(url).split("/").at(-1)!;
+    calls.push(name);
+    if (name === "operation_status") return reply(after, { operationId, state: "completed",
+      response: { status: 200, body: { result: { runId: "run", title: "A" } } } });
+    throw new TypeError("lost 409");
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await assert.rejects(jsonRequest("composer_rename", { runId: "run", title: "B" }, { operationId }),
+      hasUnknownOutcome);
+  }
+  assert.deepEqual(calls, ["composer_rename", "composer_rename"]);
+});
+
+test("terminal traffic can evict a one-off digest without losing business keys or trusting a new payload", async t => {
+  setup(t, false);
+  const operationKey = crypto.randomUUID();
+  const original = { runId: "run", title: "A" };
+  const ordinary = apiOperation("composer_rename", original);
+  const keyed = apiOperation("composer_rename", original, { operationKey });
+  const tokens: string[] = [];
+  let lost = false, probes = 0;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith("/operation_status")) {
+      probes++;
+      return reply(before, { operationId: ordinary.operationId, state: "completed",
+        response: { status: 200, body: { result: original } } });
+    }
+    if (!String(url).endsWith("/composer_rename")) return reply(before);
+    tokens.push(new Headers(init?.headers).get("X-Pi-N-Operation")!);
+    if (lost) throw new TypeError("lost response");
+    return reply(before, original);
+  };
+  await ordinary.send();
+  await keyed.send();
+  for (let i = 0; i < 1024; i++) await jsonRequest("terminal_write", { sessionId: "session", data: "x" });
+  const changed = { ...original, title: "B" };
+  await assert.rejects(jsonRequest("composer_rename", changed, { operationKey }),
+    e => e instanceof ApiRequestError && e.code === "IDEMPOTENCY_CONFLICT");
+  await jsonRequest("composer_rename", original, { operationKey });
+  const operationId = ordinary.operationId;
+  lost = true;
+  await assert.rejects(jsonRequest("composer_rename", changed, { operationId }), hasUnknownOutcome);
+  assert.equal(probes, 0);
+  assert.deepEqual(tokens, [operationId, keyed.operationId, keyed.operationId, operationId]);
+  // Only the server can re-establish the binding after eviction.
+  lost = false;
+  await jsonRequest("composer_rename", original, { operationId });
+  lost = true;
+  assert.deepEqual(await jsonRequest("composer_rename", original, { operationId }), original);
+  assert.equal(probes, 1);
+});
+
+test("a changed steer cannot recover another message after a lost conflict response", async t => {
+  setup(t, false);
+  const requestId = crypto.randomUUID();
+  const target = { runId: "run", node: "worker", executionId: "attempt", requestId };
+  const calls: string[] = [];
+  const tokens: string[] = [];
+  globalThis.fetch = async (url, init) => {
+    const name = String(url).split("/").at(-1)!;
+    calls.push(name);
+    if (name === "operation_epoch") return reply(before);
+    tokens.push(new Headers(init?.headers).get("X-Pi-N-Operation")!);
+    if (JSON.parse(String(init?.body)).instruction !== "A") throw new TypeError("lost 409");
+    return reply(before, wireSnapshot(target.runId));
+  };
+  await conversationApi.control("steer", { ...target, instruction: "A" });
+  await conversationApi.control("steer", { instruction: "A", ...target });
+  assert.equal(tokens[0], tokens[1]);
+  for (const patch of [{ instruction: "B" }, { instruction: "A", literalSlash: true }]) {
+    await assert.rejects(conversationApi.control("steer", { ...target, ...patch }),
+      e => e instanceof ApiRequestError && e.code === "IDEMPOTENCY_CONFLICT" && !hasUnknownOutcome(e));
+  }
+  await assert.rejects(jsonRequest("save_graph", {}, { operationId: tokens[0] }),
+    e => e instanceof ApiRequestError && e.code === "IDEMPOTENCY_CONFLICT");
+  assert.deepEqual(calls, ["operation_epoch", "control", "control"]);
 });
 
 test("pagehide terminal cleanup uses an identified keepalive write, not a headerless beacon", async t => {

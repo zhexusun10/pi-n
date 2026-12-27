@@ -798,7 +798,14 @@ test('browser v1 identifies each generated command and operation without treatin
     }
   }
   // All inherited variants are callable; operation-only commands have no unnamed entry.
-  assert.deepEqual(counts, { read: 52, connectionToken: 53, businessRequestId: 3 });
+  assert.deepEqual(counts, { read: 55, connectionToken: 54, businessRequestId: 3 });
+  assert.equal(requestPolicy('session_ui', { operation: 'editor' }).identity, 'connectionToken');
+  for (const operation of ['home', 'run']) {
+    assert.equal(requestPolicy('session_ui', { operation }).identity, 'read');
+  }
+  assert.throws(() => requestPolicy('provider_auth', { operation: 'extension_command' }), /Invalid operation/);
+  assert.equal(requestPolicy('extension_command', { operation: 'catalog' }).identity, 'read');
+  assert.equal(requestPolicy('extension_command', { operation: 'pending_opening' }).identity, 'read');
 });
 
 test('generated policies share read safety, timeouts and history invalidation without operation coercion', () => {
@@ -873,6 +880,34 @@ test('mutations reuse a stable operation identity and expose uncertain outcomes 
     assert.notEqual(headers[1].get('X-Pi-N-Request-Id'), headers[2].get('X-Pi-N-Request-Id'));
     assert.ok(headers[1].get('X-Pi-N-Operation')?.startsWith(instance + ':'));
   } finally { globalThis.fetch = original; resetApiBaseForTest(); }
+});
+
+test('composer event reads acknowledge only delivered batches and retry a lost final reply', async t => {
+  resetApiBaseForTest();
+  t.after(resetApiBaseForTest);
+  const cursors: number[] = [], seen: string[] = [];
+  const address = { runId: 'run', node: 'task', executionId: 'writer', instance: 'rpc', commandId: crypto.randomUUID() };
+  const release = Promise.withResolvers<void>();
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    assert.equal(body.commandId, address.commandId);
+    assert.equal(body.operation, 'poll');
+    cursors.push(body.cursor);
+    if (cursors.length === 1 || cursors.length === 3) throw new TypeError('lost response');
+    return response([{ type: 'extension_ui_request', id: String(body.cursor), method: 'input' }]);
+  });
+  const reader = conversationApi.composerEvents(address, async batch => {
+    seen.push(batch[0].id);
+    await release.promise;
+  });
+  await assert.rejects(reader.poll());
+  const delivered = reader.poll();
+  assert.equal(delivered, reader.poll());
+  const final = reader.finish();
+  release.resolve();
+  await final;
+  assert.deepEqual(cursors, [0, 0, 1, 1]);
+  assert.deepEqual(seen, ['0', '1']);
 });
 
 test('queue HTTP identities and JSON selectors stay bound to the exact owner, operation and message', async t => {
@@ -2487,8 +2522,10 @@ for (const result of ['recovered', 'exhausted', 'cancelled', 'deadline'] as cons
   test(`write receipt probes after a restart stay bound to the original operation: ${result}`, async t => {
     resetApiBaseForTest();
     t.after(resetApiBaseForTest);
+    await identifyBackend();
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const operationId = existingToken(), runId = 'edited-run';
+    const runId = 'edited-run';
+    let operationId: string | null = null;
     const abort = new AbortController();
     const calls: string[] = [], probes: string[] = [];
     const tick = async (ms = 0) => {
@@ -2498,14 +2535,17 @@ for (const result of ['recovered', 'exhausted', 'cancelled', 'deadline'] as cons
     t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
       const command = url.split('/').at(-1)!;
       calls.push(command);
-      if (command === 'control') throw new TypeError('connection lost after commit');
+      if (command === 'control') {
+        operationId = new Headers(init.headers).get('X-Pi-N-Operation');
+        throw new TypeError('connection lost after commit');
+      }
       probes.push(JSON.parse(String(init.body)).operationId);
       if (probes.length < 3 || result !== 'recovered') throw new TypeError('sidecar still restarting');
       return response({ operationId, state: 'completed', response: null,
         outcome: { status: 200, runId, projection: 'snapshot' } });
     });
     const task = jsonRequest('control', { action: 'pause', runId }, {
-      operationId, signal: abort.signal, timeoutMs: result === 'deadline' ? 300 : 10_000,
+      signal: abort.signal, timeoutMs: result === 'deadline' ? 300 : 10_000,
       recoverProjection: async receipt => receipt.runId,
     });
     const done = result === 'recovered' ? task.then(id => assert.equal(id, runId)) :
@@ -2518,6 +2558,7 @@ for (const result of ['recovered', 'exhausted', 'cancelled', 'deadline'] as cons
     await done;
     await tick(30_000);
     const expected = result === 'cancelled' ? 1 : result === 'deadline' ? 2 : 3;
+    assert.ok(operationId);
     assert.deepEqual(probes, Array(expected).fill(operationId));
     assert.deepEqual(calls, ['control', ...Array(expected).fill('operation_status')]);
   });
@@ -2526,13 +2567,17 @@ for (const result of ['recovered', 'exhausted', 'cancelled', 'deadline'] as cons
 test('write receipt retries never reinterpret a 409, an explicit refusal, or a pending or unknown status', async t => {
   resetApiBaseForTest();
   t.after(resetApiBaseForTest);
+  await identifyBackend();
   const calls: string[] = [];
   let scenario = '';
-  const operationId = existingToken();
-  t.mock.method(globalThis, 'fetch', async (url: string) => {
+  let operationId: string | null;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     const command = url.split('/').at(-1)!;
     calls.push(command);
-    if (command === 'control' && scenario !== 'conflict') throw new TypeError('write response lost');
+    if (command === 'control') {
+      operationId = new Headers(init.headers).get('X-Pi-N-Operation');
+      if (scenario !== 'conflict') throw new TypeError('write response lost');
+    }
     if (scenario === 'busy') {
       return Response.json({ error: 'unavailable', errorInfo: { code: 'RUN_LOOKUP_BUSY', retryable: true } }, { status: 503 });
     }
@@ -2543,7 +2588,7 @@ test('write receipt retries never reinterpret a 409, an explicit refusal, or a p
   });
   for (scenario of ['conflict', 'refused', 'busy', 'pending', 'unknown']) {
     calls.length = 0;
-    await assert.rejects(jsonRequest('control', { action: 'pause', runId: 'run' }, { operationId }),
+    await assert.rejects(jsonRequest('control', { action: 'pause', runId: 'run' }),
       error => hasUnknownOutcome(error) && (scenario !== 'conflict' || error instanceof ApiRequestError && error.status === 409));
     assert.deepEqual(calls, scenario === 'conflict' ? ['control'] : ['control', 'operation_status']);
   }
@@ -2606,6 +2651,7 @@ test('rotating Tauri ports cannot multiply the receipt probe budget', async t =>
   host.__TAURI_INTERNALS__ = { invoke: async () => `http://127.0.0.1:${port}` };
   resetApiBaseForTest();
   t.after(() => { host.__TAURI_INTERNALS__ = old; resetApiBaseForTest(); });
+  await identifyBackend();
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const requests: string[] = [];
   t.mock.method(globalThis, 'fetch', async (url: string) => {
@@ -2613,8 +2659,7 @@ test('rotating Tauri ports cannot multiply the receipt probe budget', async t =>
     port++;
     throw new TypeError('backend rotated');
   });
-  const failure = assert.rejects(jsonRequest('control', { action: 'pause', runId: 'run' },
-    { operationId: existingToken() }), hasUnknownOutcome);
+  const failure = assert.rejects(jsonRequest('control', { action: 'pause', runId: 'run' }), hasUnknownOutcome);
   for (const delay of [0, 250, 500]) {
     t.mock.timers.tick(delay);
     await new Promise(resolve => setImmediate(resolve));

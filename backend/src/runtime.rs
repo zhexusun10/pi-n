@@ -27,7 +27,7 @@ mod deletion;
 mod source_binding;
 mod snapshot_cache;
 mod disk;
-pub(crate) use context::AppContext;
+pub(crate) use context::{startup_settings, AppContext};
 mod retention;
 mod execution;
 mod feedback;
@@ -112,8 +112,6 @@ pub struct Job {
     pub feedback_source: bool,
     /// Bound user turn whose delivery must be reconciled with Pi's session.
     pub feedback_delivery_id: Option<String>,
-    /// Explicit source-native ownership: adaptive shared Graph work or a
-    /// post-publication follow-up. No worktree, composition or result commit.
     pub source_direct: bool,
     /// Source input for new work, or the retained prepared input when resuming
     /// a paused private writer after other branches advanced the Run baseline.
@@ -262,9 +260,6 @@ impl Runtime {
     }
 
     /// Dev-mode variant: open the store without replaying the selected Run.
-    /// Long transcript logs are loaded on demand by `open_run` when a run is
-    /// actually viewed, so restarting the dev backend does not pay for history
-    /// that the browser is not going to display.
     pub fn open_lazy(root: &Path) -> Result<Self, String> {
         Self::open_with(root, false)
     }
@@ -272,14 +267,14 @@ impl Runtime {
     fn open_with(root: &Path, load_selected: bool) -> Result<Self, String> {
         fs::create_dir_all(root).map_err(|error| error.to_string())?;
         let lock = Arc::new(acquire(root)?);
-        Self::open_primary_with_lease(root, root, load_selected, lock)
+        Self::open_primary_with_lease(root, load_selected, lock, None)
     }
 
     pub(crate) fn open_primary_with_lease(
         root: &Path,
-        settings_root: &Path,
         load_selected: bool,
         lock: Arc<RuntimeLock>,
+        previous_data_dir: Option<PathBuf>,
     ) -> Result<Self, String> {
         let store = Store::initialize(&root.join("events.sqlite"))?;
         let state = if load_selected {
@@ -291,7 +286,8 @@ impl Runtime {
         } else {
             Snapshot::default()
         };
-        Self::from_projection(Arc::new(AppContext::new(root, settings_root, lock, &store)), store, state)
+        let app = AppContext::new(root, lock, &store, previous_data_dir);
+        Self::from_projection(Arc::new(app), store, state)
     }
 
     fn from_projection(app: Arc<AppContext>, store: Store, state: Snapshot) -> Result<Self, String> {
@@ -380,17 +376,48 @@ impl Runtime {
 
     /// Defaults for future runs are deliberately separate from the event projection.
     pub fn save_default_config(&self, config: &Config) -> Result<(), String> {
-        self.app.settings.replace(config, None)
+        self.store.save_settings(crate::store::SettingsUpdate {
+            config, hide_compile_mode: None, run: None,
+        }, None, None)
     }
 
-    /// Only an absent settings file may use the caller's initial configuration.
-    /// Invalid preferences default off; filesystem errors still block admission.
+    pub(crate) fn commit_settings(
+        &mut self,
+        update: crate::store::SettingsUpdate<'_>,
+        receipt: Option<&crate::store::CommandReceipt>,
+    ) -> Result<(), String> {
+        // Derive the event from the same immutable edit that the settings
+        // writer receives. A Home edit can never retarget the selected Run.
+        let event = match update.run {
+            Some(run) if run != self.state.run_id => return Err("Settings belong to another Run".into()),
+            Some(_) => self.model_update_event(update.config)?,
+            None => None,
+        };
+        let app = self.app.clone();
+        let _writer = app.settings_writer.lock().map_err(|e| e.to_string())?;
+        #[cfg(not(feature = "fixture"))]
+        let hidden = update.hide_compile_mode;
+        if let Some(event) = event {
+            self.commit_batch_with_options(vec![event], None, crate::store::CommitOptions {
+                settings: Some(update), receipt, ..Default::default()
+            })?;
+        } else {
+            let state = update.run.map(|_| &self.state);
+            self.store.save_settings(update, state, receipt)?;
+        }
+        #[cfg(not(feature = "fixture"))]
+        if let Some(hidden) = hidden {
+            crate::engine::set_compile_prewarm_enabled(!hidden);
+        }
+        Ok(())
+    }
+
+    /// Only an absent settings row may use the caller's initial configuration.
+    /// A database read failure blocks admission.
     pub(crate) fn apply_graph_settings(&self, config: &mut Config) -> Result<(), String> {
-        if let Some(saved) = self.app.settings.load()
-            .map_err(|error| format!("Cannot read Compile settings: {error}"))?
-        {
-            config.feedback_enabled = saved.feedback_enabled;
-            config.isolated_workspaces_enabled = saved.isolated_workspaces_enabled;
+        if let Some(saved) = self.store.settings()? {
+            config.feedback_enabled = saved.config.feedback_enabled;
+            config.isolated_workspaces_enabled = saved.config.isolated_workspaces_enabled;
         }
         Ok(())
     }

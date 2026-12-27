@@ -8,6 +8,8 @@ import { resolve } from 'node:path';
 import { resolveAgentDir } from './agent-dir.mjs';
 import { globalAgentDir } from './global-extensions.ts';
 import { samePath } from './path-identity.mjs';
+import { commandAction } from './command-actions.ts';
+import { isSpeedAction } from './contracts/command-actions.ts';
 import { childClosed, scheduleTermination } from './process-tree.mjs';
 import sessionEnvironment from './session-environment.json' with { type: 'json' };
 
@@ -128,7 +130,8 @@ export class ExtensionCommands {
     job.dialogs.clear();
     job.worker?.close();
   }
-  private async execute(text: string, model: string, job: Job, scope: CommandScope) {
+  private async execute(text: string, model: string, job: Job, scope: CommandScope,
+    admission?: ReturnType<typeof Promise.withResolvers<void>>) {
     try {
       const match = /^\/([^\s]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
       if (!match) throw new Error('Unknown extension command');
@@ -143,21 +146,27 @@ export class ExtensionCommands {
       job.worker = worker;
       const catalog = await worker.request({ type: 'get_commands' });
       if (job.status !== 'pending') return;
-      if (!Array.isArray(catalog?.commands) || !catalog.commands.some((command: Event) => available(command) && command.name === match[1])) {
-        throw new Error('Unknown extension command');
-      }
+      const registered = Array.isArray(catalog?.commands) && catalog.commands.find((item: Event) =>
+        available(item) && item.name === match[1]);
+      const action = registered && commandAction(registered);
+      if (scope.fastRunId && !isSpeedAction(action)) throw new Error('Invalid Fast session');
+      if (scope.timeoutRunId && action !== 'timeout') throw new Error('Invalid timeout session');
+      if (!registered) throw new Error('Unknown extension command');
+      admission?.resolve();
       await worker.request({ type: 'prompt', message: `/${match[1]}${match[2] ? ` ${match[2]}` : ''}` });
       // Notify is fire-and-forget in Pi's RPC protocol. Wait for the worker
       // to close so the final UI event is delivered before completion is
       // observable to the backend/UI poller.
       await worker.close();
       if (job.status === 'pending') job.status = 'complete';
-    } catch {
+    } catch (error) {
+      admission?.reject(error);
       if (job.status === 'pending') {
         job.status = 'failed';
         job.error = 'Extension command failed or is unavailable in this project. Commands that need a conversation must run in an active session.';
       }
     } finally {
+      admission?.reject(new Error('Extension command cancelled'));
       const worker = job.worker;
       job.worker = undefined;
       worker?.close();
@@ -178,7 +187,9 @@ export class ExtensionCommands {
       timeout.unref();
       try {
         const catalog = await worker.request({ type: 'get_commands' });
-        const commands = Array.isArray(catalog?.commands) ? catalog.commands.filter(available) : [];
+        const commands = Array.isArray(catalog?.commands) ? catalog.commands.filter(available).map((item: Event) => ({
+          name: item.name, description: item.description, source: item.source, action: commandAction(item),
+        })) : [];
         return { instance: this.instance, commands };
       } finally { clearTimeout(timeout); this.catalogs.delete(worker); worker.close(); }
     }
@@ -191,10 +202,10 @@ export class ExtensionCommands {
       if (typeof request.text !== 'string' || request.text.length > 8192) throw new Error('Invalid extension command');
       const { fastRunId, timeoutRunId, timeoutNodeSessionId } = request;
       const role = commandRole(request);
-      if (fastRunId !== undefined && (!validSessionId(fastRunId) ||
-          !/^\/(fast|ultra)(?:\s|$)/.test(request.text.trim()))) throw new Error('Invalid Fast session');
+      if (fastRunId !== undefined && (!validSessionId(fastRunId) || timeoutRunId !== undefined))
+        throw new Error('Invalid Fast session');
       if (timeoutRunId !== undefined || timeoutNodeSessionId !== undefined) {
-        if (!/^\/timeout(?:[ \t]|$)/.test(request.text.trim()) || !validSessionId(timeoutRunId) ||
+        if (!validSessionId(timeoutRunId) ||
             (request.nodeScope !== undefined && typeof request.nodeScope !== 'boolean') ||
             (role === 'node' ? !validSessionId(timeoutNodeSessionId) : timeoutNodeSessionId !== undefined)) {
           throw new Error('Invalid timeout session');
@@ -203,7 +214,14 @@ export class ExtensionCommands {
       const job: Job = { repository, status: 'pending', events: [], dialogs: new Map() };
       this.jobs.set(id, job);
       this.touch(id, job);
-      void this.execute(request.text, model, job, { role, fastRunId, timeoutRunId, timeoutNodeSessionId });
+      // Only the worker's current, Pi-resolved registration can authorize
+      // a bundled preference change. Never infer it from the slash spelling.
+      const admission = fastRunId || timeoutRunId ? Promise.withResolvers<void>() : undefined;
+      void this.execute(request.text, model, job, { role, fastRunId, timeoutRunId, timeoutNodeSessionId }, admission);
+      if (admission) {
+        try { await admission.promise; }
+        catch (error) { clearTimeout(job.timer); this.jobs.delete(id); throw error; }
+      }
       return { status: job.status };
     }
     const job = this.jobs.get(id);

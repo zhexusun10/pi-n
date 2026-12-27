@@ -214,8 +214,8 @@ def install(run):
             b = self.b
             expected = self.prepare()
             self.allowed = self.run_ids()
-            b.api('save_config', config=dict(repository=str(self.repo), **life.PROFILE))
-            draft = b.api('ambient_hook_draft', repository=str(self.repo), sourceRunId=b.author, modelCatalog=True)
+            b.save_profile(self.repo, life.PROFILE)
+            draft = b.hook_draft(self.repo, b.author)
             require(draft.get('currentRunId') == b.author, 'wrong-binding')
             self.manifest = Path(draft['definitionPath'])
             self.conn = self.manifest.with_name('connection.json')

@@ -145,7 +145,7 @@ pub(super) fn manifest(value: &Value, error: serde_json::Error) -> Problem {
         return Problem::new("invalid_prompt","$.prompt","Invalid default prompt",
             "Use a string or an object with text and optional inputs. The handler's output uses a different format.");
     }
-    if Option::<Target>::deserialize(&value["target"]).is_err() {
+    if value.get("target").is_some_and(|target| Target::deserialize(target).is_err()) {
         return Problem::new("invalid_target","$.target","Invalid target",
             "Use a conversation ID, current, or settings with run, mode (direct or compile), model, thinking or planner. Omit target for a new Direct.");
     }

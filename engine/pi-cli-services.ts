@@ -1,6 +1,7 @@
 // Pi's CLI calls these factories through the host-only module binding.
 // A launch owns the exact service objects it creates, including on switches.
 import { join } from 'node:path';
+import { sessionOpening, isExtensionCommand } from './command-opening.ts';
 import { resolveAgentDir } from './agent-dir.mjs';
 import {
   createAgentSessionFromServices as createSession, getAgentDir, SettingsManager as PiSettings, type AgentSession, type InlineExtension,
@@ -12,9 +13,10 @@ import { claimDraft, getHostSessionManager } from './pi-history-compat.ts';
 import { createPiNModelRuntime, createProviderRuntime } from './pi-provider-compat.ts';
 import { withCodemodeFreeform } from './codemode-freeform.ts';
 import { bindHostSession, type HostBinding } from './host-session.ts';
-import type { CliDiscovery } from './global-extensions.ts';
+import { applyBundledFlagDefaults, type CliDiscovery } from './global-extensions.ts';
 import { executionRetryPolicy } from './retry-policy.ts';
 import { decodeMailboxFrame } from './rpc-prompt.ts';
+import { editorRequest, editorSubmitted } from './session-editor.ts';
 import { overrideMethods } from './contracts/instance-methods.ts';
 
 // Bare CLI factories are for auth and package commands. Only a session's
@@ -94,6 +96,10 @@ export async function createAgentSessionServices(options: CreateAgentSessionServ
       ...loader, noExtensions: true, noSkills: true,
       additionalExtensionPaths: extensions, additionalSkillPaths: skills,
       extensionFactories: [...(loader?.extensionFactories ?? []), ...additions.extensionFactories],
+      extensionsOverride(base) {
+        applyBundledFlagDefaults(base);
+        return loader?.extensionsOverride?.(base) ?? base;
+      },
     },
     resourceLoaderReloadOptions: !resolveTrust ? reloadOptions : {
       ...reloadOptions,
@@ -129,8 +135,8 @@ export async function createAgentSessionServices(options: CreateAgentSessionServ
 }
 
 export async function runPiCli(args: string[], {
-  discover, transport = 'rpc', bindCommands, draftDirectory, ...options
-}: MainOptions & Pick<CliOwner, 'transport' | 'bindCommands' | 'draftDirectory'> & { discover?: CliDiscovery } = {}) {
+  discover, transport = 'rpc', bindCommands, draftDirectory, initiallyParked, ...options
+}: MainOptions & Pick<CliOwner, 'transport' | 'bindCommands' | 'draftDirectory' | 'initiallyParked'> & { discover?: CliDiscovery } = {}) {
   const input = resolvePiCliInput(args);
   // The CLI migrates global files and command directories before selecting
   // the session. Check project settings only for the selected, trusted cwd.
@@ -138,7 +144,7 @@ export async function runPiCli(args: string[], {
   const [{ setupCli }, { main }] = await preparePiCli();
   setupCli();
   const policy = { ...executionRetryPolicy };
-  const host: CliOwner = { transport, retries: true, bindCommands, draftDirectory };
+  const host: CliOwner = { transport, retries: true, bindCommands, draftDirectory, initiallyParked };
   launches.set(policy, { discover, host });
   try {
     await main(args, { ...options, extensionFactories: [policy, ...(options.extensionFactories ?? [])] });
@@ -192,18 +198,36 @@ export async function runPiCommandCli(args: string[], discover: CliDiscovery,
         getSessionDir: () => live ? directory() : '',
       }));
     }
-    // complete and completeSimple delegate to the corresponding stream.
-    restore.push(overrideMethods(session.modelRuntime, {
+    // Home extensions may use the configured provider directly, just as
+    // in Pi. Auxiliary requests do not create a conversation turn.
+    const opening = home && sessionOpening(session);
+    if (!home) restore.push(overrideMethods(session.modelRuntime, {
       stream: blocked, streamSimple: blocked, classify: blocked, generateImages: blocked,
     }));
     const { sendCustomMessage, prompt } = session;
-    restore.push(overrideMethods(session, {
+    const restoreInputs = overrideMethods(session, {
       async sendCustomMessage(message, options) {
-        if (options?.triggerTurn && options.deliverAs !== 'nextTurn') blocked();
+        if (live && !opening?.pending) return sendCustomMessage.call(session, message, options);
+        if (options?.triggerTurn && options.deliverAs !== 'nextTurn') {
+          if (!opening) return blocked();
+          return opening.input(() => sendCustomMessage.call(session, message, options));
+        }
         return sendCustomMessage.call(session, message, options);
       },
       async prompt(this: AgentSession, text, promptOptions) {
-        const action = home && promptOptions?.source === 'rpc' ? decodeMailboxFrame(text) : undefined;
+        const action = promptOptions?.source === 'rpc' && process.env.PI_N_EXECUTION_CONTRACT
+          ? decodeMailboxFrame(text) : undefined;
+        if (action?.kind === 'editor') {
+          editorRequest(session, action.id, action.request);
+          promptOptions?.preflightResult?.('handled');
+          return;
+        }
+        if (live && (promptOptions?.source === 'rpc' || !opening?.pending)) {
+          if (!opening?.pending) return prompt.call(this, text, promptOptions);
+          const run = opening.resume(promptOptions);
+          restoreInputs();
+          return run;
+        }
         if (home && (action?.kind === 'promote' || action?.kind === 'refresh')) {
           if (!this.isIdle || this.sessionManager !== manager ||
               this.messages.some(message => message.role === 'user' || message.role === 'assistant')) {
@@ -214,6 +238,7 @@ export async function runPiCommandCli(args: string[], discover: CliDiscovery,
             promptOptions?.preflightResult?.('handled');
             return;
           }
+          opening!.seal(action.opening);
           await home.promote(action.binding, this);
           claimDraft(manager);
           live = true;
@@ -221,13 +246,17 @@ export async function runPiCommandCli(args: string[], discover: CliDiscovery,
           promptOptions?.preflightResult?.('handled');
           return;
         }
-        // Pi only dispatches slash commands with expansion enabled and a literal
-        // space separator. A slash-shaped sendUserMessage is otherwise a prompt.
-        const name = text.startsWith('/') && promptOptions?.expandPromptTemplates !== false ? text.slice(1).split(' ', 1)[0] : undefined;
-        if (!name || !this.extensionRunner.getCommand(name)) throw new Error('Only registered extension commands can run without a conversation.');
-        return prompt.call(this, text, promptOptions);
+        const registered = isExtensionCommand(this, text, promptOptions);
+        if (opening && promptOptions?.source === 'extension' && !registered) {
+          return opening.input(() => prompt.call(session, text, promptOptions));
+        }
+        if (!registered) throw new Error('Only registered extension commands can run without a conversation.');
+        if (promptOptions?.source === 'rpc') editorSubmitted(session);
+        const invoke = () => prompt.call(this, text, promptOptions);
+        return opening ? opening.command(invoke) : invoke();
       },
-    }));
+    });
+    restore.push(() => { if (!live || !opening?.pending) restoreInputs(); });
   }
   try {
     await runPiCli(args, {

@@ -54,6 +54,10 @@ async function openApp(handler, language = "en", reducedMotion = "reduce", testB
     const body = route.request().postDataJSON();
     calls.push({ command, body });
     if (await handler(route, command, body)) return;
+    // Home startup and local slash aliases both consult the Pi command catalog.
+    if (command === "extension_command" && body.operation === "catalog") {
+      return route.fulfill({ json: { result: { instance: "worker", commands: [] } } });
+    }
     const summaries = ["a", "b"].map(runId => ({ runId, repository, title: `Old summary ${runId}`, phase: "completed", planType: "serial" }));
     const defaults = {
       bootstrap: { config, snapshot: empty, runs: ["a", "b"], conversations: summaries, dataPath: "/mock", repositoryInfo: null },
@@ -2648,7 +2652,7 @@ test("/name renames sidebar conversation cards in main Graph and Serial dialogs,
   const buildSnapshot = (runId, goal) => ({
     ...empty,
     ...settledFixture(runId, 1),
-    title: renamed.get(runId) ?? null,
+    title: renamed.get(runId),
     config,
     approved: true,
     phase: "completed",
@@ -2693,7 +2697,7 @@ test("/name renames sidebar conversation cards in main Graph and Serial dialogs,
     await mainInput.fill("/name Renamed Graph Card");
     await mainInput.press("Escape");
     await mainInput.press("Enter");
-    await page.locator('.prompt-command-popover[role="status"]').filter({ hasText: "Renamed conversation: Renamed Graph Card" }).waitFor();
+    await page.locator('.prompt-command-notice[role="status"]').filter({ hasText: "Renamed conversation: Renamed Graph Card" }).waitFor();
     assert.equal(await page.locator('.run-item[data-run-id="a"] .run-title-text').innerText(), "Renamed Graph Card");
     // Copy prompt must still copy the original goal, never the custom sidebar title.
     await copyPrompt(page, "a");
@@ -2704,13 +2708,13 @@ test("/name renames sidebar conversation cards in main Graph and Serial dialogs,
     await page.locator('.graph-canvas .react-flow__node[data-id="worker"]').click();
     const nodeInput = page.locator('.conversation-pane textarea').first();
     await nodeInput.fill("/");
-    await page.locator(".prompt-box-suggestions-popover").waitFor();
+    await page.locator(".prompt-session-suggestions").waitFor();
     assert.ok(!(await page.locator(".prompt-box-suggestions-list").innerText()).includes("/name"));
     await nodeInput.press("Escape");
     await nodeInput.fill("/name Forbidden");
     await nodeInput.press("Escape");
     await nodeInput.press("Enter");
-    await page.locator('.prompt-command-popover[role="alert"]').filter({ hasText: "Node agent dialogs cannot use /name" }).waitFor();
+    await page.locator('.prompt-command-notice[role="alert"]').filter({ hasText: "Node agent dialogs cannot use /name" }).waitFor();
     assert.equal(calls.filter(call => call.command === "composer_rename").length, 1);
     assert.equal(await page.locator('.run-item[data-run-id="a"] .run-title-text').innerText(), "Renamed Graph Card");
 
@@ -2721,7 +2725,7 @@ test("/name renames sidebar conversation cards in main Graph and Serial dialogs,
     await serialInput.fill("/name Renamed Serial Card");
     await serialInput.press("Escape");
     await serialInput.press("Enter");
-    await page.locator('.prompt-command-popover[role="status"]').filter({ hasText: "Renamed conversation: Renamed Serial Card" }).waitFor();
+    await page.locator('.prompt-command-notice[role="status"]').filter({ hasText: "Renamed conversation: Renamed Serial Card" }).waitFor();
     assert.equal(await page.locator('.run-item[data-run-id="b"] .run-title-text').innerText(), "Renamed Serial Card");
     assert.equal(calls.filter(call => call.command === "composer_rename").length, 2);
     assert.deepEqual(errors, []);

@@ -155,6 +155,27 @@ test("a rejected Home claim belongs to its repository and cannot resurrect an ab
   assert.equal(loadLandingDraft("/a"), "other window");
 });
 
+test("a plugin turn carries the unsent Home draft and attachments into the conversation or back on rejection", t => {
+  useDraftStorage(t);
+  for (const rejected of [false, true]) {
+    const drafts = new ComposerDrafts(), next = new ComposerDrafts();
+    const landing = new LandingGoal("/project");
+    const key = landingDraftKey("/project"), main = ComposerDrafts.viewKey();
+    landing.edit("/project", "unsent text", false);
+    const file = { file: new File(["mine"], "draft.txt"), imagePreview: null, attachmentId: "mine" };
+    drafts.setAttachment(key, file);
+    const claim = claimPlannerDraft(drafts, "/project", "serial", landing, "opening", next);
+    assert.equal(landing.getSnapshot(), "");
+    assert.equal(next.get(main), "unsent text");
+    assert.equal(next.attachment(main), file);
+    if (rejected) claim.restore(false, "extension text");
+    claim.release();
+    assert.equal(landing.getSnapshot(), rejected ? "unsent text" : "");
+    assert.equal(drafts.attachment(key), rejected ? file : null);
+    assert.equal(next.attachment(main), rejected ? null : file);
+  }
+});
+
 test("returning Home during submission cannot replace a claimed draft with unbound text or files", t => {
   useDraftStorage(t);
   const drafts = new ComposerDrafts();

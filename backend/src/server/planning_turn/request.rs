@@ -10,6 +10,7 @@ pub(in crate::server) enum TurnTarget {
         draft: Option<String>,
     },
     Revision(String),
+    CommandRevision { run: String, instance: String, ticket: String },
     Continue {
         run: String,
         planning: String,
@@ -33,6 +34,7 @@ impl TurnTarget {
         match self {
             Self::New { .. } => None,
             Self::Revision(run)
+            | Self::CommandRevision { run, .. }
             | Self::Review(run)
             | Self::Continue { run, .. }
             | Self::ContinueReview { run, .. }
@@ -111,6 +113,8 @@ impl TryFrom<PlannerRequest> for TurnRequest {
             revision_run_id,
             continue_planning_id,
             extension_draft_id,
+            command_instance,
+            request_id,
             edit_sequence,
             literal_slash,
         } = input;
@@ -149,7 +153,14 @@ impl TryFrom<PlannerRequest> for TurnRequest {
                 )
             }
         };
-        if matches!(target, TurnTarget::New { .. } | TurnTarget::Revision(_))
+        let target = match (target, command_instance, request_id) {
+            (target, None, None) => target,
+            (TurnTarget::Revision(run), Some(instance), Some(ticket))
+                if instance.starts_with("resident:") && Uuid::parse_str(&ticket).is_ok() =>
+                TurnTarget::CommandRevision { run, instance, ticket },
+            _ => return Err("A suspended Planner command requires its own revision and ticket".into()),
+        };
+        if matches!(target, TurnTarget::New { .. } | TurnTarget::Revision(_) | TurnTarget::CommandRevision { .. })
             && !crate::model::has_message_content(&goal, images.as_deref())
         {
             return Err("Enter a goal".into());
@@ -256,6 +267,22 @@ mod tests {
             assert_eq!(target.edit_sequence(), sequence);
             assert!(!target.is_automatic_review());
         }
+    }
+
+    #[test]
+    fn suspended_input_is_exclusive_to_its_planner_revision() {
+        let ticket = Uuid::new_v4().to_string();
+        let mut selectors = json!({"revisionRunId":"r", "commandInstance":"resident:test", "requestId":ticket});
+        let request = TurnRequest::decode(&input(selectors.clone())).unwrap();
+        assert!(matches!(request.target, TurnTarget::CommandRevision { run, instance, ticket: id }
+            if run == "r" && instance == "resident:test" && id == ticket));
+        for key in ["revisionRunId", "commandInstance", "requestId"] {
+            let mut incomplete = selectors.clone();
+            incomplete.as_object_mut().unwrap().remove(key);
+            assert!(TurnRequest::decode(&input(incomplete)).is_err());
+        }
+        selectors["continuePlanningId"] = json!("p");
+        assert!(TurnRequest::decode(&input(selectors)).is_err());
     }
 
     #[test]

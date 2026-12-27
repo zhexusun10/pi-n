@@ -64,6 +64,12 @@ fn watch_git(root: &Path) {
 }
 
 fn main() {
+    // Vendored libgit2 exports symbols on MSVC. Our executables don't need
+    // an import library, whose creation link.exe reports on stdout.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg=/NOIMPLIB");
+    }
+
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest dir"))
         .parent()
         .expect("Pi^n root")

@@ -106,9 +106,7 @@ export function usePromptLayoutMotion({
     const target = box.getBoundingClientRect();
     const measuredBefore = hasMeasuredHeightRef.current;
     hasMeasuredHeightRef.current = true;
-    // Collapse synchronously on submit instead of running a 240ms shrink WAAPI
-    // animation whose ResizeObserver ticks fight the follow-up message and
-    // Working… reveal. Sync the reserved flow height and notify the scroller
+    // Sync the reserved flow height and notify the scroller
     // before paint so bottom padding settles in the same commit.
     if (!measuredBefore || reduceMotion || isAwaitingAcceptance || Math.abs(from - target.height) < 1) {
       if (isAwaitingAcceptance) {

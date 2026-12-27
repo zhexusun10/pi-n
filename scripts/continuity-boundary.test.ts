@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { continuity } from '../engine/continuity.ts';
+import { setImmediate } from 'node:timers/promises';
+import { applyBundledFlagDefaults, bundledContinuity } from '../engine/global-extensions.ts';
+import { loadExtensions } from '../pi/packages/coding-agent/src/core/extensions/loader.ts';
 
 async function continuityHooks() {
+  const loaded = await loadExtensions([bundledContinuity], process.cwd());
+  assert.deepEqual(loaded.errors, []);
+  applyBundledFlagDefaults(loaded);
   const hooks = new Map<string, (event: any, ctx: any) => any>();
-  await continuity({ registerFlag() {}, registerCommand() {}, on(name: string, handler: (event: any, ctx: any) => any) {
-    hooks.set(name, handler);
-  } } as any);
+  for (const [name, handlers] of loaded.extensions[0].handlers) hooks.set(name, handlers[0]);
+  await hooks.get('session_start')!({ reason: 'startup' }, { mode: 'rpc' });
   return hooks;
 }
 
@@ -15,32 +19,33 @@ test('pi-continuity polls unguided usage limits for 24 hours and honors explicit
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
   const notices: string[] = [];
   const ctx = { mode: 'rpc', hasUI: true, hasPendingMessages: () => false,
+    sessionManager: { getSessionId: () => 'test' }, model: { provider: 'test', id: 'local' },
     ui: { notify: (text: string) => notices.push(text) } };
   const minute = 60_000;
   async function retry(elapsedMs: number, errorMessage = 'Usage limit reached') {
-    const message = { role: 'assistant', stopReason: 'error', errorMessage, content: [] };
+    const message = { role: 'assistant', provider: ctx.model.provider, model: ctx.model.id, stopReason: 'error', errorMessage, content: [] };
     const turn = { message, messageEntryId: 'assistant', toolResultEntryIds: [],
       outcome: 'error', entries: [], continue: false, context: { pendingMessages: [], contextEntries: [
         { sourceEntry: { id: 'assistant', type: 'message' }, messages: [message] },
       ] } };
     const wait = hooks.get('turn_end')!(turn, ctx);
+    await setImmediate(); // Let the optional pi-usage lookup fall back to polling.
     t.mock.timers.tick(elapsedMs);
     await wait;
     return hooks.get('agent_before_settle')!(turn, ctx);
   }
 
-  for (let attempt = 1; attempt <= 144; attempt++) {
-    const result = await retry(10 * minute);
-    assert.equal(result.continue, true);
-    assert.equal(result.entries.at(-1).data.attempt, attempt);
+  // Exhausting a window must not extend the next request's deadline.
+  for (let request = 0; request < 2; request++) {
+    await hooks.get('before_agent_start')!({}, ctx);
+    for (let attempt = 1; attempt <= 144; attempt++) {
+      const result = await retry(10 * minute);
+      assert.equal(result.continue, true);
+      assert.equal(result.entries.at(-1).data.attempt, attempt);
+    }
+    assert.equal(await retry(0), undefined);
+    assert.match(notices.at(-1)!, /giving up/);
   }
-  assert.equal(await retry(0), undefined);
-  assert.match(notices[0], /every 10 min for up to 24 h/);
-  assert.match(notices[1], /after 24 h; giving up/);
-
-  hooks.get('before_agent_start')!({}, ctx);
-  assert.equal((await retry(10 * minute)).continue, true);
-  assert.match(notices.at(-1)!, /24 h 20 min/);
   assert.equal((await retry(2 * minute, 'Usage limit reached. Retry in 2 minutes.')).continue, true);
   assert.match(notices.at(-1)!, /provider cooldown; waiting 2 min/);
 });

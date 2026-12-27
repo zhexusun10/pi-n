@@ -18,7 +18,7 @@ pub(crate) struct DataDirectory {
 
 struct Redirect {
     configured: PathBuf,
-    incompatible: Option<(PathBuf, i64)>,
+    incompatible: Option<(PathBuf, String)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -31,15 +31,18 @@ struct Selection {
 
 impl DataDirectory {
     pub(crate) fn open(self, load_selected: bool) -> Result<Runtime, String> {
-        // Preferences belong to the configured profile, not to a database
-        // generation. Only Run data follows the format-specific selection.
-        let profile = self.redirect.as_ref().map_or(&self.root, |redirect| &redirect.configured);
-        let runtime = Runtime::open_primary_with_lease(&self.root, profile, load_selected, self.lease)?;
+        // Only a real switch has a previous store. Reusing a selection on the
+        // next startup must not announce it again or infer a path from its name.
+        let previous = self.redirect.as_ref()
+            .and_then(|r| r.incompatible.as_ref())
+            .and_then(|(database, _)| database.parent())
+            .map(Path::to_path_buf);
+        let runtime = Runtime::open_primary_with_lease(&self.root, load_selected, self.lease, previous)?;
         if let Some(redirect) = self.redirect {
-            if let Some((original, version)) = redirect.incompatible {
+            if let Some((original, reason)) = redirect.incompatible {
                 write_selection(&redirect.configured, &self.root)?;
                 eprintln!(
-                    "[Pi^n] Unsupported database at {} (user_version={version}). Using v{} at {}; previous data is preserved.",
+                    "[Pi^n] Unsupported database at {} ({reason}). Using v{} at {}; previous data is preserved.",
                     original.display(), store::FORMAT_VERSION, self.root.join("events.sqlite").display()
                 );
             } else {
@@ -60,7 +63,7 @@ pub(crate) fn select(requested: &Path) -> Result<DataDirectory, String> {
         .canonicalize()
         .map_err(|error| error.to_string())?;
     let original_lock = Arc::new(runtime_lock::acquire(&requested)?);
-    let (incompatible_database, version) = if let Some(selection) = read_selection(&requested)? {
+    let (incompatible_database, reason) = if let Some(selection) = read_selection(&requested)? {
         let candidate = crate::path_safety::real_child_path(
             &requested,
             &requested.join(selection.directory),
@@ -74,8 +77,8 @@ pub(crate) fn select(requested: &Path) -> Result<DataDirectory, String> {
             true,
         )?
         .ok_or("Selected startup database is missing")?;
-        if let Some(version) = store::incompatible_database_version(&database)? {
-            (database, version)
+        if let Some(reason) = store::incompatible_database(&database)? {
+            (database, reason)
         } else {
             // A recorded selection is an initialized store, never an empty file
             // to initialize again after accidental deletion/truncation.
@@ -91,14 +94,14 @@ pub(crate) fn select(requested: &Path) -> Result<DataDirectory, String> {
         }
     } else {
         let database = requested.join("events.sqlite");
-        let Some(version) = store::incompatible_database_version(&database)? else {
+        let Some(reason) = store::incompatible_database(&database)? else {
             return Ok(DataDirectory {
                 root: requested,
                 lease: original_lock,
                 redirect: None,
             });
         };
-        (database, version)
+        (database, reason)
     };
 
     // A stable name lets restarts find the same new store without changing .env
@@ -138,7 +141,7 @@ pub(crate) fn select(requested: &Path) -> Result<DataDirectory, String> {
         let lock = runtime_lock::acquire(&candidate)?;
         let database = candidate.join("events.sqlite");
         crate::path_safety::real_child_path(&candidate, &database, true)?;
-        if store::incompatible_database_version(&database)?.is_some() {
+        if store::incompatible_database(&database)?.is_some() {
             continue;
         }
         // Retain both leases, including in child Run services: another startup
@@ -148,7 +151,7 @@ pub(crate) fn select(requested: &Path) -> Result<DataDirectory, String> {
             lease: Arc::new(lock.retain_parent(original_lock)),
             redirect: Some(Redirect {
                 configured: requested,
-                incompatible: Some((incompatible_database, version)),
+                incompatible: Some((incompatible_database, reason)),
             }),
         });
     }
@@ -300,6 +303,68 @@ mod tests {
     }
 
     #[test]
+    fn startup_isolates_unstamped_and_foreign_schemas_within_v1() {
+        for change in [
+            "ALTER TABLE transcript_format DROP COLUMN schema_id; DROP TABLE settings;",
+            "ALTER TABLE transcript_format DROP COLUMN schema_id;",
+            "UPDATE transcript_format SET schema_id=lower(hex(zeroblob(32)));",
+        ] {
+            let temp = TempDir::new().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let path = root.join("events.sqlite");
+            let mut original = open(&root, false).unwrap();
+            assert!(original.app.previous_data_dir.is_none());
+            save(&mut original);
+            drop(original);
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(change).unwrap();
+            assert_eq!(db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+            drop(db);
+            let before = fs::read(&path).unwrap();
+            assert!(store::Store::open(&path).err().unwrap().contains("schema_id"));
+            let mut current = open(&root, true).unwrap();
+            assert_eq!(current.root, root.join("format-v1"));
+            assert_eq!(current.app.previous_data_dir.as_ref(), Some(&root));
+            assert!(current.store.runs().unwrap().is_empty());
+            assert!(current.store.settings().unwrap().is_none());
+            save(&mut current);
+            drop(current);
+            let restarted = open(&root, true).unwrap();
+            assert_eq!(restarted.root, root.join("format-v1"));
+            assert!(restarted.app.previous_data_dir.is_none());
+            assert_eq!(restarted.state.run_id, "retained");
+            assert!(!root.join("format-v1-2").exists());
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn startup_refuses_damaged_current_schema_without_switching_or_repair() {
+        for change in [
+            "DROP TABLE settings",
+            "DROP INDEX events_planning_id",
+            "DROP TRIGGER head_append; CREATE TRIGGER head_append AFTER INSERT ON events BEGIN SELECT 1; END",
+            "DELETE FROM transcript_format",
+            "DROP TABLE transcript_format",
+            "UPDATE transcript_format SET schema_id='broken'",
+            "UPDATE transcript_format SET version=99",
+        ] {
+            let temp = TempDir::new().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let path = root.join("events.sqlite");
+            drop(open(&root, false).unwrap());
+            Connection::open(&path).unwrap().execute_batch(change).unwrap();
+            let before = fs::read(&path).unwrap();
+            assert!(select(&root).is_err(), "{change}");
+            assert!(store::Store::open_writer(&path).is_err(), "{change}");
+            assert!(store::Store::open_reader(&path).is_err(), "{change}");
+            assert!(!root.join("format-v1").exists());
+            assert!(!selection_path(&root).exists());
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
     fn startup_preserves_incompatible_data_and_reuses_its_new_store() {
         for version in [0, store::FORMAT_VERSION, 999] {
             let temp = TempDir::new().unwrap();
@@ -340,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_keeps_profile_preferences_separate_from_run_format() {
+    fn startup_keeps_preferences_in_the_selected_database_only() {
         let temp = TempDir::new().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let original = unsupported(&root, 1);
@@ -349,17 +414,30 @@ mod tests {
         fs::write(&settings, saved).unwrap();
         {
             let runtime = open(&root, false).unwrap();
-            let mut config = runtime.app.settings.load().unwrap().unwrap();
-            assert_eq!(config.model, "test/model");
-            assert!(!config.auto_approve && !config.feedback_enabled);
+            assert!(runtime.store.settings().unwrap().is_none());
+            let mut config = crate::model::Config::default();
             assert_eq!(fs::read_to_string(&settings).unwrap(), saved);
             config.max_parallel = 7;
             runtime.save_default_config(&config).unwrap();
             assert!(!runtime.root.join("config.json").exists());
         }
         let runtime = open(&root, true).unwrap();
-        assert_eq!(runtime.app.settings.load().unwrap().unwrap().max_parallel, 7);
+        assert_eq!(runtime.store.settings().unwrap().unwrap().config.max_parallel, 7);
+        assert_eq!(fs::read_to_string(&settings).unwrap(), saved);
         assert_eq!(fs::read(root.join("events.sqlite")).unwrap(), original);
+        let selected = runtime.root.clone();
+        drop(runtime);
+        // A further change of store under the same configured root starts
+        // with independent defaults and leaves the earlier preferences intact.
+        let prior = selected.join("events.sqlite");
+        Connection::open(&prior).unwrap().pragma_update(None, "user_version", 999).unwrap();
+        let previous = fs::read(&prior).unwrap();
+        let next = open(&root, false).unwrap();
+        assert_ne!(next.root, selected);
+        assert_eq!(next.app.previous_data_dir.as_ref(), Some(&selected));
+        assert!(next.store.settings().unwrap().is_none());
+        assert_eq!(fs::read(prior).unwrap(), previous);
+        assert_eq!(fs::read_to_string(&settings).unwrap(), saved);
     }
 
     #[test]

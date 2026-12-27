@@ -2102,6 +2102,11 @@ console.log(JSON.stringify({line}));
                 {"stdout":{"program":"node","args":["-e",
                     "const t=setInterval(()=>{if(require('fs').existsSync('exited')){clearInterval(t);setTimeout(()=>require('./scripts/watch.cjs'),300)}},25)"]}}
             ]);
+        } else {
+            // The producer exits immediately. Its final handoff must outlive
+            // both the two-second pipe join and the 100 ms restart delay.
+            body["handler"] = json!({"program":"node","args":["-e",
+                "require('node:fs').readFileSync(0); setTimeout(()=>{}, 3000)"]});
         }
         fs::write(&once,body.to_string()).unwrap();
         wait_for(|| connection(&once)["status"]=="finished");

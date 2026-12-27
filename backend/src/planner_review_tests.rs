@@ -48,11 +48,16 @@ const emit = event => console.log(JSON.stringify(event));
 const say = text => emit({type:'message_end',message:{role:'assistant',content:[{type:'text',text}]}});
 if (process.env.PI_N_MODE === 'planner') {
   fs.appendFileSync(new URL('./feedback-enabled.jsonl', import.meta.url), JSON.stringify(process.env.PI_N_FEEDBACK_ENABLED)+'\n');
-  fs.appendFileSync(new URL('./planner-tasks.jsonl', import.meta.url), JSON.stringify(task)+'\n');
-  if (task === 'Follow up' || task.endsWith('\nFollow up')) { say('Follow-up reply'); process.exit(0); }
+  const frame = task.startsWith('\0pi-n-v1:') ? JSON.parse(task.slice('\0pi-n-v1:'.length)) : undefined;
+  const text = frame?.text ?? task;
+  const modelText = frame?.kind === 'plannerRework' ? frame.note + '\n\n' + text : text;
+  fs.appendFileSync(new URL('./planner-tasks.jsonl', import.meta.url), JSON.stringify(modelText)+'\n');
+  if (text === 'Follow up') { say('Follow-up reply'); process.exit(0); }
   if (!fs.existsSync('first.txt')) throw Error('review ran before publication');
-  emit({type:'message_start',message:{role:'user',content:[{type:'text',text:task}]}});
-  emit({type:'message_end',message:{role:'user',content:[{type:'text',text:task}]}});
+  const message = {role:'user',content:[{type:'text',text}]};
+  if (frame?.kind === 'plannerReview') message.piNPlannerContext = {kind:'review'};
+  emit({type:'message_start',message});
+  emit({type:'message_end',message});
   if (fs.existsSync('second.txt')) {
     if (fs.existsSync('interrupt-review')) throw Error('review interrupted');
     say('Final reply');
@@ -68,12 +73,12 @@ if (process.env.PI_N_MODE === 'planner') {
     }
   }
   fs.writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify(graph));
-  emit({type:'tool_execution_end',toolName:'edit_graph',isError:false});
+  emit({type:'tool_execution_end',toolCallId:'review-add-nodes',toolName:'edit_graph',isError:false});
   if (fs.existsSync('fail-review')) throw Error('review failed deliberately');
   while (!fs.existsSync('release-review')) await new Promise(completed=>setTimeout(completed,20));
   for (const node of graph.nodes.filter(node => node.id !== 'first')) graph.edges.push({from:'first',to:node.id,feedback:false});
   fs.writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify(graph));
-  emit({type:'tool_execution_end',toolName:'edit_graph',isError:false});
+  emit({type:'tool_execution_end',toolCallId:'review-add-dependencies',toolName:'edit_graph',isError:false});
   say('A next step');
 } else {
   if (task.includes('second')) {
@@ -551,6 +556,31 @@ fn post_task_review_manual_approval_preserves_completed_nodes() {
 }
 
 #[test]
+fn post_task_review_notifies_for_the_gate_committed_after_an_approval_change() {
+    let (_temp, repo, service) = setup(true, true);
+    drive(service.clone());
+    let live = wait(&service, |s| s.review_graph.as_ref().is_some_and(|g| g.nodes.len() == 2));
+    let mut config = live.config.clone().unwrap();
+    config.auto_approve = false;
+    save_config_projection(config, Some(live.run_id.clone()), &service, true).unwrap();
+    fs::write(repo.join("release-review"), "go").unwrap();
+    wait_for_driver_exit(&service);
+
+    let runtime = service.runtime.lock().unwrap();
+    let replay = runtime.store.load(&live.run_id).unwrap();
+    for state in [&runtime.state, &replay] {
+        assert!(state.config.as_ref().unwrap().auto_approve);
+        assert!(!state.approved);
+        assert_eq!(state.executions.len(), 1);
+        let view = snapshot_metadata(state).unwrap();
+        let outcome = &view["turnOutcome"];
+        assert_eq!(outcome["status"], "awaiting_approval");
+        assert_eq!(outcome["notification"]["sequence"], view["approvalSequence"]);
+        assert_eq!(outcome["notification"]["source"]["planningId"], live.planning_id.as_deref().unwrap());
+    }
+}
+
+#[test]
 fn post_task_review_omits_rework_note_after_followup_and_reload() {
     continuation(true, true);
 }
@@ -988,8 +1018,7 @@ fn post_task_review_approval_survives_repeated_continuation() {
 #[test]
 fn post_task_review_uses_current_auto_approval_default_for_invalid_settings() {
     let (_temp, repo, service) = setup(true, true);
-    let root = service.runtime.lock().unwrap().root.clone();
-    fs::write(root.join("config.json"), "{").unwrap();
+    service.runtime.lock().unwrap().store.seed_settings("{");
     fs::write(repo.join("release-review"), "go").unwrap();
     drive(service.clone());
     wait_for_driver_exit(&service);
@@ -999,7 +1028,7 @@ fn post_task_review_uses_current_auto_approval_default_for_invalid_settings() {
     assert_eq!(replay.nodes["first"].status, "completed");
     assert_eq!(replay.nodes["second"].status, "completed");
     assert!(repo.join("second.txt").exists());
-    assert_eq!(fs::read_to_string(root.join("config.json")).unwrap(), "{");
+    assert_eq!(runtime.store.settings_payload().as_deref(), Some("{"));
 }
 
 #[test]
@@ -1144,8 +1173,6 @@ fn post_task_review_rejects_header_only_history_and_preserves_failure_after_rest
         "restart must not retry review"
     );
 
-    // The header failed before a draft or a Pi request existed. Exercise
-    // the same explicit continuation ID as the browser and ACP.
     assert!(planning.review_unstarted);
     assert!(!session_dir.join(format!("graph-{failed_id}.json")).exists());
     let invalid = fixture_graph(String::new(), config.clone())
@@ -1277,59 +1304,20 @@ fn post_task_review_interruption_discards_candidate_and_never_retries_model() {
 }
 
 #[test]
-fn transcript_projection_hides_the_synthetic_review_turn_everywhere() {
-    for task in [
-        post_task_review_task(None),
-        post_task_review_task(Some(SHARED_REWORK_NOTE)),
-        post_task_review_task(Some(PLANNER_REWORK_NOTE)),
-    ] {
-        for event_type in ["message_start", "message_end"] {
-            let user_message = serde_json::json!({
+fn transcript_projection_hides_only_host_marked_reviews() {
+    for text in [post_task_review_task(Some(SHARED_REWORK_NOTE)), "另一种复查提示".to_string()] {
+        for event_type in ["message_start", "message_end", "message"] {
+            let mut event = serde_json::json!({
                 "type": event_type,
-                "message": { "role": "user", "content": [{ "type": "text", "text": task }] },
+                "message": { "role": "user", "content": [{ "type": "text", "text": text }] },
             });
-            let line = format!("{}\n", user_message);
-            // Ordinary turns pass through untouched; both review variants are dropped.
-            assert_eq!(
-                review_transcript_line(&line, false).as_deref(),
-                Some(line.as_str())
-            );
-            assert_eq!(review_transcript_line(&line, true), None);
+            let inherited = event_type == "message";
+            assert!(crate::transcript::project_message(&mut event, inherited));
+            assert_eq!(event["message"]["content"][0]["text"], text);
+            event["message"]["piNPlannerContext"] = serde_json::json!({"kind":"review"});
+            assert!(!crate::transcript::project_message(&mut event, inherited));
         }
     }
-    // A resumed conversation can embed both review variants. Hide both but
-    // preserve real user messages, assistant errors, metrics and the newline.
-    let agent_end = serde_json::json!({
-        "piNReceivedAt": 1000u64, "type": "agent_end", "willRetry": true,
-        "messages": [
-            { "role": "user", "content": [{ "type": "text", "text": post_task_review_task(Some(PLANNER_REWORK_NOTE)) }] },
-            { "role": "user", "content": [{ "type": "text", "text": post_task_review_task(None) }] },
-            { "role": "user", "content": [{ "type": "text", "text": "Follow up" }] },
-            { "role": "assistant", "content": [], "stopReason": "error", "errorMessage": "Request timed out.",
-              "usage": { "input": 0, "output": 0, "totalTokens": 0 } },
-        ],
-    });
-    let embedded = format!("{}\n", agent_end);
-    let projected =
-        review_transcript_line(&embedded, true).expect("embedded record is kept, not dropped");
-    assert!(projected.ends_with('\n'));
-    let projected: serde_json::Value = serde_json::from_str(projected.trim()).unwrap();
-    assert_eq!(projected["type"], "agent_end");
-    assert_eq!(projected["willRetry"], true);
-    let messages = projected["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0]["content"][0]["text"], "Follow up");
-    assert_eq!(messages[1]["role"], "assistant");
-    assert_eq!(messages[1]["errorMessage"], "Request timed out.");
-    // A lifecycle record without the synthetic turn stays byte-identical.
-    let plain = format!(
-        "{}\n",
-        serde_json::json!({ "type": "agent_end", "messages": [] })
-    );
-    assert_eq!(
-        review_transcript_line(&plain, true).as_deref(),
-        Some(plain.as_str())
-    );
 }
 
 #[test]

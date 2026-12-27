@@ -356,7 +356,7 @@ pub fn parse_execution_metrics(
     completed_at: u64,
 ) -> ExecutionMetrics {
     let mut stream = MetricStream::default();
-    for line in output.lines() { stream.line(line); }
+    stream.push(output);
     stream.finish("", started_at, completed_at)
 }
 
@@ -366,12 +366,14 @@ pub fn parse_execution_metrics(
 pub(crate) struct MetricStream {
     pub(crate) bytes: usize,
     pub(crate) partial: String,
+    boundary: crate::transcript::RecordBoundary,
     metrics: ExecutionMetrics,
     observed: Option<String>,
 }
 
 impl MetricStream {
     fn line(&mut self, line: &str) -> bool {
+        if !self.boundary.accepts(line) { return false; }
         let Some(value) = crate::transcript::live_metric_event(line) else { return false };
         fold_execution_metric_event(&mut self.metrics, Some(&mut self.observed), &value);
         true
@@ -379,6 +381,7 @@ impl MetricStream {
 
     pub(crate) fn push(&mut self, mut text: &str) -> bool {
         self.bytes += text.len();
+        if self.boundary.finished { return false; }
         let mut changed = false;
         if !self.partial.is_empty() {
             let Some((end, remaining)) = text.split_once('\n') else {
@@ -388,10 +391,12 @@ impl MetricStream {
             let mut line = std::mem::take(&mut self.partial);
             line.push_str(end);
             changed |= self.line(&line);
+            if self.boundary.finished { return changed; }
             text = remaining;
         }
         while let Some((line, remaining)) = text.split_once('\n') {
             changed |= self.line(line);
+            if self.boundary.finished { return changed; }
             text = remaining;
         }
         self.partial.push_str(text);
@@ -462,8 +467,6 @@ impl Snapshot {
 
         let mut planning_turns: Vec<&PlanningSummary> = self.planning_turns.values().collect();
         if let Some(planning) = &self.planning {
-            // Fall back to the displayed summary for snapshots that predate the
-            // per-turn map. Once the map is populated it is authoritative.
             let missing_turn = if planning.planning_id.is_empty() {
                 planning_turns.is_empty()
             } else {
@@ -641,7 +644,7 @@ impl RunMetrics {
 /// after a missing cursor; terminal metrics always require a complete prefix.
 pub(crate) fn accumulate_live_metrics(execution: &mut Execution, text: &str) -> bool {
     let mut before: Option<Option<ExecutionMetrics>> = None;
-    for line in text.lines() {
+    for line in crate::transcript::record_lines(text) {
         let Some(value) = crate::transcript::live_metric_event(line) else { continue };
         if before.is_none() {
             before = Some(execution.metrics.clone());
@@ -696,7 +699,7 @@ pub(crate) fn append_preview(execution: &mut Execution, text: &str, bytes: usize
 
 fn leading_pid(output: &str) -> Option<u64> {
     if !output.contains('\n') { return None; }
-    output.lines().take(16).find_map(|line| {
+    crate::transcript::record_lines(output).take(16).find_map(|line| {
         if !line.contains("pi_n_process_started") && !line.contains("pi_n_session_resumed") { return None; }
         let value: serde_json::Value = serde_json::from_str(line).ok()?;
         match value["type"].as_str()? {

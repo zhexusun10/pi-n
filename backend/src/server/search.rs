@@ -1148,7 +1148,7 @@ struct AssistantTextExtractor {
     results: Vec<String>,
     streamed_text: String,
     inline_text: InlineText,
-    in_final_response: bool,
+    boundary: crate::transcript::RecordBoundary,
     final_response_suppressed: bool,
     final_response_buf: String,
     turn_has_assistant_text: bool,
@@ -1157,22 +1157,7 @@ struct AssistantTextExtractor {
 impl AssistantTextExtractor {
     fn push_line(&mut self, raw_line: &str) {
         let trimmed = raw_line.trim();
-        if trimmed.is_empty() && !self.in_final_response {
-            return;
-        }
-
-        if self.in_final_response {
-            if trimmed.starts_with('{') && trimmed.contains("\"pi_n_planning_source\"") {
-                if let Ok(event) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                    if event["type"].as_str() == Some("pi_n_planning_source") {
-                        self.flush_final_response();
-                        self.flush_streamed();
-                        self.in_final_response = false;
-                        self.final_response_suppressed = false;
-                        return;
-                    }
-                }
-            }
+        if self.boundary.finished {
             if !self.final_response_suppressed {
                 if !self.final_response_buf.is_empty() {
                     self.final_response_buf.push('\n');
@@ -1182,12 +1167,12 @@ impl AssistantTextExtractor {
             return;
         }
 
+        if !self.boundary.accepts(trimmed) {
+            self.flush_streamed();
+            self.final_response_suppressed = self.turn_has_assistant_text;
+            return;
+        }
         if !trimmed.starts_with('{') {
-            if is_final_response_marker(trimmed) {
-                self.flush_streamed();
-                self.final_response_suppressed = self.turn_has_assistant_text;
-                self.in_final_response = true;
-            }
             return;
         }
 
@@ -1196,7 +1181,6 @@ impl AssistantTextExtractor {
         let maybe_relevant = trimmed.contains("\"message_end\"")
             || trimmed.contains("\"message_start\"")
             || trimmed.contains("\"text_delta\"")
-            || trimmed.contains("\"pi_n_planning_source\"")
             || trimmed.contains("\"type\":\"message\"")
             || trimmed.contains("\"type\": \"message\"");
         if !maybe_relevant {
@@ -1211,11 +1195,6 @@ impl AssistantTextExtractor {
         };
 
         match event_type {
-            "pi_n_planning_source" => {
-                self.flush_streamed();
-                self.in_final_response = false;
-                self.final_response_suppressed = false;
-            }
             "message_start" => {
                 let role = event["message"]["role"].as_str();
                 if matches!(role, Some("user" | "assistant")) {
@@ -1278,36 +1257,6 @@ impl AssistantTextExtractor {
         self.flush_final_response();
         self.results
     }
-}
-
-fn is_final_response_marker(trimmed: &str) -> bool {
-    if trimmed == "── Final response ──" {
-        return true;
-    }
-    if !trimmed.contains('\u{001b}') {
-        return false;
-    }
-    let cleaned = strip_ansi_sgr(trimmed);
-    cleaned.trim() == "── Final response ──"
-}
-
-fn strip_ansi_sgr(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{001b}' && chars.peek() == Some(&'[') {
-            chars.next();
-            while let Some(&next) = chars.peek() {
-                chars.next();
-                if next == 'm' {
-                    break;
-                }
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 /// Strip attachment payloads and managed paths, never quoted queue markers.

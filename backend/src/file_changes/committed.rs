@@ -41,7 +41,9 @@ pub(crate) fn on_committed(event: CommittedEvent<'_>, baselines: Option<&mut Def
             text,
         } => {
             let running = execution.status == "running";
-            if text.contains("\"tool") || text.contains("\"pi_n_process") {
+            if text.contains("\"tool") || text.contains("\"pi_n_process")
+                || text.contains(crate::transcript::FINAL_RESPONSE_MARKER)
+            {
                 update_from_log_chunk(
                     run,
                     &execution.id,

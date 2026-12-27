@@ -625,10 +625,10 @@ fn bootstrap_recovers_legacy_model_defaults_without_rewriting_history() {
         config: Some(legacy.clone()),
         ..Default::default()
     }).unwrap();
-    let path = temp.path().join("config.json");
+    let payload = serde_json::to_string(&legacy).unwrap();
     for saved in [false, true] {
         if saved {
-            fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            service.runtime.lock().unwrap().store.seed_settings(&payload);
         }
         let boot = bootstrap(&service, true).unwrap();
         assert_eq!(boot.config.repository, legacy.repository);
@@ -636,9 +636,9 @@ fn bootstrap_recovers_legacy_model_defaults_without_rewriting_history() {
         assert!(boot.config.model.is_empty());
         assert_eq!(boot.snapshot["config"]["model"], "legacy-model");
         assert!(save_config(legacy.clone(), &service).is_err());
-        assert_eq!(path.exists(), saved);
+        assert_eq!(service.runtime.lock().unwrap().store.settings_payload().is_some(), saved);
     }
-    assert_eq!(fs::read(path).unwrap(), serde_json::to_vec(&legacy).unwrap());
+    assert_eq!(service.runtime.lock().unwrap().store.settings_payload(), Some(payload));
 }
 
 #[test]
@@ -648,11 +648,7 @@ fn sidebar_metadata_bootstrap_uses_summaries_without_repository_discovery() {
     let config: Config = serde_json::from_value(serde_json::json!({
         "repository": temp.path().join("not-a-git-checkout"), "model": "mock/model", "maxParallel": 1
     })).unwrap();
-    fs::write(
-        temp.path().join("config.json"),
-        serde_json::to_vec(&config).unwrap(),
-    )
-    .unwrap();
+    primary.runtime.lock().unwrap().save_default_config(&config).unwrap();
     let mut state = Snapshot {
         run_id: "sidebar-card".into(),
         ..Default::default()
@@ -705,7 +701,7 @@ fn sidebar_failure_cannot_fail_bootstrap_or_an_already_committed_settings_save()
     }))
     .unwrap();
     // A fault only in the disposable catalog's read path. The live runtime and
-    // settings file remain usable; never run this against a workspace database.
+    // settings row remain usable.
     rusqlite::Connection::open(temp.path().join("events.sqlite"))
         .unwrap()
         .execute_batch("DROP TABLE deleted_runs")
@@ -721,8 +717,7 @@ fn sidebar_failure_cannot_fail_bootstrap_or_an_already_committed_settings_save()
         "settings saves do not build the catalog"
     );
     assert_eq!(saved.config.model, "mock/model");
-    let disk: Config =
-        serde_json::from_slice(&fs::read(temp.path().join("config.json")).unwrap()).unwrap();
+    let disk = primary.runtime.lock().unwrap().store.settings().unwrap().unwrap().config;
     assert_eq!(disk.model, config.model);
     crate::store::forget_catalog(&temp.path().join("events.sqlite"));
 }

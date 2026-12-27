@@ -132,10 +132,10 @@ test("standalone changes pane defaults to minimum width and persists independent
       saved[key] = value;
     },
   };
-  assert.equal(DEFAULT_CHANGES_SPLIT_RATIO, MAX_SPLIT_RATIO);
+  assert.equal(DEFAULT_CHANGES_SPLIT_RATIO, 1);
   assert.equal(
     getStoredRatio(mockStorage, CHANGES_SPLIT_RATIO_STORAGE_KEY, DEFAULT_CHANGES_SPLIT_RATIO),
-    MAX_SPLIT_RATIO,
+    DEFAULT_CHANGES_SPLIT_RATIO,
   );
   persistRatio(0.64, mockStorage, CHANGES_SPLIT_RATIO_STORAGE_KEY);
   assert.equal(saved[SPLIT_RATIO_STORAGE_KEY], "0.52");

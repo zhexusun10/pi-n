@@ -58,8 +58,9 @@ impl ReaderPool {
         // Release the old WAL/SHM handles before opening a replacement DB.
         drop(retired);
         let store = match cached {
-            Some(store) => {
-                super::require_identity(&store.connection)?;
+            Some(mut store) => {
+                let cookie = super::schema::validate(&store.connection, store.checked_schema)?;
+                store.checked_schema = Some(cookie);
                 store
             }
             None => {

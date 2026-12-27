@@ -67,7 +67,7 @@ function UsageGlyph({ provider, usage }: { provider: UsageProvider; usage?: Prov
   // Convert 1.4 CSS pixels to viewBox units without changing the dash spacing.
   const strokeWidth = 1.4 * 24 / 18;
   return (
-    <svg width="18" height="18" viewBox="0 0 24 24" strokeWidth={strokeWidth} aria-hidden="true">
+    <svg width="19" height="19" viewBox="0 0 24 24" strokeWidth={strokeWidth} aria-hidden="true">
       {weekly && fiveHour && <>
         <Arc limit={fiveHour} position={codex ? "top" : "inner"} />
         <Arc limit={weekly} position={codex ? "bottom" : "outer"} />

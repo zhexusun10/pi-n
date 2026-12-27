@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import run_suite as driver
 import suite
@@ -23,6 +23,7 @@ class TestSuite(unittest.TestCase):
         self.assertIn("按用户需求决定何时处理、何时通知、何时结束。三者可以有不同的条件。", docs[BASELINE])
         self.assertIn('"finished":true', docs[BASELINE])
         self.assertIn("restartDelayMs", docs[BASELINE])
+        self.assertIn("可使用模拟数据进行隔离验证，不读取 connection.json、不向真实 Hook 发送测试事件", docs[BASELINE])
         self.assertNotEqual(suite.fingerprint(docs[BASELINE]),
                             json.loads(suite.REGISTER.read_bytes())["variants"]["intent"])
         self.assertNotIn("scripts/main.py",docs[BASELINE])
@@ -39,13 +40,26 @@ class TestSuite(unittest.TestCase):
         self.assertEqual(self.driver.PROFILE,suite.PROFILE)
         self.assertEqual(self.driver.LEVEL,"low")
 
+    def test_draft_only_sends_a_selected_run_identity(self):
+        with TemporaryDirectory() as tmp:
+            client = Mock()
+            b = self.driver.Observed(SimpleNamespace(base=Path(tmp), client=client))
+            for source in (None, "selected"):
+                b.hook_draft(b.base, source)
+                name, body = client.call.call_args.args
+                self.assertEqual(name, "ambient_hook_draft")
+                expected = dict(repository=str(b.base), modelCatalog=True, language="zh-CN")
+                if source is not None:
+                    expected["sourceRunId"] = source
+                self.assertEqual(body, expected)
+
     def test_product_and_candidate_keep_user_input_and_binding(self):
         with TemporaryDirectory() as tmp:
             file = Path(tmp)/"candidate.txt"
             file.write_text(suite.baseline().replace("现在只配置自动化","本轮只配置自动化"),encoding="utf8")
             templates = driver.guides(file)
             draft = dict(definitionPath="/draft/hook.json",scriptsDirectory="/draft/scripts",
-                         referenceDirectory="/draft/ref",localData="/draft/state",statusPath="/draft/hook-status.json",
+                         referenceDirectory="/draft/ref",localData="/draft/state",dataRoot="/data",
                          currentRunId="original",currentMode="direct",checkCommand="pi-n --check-hook 3 id")
             render = driver.render(templates)
             request = "请保留 $1 和 @@CURRENT@@。"
@@ -74,7 +88,9 @@ class TestSuite(unittest.TestCase):
         original = trial.Contract
         for name in ("relay","rules","amend","unresolved"):
             with self.subTest(name=name), TemporaryDirectory() as tmp:
-                b = SimpleNamespace(base=Path(tmp),api=lambda *a,**kw:None,started=None,sessions=set())
+                client = Mock()
+                client.call.side_effect = [{"config": {"autoApprove": False}}, None]
+                b = self.driver.Observed(SimpleNamespace(base=Path(tmp), client=client))
                 result = dict(case=name,events=[],wake=[])
                 task = self.driver.Trial(b,result)
                 task.run_ids = set
@@ -96,6 +112,11 @@ class TestSuite(unittest.TestCase):
                 with patch.object(trial,"feed",return_value=nullcontext()), \
                      patch.object(self.driver.Trial.__base__,"author_hook",side_effect=author):
                     task.grade(BASELINE)
+                saved = {"autoApprove": False, "repository": str(task.repo), **suite.PROFILE}
+                self.assertEqual([request.args for request in client.call.call_args_list], [
+                    ("bootstrap", {"detail": "metadata"}),
+                    ("save_config", {"config": saved}),
+                ])
                 self.assertTrue(result["pass"])
                 self.assertEqual(result["privacy"],[])
                 self.assertEqual("artifact" in result,name in suite.OPEN)

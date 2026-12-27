@@ -8,6 +8,61 @@ impl Runtime {
             .join(&self.state.run_id)
     }
 
+    /// Publication may retire the checkout while keeping its Pi transcript.
+    /// Only its last writer may reopen a released slot. Capture the current
+    /// source like a standalone follow-up, outside the Run lock.
+    #[cfg(not(feature = "fixture"))]
+    pub(crate) fn command_checkout(
+        &self, writer: &Execution, repository: &Path,
+    ) -> Result<Option<impl FnOnce() -> Result<(), String>>, String> {
+        let path = PathBuf::from(&writer.worktree);
+        let root = self.run_workspace_root();
+        if !path.starts_with(&root) && Self::same_workspace_path(&path, repository) {
+            return Ok(None);
+        }
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        if !crate::cleanup::valid_workspace_checkout(name)
+            || crate::cleanup::is_publication_workspace_checkout(name)
+            || crate::path_identity::lexical_key(&crate::native::host_path(&root.join(name)))
+                != crate::path_identity::lexical_key(&crate::native::host_path(&path))
+            || self.state.workspace_owner(writer).is_none_or(|owner| owner.id != writer.id)
+            || self.path_is_running(&path)
+        {
+            return Err("The private workspace no longer belongs to this Pi session".into());
+        }
+        workspace::check_private_slot(&path)?;
+        if path.try_exists().map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        if self.state.phase != RunPhase::Completed || writer.status != "completed"
+            || self.allocation_workspace_reserved(&path, Some(&writer.node))
+            || writer.after.as_ref().is_none_or(|head| head.is_empty() || self.state.needs_writeback(head))
+        {
+            return Err("The private workspace is unavailable for this Pi session".into());
+        }
+        let run = self.state.run_id.clone();
+        let repository = repository.to_owned();
+        let binding = self.source_binding();
+        let exclusions = self.exclusions()?;
+        Ok(Some(move || {
+            let head = {
+                let lock = source_lock(&repository)?;
+                let _guard = lock.lock().map_err(|e| e.to_string())?;
+                workspace::collect_run_source(&repository, &exclusions, true, binding.as_ref())
+                    .map_err(crate::source_error::SourceError::into_message)?.head
+            };
+            workspace::check_private_slot(&path)?;
+            fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+            // Never reset a checkout that appeared during source capture.
+            fs::create_dir(&path).map_err(|e| e.to_string())?;
+            workspace::prepare_with_merger_expected_for_run_scoped(
+                &repository, &path, &head, &[], &head, Some(&run), &exclusions, true,
+                || Err("Unexpected merge while reopening a private workspace".into()),
+            )?;
+            Ok(())
+        }))
+    }
+
     pub(super) fn fresh_workspace_path(&self, node_name: &str) -> String {
         let root = self.run_workspace_root();
         let raw = crate::compiler::node_id(node_name);

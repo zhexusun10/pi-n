@@ -48,14 +48,8 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     runtime.set_route("graph").unwrap();
     runtime.approve().unwrap();
     let run_id = runtime.state.run_id.clone();
-    assert_eq!(
-        planner_followup_prompt("New conversation", None, &runtime.state),
-        "New conversation"
-    );
-    assert_eq!(
-        planner_followup_prompt("Follow up", Some(&run_id), &runtime.state),
-        format!("{SHARED_REWORK_NOTE}\n\nFollow up")
-    );
+    assert_eq!(pending_rework_note(&runtime.state, None), None);
+    assert_eq!(pending_rework_note(&runtime.state, Some(&run_id)), Some(SHARED_REWORK_NOTE));
     let base = runtime.state.base.clone();
     let service = Arc::new(Service {
         runtime: Mutex::new(runtime),
@@ -500,11 +494,7 @@ fn planner_node_status_distinguishes_user_paused_and_failed_nodes() {
 
     // Follow-ups carry only the one-shot rework note (no workspace announcement
     // or node status list; Planner uses read_graph).
-    let followup = planner_followup_prompt("Please replan", Some("test-run"), &snapshot);
-    assert_eq!(
-        followup,
-        format!("{SHARED_REWORK_NOTE}\n\nPlease replan")
-    );
+    assert_eq!(pending_rework_note(&snapshot, Some("test-run")), Some(SHARED_REWORK_NOTE));
 }
 
 #[test]
@@ -538,43 +528,16 @@ fn planner_followup_context_is_omitted_when_there_is_no_active_work() {
         };
         snapshot.nodes.insert(name.into(), node);
     }
-    // A completed graph injects the one-shot rework note on the first manual
-    // follow-up, and sends the bare instruction afterwards.
-    assert_eq!(
-        planner_followup_prompt_text("Please review", &snapshot, true),
-        format!("{SHARED_REWORK_NOTE}\n\nPlease review")
-    );
-    assert_eq!(
-        planner_followup_prompt_text("/goal Please review", &snapshot, true),
-        format!("{SHARED_REWORK_NOTE}\n\n/goal Please review")
-    );
-    assert_eq!(
-        planner_followup_prompt_text("Please review", &snapshot, false),
-        "Please review"
-    );
-
-    // A new draft awaiting approval receives only the user's instruction.
+    let note = |snapshot: &Snapshot| pending_rework_note(snapshot, Some("test-run"));
+    assert_eq!(note(&snapshot), Some(SHARED_REWORK_NOTE));
+    assert_eq!(pending_rework_note(&snapshot, Some("different-run")), None);
     snapshot.approved = false;
+    assert_eq!(note(&snapshot), None);
     snapshot.phase = "awaiting_approval".into();
-    snapshot.nodes.get_mut("second").unwrap().status = "waiting".into();
-    assert_eq!(
-        planner_followup_prompt_text("Draft feedback", &snapshot, true),
-        "Draft feedback"
-    );
-
     snapshot.approved = true;
-    assert_eq!(
-        planner_followup_prompt_text("Still a draft", &snapshot, true),
-        "Still a draft"
-    );
-
-    // An executing graph injects no workspace announcement or status list;
-    // once the rework note is already consumed, the prompt is bare.
+    assert_eq!(note(&snapshot), None);
     snapshot.phase = "running".into();
-    assert_eq!(
-        planner_followup_prompt_text("Rework", &snapshot, false),
-        "Rework"
-    );
+    assert_eq!(note(&snapshot), Some(SHARED_REWORK_NOTE));
 }
 
 #[test]

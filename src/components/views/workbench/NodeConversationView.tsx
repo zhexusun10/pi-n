@@ -383,24 +383,24 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
           scrollContainerRef={chatScrollRef}
           beginScroll={beginWorkspaceDetailsScroll}
         >
-          <p>Workspace: {execution?.worktree || config.repository || "preparing workspace…"}</p>
-          <p>Session ID: {execution?.sessionId || "waiting for initialization…"}</p>
-          <p>
+          <span>Workspace: {execution?.worktree || config.repository || "preparing workspace…"}</span>
+          <span>Session ID: {execution?.sessionId || "waiting for initialization…"}</span>
+          <span>
             Commit:{" "}
             {execution
               ? `${shortCommit(execution.before, "not snapshotted")} → ${shortCommit(execution.after, execution.after === "" ? "direct modification (no snapshot)" : "pending")}`
               : "pending"}
-          </p>
+          </span>
           <div className="session-details-row">
-            <p>Start Time: {formatSessionStartTime(executionSession.startedAt ?? execution?.startedAt)}</p>
-            <p>Time Took: <ExecutionTimeTookText execution={execution} priorDurationSeconds={executionSession.priorDurationSeconds} /></p>
+            <span>Start Time: {formatSessionStartTime(executionSession.startedAt ?? execution?.startedAt)}</span>
+            <span>Time Took: <ExecutionTimeTookText execution={execution} priorDurationSeconds={executionSession.priorDurationSeconds} /></span>
           </div>
           <SessionTokenUsage usage={executionUsage} context={executionContext}
             modelInfo={snapshotModelInfo} showTokens={showExecutionTokenUsage} />
           {retryModelInfo && (
             <div className="session-details-row">
-              <p>{t("重试时使用的模型：{0}", retryModelInfo.model)}</p>
-              <p>{t("重试时使用的思维等级：{0}", retryModelInfo.thinkingLevel)}</p>
+              <span>{t("重试时使用的模型：{0}", retryModelInfo.model)}</span>
+              <span>{t("重试时使用的思维等级：{0}", retryModelInfo.thinkingLevel)}</span>
             </div>
           )}
         </WorkspaceDetailsPanel>

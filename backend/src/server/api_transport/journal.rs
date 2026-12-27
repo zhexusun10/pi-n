@@ -141,19 +141,24 @@ impl ExternalEffect {
     }
 }
 
-pub(super) fn snapshot(
+pub(super) fn command_receipt(
     token: &str,
-    run: &str,
+    run: Option<&str>,
+    projection: OperationProjection,
 ) -> Result<(crate::store::CommandReceipt, OperationOutcome), ApiError> {
-    let id = Uuid::parse_str(run).map_err(|_| ApiError::invalid("Invalid command Run"))?;
-    if id.to_string() != run {
-        return Err(ApiError::invalid("Noncanonical command Run"));
+    if let Some(run) = run {
+        let id = Uuid::parse_str(run).map_err(|_| ApiError::invalid("Invalid command Run"))?;
+        if id.to_string() != run {
+            return Err(ApiError::invalid("Noncanonical command Run"));
+        }
+    } else if projection != OperationProjection::Bootstrap {
+        return Err(ApiError::internal("Missing command Run"));
     }
     let outcome = OperationOutcome {
         status: 200,
-        run_id: Some(run.to_owned()),
+        run_id: run.map(str::to_owned),
         planning_id: None,
-        projection: Some(OperationProjection::Snapshot),
+        projection: Some(projection),
         error_info: None,
     };
     let payload =
@@ -161,7 +166,7 @@ pub(super) fn snapshot(
     Ok((
         crate::store::CommandReceipt {
             token: token.to_owned(),
-            run: run.to_owned(),
+            run: outcome.run_id.clone(),
             payload,
             committed: Default::default(),
             retention_ms: RETENTION_MS,

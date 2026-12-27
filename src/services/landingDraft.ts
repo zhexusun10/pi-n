@@ -190,6 +190,7 @@ export class LandingGoal {
     this.resetSlot(key);
     const release = () => this.claims.get(key) === token && this.claims.delete(key);
     return {
+      text: draft.text,
       release,
       uncertain: () => {
         if (!release()) return;

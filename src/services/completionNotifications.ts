@@ -105,7 +105,7 @@ export async function resolveFinalAgentOutput(
   const tail = normalizeOutputChunk(chunk);
   const inline = source.kind === "execution" ? source.execution.output : "";
   return parser.extractLastAssistantTextFromTranscript(
-    tail.content || inline, !!tail.content && tail.leadingFragment,
+    tail.content || inline, !!tail.content && tail.leadingFragment, source,
   );
 }
 
@@ -119,8 +119,11 @@ export function isWindowUnfocused(
   return false;
 }
 
-export function canSendBrowserNotification(): boolean {
-  return isWindowUnfocused() && typeof Notification !== "undefined" && Notification.permission === "granted";
+type ForegroundReason = "otherConversation" | "otherWorkspace";
+
+export function canSendBrowserNotification(reason?: ForegroundReason): boolean {
+  return (reason === "otherConversation" || isWindowUnfocused()) &&
+    typeof Notification !== "undefined" && Notification.permission === "granted";
 }
 
 export async function getNotificationPermissionStatus(): Promise<NotificationPermissionState> {
@@ -176,7 +179,7 @@ export interface CompletionNotificationPayload {
   status: string;
   runId?: string;
   sound?: boolean;
-  isOtherWorkspace?: boolean;
+  foregroundReason?: ForegroundReason;
   onClick?: (runId?: string) => void;
 }
 
@@ -254,8 +257,8 @@ export function subscribeDesktopNotificationClicks(
 }
 
 /**
- * Dispatches a completion notification when the app is not in the foreground,
- * or on macOS/Windows when the run belongs to another workspace.
+ * Notify when the app is unfocused or the user is reading another conversation.
+ * On macOS and Windows, another workspace also qualifies from the landing page.
  *
  * - Tauri desktop: Rust checks native window focus/visibility and posts the
  *   notification (carrying `runId` for click navigation and honoring `sound`).
@@ -274,7 +277,7 @@ export async function sendCompletionNotification(
     const invoke = getTauriInvoke();
     if (!invoke) return false;
     try {
-      const args: Record<string, unknown> = { title, body, sound, isOtherWorkspace: payload.isOtherWorkspace === true };
+      const args: Record<string, unknown> = { title, body, sound, foregroundReason: payload.foregroundReason };
       if (runId) args.runId = runId;
       const sent = await invoke<boolean>(SEND_DESKTOP_NOTIFICATION_COMMAND, args);
       return Boolean(sent);
@@ -284,7 +287,7 @@ export async function sendCompletionNotification(
     }
   }
 
-  if (!canSendBrowserNotification()) return false;
+  if (!canSendBrowserNotification(payload.foregroundReason)) return false;
   try {
     const notification = new Notification(title, { body, silent: !sound });
     notification.onclick = () => {

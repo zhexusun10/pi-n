@@ -39,7 +39,7 @@ function project(messages: unknown[], continuation = true, sessionManager?: Host
 
 test('execution v1 refuses malformed controls and contradictory background facts', async () => {
   const { decodeMailboxFrame } = await import('../engine/rpc-prompt.ts');
-  const { undeliveredJobs } = await import('../engine/job-events.ts');
+  const { undeliveredJobs, launchId } = await import('../engine/job-events.ts');
   const control = (body: string) => decodeMailboxFrame('\0pi-n-v1:' + body);
   assert.throws(() => control('{"kind":"refresh","alien":true}'));
   assert.throws(() => control('{"kind":"promote","binding":[]}'));
@@ -47,6 +47,10 @@ test('execution v1 refuses malformed controls and contradictory background facts
   assert.throws(() => decodeMailboxFrame('\0pi-n-v2:{"kind":"refresh"}'));
   const manager = SessionManager.inMemory();
   const identity = { jobId: 'job', toolCallId: 'call', toolName: 'bash' };
+  const receipt = { ...identity, details: { jobId: 'job', backgroundStatus: 'launched' } };
+  assert.equal(launchId(receipt), undefined);
+  assert.equal(launchId({ ...receipt, isError: true }), undefined);
+  assert.equal(launchId({ ...receipt, isError: false }), 'job');
   manager.appendMessage({ role: 'toolResult', ...identity, timestamp: 1, isError: false,
     content: [], details: { jobId: 'job', backgroundStatus: 'launched' } });
   manager.appendCustomEntry('pi-n:background-result', { jobId: 'job', piNJobResult: {

@@ -72,6 +72,7 @@ export const SubmissionViewContext = React.createContext<CaptureSubmissionView |
 export const SubmissionErrorContext = React.createContext<(message: string) => void>(console.error);
 
 export interface SuggestionCandidate {
+  completion?: { token: string; index: number };
   id: string;
   type: "file" | "skill" | "command";
   isModel?: boolean;

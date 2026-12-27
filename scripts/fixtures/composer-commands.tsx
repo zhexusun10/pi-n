@@ -45,7 +45,7 @@ function Fixture() {
     setCalls(calls => [...calls, { rename: { runId, title } }]);
     setSnapshot(next);
   };
-  return <ComposerModels.Provider value={{ config, snapshot, envOverrides: {}, save, rename, supportsAmbientHooks: true,
+  return <ComposerModels.Provider value={{ config, snapshot, envOverrides: {}, save, rename, supportsAmbientHooks: true, ready: params.has("ready") || undefined,
     authorHook: (author, sourceRunId) => { setCalls(previous => [...previous, { author, sourceRunId }]); return true; } }}>
     <div style={{ margin: "16px auto 0", maxWidth: 700 }}>
       <button onClick={() => setMode(mode === "graph" ? "serial" : "graph")}>Switch mode</button>
@@ -64,8 +64,11 @@ function Fixture() {
         nodeSessionId={params.get("nodeSessionId") ?? undefined}
         conversationModel={conversationModel} planMode={mode} isWorking={working} isMerger={publication} destination={destination}
         value={value} onChange={event => setValue(event.target.value)}
-        onSubmit={(text, options) => { setCalls(calls => [...calls, { prompt: text, extensionDraftId: options?.extensionDraftId, ...(params.has('intent') ? { literalSlash: options?.literalSlash } : {}) }]); return true; }} />}
-      <output>{JSON.stringify({ calls, config, nodes: snapshot.nodes, title: snapshot.title })}</output>
+        onSubmit={(text, options) => { setCalls(calls => [...calls, { prompt: text, extensionDraftId: options?.extensionDraftId,
+          ...(options?.commandInstance && { commandInstance: options.commandInstance, requestId: options.requestId }),
+          ...(params.has('intent') ? { literalSlash: options?.literalSlash } : {}) }]); return true; }} />}
+      {/* Keep test data out of layout so focusing a control cannot scroll the fixture sideways. */}
+      <output hidden>{JSON.stringify({ calls, config, nodes: snapshot.nodes, title: snapshot.title })}</output>
     </div>
   </ComposerModels.Provider>;
 }

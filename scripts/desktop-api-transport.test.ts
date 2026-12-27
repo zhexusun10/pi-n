@@ -37,6 +37,8 @@ import {
   subscribeHookRunChanges,
   subscribePlanningOutput,
   subscribeRuntimeEventsStatus,
+  subscribeSessionUi,
+  subscribeCommandOpenings,
   subscribeSettledOutputs,
   subscribeSnapshotChanges,
   type RuntimeEventsStatus,
@@ -262,7 +264,6 @@ test("browser protocol stays attached across Tauri port rotation and opaque CORS
   });
   await assert.rejects(settingsApi.bootstrap(), mismatch);
   await assert.rejects(conversationApi.editNode(branch), mismatch);
-  // Older sidecars do not expose their plain-text 415 through CORS.
   opaque = true;
   await assert.rejects(conversationApi.editNode(branch), DesktopBackendError);
   assert.deepEqual(requests, [
@@ -775,6 +776,10 @@ test("SSE reconnects cleanly in browser mode using relative /api/events", async 
   const snapshots: string[] = [];
   const unsubStatus = subscribeRuntimeEventsStatus(status => statuses.push(status));
   const unsubSnap = subscribeSnapshotChanges(event => snapshots.push(event.version));
+  let updates = 0;
+  const unsubscribeUi = subscribeSessionUi(() => updates++);
+  let openings = 0;
+  const unsubscribeOpenings = subscribeCommandOpenings(() => openings++);
   try {
     enableRuntimeEvents();
     assert.equal(MockEventSource.instances.length, 1);
@@ -794,10 +799,16 @@ test("SSE reconnects cleanly in browser mode using relative /api/events", async 
 
     MockEventSource.instances[1].emitOpen();
     MockEventSource.instances[1].emitEvent("snapshot_changed", { runId: "r1", version: "v2" });
+    MockEventSource.instances[1].emitEvent("session_ui_changed", {});
+    MockEventSource.instances[1].emitEvent("command_opening", {});
     await flushMicrotasks();
     assert.deepEqual(statuses.at(-1), { connected: true, reconnected: true });
     assert.deepEqual(snapshots, ["v2"]);
+    assert.equal(updates, 1);
+    assert.equal(openings, 1);
   } finally {
+    unsubscribeOpenings();
+    unsubscribeUi();
     unsubSnap();
     unsubStatus();
     setRuntimeEventsConnectedForTest(false);

@@ -410,7 +410,7 @@ test("read images stay separate in live and compact history, including adjacent 
   const lines = calls.flatMap(call => [
     JSON.stringify({ type: "tool_execution_start", toolName: "read", toolCallId: call.toolCallId,
       args: { path: call.toolCallId === "text" ? "note.png" : "shot" } }),
-    JSON.stringify({ type: "tool_execution_end", toolName: "read", ...call }),
+    JSON.stringify({ type: "tool_execution_end", isError: false, toolName: "read", ...call }),
   ]);
   const state = freshState("exec");
   const { currentItems } = parseTranscriptChunkLines(lines, [], new Map(), state, { showUserTurns: false, skipFirstUser: false });
@@ -422,7 +422,7 @@ test("read images stay separate in live and compact history, including adjacent 
   assert.deepEqual(rows.map(row => row.summaryItems?.map(child => child.toolCallId)),
     [["text", "failed"], ["snapshot"], ["missing"]]);
   assert.equal(summarizeActivityGroup(rows[2].summaryItems!, zh, { isOpen: true }).text, "查看图片 shot");
-  const live = applyPlannerToolExecutionEnd(initialPlannerStream, { toolName: "read", ...calls[2] },
+  const live = applyPlannerToolExecutionEnd(initialPlannerStream, { isError: false, toolName: "read", ...calls[2] },
     { path: "shot" });
   assert.deepEqual(live.items[0].readImage, currentItems[2].readImage);
 });
@@ -440,7 +440,7 @@ test("collapsed activity summaries show confirmed creations from tool results", 
   ];
   const lines = calls.flatMap(({ path, ...call }) => [
     JSON.stringify({ type: "tool_execution_start", toolName: call.toolName, toolCallId: call.toolCallId, args: { path } }),
-    JSON.stringify({ type: "tool_execution_end", ...call }),
+    JSON.stringify({ type: "tool_execution_end", isError: false, ...call }),
   ]);
   const state = freshState("exec");
   const { currentItems } = parseTranscriptChunkLines(lines, [], new Map(), state, { showUserTurns: false, skipFirstUser: false });
@@ -493,6 +493,22 @@ test("activity summaries preview a leading transcript error without waiting for 
   assert.doesNotMatch(summarize(thinking, command, error).text, message);
   assert.match(summarize({ ...error, content: " \n " }).text, /1 error/);
   assert.match(summarize({ ...error, content: `HTTP 429 ${"detail ".repeat(100)}` }).text, /HTTP 429.{0,160}…$/);
+});
+
+test("Code Mode keeps the first write slot when parallel children finish in reverse order", () => {
+  const zh = (key: string, ...values: unknown[]) => translate("zh-CN", key, ...values);
+  const first: TranscriptItem = { id: "s/1", type: "tool_call", toolName: "write", status: "running" };
+  const read: TranscriptItem = { id: "s/2", type: "tool_call", toolName: "read", status: "success" };
+  const second: TranscriptItem = { ...first, id: "s/3" };
+  const created = (item: TranscriptItem): TranscriptItem => ({ ...item, status: "success", createdFile: true });
+  const summarize = (...codeModeChildren: TranscriptItem[]) => summarizeActivityGroup([
+    { id: "s", type: "tool_call", toolName: "codemode", codeModeChildren },
+  ], zh).text;
+  assert.equal(summarize(first, read, second), "Code Mode · 写入中 · 浏览 1 个文件");
+  assert.equal(summarize(first, read, created(second)), "Code Mode · 新建 1 个文件 · 浏览 1 个文件");
+  assert.equal(summarize(created(first), read, created(second)), "Code Mode · 新建 2 个文件 · 浏览 1 个文件");
+  assert.equal(summarize({ ...first, status: "success" }, read, created(second)),
+    "Code Mode · 写入 1 个文件 · 浏览 1 个文件 · 新建 1 个文件");
 });
 
 test("summarizeActivityGroup picks the largest activity count without reordering labels", () => {

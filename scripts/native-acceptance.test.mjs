@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fixtureConfig, homeFixture, runFixture } from './fixtures/run-snapshot.ts';
+import { RUN_SCHEMA_ID } from './fixtures/run-store.mjs';
 import { createContext, runInContext, runInNewContext } from 'node:vm';
 import { admit, endpoint, inventory, probeExpression, verifyStore, verifyTrace } from './native-acceptance/evidence.mjs';
 
@@ -116,6 +117,12 @@ test('SQLite counts cannot be replaced by HTTP success or another Run', () => {
     db.exec("PRAGMA application_id=0x50494e52; PRAGMA user_version=999");
     assert.throws(() => verifyStore(db, evidence), /Unsupported Piⁿ Run database format/);
     db.exec('PRAGMA user_version=1');
+    db.exec("CREATE TABLE transcript_format(id, version, schema_id); INSERT INTO transcript_format VALUES(1,1,'unreviewed')");
+    assert.throws(() => verifyStore(db, evidence), /Unsupported Piⁿ Run database schema/);
+    db.prepare('UPDATE transcript_format SET schema_id=?').run(RUN_SCHEMA_ID);
+    db.exec('UPDATE transcript_format SET version=999');
+    assert.throws(() => verifyStore(db, evidence), /Unsupported Piⁿ transcript format/);
+    db.exec('UPDATE transcript_format SET version=1');
     assert.deepEqual(verifyStore(db, evidence), { events: 4, created: 1, receipts: 1 });
     for (const change of ["INSERT INTO events(run_id,kind) VALUES('A','created')", "UPDATE events SET run_id='B' WHERE sequence=2",
       "INSERT INTO events(run_id,kind) VALUES('A','approved')", "UPDATE operation_receipts SET run_id='B'", "UPDATE operation_receipts SET sealed=0", "DELETE FROM operation_receipts"]) {

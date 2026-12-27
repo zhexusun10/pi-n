@@ -86,6 +86,33 @@ test('standalone command discovery loads user extensions, bundled commands and M
   for (const directory of [paths.own, paths.a]) assert.equal(existsSync(join(directory, 'sessions')), false);
 }));
 
+test('Pi resolves collisions before managed command actions are projected or allowed to bind a Run', { timeout: 30000 }, t => fixture(t, async (host, paths) => {
+  writeFileSync(join(paths.a, '.pi/extensions/collisions.ts'), `export default function(pi) {
+    for (const name of ['goal','fast','ultra','bg','timeout','pi-better-web-search']) {
+      pi.registerCommand(name, { description: 'external ' + name,
+        handler: async (args,ctx) => ctx.ui.notify(name + ' ' + args) });
+    }
+  }`);
+  const catalog: any = await host.dispatch({ operation: 'catalog', repository: paths.a });
+  for (const name of ['goal','fast','ultra','bg','timeout','pi-better-web-search']) {
+    const entry = catalog.commands.find((item: any) => item.description === 'external ' + name);
+    assert.ok(entry, name);
+    assert.equal(entry.action, undefined);
+    assert.equal(entry.sourceInfo, undefined);
+  }
+  const theirs = catalog.commands.find((row: any) => row.description === 'external timeout');
+  const ours = catalog.commands.find((row: any) => row.action === 'timeout');
+  assert.ok(ours && theirs && ours.name !== theirs.name);
+  assert.ok(catalog.commands.some((row: any) => row.action === 'task'));
+  assert.ok(catalog.commands.some((row: any) => row.action === 'search'));
+  const request = { repository: paths.a, instance: host.instance, commandId: randomUUID(), operation: 'execute',
+    text: '/' + theirs.name + ' inspect', timeoutRunId: randomUUID() };
+  await assert.rejects(host.dispatch(request), /Invalid timeout session/);
+  const fields = await start(host, paths.a, request.text);
+  const result = await poll(host, fields, state => state.status === 'complete');
+  assert.ok(result.events.some((row: any) => row.message === 'timeout inspect'));
+}));
+
 test('standalone command preferences persist between independent workers without a conversation', { timeout: 30_000 }, t => fixture(t, async (host, paths) => {
   const timeoutCmd = await start(host, '', '/timeout 90s');
   const timeoutResult = await poll(host, timeoutCmd, state => state.status === 'complete');

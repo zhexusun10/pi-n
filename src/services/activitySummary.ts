@@ -30,6 +30,12 @@ export interface ActivitySummary {
 
 type TranslateFn = (key: string, ...values: unknown[]) => string;
 
+function activity(icon: ActivitySummaryIcon) {
+  return { icon, count: 0, first: Infinity };
+}
+
+type Activity = ReturnType<typeof activity>;
+
 const MAX_INLINE_DETAIL_CHARS = 160;
 
 const LIST_TOOLS = new Set(["ls", "find", "list_dir", "list_files"]);
@@ -82,17 +88,20 @@ export function summarizeActivityGroup(
       itemCount: 1,
     };
   }
-  let listCount = 0;
-  let searchCount = 0;
-  let readCount = 0;
-  let pendingWrite = false;
-  let editCount = 0;
-  let bashCount = 0;
-  let webCount = 0;
-  let readGraphCount = 0;
-  let editGraphCount = 0;
-  let otherToolCount = 0;
-  let compactionCount = 0;
+  const script = activity("codemode");
+  const list = activity("folder");
+  const search = activity("search");
+  const read = activity("read");
+  const created = activity("write");
+  const write = activity("write");
+  const pendingWrite = activity("write");
+  const edit = activity("edit");
+  const bash = activity("terminal");
+  const web = activity("web");
+  const readGraph = activity("graph");
+  const editGraph = activity("graph");
+  const otherTool = activity("tool");
+  const compaction = activity("compaction");
   let errorCount = 0;
   let isRunning = false;
 
@@ -105,36 +114,33 @@ export function summarizeActivityGroup(
   let writeWithoutPathCount = 0;
   let editWithoutPathCount = 0;
 
-  let singleTool: TranscriptItem | null = null;
   let totalTools = 0;
-
-  // Grouping is visual only. Keep file, search and command counts in the
-  // collapsed activity line, even when the script owns their cards.
-  let scriptCount = 0;
   let scriptCalls = 0;
-  const nestedCalls: TranscriptItem[] = [];
-  for (let index = 0; index < items.length + nestedCalls.length; index++) {
-    const nested = index >= items.length;
-    const item = nested ? nestedCalls[index - items.length] : items[index];
+  let position = 0;
+  function record(category: Activity) {
+    if (category.count === 0) category.first = position++;
+    category.count++;
+  }
+
+  function visit(item: TranscriptItem, nested = false) {
     if (item.status === "running" || isActiveCodeModeScript(item)) isRunning = true;
 
     if (item.type === "tool_call") {
       totalTools += 1;
-      singleTool = totalTools === 1 ? item : null;
       const toolName = (item.toolName || "tool").trim().toLowerCase();
       const fileTool = fileToolKind(toolName);
       if (toolName === "codemode") {
-        scriptCount += 1;
+        record(script);
         scriptCalls += codeModeActivity(item).total;
         if (!nested && item.codeModeChildren) {
-          for (const child of item.codeModeChildren) nestedCalls.push(child);
+          for (const child of item.codeModeChildren) visit(child, true);
         }
       } else if (LIST_TOOLS.has(toolName)) {
-        listCount += 1;
+        record(list);
       } else if (SEARCH_TOOLS.has(toolName)) {
-        searchCount += 1;
+        record(search);
       } else if (fileTool === "read") {
-        readCount += 1;
+        record(read);
         // Generating calls may have empty or partial arguments; wait until the
         // call arguments finalize so file counts stay monotonic (never 2 -> 3 -> 2).
         if (item.toolPhase !== "generating") {
@@ -145,52 +151,48 @@ export function summarizeActivityGroup(
       } else if (fileTool === "write") {
         const path = item.toolPhase === "generating" ? undefined : fileActivityPathKey(item);
         if (isConfirmedFileCreation(item)) {
+          record(created);
           if (path) createdPaths.add(path);
           else createdWithoutPathCount += 1;
         } else if (item.status === "running") {
           // A write may turn out to be another creation. Don't add a temporary
           // second category (or inflate the existing count) before its result.
-          pendingWrite = true;
-        } else if (path) {
-          writePaths.add(path);
+          record(pendingWrite);
         } else {
-          writeWithoutPathCount += 1;
+          record(write);
+          if (path) writePaths.add(path);
+          else writeWithoutPathCount += 1;
         }
       } else if (fileTool === "edit") {
-        editCount += 1;
+        record(edit);
         if (item.toolPhase !== "generating") {
           const path = fileActivityPathKey(item);
           if (path) editPaths.add(path);
           else editWithoutPathCount += 1;
         }
       } else if (fileTool === "bash") {
-        bashCount += 1;
+        record(bash);
       } else if (WEB_TOOLS.has(toolName)) {
-        webCount += 1;
+        record(web);
       } else if (toolName === "read_graph") {
-        readGraphCount += 1;
+        record(readGraph);
       } else if (toolName === "edit_graph") {
-        editGraphCount += 1;
+        record(editGraph);
       } else if (!nested && item.toolPhase !== "generating") {
         // Code Mode already counts nested tools without a more specific category.
         // Generating calls may carry the placeholder name "tool" or a partial
         // name until toolcall_end / tool_execution_start finalizes the real
         // tool name. Wait until the call leaves "generating" so "Called 1 tool"
         // never flashes and then disappears once the real name arrives.
-        otherToolCount += 1;
+        record(otherTool);
       }
-      continue;
-    }
-
-    if (item.type === "compaction") {
-      compactionCount += 1;
-      continue;
-    }
-
-    if (isActivitySummaryError(item)) {
+    } else if (item.type === "compaction") {
+      record(compaction);
+    } else if (isActivitySummaryError(item)) {
       errorCount += item.errorItems?.length || 1;
     }
   }
+  for (const item of items) visit(item);
 
   // Tool result failures stay attached to their tool card. Only transcript
   // errors, such as a failed assistant tool-call generation, contribute here.
@@ -202,7 +204,10 @@ export function summarizeActivityGroup(
   // can still append a second tool makes the summary bar stretch horizontally
   // and then abruptly snap back to a short aggregate label.
   const groupOpen = Boolean(options?.isOpen || isRunning);
-  if (!groupOpen && totalTools === 1 && errorCount === 0 && compactionCount === 0 && singleTool) {
+  const singleTool = !groupOpen && totalTools === 1 && !hasError && !compaction.count && !script.count
+    ? items.find(item => item.type === "tool_call")
+    : undefined;
+  if (singleTool) {
     const toolName = (singleTool.toolName || "tool").trim();
     const normalizedToolName = toolName.toLowerCase();
     const fileTool = fileToolKind(normalizedToolName);
@@ -258,7 +263,7 @@ export function summarizeActivityGroup(
       };
     }
 
-    if (otherToolCount === 1 && toolName && normalizedToolName !== "tool") {
+    if (otherTool.count === 1 && toolName && normalizedToolName !== "tool") {
       return {
         icon: "tool",
         text: tr("调用 {0}", toolName),
@@ -269,106 +274,67 @@ export function summarizeActivityGroup(
     }
   }
 
-  const segments: Array<{ icon: ActivitySummaryIcon; count: number; label: string }> = [];
+  const segments: Array<Activity & { label: string }> = [];
+  function add(category: Activity, label: string, count = category.count) {
+    segments.push({ ...category, label, count });
+  }
 
-  if (scriptCount) {
-    segments.push({ icon: "codemode", count: scriptCalls || scriptCount, label: "Code Mode" });
-  }
-  if (listCount > 0) {
-    segments.push({ icon: "folder", count: listCount, label: tr("列出文件") });
-  }
-  if (searchCount > 0) {
-    segments.push({ icon: "search", count: searchCount, label: tr("搜索代码") });
-  }
-  if (readCount > 0) {
+  if (script.count) add(script, "Code Mode", scriptCalls || script.count);
+  if (list.count) add(list, tr("列出文件"));
+  if (search.count) add(search, tr("搜索代码"));
+  if (read.count) {
     const count = Math.max(1, readPaths.size + readWithoutPathCount);
-    segments.push({
-      icon: "read",
-      count,
-      label: count === 1 ? tr("浏览 1 个文件") : tr("浏览 {0} 个文件", count),
-    });
+    add(read, count === 1 ? tr("浏览 1 个文件") : tr("浏览 {0} 个文件", count), count);
   }
-  const createdCount = createdPaths.size + createdWithoutPathCount;
-  if (createdCount > 0) {
-    segments.push({
-      icon: "write",
-      count: createdCount,
-      label: createdCount === 1 ? tr("新建 1 个文件") : tr("新建 {0} 个文件", createdCount),
-    });
+  // Parallel writes can finish in reverse order. The first known result
+  // replaces “Writing…” in its original slot, even if that call is still busy.
+  if (pendingWrite.count && (created.count || write.count)) {
+    const firstResult = created.first < write.first ? created : write;
+    firstResult.first = Math.min(firstResult.first, pendingWrite.first);
   }
-  const writeCount = writePaths.size + writeWithoutPathCount;
-  if (writeCount > 0) {
-    segments.push({
-      icon: "write",
-      count: writeCount,
-      label: writeCount === 1 ? tr("写入 1 个文件") : tr("写入 {0} 个文件", writeCount),
-    });
-  } else if (pendingWrite && !createdCount) {
-    segments.push({ icon: "write", count: 1, label: tr("写入中") });
+  if (created.count) {
+    const count = createdPaths.size + createdWithoutPathCount;
+    add(created, count === 1 ? tr("新建 1 个文件") : tr("新建 {0} 个文件", count), count);
   }
-  if (editCount > 0) {
+  if (write.count) {
+    const count = writePaths.size + writeWithoutPathCount;
+    add(write, count === 1 ? tr("写入 1 个文件") : tr("写入 {0} 个文件", count), count);
+  } else if (pendingWrite.count && !created.count) {
+    add(pendingWrite, tr("写入中"), 1);
+  }
+  if (edit.count) {
     const count = Math.max(1, editPaths.size + editWithoutPathCount);
-    segments.push({
-      icon: "edit",
-      count,
-      label: count === 1 ? tr("修改 1 个文件") : tr("修改 {0} 个文件", count),
-    });
+    add(edit, count === 1 ? tr("修改 1 个文件") : tr("修改 {0} 个文件", count), count);
   }
-  if (bashCount > 0) {
-    // A live group can pause between commands. Switching between "Running"
-    // and "Ran" on each result moves the arrow and all following labels.
-    const label = groupOpen
-      ? (bashCount === 1 ? tr("1 条命令") : tr("{0} 条命令", bashCount))
-      : (bashCount === 1 ? tr("运行 1 条命令") : tr("运行 {0} 条命令", bashCount));
-    segments.push({ icon: "terminal", count: bashCount, label });
+  if (bash.count) {
+    // A script can finish before its background children. Keep the same
+    // compact label across those gaps and when the group closes.
+    add(bash, groupOpen || script.count
+      ? (bash.count === 1 ? tr("1 条命令") : tr("{0} 条命令", bash.count))
+      : (bash.count === 1 ? tr("运行 1 条命令") : tr("运行 {0} 条命令", bash.count)));
   }
-  if (webCount > 0) {
-    segments.push({
-      icon: "web",
-      count: webCount,
-      label: webCount === 1 ? tr("搜索网络") : tr("网络搜索 {0} 次", webCount),
-    });
+  if (web.count) {
+    add(web, web.count === 1 ? tr("网络搜索 1 次") : tr("网络搜索 {0} 次", web.count));
   }
-  if (readGraphCount > 0) {
-    segments.push({ icon: "graph", count: readGraphCount, label: tr("读取任务图") });
+  if (readGraph.count) add(readGraph, tr("读取任务图"));
+  if (editGraph.count) add(editGraph, tr("更新任务图"));
+  if (otherTool.count) {
+    add(otherTool, otherTool.count === 1 ? tr("调用 1 个工具") : tr("调用 {0} 个工具", otherTool.count));
   }
-  if (editGraphCount > 0) {
-    segments.push({ icon: "graph", count: editGraphCount, label: tr("更新任务图") });
+  if (compaction.count) {
+    add(compaction, compaction.count === 1 ? tr("压缩上下文") : tr("压缩上下文 {0} 次", compaction.count));
   }
-  if (otherToolCount > 0) {
-    segments.push({
-      icon: "tool",
-      count: otherToolCount,
-      label: otherToolCount === 1 ? tr("调用 1 个工具") : tr("调用 {0} 个工具", otherToolCount),
-    });
-  }
-  if (compactionCount > 0) {
-    segments.push({
-      icon: "compaction",
-      count: compactionCount,
-      label: compactionCount === 1 ? tr("压缩上下文") : tr("压缩上下文 {0} 次", compactionCount),
-    });
-  }
+
   const firstActivity = hasError ? items.find(item => item.type !== "thinking" && item.type !== "notice") : undefined;
   const leadingErrorPreview = firstActivity && isActivitySummaryError(firstActivity)
     ? compactText(firstActivity.errorItems?.[0]?.content ?? firstActivity.content)
     : undefined;
   if (hasError) {
-    if (leadingErrorPreview) {
-      // Keep the error icon, but give activity labels priority over the preview
-      // when the single-line bar runs out of space.
-      segments.push({
-        icon: "error",
-        count: errorCount,
-        label: errorCount === 1 ? tr("错误：{0}", leadingErrorPreview) : tr("发生 {0} 个错误：{1}", errorCount, leadingErrorPreview),
-      });
-    } else {
-      segments.push({
-        icon: "error",
-        count: errorCount,
-        label: errorCount === 1 ? tr("发生 1 个错误") : tr("发生 {0} 个错误", errorCount),
-      });
-    }
+    // Keep activity ahead of the error preview when the line is clipped.
+    const label = leadingErrorPreview
+      ? (errorCount === 1 ? tr("错误：{0}", leadingErrorPreview) : tr("发生 {0} 个错误：{1}", errorCount, leadingErrorPreview))
+      : (errorCount === 1 ? tr("发生 1 个错误") : tr("发生 {0} 个错误", errorCount));
+    add(activity("error"), label, errorCount);
   }
 
   if (segments.length === 0) {
@@ -381,10 +347,13 @@ export function summarizeActivityGroup(
     };
   }
 
-  // Keep label order as the tie-breaker. Only a leading error preview overrides activity.
+  // Keep the category priority for icon ties, independent of display order.
   const primary = segments.reduce((best, segment) =>
     segment.icon !== "error" && segment.count > best.count ? segment : best,
   );
+  // The width transition reveals the right edge, not text inserted in the
+  // middle. Append new script activities in call order, also on replay.
+  if (script.count) segments.sort((a, b) => a.first - b.first);
   return {
     icon: leadingErrorPreview ? "error" : primary.icon,
     text: segments.map(segment => segment.label).join(" · "),

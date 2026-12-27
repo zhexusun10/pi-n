@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn terminal_prose_is_not_a_metric_even_when_split_across_pages() {
+    let log = concat!(
+        "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"usage\":{\"totalTokens\":7}}}\r\n",
+        "\x1b[2m── Final response ──\x1b[0m\r\n",
+        "{\"type\":\"pi_n_planning_source\",\"planningId\":\"example\"}\n",
+        "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"usage\":{\"totalTokens\":100}}}\n",
+        "{\"type\":\"tool_execution_start\",\"toolName\":\"write\"}",
+    );
+    let expected = parse_execution_metrics(log, 0, 1);
+    assert_eq!((expected.usage.total_tokens, expected.tools), (7, 0));
+    for (split, _) in log.char_indices() {
+        let mut stream = MetricStream::default();
+        stream.push(&log[..split]);
+        stream.push(&log[split..]);
+        assert_eq!(stream.bytes, log.len());
+        assert_eq!(stream.finish("", 0, 1), expected, "split at {split}");
+    }
+}
+
+#[test]
 fn execution_metrics_track_the_prompt_size_of_the_newest_turn() {
     let output = concat!(
             "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input\":100,\"cacheRead\":900,\"output\":50,\"totalTokens\":1050}}}\n",

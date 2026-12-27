@@ -924,7 +924,6 @@ fn shared_batch_cannot_launch_an_older_private_result() {
     let mut policy = state_policy();
     policy.best_effort = true;
     policy.discovery = true;
-    // Four ready nodes cross the shared-source limit and select private work.
     let (_temp, source, mut runtime) = setup(graph(&["A", "B", "C", "D"], &[]), policy, "");
     // The fixture seeds frozen native E/L; exercise batch scheduling on that
     // real evidence rather than manufacturing a launchable descriptor.
@@ -1748,8 +1747,7 @@ fn future_model_settings_never_clear_a_legacy_runs_frozen_policy_or_composite_re
     assert_eq!(restored.state.nodes["A"].result.as_ref(), Some(&result));
     assert_eq!(restored.state.executions[0].input, input);
     assert_eq!(restored.state.executions[0].result.as_ref(), Some(&result));
-    let defaults: Config =
-        serde_json::from_slice(&fs::read(root.join("config.json")).unwrap()).unwrap();
+    let defaults = restored.store.settings().unwrap().unwrap().config;
     assert_eq!(defaults.model, "local/future");
     assert!(
         defaults.environment.is_none(),

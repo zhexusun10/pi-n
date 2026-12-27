@@ -10,6 +10,9 @@ use std::{
 };
 
 enum RuntimeSignal {
+    SessionUiChanged,
+    #[cfg(any(test, not(feature = "fixture")))]
+    CommandOpening,
     SnapshotChanged {
         run_id: String,
         version: String,
@@ -36,6 +39,8 @@ static SSE_SUBSCRIBERS: OnceLock<Mutex<Vec<SseSubscriber>>> = OnceLock::new();
 const MAX_PENDING_KEYS: usize = 1024;
 #[derive(Default)]
 struct Pending {
+    session_ui_changed: bool,
+    command_opening: bool,
     snapshots: BTreeMap<String, String>,
     outputs: BTreeMap<(String, String), (usize, bool)>,
     planning_outputs: BTreeSet<(String, String)>,
@@ -46,11 +51,15 @@ struct Pending {
 impl Pending {
     fn len(&self) -> usize {
         self.snapshots.len() + self.outputs.len() + self.planning_outputs.len()
+            + usize::from(self.session_ui_changed) + usize::from(self.command_opening)
     }
 
     fn merge(&mut self, signal: RuntimeSignal) {
         if self.overflow { return; }
         match signal {
+            RuntimeSignal::SessionUiChanged => self.session_ui_changed = true,
+            #[cfg(any(test, not(feature = "fixture")))]
+            RuntimeSignal::CommandOpening => self.command_opening = true,
             RuntimeSignal::SnapshotChanged { run_id, version } => {
                 // An empty version invalidates transient activity even when
                 // the client already has the latest durable snapshot.
@@ -130,7 +139,7 @@ fn enqueue(signal: RuntimeSignal) {
 fn run_sse_coalescer(inbox: Arc<SignalInbox>) {
     let mut last_dispatch = None;
     loop {
-        let Pending { snapshots, outputs, planning_outputs, overflow, .. } = inbox.take(last_dispatch);
+        let Pending { snapshots, outputs, planning_outputs, session_ui_changed, command_opening, overflow, .. } = inbox.take(last_dispatch);
         last_dispatch = Some(Instant::now());
         if overflow {
             // Never acknowledge a partial batch. Reconnecting forces the same
@@ -139,6 +148,14 @@ fn run_sse_coalescer(inbox: Arc<SignalInbox>) {
             continue;
         }
         let mut payload = Vec::new();
+        // No handles or extension text on the shared stream. Each visible
+        // consumer reconciles its own scoped snapshot, including removals.
+        if session_ui_changed {
+            payload.extend_from_slice(b"event: session_ui_changed\ndata: {}\n\n");
+        }
+        if command_opening {
+            payload.extend_from_slice(b"event: command_opening\ndata: {}\n\n");
+        }
         for (run_id, version) in snapshots {
             let data = serde_json::json!({ "runId": run_id, "version": version });
             payload
@@ -179,6 +196,23 @@ fn sse_inbox_preserves_background_bash_activity_even_when_a_snapshot_version_is_
         let expected = if versions.contains(&"") { "" } else { "v2" };
         assert_eq!(pending.snapshots["direct"], expected);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn session_ui_wakes_coalesce_without_broadcasting_session_data() {
+    let inbox = SignalInbox::default();
+    for _ in 0..500 {
+        inbox.push(RuntimeSignal::SessionUiChanged);
+    }
+    let batch = inbox.take(None);
+    assert_eq!(batch.len(), 1);
+    assert!(batch.session_ui_changed);
+    assert!(!batch.overflow);
+    inbox.push(RuntimeSignal::CommandOpening);
+    let opening = inbox.take(None);
+    assert!(opening.command_opening);
+    assert!(!opening.session_ui_changed);
 }
 
 #[cfg(test)]
@@ -328,6 +362,17 @@ pub(crate) fn notify_output_available(
 pub(super) fn subscribe_runtime_events() -> SseStreamReceiver {
     use crate::committed::RuntimeNotice;
     crate::committed::subscribe(|notice| match notice {
+        #[cfg(not(feature = "fixture"))]
+        RuntimeNotice::CommandOpening => {
+            if ACTIVE_SSE_CLIENTS.load(Ordering::Acquire) != 0 {
+                enqueue(RuntimeSignal::CommandOpening);
+            }
+        }
+        RuntimeNotice::SessionUiChanged => {
+            if ACTIVE_SSE_CLIENTS.load(Ordering::Acquire) != 0 {
+                enqueue(RuntimeSignal::SessionUiChanged);
+            }
+        }
         RuntimeNotice::Snapshot(run, version) => notify_snapshot_changed(run, version),
         RuntimeNotice::Output(run, id, bytes, settled) => {
             notify_output_available(run, id, bytes, settled)

@@ -140,21 +140,19 @@ impl<'a> RunCommand<'a> {
         Ok(runtime.state.clone())
     }
 
-    pub(in crate::server) fn rename(
+    /// Edits may inspect the locked state but only this command publishes
+    /// the change. A no-op returns the same projection without a new event.
+    pub(in crate::server) fn update_metadata(
         mut self,
         run: &str,
-        title: &str,
-    ) -> ApiResult<MutexGuard<'a, Runtime>> {
+        prepare: impl FnOnce(&Runtime) -> ApiResult<Option<EventKind>>,
+    ) -> ApiResult<serde_json::Value> {
         let mut runtime = self.acquire(Some(run), |_| Ok(()))?;
-        if runtime.state.title.as_deref() != Some(title) {
-            self.commit(
-                &mut runtime,
-                vec![EventKind::ConversationRenamed {
-                    title: title.into(),
-                }],
-            )?;
+        if let Some(event) = prepare(&runtime)? {
+            self.commit(&mut runtime, vec![event])?;
         }
-        Ok(runtime)
+        crate::snapshot_view::snapshot_metadata(&runtime.state)
+            .map_err(|error| ApiError::new(ErrorCode::OperationOutcomeUnknown, error))
     }
 }
 

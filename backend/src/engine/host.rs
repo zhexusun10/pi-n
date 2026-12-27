@@ -11,8 +11,8 @@ pub(super) fn pipe() -> (byte_channel::Sender<Frame>, Pipe) {
 
 #[cfg(not(feature = "fixture"))]
 pub(super) fn requires_fresh_binding(request: &PiRequest<'_>) -> bool {
-    !matches!(request.task, ExecutionInput::Text { .. })
-        || request.binding("PI_N_FEEDBACK_SOURCE") == Some("true")
+    matches!(request.task, ExecutionInput::Continue | ExecutionInput::Feedback { .. })
+        || request.binding.feedback_source
 }
 
 /// Once a launch strategy has bound a session there is only one execution and
@@ -52,6 +52,9 @@ impl AgentHost {
                 turn.launch_started.elapsed().as_millis()
             );
         }
+        if let (Some(run), Some(session)) = (&request.binding.run_id, request.session_id) {
+            self.channels.display.bind(run, (request.role != PiRole::Planner).then_some(session));
+        }
         let outcome = run_turn(request, &mut self, &mut turn, output)?;
         finish_turn(
             request,
@@ -80,10 +83,11 @@ pub(super) fn start(
     pending: PendingRpcReplies,
     ui: Arc<Mutex<composer::CommandUi>>,
     initial_id: &str,
+    resume_command: bool,
 ) -> Result<NodeRpcGuard, String> {
     let (identity, run_id, revision_run_id) = if request.role == PiRole::Planner {
-        let run = request.binding("PI_N_ACTIVE_RUN_ID");
-        let revision = request.binding("PI_N_PLANNER_RUN_ID");
+        let run = request.binding.run_id.as_deref();
+        let revision = request.binding.planner.as_ref().and_then(|p| p.revision_run_id.as_deref());
         // Unscoped protocol probes may have only a session directory. They
         // must not become addressable by Run or acquire a planning attempt.
         let identity = match run {
@@ -92,8 +96,7 @@ pub(super) fn start(
         };
         (identity, run.map(str::to_owned), revision.map(str::to_owned))
     } else {
-        let execution = request
-            .binding("PI_N_NODE_EXECUTION_ID")
+        let execution = request.binding.execution_id.as_deref()
             .map(str::to_owned)
             .or_else(|| {
                 request.session_dir.file_name().map(|name| name.to_string_lossy().into_owned())
@@ -113,7 +116,7 @@ pub(super) fn start(
         execution_run_id: if request.role == PiRole::Planner {
             None
         } else {
-            request.binding("PI_N_ACTIVE_RUN_ID").map(str::to_owned)
+            request.binding.run_id.clone()
         },
         planning_id: planning_id.map(str::to_owned),
         revision_run_id,
@@ -121,9 +124,13 @@ pub(super) fn start(
 
     // Build large image payloads before locking. Never publish the handle
     // before its opening prompt is in the FIFO.
-    let message = mailbox::rpc_prompt(request.task);
-    let mut prompt = serde_json::json!({"id":initial_id,"type":"prompt","message":message});
-    if let Some(images) = request.images.filter(|items| !items.is_empty()) {
+    let mut prompt = if resume_command {
+        crate::execution_contract::Command::ResidentOpening { accept: true }.command()
+    } else {
+        serde_json::json!({"type":"prompt","message":mailbox::rpc_prompt(request.task)})
+    };
+    prompt["id"] = initial_id.into();
+    if let Some(images) = request.images.filter(|items| !resume_command && !items.is_empty()) {
         prompt["images"] = crate::model::ImageAttachment::rpc_payload(images);
     }
     let command = prompt.to_string();
@@ -312,21 +319,14 @@ impl BackgroundJobs {
         if !settled {
             self.notice = None;
         } else if self.active && self.notice.is_none() {
-            let env = |name| {
-                request
-                    .environment
-                    .iter()
-                    .find(|(k, _)| *k == name)
-                    .map(|(_, v)| v.as_str())
-            };
-            let Some(run) = env("PI_N_ACTIVE_RUN_ID") else {
+            let Some(run) = request.binding.run_id.as_deref() else {
                 return;
             };
             // Use the current attempt, not the original resident's session ID.
             let (kind, target) = if request.role == PiRole::Planner {
                 ("planner_bash_wait", "")
             } else {
-                let execution = env("PI_N_NODE_EXECUTION_ID").or(request.session_id);
+                let execution = request.binding.execution_id.as_deref().or(request.session_id);
                 ("bash_wait", execution.unwrap_or_default())
             };
             self.notice = Some(crate::activity::ActivityGuard::begin(
@@ -377,8 +377,8 @@ mod tests {
             session_dir: Path::new("."),
             session_id: None,
             tools: None,
-            environment: vec![("PI_N_NODE_EXECUTION_ID", execution.into())],
-            extra_args: vec![],
+            binding: crate::engine::ExecutionBinding { execution_id: Some(execution.into()), ..Default::default() },
+            thinking: None,
             extension: None,
             system_prompt: None,
             images: None,
@@ -394,6 +394,7 @@ mod tests {
         })).unwrap();
         let mut input = request(&config, "attempt");
         input.role = PiRole::Planner;
+        input.binding = Default::default();
         input.task = ExecutionInput::Continue;
         input.session_id = Some("11111111-1111-4111-8111-111111111111");
         input.session_dir = &path;
@@ -413,7 +414,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         let pending = PendingRpcReplies::default();
         let open = |initial| start(
-            &request, None, sender.clone(), pending.clone(), Default::default(), initial,
+            &request, None, sender.clone(), pending.clone(), Default::default(), initial, false,
         );
         let guard = open("opening").unwrap();
         assert!(open("duplicate").is_err());
@@ -466,13 +467,13 @@ mod tests {
         request.session_dir = Path::new(&run);
         let (sender, receiver) = mpsc::channel();
         let open = |req: &PiRequest<'_>| start(
-            req, None, sender.clone(), Default::default(), Default::default(), "opening",
+            req, None, sender.clone(), Default::default(), Default::default(), "opening", false,
         );
         assert!(open(&request).is_err());
         assert!(receiver.try_recv().is_err());
 
         request.role = PiRole::Planner;
-        request.environment.clear();
+        request.binding = Default::default();
         let _guard = open(&request).unwrap();
         receiver.try_recv().unwrap();
         assert!(planner_registration(&run).unwrap().is_none());

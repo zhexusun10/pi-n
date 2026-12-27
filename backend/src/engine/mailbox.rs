@@ -30,18 +30,15 @@ pub(crate) fn receipt<'a>(
     user_turn_offset: Option<u64>,
 ) -> Option<(DeliveryKey<'a>, DeliveryEvidence<'a>)> {
     use DeliveryEvidence::*;
-    use crate::transcript::Kind;
+    use crate::transcript::{Disposition, Kind};
     match crate::transcript::kind(frame) {
-        Kind::Admission if frame["command"] == "prompt" => {
+        Kind::Admission => {
             let key = target.request(frame["id"].as_str()?);
-            let evidence = match frame["success"].as_bool()? {
-                false => Failed(frame["error"].as_str()),
-                true => match frame["data"]["disposition"].as_str() {
-                    Some("queued") => Queued,
-                    Some("handled") => Handled,
-                    Some("started") | None => Accepted,
-                    _ => return None,
-                },
+            let evidence = match crate::transcript::prompt_reply(frame)? {
+                Err(error) => Failed(error),
+                Ok(Disposition::Queued) => Queued,
+                Ok(Disposition::Handled) => Handled,
+                Ok(Disposition::Started) => Accepted,
             };
             Some((key, evidence))
         }
@@ -66,8 +63,7 @@ pub(crate) fn receipt<'a>(
 /// OutputBuffer writes JSONL, interspersed with diagnostics. The terminal
 /// display suffix from Runtime::finish is arbitrary assistant text, not RPC.
 pub(crate) fn receipt_frames(text: &str) -> impl Iterator<Item = Value> + '_ {
-    text.lines()
-        .take_while(|line| *line != "── Final response ──")
+    crate::transcript::record_lines(text)
         .filter(|line| {
             line.trim_start().starts_with('{')
                 && ((line.contains("\"piNRequestId\"") && line.contains("\"message_start\""))
@@ -142,6 +138,9 @@ pub(super) fn rpc_prompt(input: ExecutionInput<'_>) -> std::borrow::Cow<'_, str>
         ExecutionInput::Text { text, literal_slash: false } if !text.starts_with(RESERVED) => text.into(),
         ExecutionInput::Text { text, literal_slash } =>
             RpcFrame::Text { text, literal: literal_slash }.encode().into(),
+        ExecutionInput::PlannerRework { text, literal_slash, note } =>
+            RpcFrame::PlannerRework { text, literal: literal_slash, note, request_id: None }.encode().into(),
+        ExecutionInput::PlannerReview { text } => RpcFrame::PlannerReview { text }.encode().into(),
         ExecutionInput::Feedback { text, delivery_id } =>
             RpcFrame::Feedback { text, delivery_id }.encode().into(),
         ExecutionInput::Continue => RpcFrame::Continue {}.encode().into(),
@@ -199,6 +198,7 @@ impl InputSlot {
         }))
     }
 
+    #[cfg(test)]
     pub(crate) fn queued(
         self,
         instruction: &str,
@@ -206,29 +206,32 @@ impl InputSlot {
         images: Option<&[crate::model::ImageAttachment]>,
         behavior: StreamingBehavior,
     ) -> Reservation {
-        self.prompt(instruction, literal, images, Some(behavior))
+        self.queued_with_context(instruction, literal, images, behavior, None)
     }
 
-    pub(super) fn prompt(
+    pub(crate) fn queued_with_context(
         self,
         instruction: &str,
         literal: bool,
         images: Option<&[crate::model::ImageAttachment]>,
-        behavior: Option<StreamingBehavior>,
+        behavior: StreamingBehavior,
+        rework: Option<&str>,
     ) -> Reservation {
         let id = self.lease.id.as_ref();
-        let message = match behavior {
-            None => rpc_prompt(ExecutionInput::Text { text: instruction, literal_slash: literal }),
-            Some(_) => RpcFrame::Queue {
-                text: instruction,
-                literal,
-                request_id: id,
-                planner: self.planner,
-            }.encode().into(),
+        let frame = match rework {
+            Some(note) => RpcFrame::PlannerRework { text: instruction, literal, note, request_id: Some(id) },
+            None => RpcFrame::Queue { text: instruction, literal, request_id: id, planner: self.planner },
         };
+        let message = frame.encode();
+        self.prompt(&message, images, behavior)
+    }
+
+    pub(super) fn prompt(
+        self, message: &str, images: Option<&[crate::model::ImageAttachment]>, behavior: StreamingBehavior,
+    ) -> Reservation {
         let mut command = serde_json::json!({
-            "id": id, "type": "prompt", "message": message,
-            "streamingBehavior": behavior.unwrap_or(StreamingBehavior::Steer),
+            "id": self.lease.id.as_ref(), "type": "prompt", "message": message,
+            "streamingBehavior": behavior,
         });
         if let Some(images) = images.filter(|items| !items.is_empty()) {
             command["images"] = crate::model::ImageAttachment::rpc_payload(images);

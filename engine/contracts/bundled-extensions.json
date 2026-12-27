@@ -14,22 +14,26 @@
     "goal": {
       "id": "npm:pi-goal-rail", "name": "pi-goal-rail", "entry": "extensions/index.ts",
       "defaultEnabled": true, "roles": ["direct", "planner"], "commands": ["goal"],
+      "actions": { "goal": "task" },
       "description": "用 /goal 执行任务并自动复查完成情况确保完成。"
     },
     "timeout": {
       "id": "npm:pi-simple-timeout", "name": "pi-simple-timeout", "entry": "extensions/index.ts",
       "factory": "timeout", "defaultEnabled": true, "roles": ["direct", "planner", "node", "merger"],
+      "actions": { "timeout": "timeout", "bg": "jobs" },
       "commands": ["timeout", "bg"], "description": "提供Bash工具后台运行能力以及默认超时"
     },
     "search": {
       "id": "npm:pi-better-web-search", "name": "pi-better-web-search", "entry": "extensions/index.ts",
       "factory": "search", "defaultEnabled": true, "roles": ["direct", "planner", "node"],
+      "actions": { "pi-better-web-search": "search" },
       "commands": ["pi-better-web-search", "web-search-provider", "web-search-api"],
       "description": "搜索网页并抓取链接内容。"
     },
     "fast": {
       "id": "pi-n:fast", "name": "pi-n-fast", "entry": "fast.ts",
       "defaultEnabled": false, "roles": ["direct", "planner", "node"], "commands": ["fast", "ultra"],
+      "actions": { "fast": "speed", "ultra": "alternateSpeed" },
       "description": "开启fast模式，仅适用于OpenAI模型。"
     }
   },

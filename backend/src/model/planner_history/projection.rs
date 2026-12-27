@@ -69,7 +69,6 @@ pub(crate) struct ExecutionWindow {
 #[derive(Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExecutionHistoryFacts {
-    // Older removals did not always update supersededExecutionIds.
     retired_ids: BTreeSet<String>,
     #[ts(type = "number[]")]
     edit_sequences: Vec<i64>,

@@ -1,4 +1,5 @@
 //! Drive a single admitted turn, classify its terminal evidence and settle process ownership.
+use super::diagnostics::DiagnosticTail;
 use super::*;
 
 // Pi CLI reports its blank-session fallback only on stderr. Decode the
@@ -25,9 +26,8 @@ pub(super) struct TurnOutcome {
     pub(super) settled: bool,
     #[cfg_attr(feature = "fixture", allow(dead_code))]
     pub(super) allow_lru: bool,
-    pub(super) stderr_tail: String,
-    pub(super) stderr_lines: Vec<String>,
-    pub(super) raw_stdout_lines: Vec<String>,
+    pub(super) stderr: DiagnosticTail,
+    pub(super) raw_stdout: DiagnosticTail,
     pub(super) first_output_ms: Option<u128>,
 }
 
@@ -41,11 +41,7 @@ fn source_write_tracker(request: &PiRequest<'_>) -> Option<source_write_gate::So
     if !crate::path_identity::same_path(request.cwd, repository) {
         return None;
     }
-    let run_id = request
-        .environment
-        .iter()
-        .find(|(key, _)| *key == "PI_N_ACTIVE_RUN_ID")
-        .map(|(_, value)| value.as_str());
+    let run_id = request.binding.run_id.as_deref();
     // A source Planner can now overlap its own Run's publication. Treat it
     // as an independent writer rather than excluding it as the publisher.
     let writer = if request.role == PiRole::Planner {
@@ -79,9 +75,8 @@ pub(super) fn run_turn(
     let mut input_error = None;
     let mut final_text = String::new();
     let mut agent_error = None;
-    let mut stderr_tail = String::new();
-    let mut stderr_lines = Vec::<String>::new();
-    let mut raw_stdout_lines = Vec::<String>::new();
+    let mut stderr = DiagnosticTail::default();
+    let mut raw_stdout = DiagnosticTail::default();
     let mut exited_at = None;
     let mut timed_out = false;
     let mut turn = host::TurnState::default();
@@ -136,11 +131,7 @@ pub(super) fn run_turn(
                 if is_error {
                     if session_creation_warning(&line, request.session_id) {
                         if resuming_existing_session {
-                            let trimmed = line.trim();
-                            if !trimmed.is_empty() {
-                                stderr_lines.push(trimmed.to_string());
-                            }
-                            stderr_tail = line.clone();
+                            stderr.push(&line);
                             output_buffer.flush(&mut *on_output)?;
                             on_output(format!("[stderr] {line}\n"));
                             agent_error = Some(ExecutionFailure::new(
@@ -153,11 +144,7 @@ pub(super) fn run_turn(
                         }
                         continue;
                     }
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        remember_diagnostic(&mut stderr_lines, trimmed);
-                    }
-                    stderr_tail = diagnostic_suffix(&line).into();
+                    stderr.push(&line);
                     output_buffer.flush(&mut *on_output)?;
                     on_output(format!("[stderr] {line}\n"));
                     continue;
@@ -165,10 +152,7 @@ pub(super) fn run_turn(
                 first_output_ms.get_or_insert_with(|| started.elapsed().as_millis());
                 let mut event = serde_json::from_str::<Value>(&line).ok();
                 if event.is_none() {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        remember_diagnostic(&mut raw_stdout_lines, trimmed);
-                    }
+                    raw_stdout.push(&line);
                 }
                 if let Some(current) = event.as_ref() {
                     if current["type"] == "pi_n_bash_jobs" {
@@ -227,6 +211,12 @@ pub(super) fn run_turn(
                     }
                 }
                 if let Some(event) = event.as_mut() {
+                    if let Err(message) = pi_adapter::validate(event) {
+                        agent_error = Some(ExecutionFailure::new(FailureKind::Protocol, message));
+                        process_tree.terminate();
+                        let _ = child.kill();
+                        break;
+                    }
                     if let Some(tracker) = source_write_tracker.as_mut() {
                         tracker.observe_event(event);
                     }
@@ -497,58 +487,10 @@ pub(super) fn run_turn(
         timed_out,
         settled: turn.settled(),
         allow_lru,
-        stderr_tail,
-        stderr_lines,
-        raw_stdout_lines,
+        stderr,
+        raw_stdout,
         first_output_ms,
     })
-}
-
-pub(super) const PROCESS_FAILURE_TAIL_BYTES: usize = 8 * 1024;
-pub(super) const PROCESS_FAILURE_TAIL_LINES: usize = 64;
-
-fn diagnostic_suffix(line: &str) -> &str {
-    &line[line.ceil_char_boundary(line.len().saturating_sub(PROCESS_FAILURE_TAIL_BYTES))..]
-}
-
-fn remember_diagnostic(lines: &mut Vec<String>, line: &str) {
-    if lines.len() >= 2 * PROCESS_FAILURE_TAIL_LINES {
-        lines.drain(..PROCESS_FAILURE_TAIL_LINES);
-    }
-    lines.push(diagnostic_suffix(line).to_owned());
-}
-
-/// Runtime/version trailers are not the failure cause. Keep a bounded context
-/// block instead of reporting just the final line of an uncaught exception.
-pub(super) fn process_failure_tail(lines: &[String]) -> String {
-    let mut tail = Vec::new();
-    let mut bytes = 0;
-    for line in lines
-        .iter()
-        .rev()
-        .map(|line| line.trim())
-        .filter(|line| !line.is_empty())
-        .take(PROCESS_FAILURE_TAIL_LINES)
-    {
-        let separator = usize::from(!tail.is_empty());
-        let available = PROCESS_FAILURE_TAIL_BYTES.saturating_sub(bytes + separator);
-        if available == 0 {
-            break;
-        }
-        let mut start = line.len().saturating_sub(available);
-        while !line.is_char_boundary(start) {
-            start += 1;
-        }
-        if start < line.len() {
-            tail.push(&line[start..]);
-            bytes += separator + line.len() - start;
-        }
-        if start > 0 {
-            break;
-        }
-    }
-    tail.reverse();
-    tail.join("\n")
 }
 
 /// Commit a finished turn: park a warm Serial shell, retain source Planner
@@ -628,6 +570,7 @@ pub(super) fn finish_turn(
                 key,
                 run_id.clone(),
                 ParkedSerial {
+                    commands: idle::Commands::resident(&channels),
                     child,
                     tree: process_tree.clone(),
                     channels,
@@ -648,13 +591,14 @@ pub(super) fn finish_turn(
         && request.session_id.is_some()
         && (request.role == PiRole::Planner
             || (request.role == PiRole::NodeAgent
-                && request_agent_kind(request) == Some("serial")));
+                && request.binding.agent_kind == Some(AgentKind::Serial)));
     // Close input and bound the wait for an extension/MCP ignoring stdin EOF.
     let _ = source_role;
     // No more events can be consumed. Unblock a saturated pipe reader before
     // waiting for EOF, including a retained Planner service's inherited pipe.
     channels.parked.store(true, Ordering::Release);
     drop(channels.receiver);
+    channels.display.clear();
     drop(channels.rpc_sender.take());
     let wait_deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {
@@ -714,15 +658,10 @@ pub(super) fn finish_turn(
         return Err(error);
     }
     if !status.success() && !settled_response {
-        let mut stderr_summary = process_failure_tail(&outcome.stderr_lines);
-        if stderr_summary.is_empty() {
-            stderr_summary = process_failure_tail(std::slice::from_ref(&outcome.stderr_tail));
+        let mut tail = outcome.stderr.into_text();
+        if tail.is_empty() {
+            tail = outcome.raw_stdout.into_text();
         }
-        let tail = if !stderr_summary.is_empty() {
-            stderr_summary
-        } else {
-            process_failure_tail(&outcome.raw_stdout_lines)
-        };
         let message = if tail.is_empty() {
             format!("Pi exited with {status}")
         } else {

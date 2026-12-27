@@ -1,5 +1,6 @@
 """Model-free contract tests: python3 -m unittest discover -s benchmark -p 'test_*.py'."""
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -152,17 +153,33 @@ class AdapterTests(unittest.TestCase):
         )
         self.assertIsNone(harbor_usage({"phase": "failed"}))
 
+    def test_trace_strips_database_preferences_without_changing_live_wal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data, logs = root / "data", root / "logs"
+            data.mkdir()
+            logs.mkdir()
+            with contextlib.closing(sqlite3.connect(data / "events.sqlite")) as db:
+                db.execute("pragma journal_mode=WAL")
+                db.execute("create table events (payload text)")
+                db.execute("create table settings (id integer primary key, payload text)")
+                db.execute("insert into settings values (1, 'private-preference-marker')")
+                db.execute("insert into events values ('one')")
+                db.commit()
+                retain_trace(data, logs)
+                self.assertEqual(db.execute("select payload from settings").fetchone(), ('private-preference-marker',))
+            archived = logs / "trace/events.sqlite"
+            with contextlib.closing(sqlite3.connect(archived)) as copy:
+                self.assertEqual(copy.execute("select payload from events").fetchone(), ('one',))
+                self.assertEqual(copy.execute("select count(*) from settings").fetchone(), (0,))
+            self.assertNotIn(b'private-preference-marker', archived.read_bytes())
+
     def test_trace_keeps_sessions_and_sqlite_wal_but_not_shadow_repos_or_symlinks(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             data, logs = root / "data", root / "logs"
             data.mkdir()
             logs.mkdir()
-            db = sqlite3.connect(data / "events.sqlite")
-            db.execute("pragma journal_mode=WAL")
-            db.execute("create table events (payload text)")
-            db.execute("insert into events values ('one')")
-            db.commit()
             (data / "planning" / "one" / "partition-session").mkdir(parents=True)
             (data / "planning" / "one" / "partition.jsonl").write_text('partition')
             (data / "planning" / "one" / "partition-session" / "turns.jsonl").write_text('turns')
@@ -176,11 +193,25 @@ class AdapterTests(unittest.TestCase):
             (data / "mergers" / "run" / "output.jsonl").write_text('merger')
             (data / "shadow_repos").mkdir()
             (data / "shadow_repos" / "secret").write_text('no')
-            (data / "sessions" / "node" / "leak").symlink_to(data / "shadow_repos" / "secret")
-            retain_trace(data, logs)
-            db.close()
-            self.assertEqual(sqlite3.connect(logs / "trace/events.sqlite").execute(
-                "select payload from events").fetchone(), ('one',))
+            leak = data / "sessions" / "node" / "leak"
+            try:
+                leak.symlink_to(data / "shadow_repos" / "secret")
+            except OSError as error:
+                if getattr(error, "winerror", None) != 1314:
+                    raise
+                # Restricted Windows runners can still exercise the same
+                # traversal with a directory junction to the excluded tree.
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(leak), str(data / "shadow_repos")],
+                               check=True, capture_output=True)
+            with contextlib.closing(sqlite3.connect(data / "events.sqlite")) as db:
+                db.execute("pragma journal_mode=WAL")
+                db.execute("create table settings (id integer primary key, payload text)")
+                db.execute("create table events (payload text)")
+                db.execute("insert into events values ('one')")
+                db.commit()
+                retain_trace(data, logs)
+            with contextlib.closing(sqlite3.connect(logs / "trace/events.sqlite")) as copy:
+                self.assertEqual(copy.execute("select payload from events").fetchone(), ('one',))
             self.assertTrue((logs / "trace/planning/one/partition-session/turns.jsonl").is_file())
             self.assertTrue((logs / "trace/planner-sessions/run/turns.jsonl").is_file())
             self.assertTrue((logs / "trace/sessions/node/agent.jsonl").is_file())

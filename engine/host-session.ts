@@ -6,6 +6,8 @@ import { bindPiQueue, interceptLoadout, piNestedTools } from './pi-session-compa
 import { reasoningDrop } from './contracts/reasoning-notice.ts';
 import { createSessionOwner } from './session-owner.ts';
 import { createSessionStartup } from './session-startup.ts';
+import { bindStartupUi } from './session-startup-ui.ts';
+import { bindEditor, closeEditor, editorReady } from './session-editor.ts';
 import { createExecutionRetries } from './retry-policy.ts';
 import { overrideMethods } from './contracts/instance-methods.ts';
 import { bindSessionQueue, type Transport } from './session-queue.ts';
@@ -16,6 +18,7 @@ import { bindToolExecution, boundToolExecution, runToolExecution, toolExecution 
 // transport can close while previously admitted prompts are still draining.
 export type HostBinding = {
   transport?: Transport;
+  initiallyParked?: boolean;
   retries?: boolean;
   bindCommands?: (session: AgentSession) => void;
 };
@@ -31,6 +34,7 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
   const jobs = SessionJobs.forSession(session, () => boundToolExecution(session));
   const queue = bindSessionQueue(session, { bindPiQueue, contentText }, {
     admission: startup.admission,
+    initiallyParked: host.initiallyParked,
     opening: openingAdmission(process.env.PI_N_MODE, process.env.PI_N_NODE_EXECUTION_ID,
       process.env.PI_N_CONTINUE_INTERRUPTED === 'true'),
     transport: () => host.transport,
@@ -72,10 +76,19 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
       finally { if (finishRetries) await finishRetries(success); }
     }
   }
-  const bind: typeof bindExtensions = bindings => start(prepare => {
+  let initialRpc = true;
+  const bind: typeof bindExtensions = bindings => start(async prepare => {
     if (bindings.mode === 'rpc') host.bindCommands?.(session);
     prepare(bindings.mode);
-    return bindExtensions.call(session, bindings);
+    const ui = bindings.mode === 'rpc' && process.env.PI_N_EXECUTION_CONTRACT && bindings.uiContext;
+    if (ui && (host.transport === 'mailbox' || host.bindCommands)) bindEditor(session, ui);
+    if (initialRpc && ui && !process.stdin.listenerCount('data')) {
+      await bindStartupUi(ui, () => bindExtensions.call(session, bindings));
+    } else {
+      await bindExtensions.call(session, bindings);
+    }
+    if (ui) initialRpc = false;
+    editorReady(session);
   });
   const hostReload: typeof reload = options => start(async prepare => {
     try {
@@ -83,10 +96,12 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
         ...options,
         async beforeSessionStart() {
           prepare();
+          bindEditor(session);
           await options?.beforeSessionStart?.();
           startup.check();
         },
       });
+      editorReady(session);
     } finally {
       // Pi can throw between replacing the runner and calling our observer.
       // A concurrent bind or disposal may have changed the owner as well.
@@ -99,6 +114,7 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
   // Direct SDK disposal skips session_shutdown. A single host hook keeps
   // disposal independent of RPC rebinds, failed startup and retry policy.
   const close: typeof dispose = () => {
+    closeEditor(session);
     startup.dispose();
     restoreReload();
     try {

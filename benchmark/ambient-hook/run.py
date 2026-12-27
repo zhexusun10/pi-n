@@ -81,14 +81,14 @@ class Trial:
 
     def author(self,file):
         b=self.b
-        b.api('save_config',config={'repository':str(self.author_repo),**PROFILE})
+        b.save_profile(self.author_repo, PROFILE)
         models=b.api('provider_auth',version=1,operation='catalog')['models']
         require(any(m['provider']==PROVIDER and m['id']==MODEL and m['available'] and LEVEL in m['thinkingLevels'] for m in models),'profile-unavailable')
         if self.case in ('journal','handoff'): self.source=self.start(self.repo)
         req=cases.prepare(self)+' 配置后停止，不自行投递测试事件或预写结果。'
         home=self.case in ('fixed','large')
         if not home: b.author=self.start(self.author_repo)
-        d=b.api('ambient_hook_draft',repository=str(self.author_repo),sourceRunId=b.author,modelCatalog=True)
+        d=b.hook_draft(self.author_repo,b.author)
         require(d.get('currentRunId')==b.author and Path(d['modelCatalogPath']).is_file(),'draft-context')
         self.manifest=Path(d['definitionPath']); self.local=Path(d['localData'])
         self.conn=self.manifest.with_name('connection.json')

@@ -63,7 +63,7 @@ def install(run):
             b=self.b
             self.source=b.start(self.repo,case.agreement)
             self.r['setup'].append(b.charge(b.settled(self.source)))
-            draft=b.api('ambient_hook_draft',repository=str(self.repo),sourceRunId=self.source,modelCatalog=True)
+            draft=b.hook_draft(self.repo,self.source)
             require(draft.get('currentRunId')==self.source and draft.get('currentMode')=='direct','wrong-binding')
             self.manifest=Path(draft['definitionPath']); self.local=Path(draft['localData'])
             self.conn=self.manifest.with_name('connection.json')
@@ -102,7 +102,7 @@ def install(run):
 
         def grade(self,arm):
             if self.case not in NEW: return super().grade(arm)
-            self.b.api('save_config',config=dict(repository=str(self.repo),**life.PROFILE))
+            self.b.save_profile(self.repo, life.PROFILE)
             with feed() as web:
                 case=NEW[self.case](self.case,self.repo,web)
                 description=case.prepare()

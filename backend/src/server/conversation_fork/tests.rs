@@ -412,7 +412,7 @@ fn fork_background_bash_replays_only_delivered_results_on_the_selected_path() {
     let receipt = |job: &str, parent: &str, call: &str| {
         line(json!({
             "type":"message", "id":job, "parentId":parent, "message":{
-                "role":"toolResult","toolName":"bash","toolCallId":call,
+                "role":"toolResult","toolName":"bash","toolCallId":call,"isError":false,
                 "content":[{"type":"text","text":"Started background bash job"}],
                 "details":{"jobId":job, "backgroundStatus":"launched"}
             }
@@ -511,7 +511,7 @@ fn fork_background_scripts_keep_stops_and_caught_errors_without_private_payloads
     let receipt = |id: &str, parent: &str| {
         line(json!({
             "type":"message", "id":id, "parentId":parent,
-            "message":{"role":"toolResult","toolName":"codemode","toolCallId":id,
+            "message":{"role":"toolResult","toolName":"codemode","toolCallId":id,"isError":false,
                 "details":{"backgroundStatus":"launched","jobId":id}}
         }))
     };
@@ -645,7 +645,7 @@ fn fork_reused_tool_ids_keep_background_results_and_children_on_their_own_rows()
     let receipt = |id: &str, parent: &str| {
         line(
             json!({"type":"message","id":id,"parentId":parent,"message":{
-            "role":"toolResult","toolName":"codemode","toolCallId":"same",
+            "role":"toolResult","toolName":"codemode","toolCallId":"same","isError":false,
             "details":{"backgroundStatus":"launched","jobId":id},
             "nestedCalls":{"complete":true,"calls":[
                 {"id":"same/1","name":"read","status":"ok","arguments":{"path":"same/1"}},
@@ -672,7 +672,7 @@ fn fork_reused_tool_ids_keep_background_results_and_children_on_their_own_rows()
         + &call("a5", "second", "bash")
         + &line(
             json!({"type":"message","id":"fg","parentId":"a5","message":{
-            "role":"toolResult","toolName":"bash","toolCallId":"same","content":[]}}),
+            "role":"toolResult","toolName":"bash","toolCallId":"same","isError":false,"content":[]}}),
         )
         + &line(
             json!({"type":"custom","customType":"pi-n:background-result",
@@ -736,6 +736,76 @@ fn fork_reused_tool_ids_keep_background_results_and_children_on_their_own_rows()
 }
 
 #[test]
+fn fork_requires_tool_identity_and_verdict_only_on_the_selected_prefix() {
+    let (_temp, runtime, path) = source();
+    let initial = fs::read_to_string(&path).unwrap();
+    for bad in [
+        json!({"role":"toolResult","toolName":"write","toolCallId":"t"}),
+        json!({"role":"toolResult","toolName":"write","toolCallId":"t","isError":"false"}),
+        json!({"role":"toolResult","toolName":"write","isError":false}),
+    ] {
+        let original = initial.clone()
+            + &line(json!({"type":"message","id":"bad","parentId":"a2","message":bad}))
+            + &reply("a3", "bad", 40, "Done");
+        fs::write(&path, &original).unwrap();
+        let error = import(&runtime, None, "serial").err().expect("invalid tool result");
+        assert!(error.contains("Invalid Pi tool identity or verdict in session entry bad"), "{error}");
+        let checkpoint = Checkpoint { timestamp: Some(20), entry_id: None, execution_id: None };
+        assert!(import(&runtime, Some(&checkpoint), "serial").is_ok());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+}
+
+#[test]
+fn fork_projects_native_tool_metadata_without_changing_the_session() {
+    let (_temp, runtime, path) = source();
+    let added = line(json!({"type":"message","id":"u3","parentId":"a2","message":{
+        "role":"user","content":"literal piNFeedbackId","piNFeedbackId":"private-receipt"
+    }})).replace("\"piNFeedbackId\":", "\"piNFeedback\\u0049d\":")
+        + &line(json!({"type":"message","id":"a3","parentId":"u3","message":{
+            "role":"assistant","stopReason":"toolUse","piNToolIds":[["raw","display"]],
+            "usage":{"totalTokens":7,"private":"private-usage"},
+            "content":[{"type":"toolCall","id":"raw","name":"codemode",
+                "thoughtSignature":"private-signature","arguments":{"code":"raw"}}]}}))
+        + &line(json!({"type":"message","id":"result","parentId":"a3","message":{
+            "role":"toolResult","toolName":"codemode","toolCallId":"raw","isError":false,
+            "content":[{"type":"text","text":"ok","private":"private-block"}],
+            "structuredContent":{"internal":"private-result"},
+            "nestedCalls":{"complete":true,"calls":[{"id":"raw/1","name":"read","status":"ok",
+                "arguments":{"path":"raw/1"},"private":"private-nested"}]},
+            "details":{"piNCalls":{"total":999,"failed":0},"fullOutputPath":"private-path",
+                "calls":[{"id":"raw/1","name":"read","status":"ok","args":"private-args"},
+                    {"id":"raw/?","name":"lookup","status":"error","error":"offline"}]}}}))
+        + &reply("a4", "result", 40, "Done");
+    let original = fs::read_to_string(&path).unwrap() + &added;
+    fs::write(&path, &original).unwrap();
+    let fork = import(&runtime, None, "serial").unwrap();
+    let child = runtime.open_run(&fork.run_id).unwrap();
+    let (session, _) = session_export::main_session_file(&child.root, &child.state).unwrap().unwrap();
+    assert!(fs::read_to_string(session).unwrap().ends_with(&added));
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+    let page = runtime.store.execution_log_page(
+        &fork.run_id, &child.state.executions[0].id, 0, 10000,
+    ).unwrap();
+    let raw = page.content;
+    assert!(raw.contains("literal piNFeedbackId"));
+    assert_eq!(crate::model::parse_execution_metrics(&raw, 0, 1).usage.total_tokens, 0);
+    let compact = crate::compact_transcript::compact_transcript_chunk(&raw, 0, false);
+    let hydrated = crate::compact_transcript::hydrate_raw_slice(&raw, 0);
+    assert!(!hydrated.contains("private-"));
+    for view in [raw, compact] {
+        assert!(!view.contains("private-"), "{view}");
+        let rows: Vec<Value> = view.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+        let result = &rows.iter().find(|r| r["message"]["role"] == "toolResult").unwrap()["message"];
+        assert_eq!(result["toolCallId"], "display");
+        assert_eq!(result["nestedCalls"]["calls"][0]["id"], "display/1");
+        assert_eq!(result["nestedCalls"]["calls"][0]["arguments"]["path"], "raw/1");
+        assert_eq!(result["details"], json!({"piNCalls":{"total":2,"failed":1,
+            "issues":[{"index":1,"name":"lookup","status":"error","error":"offline"}]}}));
+    }
+}
+
+#[test]
 fn fork_read_image_keeps_session_bytes_and_owns_its_display_snapshot() {
     let (_temp, runtime, path) = source();
     let bytes = b"\x89PNG\r\n\x1a\nimage";
@@ -743,7 +813,7 @@ fn fork_read_image_keeps_session_bytes_and_owns_its_display_snapshot() {
     let records = fs::read_to_string(&path).unwrap()
         + &line(
             json!({"type":"message","id":"read","parentId":"a2","message":{
-            "role":"toolResult","toolName":"read","toolCallId":"shot",
+            "role":"toolResult","toolName":"read","toolCallId":"shot","isError":false,
             "content":[{"type":"image","mimeType":"image/png","data":data}]}}),
         )
         + &reply("a3", "read", 30, "Done");

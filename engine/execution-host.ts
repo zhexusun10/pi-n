@@ -11,6 +11,11 @@ export function verifyHostBinding(binding: unknown) {
 export function openingAdmission(role: string | undefined, execution: string | undefined, continuing: boolean) {
   let opened = false;
   return {
+    planner(queued: boolean, hasRequest: boolean) {
+      if (role !== 'planner' || queued !== hasRequest || (!queued && continuing)) {
+        throw new Error('Invalid Planner context binding');
+      }
+    },
     prompt(feedbackId: string | undefined, queued: boolean) {
       if (feedbackId && (opened || queued || continuing || role !== 'node' || execution !== feedbackId)) {
         throw new Error('Invalid feedback identity');

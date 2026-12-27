@@ -1,7 +1,6 @@
 //! Providers may reuse a call ID across turns. A fork's display log spans
 //! the entire selected branch, including jobs that outlive their original turn.
 use super::*;
-use std::borrow::Cow;
 
 #[derive(Default)]
 pub(super) struct DisplayIds {
@@ -11,13 +10,8 @@ pub(super) struct DisplayIds {
 }
 
 impl DisplayIds {
-    pub(super) fn assistant(&mut self, line: &mut Cow<'_, str>) -> Result<(), String> {
+    pub(super) fn assistant(&mut self, message: &mut Value) -> Result<(), String> {
         self.aliases.clear();
-        if !line.contains("\"piNToolIds\"") {
-            return Ok(());
-        }
-        let mut display: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
-        let message = &mut display["message"];
         if let Some(aliases) = message
             .as_object_mut()
             .and_then(|msg| msg.remove("piNToolIds"))
@@ -33,7 +27,6 @@ impl DisplayIds {
                 }
             }
         }
-        *line = Cow::Owned(display.to_string());
         Ok(())
     }
 

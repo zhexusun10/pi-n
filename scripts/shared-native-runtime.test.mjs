@@ -88,7 +88,6 @@ test('Windows projects/backends share a persistent engine and default workspaces
         return payload.result;
       };
       await until(backend, async () => { try { await backend.api('snapshot'); return true; } catch { return false; } }, 'Backend not ready');
-      // Keep the four private checkouts below the old batch threshold on every dispatch.
       backend.config = { repository: source, model: 'cache-test/node', thinkingLevel: 'off', maxParallel: 2, maxFeedback: 0,
         autoApprove: false, postTaskReview: false, isolatedWorkspacesEnabled: true };
       await backend.api('save_config', { config: backend.config });

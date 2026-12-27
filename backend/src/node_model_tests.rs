@@ -215,6 +215,10 @@ fn model_saved_during_a_composition_failure_is_applied_after_the_block() {
         runtime.state.nodes["task"].model_config,
         Some(settings.node_agent_settings())
     );
+    // Finish records the worker outcome. The scheduler must also settle
+    // this graph before a Run-wide retry is eligible.
+    assert!(!runtime.state.can_resume());
+    assert!(runtime.jobs().unwrap().is_empty());
     assert!(runtime.state.can_resume());
     runtime.pause(false).unwrap();
     let retry = runtime.jobs().unwrap().remove(0);

@@ -10,6 +10,7 @@ import { devPort, loadDevEnvironment, prepareDevBackend, runDev } from './dev.mj
 import { runDesktopDev } from './desktop-dev.mjs';
 
 const binaryName = process.platform === 'win32' ? 'pi-n.exe' : 'pi-n';
+const backendMedia = `application/vnd.pi-n.v1.${'a'.repeat(64)}+json`;
 
 async function freePort() {
   const server = createServer();
@@ -65,13 +66,21 @@ if (phase === 'setup' || phase === 'build') {
     assert.equal(options.cwd, root);
     assert.equal(options.env.PI_N_PORT, env.PI_N_PORT);
     if (phase === 'build') assert.equal(options.stdio[2], 'inherit', 'Cargo diagnostics must remain visible');
-    if (phase === 'frontend') assert.equal(args.at(-1), env.PI_N_FRONTEND_PORT);
+    if (phase === 'frontend') {
+      assert.equal(args.at(-1), env.PI_N_FRONTEND_PORT);
+      assert.equal(options.env.PI_N_WEB_DEV_MEDIA_TYPE, backendMedia);
+    }
     const child = spawn(process.execPath, [script, phase === 'backend' ? 'run' : phase, binary],
       { ...options, stdio: ['ignore', phase === 'build' ? 'pipe' : 'ignore', 'ignore'] });
     children.push(child);
     return child;
   };
-  const options = { installationRoot: root, env, signals, spawnProcess, ensureReady: async () => {},
+  const queryBackend = (command, args) => {
+    assert.equal(command, binary);
+    assert.deepEqual(args, ['--browser-api-media-type']);
+    return backendMedia + '\r\n';
+  };
+  const options = { installationRoot: root, env, signals, spawnProcess, queryBackend, ensureReady: async () => {},
     startupTimeoutMs: 1000, log: text => logs.push(text), logError: text => logs.push(text) };
   let dev;
   t.after(async () => { signals.emit('SIGTERM'); if (dev) await dev.stop(); });
@@ -89,6 +98,41 @@ test('cold compilation is outside the server readiness timeout; frontend starts 
   assert.equal(f.signals.listenerCount('SIGINT'), 0);
   assert.equal(f.signals.listenerCount('SIGTERM'), 0);
   assert.equal(f.signals.listenerCount('SIGHUP'), 0);
+});
+
+test('only web dev pins Piⁿ API POSTs to the launched backend across hot reloads', async t => {
+  const { loadConfigFromFile } = await import('vite');
+  const keys = ['PI_N_WEB_DEV_MEDIA_TYPE', 'PI_N_DESKTOP_DEV', 'TAURI_ENV_PLATFORM'];
+  const saved = keys.map(key => process.env[key]);
+  t.after(() => keys.forEach((key, i) => {
+    if (saved[i] === undefined) delete process.env[key];
+    else process.env[key] = saved[i];
+  }));
+  for (const key of keys) delete process.env[key];
+  async function proxyForLaunch() {
+    const { config } = await loadConfigFromFile({ command: 'serve', mode: 'development' });
+    const proxy = new EventEmitter();
+    config.server.proxy['/api'].configure(proxy);
+    return proxy;
+  }
+  assert.equal((await proxyForLaunch()).listenerCount('proxyReq'), 0);
+  process.env.PI_N_WEB_DEV_MEDIA_TYPE = backendMedia;
+  const web = await proxyForLaunch();
+  process.env.PI_N_DESKTOP_DEV = '1';
+  assert.equal((await proxyForLaunch()).listenerCount('proxyReq'), 0);
+
+  function forward(type, method = 'POST', url = '/api/snapshot') {
+    const headers = new Headers({ 'Content-Type': type, 'X-Pi-N-Operation': 'original' });
+    web.emit('proxyReq', { setHeader: headers.set.bind(headers) }, { method, url, headers: { 'content-type': type } });
+    assert.equal(headers.get('X-Pi-N-Operation'), 'original');
+    return headers.get('Content-Type');
+  }
+  const stale = backendMedia.replace('a'.repeat(64), 'b'.repeat(64));
+  assert.equal(forward(stale), backendMedia);
+  assert.equal(forward(stale, 'GET', '/api/events'), stale);
+  for (const type of ['application/json', 'text/plain', 'application/x-www-form-urlencoded', 'application/vnd.pi-n.v1.bad+json']) {
+    assert.equal(forward(type), type);
+  }
 });
 
 test('setup and build errors fail closed without starting backend/frontend', async t => {
@@ -276,9 +320,11 @@ fn main() {
     println!("{} {}", env!("PI_N_BUILD_COMMIT"), option_env!("DEV_TEST_CONFIG").unwrap_or(pi_n_host::NAME));
 }`);
   writeFileSync(join(root, 'backend/resources/keep'), '');
+  const locks = ['api-contract.lock', 'execution-contract.lock', 'store-schema.lock'];
+  for (const lock of locks) writeFileSync(join(root, lock), 'binding\n');
   run(root, 'cargo', 'generate-lockfile', '--offline', '--manifest-path', 'backend/Cargo.toml');
   run(root, 'git', 'init', '-b', 'main');
-  run(root, 'git', 'add', 'backend', 'crates/host');
+  run(root, 'git', 'add', 'backend', 'crates/host', ...locks);
   const commit = cwd => run(cwd, 'git', 'commit', '--allow-empty', '-qm', 'test commit');
   commit(root);
   async function launch(cwd, buildExpected, overrides = {}) {
@@ -307,6 +353,9 @@ test('dev rebuilds for host source and manifest changes but ignores host build o
   await launch(root, true);
   mkdirSync(join(host, 'target'));
   writeFileSync(join(host, 'target/output'), 'not a source file');
+  await launch(root, false);
+  writeFileSync(join(root, 'store-schema.lock'), 'new schema binding\n');
+  await launch(root, true);
   await launch(root, false);
 });
 

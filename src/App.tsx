@@ -107,8 +107,6 @@ export default function App() {
   const [confirmModal, setConfirmModal] = useState<ConfirmModalState | null>(null);
   const closeDialogs = () => { setModal(null); setConfirmModal(null); };
 
-  // Settings can be ready before compatibility indexing and foreground restore.
-  // Directory discovery must not race either into choosing the startup view.
   const [isInitialViewReady, setIsInitialViewReady] = useState(false);
   const planner = usePlannerSession(state, {
     ...runs, conversation: conversationApi, plannerQueries: runQueries, busy, setError, foregroundGeneration,
@@ -528,6 +526,7 @@ export default function App() {
             modal={modal} setModal={setModal} confirmModal={confirmModal} setConfirmModal={setConfirmModal}
             index={index} config={config} busy={busy} repositoryBlocked={repositoryBlocked} setError={setError}
             snapshots={snapshots} currentRunId={state.runId} dataPath={dataPath} envOverrides={envOverrides}
+            previousDataPath={settings.previousDataPath} onDismissDataNotice={settings.dismissDataNotice}
             focusUpdate={settingsActions.settingsFocus === "updates"} onCloseSettings={settingsActions.closeSettings}
             onSaveConfig={saveConfig} onSaveGraph={saveGraph} onApprove={approve}
             onSelectMatch={conversation.handleSelectSearchMatch}

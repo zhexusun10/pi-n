@@ -168,7 +168,7 @@ try {
     await exited;
   }
   const graph = { nodes: [{ id: 'worker', task: 'unused' }], edges: [] };
-  const config = { repository: source, model: 'test/unused', maxParallel: 2, maxFeedback: 1 };
+  const config = { repository: source, model: 'test/unused', thinkingLevel: 'low', maxParallel: 2, maxFeedback: 1 };
   async function incompatible(media, observe = evidence) {
     const before = await observe();
     let refused = 0;
@@ -527,9 +527,24 @@ try {
   assert.notEqual(nextEpoch, epoch);
   await connectionApi.retryDesktopBackend();
   assert.deepEqual((await view(draft.runId)).capabilities, preview.capabilities);
-  const detached = await api('save_config', { config: { ...config, autoApprove: false }, detail: 'metadata' });
+  const homeSettings = writeHeaders();
+  const homeSave = await post('save_config', { config: { ...config, autoApprove: false }, detail: 'metadata' },
+    BROWSER_API_MEDIA_TYPE, homeSettings);
+  assert.equal(homeSave.status, 200);
+  const detached = (await homeSave.json()).result;
+  const homeReceipt = admission(draft.runId, homeSettings['X-Pi-N-Operation']);
+  assert.equal(homeReceipt.run, null);
+  assert.equal(homeReceipt.sealed, 1);
   assert.equal(detached.snapshot.runId, '');
   assert.equal(detached.snapshot.eventCursor, 0);
+  const beforeSettings = evidence();
+  await assert.rejects(api('save_config', { runId: draft.runId, config }), { code: 'INVALID_REQUEST' });
+  const wrapped = await post('provider_auth', { version: 1, operation: 'extension_command',
+    command: { operation: 'catalog', repository: 'relative' } }, BROWSER_API_MEDIA_TYPE, writeHeaders());
+  assert.equal((await wrapped.json()).errorInfo.code, 'INVALID_REQUEST');
+  assert.deepEqual(evidence(), beforeSettings, 'invalid requests cannot reserve receipts or approve a draft');
+  assert.equal((await api('bootstrap')).config.autoApprove, false);
+  assert.equal((await view(draft.runId)).approved, false);
   assert.equal(evidence().selected, draft.runId);
   const receipt = await api('operation_status', { operationId });
   assert.equal(receipt.state, 'completed');
@@ -724,6 +739,46 @@ try {
   assert.notEqual(before.runId, runId);
   await api('delete_run', { runId });
   assert.equal((await api('operation_status', { operationId })).state, 'unknown');
+
+  // Fault the final statement after both the model event and settings row
+  // have been written. Neither may escape a rejected operation receipt.
+  const edit = { runId: savedRun, detail: 'metadata', hideCompileMode: true,
+    config: { ...config, model: 'test/changed', maxParallel: 7, autoApprove: false } };
+  const settingsDb = new DatabaseSync(journal);
+  try {
+    // A Direct worker can still be committing its terminal events.
+    settingsDb.exec('PRAGMA busy_timeout=5000');
+    const readDefaults = () => settingsDb.prepare('SELECT payload FROM settings WHERE id=1').get().payload;
+    const prior = readDefaults();
+    settingsDb.exec(`CREATE TRIGGER reject_settings_receipt AFTER INSERT ON operation_receipts
+      WHEN NEW.sealed=1 AND json_extract(NEW.payload,'$.projection')='bootstrap'
+      BEGIN SELECT RAISE(ABORT, 'rejected settings receipt'); END`);
+    const rejected = await post('save_config', edit, BROWSER_API_MEDIA_TYPE, writeHeaders());
+    assert.equal(rejected.status, 500);
+    assert.match((await rejected.json()).error, /rejected settings receipt/);
+    settingsDb.exec('DROP TRIGGER reject_settings_receipt');
+    assert.equal(readDefaults(), prior);
+    assert.equal((await view(savedRun)).eventCursor, before.eventCursor);
+  } finally { settingsDb.close(); }
+  const settingsHeaders = writeHeaders();
+  const settingsToken = settingsHeaders['X-Pi-N-Operation'];
+  const accepted = await post('save_config', edit, BROWSER_API_MEDIA_TYPE, settingsHeaders);
+  assert.equal(accepted.status, 200);
+  await accepted.body.cancel();
+  await crash();
+  await startBackend();
+  const recovered = await api('operation_status', { operationId: settingsToken });
+  assert.equal(recovered.outcome.projection, 'bootstrap');
+  assert.equal(recovered.outcome.runId, savedRun);
+  assert.equal(recovered.outcome.status, 200);
+  assert.equal(admission(savedRun, settingsToken).sealed, 1);
+  const savedDefaults = await api('bootstrap', { detail: 'metadata' });
+  assert.equal(savedDefaults.config.model, config.model);
+  assert.equal(savedDefaults.config.maxParallel, 7);
+  assert.equal(savedDefaults.hideCompileMode, true);
+  assert.equal((await view(savedRun)).modelConfig.model, edit.config.model);
+  assert.equal((await api('operation_status', { operationId: homeSettings['X-Pi-N-Operation'] })).outcome.runId, null);
+  console.log('Settings rollback and restart: global defaults, Run model and both sealed receipts verified.');
   // Looking at another binding cannot rebind the active run.
   await api('repository_status', { repository: plain });
   assert.equal((await api('snapshot')).config.repository, source);

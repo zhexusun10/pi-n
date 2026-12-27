@@ -11,6 +11,8 @@ engine/pi-dependencies/package-lock.json text eol=lf
 # The shell and backend embed the same reviewed protocol binding.
 api-contract.lock text eol=lf
 execution-contract.lock text eol=lf
+store-schema.lock text eol=lf
+backend/src/store/schema.sql text eol=lf
 engine/contracts/execution.generated.ts text eol=lf
 # The Rust API exporter compares the generated TypeScript byte for byte.
 engine/contracts/run-vocabulary.generated.ts text eol=lf

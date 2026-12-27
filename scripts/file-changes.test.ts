@@ -230,7 +230,7 @@ function replayWrite(result: Record<string, unknown>) {
   };
   const { currentItems } = parseTranscriptChunkLines([
     { type: "tool_execution_start", toolName: "write", toolCallId: "call", args: { path: "requested.txt" } },
-    { type: "tool_execution_end", toolName: "write", toolCallId: "call", ...result },
+    { type: "tool_execution_end", isError: false, toolName: "write", toolCallId: "call", ...result },
   ].map(event => JSON.stringify(event)), [], new Map(), state, { showUserTurns: false, skipFirstUser: false });
   return summarizeActivityGroup(currentItems, (key, ...values) => translate("en", key, ...values));
 }
@@ -265,7 +265,7 @@ test("file activity creation agrees across raw and compact output", () => {
 test("live Planner writes use the same creation status as replay", () => {
   const result = { details: { piNCreatedFile: true } };
   const planner = applyPlannerToolExecutionEnd(initialPlannerStream, {
-    toolName: "write", toolCallId: "call", result,
+    isError: false, toolName: "write", toolCallId: "call", result,
   }, { path: "requested.txt" });
   const live = summarizeActivityGroup(planner.items, (key, ...values) => translate("en", key, ...values));
   assert.equal(live.text, "Created requested.txt");

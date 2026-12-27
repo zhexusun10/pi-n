@@ -855,6 +855,48 @@ test("live summary width progresses during bursts and stays steady for equal-len
   } finally { await context.close(); }
 });
 
+test("Code Mode appends new activity without displacing earlier labels during the reveal", { timeout: 30_000 }, async () => {
+  const { page, context, errors } = await fixture("planner&cards=1&settled=0");
+  try {
+    await page.getByTestId("collapse-cards-trigger").click();
+    const trigger = page.getByTestId("activity-summary-trigger");
+    const script = { id: "s", type: "tool_call", toolName: "codemode", toolCallId: "s", status: "running" };
+    const items = [script];
+    const add = toolName => {
+      const id = "s/" + items.length;
+      items.push({ id, type: "tool_call", toolCallId: id, parentToolCallId: "s", toolName, status: "running" });
+    };
+    add("bash");
+    await page.evaluate(rows => window.changesAudit.setPlannerItems(rows), items);
+    await expect(trigger).toHaveText(["Code Mode · 1 command"]);
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+
+    // The chevron can glide correctly while the text itself jumps out of the clip.
+    const commandX = () => trigger.evaluate(button => {
+      const text = button.querySelector(".activity-summary-text").firstChild;
+      const range = document.createRange();
+      range.setStart(text, text.data.indexOf("1 command"));
+      range.setEnd(text, text.data.length);
+      return range.getBoundingClientRect().left;
+    });
+    const start = await commandX();
+    for (const tool of ["read", "edit"]) {
+      add(tool);
+      await page.evaluate(rows => window.changesAudit.setPlannerItems(rows), items);
+      await expect(trigger).toContainText(tool === "read" ? "Viewed" : "Edited");
+      assert.equal(await commandX(), start);
+    }
+    await page.evaluate(rows => window.changesAudit.setPlannerItems([
+      ...rows.map(item => ({ ...item, status: "success" })),
+      { id: "reply", type: "text", role: "assistant", content: "Done." },
+    ]), items);
+    await expect(trigger).toHaveAttribute("aria-busy", "false");
+    await expect(trigger).toHaveText("Code Mode · 1 command · Viewed 1 file · Edited 1 file");
+    assert.equal(await commandX(), start);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("live Code Mode summaries don't retract when nested calls finish", { timeout: 30_000 }, async () => {
   const { page, context, errors } = await fixture("planner&cards=1&settled=0");
   try {
@@ -884,8 +926,13 @@ test("live Code Mode summaries don't retract when nested calls finish", { timeou
     await sample(command, { ...first, status: "running", createdFile: undefined });
     await sample(command, first);
     await sample(command, first, second);
-    await sample(command, first, { ...second, status: "success", createdFile: true });
-    assert.equal(samples.at(-1).label, "Code Mode · Created 2 files · 1 command");
+    const completed = [command, first, { ...second, status: "success", createdFile: true }];
+    await sample(...completed);
+    assert.equal(samples.at(-1).label, "Code Mode · 1 command · Created 2 files");
+    const search = child("web", "web_search", "success");
+    await sample(...completed, search);
+    await sample(...completed, search, child("web2", "web_search", "running"));
+    assert.match(samples.at(-1).label, /2 web searches$/);
     assert.ok(samples.every(({ arrow }, i) => !i || arrow >= samples[i - 1].arrow - 1), JSON.stringify(samples));
     assert.deepEqual(errors, []);
   } finally { await context.close(); }

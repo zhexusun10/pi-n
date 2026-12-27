@@ -1,3 +1,4 @@
+import { TRANSCRIPT } from "../../engine/contracts/execution.generated";
 import type { TranscriptItem } from "../types";
 import { codeModeOwners } from "./codeModeOwners";
 import { truncateToolArgs } from "./toolOutput";
@@ -11,7 +12,7 @@ export function recordedNestedTools(message: {
   if (!parent || !record || typeof record !== "object" || !("calls" in record) || !Array.isArray(record.calls)) return;
   const launch = message.toolName === "codemode" && message.details?.backgroundStatus === "launched";
   const calls = new Map<string, TranscriptItem>();
-  for (const call of record.calls.slice(0, 256)) {
+  for (const call of record.calls.slice(0, TRANSCRIPT.payload.maxCalls)) {
     if (typeof call?.id !== "string" || !call.id || call.id === parent || typeof call.name !== "string") continue;
     // Pi snapshots a background script at launch. Unfinished calls are not
     // interruptions, but a fork may end here with real errors already known.

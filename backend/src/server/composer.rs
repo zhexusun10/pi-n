@@ -2,17 +2,30 @@ use super::*;
 use crate::engine::composer as rpc;
 use crate::keyed_gates::KeyedGates;
 use crate::model::RecalledMessage;
+
+#[cfg(not(feature = "fixture"))]
+mod idle_catalog;
+#[cfg(not(feature = "fixture"))]
+pub(super) use idle_catalog::idle_command;
 use serde_json::{json, Value};
 
+#[cfg(test)]
 pub(super) fn models(body: &Value, service: &Arc<Service>) -> ApiResult<Value> {
-    use crate::api_contract::ModelSelection;
-    let ModelSelection { run_id: run, node, role, settings: patch } = commands::decode_request(body)?;
+    models_command(body, RunCommand::new(service, None))
+}
+
+pub(super) fn models_command(body: &Value, command: RunCommand<'_>) -> ApiResult<Value> {
+    let input: crate::api_contract::ModelSelection = commands::decode_request(body)?;
+    command.update_metadata(&input.run_id, |runtime| {
+        model_event(runtime, input.node, input.role, input.settings)
+    })
+}
+
+fn model_event(
+    runtime: &Runtime, node: Option<String>, role: String, patch: RoleModelConfig,
+) -> ApiResult<Option<EventKind>> {
     if !ModelRole::accepts(&role) {
         return Err("Invalid model role".into());
-    }
-    let mut runtime = service.runtime.lock()?;
-    if runtime.state.run_id != run {
-        return Err(ApiError::conflict("Run changed while selecting a model"));
     }
     let mut config = runtime
         .state
@@ -59,21 +72,13 @@ pub(super) fn models(body: &Value, service: &Arc<Service>) -> ApiResult<Value> {
         }
     }
     config.role_models.insert(role, settings.clone());
-    crate::runtime::validate_run_settings(&config)?;
     if let Some(node) = node {
+        crate::runtime::validate_run_settings(&config)?;
         let current = &runtime.state.nodes[&node];
-        if !current.model_override || current.model_config.as_ref() != Some(&settings) {
-            runtime.emit(EventKind::NodeModelOverrideUpdated { node, settings })?;
-        }
-    } else {
-        runtime.update_node_models(&config)?;
+        return Ok((!current.model_override || current.model_config.as_ref() != Some(&settings))
+            .then_some(EventKind::NodeModelOverrideUpdated { node, settings }));
     }
-    // Keep the workbench on the same graph and execution projection as its reads.
-    if body["detail"] == "metadata" {
-        crate::snapshot_view::snapshot_metadata(&runtime.state).map_err(ApiError::internal)
-    } else {
-        serde_json::to_value(&runtime.state).map_err(ApiError::internal)
-    }
+    runtime.model_update_event(&config).map_err(ApiError::invalid)
 }
 
 pub(super) fn rename(body: &Value, service: &Arc<Service>) -> ApiResult<Value> {
@@ -94,12 +99,10 @@ pub(super) fn rename_command(body: &Value, command: RunCommand<'_>) -> ApiResult
     if title.is_empty() {
         return Err("Conversation name cannot be empty".into());
     }
-    let runtime = command.rename(&run, title)?;
-    if body.get("detail").and_then(Value::as_str) == Some("metadata") {
-        crate::snapshot_view::snapshot_metadata(&runtime.state).map_err(ApiError::internal)
-    } else {
-        serde_json::to_value(&runtime.state).map_err(ApiError::internal)
-    }
+    command.update_metadata(&run, |runtime| {
+        Ok((runtime.state.title.as_deref() != Some(title))
+            .then(|| EventKind::ConversationRenamed { title: title.into() }))
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -181,7 +184,8 @@ pub(super) fn command(body: &Value, service: &Arc<Service>) -> ApiResult<Value> 
             let runtime = service.runtime.lock()?;
             let live = scope.live(service, &runtime)?;
             if operation == "poll" {
-                let events = rpc::poll(&live.rpc_id, &live.instance, id).map_err(ApiError::conflict)?;
+                let cursor = argument(body, "cursor")?;
+                let events = rpc::poll(&live.rpc_id, &live.instance, id, cursor).map_err(ApiError::conflict)?;
                 return Ok(json!(events));
             }
             let response = &body["response"];
@@ -200,7 +204,7 @@ pub(super) fn command(body: &Value, service: &Arc<Service>) -> ApiResult<Value> 
     let pending = rpc::start_request(&live.rpc_id, &live.instance, json!({"type":"get_commands"}))
         .map_err(ApiError::conflict)?;
     drop(runtime);
-    let mut catalog = pending.wait().map_err(ApiError::conflict)?;
+    let catalog = pending.wait().map_err(ApiError::conflict)?;
     let command = match execute {
         Some((id, text)) => Some((id, rpc::command_request(text, &catalog)?)),
         None => None,
@@ -218,16 +222,9 @@ pub(super) fn command(body: &Value, service: &Arc<Service>) -> ApiResult<Value> 
     }
     drop(runtime);
     // A command's origin on disk and other Pi metadata are not part of the menu.
-    let commands = catalog.get_mut("commands").and_then(Value::as_array_mut)
-        .ok_or_else(|| ApiError::internal("Invalid Pi command catalog"))?;
-    commands.retain_mut(|command| {
-        if rpc::extension_name(command).is_none() { return false; }
-        let Some(fields) = command.as_object_mut() else { return false };
-        fields.retain(|key, value| {
-            matches!(key.as_str(), "name" | "description" | "source") && value.is_string()
-        });
-        true
-    });
+    let commands: Vec<_> = catalog["commands"].as_array()
+        .ok_or_else(|| ApiError::internal("Invalid Pi command catalog"))?
+        .iter().filter_map(rpc::catalog_item).collect();
     Ok(json!({"instance":live.instance, "commands":commands}))
 }
 
@@ -1488,7 +1485,7 @@ pub(super) mod tests {
             serde_json::from_value(json!({ "repository":temp.path(), "model":"original/model" }))
                 .unwrap();
         runtime.save_default_config(&config).unwrap();
-        let defaults = fs::read(temp.path().join("config.json")).unwrap();
+        let defaults = runtime.store.settings_payload().unwrap();
         runtime.state.run_id = Uuid::new_v4().to_string();
         let run_id = runtime.state.run_id.clone();
         runtime
@@ -1563,7 +1560,7 @@ pub(super) mod tests {
         let count = service.runtime.lock().unwrap().state.events.len();
         models(&node, &service).unwrap();
         assert_eq!(count, service.runtime.lock().unwrap().state.events.len());
-        assert_eq!(fs::read(temp.path().join("config.json")).unwrap(), defaults);
+        assert_eq!(service.runtime.lock().unwrap().store.settings_payload().unwrap(), defaults);
     }
 
     #[test]
@@ -1576,7 +1573,7 @@ pub(super) mod tests {
         }))
         .unwrap();
         runtime.save_default_config(&config).unwrap();
-        let defaults = fs::read(temp.path().join("config.json")).unwrap();
+        let defaults = runtime.store.settings_payload().unwrap();
         runtime.state.run_id = Uuid::new_v4().to_string();
         let run = runtime.state.run_id.clone();
         runtime
@@ -1639,7 +1636,7 @@ pub(super) mod tests {
                 .model,
             "node/only"
         );
-        assert_eq!(fs::read(temp.path().join("config.json")).unwrap(), defaults);
+        assert_eq!(runtime.store.settings_payload().unwrap(), defaults);
     }
 
     #[test]

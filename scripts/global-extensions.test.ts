@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bundledTrim, bundledContinuity, continuityPath, bundledGoalRail, goalRailId, bundledSimpleTimeout, bundledWebSearch, bundledFast, fastId, continuityId, simpleTimeoutId, simpleTimeoutName, extensionCatalog, executionResources, prepareHostExtensions, setExtensionEnabled, mcpAutoCodemodeId, openaiCodeModeOnlyId, trimId, webSearchId, webSearchExtension, workspacePolicyName } from '../engine/global-extensions.ts';
+import { bundledTrim, bundledContinuity, bundledGoalRail, goalRailId, bundledSimpleTimeout, bundledWebSearch, bundledFast, fastId, continuityId, simpleTimeoutId, simpleTimeoutName, extensionCatalog, executionResources, prepareHostExtensions, setExtensionEnabled, mcpAutoCodemodeId, openaiCodeModeOnlyId, trimId, webSearchId, webSearchExtension, workspacePolicyName } from '../engine/global-extensions.ts';
 import { pathKey } from '../engine/path-identity.mjs';
 import workspacePolicy from '../engine/prompt-extension.ts';
 import { loadPiNMcpConfig, projectMcpCatalog } from '../engine/mcp-config.ts';
@@ -283,10 +283,10 @@ test('Merger loads continuity and simple-timeout as exceptions; trim is mandator
       assert.deepEqual(resources.skills, []);
       assert.deepEqual(
         resources.extensionFactories.map(factory => typeof factory === 'object' ? factory.name : ''),
-        [workspacePolicyName, simpleTimeoutName, 'pi-continuity'],
-        'Merger loads workspace policy, timeout and continuity, no MCP factory',
+        [workspacePolicyName, simpleTimeoutName],
+        'Merger loads workspace policy and timeout, no MCP factory',
       );
-      assert.ok(resources.extensions.includes(continuityPath), 'Merger loads continuity as an exception');
+      assert.ok(resources.extensions.includes(bundledContinuity), 'Merger loads continuity as an exception');
       assert.equal(resources.extensions.length, 2);
     }
     writeFileSync(join(f.global, 'settings.json'), '{}');
@@ -641,29 +641,28 @@ test('bundled continuity defaults on, supports persistent removal/restore and ob
     assert.equal(continuity.enabled, true);
     assert.equal((await extensionCatalog(f.own)).extensions.find(extension => extension.id === trimId)?.required, true);
     const planner = await executionResources([], f.own, 'planner');
-    assert.ok(planner.extensions.indexOf(continuityPath) < planner.extensions.indexOf(bundledGoalRail));
+    assert.ok(planner.extensions.indexOf(bundledContinuity) < planner.extensions.indexOf(bundledGoalRail));
     for (const role of ['direct', 'planner', 'node', 'merger']) {
       const resources = await executionResources([], f.own, role);
-      assert.equal(resources.extensions.filter(arg => arg === continuityPath).length, 1);
-      assert.ok(!resources.extensions.includes(bundledContinuity), 'do not also load the unadapted package');
-      assert.deepEqual(resources.filterExplicit([bundledContinuity, continuityPath]), []);
+      assert.equal(resources.extensions.filter(arg => arg === bundledContinuity).length, 1);
+      assert.deepEqual(resources.filterExplicit([bundledContinuity]), []);
       for (const flag of ['--no-extensions', '-ne']) {
-        assert.ok(!(await executionResources([flag], f.own, role)).extensions.includes(continuityPath));
+        assert.ok(!(await executionResources([flag], f.own, role)).extensions.includes(bundledContinuity));
       }
     }
     const removed = await setExtensionEnabled(f.own, continuityId, false);
     assert.equal(removed.extensions.find(extension => extension.id === continuityId)?.enabled, false);
     assert.equal(JSON.parse(readFileSync(join(f.own, 'extensions.json'), 'utf8')).overrides[continuityId], false);
-    assert.ok(!(await planner.refreshPaths()).extensions.includes(continuityPath));
+    assert.ok(!(await planner.refreshPaths()).extensions.includes(bundledContinuity));
     for (const role of ['direct', 'planner', 'node', 'merger']) {
       const resources = await executionResources([], f.own, role);
-      assert.ok(!resources.extensions.includes(continuityPath));
+      assert.ok(!resources.extensions.includes(bundledContinuity));
       assert.ok(resources.extensions.includes(bundledTrim), 'removal must not affect mandatory trim');
     }
     assert.equal((await extensionCatalog(f.own)).extensions.find(extension => extension.id === continuityId)?.enabled, false);
     await setExtensionEnabled(f.own, continuityId, true);
-    assert.ok((await planner.refreshPaths()).extensions.includes(continuityPath));
-    assert.equal((await executionResources([], f.own, 'node')).extensions.filter(arg => arg === continuityPath).length, 1);
+    assert.ok((await planner.refreshPaths()).extensions.includes(bundledContinuity));
+    assert.equal((await executionResources([], f.own, 'node')).extensions.filter(arg => arg === bundledContinuity).length, 1);
     assert.equal(readFileSync(join(f.global, 'settings.json'), 'utf8'), settings);
     assert.ok(existsSync(bundledContinuity), 'removal must not uninstall the bundled package');
   } finally { f.close(); }
@@ -1173,8 +1172,8 @@ test('MCP is available only to allowed roles and respects global/dedicated built
       assert.deepEqual(
         factories.map(factory => typeof factory === 'object' ? factory.name : ''),
         role === 'merger'
-          ? [workspacePolicyName, simpleTimeoutName, 'pi-continuity']
-          : [workspacePolicyName, webSearchExtension.name, 'codemode', 'mcp', simpleTimeoutName, 'pi-continuity'],
+          ? [workspacePolicyName, simpleTimeoutName]
+          : [workspacePolicyName, webSearchExtension.name, 'codemode', 'mcp', simpleTimeoutName],
       );
     }
     writeFileSync(join(f.global, 'settings.json'), '{}');
@@ -1666,7 +1665,7 @@ test('selection also works when dedicated and global Pi directories are identica
 
 for (const [name, id, bundled, toggles] of [
   ['pi-trim', trimId, bundledTrim, [true]],
-  ['pi-continuity', continuityId, continuityPath, [true, false, true]],
+  ['pi-continuity', continuityId, bundledContinuity, [true, false, true]],
   ['pi-goal-rail', goalRailId, bundledGoalRail, [true, false, true]],
   ['pi-simple-timeout', simpleTimeoutId, bundledSimpleTimeout, [true, false, true]],
   ['pi-better-web-search', webSearchId, bundledWebSearch, [true, false, true]],
@@ -3366,18 +3365,25 @@ export default function (pi) {
 }`);
     const probe = (await extensionCatalog(f.own)).extensions.find(extension => !extension.bundled)!;
     await setExtensionEnabled(f.own, probe.id, true);
-    for (const enabled of [true, false, true]) {
+    for (const [enabled, flags, polling] of [
+      [true, [], 'every 10 min for up to 1 d'],
+      [false, [], undefined],
+      [true, ['--continuity-usage-poll-hours=0'], 'off'],
+    ] as const) {
       await setExtensionEnabled(f.own, continuityId, enabled);
       await setExtensionEnabled(f.own, simpleTimeoutId, enabled);
       await setExtensionEnabled(f.own, webSearchId, enabled);
-      const output = execFileSync(process.execPath, [join(runtime, 'engine/entrypoint.mjs'), '--mode', 'rpc', '--no-session', '--no-context-files'], {
-        cwd: f.workspace, encoding: 'utf8', timeout: 20000, input: '{"id":"ready","type":"get_commands"}\n',
+      const input = '{"id":"ready","type":"get_commands"}\n' +
+        (enabled ? '{"id":"status","type":"prompt","message":"/pi-continuity status"}\n' : '');
+      const output = execFileSync(process.execPath, [join(runtime, 'engine/entrypoint.mjs'), '--mode', 'rpc', '--no-session', '--no-context-files', ...flags], {
+        cwd: f.workspace, encoding: 'utf8', timeout: 20000, input,
         env: { ...process.env, PI_CODING_AGENT_DIR: f.own, PI_N_GLOBAL_PI_AGENT_DIR: f.global,
           PI_N_MODE: 'node', PI_N_AGENT_KIND: 'node', PI_N_TEST_RESULT: result, PI_N_ISOLATED_PI_MODELS: '1', PI_OFFLINE: '1' },
       });
       assert.ok(output.includes('"success":true'), output);
       const state = JSON.parse(readFileSync(result, 'utf8'));
       assert.equal(state.commands.includes('pi-continuity'), enabled);
+      if (enabled) assert.ok(output.includes(`Fallback polling: ${polling}.`), output);
       const commands = JSON.parse(output.split('\n').find(line => line.includes('"id":"ready"'))!).data.commands;
       assert.equal(commands.some((command: any) => command.name === 'timeout'), enabled);
       assert.equal(commands.some((command: any) => command.name === 'bg'), enabled, 'Graph nodes register /bg with the Bash plugin');

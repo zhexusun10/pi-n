@@ -1,107 +1,209 @@
-# Piⁿ local API v1
+# Piⁿ local API
 
-**Decision:** freeze the meaning of v1. Every process accepts one reviewed
-contract, not a range of versions. An application release is not a wire
-revision. This decision applies to POST `/api/<command>`, including Planner
-and terminal streams and image reads. It does not assign a common lifetime to
-SQLite, Pi sessions, workspace evidence, Tauri IPC, Planner RPC, ACP or A2A.
+**API v1 is evolving.** Each build accepts one contract for
+`POST /api/<command>`, including streams and image reads. It can change
+within the same `apiMajor`. This contract does not govern stored data,
+Pi session formats, Tauri IPC, Planner RPC, ACP or A2A.
 
 ## Binding
 
-| Identity | Purpose | Lifetime |
-| --- | --- | --- |
-| `apiMajor` | Wire semantics: addressing, admission, replies, replay and failure | Change for an incompatible semantic change |
-| `contractId` | SHA-256 of the declared wire descriptor | Changes when the descriptor changes, even within a major |
-| `applicationVersion` | Package and desktop installation pairing | Product releases |
-| `X-Pi-N-Instance` | Owner of a live HTTP receipt registry | A backend epoch, independent of the port |
-| `X-Pi-N-Request-Id` | Correlate one HTTP attempt | One request; never a business receipt |
+Send [`BROWSER_API_MEDIA_TYPE`](../../src/services/apiContract.generated.ts)
+as `Content-Type` on every POST:
+`application/vnd.pi-n.v1.<contractId>+json`. A mismatch returns HTTP 415
+before receipt lookup, without `X-Pi-N-Instance`. Report the mismatch;
+do not retry or adopt a different digest automatically.
 
-The reviewed [lock](../../api-contract.lock) contains exactly one media type:
-`application/vnd.pi-n.v1.<contractId>+json`. Use the generated constant, not
-a string assembled from the product version. A client must not automatically
-adopt a different server's digest. The desktop shell supplies its own release
-and binding to its child; the backend checks them **before** selecting a data
-directory or recovering workers. Startup also checks the executable's own
-descriptor against the embedded lock. A stale browser POST receives 415
-without an instance advertisement or receipt lookup. Stop; do not resend.
+`contractId` is the SHA-256 of the [wire descriptor](../../backend/src/server/protocol.rs):
+the command manifest, wire types, Run phases, limits and
+[transcript format](execution.md). The hash excludes `applicationVersion`.
+It neither authenticates callers nor detects undeclared behavior changes.
+Before selecting a data directory, the backend checks its
+[embedded lock](../../api-contract.lock) and, on desktop, the shell's
+application version and media type.
 
-The descriptor in [protocol.rs](../../backend/src/server/protocol.rs) includes
-the operation inventory, top-level field kinds and presence, control forms,
-error policies, Rust wire declarations, Run phases and request limits.
-It excludes application version, Git revision, rustdoc and machine paths.
-The digest is neither authentication nor proof of behavior. It cannot infer
-semantic changes inside a handler or a client-owned nested payload. Such
-changes require explicit review and a conformance test. Keep Host/Origin
-checks, owner checks and domain validation independent of this binding.
+In browser development only, `npm run dev` configures Vite to rewrite Piⁿ
+POST media types to the value reported by its backend at launch. It does
+not convert payloads or retry requests. Restart dev after Rust changes.
 
 ## Admission
 
-1. Inspect `pi-n --api-inventory` offline. Use rows with `callable: true`.
-   An unnamed policy for a command with sub-operations is not an operation.
-   The request body is one JSON object. Keys must be unique at every depth.
-   Omit an absent field; explicit null is allowed only where declared.
-2. Use the exact media type on **every** POST. The envelope can select
-   `detail: "metadata"` and boolean `compact`. Named operations use a literal
-   string `operation`; the empty registry key means **omit** that property.
-   A wrong field, wrong primitive type, unsafe cursor or contradictory control
-   address is an invalid request, not permission to widen the target.
-3. Resolve the command and validate its top-level input before receipt
-   admission, cold reads, Run lookup or stream startup. Then validate nested
-   DTOs and operation-specific evidence. Shape alone cannot authorize a write.
-   In particular, check the owner and the version under the Run lock.
-4. Selection is not identity. Unscoped snapshot/poll reads intentionally
-   observe the current selection. A file change or diff read names its Run.
-   Creation, global settings and whole-queue actions use explicit documented
-   omissions. A draft needs both Run and proposal sequence. Approval binds
-   the draft; recovery binds the event cursor; edits bind the branch. A live
-   queue names either a Planner attempt or a node execution, never both.
-5. `control` is a tagged union. See the inventory's `controls` for the exact
-   required and optional fields per action, in addition to `action` and
-   `runId`. Stop on a Run, a live execution and a Direct startup slot have
-   different addresses. Do not translate missing evidence into a Run-wide Stop.
+Run `pi-n --api-inventory` offline. Select a `commands` row with
+`callable: true`, look up its `input` in `inputs` and follow its
+`policy.identity` and `retry` rules. For example, `composer_command.poll`
+means POST to `/api/composer_command` with `"operation": "poll"` in the
+body. An empty operation name means omit the field.
+
+Send one JSON object with unique keys at every depth. Use only declared
+fields and send `null` only where allowed. Projection options are
+`detail: "metadata"` and boolean `compact`. The backend checks Host/Origin,
+request identity and top-level fields before reserving a receipt, looking
+up a Run or starting a stream. Handlers validate nested data and, for Run
+mutations, check the target and relevant versions under the Run lock.
+
+- Without `runId`, `snapshot` and `snapshot_if_changed` follow the current
+  selection. `get_file_changes` and `get_file_diff` require `runId`.
+- For `save_graph`, send `runId` and `draftSequence` together to update a
+  draft; omit both to create a Run. For draft saves, approval and rejection,
+  use `approvalSequence` as `draftSequence`. Recovery uses the event cursor
+  as `recoverySequence`; conversation edits use `branchSequence`.
+- For `control`, send `runId`, `action` and one matching form from `controls`.
+  With `action: "stop"`, send `executionId` for Direct, add `node` for a
+  graph node, or use `directStartIndex` and `directStartSequence` for Direct
+  startup. No extra fields means a graph-wide stop, not a Direct stop.
 
 ## Delivery and recovery
 
-| Policy identity | Caller obligation |
+Both write policies require `X-Pi-N-Request-Id`, a canonical UUID for one
+HTTP attempt. It is not a receipt. Choose the policy from the inventory,
+not from the presence of `requestId` in the body.
+
+| `policy.identity` | What to send |
 | --- | --- |
-| `read` | No operation token. Only retry as declared. A terminal stream resumes from consumed cursors. |
-| `connectionToken` | Send a canonical UUID correlation ID and `X-Pi-N-Operation: <epoch>:<timestampMs>:<uuid>`. If necessary, obtain the epoch using the read-only `operation_epoch` request. Bind once at dispatch. |
-| `businessRequestId` | Send the correlation ID and a canonical body `requestId`, not a transport token. A pending withdrawal is not a final receipt. |
+| `read` | No operation token. |
+| `connectionToken` | `X-Pi-N-Operation: <epoch>:<timestampMs>:<uuid>`. Use Unix milliseconds and a fresh canonical UUID. |
+| `businessRequestId` | A canonical UUID in the body's `requestId`; no operation token. |
 
-A JSON success is HTTP 200 with exactly `{"result": ...}`, including a real
-null when declared. Failures carry `error` and `errorInfo`; diagnostics never
-select an error code. For Planner SSE, `run_started` is admission, not
-completion. `complete` carries exactly `{"snapshot": ...}`. A JSON replay
-wraps that same object in `result`. A stream error is terminal even though
-the HTTP headers have already been sent. GET `/api/events` is a wake-up hint,
-not evidence of completion or permission to act.
+At dispatch, use the receipt registry's epoch from `X-Pi-N-Instance`. If
+needed, POST `{}` to `/api/operation_epoch` for this header (`result: null`).
+If the epoch changes at the same URL, the workbench retires old reads
+and caches but keeps issued tokens bound to their original requests.
 
-After a lost reply, use `operation_status` with the **original** token. Never
-mint a new token for a possibly dispatched write. Only an unexpired, identical
-request explicitly fenced as `not_dispatched` can reclaim a reservation in the
-same epoch. A missing, expired or interrupted receipt does not prove failure.
-A full reply and a compact outcome are mutually exclusive. The registered
-projection constrains recovery; snapshot-like data cannot grant it. Refresh
-only the bound Run (the child for a fork), never the latest selection. Queue
-messages cannot be reconstructed from a snapshot. A committed decision does
-not prove a process exited, a queue drained or files were installed.
+JSON success is HTTP 200 with exactly `{"result": ...}`. JSON errors include
+`error` and `errorInfo`; use `errorInfo.code`, not message text. Image reads
+return bytes. Resume `terminal_stream` from each session's consumed cursor.
 
-The [Transcript Format](execution.md) descriptor participates in the API fingerprint, including the vocabulary inside JSONL log pages and the Planner stream. The private host and session declarations have a separate review lock.
+For `plan_goal_stream`, the SSE event `run_started` identifies the admitted
+`runId` and `planningId`, not completion. `complete` carries
+`{"snapshot": ...}`; JSON replay wraps that object in `result`. An `error`
+event ends the stream. `GET /api/events` signals when to recheck state,
+not whether a write succeeded.
+
+### Lost replies
+
+For `connectionToken`, call `operation_status` with the original token as
+`operationId`. Never issue a new token to retry an uncertain write.
+Tokens from earlier epochs are for lookup only.
+
+| State | Action |
+| --- | --- |
+| `pending` | Do not resend. For Planner streams, keep checking the same receipt. |
+| `completed` | Check the status in the full `response` or compact `outcome`. They are mutually exclusive. |
+| `not_dispatched` | Only this state permits redispatch. Reuse the unexpired token with the same epoch, port, command and body. |
+| `interrupted`, `unknown` or missing receipt | Stop. None of these proves the write failed. |
+
+A compact success allows reconstruction only when `outcome.projection`
+is present and matches the operation's `compactProjection`. Refresh the
+receipt's Run (the child for a fork), not the current selection. For Planner,
+also match the attempt. For settings, reload preferences and the original
+Run, if any. A snapshot cannot recover queue messages. A commit alone does
+not prove that a process exited, a queue drained or files were installed.
+
+For `composer_command.withdraw`, omitting `queuedMessageId` selects the
+whole queue. Recover a lost reply with `recover_withdrawal`. For a stopped
+execution, poll `recover_stopped` while pending. Keep the original
+`requestId` and scope in either case. Only the final result is a receipt.
+
+## Settings
+
+`save_config` replaces global preferences. Supply all `settingsRequired`
+fields in `config`, including boolean `autoApprove`. Omit `runId` for Home.
+Stored preferences use current defaults for incompatible fields.
+
+One SQLite transaction covers preferences, any model change event for the
+named Run and the compact receipt (see `settingsCommit`). Preferences alone
+do not advance the Run cursor. The receipt does not cover later automatic
+approval or prewarming. To change only a conversation or node model, use
+`composer_models`; the change and its receipt also commit together.
+
+## Pi commands
+
+Use the invocation name from `catalog` exactly, including any suffix.
+An optional `action` identifies a bundled workbench action. Send `execute`
+with the returned `instance`, a fresh `commandId` and `text`. Reuse the
+owner, instance and command ID for `poll` and `respond`. Answer command
+dialogs with `respond` and a `response` object.
+
+### Live turn: `composer_command`
+
+Send `runId` plus either `planningId` or both `node` and `executionId`.
+Use a canonical UUID for `commandId`. Start `poll` at `cursor: 0` per
+invocation. Advance by the number of events delivered. Repeating a cursor
+can return the same events plus newer ones. The active invocation rejects
+cursors below the acknowledged count or beyond the last batch offered.
+
+### Home and idle conversations: `extension_command`
+
+Choose by [session](extension-commands.md), not Run activity: a Planner can
+be idle while nodes run. Saved conversations use their own Pi session.
+Here, `poll` consumes events and requires a write token, not a cursor.
+`cancel` uses the same address as `poll`.
+
+| Owner | Fields on every call | Additional fields for `catalog` and `execute` |
+| --- | --- | --- |
+| Home | `repository` if selected | `home: true`, `mode` (`serial` or `graph`) |
+| Direct | `repository`, `sessionRunId`, `sessionId` | `mode: "serial"` |
+| Planner | `repository`, `sessionRunId` | `mode: "graph"` |
+| Graph node | `repository`, `sessionRunId`, `sessionId` | `mode: "graph"`, `nodeScope: true`; add `sessionNode` to `catalog` only |
+
+For Home, an optional fresh UUID `openingId` on the first catalog request
+lets you read `session_ui.home` at `home:<openingId>` during startup.
+To switch modes, use the returned `draftId` instead of a new `openingId`.
+Starting a Run requires a project. For an ordinary first message, pass
+`draftId` as `extensionDraftId` to `plan_goal_stream` in that project and mode.
+
+### Plugin-initiated turns
+
+A plugin can request a turn in `poll` (`opening`) or outside a command.
+Check `extension_command.pending_opening` on entry, reconnect and
+`command_opening` events. Send the table's “Fields on every call” plus
+`mode`, adding `instance` only for Home. This read returns a
+`CommandOpening` or `null` without consuming the input. A Home being
+admitted or showing a different role returns `null`. A missing Home
+returns `NOT_FOUND`: discard the stale listener, not the user's draft.
+Only an unused Home can be replaced silently. Never replay a plugin command.
+
+Submit the opening's exact goal and images with `literalSlash: true`.
+For saved conversations, also send its `instance` as `commandInstance`
+and `ticket` as `requestId`. Do not rerun the command or submit an opening
+to a replacement host.
+
+| Owner | Submission |
+| --- | --- |
+| Home | `plan_goal_stream` in the same project and mode, using `ticket` as `extensionDraftId` instead of `draftId`. |
+| Planner | `plan_goal_stream` with `mode: "graph"` and the Run ID as `revisionRunId`. |
+| Direct or graph node | `control` with `action: "intervene"`, `runId`, `node` and the goal as `instruction`. |
+
+## Session UI
+
+`session_ui` reads return full snapshots of widgets, statuses, interactions
+and editors. Replace the display on success; an empty array clears it.
+Recheck on `session_ui_changed`. There is no event cursor.
+
+- `home`: send `instance` and the catalog's repository, if any. The result
+  has separate `serial` and `graph` arrays.
+- `run`: send `runId` and, for Direct or a graph node, the Pi `sessionId`.
+  Omit `sessionId` for Planner. The result is one array.
+- `respond`: send the interaction's single-use `key` and a `response` object.
+  Use `{}` for notifications and editor text updates, boolean `confirmed`
+  for confirmations, string `value` for other answers or `{"cancelled":true}`
+  to cancel.
+- `editor`: send the editor component's `key` and an
+  [editor request](../../engine/contracts/editor.ts) in `request`.
+  `sync` returns `null`.
+
+Receipts for `respond` and `editor` are memory-only.
 
 ## Changing the contract
 
-- No wire change: keep the major and lock. A product-only release does not
-  require regenerating the API.
-- An additive change that preserves existing meanings may keep the major.
-  Exact bindings still move together. A changed meaning, target, retry rule
-  or interpretation of existing data requires a new major and a coordinated
-  replacement. There is no dual dispatch, fallback parser or version archive.
-- Edit the [registry](../../backend/src/server/commands.rs), [input grammar](../../backend/src/server/commands/input.rs)
-  or owning DTO. Run `npm run api:generate`; it writes candidates, **not**
-  the lock. Review the generated diff, inventory and negative cases, including
-  wrong-owner and lost-reply behavior. Only after review, replace the one
-  line of `api-contract.lock` with the reviewed media type.
-- Run `npm run api:check`, `npm run check`, `npm run check:tests` and focused
-  protocol tests. Check the actual production binary with
-  `node scripts/check-project-binding.mjs`. A passing source check is not a
-  substitute for exercising a packaged WebView and its own sidecar.
+1. Update the [registry](../../backend/src/server/commands.rs),
+   [input grammar](../../backend/src/server/commands/input.rs) or owning
+   type and its callers together. Product-only releases need no API change.
+2. Run `npm run api:generate`. It writes candidates, not locks. Review the
+   diff and inventory. Test behavior, including wrong targets and lost
+   replies, even when the digest is unchanged. If the binding changed,
+   replace the single line in `api-contract.lock` after review. Assess
+   persisted formats separately and preserve unsupported data.
+3. Run `npm run api:check`, `npm run check`, `npm run check:tests` and
+   focused protocol tests. To check a specific non-fixture binary, set
+   `PI_N_ENV_TEST_BACKEND_BIN` for `node scripts/check-project-binding.mjs`.
+   Verify the packaged WebView with its own sidecar.

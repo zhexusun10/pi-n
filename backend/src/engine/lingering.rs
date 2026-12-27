@@ -11,7 +11,7 @@
 //! entire process tree.
 
 use super::prewarm::Worker;
-use std::{collections::BTreeMap, path::PathBuf, sync::Mutex, time::Instant};
+use std::{collections::BTreeMap, path::PathBuf, sync::{Arc, Mutex}, time::Instant};
 
 /// A parked worker that can distinguish full termination (`retire`) from
 /// agent-only reclamation (`evict_preserving_services`).
@@ -40,8 +40,20 @@ pub(crate) struct ParkedEntrySnapshot {
 struct Entry<W> {
     key: SessionKey,
     run_id: String,
-    worker: W,
+    worker: Arc<Mutex<Option<W>>>,
     last_used: Instant,
+}
+
+impl<W: LingeringWorker> Entry<W> {
+    // Once removed from the pool, a claim or an explicit release takes the
+    // only worker. A command which lost the race cannot address a new one.
+    fn take(&self) -> W {
+        self.worker.lock().unwrap_or_else(|e| e.into_inner()).take().expect("owned resident")
+    }
+
+    fn alive(&self) -> bool {
+        self.worker.try_lock().map_or(true, |mut slot| slot.as_mut().is_some_and(Worker::alive))
+    }
 }
 
 /// Oldest first. A claimed session returns at the back after its next turn.
@@ -72,13 +84,13 @@ impl<W: LingeringWorker> Lingering<W> {
             entries.push(Entry {
                 key,
                 run_id,
-                worker,
+                worker: Arc::new(Mutex::new(Some(worker))),
                 last_used: Instant::now(),
             });
             (previous, entries.len() > super::resident::DEFAULT_MAX_PARKED_AGENTS)
         };
         if let Some(previous) = previous {
-            previous.worker.evict_preserving_services(&previous.run_id);
+            previous.take().evict_preserving_services(&previous.run_id);
         }
         if over_budget {
             // Remove exited hosts before considering a live LRU candidate.
@@ -119,12 +131,12 @@ impl<W: LingeringWorker> Lingering<W> {
                 else {
                     continue;
                 };
-                if !entries[index].worker.can_evict() {
+                if !entries[index].worker.try_lock().is_ok_and(|slot| slot.as_ref().is_some_and(LingeringWorker::can_evict)) {
                     continue;
                 }
                 entries.remove(index)
             };
-            victim.worker.evict_preserving_services(&victim.run_id);
+            victim.take().evict_preserving_services(&victim.run_id);
             released += 1;
         }
         released
@@ -133,19 +145,29 @@ impl<W: LingeringWorker> Lingering<W> {
     pub(crate) fn has_live(&self, key: &SessionKey) -> bool {
         self.lock()
             .iter_mut()
-            .any(|entry| &entry.key == key && entry.worker.alive())
+            .any(|entry| &entry.key == key && entry.alive())
+    }
+
+    /// Borrow only the exact parked owner. Do not hold the pool mutex across
+    /// Pi RPC, and never remove the session from explicit cleanup's scope.
+    pub(crate) fn with_parked<T>(&self, run: &str, key: &SessionKey, work: impl FnOnce(&mut W) -> T) -> Option<T> {
+        let worker = self.lock().iter()
+            .find(|entry| entry.run_id == run && &entry.key == key)?.worker.clone();
+        let mut slot = worker.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_mut().map(work)
     }
 
     pub(crate) fn claim(&self, key: &SessionKey) -> Option<W> {
-        let mut entry = {
+        let entry = {
             let mut entries = self.lock();
             let index = entries.iter().position(|entry| &entry.key == key)?;
             entries.remove(index)
         };
-        if entry.worker.alive() {
-            Some(entry.worker)
+        let mut worker = entry.take();
+        if worker.alive() {
+            Some(worker)
         } else {
-            entry.worker.evict_preserving_services(&entry.run_id);
+            worker.evict_preserving_services(&entry.run_id);
             None
         }
     }
@@ -156,7 +178,7 @@ impl<W: LingeringWorker> Lingering<W> {
     }
 
     pub(crate) fn reap_idle(&self) -> usize {
-        let dead = self.release_agents(|entry| !entry.worker.alive());
+        let dead = self.release_agents(|entry| !entry.alive());
         // A previously protected server may have stopped since the last pass.
         dead + self.trim()
     }
@@ -171,7 +193,7 @@ impl<W: LingeringWorker> Lingering<W> {
         let removed = self.take_where(predicate);
         let count = removed.len();
         for entry in removed {
-            entry.worker.evict_preserving_services(&entry.run_id);
+            entry.take().evict_preserving_services(&entry.run_id);
         }
         count
     }
@@ -181,7 +203,7 @@ impl<W: LingeringWorker> Lingering<W> {
         let removed = self.take_where(|entry| predicate(&entry.run_id));
         let count = removed.len();
         for entry in removed {
-            entry.worker.retire();
+            entry.take().retire();
         }
         count
     }
@@ -195,7 +217,7 @@ impl<W: LingeringWorker> Lingering<W> {
         self.lock()
             .iter_mut()
             .filter_map(|entry| {
-                entry.worker.alive().then(|| ParkedEntrySnapshot {
+                entry.alive().then(|| ParkedEntrySnapshot {
                     run_id: entry.run_id.clone(),
                     session_id: entry.key.session_id.clone(),
                     repository: entry.key.repository.to_string_lossy().into_owned(),
@@ -460,7 +482,7 @@ mod tests {
         }
         assert_eq!(pool.reap_idle(), 0);
         assert_eq!(pool.snapshot_entries().len(), 9);
-        pool.lock()[4].worker.protected = false;
+        pool.lock()[4].worker.lock().unwrap().as_mut().unwrap().protected = false;
         assert_eq!(pool.reap_idle(), 1);
         assert_eq!(pool.len(), 8);
         assert!(!pool.has_live(&key("protected-4")));

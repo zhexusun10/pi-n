@@ -50,9 +50,9 @@ enum Seen {
     Deleted,
     Paused,
     Finished,
-    // The previous sidecar left work for this registration. A missing file on
-    // the very first scan must cancel it even if connection.json is also gone.
-    Pending,
+    // Reconcile persisted activity or a pending turn on the first scan,
+    // even if both hook.json and connection.json disappeared while offline.
+    Restored,
     Active(Version),
     Failed(Option<Version>, Problem, Instant),
 }
@@ -281,6 +281,9 @@ fn record_status(
         params![id, name, status, error],
     ).map_err(|e| e.to_string())?;
     sse::notify_hook_activity(id);
+    // The sidebar also owns the manager entry when no writer survives.
+    // Invalid and removed manifests change its availability just like activation.
+    sse::notify_hook_runs_changed();
     Ok(())
 }
 
@@ -371,8 +374,6 @@ fn activate(
     {
         definition.record_target(db, &active.repository, target)?;
     }
-    // Script-only Hooks also have a writer, even when no Run will ever wake.
-    sse::notify_hook_runs_changed();
     Ok(true)
 }
 
@@ -617,7 +618,9 @@ impl Registry {
         let mut query = db
             .prepare_cached(
                 "SELECT f.rowid,h.id,h.project,h.repository,h.token,
-                        EXISTS(SELECT 1 FROM internal_pending p WHERE p.hook=f.id), h.current_run_id
+                        EXISTS(SELECT 1 FROM internal_pending p WHERE p.hook=f.id)
+                        OR EXISTS(SELECT 1 FROM hook_state s WHERE s.id=f.id AND s.status IS NOT 'inactive'),
+                        h.current_run_id
                  FROM file_hooks f JOIN hooks h ON h.id=f.id WHERE f.rowid>?1 ORDER BY f.rowid",
             )
             .map_err(|e| e.to_string())?;
@@ -633,7 +636,7 @@ impl Registry {
                 seen: row
                     .get::<_, bool>(5)
                     .map_err(|e| e.to_string())?
-                    .then_some(Seen::Pending),
+                    .then_some(Seen::Restored),
                 manifest: None,
             });
             self.last_row = row.get(0).map_err(|e| e.to_string())?;
@@ -1098,6 +1101,39 @@ mod tests {
             classify(json!({"on":"x", "target":{"mode":"compile"}, "prompt":"go"})),
             Some("new-compile")
         );
+    }
+
+    #[test]
+    fn ambient_reconcile_missing_manifest_clears_sidebar_after_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let request = json!({"repository":project.path()});
+        let service = crate::server::service_responsiveness_tests::primary(&root);
+        let draft = draft(&request, &service).unwrap();
+        let file = PathBuf::from(draft["definitionPath"].as_str().unwrap());
+        let id = file.parent().unwrap().file_name().unwrap().to_str().unwrap();
+        let db = database(&root).unwrap();
+        let scan = || {
+            let inbox = changes::Inbox::register(&root);
+            let mut watches = changes::Watches::new(&root, inbox);
+            let mut registry = Registry::default();
+            registry.refresh(&db).unwrap();
+            let hook = registry.hooks.get_mut(id).unwrap();
+            sync_one(&db, &service, &root, 1234, hook, &mut watches, &changes::Batch::default()).unwrap();
+        };
+        fs::write(&file, r#"{"on":"build","prompt":"inspect"}"#).unwrap();
+        scan();
+        assert_eq!(runs(&request, &service).unwrap()["hasHooks"], true);
+
+        // Both files were removed while the receiver was offline. Startup
+        // clears the published snapshot before the first registration scan.
+        fs::remove_file(&file).unwrap();
+        fs::remove_file(file.with_file_name("connection.json")).unwrap();
+        db.execute("UPDATE file_hooks SET active_definition=NULL", []).unwrap();
+        scan();
+        assert_eq!(artifacts::project_list(&request, &service).unwrap(), json!([]));
+        assert_eq!(runs(&request, &service).unwrap()["hasHooks"], false);
     }
 
     #[test]

@@ -136,6 +136,19 @@ fn spawn(command: &mut Command) -> Result<(Child, ProcessTree), String> {
     process_control::spawn_tracked(command, None)
 }
 
+// The stdout reader can outlive its bounded join below. A producer exiting
+// after a final event does not authorize another launch while the handoff
+// is pending. A failed handoff releases the permit; Stop interrupts the wait.
+fn wait_to_restart(stop: &mpsc::Receiver<()>, id: &str, mut delay: Duration) -> bool {
+    while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(delay) {
+        if !completion::pending(id) {
+            return true;
+        }
+        delay = Duration::from_millis(50);
+    }
+    false
+}
+
 fn supervise(
     mut child: Child,
     mut tree: ProcessTree,
@@ -193,10 +206,7 @@ fn supervise(
         // Stop, pause or replacement must interrupt even a long configured wait.
         let mut delay = restart_delay;
         loop {
-            if !matches!(
-                stop.recv_timeout(delay),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ) {
+            if !wait_to_restart(&stop, id, delay) {
                 return;
             }
             match spawn(&mut command) {

@@ -331,6 +331,18 @@ pub(super) fn drain(
                     reject_pending(db, &id, row, event.as_deref(), &reason)?;
                     continue;
                 }
+                Err((409, _)) => {
+                    // Pause can revoke the snapshot after the batch SELECT. Only
+                    // a conflicting receipt actually consumed this event. Leave
+                    // unclaimed turns parked until resume revalidates the Hook.
+                    let claimed = db
+                        .prepare_cached("SELECT 1 FROM deliveries WHERE hook=?1 AND event=?2")
+                        .and_then(|mut q| q.exists(params![id, event]))
+                        .map_err(|e| e.to_string())?;
+                    if !claimed {
+                        continue;
+                    }
+                }
                 Err((_, e)) => eprintln!("Invalid internal Hook delivery: {e}"),
                 Ok(_) => {}
             }

@@ -119,7 +119,8 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
     }
     if (kind === "revision") {
       // A stale revision is never an opening.
-      return startPlanGoal({ goal: text, options, source: cursor.source, target: { kind: "revision", runId } }).accepted;
+      const submission = startPlanGoal({ goal: text, options, source: cursor.source, target: { kind: "revision", runId } });
+      return options.commandInstance ? submission.completion : submission.accepted;
     }
     const generation = foregroundGeneration.current;
     const isCurrent = () => generation === foregroundGeneration.current;

@@ -1248,24 +1248,27 @@ for (const reducedMotion of ["no-preference", "reduce"]) test(`toggling File cha
   } finally { await context.close(); }
 });
 
-test("standalone File changes pane defaults to its minimum width, resizes independently, and resets to minimum on double-click", { timeout: 30_000 }, async () => {
+test("standalone File changes pane defaults to the sidebar width, resizes independently, and resets on double-click", { timeout: 30_000 }, async () => {
   const { page, context, errors } = await fixture("serial", { width: 1280, height: 850 });
   try {
     await page.getByTestId("workspace-changes-trigger").click();
     await expect(page.getByTestId("workspace-changes-pane")).toBeVisible();
 
     const paneWidth = () => page.locator(".graph-pane").evaluate(el => Math.round(el.getBoundingClientRect().width));
-    assert.equal(await paneWidth(), 320, "standalone File changes opens at its 320px minimum width by default");
+    const sidebarWidth = () => page.evaluate(() => Math.round(parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--sidebar-default-width"))));
+    assert.equal(await paneWidth(), await sidebarWidth());
 
     const splitter = page.getByRole("separator", { name: "Resize file changes panel", exact: true });
     await splitter.focus();
     await splitter.press("ArrowLeft");
-    assert.ok((await paneWidth()) > 320, "first ArrowLeft from minimum width immediately widens the changes pane");
+    assert.equal(await paneWidth(), await sidebarWidth() + 24);
     assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_workbench_split_ratio")), null, "resizing File changes does not overwrite the graph split ratio");
     assert.ok(await page.evaluate(() => localStorage.getItem("pi_n_changes_split_ratio")) !== null, "resizing File changes persists its own split ratio");
 
     await splitter.dblclick();
-    assert.equal(await paneWidth(), 320, "double-clicking the resizer restores the minimum width");
+    assert.equal(await paneWidth(), await sidebarWidth());
+    await page.setViewportSize({ width: 1920, height: 850 });
+    await expect.poll(paneWidth).toBe(await sidebarWidth());
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

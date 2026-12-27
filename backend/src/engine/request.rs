@@ -1,6 +1,6 @@
 //! Role policy, model selection and borrowed turn input. A request holds no worker or lease.
 use crate::model::Config;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Runtime agent identity, separate from Pi's model/settings role.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -129,6 +129,49 @@ impl PiModelConfig {
 
 use crate::execution_contract::ExecutionInput;
 
+/// The host owns these identities even when a process is resumed in place.
+/// Only the process adapter translates them into worker environment keys.
+#[derive(Clone, Default)]
+pub struct ExecutionBinding {
+    pub run_id: Option<String>,
+    pub execution_id: Option<String>,
+    pub agent_kind: Option<AgentKind>,
+    pub feedback_source: bool,
+    pub data_root: Option<PathBuf>,
+    pub git_dir: Option<PathBuf>,
+    pub planner: Option<PlannerBinding>,
+    #[cfg(any(test, feature = "fixture"))]
+    pub test_environment: Vec<(&'static str, String)>,
+}
+
+#[derive(Clone, Default)]
+pub struct PlannerBinding {
+    pub revision_run_id: Option<String>,
+    pub graph_path: PathBuf,
+    pub unremovable_nodes: Vec<String>,
+    pub rpc: Option<(String, String)>,
+}
+
+impl ExecutionBinding {
+    pub(super) fn validate(&self, role: PiRole) -> Result<(), &'static str> {
+        let revision = self.planner.as_ref().and_then(|planner| planner.revision_run_id.as_deref());
+        if [self.run_id.as_deref(), self.execution_id.as_deref(), revision]
+            .into_iter().flatten().any(|id| id.trim().is_empty())
+        {
+            return Err("Empty execution binding identity");
+        }
+        if (role != PiRole::Planner && self.planner.is_some())
+            || (role == PiRole::Planner && self.execution_id.is_some())
+            || (role != PiRole::NodeAgent && (self.agent_kind.is_some() || self.feedback_source))
+            || (role != PiRole::Merger && self.git_dir.is_some())
+        {
+            return Err("Execution binding does not match its role");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
 pub struct PiRequest<'request> {
     pub role: PiRole,
     pub config: &'request Config,
@@ -139,19 +182,9 @@ pub struct PiRequest<'request> {
     /// Optional Node tool selection. An empty list disables tools for any role.
     pub tools: Option<&'request str>,
     pub session_id: Option<&'request str>,
-    pub extra_args: Vec<&'request str>,
-    pub environment: Vec<(&'request str, String)>,
+    pub thinking: Option<&'request str>,
+    pub binding: ExecutionBinding,
     /// Appended to Pi's default prompt for Merger; replaces it for other roles.
     pub system_prompt: Option<&'request str>,
     pub images: Option<&'request [crate::model::ImageAttachment]>,
-}
-
-impl PiRequest<'_> {
-    pub(super) fn binding(&self, name: &str) -> Option<&str> {
-        self.environment
-            .iter()
-            .find(|(key, _)| *key == name)
-            .map(|(_, value)| value.as_str())
-            .filter(|value| !value.is_empty())
-    }
 }

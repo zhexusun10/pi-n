@@ -365,7 +365,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
       <PlannerEditRestriction.Provider value={!nodeView && routeType === "graph" ? capabilityReason(runPermissions(sourceState).editPlanner) : undefined}>
       <TranscriptEditLocked.Provider value={locked && (nodeView || routeType === "serial")}>
       <section key={currentRunKey}
-        className={`workbench ${isResizing ? "resizing" : ""} ${showRightPane ? "graph-mode" : "dialogue-only-mode"} ${hasGraphPane && graphPaneCollapsed ? "graph-collapsed" : ""} ${rightPaneClosing ? "right-pane-closing" : ""} ${narrowGraphVisible && showRightPane ? "narrow-graph-visible" : ""} ${isPlanning ? "planning-active" : "historical-settled"} ${viewport.wasLivePlanning ? "was-live-planning" : ""}`}
+        className={`workbench ${hasGraphPane ? "" : "standalone-changes"} ${isResizing ? "resizing" : ""} ${showRightPane ? "graph-mode" : "dialogue-only-mode"} ${hasGraphPane && graphPaneCollapsed ? "graph-collapsed" : ""} ${rightPaneClosing ? "right-pane-closing" : ""} ${narrowGraphVisible && showRightPane ? "narrow-graph-visible" : ""} ${isPlanning ? "planning-active" : "historical-settled"} ${viewport.wasLivePlanning ? "was-live-planning" : ""}`}
         ref={workbenchRef} style={{ "--workbench-split-ratio": splitRatio, "--workbench-left-width": `${splitRatio * 100}%` } as React.CSSProperties}>
         {hasRightPane && (
           <div className="workbench-view-switcher" role="group" aria-label={t("工作台视图")}>

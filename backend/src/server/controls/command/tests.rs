@@ -54,10 +54,11 @@ fn event_and_receipt_survive_loss_before_http_finish_and_reopen() {
     let (root, service, run) = draft();
     let owner = receipt_owner(&service).unwrap();
     let mut tokens = Vec::new();
-    for name in ["composer_rename", "update_unstarted_node_task", "control"] {
+    for name in ["composer_rename", "composer_models", "update_unstarted_node_task", "control"] {
         let cursor = service.runtime.lock().unwrap().state.event_cursor();
         let body = match name {
             "composer_rename" => json!({"runId":run,"title":"private title"}),
+            "composer_models" => json!({"runId":run,"role":"nodeAgent","settings":{"model":"private/model"}}),
             "update_unstarted_node_task" => json!({
                 "runId":run,"node":"task","branchSequence":cursor,"oldTask":"work","task":"private task"
             }),
@@ -105,7 +106,125 @@ fn event_and_receipt_survive_loss_before_http_finish_and_reopen() {
     let stored = reopened.runtime.lock().unwrap().store.load(&run).unwrap();
     assert_eq!(stored.phase, "rejected");
     assert_eq!(stored.title.as_deref(), Some("private title"));
+    assert_eq!(stored.effective_config().unwrap().node_agent_settings().model, "private/model");
     assert_eq!(stored.graph.nodes[0].task, "private task");
+}
+
+#[test]
+fn settings_commit_is_atomic_for_home_run_and_preference_only_writes() {
+    for (fault, failure, expected) in [
+        ("settings", "RAISE(ABORT, 'rejected settings transaction')", "rejected settings transaction"),
+        ("operation_receipts", "RAISE(ABORT, 'rejected settings transaction')", "rejected settings transaction"),
+        ("settings", "RAISE(IGNORE)", "Settings write did not replace"),
+        ("events", "RAISE(IGNORE)", "Run event was not inserted"),
+    ] {
+        for scope in ["home", "run", "preferences"] {
+            if fault == "events" && scope != "run" { continue; }
+            let (root, service, run) = draft();
+            let (mut config, cursor, before) = {
+                let rt = service.runtime.lock().unwrap();
+                let mut config = rt.state.config.clone().unwrap();
+                config.auto_approve = false;
+                rt.save_default_config(&config).unwrap();
+                (config, rt.state.event_cursor(), rt.store.settings_payload().unwrap())
+            };
+            config.max_parallel = 7;
+            if scope != "preferences" { config.model = "test/changed".into(); }
+            let mut body = json!({"config":config, "hideCompileMode":true, "detail":"metadata"});
+            if scope != "home" { body["runId"] = json!(run); }
+            let db = rusqlite::Connection::open(root.path().join("events.sqlite")).unwrap();
+            db.execute_batch(&format!(
+                "CREATE TRIGGER reject_save BEFORE INSERT ON {fault}
+                 BEGIN SELECT {failure}; END;"
+            )).unwrap();
+            let (token, mut guard) = admit(&service, "save_config", &body);
+            let error = dispatch(&service, "save_config", body, &mut guard).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InternalError);
+            assert!(error.message.contains(expected), "{error}");
+            drop(guard);
+            let reader = history_reader(root.path()).unwrap();
+            assert_eq!(reader.settings_payload().unwrap(), before);
+            assert_eq!(reader.load(&run).unwrap().event_cursor(), cursor);
+            assert_eq!(service.runtime.lock().unwrap().state.event_cursor(), cursor);
+            assert!(reader.read_receipt(&token, crate::model::now()).unwrap().is_none());
+        }
+    }
+}
+
+#[test]
+fn settings_commit_survives_lost_reply_without_borrowing_the_selected_run() {
+    let (root, service, run) = draft();
+    let (mut config, cursor) = {
+        let rt = service.runtime.lock().unwrap();
+        (rt.state.config.clone().unwrap(), rt.state.event_cursor())
+    };
+    config.auto_approve = false;
+    config.model = "private/default".into();
+    let mut tokens = Vec::new();
+    for (index, scope) in ["home", "run", "preferences"].into_iter().enumerate() {
+        config.max_parallel = 5 + index;
+        let mut body = json!({"config":config, "detail":"metadata"});
+        if scope == "home" {
+            body["hideCompileMode"] = json!(true);
+        } else {
+            body["runId"] = json!(run);
+            body["config"]["model"] = json!("private/run");
+        }
+        let (token, mut guard) = admit(&service, "save_config", &body);
+        let result = dispatch(&service, "save_config", body, &mut guard).unwrap();
+        assert_eq!(result["snapshot"]["runId"], if scope == "home" { "" } else { &run });
+        assert_eq!(result["config"]["model"], "private/default");
+        assert_eq!(result["hideCompileMode"], true);
+        // Simulate a lost reply and a projection failure after COMMIT.
+        if scope == "run" { guard.finish(500, &json!({"error":"lost"})); } else { drop(guard); }
+        let owner = receipt_owner(&service).unwrap();
+        let status = owner.status(&token);
+        assert_eq!(status["outcome"]["projection"], "bootstrap");
+        assert_eq!(status["outcome"]["runId"], body_run(scope, &run));
+        tokens.push((token, scope));
+    }
+    drop(service);
+    let reopened = primary(root.path());
+    let owner = receipt_owner(&reopened).unwrap();
+    let rt = reopened.runtime.lock().unwrap();
+    let saved = rt.store.settings().unwrap().unwrap();
+    assert!(saved.hide_compile_mode);
+    assert_eq!(saved.config.max_parallel, 7);
+    assert_eq!(saved.config.model, "private/default");
+    let state = rt.store.load(&run).unwrap();
+    assert_eq!(state.event_cursor(), cursor + 1);
+    assert_eq!(state.effective_config().unwrap().model, "private/run");
+    for (token, scope) in tokens {
+        let status = owner.status(&token);
+        assert_eq!(status["outcome"]["status"], 200);
+        assert_eq!(status["outcome"]["projection"], "bootstrap");
+        assert_eq!(status["outcome"]["runId"], body_run(scope, &run));
+        assert!(!status.to_string().contains("private/"));
+    }
+
+    fn body_run(scope: &str, run: &str) -> Value {
+        if scope == "home" { Value::Null } else { json!(run) }
+    }
+}
+
+#[test]
+fn model_changes_and_receipts_rollback_together_for_both_scopes() {
+    let (root, service, run) = draft();
+    let db = rusqlite::Connection::open(root.path().join("events.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_model BEFORE INSERT ON operation_receipts
+        WHEN NEW.sealed=1 BEGIN SELECT RAISE(ABORT,'model receipt failed'); END;").unwrap();
+    let before = service.runtime.lock().unwrap().state.event_cursor();
+    for node in [None, Some("task")] {
+        let mut body = json!({"runId":run, "role":"nodeAgent", "settings":{"model":"test/new"}});
+        if let Some(node) = node { body["node"] = json!(node); }
+        let (_, mut guard) = admit(&service, "composer_models", &body);
+        let error = dispatch(&service, "composer_models", body, &mut guard).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InternalError);
+        assert!(error.message.contains("model receipt failed"));
+        let runtime = service.runtime.lock().unwrap();
+        assert_eq!(runtime.state.event_cursor(), before);
+        assert_eq!(runtime.store.load(&run).unwrap().event_cursor(), before);
+    }
 }
 
 #[test]

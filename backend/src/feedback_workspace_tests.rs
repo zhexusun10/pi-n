@@ -781,8 +781,6 @@ fn post_publication_direct_edit_runs_in_source_and_failed_retry_uses_graph_workt
             .trim(),
         "partial-update"
     );
-    // A message while the Run is no longer `completed` keeps the existing graph
-    // worktree semantics; it does not silently rebuild the shadow snapshot.
     runtime
         .intervene("owner", "finish without discarding partial ordinary work")
         .unwrap();

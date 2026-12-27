@@ -41,7 +41,10 @@ struct Launch {
 #[derive(Default)]
 pub(super) struct BackgroundCalls<'a> {
     launched: HashMap<String, Launch>,
-    early_results: HashMap<String, &'a str>,
+    // Until the receipt arrives we only know the job ID. Keep candidates
+    // in log order so a mismatched call cannot displace the first valid one.
+    early_results: HashMap<String, Vec<&'a str>>,
+    settled: std::collections::HashSet<String>,
 }
 
 impl<'a> BackgroundCalls<'a> {
@@ -56,7 +59,9 @@ impl<'a> BackgroundCalls<'a> {
         };
         let job = msg["details"]["jobId"].as_str()?;
         let call = msg["toolCallId"].as_str()?;
-        if msg["isError"] == true || job.is_empty() || call.is_empty() {
+        if msg["isError"] != false || job.is_empty() || call.is_empty()
+            || self.settled.contains(job) || self.launched.contains_key(job)
+        {
             return None;
         }
         // Validate hidden frames with Pi's original ID, but settle this
@@ -69,8 +74,7 @@ impl<'a> BackgroundCalls<'a> {
                 tool,
             },
         );
-        let result = self.early_results.remove(job)?;
-        self.completion(result)
+        self.early_results.remove(job)?.into_iter().find_map(|raw| self.completion(raw))
     }
 
     pub(super) fn completion(&mut self, raw: &'a str) -> Option<Value> {
@@ -85,9 +89,12 @@ impl<'a> BackgroundCalls<'a> {
         };
         let data = &entry["data"];
         let job = data["jobId"].as_str()?;
+        if self.settled.contains(job) {
+            return None;
+        }
         let Some(Launch { call, tool, .. }) = self.launched.get(job) else {
             // An immediate exit or stop can precede message_end of the receipt.
-            self.early_results.insert(job.into(), raw);
+            self.early_results.entry(job.into()).or_default().push(raw);
             return None;
         };
         let mut end = crate::engine::project_background_end(&data["piNJobResult"])?;
@@ -99,6 +106,7 @@ impl<'a> BackgroundCalls<'a> {
             return None;
         }
         end["toolCallId"] = self.launched.remove(job)?.display.into();
+        self.settled.insert(job.to_owned());
         Some(end)
     }
 }
@@ -107,6 +115,65 @@ impl<'a> BackgroundCalls<'a> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(feature = "fixture")]
+    #[test]
+    fn job_history_matches_cold_recovery_in_log_order() {
+        let receipt = json!({"type":"message","message":{"role":"toolResult","toolName":"bash",
+            "toolCallId":"t","isError":false,"timestamp":1,"content":[],
+            "details":{"jobId":"j","backgroundStatus":"launched"}}});
+        let terminal = |call: &str, status: &str| {
+            json!({"type":"custom","customType":"pi-n:background-result","data":{
+                "jobId":"j","piNJobResult":{"type":"pi_n_bash_result","jobId":"j",
+                    "toolName":"bash","toolCallId":call,"isError":status!="completed",
+                    "result":{"content":[{"type":"text","text":status}],"details":{
+                        "backgroundStatus":status,"bashStatus":status,"truncation":{"truncated":false}}}}}})
+        };
+        let failed = terminal("t", "failed");
+        let ok = terminal("t", "completed");
+        let other = terminal("other", "completed");
+        let mut cases = Vec::new();
+        for (entries, expected) in [
+            (vec![&failed, &ok, &receipt], "failed"),
+            (vec![&ok, &failed, &receipt], "completed"),
+            (vec![&other, &failed, &other, &receipt], "failed"),
+            (vec![&receipt, &other, &failed, &receipt, &ok], "failed"),
+            (vec![&failed, &receipt, &ok], "failed"),
+        ] {
+            let lines: Vec<_> = entries.iter().map(ToString::to_string).collect();
+            let mut jobs = BackgroundCalls::default();
+            let results: Vec<_> = entries.iter().zip(&lines).filter_map(|(entry, line)| {
+                if entry["type"] == "message" {
+                    jobs.receipt(&entry["message"], "alias")
+                } else {
+                    jobs.completion(line)
+                }
+            }).collect();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0]["result"]["details"]["backgroundStatus"], expected);
+            cases.push(json!([entries, expected]));
+        }
+        let output = std::process::Command::new("node")
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
+            .args(["scripts/node-ts.mjs", "--input-type=module", "-e", r#"
+                import assert from 'node:assert/strict';
+                import { getHostSessionManager } from './engine/pi-history-compat.ts';
+                import { undeliveredJobs } from './engine/job-events.ts';
+                const SessionManager = await getHostSessionManager();
+                for (const [entries, expected] of JSON.parse(process.env.JOB_HISTORY_CASES)) {
+                    const manager = SessionManager.inMemory();
+                    for (const e of entries) {
+                        if (e.type === 'message') manager.appendMessage(e.message);
+                        else manager.appendCustomEntry(e.customType, e.data);
+                    }
+                    assert.deepEqual(undeliveredJobs(manager).get('j')?.result,
+                        {text: expected, isError: expected === 'failed'});
+                }
+            "#])
+            .env("JOB_HISTORY_CASES", serde_json::to_string(&cases).unwrap())
+            .output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
 
     #[test]
     fn job_terminal_projection_is_identical_on_wire_and_branch() {
@@ -120,7 +187,7 @@ mod tests {
                 ("stopped", "failed"),
                 ("stopped", "timed_out"),
             ] {
-                let receipt = json!({"toolName":tool,"toolCallId":"same",
+                let receipt = json!({"toolName":tool,"toolCallId":"same","isError":false,
                     "details":{"jobId":"job","backgroundStatus":"launched"}});
                 let frame = |id: &str| {
                     let mut details =

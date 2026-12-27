@@ -1,5 +1,5 @@
 import { createWorkspacePaths } from './workspace-paths.mjs';
-import { plannerSteerContext } from './planner-steer.ts';
+import { plannerModelContext } from './planner-steer.ts';
 import { feedbackInputContext } from './feedback-input.ts';
 import { goalContext } from './goal.ts';
 import { createTrackedWriteToolDefinition, registerWorkspaceTools } from './workspace-tools.ts';
@@ -77,7 +77,7 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
       // its associated tool results from this request, not from saved history.
       // Leave ordinary tool-use turns, including missing results, untouched so
       // Pi's provider adapter performs its own native normalization.
-      const messages = plannerSteerContext(feedbackInputContext(goalContext(event.messages))).filter(message =>
+      const messages = plannerModelContext(feedbackInputContext(goalContext(event.messages))).filter(message =>
         !(message.role === 'custom' && message.customType === 'pi-n-interrupted-continuation'));
       const lastAssistant = findLastIndex(messages, message => message.role === 'assistant');
       const lastUser = findLastIndex(messages, message => message.role === 'user');

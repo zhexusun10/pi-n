@@ -2,6 +2,7 @@ import type { EditSession } from "./editSession";
 import { createUuid } from "../../../lib/uuid";
 import type { ChatMessage, ImageAttachment } from "../../../types";
 import type { ConversationCursor } from "../domain/composerTarget";
+import type { CommandOpening } from "../../../services/apiContract.generated";
 
 export interface SubmissionId {
   readonly cursor?: ConversationCursor;
@@ -39,7 +40,10 @@ export function beginSubmission<T extends object>(kind: "send" | "edit", intent:
 }
 
 export interface ComposerSubmission extends SubmissionId {
+  /** The plugin supplied the message. The GUI draft belongs to the next input. */
+  preserveComposer?: boolean;
   extensionDraftId?: string;
+  commandInstance?: string;
   files?: File[];
   images?: ImageAttachment[];
   rawText?: string;
@@ -50,6 +54,15 @@ export interface ComposerSubmission extends SubmissionId {
 }
 
 export type SubmitMessage = (message: string, options: ComposerSubmission) => SubmissionResult;
+
+// An immediate handler and a deferred callback carry the same Pi input.
+// Home creates a Run. Direct resumes a particular suspended invocation.
+export function commandSubmission(request: ComposerSubmission, opening: CommandOpening, runId?: string): ComposerSubmission {
+  return {
+    ...request, images: opening.images, literalSlash: true,
+    ...(runId ? { requestId: opening.ticket, commandInstance: opening.instance } : { extensionDraftId: opening.ticket }),
+  };
+}
 
 // A body hides its managed file references. The task editor and version
 // selector supply complete instructions. [] explicitly removes all images.

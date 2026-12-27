@@ -21,13 +21,11 @@ use crate::file_changes::operations::{
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
-const MAX_COMPACT_ARG_CHARS: usize = 200;
-const FINAL_RESPONSE_MARKER: &str = "── Final response ──";
+use crate::transcript::{calls::codemode_summary, projection::{BASH_STATES, JOB_STATES, MAX_CALLS}, truncate_inline, MAX_COMPACT_ARG_CHARS};
 pub const MAX_COMPACT_RAW_SCAN_BYTES: usize = 64 * 1024 * 1024;
 pub const COMPACT_RAW_CHUNK_BYTES: usize = 1024 * 1024;
 const MAX_SPLIT_LINE_CARRY_BYTES: usize = 4 * 1024 * 1024;
-/// Matches `TOOL_OUTPUT_PREVIEW_BYTES` in `src/services/toolOutput.ts`.
-pub const DISPLAY_TOOL_PREVIEW_BYTES: usize = 100 * 1024;
+pub use crate::transcript::DISPLAY_TOOL_PREVIEW_BYTES;
 /// Small cards stay inline in `CardShell` mode so expanding them requires zero
 /// round trips; larger payloads hydrate on demand via `piNRawRange`.
 pub const CARD_SHELL_INLINE_BYTES: usize = 1536;
@@ -385,179 +383,6 @@ fn detect_subcommand_warning(text: &str) -> bool {
     false
 }
 
-/// A pending MCP namespace can fail before Pi dispatches a tool. Model calls
-/// also have no execution events. Preserve bounded diagnostics for those rows,
-/// never their arguments, in live and compact display projections.
-pub(crate) fn codemode_summary(details: &Value) -> Option<Value> {
-    codemode_call_summary(details, None)
-}
-
-// Both the wire and saved job carry the same native calls. Only display
-// events may be re-compacted from a piNCalls summary.
-pub(crate) fn background_script_summary(details: &Value, parent: &str) -> Option<Value> {
-    details["calls"].as_array()?;
-    codemode_call_summary(details, Some(parent))
-}
-
-fn codemode_call_summary(details: &Value, background_parent: Option<&str>) -> Option<Value> {
-    let has_child_events = background_parent.is_none();
-    let raw = details["calls"].as_array();
-    let counts = &details["piNCalls"];
-    let (total, failed, records) = if let Some(calls) = raw {
-        let failed = calls
-            .iter()
-            .filter(|call| matches!(call["status"].as_str(), Some("error" | "cancelled")))
-            .count();
-        (calls.len() as u64, failed as u64, Some(calls))
-    } else {
-        let total = counts["total"].as_u64()?;
-        let failed = counts["failed"].as_u64()?;
-        if failed > total {
-            return None;
-        }
-        (total, failed, counts["issues"].as_array())
-    };
-    let mut summary = json!({ "total": total, "failed": failed });
-    let mut issues = Vec::new();
-    let mut remaining = DISPLAY_TOOL_PREVIEW_BYTES;
-    // A quiet stop skips result middleware. Never publish its child errors.
-    let include_errors = has_child_events || details["backgroundStatus"] != "stopped";
-    // Keep only an exact direct-child ordinal, never a provider or model ID.
-    // Use it for failures as well as successes to join the launch snapshot.
-    let child_ordinal = |call: &Value| -> Option<u64> {
-        let number = if raw.is_some() {
-            let suffix = call["id"]
-                .as_str()?
-                .strip_prefix(background_parent?)?
-                .strip_prefix('/')?;
-            if !suffix.bytes().all(|b| b.is_ascii_digit()) || suffix.starts_with('0') {
-                return None;
-            }
-            suffix.parse().ok()?
-        } else {
-            call["ordinal"].as_u64()?
-        };
-        (number > 0).then_some(number)
-    };
-    for (index, call) in records.into_iter().flatten().enumerate() {
-        if issues.len() >= 256 || issues.len() as u64 >= failed {
-            break;
-        }
-        let (Some(name), Some(status @ ("error" | "cancelled"))) =
-            (call["name"].as_str(), call["status"].as_str())
-        else {
-            continue;
-        };
-        // Pi assigns a real child ID only after executeTool returns. Multiple
-        // connection failures can therefore share the same "<parent>/?" ID.
-        if has_child_events && call["id"].as_str().is_some_and(|id| !id.ends_with("/?") && !name.starts_with("models.")) {
-            continue;
-        }
-        let ordinal = call["index"].as_u64().unwrap_or(index as u64);
-        if ordinal >= total {
-            continue;
-        }
-        let mut issue = json!({"index": ordinal, "name": truncate_inline(name, MAX_COMPACT_ARG_CHARS).0, "status": status});
-        if let Some(number) = child_ordinal(call) {
-            issue["ordinal"] = number.into();
-        }
-        if let Some(error) = call["error"].as_str().filter(|_| include_errors) {
-            issue["error"] = truncate_inline(error, 500).0.into();
-        }
-        if let Some(ms) = call["durationMs"].as_f64().filter(|ms| *ms >= 0.0) {
-            issue["durationMs"] = (ms.round() as u64).into();
-        }
-        let bytes = issue.to_string().len() + 1;
-        if bytes > remaining {
-            break;
-        }
-        remaining -= bytes;
-        issues.push(issue);
-    }
-    if !issues.is_empty() {
-        summary["issues"] = Value::Array(issues);
-    }
-    // Prioritize diagnostics, then models (which never emit child events).
-    // A fork also lacks the tool executions after the launch snapshot.
-    let mut slots = (total - failed).min(256);
-    for field in ["models", "tools"] {
-        if slots == 0 || (field == "tools" && raw.is_some() && has_child_events) {
-            break;
-        }
-        let calls = raw.or_else(|| counts[field].as_array());
-        let mut rows = Vec::new();
-        for (index, call) in calls.into_iter().flatten().enumerate() {
-            let Some(name) = call["name"].as_str() else {
-                continue;
-            };
-            let model = matches!(name, "models.classify" | "models.generateImages");
-            if model != (field == "models") || call["status"] != "ok" {
-                continue;
-            }
-            let index = call["index"].as_u64().unwrap_or(index as u64);
-            if index >= total {
-                continue;
-            }
-            let mut row = json!({"index": index, "status": "ok"});
-            if !model {
-                let Some(ordinal) = child_ordinal(call) else {
-                    continue;
-                };
-                row["ordinal"] = ordinal.into();
-            }
-            row["name"] = truncate_inline(name, MAX_COMPACT_ARG_CHARS).0.into();
-            if let Some(ms) = call["durationMs"].as_f64().filter(|ms| *ms >= 0.0) {
-                row["durationMs"] = (ms.round() as u64).into();
-            }
-            let bytes = row.to_string().len() + 1;
-            if bytes > remaining {
-                break;
-            }
-            remaining -= bytes;
-            rows.push(row);
-            slots -= 1;
-            if slots == 0 {
-                break;
-            }
-        }
-        if !rows.is_empty() {
-            summary[field] = Value::Array(rows);
-        }
-    }
-    // The script's slots are direct calls only. The Pi recorder's deeper
-    // paths must not consume a slot or change the script's verdict.
-    let source = if background_parent.is_some() { details } else { counts };
-    if let Some(rows) = source["descendants"].as_array() {
-        let mut descendants = Vec::new();
-        for call in rows.iter().take(256) {
-            let (Some(path), Some(name), Some(status @ ("ok" | "error"))) =
-                (call["path"].as_str(), call["name"].as_str(), call["status"].as_str())
-            else {
-                continue;
-            };
-            if path.len() > 1024 || !path.contains('/') || !path.split('/').all(|part| {
-                !part.starts_with('0') && part.bytes().all(|c| c.is_ascii_digit()) && part.parse::<u32>().is_ok()
-            }) {
-                continue;
-            }
-            let mut row = json!({"path":path, "name":truncate_inline(name, MAX_COMPACT_ARG_CHARS).0, "status":status});
-            if let Some(ms) = call["durationMs"].as_u64() {
-                row["durationMs"] = ms.into();
-            }
-            let bytes = row.to_string().len() + 1;
-            if bytes > remaining {
-                break;
-            }
-            remaining -= bytes;
-            descendants.push(row);
-        }
-        if !descendants.is_empty() {
-            summary["descendants"] = Value::Array(descendants);
-        }
-    }
-    Some(summary)
-}
-
 // Keep the same lifecycle in RPC output and saved Pi session entries. The
 // receipt's log path is present even when the command has produced no output.
 fn compact_result_details(
@@ -582,15 +407,15 @@ fn compact_result_details(
     }
     let mut receipt = false;
     if tool.and_then(Value::as_str) == Some("bash") {
-        if let Some(status @ ("completed" | "failed" | "cancelled" | "timed_out")) =
-            source.and_then(|d| d["bashStatus"].as_str())
+        if let Some(status) = source.and_then(|d| d["bashStatus"].as_str())
+            .filter(|s| BASH_STATES.contains(s))
         {
             details.insert("bashStatus".into(), status.into());
         }
     }
     if matches!(tool.and_then(Value::as_str), Some("bash" | "codemode")) {
-        if let Some(status @ ("launched" | "completed" | "failed" | "stopped")) =
-            source.and_then(|d| d["backgroundStatus"].as_str())
+        if let Some(status) = source.and_then(|d| d["backgroundStatus"].as_str())
+            .filter(|s| JOB_STATES.contains(s))
         {
             receipt = status == "launched";
             details.insert("backgroundStatus".into(), status.into());
@@ -609,34 +434,6 @@ fn compact_result_details(
             || (text.contains("[Line 1 is ") && text.contains("Full output:"))
     });
     (details, truncated)
-}
-
-fn truncate_inline(value: &str, max_chars: usize) -> (String, bool) {
-    let mut out = String::new();
-    let mut prev_ws = false;
-    let mut count = 0usize;
-    for ch in value.trim().chars() {
-        if ch.is_whitespace() {
-            if !prev_ws {
-                if count >= max_chars {
-                    out.push('…');
-                    return (out, true);
-                }
-                out.push(' ');
-                count += 1;
-                prev_ws = true;
-            }
-            continue;
-        }
-        prev_ws = false;
-        if count >= max_chars {
-            out.push('…');
-            return (out, true);
-        }
-        out.push(ch);
-        count += 1;
-    }
-    (out, false)
 }
 
 fn json_fits_budget(value: &Value, budget: usize) -> bool {
@@ -807,7 +604,7 @@ fn compact_tool_call_block(
         out.insert("name".into(), Value::String(name.to_string()));
     }
     let (args, omitted) = compact_args_for(
-        block.get("arguments").or_else(|| block.get("args")),
+        block.get("arguments"),
         projection,
     );
     out.insert("arguments".into(), args);
@@ -1043,7 +840,7 @@ fn project_nested_calls(msg: &Map<String, Value>, out: &mut Map<String, Value>) 
     };
     let mut records = Vec::new();
     let mut remaining = DISPLAY_TOOL_PREVIEW_BYTES;
-    for call in calls.iter().take(256) {
+    for call in calls.iter().take(MAX_CALLS) {
         let (Some(id), Some(name), Some(status)) = (
             call["id"].as_str(),
             call["name"].as_str(),
@@ -1269,27 +1066,6 @@ fn compact_message_update(
         // Drop thinking_delta, toolcall_delta, text_start, text_end, etc.
         _ => None,
     }
-}
-
-fn strip_ansi_csi(input: &str) -> String {
-    if !input.contains('\u{1b}') {
-        return input.to_string();
-    }
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' && chars.peek() == Some(&'[') {
-            chars.next();
-            for c in chars.by_ref() {
-                if ('@'..='~').contains(&c) {
-                    break;
-                }
-            }
-            continue;
-        }
-        out.push(ch);
-    }
-    out
 }
 
 struct PendingUpdateLine {
@@ -1691,33 +1467,16 @@ fn compact_transcript_chunk_stateful(
             continue;
         }
 
+        // This reader owns one log. Only the workbench composes Planner sources.
         if *in_final_response {
-            if trimmed.starts_with('{')
-                && trimmed.contains(r#""pi_n_planning_source""#)
-                && serde_json::from_str::<Value>(trimmed)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("type")
-                            .and_then(Value::as_str)
-                            .map(|t| t == "pi_n_planning_source")
-                    })
-                    .unwrap_or(false)
-            {
-                *in_final_response = false;
-                out.push_str(trimmed);
+            out.push_str(clean);
+            if has_newline {
                 out.push('\n');
-            } else {
-                out.push_str(clean);
-                if has_newline {
-                    out.push('\n');
-                }
             }
             continue;
         }
 
-        if trimmed == FINAL_RESPONSE_MARKER
-            || strip_ansi_csi(trimmed).trim() == FINAL_RESPONSE_MARKER
-        {
+        if crate::transcript::is_final_response(trimmed) {
             pending.flush_all(&mut out);
             *in_final_response = true;
             out.push_str(clean);
@@ -2104,7 +1863,7 @@ pub fn hydrate_raw_slice(raw: &str, base_offset: usize) -> String {
                         tool_next.insert(key.into(), val.clone());
                     }
                 }
-                if let Some(args) = tool.get("arguments").or_else(|| tool.get("args")) {
+                if let Some(args) = tool.get("arguments") {
                     let (bounded, truncated) = truncate_json_strings(args, DISPLAY_TOOL_PREVIEW_BYTES);
                     tool_next.insert("arguments".into(), bounded);
                     if truncated || tool.get("argsTruncated").and_then(Value::as_bool) == Some(true) {
@@ -2157,7 +1916,7 @@ pub fn hydrate_raw_slice(raw: &str, base_offset: usize) -> String {
                                                 block.insert(key.into(), val.clone());
                                             }
                                         }
-                                        if let Some(args) = p.get("arguments").or_else(|| p.get("args")) {
+                                        if let Some(args) = p.get("arguments") {
                                             let (bounded, truncated) =
                                                 truncate_json_strings(args, DISPLAY_TOOL_PREVIEW_BYTES);
                                             block.insert("arguments".into(), bounded);
@@ -2848,6 +2607,22 @@ mod tests {
                 "missing Answer {idx}"
             );
         }
+    }
+
+    #[test]
+    fn final_response_keeps_source_and_event_examples_verbatim() {
+        let raw = concat!(
+            "── Final response ──\n",
+            "  {\"type\":\"pi_n_planning_source\",\"planningId\":\"example\"}\n",
+            "{\"type\":\"tool_execution_end\",\"toolCallId\":\"example\",\"isError\":false}\n",
+        );
+        assert_eq!(compact_transcript_chunk(raw, 0, false), raw);
+        let (tail, start) = compact_tail_pages(raw.len(), raw.len() * 2, |end, _| {
+            let start = raw.floor_char_boundary(end.saturating_sub(48));
+            Ok((start, raw[start..end].to_owned()))
+        }).unwrap();
+        assert_eq!(start, 0);
+        assert_eq!(tail, raw);
     }
 
     #[test]

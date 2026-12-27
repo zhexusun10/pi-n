@@ -140,7 +140,9 @@ struct Planner {
 enum Target {
     Run(String),
     Settings {
+        #[serde(default, deserialize_with = "present")]
         run: Option<String>,
+        #[serde(default, deserialize_with = "present")]
         mode: Option<Mode>,
         model: Option<String>,
         thinking: Option<String>,
@@ -201,6 +203,7 @@ struct Manifest {
     restart_delay_ms: Option<u64>,
     handler: Option<Program>,
     prompt: Option<Message>,
+    #[serde(default, deserialize_with = "present")]
     target: Option<Target>,
 }
 
@@ -563,6 +566,17 @@ mod tests {
             json!({"on":"x","target":{"run":"current","mode":"compile"},"prompt":"x"}),
         ] {
             assert!(parse(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ambient_reconcile_null_target_never_defaults_to_a_new_direct() {
+        for target in [Value::Null, json!({"run":null}), json!({"mode":null})] {
+            let manifest = json!({"on":"job","prompt":"inspect","target":target});
+            let error = parse(manifest.to_string().as_bytes(), None).err().expect("invalid target");
+            assert_eq!(error.report("invalid")["path"], "$.target");
+            let reply = json!({"prompt":"inspect","target":target});
+            assert!(serde_json::from_value::<Reply>(reply.clone()).is_err(), "{reply}");
         }
     }
 

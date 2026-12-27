@@ -26,15 +26,6 @@ export function plannerContentText(content: unknown): string {
   return plannerTextParts(content).map(stripPiImageDimensionHints).join("\n");
 }
 
-export function stripPlannerContext(text: string): string {
-  const boundary = text.indexOf("\n\n");
-  if (boundary < 0) return text;
-  const prefix = text.slice(0, boundary);
-  return prefix === "Modifying the task of a node marked completed or awaiting_integration re-runs that node in a fresh session and invalidates all its downstream dependents (they re-run their previous tasks with the updated dependencies' workspace states); unrelated branches keep their work." ||
-    prefix === "Modifying the task of a node marked completed re-runs that node in a fresh session and invalidates all its downstream dependents (they re-run their previous tasks); unrelated branches keep their work."
-    ? text.slice(boundary + 2) : text;
-}
-
 const sourceMarker = '{"type":"pi_n_planning_source"';
 
 /** Only an explicit zero byte start identifies an opening. */

@@ -329,6 +329,12 @@ async function setupContext({
   const requests = [];
   const pageErrors = [];
   const epochs = new Map();
+  // Page-specific notification routes and the default routes share one
+  // sidecar per origin. Different instance IDs would simulate a restart.
+  const epochFor = origin => {
+    if (!epochs.has(origin)) epochs.set(origin, crypto.randomUUID());
+    return epochs.get(origin);
+  };
 
   await context.route("**/api/*", async route => {
     const req = route.request();
@@ -346,9 +352,7 @@ async function setupContext({
     }
     if (supportsEvents) corsHeaders["X-Pi-N-Events"] = "1";
     const parsed = new URL(url);
-    // Each simulated sidecar issues its own write identities, including after port rotation.
-    if (!epochs.has(parsed.origin)) epochs.set(parsed.origin, crypto.randomUUID());
-    const epoch = epochs.get(parsed.origin);
+    const epoch = epochFor(parsed.origin);
     corsHeaders["X-Pi-N-Instance"] = epoch;
     corsHeaders["X-Pi-N-Request-Id"] = req.headers()["x-pi-n-request-id"] ?? crypto.randomUUID();
     corsHeaders["X-Pi-N-Replayed"] = "0";
@@ -403,7 +407,7 @@ async function setupContext({
   page.setDefaultNavigationTimeout(20_000);
   page.on("pageerror", error => pageErrors.push(String(error)));
 
-  return { context, page, requests, pageErrors };
+  return { context, page, requests, pageErrors, epochFor };
 }
 
 const sectionGaps = page => page.locator(".sidebar").evaluate(sidebar => {
@@ -991,14 +995,14 @@ test("desktop Retry alone does not advertise SSE on a polling-only backend", asy
 });
 
 test("desktop Retry after bootstrap retires pending notification output and keeps fresh SSE callbacks", async () => {
-  const { context, page, pageErrors } = await setupContext({
+  const { context, page, pageErrors, epochFor } = await setupContext({
     tauriMode: true, initialBackendResult: { kind: "ok", value: origin },
     platformOverride: { platform: "MacIntel", uaPlatform: "macOS", userAgent: "Mozilla/5.0 (Macintosh)" },
   });
   const blocked = Promise.withResolvers();
   const { runId } = fast;
   let sequence = 1, bootstraps = 0;
-  const headers = { "X-Pi-N-Events": "1", "X-Pi-N-Instance": crypto.randomUUID() };
+  const headers = { "X-Pi-N-Events": "1", "X-Pi-N-Instance": epochFor(origin) };
   try {
     await page.route("**/api/bootstrap", route => {
       bootstraps++;

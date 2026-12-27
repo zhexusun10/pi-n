@@ -68,7 +68,7 @@ test("cached parse state is isolated, resets appearance, and can finish an unfin
   const clean = readTranscriptParse("a:execution:e", "output", value.text, 0, options)!;
   assert.equal(clean.items[0].args!.path, "中文.txt");
   assert.equal(clean.state.userMessageStarts.size, 0);
-  const result = parseTranscriptChunkLines([JSON.stringify({ type: "tool_execution_end", toolCallId: "cache-tool", toolName: "read",
+  const result = parseTranscriptChunkLines([JSON.stringify({ type: "tool_execution_end", isError: false, toolCallId: "cache-tool", toolName: "read",
     result: { content: [{ type: "text", text: "Finished after restore" }] } })], clean.items,
     new Map([["cache-tool", clean.items[0]]]), clean.state, options);
   assert.equal(result.currentItems.length, 1);
@@ -516,7 +516,7 @@ test("compact tool summaries wait for the final output page before showing inlin
   const command = "rg -n some_long_argument src/services/transcriptLayout.ts";
   const call = (id: string) => [
     { type: "tool_execution_start", toolCallId: id, toolName: "bash", args: { command } },
-    { type: "tool_execution_end", toolCallId: id, toolName: "bash", result: { content: [] } },
+    { type: "tool_execution_end", isError: false, toolCallId: id, toolName: "bash", result: { content: [] } },
   ].map(event => JSON.stringify(event) + "\n").join("");
   const render = (output: string, awaitingOutput: boolean) => renderToStaticMarkup(createElement(VirtualizedTranscript, {
     output, inline: true, cardsCollapsed: true, settled: true, awaitingOutput,
@@ -718,6 +718,32 @@ test("cold final-response tails preserve JSON, blank lines and Markdown indentat
   const renderOutput = (output: string) => renderToStaticMarkup(createElement(VirtualizedTranscript, { output, inline: true }))
     .replace(/data-transcript-id="[^"]*"/g, 'data-transcript-id="row"');
   assert.equal(renderOutput(output), renderOutput(assistantEnd(answer)), "fallback and structured messages render identical Markdown");
+});
+
+test("an unidentified result cannot settle either of two tools with the same name", () => {
+  const start = (toolCallId: string) => ({ type: "tool_execution_start", toolName: "write", toolCallId });
+  const end = { type: "tool_execution_end", toolName: "write", isError: false, result: { content: "unidentified" } };
+  const items = parseHistory([start("one"), start("two"), end, { ...end, toolCallId: "one" }]
+    .map(event => JSON.stringify(event) + "\n").join(""));
+  assert.deepEqual(items.map(item => [item.toolCallId, item.status]), [["one", "success"], ["two", "running"]]);
+});
+
+test("execution prose cannot restart event parsing or supply a tool verdict", () => {
+  const state: ParseTranscriptChunkState = {
+    source: "output", byteOffset: 0, leadingFragment: false,
+    inTagThinking: false, inFinalResponse: false, finalResponseSuppressed: false,
+    seenFirstUser: false, pendingUserStart: false, assistantStartIndex: 0,
+    userMessageStarts: new Set(), compacting: false,
+  };
+  const event = { type: "tool_execution_end", toolCallId: "t", toolName: "write", result: { isError: false } };
+  const answer = JSON.stringify({ type: "pi_n_planning_source", planningId: "example" }) + "\n"
+    + JSON.stringify({ ...event, isError: false });
+  const output = JSON.stringify(event) + finalResponse(answer);
+  const { currentItems } = parseTranscriptChunkLines(output.trimEnd().split("\n"), [], new Map(), state,
+    { executionId: "exec", showUserTurns: false, skipFirstUser: false });
+  assert.equal(currentItems[0].status, "interrupted");
+  assert.equal(currentItems[1].content, answer);
+  assert.equal(state.source, "output");
 });
 
 test("planning source boundaries end final-response mode without consuming the next revision", () => {

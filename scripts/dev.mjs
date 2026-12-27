@@ -90,7 +90,8 @@ function backendBuildUpToDate(root, binary, depInfo, stampPath, context) {
     // The backend links the local host crate. Its independent target/ and
     // Cargo.lock are not inputs to the backend's locked dependency graph.
     const host = join(root, 'crates', 'host');
-    return ['Cargo.toml', 'Cargo.lock', 'build.rs'].every(file => isFresh(join(root, 'backend', file))) &&
+    return ['api-contract.lock', 'execution-contract.lock', 'store-schema.lock'].every(file => isFresh(join(root, file))) &&
+      ['Cargo.toml', 'Cargo.lock', 'build.rs'].every(file => isFresh(join(root, 'backend', file))) &&
       ['src', 'resources'].every(dir => treeFresh(join(root, 'backend', dir))) &&
       isFresh(join(host, 'Cargo.toml')) && treeFresh(join(host, 'src')) &&
       cargoInputsFresh(binary, depInfo, isFresh);
@@ -243,7 +244,7 @@ function terminateChild(child, force = false) {
 export async function runDev({
   installationRoot = root, env: baseEnv = process.env, spawnProcess = spawn,
   ensureReady = ensureDependencies, startupTimeoutMs = 60_000,
-  cleanStale = cleanStaleArtifacts,
+  cleanStale = cleanStaleArtifacts, queryBackend = execFileSync,
   signals = process, log = console.log, logError = console.error,
 } = {}) {
   const children = new Set();
@@ -328,7 +329,14 @@ export async function runDev({
     controller.signal.throwIfAborted();
     await assertPortAvailable(frontendPort);
     log('[dev] Backend ready. Starting frontend...');
-    const frontend = start(process.execPath, [join(installationRoot, 'node_modules/vite/bin/vite.js'), '--host', '127.0.0.1', '--port', String(frontendPort)]);
+    // Pin the proxy to the exact Cargo artifact for this launch. HMR can
+    // change both the generated frontend and the on-disk lock afterwards.
+    const mediaType = queryBackend(binary, ['--browser-api-media-type'], {
+      cwd: installationRoot, env, encoding: 'utf8', windowsHide: true,
+    }).trim();
+    const frontend = start(process.execPath, [
+      join(installationRoot, 'node_modules/vite/bin/vite.js'), '--host', '127.0.0.1', '--port', String(frontendPort),
+    ], { env: { ...env, PI_N_WEB_DEV_MEDIA_TYPE: mediaType } });
     watch(frontend, 'Frontend');
     // Stale Cargo artifact cleanup is housekeeping, not a startup prerequisite.
     // Defer it until after Vite and the initial page load settle, and only when

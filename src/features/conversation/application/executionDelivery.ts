@@ -8,7 +8,7 @@ import { indexExecutionEvents, mergerContinuationReceipt } from "../../../servic
 import type { ChatMessage, GraphEvent, Snapshot } from "../../../types";
 
 type Target = Extract<ComposerDestination, { kind: "intervene" | "steer" | "continue" }>;
-type Input = Pick<ComposerSubmission, "literalSlash" | "interrupt" | "mode">;
+type Input = Pick<ComposerSubmission, "literalSlash" | "interrupt" | "mode" | "commandInstance">;
 
 export function executionSubmission(message: ChatMessage, destination: Target, requestId: string) {
   const { kind, target } = destination;
@@ -34,7 +34,7 @@ type Delivery =
 export async function deliverExecutionInput(
   conversation: Pick<ConversationPort, "control" | "snapshotForRun">,
   destination: Target, submission: ChatMessage,
-  { literalSlash, mode, interrupt }: Input,
+  { literalSlash, mode, interrupt, commandInstance }: Input,
   readBack: (runId: string) => Promise<Snapshot | undefined> = id => conversation.snapshotForRun(id),
 ): Promise<Delivery> {
   const { target, kind } = destination;
@@ -45,7 +45,7 @@ export async function deliverExecutionInput(
   let failure: { error: unknown } | undefined;
   try {
     receipt = kind === "intervene"
-      ? await conversation.control("intervene", { ...target, ...fields })
+      ? await conversation.control("intervene", { ...target, ...fields, ...(commandInstance && { commandInstance }) })
       : await conversation.control(kind === "continue" ? "continue_merger" : interrupt ? "interrupt_steer" : "steer",
           { ...target, ...fields });
     if (receipt?.runId !== target.runId) throw new CompletedWithoutResultError();

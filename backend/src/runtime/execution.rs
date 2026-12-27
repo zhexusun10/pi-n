@@ -1245,7 +1245,7 @@ impl Runtime {
                 // The driver has already awaited the writer's Flush. Commit
                 // the tail with completion and feedback under this runtime lock,
                 // without another writer ACK or a separate output transaction.
-                let prefix = "\n── Final response ──\n";
+                let prefix = format!("\n{}\n", crate::transcript::FINAL_RESPONSE_MARKER);
                 let tail = format!("{prefix}{output}\n");
                 let live = self
                     .state

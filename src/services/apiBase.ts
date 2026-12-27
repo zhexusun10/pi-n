@@ -131,8 +131,12 @@ export function subscribeDesktopBackendState(listener: () => void): () => void {
 
 /** Retire consumers synchronously, even when the next sidecar reuses the port. */
 export function invalidateBackendBaseUrl(reason?: DesktopBackendError): void {
+  replaceConnection(newConnection(isTauriDesktop()), reason);
+}
+
+function replaceConnection(next: BackendConnection, reason?: DesktopBackendError) {
   const previous = connection;
-  connection = newConnection(isTauriDesktop());
+  connection = next;
   previous.lifetime.abort(reason);
   notifyStateChange(previous.state);
 }
@@ -302,15 +306,28 @@ export function isCurrentApiResponse(response: Response): boolean {
 
 /** A browser may reuse the same origin across a restart without an IPC
  * reconnect. An older in-flight read must not roll back a newer binding. */
-export function observeBackendInstance(response: Response, epoch?: string): boolean {
+export function observeBackendInstance(response: Response, epoch?: string): "stale" | "current" | "replaced" {
   const owner = responseOwners.get(response);
-  const { instance } = currentConnection();
-  if (!owner || owner.lifetime !== instance.lifetime || owner.order < instance.observed) return false;
+  const current = currentConnection();
+  const { instance } = current;
+  if (!owner || owner.lifetime !== instance.lifetime || owner.order < instance.observed) return "stale";
+  if (epoch && instance.epoch && instance.epoch !== epoch) {
+    // The response proves that the resolved URL now serves a different
+    // registry. Retire caches and old reads without another IPC handshake.
+    const next = newConnection(current.state.isDesktop);
+    next.state = current.state;
+    next.resolution = current.resolution;
+    next.instance.epoch = epoch;
+    next.instance.observed = owner.order;
+    owner.lifetime = next.instance.lifetime;
+    replaceConnection(next);
+    return next === connection ? "replaced" : "stale";
+  }
   if (epoch) {
     instance.observed = owner.order;
     instance.epoch = epoch;
   }
-  return true;
+  return "current";
 }
 
 export function resetApiBaseForTest(): void {

@@ -14,6 +14,10 @@ pub(crate) use append::CommitOptions;
 mod checkpoint;
 mod readers;
 mod receipts;
+mod schema;
+pub use schema::{schema_id, verify_schema_binding};
+mod settings;
+pub(crate) use settings::{SavedSettings, SettingsUpdate};
 mod withdrawals;
 pub(crate) use withdrawals::WithdrawalSeal;
 pub(crate) use receipts::CommandReceipt;
@@ -207,49 +211,18 @@ fn created_planning_ids(kind: &EventKind) -> (Option<&str>, Option<&str>) {
     }
 }
 
-fn database_identity(connection: &Connection) -> Result<(i32, i64), String> {
-    connection
-        .prepare_cached("SELECT application_id, user_version FROM pragma_application_id, pragma_user_version")
-        .and_then(|mut stmt| stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?))))
-        .map_err(|e| e.to_string())
-}
-
-fn incompatible_version(connection: &Connection) -> Result<Option<i64>, String> {
-    let (application, version) = database_identity(connection)?;
-    if (application, version) == (APPLICATION_ID, FORMAT_VERSION) {
-        // A surviving WAL can supply user_version even if the main file was
-        // truncated. Reject unreadable schemas on the read-only probe, before
-        // closing a writer could checkpoint that WAL into the damaged file.
-        validate_current_schema(connection)?;
-        return Ok(None);
-    }
-    Ok((!crate::sqlite::is_uninitialized(connection)?).then_some(version))
-}
-
-/// Startup may select a separate directory for a known incompatible format.
-/// Permission/I/O/corruption errors stay errors; probing never initializes it.
-pub(crate) fn incompatible_database_version(path: &Path) -> Result<Option<i64>, String> {
+/// Only positively identified incompatible stores may cause startup to
+/// select another directory. Schema damage and read failures stay errors.
+pub(crate) fn incompatible_database(path: &Path) -> Result<Option<String>, String> {
     let Some(connection) = probe_database(path)? else { return Ok(None) };
-    incompatible_version(&connection)
-}
-
-fn unsupported_database(version: i64) -> String {
-    format!(
-        "Unsupported Pi^n database format {version}; use a new data directory for this release"
-    )
-}
-
-fn require_identity(connection: &Connection) -> Result<(), String> {
-    let (application, version) = database_identity(connection)?;
-    if (application, version) != (APPLICATION_ID, FORMAT_VERSION) {
-        return Err(unsupported_database(version));
+    match schema::inspect(&connection, None)? {
+        schema::Admission::Incompatible(reason) => Ok(Some(reason)),
+        _ => Ok(None),
     }
-    Ok(())
 }
 
 pub(super) fn validate_database(connection: &Connection) -> Result<(), String> {
-    require_identity(connection)?;
-    validate_current_schema(connection)
+    schema::validate(connection, None).map(|_| ())
 }
 
 pub(crate) fn open_projection_reader(path: &Path) -> Result<Connection, String> {
@@ -258,36 +231,6 @@ pub(crate) fn open_projection_reader(path: &Path) -> Result<Connection, String> 
     connection.busy_timeout(std::time::Duration::from_secs(2)).map_err(|e| e.to_string())?;
     validate_database(&connection)?;
     Ok(connection)
-}
-
-fn validate_current_schema(connection: &Connection) -> Result<(), String> {
-    let format: i64 = connection.query_row(
-        "SELECT version FROM transcript_format WHERE id=1", [], |row| row.get(0),
-    ).map_err(|error| format!("Unsupported Pi^n transcript format: {error}"))?;
-    if format != i64::from(crate::transcript::VERSION) {
-        return Err(format!("Unsupported Pi^n transcript format {format}"));
-    }
-    // Resolve current columns without scanning or updating any user rows.
-    connection.prepare(
-        "SELECT e.sequence,e.run_id,e.timestamp,e.payload,e.planning_id,e.nested_planning_id,e.kind,e.execution_id,
-                h.first_sequence,h.last_sequence,h.event_count,p.epoch,p.repairs,
-                r.sealed,w.removed,w.expires,l.offset,l.bytes,l.text,i.digest,i.data,
-                c.sequence,c.payload,m.undelivered_result
-         FROM events e,run_heads h,run_head_epoch p,operation_receipts r,pending_queue_withdrawals w,
-              execution_logs l,event_images i,checkpoints c,run_metadata m LIMIT 0"
-    )
-        .map_err(|e| format!("Invalid current Pi^n database schema: {e}"))?;
-    let selected: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM workspace_selection WHERE id=1)",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    if !selected {
-        return Err("Missing explicit workspace selection state".into());
-    }
-    Ok(())
 }
 
 #[derive(Clone, Debug, Default)]
@@ -338,6 +281,8 @@ pub(crate) struct ReplayedRun {
 
 pub struct Store {
     connection: Connection,
+    // Only leases of the same open reader may reuse a structural check.
+    checked_schema: Option<i64>,
     pub(crate) retention: std::sync::Arc<crate::cleanup::RetentionIndex>,
     pub(crate) producer: Option<Box<dyn outbox::Producer>>,
     // Output batches count toward projection checkpoint cadence without ever
@@ -361,11 +306,11 @@ impl Store {
         #[cfg(test)]
         ACCESS_COUNTS.with_borrow_mut(|counts| counts.initializations += 1);
         let _write_guard = store_write_guard()?;
+        // Inspect the original read-only, before a writer could checkpoint
+        // surviving WAL pages into an incomplete restore.
+        schema::verify_schema_binding()?;
         if let Some(probe) = probe_database(path)? {
-            if let Some(version) = incompatible_version(&probe)? {
-                return Err(unsupported_database(version));
-            }
-            if database_identity(&probe)? == (APPLICATION_ID, FORMAT_VERSION) {
+            if schema::admit_owner(&probe)? {
                 heads::validate(&probe).map_err(|error| format!("Unsupported Pi^n Run index: {error}"))?;
             }
         }
@@ -373,77 +318,11 @@ impl Store {
         connection
             .busy_timeout(std::time::Duration::from_secs(10))
             .map_err(|error| error.to_string())?;
-        if let Some(version) = incompatible_version(&connection)? {
-            return Err(unsupported_database(version));
-        }
-        let create = database_identity(&connection)? == (0, 0);
+        let create = !schema::admit_owner(&connection)?;
         connection.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
             BEGIN IMMEDIATE;").map_err(|error| error.to_string())?;
         if create {
-            connection.execute_batch("
-            CREATE TABLE execution_logs (
-                run_id TEXT NOT NULL, execution_id TEXT NOT NULL, offset INTEGER NOT NULL,
-                bytes INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY(execution_id, offset)
-            ) WITHOUT ROWID;
-            CREATE INDEX idx_exec_logs_run ON execution_logs(run_id);
-            CREATE TABLE cache_warm_usage (
-                run_id TEXT NOT NULL, session_id TEXT NOT NULL, entry_id TEXT NOT NULL,
-                usage TEXT NOT NULL, PRIMARY KEY(run_id, session_id, entry_id)
-            ) WITHOUT ROWID;
-            CREATE TABLE events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, timestamp INTEGER NOT NULL, payload TEXT NOT NULL, planning_id TEXT, nested_planning_id TEXT, kind TEXT NOT NULL, execution_id TEXT);
-            CREATE INDEX events_run ON events(run_id, sequence);
-            CREATE INDEX events_hook_inputs_v1 ON events(run_id)
-              WHERE kind IN ('created','planning_started','steered','merger_continued','node_messaged','invalidated','conversation_edited')
-                AND instr(payload,'ambient-hooks')>0 AND instr(payload,'hook.json')>0;
-            CREATE TABLE event_outbox (
-                run_id TEXT NOT NULL, topic TEXT NOT NULL, sequence INTEGER NOT NULL,
-                payload TEXT NOT NULL, seal TEXT, PRIMARY KEY(run_id,topic,sequence)
-            ) WITHOUT ROWID;
-            CREATE INDEX outbox_topic ON event_outbox(topic,sequence);
-            CREATE TABLE outbox_faults (
-                run_id TEXT NOT NULL, topic TEXT NOT NULL, sequence INTEGER NOT NULL,
-                attempts INTEGER NOT NULL, next_retry_at INTEGER, last_error TEXT NOT NULL,
-                PRIMARY KEY(run_id,topic,sequence)
-            ) WITHOUT ROWID;
-            CREATE TABLE outbox_pending_seals (
-                run_id TEXT NOT NULL, topic TEXT NOT NULL, sequence INTEGER NOT NULL,
-                seal TEXT NOT NULL, PRIMARY KEY(run_id,topic,sequence)
-            ) WITHOUT ROWID;
-            CREATE TRIGGER forget_pending_seal AFTER DELETE ON event_outbox
-            BEGIN
-                DELETE FROM outbox_pending_seals WHERE run_id=OLD.run_id AND topic=OLD.topic AND sequence=OLD.sequence;
-            END;
-            CREATE TRIGGER forget_outbox_fault AFTER DELETE ON event_outbox
-            BEGIN
-                DELETE FROM outbox_faults WHERE run_id=OLD.run_id AND topic=OLD.topic AND sequence=OLD.sequence;
-            END;
-            CREATE TABLE event_images (
-                run_id TEXT NOT NULL, digest TEXT NOT NULL, data TEXT NOT NULL,
-                PRIMARY KEY(run_id, digest)
-            );
-            CREATE TABLE checkpoints (run_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL, payload TEXT NOT NULL);
-            CREATE TABLE transcript_format (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL);
-            CREATE TABLE run_metadata (run_id TEXT PRIMARY KEY, last_sequence INTEGER NOT NULL, repository TEXT NOT NULL, plan_type TEXT, phase TEXT NOT NULL, undelivered_result INTEGER NOT NULL);
-            CREATE TABLE workspace_selection (id INTEGER PRIMARY KEY CHECK(id=1), run_id TEXT);
-            CREATE TABLE deleted_runs (run_id TEXT PRIMARY KEY);
-            CREATE TABLE run_owned_directories (run_id TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY(run_id,target));
-            CREATE INDEX run_owned_target ON run_owned_directories(target,run_id);
-            CREATE TABLE cleanup_tasks (run_id TEXT PRIMARY KEY, payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT);
-            CREATE TABLE workspace_cleanup_done (run_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL);
-            CREATE TABLE detached_workspaces (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-            CREATE TABLE cleanup_sources (path TEXT PRIMARY KEY);
-            INSERT INTO workspace_selection(id,run_id) VALUES(1,NULL);
-            CREATE INDEX events_planning_id ON events(planning_id) WHERE planning_id IS NOT NULL;
-            CREATE INDEX events_nested_planning_id ON events(nested_planning_id) WHERE nested_planning_id IS NOT NULL;
-            CREATE INDEX events_execution ON events(execution_id,kind);
-            CREATE INDEX events_branch_parent ON events(json_extract(payload,'$.lineage[#-1].parent'))
-              WHERE kind='conversation_branched';")
-                .map_err(|error| error.to_string())?;
-            connection.execute("INSERT INTO transcript_format(id,version) VALUES(1,?1)", [crate::transcript::VERSION])
-                .map_err(|error| error.to_string())?;
-            receipts::initialize(&connection).map_err(|error| error.to_string())?;
-            withdrawals::initialize(&connection).map_err(|error| error.to_string())?;
-            heads::initialize(&connection).map_err(|error| error.to_string())?;
+            schema::initialize(&connection)?;
             connection.pragma_update(None, "application_id", APPLICATION_ID)
                 .map_err(|error| error.to_string())?;
             connection.pragma_update(None, "user_version", FORMAT_VERSION)
@@ -456,6 +335,7 @@ impl Store {
         connection.execute_batch("COMMIT;").map_err(|error| error.to_string())?;
         Ok(Self {
             connection,
+            checked_schema: None,
             retention: Default::default(),
             producer: None,
             appended_since_checkpoint: Cell::new(0),
@@ -490,9 +370,10 @@ impl Store {
         connection
             .busy_timeout(std::time::Duration::from_secs(10))
             .map_err(|error| error.to_string())?;
-        validate_database(&connection)?;
+        let cookie = schema::validate(&connection, None)?;
         Ok(Self {
             connection,
+            checked_schema: Some(cookie),
             retention: Default::default(),
             producer: None,
             appended_since_checkpoint: Cell::new(0),

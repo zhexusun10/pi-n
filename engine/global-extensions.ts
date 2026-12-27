@@ -7,13 +7,12 @@ import { renameWithRetry } from './atomic-file.mjs';
 import { isCaseInsensitive, pathKey, toHostInput } from './path-identity.mjs';
 import { discoveryExtensions, type CodeMode } from './codemode-discovery.ts';
 import { bundled, declarations as bundledExtensions, extensionRevision } from './extension-manifest.mjs';
-import { parsePiArgs, SettingsManager, type InlineExtension } from './pi-compat.ts';
+import { parsePiArgs, SettingsManager, type InlineExtension, type LoadExtensionsResult } from './pi-compat.ts';
 import { assertCurrentPiDirectories, resolveInstalledPackages, resolvePiCliInput } from './pi-cli-compat.ts';
 import { assertCurrentPiSettings } from './pi-storage-compat.ts';
 import { createBashTimeoutBridge, loadBundledSimpleTimeout } from './bash-timeout.ts';
 import { composerCommandsExtension, rpcQueueExtension } from './rpc-extensions.ts';
 import { loadBundledWebSearch } from './web-search.ts';
-import { continuity } from './continuity.ts';
 import { enabledFor, fastId, readExtensionPreferences } from './extension-preferences.mjs';
 import { hasConfiguredDedicatedSearchApiInDir, publicConsentInDir } from './search-credentials.mjs';
 import workspacePolicy, { createWorkspacePolicy } from './prompt-extension.ts';
@@ -34,7 +33,6 @@ const builtins = ['llama.cpp', 'codemode', 'tool-search', 'mcp'];
 // Keep the named adapter/test API, not a second registration list.
 export const { id: trimId, path: bundledTrim } = bundled.trim;
 export const { id: continuityId, path: bundledContinuity } = bundled.continuity;
-export const continuityPath = 'builtin:' + bundled.continuity.name;
 export const { id: goalRailId, path: bundledGoalRail } = bundled.goal;
 export const { id: simpleTimeoutId, path: bundledSimpleTimeout } = bundled.timeout;
 export const { id: webSearchId, path: bundledWebSearch } = bundled.search;
@@ -43,6 +41,15 @@ export { fastId };
 export const webSearchExtension: InlineExtension = {
   name: bundled.search.name, factory: async pi => { await (await loadBundledWebSearch())(pi); },
 };
+
+// Pi applies explicit CLI flags (or retained values on /reload) after loading
+// extensions. Set the default here so it also applies when first enabled on reload.
+export function applyBundledFlagDefaults(loaded: LoadExtensionsResult) {
+  if (loaded.extensions.some(extension => extension.path === bundledContinuity)) {
+    loaded.runtime.flagValues.set('continuity-usage-poll-hours', '24');
+  }
+}
+
 export const globalAgentDir = () => {
   const path = toHostInput(process.env.PI_N_GLOBAL_PI_AGENT_DIR || join(homedir(), '.pi', 'agent'));
   return resolve(path === '~' || /^~[\\/]/.test(path) ? homedir() + path.slice(1) : path);
@@ -75,7 +82,7 @@ function discoveryIndex() {
   };
   let bundledPaths: Set<string> | undefined;
   function isBundled(resource: { path: string; metadata: { source: string; scope: string; baseDir?: string; packageRoot?: string } }) {
-    if (resource.path.startsWith('builtin:')) return resource.path === continuityPath;
+    if (resource.path.startsWith('builtin:')) return false;
     const { scope, baseDir, source, packageRoot } = resource.metadata;
     if (bundledExtensions.some(extension => source === extension.id || source.startsWith(`${extension.id}@`))) return true;
     // The standalone user extension also registers /fast. Leave its settings intact for Pi.
@@ -385,12 +392,6 @@ export async function executionResources(input: string[], defaultDirectory: stri
     });
   }
 
-  // Keep continuity in its original path order (before /goal), including
-  // on reload. Pi only runs this factory when resourcePaths selects it.
-  if (extensions && bundled.continuity.roles.includes(selection.role)) {
-    extensionFactories.push({ name: bundled.continuity.name, builtin: true, factory: continuity });
-  }
-
   // Pi retains the selected factories for this loader. A trust decision or a
   // reload rescans files and overrides without constructing another set of
   // clients, script policies or Bash bridges from a different Harness choice.
@@ -533,7 +534,7 @@ async function resourcePaths(selection: ResourceSelection, state: ExtensionState
   // with --no-extensions. Reload derives paths from the live overrides.
   for (const item of bundledExtensions) {
     if (!item.factory && !item.required && enabledFor(item, state, selection.role, selection.extensions)) {
-      extensions.push(item === bundled.continuity ? continuityPath : item.path);
+      extensions.push(item.path);
     }
   }
   extensions.push(bundledTrim);

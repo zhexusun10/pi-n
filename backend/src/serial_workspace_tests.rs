@@ -163,8 +163,6 @@ fn serial_does_not_update_or_reclaim_an_existing_graph_shadow_snapshot() {
     let shadow = workspace::shadow_repo_dir(&source).unwrap();
     let index = fs::read(shadow.join("index")).unwrap();
     runtime.approve().unwrap();
-    // Old Serial histories may already contain Git heads. New executions must
-    // not propagate or resolve them, even when the snapshot is still present.
     runtime
         .emit(EventKind::SourceSnapshotted { head: head.clone() })
         .unwrap();

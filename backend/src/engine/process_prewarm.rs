@@ -96,7 +96,7 @@ pub(crate) fn warm_direct() {
 }
 
 fn is_direct(request: &PiRequest<'_>) -> bool {
-    request.role == PiRole::NodeAgent && super::request_agent_kind(request) == Some("serial")
+    request.role == PiRole::NodeAgent && request.binding.agent_kind == Some(super::AgentKind::Serial)
 }
 
 pub(super) fn request_for_turn(request: &PiRequest<'_>, refill: bool) {

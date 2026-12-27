@@ -388,15 +388,15 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
               beginScroll={beginWorkspaceDetailsScroll}
             >
               <div className="session-details-row">
-                <p>Start Time: {formatSessionStartTime(serialSession.startedAt ?? serialExecution?.startedAt)}</p>
-                <p>Time Took: <ExecutionTimeTookText execution={serialExecution} priorDurationSeconds={serialSession.priorDurationSeconds} /></p>
+                <span>Start Time: {formatSessionStartTime(serialSession.startedAt ?? serialExecution?.startedAt)}</span>
+                <span>Time Took: <ExecutionTimeTookText execution={serialExecution} priorDurationSeconds={serialSession.priorDurationSeconds} /></span>
               </div>
               <SessionTokenUsage usage={serialUsage} context={serialContext}
                 modelInfo={serialModelInfo} showTokens={showSerialTokenUsage} />
               {serialRetryModelInfo && (
                 <div className="session-details-row">
-                  <p>{t("重试时使用的模型：{0}", serialRetryModelInfo.model)}</p>
-                  <p>{t("重试时使用的思维等级：{0}", serialRetryModelInfo.thinkingLevel)}</p>
+                  <span>{t("重试时使用的模型：{0}", serialRetryModelInfo.model)}</span>
+                  <span>{t("重试时使用的思维等级：{0}", serialRetryModelInfo.thinkingLevel)}</span>
                 </div>
               )}
             </WorkspaceDetailsPanel>
@@ -619,6 +619,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
         repository={config?.repository}
         runId={state.runId}
         node={isSerialExecution ? state.graph.nodes[0]?.id : undefined}
+        nodeSessionId={isSerialExecution ? serialExecution?.sessionId : undefined}
         conversationModel
         planMode={effectiveRouteType === "serial" ? "serial" : effectiveRouteType === "graph" ? "graph" : undefined}
         draftStore={composerDrafts}

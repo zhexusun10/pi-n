@@ -2,7 +2,6 @@ import type { EditSession } from "../features/conversation/application/editSessi
 import type { EditMessage } from "../features/conversation/application/submission";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranscriptCardExpansion } from "../hooks/useTranscriptCardExpansion";
-import { stripPlannerContext } from "../services/plannerText";
 import type { ChatMessage, TranscriptItem } from "../types";
 import { VirtualizedList } from "./VirtualizedList";
 import { visibleTranscriptRows, activitySummaryAnchor, matchActivitySummary, stabilizeActivitySummaryIds, type ActivitySummaryAnchor } from "../services/transcriptLayout";
@@ -44,7 +43,7 @@ const PlannerRow = memo(function PlannerRow({ item, streaming, locked, editing, 
   const revealInitial = useCardAppear(streaming && item.type === "text" ? item.id : undefined, streaming);
   if (item.role === "user") {
     const message: ChatMessage = { id: item.id, parentId: null, role: "user",
-      text: stripPlannerContext(item.content || ""), images: item.images, files: item.files };
+      text: item.content || "", images: item.images, files: item.files };
     return <AnimatedUserTurn id={item.id} animateAppear={item.animateAppear}
       className="chat-message-row user planner-user-turn">
       <EditableUserBubble text={message.text} timestamp={item.timestamp} images={item.images} files={item.files}

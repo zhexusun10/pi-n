@@ -1,5 +1,6 @@
 import { expect } from "@playwright/test";
 import { fixtureFileChanges } from "./current-api.mjs";
+import { routeFixtureApi } from "./ui-api.mjs";
 import { registerUiFixtureServer } from "./ui-fixture-server.mjs";
 
 export async function expectClosed(page, trigger) {
@@ -54,7 +55,7 @@ export function registerWorkspaceChanges(file) {
     await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
     const errors = [];
     let page;
-    await context.route("**/api/*", async route => {
+    await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       if (command === "get_execution_output" && getExecutionOutput) {
         const result = await getExecutionOutput(route.request().postDataJSON());

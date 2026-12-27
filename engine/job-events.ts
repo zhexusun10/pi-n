@@ -125,7 +125,8 @@ export function jobResult(id: string, job: Job, end: JobEnd) {
 
 export function launchId(message: JobIdentity & { isError?: boolean; details?: unknown }) {
   const details = message.details as { jobId?: string; backgroundStatus?: string } | undefined;
-  if (message.isError || !message.toolCallId || typeof details?.jobId !== 'string' || !details.jobId) return;
+  if (message.isError !== false || typeof message.toolCallId !== 'string' || !message.toolCallId ||
+      typeof details?.jobId !== 'string' || !details.jobId) return;
   if ((message.toolName === 'codemode' || message.toolName === 'bash') && details.backgroundStatus === 'launched') return details.jobId;
 }
 
@@ -139,7 +140,7 @@ export function undeliveredJobs(manager: ExtensionContext['sessionManager']) {
   for (const entry of entries) {
     if (entry.type !== 'message' || entry.message.role !== 'toolResult') continue;
     const id = launchId(entry.message);
-    if (!id) continue;
+    if (!id || jobs.has(id)) continue;
     const { toolName, toolCallId, timestamp } = entry.message;
     jobs.set(id, { toolName, toolCallId, timestamp });
   }

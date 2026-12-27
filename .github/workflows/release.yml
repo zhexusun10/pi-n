@@ -376,6 +376,14 @@ jobs:
           cat <<EOF > release-notes.md
           # Pi^n ${RELEASE_TAG}
 
+          EOF
+          node --input-type=module >> release-notes.md <<'NODE'
+          import { readFileSync } from 'node:fs';
+          import { releaseUpgradeNotice } from './scripts/desktop-updater-manifest.mjs';
+          const notice = releaseUpgradeNotice(readFileSync('CHANGELOG.md', 'utf8'), process.env.RELEASE_TAG);
+          if (notice) console.log(notice);
+          NODE
+          cat <<EOF >> release-notes.md
           ### Desktop App (Recommended)
 
           | Platform | Download |

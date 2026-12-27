@@ -87,10 +87,10 @@ export function PlannerSessionDetails({ state, failedPlanning, config, envOverri
   const showPlannerTokenUsage = plannerUsageThrough.latest || plannerUsageThrough.complete;
 
   return <>
-    <p>Workspace: {plannerWorkspace || config.repository || "preparing workspace…"}</p>
+    <span>Workspace: {plannerWorkspace || config.repository || "preparing workspace…"}</span>
     <div className="session-details-row">
-      <p>Start Time: {formatSessionStartTime(plannerStartTime)}</p>
-      <p>Time Took: <PlannerTimeTookText isPlanning={isPlanning} startedAt={plannerLiveTurnStart} durationSeconds={plannerRole?.durationSeconds} priorDurationSeconds={plannerSession.priorDurationSeconds} /></p>
+      <span>Start Time: {formatSessionStartTime(plannerStartTime)}</span>
+      <span>Time Took: <PlannerTimeTookText isPlanning={isPlanning} startedAt={plannerLiveTurnStart} durationSeconds={plannerRole?.durationSeconds} priorDurationSeconds={plannerSession.priorDurationSeconds} /></span>
     </div>
     <SessionTokenUsage usage={plannerUsage} context={displayedPlannerContext}
       modelInfo={plannerModelInfo} showTokens={showPlannerTokenUsage} />

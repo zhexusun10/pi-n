@@ -3,10 +3,12 @@ import { useConfigPersistence, type UseConfigPersistenceOptions } from "../../ho
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { applyModelConfig } from "../../modelConfig";
 import { setCompileModeHidden } from "../../services/displayPreferences";
-import { readStorageJson, readStorageString, STORAGE_KEYS, writeStorageJson, writeStorageString } from "../../services/appStorage";
+import { readStorageJson, readStorageString, runStorageKey, STORAGE_KEYS, writeStorageJson, writeStorageString } from "../../services/appStorage";
 import { normalizeWorkspacePath, snapshotBelongsToWorkspace } from "../../services/workspaceConversations";
 import { defaultConfig, normalizeMaxFeedback, normalizeMaxParallel, type Bootstrap, type Config, type ConversationModelConfig, type Snapshot, type WorkspaceDirectory } from "../../types";
 import type { WorkspaceStore } from "../workspace/workspaceStore";
+
+const dataNoticeKey = (path: string) => runStorageKey("pi_n_previous_store_seen", path);
 
 function normalized(config: Config): Config {
   return {
@@ -39,6 +41,7 @@ export function useSettings(workspace: WorkspaceStore, stateRunId: string) {
   const [repoInfo, setRepoInfo] = useState<WorkspaceDirectory | null>(null);
   const [envOverrides, setEnvOverrides] = useState<Record<string, string>>({});
   const [dataPath, setDataPath] = useState(() => normalizeWorkspacePath(readStorageString(STORAGE_KEYS.dataPath) || ""));
+  const [previousDataPath, setPreviousDataPath] = useState<string>();
   const [isBootstrapReady, setIsBootstrapReady] = useState(false);
   const acceptedSettingsRef = useRef<Config | null>(null);
   const displayedRunIdRef = useRef(stateRunId);
@@ -50,11 +53,16 @@ export function useSettings(workspace: WorkspaceStore, stateRunId: string) {
   }, [config.repository, isBootstrapReady]);
 
   function restore(data: Bootstrap, repository: string, info: WorkspaceDirectory | null, acceptedAtStart: Config | null) {
-    if (data.dataPath) {
-      const path = normalizeWorkspacePath(data.dataPath);
+    const path = data.dataPath && normalizeWorkspacePath(data.dataPath);
+    if (path) {
       setDataPath(path);
       writeStorageString(STORAGE_KEYS.dataPath, path);
     }
+    // The server reports a switch only on the first boot. Remember dismissal
+    // across reloads of that same server, scoped to the new store.
+    const previous = data.previousDataPath;
+    const unseen = path && typeof previous === "string" && previous && readStorageString(dataNoticeKey(path)) !== previous;
+    setPreviousDataPath(unseen ? previous : undefined);
     if (data.envOverrides) setEnvOverrides(data.envOverrides);
     setRepoInfo(info);
     // A settings save accepted while bootstrap was in flight wins over disk.
@@ -70,6 +78,11 @@ export function useSettings(workspace: WorkspaceStore, stateRunId: string) {
     writeStorageJson(STORAGE_KEYS.config, next);
     return { accepted, next };
   }
+
+  const dismissDataNotice = useStableCallback(() => {
+    if (previousDataPath) writeStorageString(dataNoticeKey(dataPath), previousDataPath);
+    setPreviousDataPath(undefined);
+  });
 
   function bindDiscovered(info: WorkspaceDirectory, initial: Config) {
     const next = { ...(acceptedSettingsRef.current ?? initial), repository: info.path };
@@ -94,7 +107,7 @@ export function useSettings(workspace: WorkspaceStore, stateRunId: string) {
 
   return {
     config, setConfig, defaultSettings, setDefaultSettings, repoInfo, envOverrides, setEnvOverrides,
-    dataPath, setDataPath, isBootstrapReady, setIsBootstrapReady, acceptedSettingsRef, displayedRunIdRef,
+    dataPath, setDataPath, previousDataPath, dismissDataNotice, isBootstrapReady, setIsBootstrapReady, acceptedSettingsRef, displayedRunIdRef,
     stateRunId, restore, bindDiscovered, selectRepository, selectConversation, snapshotModelConfig,
   };
 }

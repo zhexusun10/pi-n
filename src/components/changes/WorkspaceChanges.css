@@ -182,7 +182,7 @@
 
 @container workspace-stage (width > 720px) {
   .main-view-stage > .landing-screen:has(+ .graph-pane-presence:not([inert])) {
-    width: clamp(280px, var(--workbench-left-width), min(85%, 100% - 320px));
+    width: clamp(280px, var(--workbench-left-width), 100% - var(--workbench-right-min));
   }
 
   @media (prefers-reduced-motion: no-preference) {

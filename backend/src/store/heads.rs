@@ -96,14 +96,11 @@ pub(super) fn validate(db: &Connection) -> Result<(), String> {
                  ) AS e FULL JOIN run_heads AS h ON e.run_id=h.run_id
                  WHERE h.first_sequence IS NOT e.first_seq OR h.last_sequence IS NOT e.last_seq
                     OR h.event_count IS NOT e.n
-             )
-             AND (SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN
-                ('head_append','head_backfill','head_delete','head_repair','head_rekey','head_hide',
-                 'head_unhide','image_repair','image_delete','log_repair','log_delete'))=11",
+             )",
         [], |row| row.get(0),
     ).map_err(|error| error.to_string())?;
     if !valid {
-        return Err("missing or inconsistent Run heads or maintenance triggers".into());
+        return Err("missing or inconsistent Run heads".into());
     }
     Ok(())
 }

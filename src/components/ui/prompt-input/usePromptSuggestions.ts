@@ -1,13 +1,14 @@
 import { fileMention } from "../../../utils/fileDrop";
-import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
 import { t } from "../../../i18n";
 import { workspaceCatalog } from "../../../services/backend/catalog";
-import { slashQuery } from "../../../services/composerCommands";
 import { startVisibilityPolling } from "../../../services/visibilityPolling";
-import type { SkillItem } from "../../../types";
 import type { SuggestionCandidate } from "./shared";
+import type { PiEditor } from "./usePiEditor";
+import { usePiCompletions } from "./usePiCompletions";
 
 interface ComposerCommandSuggestions {
+  query: string | undefined;
   argumentMode: boolean;
   notice: string;
   ui: unknown;
@@ -20,17 +21,19 @@ interface ComposerCommandSuggestions {
 }
 
 interface UsePromptSuggestionsParams {
+  piEditor: PiEditor;
+  typedSlash: boolean;
+  composing: boolean;
   repository?: string;
   draftText: string;
-  commandText: string;
   currentText: string;
   cursorPos: number;
   disabled: boolean;
   isBusy: boolean;
   commandError: string;
   commands: ComposerCommandSuggestions;
-  dismissedTrigger: { mode: "@" | "/"; start: number; query?: string } | null;
-  setDismissedTrigger: Dispatch<SetStateAction<{ mode: "@" | "/"; start: number; query?: string } | null>>;
+  dismissedTrigger: { mode: "@" | "/" | "plugin"; start: number; query?: string } | null;
+  setDismissedTrigger: Dispatch<SetStateAction<{ mode: "@" | "/" | "plugin"; start: number; query?: string } | null>>;
   setInternalValue: (value: string) => void;
   setCursorPos: (pos: number) => void;
   onChange?: (e: any) => void;
@@ -39,9 +42,9 @@ interface UsePromptSuggestionsParams {
 }
 
 export function usePromptSuggestions({
+  piEditor, typedSlash, composing,
   repository,
   draftText,
-  commandText,
   currentText,
   cursorPos,
   disabled,
@@ -56,8 +59,8 @@ export function usePromptSuggestions({
   internalTextareaRef,
   animateSendArrowRef,
 }: UsePromptSuggestionsParams) {
-  const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
-  const [workspaceSkills, setWorkspaceSkills] = useState<SkillItem[]>([]);
+  const readCatalog = () => workspaceCatalog.snapshot(repository);
+  const catalog = useSyncExternalStore(workspaceCatalog.subscribe, readCatalog, readCatalog);
   const [activeIndex, setActiveIndex] = useState<number>(0);
   const activeItemRef = useRef<HTMLDivElement | null>(null);
   const suggestionsListRef = useRef<HTMLDivElement | null>(null);
@@ -65,55 +68,12 @@ export function usePromptSuggestions({
   // scroll the list. Mouse hover must not shift the rows under the pointer.
   const keyboardNavRef = useRef(false);
 
-  const loadedRepoRef = useRef<string | null>(null);
-  const loadingRepoRef = useRef<string | null>(null);
-  const completionsGenerationRef = useRef(0);
-
-  // 惰性加载：仅当出现 @ / / 触发词且当前工作区尚未加载时才拉取数据，
-  // 避免首页挂载即全量遍历工作区文件与技能目录。
-  const loadCompletions = useCallback(async (force = false): Promise<boolean> => {
-    const key = repository || "__default__";
-    if (!force && loadedRepoRef.current === key) return true;
-    if (loadingRepoRef.current === key) return false;
-    const generation = completionsGenerationRef.current;
-    loadingRepoRef.current = key;
-    try {
-      // Wait for both reads before retrying, so one fast failure cannot
-      // start overlapping workspace scans while the other read is stalled.
-      const [files, skills] = await Promise.allSettled([
-        workspaceCatalog.listFiles(repository, force), workspaceCatalog.listSkills(repository, force),
-      ]);
-      if (generation !== completionsGenerationRef.current) return false;
-      if (files.status === "fulfilled") setWorkspaceFiles(files.value);
-      if (skills.status === "fulfilled") setWorkspaceSkills(skills.value);
-      if (files.status === "rejected") throw files.reason;
-      if (skills.status === "rejected") throw skills.reason;
-      loadedRepoRef.current = key;
-      return true;
-    } catch (err) {
-      if (generation !== completionsGenerationRef.current) return false;
-      console.warn("Failed to load completions:", err);
-      return false;
-    } finally {
-      if (generation === completionsGenerationRef.current) loadingRepoRef.current = null;
-    }
-  }, [repository]);
-
-  // 当切换工作区 repository 时，仅清空旧工作区缓存；数据推迟到触发词出现时再加载
-  useEffect(() => {
-    loadedRepoRef.current = null;
-    loadingRepoRef.current = null;
-    setWorkspaceFiles([]);
-    setWorkspaceSkills([]);
-    return () => { completionsGenerationRef.current += 1; };
-  }, [repository, loadCompletions]);
-
   // 分析光标左侧文本中是否存在 @ 或 /
   const textBeforeCursor = currentText.slice(0, cursorPos);
   const atMatch = textBeforeCursor.match(/(?:^|\s)@([^\s@]*)$/);
-  const query = cursorPos === currentText.length ? slashQuery(commandText) : undefined;
+  const query = cursorPos === currentText.length ? commands.query : undefined;
 
-  let triggerMode: "@" | "/" | null = null;
+  let triggerMode: "@" | "/" | "plugin" | null = null;
   let triggerQuery = "";
   let triggerStart = -1;
 
@@ -133,15 +93,27 @@ export function usePromptSuggestions({
     triggerStart = 0;
   }
 
+  const [forced, setForced] = useState<string>();
+  const force = forced === piEditor.revision;
+  const binding = piEditor.binding;
+  const argument = typedSlash && textBeforeCursor.match(/^\/([^\s]+) /);
+  const token = textBeforeCursor.match(/(?:^|[\s([{<])([^\s]*)$/u)?.[1] ?? "";
+  if (!triggerMode && binding && (force || (argument && binding.arguments.includes(argument[1])) ||
+    (token && binding.triggers.includes(token[0])))) {
+    triggerMode = "plugin";
+    triggerStart = argument ? argument[0].length : cursorPos - token.length;
+    triggerQuery = textBeforeCursor.slice(triggerStart);
+  }
+
   const isDismissed =
     dismissedTrigger !== null &&
     dismissedTrigger.mode === triggerMode &&
     dismissedTrigger.start === triggerStart &&
     (dismissedTrigger.query === undefined || dismissedTrigger.query === triggerQuery);
-  const showSuggestions = triggerMode !== null && !isDismissed && !disabled && !isBusy && !commandError && !commands.notice && !commands.ui;
+  const open = triggerMode !== null && !isDismissed && !disabled && !isBusy && !commandError && !commands.notice && !commands.ui;
 
   const dismissSuggestions = () => {
-    if (triggerMode) setDismissedTrigger({ mode: triggerMode, start: triggerStart, query: triggerMode === "@" ? triggerQuery : undefined });
+    if (triggerMode) setDismissedTrigger({ mode: triggerMode, start: triggerStart, query: triggerMode === "/" ? undefined : triggerQuery });
   };
 
   useEffect(() => {
@@ -154,15 +126,21 @@ export function usePromptSuggestions({
     if (!keepDismissed) setDismissedTrigger(null);
   }, [draftText, dismissedTrigger, isDismissed, setDismissedTrigger]);
 
-  // Failed metadata is retryable, not an empty completion catalog. Keep the
-  // retry bounded and stop it when the menu closes or the scope changes.
+  // Fetch on entry or catalog invalidation. A successful read publishes to
+  // the external store. Only a failed read needs a visibility-aware retry.
+  const missing = !open || commands.argumentMode ? undefined
+    : triggerMode === "@" ? !catalog.files && workspaceCatalog.listFiles
+    : triggerMode === "/" ? !catalog.skills && workspaceCatalog.listSkills : undefined;
   useEffect(() => {
-    if (triggerMode === null || !showSuggestions) return;
-    return startVisibilityPolling(async () => await loadCompletions() ? null : 2000);
-  }, [triggerMode, showSuggestions, repository, loadCompletions]);
+    if (!missing) return;
+    return startVisibilityPolling(async () => {
+      try { await missing(repository); return null; }
+      catch { return 2000; }
+    });
+  }, [missing, repository]);
 
-  const suggestions = useMemo<SuggestionCandidate[]>(() => {
-    if (!triggerMode) return [];
+  const local = useMemo<SuggestionCandidate[]>(() => {
+    if (!triggerMode || triggerMode === "plugin") return [];
     const commandItems: SuggestionCandidate[] = triggerStart === 0 ? commands.suggestions.map(item => ({
       ...item, id: `command-${item.value}`, type: "command", _score: item.score,
       isModel: commands.argumentMode && item.value.startsWith("/model "),
@@ -174,7 +152,7 @@ export function usePromptSuggestions({
       const items: SuggestionCandidate[] = [];
 
       // 项目工作区源码文件（严格排除技能内部文件与隐藏目录）
-      const validFiles = workspaceFiles.filter((file) => {
+      const validFiles = (catalog.files ?? []).filter((file) => {
         const lower = file.toLowerCase();
         return (
           !lower.startsWith(".agents/") &&
@@ -242,7 +220,7 @@ export function usePromptSuggestions({
           id: `file-${f.file}`,
           type: "file",
           title: f.fileName,
-          subtitle: f.dir ? `${f.dir}/` : f.file,
+          subtitle: f.dir ? `${f.dir}/` : undefined,
           value: `${fileMention(f.file)} `,
           badge: ext,
           _score: f.score,
@@ -254,7 +232,7 @@ export function usePromptSuggestions({
 
     if (triggerMode === "/") {
       const q = triggerQuery.toLowerCase().replace(/^skill:/, "");
-      const scoredSkills = workspaceSkills
+      const scoredSkills = (catalog.skills ?? [])
         .map((skill) => {
           const lowerName = skill.name.toLowerCase();
           const lowerDesc = skill.description.toLowerCase();
@@ -300,7 +278,23 @@ export function usePromptSuggestions({
     }
 
     return [];
-  }, [triggerMode, triggerQuery, triggerStart, workspaceFiles, workspaceSkills, commands.suggestions, commands.argumentMode]);
+  }, [triggerMode, triggerQuery, triggerStart, catalog, commands.suggestions, commands.argumentMode]);
+
+  const remote = open && !composing && (triggerMode === "plugin" || !!binding?.providers);
+  const pi = usePiCompletions(piEditor, remote, force, local, textBeforeCursor.slice(triggerStart), (value, caret) => {
+    setInternalValue(value);
+    setCursorPos(caret);
+    onChange?.({ target: { value } });
+    setDismissedTrigger(null);
+    requestAnimationFrame(() => {
+      const el = internalTextareaRef.current;
+      if (!el || el.value !== value) return;
+      el.focus();
+      el.setSelectionRange(caret, caret);
+    });
+  });
+  const suggestions = (remote && pi.items) || local;
+  const showSuggestions = open && !composing && (triggerMode !== "plugin" || suggestions.length > 0);
 
   useEffect(() => {
     setActiveIndex(0);
@@ -320,6 +314,7 @@ export function usePromptSuggestions({
   const applySuggestion = useCallback(
     (item: SuggestionCandidate) => {
       if (!item || triggerStart === -1) return;
+      if (item.completion) { void pi.apply(item); return; }
       const before = currentText.slice(0, triggerStart);
       const after = commands.argumentMode ? "" : currentText.slice(cursorPos);
       const nextText = `${before}${item.value}${after}`;
@@ -343,10 +338,12 @@ export function usePromptSuggestions({
         }
       });
     },
-    [currentText, triggerMode, triggerStart, triggerQuery, cursorPos, onChange, commands.argumentMode, setInternalValue, setCursorPos, setDismissedTrigger, internalTextareaRef, animateSendArrowRef]
+    [currentText, triggerMode, triggerStart, triggerQuery, cursorPos, onChange, commands.argumentMode, setInternalValue, setCursorPos, setDismissedTrigger, internalTextareaRef, animateSendArrowRef, pi]
   );
 
   return {
+    forceCompletion: binding?.providers && !force && currentText && !showSuggestions
+      ? () => { setDismissedTrigger(null); setForced(piEditor.revision); } : undefined,
     triggerMode,
     triggerQuery,
     triggerStart,

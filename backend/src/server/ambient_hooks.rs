@@ -568,12 +568,14 @@ mod tests {
         };
         assert!(submit_direct_wake(&service, live, "stale".into(), || panic!("retired")).is_err());
         assert_eq!(service.runtime.lock().unwrap().state.event_cursor(), paused.seen);
-        submit_direct_wake(&service, paused, "next".into(), || {
+        submit_direct_wake(&service, paused, "  /goal next".into(), || {
             service.runtime.lock().unwrap().pause(true).unwrap();
         }).unwrap();
         let rt = service.runtime.lock().unwrap();
         assert!(rt.state.paused);
-        assert_eq!(rt.state.nodes["task"].pending_messages.len(), 1);
+        let pending = &rt.state.nodes["task"].pending_messages;
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].literal_slash, "Hook text must not invoke a Pi command");
         service.driving.store(false, Ordering::SeqCst);
     }
 
@@ -862,7 +864,6 @@ mod tests {
             .query_row("SELECT error FROM deliveries", [], |r| r.get(0))
             .unwrap();
         assert_eq!(stored, compact::INVALID_REPLY);
-        // Existing rows predate sanitization. Do not return their raw errors on replay.
         db.execute(
             "UPDATE deliveries SET error='Invalid handler response: PRIVATE_MARKER'",
             [],
@@ -1117,6 +1118,17 @@ impl DirectWake {
     }
 }
 
+// A Hook delivers message text, never a command invocation. Controls trim
+// the instruction before dispatch, so check the same leading character.
+fn wake_input(action: ControlAction, run: &str, request_id: &str, prompt: String) -> ControlRequest {
+    ControlRequest {
+        request_id: Some(request_id.into()),
+        literal_slash: Some(prompt.trim_start().starts_with('/')),
+        instruction: Some(prompt),
+        ..ControlRequest::new(action, Some(run.into()))
+    }
+}
+
 fn submit_direct_wake(
     target: &Arc<Service>,
     wake: DirectWake,
@@ -1129,9 +1141,7 @@ fn submit_direct_wake(
         ControlRequest {
             node: Some("task".into()),
             execution_id: execution,
-            instruction: Some(prompt),
-            request_id: Some(request_id.clone()),
-            ..ControlRequest::new(ControlAction::Intervene, Some(run.clone()))
+            ..wake_input(ControlAction::Intervene, &run, &request_id, prompt)
         },
         target,
     )?;
@@ -1228,9 +1238,7 @@ fn deliver(
             let receipt = dispatch_control(
                 ControlRequest {
                     planning_id: Some(planning_id.clone()),
-                    request_id: Some(request_id.clone()),
-                    instruction: Some(prompt),
-                    ..ControlRequest::new(ControlAction::SteerPlanner, Some(run.into()))
+                    ..wake_input(ControlAction::SteerPlanner, run, &request_id, prompt)
                 },
                 &target,
             )?;
@@ -1252,7 +1260,9 @@ fn deliver(
         continue_planning_id: None,
         edit_sequence: None,
         extension_draft_id: None,
-        literal_slash: None,
+        command_instance: None,
+        request_id: None,
+        literal_slash: Some(true),
     })?;
     turn.submit(
         &target,

@@ -420,7 +420,7 @@ const RunStatus = React.memo(function RunStatus({ pinColor, working, hookTarget,
   if (!hookTarget) return dot;
   return (
     <span className={`run-hook-status${showDot ? " has-dot" : ""}`}>
-      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor"
+      <svg width="15" height="15" viewBox="0 0 14 14" fill="none" stroke="currentColor"
         strokeLinecap="round" strokeLinejoin="round" role="img" aria-label={t("由 Ambient Hook 触发")}>
         <circle cx="7" cy="7" r="6" />
         <path d="M7 3.5V7l-1.65 1.65" />
@@ -559,7 +559,7 @@ function ThemeButton() {
   const Icon = dark ? Moon : Sun;
   return (
     <button type="button" className="sidebar-theme-btn" onClick={toggleDarkMode} aria-label={label} aria-description={description}>
-      <Icon size={15} aria-hidden="true" />
+      <Icon size={16} aria-hidden="true" />
     </button>
   );
 }
@@ -590,7 +590,7 @@ function SidebarSectionHeader({
               aria-controls={listId}
               onClick={onToggle}
             >
-              <ChevronDown size={15} aria-hidden="true" />
+              <ChevronDown size={16} aria-hidden="true" />
             </button>
             {!folded && children}
           </div>
@@ -1165,7 +1165,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           hookTarget={!!hookTargets?.has(id)} reduceMotion={reduceMotion} />
         <RunTitle id={id} text={labelText} working={isThisRunActive} />
         {selection && (
-          <span className="run-selection-mark" aria-hidden="true">{selection.has(id) && <Check size={11} strokeWidth={3} />}</span>
+          <span className="run-selection-mark" aria-hidden="true">{selection.has(id) && <Check size={12} strokeWidth={3} />}</span>
         )}
       </RunItem>
     );
@@ -1299,7 +1299,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             disabled={isOpeningProject}
             aria-busy={isOpeningProject}
           >
-            {isOpeningProject ? <Loader2 size={15} className="sidebar-btn-spin" /> : <Plus size={16} />}
+            {isOpeningProject ? <Loader2 size={16} className="sidebar-btn-spin" /> : <Plus size={17} />}
           </button>
         )}
       >
@@ -1310,7 +1310,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           aria-pressed={showArchivedProjects}
           onClick={toggleArchivedProjects}
         >
-          <ArchiveDrawer size={15} />
+          <ArchiveDrawer size={16} />
         </button>
       </SidebarSectionHeader>
 
@@ -1360,7 +1360,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             aria-label={t("新建对话")}
             onClick={handleNewConversationClick}
           >
-            <Plus size={16} />
+            <Plus size={17} />
           </button>
         )}
       >
@@ -1371,11 +1371,11 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           aria-pressed={showArchivedRuns}
           onClick={toggleArchivedRuns}
         >
-          <ArchiveDrawer size={15} />
+          <ArchiveDrawer size={16} />
         </button>
         <button type="button" className="icon-tiny-btn" aria-label={t("选择对话")}
           disabled={!selectableIds.length} onClick={beginSelection}>
-          <ListChecks size={15} />
+          <ListChecks size={16} />
         </button>
         {onOpenSearch && (
           <button
@@ -1384,7 +1384,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             aria-label={t("搜索当前项目对话 (⌘G / Ctrl+G)")}
             onClick={onOpenSearch}
           >
-            <Search size={14} />
+            <Search size={15} />
           </button>
         )}
       </SidebarSectionHeader>}
@@ -1451,7 +1451,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           onClick={onOpenSettings}
           aria-label={t("设置")}
         >
-          <Settings2 size={15} />
+          <Settings2 size={16} />
           <span>{t("设置")}</span>
           {hasUpdateAvailable && (
             <i className="sidebar-update-dot" aria-hidden="true" title={t("发现新版本")} />

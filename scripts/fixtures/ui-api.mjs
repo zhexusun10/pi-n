@@ -73,7 +73,7 @@ function fixtureResult(command, request, result) {
 
 // One synthetic sidecar per fixture. Keep probes separate from business
 // handlers (including stalled bootstrap and held stream replies).
-export function routeFixtureApi(target, handler) {
+export function routeFixtureApi(target, handler, { sessionUi = false, pendingOpening = false } = {}) {
   return target.route("**/api/*", route => {
     const request = route.request();
     const headers = request.headers();
@@ -89,6 +89,18 @@ export function routeFixtureApi(target, handler) {
         ...options.headers,
       },
     });
+    // Most fixtures have no running Pi. Keep background display reads out of
+    // command/receipt assertions unless the fixture supplies its own display.
+    if (command === "extension_command" && !pendingOpening && request.postDataJSON().operation === "pending_opening") {
+      assert.equal(headers["x-pi-n-operation"], undefined);
+      return fulfill({ json: { result: null } });
+    }
+    if (command === "session_ui" && !sessionUi) {
+      assert.equal(headers["x-pi-n-operation"], undefined);
+      const { operation } = request.postDataJSON();
+      assert.ok(operation === "home" || operation === "run");
+      return fulfill({ json: { result: operation === "home" ? { graph: [], serial: [] } : [] } });
+    }
     if (command === "operation_epoch") {
       assert.equal(request.method(), "POST");
       assert.equal(headers["content-type"], BROWSER_API_MEDIA_TYPE);

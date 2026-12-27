@@ -341,6 +341,25 @@ fn extractor_resolves_partial_tags_before_indexing_terminal_or_fallback_text() {
 }
 
 #[test]
+fn extractor_keeps_source_examples_inside_the_final_answer() {
+    let answer = concat!(
+        "Example\n",
+        r#"{"type":"pi_n_planning_source","planningId":"example"}"#, "\n",
+        r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"inner"}]}}"#,
+    );
+    for streamed in [true, false] {
+        let mut extractor = AssistantTextExtractor::default();
+        if streamed {
+            extractor.push_line(&serde_json::json!({"type":"message_end",
+                "message":{"role":"assistant","content":[{"type":"text","text":answer}]}}).to_string());
+        }
+        extractor.push_line(crate::transcript::FINAL_RESPONSE_MARKER);
+        for line in answer.lines() { extractor.push_line(line); }
+        assert_eq!(extractor.finish(), [answer]);
+    }
+}
+
+#[test]
 fn extractor_keeps_partial_streamed_text_when_aborted_without_message_end() {
     let log = [
             r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#,

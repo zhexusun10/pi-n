@@ -453,6 +453,8 @@ test("composer tool icons stay on fixed device pixels at fractional Windows scal
     });
     const settled = frames.at(-1);
     assert.ok(settled.pill[2] > frames[0].pill[2], "the pill expands to reveal the tools");
+    assert.equal(new Set(frames.map(frame => frame.pill[2])).size, 2,
+      "only the backdrop animates; the toolbar lays out at the closed and open widths");
     for (const frame of frames) {
       assert.deepEqual(frame.trigger, frames[0].trigger, "the plus icon fades without scaling or shifting");
       for (const [index, item] of frame.items.entries()) {

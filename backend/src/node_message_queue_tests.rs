@@ -363,7 +363,6 @@ fn node_input_recovery_mixed_messages_preserve_fifo_images_and_identical_turns()
             .unwrap();
         runtime = reopen_input_runtime(runtime);
         if legacy {
-            // Historical starts had claims, but no complete bound input.
             runtime
                 .state
                 .events

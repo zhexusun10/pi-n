@@ -116,9 +116,9 @@ def install():
     class Trial(run.Trial):
         def author_hook(self,arm,description,selected=False):
             b=self.b
-            draft=b.api("ambient_hook_draft",repository=str(self.repo),
-                        sourceRunId=self.source if selected else b.author,modelCatalog=True)
-            require(draft.get("currentRunId")== (self.source if selected else b.author),"wrong-draft")
+            source=self.source if selected else b.author
+            draft=b.hook_draft(self.repo,source)
+            require(draft.get("currentRunId")==source,"wrong-draft")
             self.manifest=Path(draft["definitionPath"])
             self.local=Path(draft["localData"])
             self.conn=self.manifest.with_name("connection.json")
@@ -272,7 +272,7 @@ def install():
         def business(self,arm):
             b=self.b
             name=self.case
-            b.api("save_config",config=dict(repository=str(self.repo),**PROFILE))
+            b.save_profile(self.repo, PROFILE)
             with feed() as web:
                 selected=name=="pickup"
                 if selected or name=="packages":

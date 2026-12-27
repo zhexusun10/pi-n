@@ -80,9 +80,8 @@ impl Sink {
                         if event.is_none() {
                             return;
                         }
-                        // Keep the supervisor from restarting a producer that
-                        // exited immediately after its final line. Failed
-                        // deliveries release the permit and can be retried.
+                        // Do not consume subsequent lines until this final
+                        // handoff succeeds or releases its permit on failure.
                         if finish && code == 202 {
                             while !self.stopped.load(Ordering::Acquire)
                                 && completion::pending(&self.id)

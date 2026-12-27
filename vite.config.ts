@@ -97,6 +97,19 @@ export default defineConfig({
       "/api": {
         target: `http://127.0.0.1:${process.env.PI_N_PORT || "1421"}`,
         changeOrigin: true,
+        configure(proxy) {
+          const mediaType = process.env.PI_N_WEB_DEV_MEDIA_TYPE;
+          if (isDesktopDev || !mediaType) return;
+          // Only npm run dev pins Piⁿ JSON POSTs. Never promote plain browser
+          // form submissions or generic JSON to API requests.
+          proxy.on("proxyReq", (outgoing, request) => {
+            if (request.method !== "POST" || !request.url?.startsWith("/api/")) return;
+            const type = request.headers["content-type"] ?? "";
+            if (/^application\/vnd\.pi-n\.v[1-9]\d*\.[a-f0-9]{64}\+json$/i.test(type)) {
+              outgoing.setHeader("Content-Type", mediaType);
+            }
+          });
+        },
       },
     },
   },

@@ -1707,7 +1707,7 @@ try {
     if (!macos) await page.locator('.initial-query-scroll').evaluate(el => { el.scrollTop = 0; });
     await page.waitForTimeout(150);
     assert.equal(await collapseCards.getAttribute('aria-pressed'), 'true');
-    const palette = await page.locator('.prompt-box-suggestions-popover').boundingBox();
+    const palette = await page.locator('.prompt-session-suggestions').boundingBox();
     const footer = await collapseCards.boundingBox();
     assert.ok(palette.y >= footer.y + footer.height, 'command palette must clear the last reply');
     await captureComposer('terminal');

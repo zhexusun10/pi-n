@@ -824,6 +824,126 @@ test('execution v1 feedback survives replacement but never escapes to the provid
   assert.doesNotMatch(JSON.stringify(requests), /piNFeedbackId|pi-n-v1:/);
 });
 
+test('Planner context is bound to the admitted opening or queued message and cannot be borrowed by another turn', async t => {
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage, contentText } = await import('../pi/packages/ai/src/index.ts');
+  const previous = process.env.PI_N_MODE;
+  t.after(() => { if (previous === undefined) delete process.env.PI_N_MODE; else process.env.PI_N_MODE = previous; });
+  const id = '11111111-1111-4111-8111-111111111111';
+  const rework = (requestId: string | null, note = '补充说明') =>
+    mailboxFrame({ kind: 'plannerRework', literal: false, requestId, note, text: 'same' });
+  const review = mailboxFrame({ kind: 'plannerReview', text: 'same' });
+  process.env.PI_N_MODE = 'node';
+  const node = await createHarness({ host: { transport: 'mailbox' } });
+  t.after(node.cleanup);
+  await node.session.bindExtensions({ mode: 'rpc' });
+  for (const frame of [rework(null), review]) {
+    await assert.rejects(node.session.prompt(frame, { source: 'rpc' }), /Planner context/);
+  }
+  process.env.PI_N_MODE = 'planner';
+  const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [createWorkspacePolicy()] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  await assert.rejects(h.session.prompt(rework(id), { source: 'rpc' }), /Planner context/);
+  await assert.rejects(h.session.prompt(rework(null), queueOptions()), /Planner context/);
+  await assert.rejects(h.session.prompt(review, queueOptions()), /Planner context/);
+  await assert.rejects(h.session.prompt(rework(null, ' '), { source: 'rpc' }), /mailbox frame/);
+  await assert.rejects(h.session.prompt(rework('not-an-id'), queueOptions()), /mailbox frame/);
+  const requests: string[][] = [];
+  h.setResponses([0, 1, 2].map(index => async ({ messages }) => {
+    requests.push(messages.flatMap(m => m.role === 'user' ? [contentText(m.content)] : []));
+    if (!index) await h.session.prompt(rework(id), queueOptions());
+    return fauxAssistantMessage('done');
+  }));
+  await h.session.prompt('same', { source: 'rpc' });
+  await h.session.prompt('same', { source: 'rpc' });
+  assert.deepEqual(requests, [['same'], ['same', '补充说明\n\nsame'], ['same', '补充说明\n\nsame', 'same']]);
+  assert.deepEqual(getUserTexts(h), ['same', 'same', 'same']);
+  const users = h.sessionManager.getBranch().flatMap(e => e.type === 'message' && e.message.role === 'user' ? [e.message] : []);
+  assert.deepEqual(users.map(m => 'piNPlannerContext' in m ? m.piNPlannerContext : undefined),
+    [undefined, { kind: 'rework', note: '补充说明' }, undefined]);
+  assert.deepEqual(users.map(m => 'piNPlannerSteerId' in m ? m.piNPlannerSteerId : undefined), [undefined, id, undefined]);
+});
+
+for (const route of ['default', 'steer', 'followUp', 'chain', 'input', 'late'] as const)
+test(`native Pi extension and Planner guidance follow actual admission: ${route}`, { timeout: 10000 }, async t => {
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage, contentText } = await import('../pi/packages/ai/src/index.ts');
+  const previous = process.env.PI_N_MODE;
+  process.env.PI_N_MODE = 'planner';
+  t.after(() => { if (previous === undefined) delete process.env.PI_N_MODE; else process.env.PI_N_MODE = previous; });
+  const args: string[] = [], requests: string[][] = [];
+  const ended = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [createWorkspacePolicy(), pi => {
+    pi.on('input', event => {
+      if (route !== 'input' || event.source !== 'rpc' || event.text !== 'hello') return;
+      args.push(event.text);
+      pi.sendUserMessage('expanded ' + event.text);
+      return { action: 'handled' };
+    });
+    pi.registerCommand('inner', { handler: async text => { pi.sendUserMessage('expanded ' + text); } });
+    pi.registerCommand('sample', { handler: async text => {
+      args.push(text);
+      await Promise.resolve();
+      if (route === 'chain') pi.sendUserMessage('/inner ' + text, { expandPromptTemplates: true });
+      else if (route === 'late') void release.promise.then(() => pi.sendUserMessage('expanded ' + text));
+      else pi.sendUserMessage('expanded ' + text, route === 'steer' || route === 'followUp' ? { deliverAs: route } : undefined);
+    } });
+    pi.on('context_with_system', ({ messages }) => ({ messages: messages.map(m => m.role !== 'user' ? m :
+      { ...m, content: 'extension: ' + contentText(m.content) }) }));
+    pi.on('agent_end', () => { ended.resolve(); });
+  }] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  h.setResponses([0, 1].map(() => async ({ messages }) => {
+    requests.push(messages.flatMap(m => m.role === 'user' ? [contentText(m.content)] : []));
+    return fauxAssistantMessage('done');
+  }));
+  const results: string[] = [];
+  await h.session.prompt(mailboxFrame({ kind: 'plannerRework', text: route === 'input' ? 'hello' : '/sample hello', literal: false,
+    requestId: null, note: 'context' }), { source: 'rpc', preflightResult: value => results.push(value) });
+  release.resolve();
+  await ended.promise;
+  await h.session.waitForIdle();
+  await h.session.prompt('next', { source: 'rpc' });
+  assert.deepEqual(args, ['hello']);
+  assert.deepEqual(results, ['handled']);
+  assert.deepEqual(getUserTexts(h), ['expanded hello', 'next']);
+  const first = route === 'late' ? 'extension: expanded hello' : 'extension: context\n\nexpanded hello';
+  assert.deepEqual(requests, [[first], [first, 'extension: next']]);
+});
+
+test('Planner guidance survives deferred extension dispatch during agent_settled', { timeout: 10000 }, async t => {
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage, contentText } = await import('../pi/packages/ai/src/index.ts');
+  const previous = process.env.PI_N_MODE;
+  process.env.PI_N_MODE = 'planner';
+  t.after(() => { if (previous === undefined) delete process.env.PI_N_MODE; else process.env.PI_N_MODE = previous; });
+  const requests: string[][] = [], done = Promise.withResolvers<void>();
+  let submitted = false;
+  const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [createWorkspacePolicy(), pi => {
+    pi.on('agent_settled', async () => {
+      if (submitted) { done.resolve(); return; }
+      submitted = true;
+      await h.session.prompt(mailboxFrame({ kind: 'plannerRework', text: '/sample hello', literal: false,
+        requestId: null, note: 'context' }), { source: 'rpc' });
+    });
+    pi.registerCommand('sample', { handler: async args => { pi.sendUserMessage('expanded ' + args); } });
+  }] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  h.setResponses([0, 1].map(() => async ({ messages }) => {
+    requests.push(messages.flatMap(m => m.role === 'user' ? [contentText(m.content)] : []));
+    return fauxAssistantMessage('done');
+  }));
+  await h.session.prompt('initial', { source: 'rpc' });
+  await done.promise;
+  await h.session.waitForIdle();
+  assert.deepEqual(requests, [['initial'], ['initial', 'context\n\nexpanded hello']]);
+  assert.deepEqual(getUserTexts(h), ['initial', 'expanded hello']);
+});
+
 test('Planner stores the actual queued identity separately from literal marker text', async t => {
   const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, contentText } = await import('../pi/packages/ai/src/index.ts');
@@ -864,7 +984,7 @@ test('Planner receipts survive extension edits and cannot be copied to an ordina
   process.env.PI_N_MODE = 'planner';
   t.after(() => { if (previous === undefined) delete process.env.PI_N_MODE; else process.env.PI_N_MODE = previous; });
   const id = '11111111-1111-4111-8111-111111111111';
-  const fake = { piNRequestId: id, piNPlannerSteerId: id };
+  const fake = { piNRequestId: id, piNPlannerSteerId: id, piNPlannerContext: { kind: 'review' } };
   const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [createWorkspacePolicy(), pi => {
     pi.on('message_start', ({ message }) => {
       if (message.role === 'user') Object.assign(message, fake);
@@ -895,7 +1015,7 @@ test('Planner receipts survive extension edits and cannot be copied to an ordina
   assert.deepEqual(getUserTexts(h), ['edited opening', 'edited selected']);
   const users = h.sessionManager.getBranch().flatMap(e => e.type === 'message' && e.message.role === 'user' ? [e.message] : []);
   assert.deepEqual(users.map(m => 'piNPlannerSteerId' in m ? m.piNPlannerSteerId : undefined), [undefined, id]);
-  assert.ok(users.every(m => !('piNRequestId' in m)));
+  assert.ok(users.every(m => !('piNRequestId' in m) && !('piNPlannerContext' in m)));
 });
 
 for (const when of ['streaming', 'settled']) test(`queue uninstall preserves only previously accepted identities during ${when}`, async t => {
@@ -986,6 +1106,62 @@ test('RPC steers cannot replace a rejected opening prompt', async t => {
     ...[1, 2].map(n => assert.rejects(session.prompt(queueFrame(`later ${n}`, `12345678-1234-4123-8123-123456789ab${n}`), queueOptions()), /initial prompt/)),
   ]);
   assert.deepEqual(inputs, ['opening']);
+});
+
+test('a parked session admits autonomous extension input once and lets Pi queue the remaining calls', { timeout: 15000 }, async t => {
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
+  const h = await createHarness({ host: { transport: 'mailbox' } });
+  t.after(() => h.cleanup());
+  const events: string[] = [];
+  const options = { source: 'rpc' as const, preflightResult: (kind: string) => events.push(kind) };
+  const park = () => h.session.prompt(mailboxFrame({ kind: 'park' }), { source: 'rpc' });
+  const resume = (accept: boolean) => h.session.prompt(mailboxFrame({ kind: 'residentOpening', accept }), options);
+  await park();
+  const held = h.session.sendUserMessage('cancel me');
+  await new Promise(resolve => setImmediate(resolve));
+  await resume(false);
+  await held;
+  assert.deepEqual(getUserTexts(h), []);
+  events.length = 0;
+  const first = h.session.sendUserMessage('autonomous');
+  const second = h.session.sendUserMessage('next', { deliverAs: 'followUp' });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(h.eventsOfType('agent_start').length, 0);
+  assert.deepEqual(getUserTexts(h), []);
+  h.setResponses([fauxAssistantMessage('one'), fauxAssistantMessage('two')]);
+  await Promise.all([resume(true), first, second]);
+  assert.deepEqual(events, ['started']);
+  assert.deepEqual(getUserTexts(h), ['autonomous', 'next']);
+  await assert.rejects(resume(true), /No suspended/);
+  await park();
+  const custom = h.session.sendCustomMessage({ customType: 'timer', content: 'private', display: false }, { triggerTurn: true });
+  h.setResponses([fauxAssistantMessage('three')]);
+  await Promise.all([resume(true), custom]);
+  assert.deepEqual(events, ['started', 'started']);
+  assert.equal(h.eventsOfType('agent_start').length, 2);
+});
+
+test('only the bundled registration gets task admission when Pi assigns collision suffixes', async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const { bundledGoalRail } = await import('../engine/goal.ts');
+  const { loadPlannerFactory } = await import('../engine/pi-compat.ts');
+  const external: string[] = [];
+  const h = await createHarness({ host: { transport: 'mailbox' }, withConfiguredAuth: false, extensionFactories: [
+    pi => pi.registerCommand('goal', { handler: async args => { external.push(args); } }),
+    { path: bundledGoalRail, factory: await loadPlannerFactory(bundledGoalRail) },
+  ] });
+  t.after(() => h.cleanup());
+  const commands = h.session.extensionRunner.getRegisteredCommands().filter(c => c.name === 'goal');
+  const managed = commands.find(c => c.sourceInfo.path === bundledGoalRail)!;
+  const other = commands.find(c => c !== managed)!;
+  assert.notEqual(managed.invocationName, other.invocationName);
+  const replies: string[] = [];
+  const options = { source: 'rpc' as const, preflightResult: (status: string) => replies.push(status) };
+  await h.session.prompt('/' + other.invocationName + ' inspect', options);
+  assert.deepEqual(external, ['inspect']);
+  await assert.rejects(h.session.prompt('/' + managed.invocationName + ' launch', options), /No API key/);
+  assert.deepEqual(replies, ['handled']);
 });
 
 test('literal slash RPC bypasses both command dispatch and goal input hooks, including queued turns', async t => {

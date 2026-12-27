@@ -24,11 +24,15 @@ use std::process::Stdio;
 use crate::session_branch::{session_stamp, SessionStamp};
 
 pub mod composer;
+pub(crate) mod session_ui;
 #[cfg(not(feature = "fixture"))]
 pub(crate) mod home;
+#[cfg(not(feature = "fixture"))]
+pub(crate) mod idle;
 mod cache_usage;
 pub(crate) use cache_usage::register_cache_usage;
 mod context_stats;
+mod diagnostics;
 mod host;
 mod timing;
 pub(crate) mod mailbox;
@@ -40,7 +44,7 @@ mod tool_output;
 mod pi_adapter;
 #[cfg(all(test, feature = "fixture"))]
 mod tool_outcome_contract;
-pub(crate) use tool_output::{project_background_end, project_session_read_image};
+pub(crate) use tool_output::{project_background_end, project_inherited_message};
 
 #[cfg(not(feature = "fixture"))]
 mod lingering;
@@ -67,7 +71,7 @@ use resident::{
     retain_source_services, serial_linger_key, serial_selection, ParkedSerial,
 };
 mod request;
-pub use request::{AgentKind, PiModelConfig, PiRequest, PiRole};
+pub use request::{AgentKind, ExecutionBinding, PiModelConfig, PiRequest, PiRole, PlannerBinding};
 mod launch;
 pub use launch::run_pi;
 pub(crate) use launch::{run_pi_scoped, run_planner_turn};
@@ -82,7 +86,7 @@ mod turn;
 use turn::TurnOutcome;
 use turn::{finish_turn, run_turn};
 #[cfg(test)]
-use turn::{process_failure_tail, session_creation_warning, provider_failure, PROCESS_FAILURE_TAIL_BYTES, PROCESS_FAILURE_TAIL_LINES};
+use turn::{provider_failure, session_creation_warning};
 #[cfg(not(feature = "fixture"))]
 mod warming;
 #[cfg(not(feature = "fixture"))]
@@ -392,7 +396,8 @@ fn send_steer(
     let (tx, rx) = mpsc::channel();
     let slot = mailbox::InputSlot::claim(target, &id, acknowledge.then_some(tx))?
         .ok_or("Node execution is no longer accepting messages")?;
-    let prompt = slot.prompt(instruction, false, images.as_deref(), None);
+    let message = mailbox::rpc_prompt(instruction.into());
+    let prompt = slot.prompt(&message, images.as_deref(), Default::default());
     if acknowledge {
         prompt.wait(rx)
     } else {
@@ -528,26 +533,46 @@ pub fn clean_model_error(error: &str) -> String {
     trimmed.to_string()
 }
 
-fn process_output_channels(
+// A command may delegate after its RPC acknowledgement. Keep observing
+// that one-shot input and the session display while output delivery sleeps.
+#[derive(Clone, Default)]
+struct SessionObserver {
+    display: session_ui::View,
+    #[cfg(not(feature = "fixture"))]
+    opening: idle::Listener,
+}
+impl SessionObserver {
+    fn observe(&self, text: &str) -> bool {
+        #[cfg(not(feature = "fixture"))]
+        if self.opening.observe(text) { return true; }
+        self.display.upgrade().is_some_and(|ui| ui.observe(text))
+    }
+}
+
+fn observe_stdout(
     stdout: impl Read + Send + 'static,
-    stderr: impl Read + Send + 'static,
+    sender: crate::byte_channel::Sender<(bool, String)>,
     parked: Arc<AtomicBool>,
     keep_draining: bool,
     usage_owner: Option<cache_usage::Owner>,
-) -> host::Pipe {
-    let (sender, receiver) = host::pipe();
-    let error_sender = sender.clone();
-    let stdout_parked = Arc::clone(&parked);
+    observer: SessionObserver,
+) {
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         for line in reader.by_ref().lines() {
             let text = line.unwrap_or_else(|error| error.to_string());
-            if usage_owner.as_ref().is_some_and(|owner| owner.observe(&text)) || stdout_parked.load(Ordering::Acquire) {
+            if observer.observe(&text)
+                || usage_owner.as_ref().is_some_and(|owner| owner.observe(&text))
+                || parked.load(Ordering::Acquire)
+            {
                 continue;
             }
             if sender.send((false, text)).is_err() {
                 break;
             }
+        }
+        if let Some(ui) = observer.display.upgrade() {
+            ui.clear();
         }
         // Held Planner services inherit these pipes. Keep consuming after the
         // turn's receiver closes so logging cannot kill them with a broken pipe.
@@ -555,6 +580,18 @@ fn process_output_channels(
             let _ = std::io::copy(&mut reader, &mut std::io::sink());
         }
     });
+}
+
+fn process_output_channels(
+    stdout: impl Read + Send + 'static,
+    stderr: impl Read + Send + 'static,
+    parked: Arc<AtomicBool>,
+    keep_draining: bool,
+    usage_owner: Option<cache_usage::Owner>,
+    observer: SessionObserver,
+) -> host::Pipe {
+    let (sender, receiver) = host::pipe();
+    observe_stdout(stdout, sender.clone(), parked.clone(), keep_draining, usage_owner, observer);
     thread::spawn(move || {
         let mut reader = BufReader::new(stderr);
         for line in reader.by_ref().lines() {
@@ -562,7 +599,7 @@ fn process_output_channels(
             if parked.load(Ordering::Acquire) {
                 continue;
             }
-            if error_sender.send((true, text)).is_err() {
+            if sender.send((true, text)).is_err() {
                 break;
             }
         }
@@ -580,24 +617,11 @@ fn process_output_channels_with_forwarder(
     parked: Arc<AtomicBool>,
     keep_draining: bool,
     usage_owner: Option<cache_usage::Owner>,
+    observer: SessionObserver,
 ) -> host::Pipe {
     let (sender, receiver) = host::pipe();
     stderr.attach_live(sender.clone(), Arc::clone(&parked));
-    thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        for line in reader.by_ref().lines() {
-            let text = line.unwrap_or_else(|error| error.to_string());
-            if usage_owner.as_ref().is_some_and(|owner| owner.observe(&text)) || parked.load(Ordering::Acquire) {
-                continue;
-            }
-            if sender.send((false, text)).is_err() {
-                break;
-            }
-        }
-        if keep_draining {
-            let _ = std::io::copy(&mut reader, &mut std::io::sink());
-        }
-    });
+    observe_stdout(stdout, sender, parked, keep_draining, usage_owner, observer);
     receiver
 }
 
@@ -607,6 +631,9 @@ struct SessionChannels {
     rpc_sender: Option<mpsc::Sender<String>>,
     rpc_pending: Option<PendingRpcReplies>,
     rpc_ui: Arc<Mutex<composer::CommandUi>>,
+    display: Arc<session_ui::Display>,
+    #[cfg(not(feature = "fixture"))]
+    opening: idle::Listener,
     #[cfg_attr(feature = "fixture", allow(dead_code))]
     parked: Arc<AtomicBool>,
 }
@@ -620,23 +647,15 @@ pub(crate) const FEEDBACK_REPAIR_PROMPT: &str =
 pub(crate) const EMPTY_FEEDBACK_REPAIR_PROMPT: &str = "Feedback cannot be empty.\nEnd your response with exactly one standalone final line:\n<ACCEPT>\nor\n<FEEDBACK>\nIf sending <FEEDBACK>, clearly describe the additional instruction for the target before the marker.";
 pub(crate) const FEEDBACK_REPAIR_ATTEMPTS: usize = 2;
 
-fn request_agent_kind<'a>(request: &'a PiRequest<'_>) -> Option<&'a str> {
-    request
-        .environment
-        .iter()
-        .find(|(key, _)| *key == "PI_N_AGENT_KIND")
-        .map(|(_, value)| value.as_str())
-}
-
 fn source_native_agent(
     role: PiRole,
     config: &Config,
     cwd: &Path,
-    agent_kind: Option<&str>,
+    agent_kind: Option<AgentKind>,
 ) -> bool {
     role == PiRole::NodeAgent
         && config.environment.is_none()
-        && matches!(agent_kind, Some("serial" | "node"))
+        && agent_kind.is_some()
         && cwd.canonicalize().ok().is_some_and(|cwd| {
             Path::new(&config.repository)
                 .canonicalize()
@@ -650,7 +669,7 @@ fn is_source_native_agent(request: &PiRequest<'_>) -> bool {
         request.role,
         request.config,
         request.cwd,
-        request_agent_kind(request),
+        request.binding.agent_kind,
     )
 }
 
@@ -673,6 +692,8 @@ pub fn execute(
     #[cfg(feature = "fixture")]
     if config.engine == crate::fixture::ENGINE {
         let text = match task {
+            ExecutionInput::PlannerRework { .. } | ExecutionInput::PlannerReview { .. } =>
+                return Err("Unexpected Planner input for a node".into()),
             ExecutionInput::Text { text, .. } | ExecutionInput::Feedback { text, .. } => text,
             ExecutionInput::Continue => "",
         };
@@ -684,7 +705,7 @@ pub fn execute(
             PiRole::NodeAgent,
             config,
             Path::new(&execution.worktree),
-            Some(agent_kind.as_str()),
+            Some(agent_kind),
         )
     {
         return Err(
@@ -719,11 +740,6 @@ pub fn execute(
     }
     let model_config = PiModelConfig::resolve(PiRole::NodeAgent, config);
     let effective_config = model_config.effective_config(config);
-    let mut extra_args = Vec::new();
-    if let Some(thinking) = &model_config.thinking {
-        extra_args.push("--thinking");
-        extra_args.push(thinking.as_str());
-    }
     run_pi_scoped(
         PiRequest {
             role: PiRole::NodeAgent,
@@ -734,19 +750,14 @@ pub fn execute(
             extension: None,
             tools: None,
             session_id: Some(&execution.session_id),
-            extra_args,
-            environment: {
-                let mut env = vec![
-                    ("PI_N_MODE", "node".into()),
-                    ("PI_N_AGENT_KIND", agent_kind.as_str().into()),
-                    ("PI_N_NODE_EXECUTION_ID", execution.id.clone()),
-                    ("PI_N_FEEDBACK_SOURCE", feedback_source.to_string()),
-                    ("PI_N_ENVIRONMENT_DATA", root.to_string_lossy().into()),
-                ];
-                if !run_id.is_empty() {
-                    env.push(("PI_N_ACTIVE_RUN_ID", run_id.to_owned()));
-                }
-                env
+            thinking: model_config.thinking.as_deref(),
+            binding: ExecutionBinding {
+                run_id: (!run_id.is_empty()).then(|| run_id.to_owned()),
+                execution_id: Some(execution.id.clone()),
+                agent_kind: Some(agent_kind),
+                feedback_source,
+                data_root: Some(root.to_owned()),
+                ..Default::default()
             },
             system_prompt: None,
             images,

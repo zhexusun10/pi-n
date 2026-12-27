@@ -2,7 +2,7 @@ import { TRANSCRIPT } from "../../engine/contracts/execution.generated";
 import { revokeDecisions } from "../lib/runCapabilities";
 import type { Snapshot, ToolCallEvent, TranscriptItem } from "../types";
 import type { PlannerEdgeEdit, PlannerNodeEdit } from "../lib/plannerGraphEdits";
-import { plannerContentText, stripPlannerContext } from "./plannerText";
+import { plannerContentText } from "./plannerText";
 import { closeThinkingItems, finalizeThinkingItems, updateThinkingItems } from "./thinkingTranscript";
 import { createCompactionTranscriptItem, extractCompactionInfo } from "./compactionEvent";
 import {
@@ -20,6 +20,7 @@ import { appendItemDelta, backfillAssistantText, markAssistantReply, markFirstTe
 import { extensionErrorText } from "./extensionErrors";
 
 const RecordType = TRANSCRIPT.records;
+const DeltaType = TRANSCRIPT.delta.types;
 
 export interface PlannerStreamState {
   runId: string;
@@ -186,7 +187,7 @@ export function applyPlannerUserMessageStart(
         plannerSteerId: steerId,
         type: "text",
         role: "user",
-        content: stripPlannerContext(plannerContentText(content)).trim(),
+        content: plannerContentText(content).trim(),
         images: images.length ? images : undefined,
         timestamp: parseTimestampMs(timestamp),
         animateAppear: true,
@@ -199,7 +200,7 @@ export function applyPlannerToolCallUpdate(
   prev: PlannerStreamState,
   event: ToolCallEvent,
 ): PlannerStreamState {
-  const start = event.type === "toolcall_start";
+  const start = event.type === DeltaType.CallStart;
   const call = start ? event : event.toolCall;
   if (!call) return prev;
   const items = upsertToolCall(closeThinkingItems(prev.items, prev.plannerMessageStart), {

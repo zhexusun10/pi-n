@@ -168,7 +168,8 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`workspace card Lo
       await expect(divider).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
     };
     const divider = page.getByRole("separator", { name: "Resize file changes panel" });
-    await expect(pane).toHaveCSS("width", "320px");
+    const sidebarWidth = (await page.locator(".sidebar").boundingBox()).width;
+    await expect.poll(async () => (await pane.boundingBox()).width).toBeCloseTo(sidebarWidth, 1);
     await expectSidebarGrip(divider);
     // Drag past the minimum so the pointer leaves the grip without closing the pane.
     const { x, y, height } = await divider.boundingBox();
@@ -178,7 +179,7 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`workspace card Lo
     await page.mouse.up();
     await expect(divider.locator(".resizer-handle")).toHaveCSS("opacity", "0");
     await divider.press("ArrowLeft");
-    await expect(pane).toHaveCSS("width", "344px");
+    await expect.poll(async () => (await pane.boundingBox()).width).toBeCloseTo(sidebarWidth + 24, 1);
     const input = await draft.boundingBox();
     assert.ok(input.x + input.width < (await pane.boundingBox()).x);
     const both = pane.locator('[data-file-path="src/shared.ts"]');

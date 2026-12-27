@@ -71,7 +71,7 @@
 
 .conversation-pane.split {
   width: var(--workbench-left-width, 60%);
-  max-width: min(85%, calc(100% - 320px));
+  max-width: calc(100% - var(--workbench-right-min));
 }
 
 /* Historical conversations and graph views must render at their final geometry.

@@ -64,14 +64,15 @@ fn start_rpc(
             "repository":root, "model":"mock/model", "piArgs":["-u","-c",script],
             "piCommand": if cfg!(windows) { "python" } else { "python3" },
         })).unwrap();
-        let mut environment = vec![("PI_N_TEST_NODE_RPC", "1".into()), ("PI_N_ACTIVE_RUN_ID", run)];
-        if role != PiRole::Planner {
-            environment.push(("PI_N_NODE_EXECUTION_ID", id.clone()));
-        }
         let request = PiRequest {
             role, config: &config, cwd: &root, task: role.name().into(),
             session_dir: &root.join(&id), extension: None, tools: None, session_id: None,
-            extra_args: vec![], environment, system_prompt: None, images: None,
+            thinking: None, system_prompt: None, images: None,
+            binding: crate::engine::ExecutionBinding {
+                run_id: Some(run), execution_id: (role != PiRole::Planner).then(|| id.clone()),
+                test_environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+                ..Default::default()
+            },
         };
         let observe = |line: String| {
             if line.contains("response") && line.contains("queued") {
@@ -159,20 +160,23 @@ fn literal_merger_and_merger_commands_have_distinct_live_owners_and_dialogs() {
     let mut body = catalog(&node.id);
     body["instance"] = a["instance"].clone();
     body["commandId"] = json!(Uuid::new_v4());
-    body["text"] = json!("/probe args");
-    body["response"] = json!({"type":"extension_ui_response","id":"dialog","cancelled":true});
+    let answer = json!({"type":"extension_ui_response","id":"dialog","cancelled":true});
     for op in ["catalog", "execute", "poll", "respond", "withdraw", "send_queued"] {
-        let mut stale = if matches!(op, "withdraw" | "send_queued") {
-            // Reach the live attempt check with a real queue envelope, not
-            // the unrelated slash-command payload.
-            let mut queue = catalog(&node.id);
-            queue["instance"] = a["instance"].clone();
-            queue
-        } else {
-            body.clone()
-        };
+        // Each stale address must reach the owner check with a valid envelope.
+        let mut stale = catalog(&node.id);
+        stale["instance"] = a["instance"].clone();
         stale["operation"] = json!(op);
-        stale["requestId"] = json!(Uuid::new_v4());
+        if matches!(op, "withdraw" | "send_queued") {
+            stale["requestId"] = json!(Uuid::new_v4());
+        } else if op != "catalog" {
+            stale["commandId"] = body["commandId"].clone();
+        }
+        match op {
+            "poll" => stale["cursor"] = json!(0),
+            "execute" => stale["text"] = json!("/probe args"),
+            "respond" => stale["response"] = answer.clone(),
+            _ => {}
+        }
         if op == "send_queued" {
             stale["queuedMessageId"] = json!(queued);
         }
@@ -189,6 +193,7 @@ fn literal_merger_and_merger_commands_have_distinct_live_owners_and_dialogs() {
     body["operation"] = json!("abort");
     rejected(&service, body.clone(), 400);
     body["operation"] = json!("execute");
+    body["text"] = json!("/probe args");
     for (key, value) in [("commandId", json!("bad")), ("text", Value::Null), ("instance", Value::Null)] {
         let mut malformed = body.clone();
         malformed[key] = value;
@@ -198,19 +203,27 @@ fn literal_merger_and_merger_commands_have_distinct_live_owners_and_dialogs() {
         let execute = body.clone();
         let running = scope.spawn(move || send(execute));
         dialog.recv_timeout(Duration::from_secs(10)).unwrap();
+        body.as_object_mut().unwrap().remove("text");
         body["operation"] = json!("poll");
+        body["cursor"] = json!(0);
         let mut old = body.clone();
         old["commandId"] = json!(Uuid::new_v4());
         assert_eq!(send(old.clone()), json!([]));
         let mut previous_dialog = body.clone();
         previous_dialog["executionId"] = json!(previous.id);
         rejected(&service, previous_dialog.clone(), 409);
-        previous_dialog["operation"] = json!("respond");
+        let respond = |value: &mut Value| {
+            value.as_object_mut().unwrap().remove("cursor");
+            value["operation"] = json!("respond");
+            value["response"] = answer.clone();
+        };
+        respond(&mut previous_dialog);
         rejected(&service, previous_dialog, 409);
         assert_eq!(send(body.clone())[0]["id"], "dialog");
-        old["operation"] = json!("respond");
+        assert_eq!(send(body.clone())[0]["id"], "dialog", "lost reply must be replayable");
+        respond(&mut old);
         rejected(&service, old, 409);
-        body["operation"] = json!("respond");
+        respond(&mut body);
         let mut stale = body.clone();
         stale["instance"] = b["instance"].clone();
         rejected(&service, stale, 409);
@@ -257,7 +270,7 @@ fn planner_catalog_and_delayed_slash_command_require_the_same_live_attempt() {
         assert_eq!(service.runtime.lock().unwrap().state.phase, "planning_failed");
         rejected(&service, json!({
             "runId":run, "planningId":plan, "instance":catalog["instance"],
-            "operation":"poll", "commandId":Uuid::new_v4(),
+            "operation":"poll", "commandId":Uuid::new_v4(), "cursor":0,
         }), 409);
         assert_eq!(worker.join().unwrap(), "Planner");
     }

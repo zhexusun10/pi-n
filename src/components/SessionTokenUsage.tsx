@@ -22,29 +22,29 @@ export function SessionTokenUsage({ usage, context, modelInfo, showTokens = true
   return <>
     {showTokens && <>
       <div className="session-details-row">
-        <p>Uncached Input: {formatTokenCount(usage?.input)}</p>
-        <p>Output: {formatTokenCount(usage?.output)}{reasoningDetail}</p>
+        <span>Uncached Input: {formatTokenCount(usage?.input)}</span>
+        <span>Output: {formatTokenCount(usage?.output)}{reasoningDetail}</span>
       </div>
       <div className="session-details-row">
-        <p>Cached Input: {formatTokenCount(usage?.cacheRead)}</p>
+        <span>Cached Input: {formatTokenCount(usage?.cacheRead)}</span>
         {/* Output in the cache row is the number of tokens written to cache. */}
-        <p>Output: {formatTokenCount(usage?.cacheWrite)}</p>
-        <p>Hit Rate: {formatCacheHitRate(usage)}</p>
+        <span>Output: {formatTokenCount(usage?.cacheWrite)}</span>
+        <span>Hit Rate: {formatCacheHitRate(usage)}</span>
       </div>
       {usage?.warming && <div className="session-details-row" title={t("保活用量已计入总量，不计入对话命中率。")}>
-        <p>{t("后台保活 {0} 次", usage.warming.requests)}</p>
-        <p>{t("新增消耗：{0}", formatTokenCount(usage.warming.consumedTokens))}</p>
+        <span>{t("后台保活 {0} 次", usage.warming.requests)}</span>
+        <span>{t("新增消耗：{0}", formatTokenCount(usage.warming.consumedTokens))}</span>
         {typeof usage.warming.costUsd === 'number' && Number.isFinite(usage.warming.costUsd) &&
-          <p>{t("估算费用：{0}", `$${usage.warming.costUsd.toFixed(4)}`)}</p>}
+          <span>{t("估算费用：{0}", `$${usage.warming.costUsd.toFixed(4)}`)}</span>}
       </div>}
     </>}
     {(modelInfo || showContext) && (
       <div className="session-details-row">
         {modelInfo && <>
-          <p>Model: {modelInfo.model}</p>
-          <p>Thinking Level: {modelInfo.thinkingLevel}</p>
+          <span>Model: {modelInfo.model}</span>
+          <span>Thinking Level: {modelInfo.thinkingLevel}</span>
         </>}
-        {showContext && <p>Context Used: {formatContextUsed(context)}</p>}
+        {showContext && <span>Context Used: {formatContextUsed(context)}</span>}
       </div>
     )}
   </>;

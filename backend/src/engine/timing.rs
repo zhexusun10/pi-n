@@ -1,6 +1,6 @@
 //! Opt-in local turn timings. Never serialize provider payloads, tool arguments,
 //! prompt text, URLs or credentials. All offsets use the same monotonic clock.
-use super::{host::TurnBinding, output_buffer, request_agent_kind, PiRequest, PiRole};
+use super::{host::TurnBinding, output_buffer, AgentKind, PiRequest, PiRole};
 use crate::compact_transcript::InlineText;
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -19,15 +19,8 @@ impl Timing {
         let elapsed = start.elapsed().as_millis() as u64;
         let mode = match request.role {
             PiRole::Planner => "planner",
-            PiRole::NodeAgent if request_agent_kind(request) == Some("serial") => "direct",
+            PiRole::NodeAgent if request.binding.agent_kind == Some(AgentKind::Serial) => "direct",
             _ => "node",
-        };
-        let env = |name: &str| {
-            request
-                .environment
-                .iter()
-                .find(|(k, _)| *k == name)
-                .map(|(_, v)| v)
         };
         Self {
             start,
@@ -35,8 +28,8 @@ impl Timing {
             first_text_ms: None,
             reported: false,
             values: json!({
-                "turn": uuid::Uuid::new_v4(), "run": env("PI_N_ACTIVE_RUN_ID"),
-                "execution": env("PI_N_NODE_EXECUTION_ID"), "mode": mode, "stage": binding.stage,
+                "turn": uuid::Uuid::new_v4(), "run": request.binding.run_id,
+                "execution": request.binding.execution_id, "mode": mode, "stage": binding.stage,
                 "launchAt": crate::model::now().saturating_sub(elapsed), "launchMs": elapsed,
             }),
         }

@@ -22,7 +22,7 @@ const leases = new Set<{ owner: string; valid: boolean }>();
 const keyFor = (owner: string, source: string) => JSON.stringify([owner, source]);
 const optionsFor = (options: TranscriptParseOptions) => JSON.stringify([
   options.showUserTurns, options.skipFirstUser, options.onlyTaggedUserTurns ?? false,
-  options.userTurnRequestIds ?? null, options.executionId ?? null,
+  options.userTurnRequestIds ?? null, options.executionId ?? null, options.singleSource ?? false,
 ]);
 
 export function readTranscriptParse(

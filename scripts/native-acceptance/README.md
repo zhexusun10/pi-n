@@ -1,5 +1,7 @@
 # 10b 原生验收（给 10-final）
 
+[English](README.en.md)
+
 从仓库根执行，Node 24 x64，使用已锁定的依赖（含 esbuild、Playwright），不下载浏览器。
 
 ```sh

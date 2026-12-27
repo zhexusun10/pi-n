@@ -481,17 +481,19 @@ static COMMANDS: &[Command] = &[
     json("save_config", Run, SETTINGS, Input::SaveConfig, Shape::SettingsBootstrap, |r| {
         let input: SaveConfig = decode_request(&r.body)?;
         let home = input.run_id.is_none();
+        let metadata = r.metadata();
         let mut saved = save_settings_projection(
             input.config,
             input.hide_compile_mode,
             input.run_id,
             r.service,
-            r.metadata(),
+            metadata,
+            r.receipt,
         )?;
         // A global save has no Run. A selected primary must not become
         // the target of either the response or a compact receipt.
         if home {
-            saved.snapshot = snapshot_wire(&Snapshot::default(), r.metadata()).map_err(ApiError::internal)?;
+            saved.snapshot = snapshot_wire(&Snapshot::default(), metadata).map_err(ApiError::internal)?;
         }
         value(saved)
     }),
@@ -576,11 +578,11 @@ static COMMANDS: &[Command] = &[
     json("get_merger_prompt", Run, READ, Input::ExecutionId, Shape::MergerPrompt, |r| {
         get_merger_prompt(&r.body, r.service)
     }),
-    json("composer_models", ExplicitRun, SETTINGS, Input::ModelSelection, Shape::Snapshot, |mut r| {
-        composer::models(composer_body(&mut r.body), r.service)
+    json("composer_models", ExplicitRun, SETTINGS, Input::ModelSelection, Shape::Snapshot, |r| {
+        composer::models_command(&r.body, RunCommand::new(r.service, r.receipt))
     }),
-    json("composer_rename", ExplicitRun, SETTINGS, Input::Rename, Shape::Snapshot, |mut r| {
-        composer::rename_command(composer_body(&mut r.body), RunCommand::new(r.service, r.receipt))
+    json("composer_rename", ExplicitRun, SETTINGS, Input::Rename, Shape::Snapshot, |r| {
+        composer::rename_command(&r.body, RunCommand::new(r.service, r.receipt))
     }),
     json("composer_command", ExplicitRun, WRITE, Input::RequiresOperation, Shape::RequiresOperation, |mut r| {
         composer::command(composer_body(&mut r.body), r.service)
@@ -611,7 +613,6 @@ static COMMANDS: &[Command] = &[
         inherit("respond", Input::LoginAnswer, Shape::LoginState),
         inherit("cancel", Input::LoginId, Shape::LoginState),
         inherit("logout", Input::Logout, Shape::LogoutResult),
-        inherit("extension_command", Input::ExtensionCommand, Shape::ExtensionCommandResult),
     ]),
     json("pi_extensions", Primary, BOUNDED, Input::RequiresOperation, Shape::RequiresOperation, extensions).operations(&[
         operation("catalog", READ, Input::Provider, Shape::ExtensionCatalog),
@@ -621,13 +622,20 @@ static COMMANDS: &[Command] = &[
         operation("web_search_settings", READ, Input::Provider, Shape::WebSearchSettings),
         inherit("configure_web_search", Input::SearchSettings, Shape::WebSearchSettings),
     ]),
+    json("session_ui", Primary, READ, Input::RequiresOperation, Shape::RequiresOperation, session_ui).operations(&[
+        inherit("home", Input::ExtensionInstance, Shape::HomeDisplay),
+        inherit("run", Input::RunSession, Shape::SessionDisplay),
+        operation("respond", WRITE, Input::SessionResponse, Shape::Null),
+        operation("editor", WRITE, Input::EditorInput, Shape::EditorResult),
+    ]).with_receipt(ReceiptPolicy::MemoryOnly),
     json("extension_command", Primary, WRITE, Input::RequiresOperation, Shape::RequiresOperation, extension_command).operations(&[
         operation("catalog", READ, Input::ExtensionCatalog, Shape::CommandCatalogOrExpiredDraft),
+        operation("pending_opening", READ, Input::OpeningListener, Shape::PendingCommandOpening),
         inherit("execute", Input::ExtensionExecute, Shape::ExtensionJobStatus),
         inherit("poll", Input::ExtensionInvocation, Shape::ExtensionJobEvents),
         inherit("respond", Input::ExtensionAnswer, Shape::ExtensionResponseAccepted),
         inherit("cancel", Input::ExtensionInvocation, Shape::ExtensionJobStatus),
-        inherit("release", Input::ExtensionRelease, Shape::Null),
+        inherit("release", Input::ExtensionInstance, Shape::Null),
     ]),
     json("ambient_hook_draft", Primary, BOUNDED, Input::HookDraft, Shape::HookDraft, |r| {
         Ok(ambient_hooks::draft(&r.body, r.service)?)

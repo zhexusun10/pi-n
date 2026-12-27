@@ -149,8 +149,9 @@ impl Input {
         events: &mut Vec<EventKind>,
     ) -> ApiResult<Reservation> {
         let command = self.instruction.starts_with('/') && !self.literal_slash;
-        let inject_note = !command
-            && planner_rework_note_pending(&runtime.state, bound.revision_run_id.as_deref());
+        let note = if command { None } else {
+            pending_rework_note(&runtime.state, bound.revision_run_id.as_deref())
+        };
         let mut message = self.instruction.clone();
         if let Some(images) = self.images.as_deref().filter(|_| !command) {
             if Uuid::parse_str(&self.run_id).is_ok() {
@@ -166,11 +167,10 @@ impl Input {
                 crate::attachment_inputs::store_run_images(&runtime.root, &self.run_id, images)?;
             message = crate::attachment_inputs::prepend_mentions(&stored, &message);
         }
-        if inject_note {
-            message = planner_followup_prompt_text(&message, &runtime.state, true);
+        if note.is_some() {
             events.push(EventKind::PlannerReworkNoteInjected);
         }
-        Ok(self.queued(slot, &message))
+        Ok(self.queued(slot, &message, note))
     }
 }
 

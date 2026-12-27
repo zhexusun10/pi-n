@@ -586,6 +586,54 @@ test("expanded prompt retains a rejected submission and collapses only after acc
   } finally { await context.close(); }
 });
 
+test("the upper composer panel opens upward once, keeping the editor anchored and respecting reduced motion", async () => {
+  const { context, page, errors } = await fixture("landingPrompt", async (route, command) => {
+    if (command !== "list_files") return false;
+    await route.fulfill({ json: { result: { files: ["alpha.ts", "beta.ts", "gamma.ts"] } } });
+    return true;
+  }, "no-preference");
+  try {
+    // Sample the same frames on slow and fast machines.
+    await page.addStyleTag({ content: ".prompt-session-panel { animation-play-state: paused !important; }" });
+    const input = page.locator(".prompt-box-textarea");
+    const panel = page.locator(".prompt-session-panel");
+    await input.fill("@");
+    await panel.getByText("alpha.ts", { exact: true }).waitFor({ state: "attached" });
+    const frames = await panel.evaluate(el => {
+      const [animation] = el.getAnimations();
+      const editor = el.closest(".prompt-box-container").querySelector(".prompt-box-textarea");
+      const titles = [...el.querySelectorAll(".suggestion-item-title")];
+      return [0, 0.1, 0.2, 0.35, 0.5, 0.75, 1].map(progress => {
+        animation.currentTime = animation.effect.getTiming().duration * progress;
+        const { top, bottom, height } = el.getBoundingClientRect();
+        const content = el.firstElementChild.getBoundingClientRect();
+        return { top, bottom, height, opacity: Number(getComputedStyle(el).opacity),
+          editor: editor.getBoundingClientRect().top, divider: content.bottom, content: content.height,
+          labels: titles.map(title => title.getBoundingClientRect().top) };
+      });
+    });
+    const start = frames[0], middle = frames[2], end = frames.at(-1);
+    assert.ok(start.height < 1 && start.top > middle.top && middle.top > end.top);
+    assert.ok(start.opacity === 0 && middle.opacity > 0 && middle.opacity < end.opacity);
+    for (const frame of frames) {
+      assert.ok(Math.abs(frame.bottom - end.bottom) < 1 && Math.abs(frame.editor - end.editor) < 1);
+      assert.ok(frame.labels.every((y, i) => Math.abs(y - end.labels[i]) < 0.5),
+        "labels must stay at their final positions while the panel reveals them");
+      assert.ok(Math.abs(frame.divider - end.divider) < 0.5, "the divider stays anchored above the editor");
+      assert.equal(frame.content, end.content, "opening does not squash the contents");
+    }
+    await input.fill("@alpha");
+    assert.equal(await panel.evaluate(el => getComputedStyle(el).opacity), "1", "filtering does not restart the reveal");
+    await input.press("Escape");
+    await panel.waitFor({ state: "detached" });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await input.fill("/");
+    await panel.waitFor();
+    assert.equal(await panel.evaluate(el => el.getAnimations().length), 0);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("Escape dismisses suggestions before collapsing the expanded prompt and does not interrupt IME", { timeout: 30_000 }, async () => {
   const { context, page, errors } = await fixture("prompt");
   try {
@@ -593,9 +641,9 @@ test("Escape dismisses suggestions before collapsing the expanded prompt and doe
     await input.fill("Multiline draft\n".repeat(40) + "@");
     await page.getByRole("button", { name: "Expand input", exact: true }).click();
     const collapse = page.getByRole("button", { name: "Collapse input", exact: true });
-    await page.locator(".prompt-box-suggestions-popover").waitFor();
+    await page.locator(".prompt-session-suggestions").waitFor();
     await input.press("Escape");
-    await page.locator(".prompt-box-suggestions-popover").waitFor({ state: "detached" });
+    await page.locator(".prompt-session-suggestions").waitFor({ state: "detached" });
     assert.equal(await collapse.getAttribute("aria-expanded"), "true");
     await input.dispatchEvent("compositionstart");
     await input.press("Escape");
@@ -657,10 +705,10 @@ test("late workspace completions cannot replace current files/skills; controlled
     return true;
   });
   try {
-    // Allow room above the standalone prompt fixture for the 320px command popover.
-    await page.evaluate(() => { document.getElementById("root").style.paddingTop = "360px"; });
     // Completions are lazy: explicitly trigger the old workspace request first.
     await page.locator("textarea").fill("@");
+    await waitFor(() => oldRequests === 1);
+    await page.locator("textarea").fill("/skill:alpha");
     await waitFor(() => oldRequests === 2);
     await page.evaluate(() => window.audit.switchRepository());
     const input = page.locator("textarea");
@@ -676,17 +724,17 @@ test("late workspace completions cannot replace current files/skills; controlled
     assert.ok(!(await page.locator(".prompt-box-suggestions-list").innerText()).includes("/help"));
     assert.ok(!(await page.locator(".prompt-box-suggestions-list").innerText()).includes("alpha"));
     await input.press("Escape");
-    await waitFor(async () => (await page.locator(".prompt-box-suggestions-popover").count()) === 0);
+    await waitFor(async () => (await page.locator(".prompt-session-suggestions").count()) === 0);
     await input.fill("");
     await input.fill("/nonexistent");
     await page.locator(".prompt-box-suggestions-empty").waitFor();
     await input.press("Escape");
-    await waitFor(async () => (await page.locator(".prompt-box-suggestions-popover").count()) === 0);
+    await waitFor(async () => (await page.locator(".prompt-session-suggestions").count()) === 0);
     await input.fill("");
     await input.fill("/");
     await page.locator(".suggestion-item-title-row", { hasText: "/skill:beta" }).waitFor();
     await page.locator(".suggestions-header-close-btn").click();
-    await waitFor(async () => (await page.locator(".prompt-box-suggestions-popover").count()) === 0);
+    await waitFor(async () => (await page.locator(".prompt-session-suggestions").count()) === 0);
     await input.fill("Accepted message");
     await input.press("Enter");
     await page.waitForFunction(() => window.audit.value === "");
@@ -719,18 +767,19 @@ for (const type of ["files", "skills"]) {
   });
 }
 
-test("completion retries wait for pending scans, stop on dismissal and resume without losing the draft", { timeout: 30_000 }, async () => {
+test("file completion ignores skills, waits for its pending scan and stops retrying on dismissal", { timeout: 30_000 }, async () => {
   const gate = deferred();
   let files = 0, skills = 0;
   const { context, page, errors } = await fixture("prompt", async (route, command) => {
     if (command === "list_files") {
       files++;
+      if (files === 1) await gate.promise;
       await route.fulfill(files === 1 ? { status: 503, json: { error: "Temporary outage" } }
         : { json: { result: { files: ["recovered.ts"] } } });
       return true;
     }
     if (command === "list_skills") {
-      skills++; await gate.promise;
+      skills++;
       await route.fulfill({ json: { result: { skills: [] } } });
       return true;
     }
@@ -739,12 +788,12 @@ test("completion retries wait for pending scans, stop on dismissal and resume wi
   try {
     const input = page.locator("textarea");
     await input.fill("@rec");
-    await waitFor(() => files === 1 && skills === 1);
+    await waitFor(() => files === 1);
     await page.waitForTimeout(2200);
-    assert.equal(files, 1, "a fast failure must not start another batch while a scan is still pending");
-    assert.equal(skills, 1);
+    assert.equal(files, 1, "no second read while a scan is still pending");
+    assert.equal(skills, 0);
     await input.press("Escape");
-    await page.locator(".prompt-box-suggestions-popover").waitFor({ state: "detached" });
+    await page.locator(".prompt-session-suggestions").waitFor({ state: "detached" });
     gate.resolve();
     await page.waitForTimeout(2200);
     assert.equal(files, 1, "dismissing suggestions cancels the retry timer");
@@ -752,7 +801,7 @@ test("completion retries wait for pending scans, stop on dismissal and resume wi
     await input.fill("No trigger"); await input.fill("@rec");
     await page.locator(".suggestion-item-title").filter({ hasText: "recovered.ts" }).waitFor();
     assert.equal(files, 2);
-    assert.equal(skills, 1, "the successful lookup stays cached across retries");
+    assert.equal(skills, 0, "file retries do not request skills");
     assert.deepEqual(errors, []);
   } finally { gate.resolve(); await context.close(); }
 });

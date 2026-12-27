@@ -39,14 +39,14 @@ enum Progress {
 
 // Runs under the publication gate on return, error or unwind. Do not
 // infer COMMIT from the projection callback returning successfully.
-struct SnapshotHandoff<'a> {
+struct CommitHandoff<'a> {
     owner: &'a ReceiptOwner,
     guard: &'a mut ReceiptGuard,
     receipt: crate::store::CommandReceipt,
     outcome: OperationOutcome,
 }
 
-impl Drop for SnapshotHandoff<'_> {
+impl Drop for CommitHandoff<'_> {
     fn drop(&mut self) {
         if !self.receipt.committed.get() {
             return;
@@ -56,7 +56,7 @@ impl Drop for SnapshotHandoff<'_> {
         // after COMMIT. Startup reclaims provisional cleanup owners and
         // must not erase a rolled-back creation's redacted failure.
         if let Some(entry) = self.owner.cache().entries.get_mut(&self.guard.token) {
-            entry.run = Some(self.receipt.run.clone());
+            entry.run = self.receipt.run.clone();
         }
     }
 }
@@ -232,14 +232,15 @@ impl ReceiptGuard {
             .ok_or_else(|| ApiError::conflict("Command service changed"))
     }
 
-    fn check_pending(&self, owner: &ReceiptOwner, run: &str) -> Result<(), ApiError> {
+    fn check_pending(&self, owner: &ReceiptOwner, run: Option<&str>) -> Result<(), ApiError> {
         owner.cache()
             .entries
             .get(&self.token)
             .filter(|entry| {
                 matches!(entry.state, ReceiptState::Pending(None))
                     && entry.policy == ReceiptPolicy::Journal
-                    && entry.run.as_deref().is_none_or(|id| id == run)
+                    && (entry.run.as_deref() == run
+                        || (self.projection == Some(OperationProjection::Snapshot) && entry.run.is_none()))
             })
             .map(|_| ())
             .ok_or_else(|| ApiError::conflict("Command receipt is no longer current"))
@@ -258,7 +259,7 @@ impl ReceiptGuard {
         }
         let owner = self.bound_owner(root)?;
         let _publication = owner.publication.read().unwrap_or_else(|e| e.into_inner());
-        self.check_pending(&owner, run)?;
+        self.check_pending(&owner, Some(run))?;
         effect.record_intent(root, &self.token, run, cursor, planning)?;
         if let Some(entry) = owner.cache().entries.get_mut(&self.token) {
             entry.run = Some(run.to_owned());
@@ -274,14 +275,34 @@ impl ReceiptGuard {
         destination: &str,
         commit: impl FnOnce(&crate::store::CommandReceipt) -> Result<(), ApiError>,
     ) -> Result<(), ApiError> {
-        if self.projection != Some(OperationProjection::Snapshot) {
-            return Err(ApiError::internal("Command cannot commit a snapshot receipt"));
+        self.commit_projection(root, Some(source), Some(destination), OperationProjection::Snapshot, commit)
+    }
+
+    pub(in crate::server) fn commit_settings(
+        &mut self,
+        root: &std::path::Path,
+        run: Option<&str>,
+        commit: impl FnOnce(&crate::store::CommandReceipt) -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
+        self.commit_projection(root, run, run, OperationProjection::Bootstrap, commit)
+    }
+
+    fn commit_projection(
+        &mut self,
+        root: &std::path::Path,
+        source: Option<&str>,
+        destination: Option<&str>,
+        projection: OperationProjection,
+        commit: impl FnOnce(&crate::store::CommandReceipt) -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
+        if self.projection != Some(projection) {
+            return Err(ApiError::internal("Unexpected command receipt projection"));
         }
         let owner = self.bound_owner(root)?;
         let _publication = owner.publication.read().unwrap_or_else(|e| e.into_inner());
         self.check_pending(&owner, source)?;
-        let (receipt, outcome) = journal::snapshot(&self.token, destination)?;
-        let handoff = SnapshotHandoff {
+        let (receipt, outcome) = journal::command_receipt(&self.token, destination, projection)?;
+        let handoff = CommitHandoff {
             owner: &owner,
             guard: self,
             receipt,

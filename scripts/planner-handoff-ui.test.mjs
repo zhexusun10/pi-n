@@ -1050,7 +1050,7 @@ test("Planner shows generated tools immediately and moves a queued steer only wh
     assert.equal(await page.locator('[data-testid="tool-call-card"]').count(), 1);
     await input.press("Alt+s");
     await expect.poll(() => sentQueued).toEqual([[initial.runId, undefined, requestId, "new-plan"]]);
-    emit({ type: "tool_execution_end", toolCallId: "tool-one", toolName: "bash", result: { content: [{ type: "text", text: "done" }], details: { exitCode: 0 } } });
+    emit({ type: "tool_execution_end", toolCallId: "tool-one", toolName: "bash", isError: false, result: { content: [{ type: "text", text: "done" }], details: { exitCode: 0 } } });
     await page.getByText("Running...", { exact: true }).waitFor({ state: "detached" });
     const workingTop = () => page.locator(".working-indicator-inner").evaluate(el => el.getBoundingClientRect().top);
     const queuedTop = await workingTop();
@@ -1066,12 +1066,12 @@ test("Planner shows generated tools immediately and moves a queued steer only wh
     // must not erase nodes previewed by the ongoing Planner SSE stream.
     emit({ type: "tool_execution_start", toolCallId: "preview-node", toolName: "edit_graph",
       args: { nodes: [{ id: "preview", task: "Live draft task" }] } });
-    emit({ type: "tool_execution_end", toolCallId: "preview-node", toolName: "edit_graph",
+    emit({ type: "tool_execution_end", toolCallId: "preview-node", toolName: "edit_graph", isError: false,
       result: { content: [{ type: "text", text: 'Successfully created node "preview".' }], details: {} } });
     const preview = page.locator('.graph-canvas .react-flow__node[data-id="preview"]');
     await preview.waitFor();
     await input.fill("/thinking high"); await input.press("Escape"); await input.press("Enter");
-    await page.locator('.prompt-command-popover[role="status"]').waitFor();
+    await page.locator('.prompt-command-notice[role="status"]').waitFor();
     assert.equal(snapshot.modelConfig.roleModels.planner.thinkingLevel, "high");
     assert.equal(await preview.count(), 1, "model selection preserves the uncommitted graph");
     await input.press("Alt+q");

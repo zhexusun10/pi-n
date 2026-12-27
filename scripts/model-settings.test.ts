@@ -283,7 +283,6 @@ test("unknown capabilities disable controls and never invent seven choices or ov
   const unknown: ProviderCatalog = { ...catalog, models: catalog.models.map(model => ({
     ...model, thinkingLevels: [], thinkingLevelFallbacks: {},
   })) };
-  // Older sidecars omitted these fields rather than returning empty capabilities.
   const older = structuredClone(unknown);
   for (const model of older.models) {
     Reflect.deleteProperty(model, "thinkingLevels");

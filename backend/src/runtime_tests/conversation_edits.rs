@@ -1165,13 +1165,14 @@ fn editing_a_running_node_stops_its_execution_and_branches_from_the_start() {
 
 #[test]
 fn editing_serial_slash_turns_uses_the_selected_pi_entry_not_the_command_spelling() {
-    for (goal, replacement, literal) in [
-        (false, "/goal discuss this again", true),
-        (true, "/goal discuss this again", false),
-        (true, "/fast on", true),
-        (true, "/goal", true),
+    for (text, goal, replacement, literal) in [
+        ("/goal discuss this", false, "/goal discuss this again", true),
+        ("/goal discuss this", true, "/goal discuss this again", false),
+        ("/goal discuss this", true, "/fast on", true),
+        ("/goal discuss this", true, "/goal", true),
+        ("/goal:2 discuss this", true, "/goal:2 revised", false),
+        ("/goal:2 discuss this", true, "/goal:1 revised", true),
     ] {
-        let text = "/goal discuss this";
         let mut graph = single();
         graph.nodes[0].task = text.into();
         let (_temp, source, mut runtime) = setup(true, graph);

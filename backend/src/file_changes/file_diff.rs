@@ -929,6 +929,7 @@ fn extract_tool_op(
 /// transcripts when Git snapshots are unavailable (serial runs, source-direct
 /// graph nodes, already-committed changes, plain folders, or reclaimed slots).
 pub struct TranscriptDiffAccumulator {
+    boundary: crate::transcript::RecordBoundary,
     target_path: String,
     committed: Vec<TranscriptOp>,
     has_measured_observation: bool,
@@ -946,6 +947,7 @@ impl TranscriptDiffAccumulator {
     pub fn new(target_path: impl Into<String>) -> Self {
         Self {
             target_path: target_path.into(),
+            boundary: Default::default(),
             committed: Vec::new(),
             has_measured_observation: false,
             measured_from: None,
@@ -1008,6 +1010,7 @@ impl TranscriptDiffAccumulator {
         is_running: bool,
     ) {
         // Each feed is a separate execution or planner transcript.
+        self.boundary = Default::default();
         self.measured_from = None;
         let mut settled_ids = HashSet::<String>::new();
         let mut pending_ops = HashMap::<String, TranscriptOp>::new();
@@ -1025,6 +1028,7 @@ impl TranscriptDiffAccumulator {
         };
 
         for raw_line in jsonl.lines() {
+            if !self.boundary.accepts(raw_line) { break; }
             let line = raw_line.trim();
             if line.is_empty() || (!line.contains("\"tool") && !line.contains("\"pi_n_process")) {
                 continue;
@@ -1201,6 +1205,7 @@ impl TranscriptDiffAccumulator {
 
     /// Tail records can supersede a net patch from the initial transcript page.
     pub(crate) fn feed_measured_line(&mut self, line: &str, worktree: &str, repository: &str) {
+        if !self.boundary.accepts(line) { return; }
         let has_measurement = line.contains(super::operations::FIELD);
         let track_coverage = self.running_bash.as_ref().is_some_and(|coverage| !coverage.missing);
         let coverage_event = track_coverage

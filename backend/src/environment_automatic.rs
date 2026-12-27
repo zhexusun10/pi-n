@@ -448,8 +448,7 @@ mod tests {
         runtime
             .save_default_config(runtime.state.config.as_ref().unwrap())
             .unwrap();
-        let defaults: Config =
-            serde_json::from_slice(&fs::read(data.path().join("config.json")).unwrap()).unwrap();
+        let defaults = runtime.store.settings().unwrap().unwrap().config;
         assert!(defaults.environment.is_none());
         assert_eq!(
             runtime.state.config.as_ref().unwrap().environment,

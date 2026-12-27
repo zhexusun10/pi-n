@@ -22,7 +22,7 @@ export function RunGroupHeading({ label, collapsed, onToggle, onDelete, onManage
     return <h3 className="run-group-heading" aria-label={label}>
       <button type="button" className="run-group-toggle" aria-label={t("管理 Ambient Hook")}
         aria-haspopup="dialog" onClick={onManageHooks}>
-        <span>{label}</span><Ellipsis size={14} aria-hidden="true" />
+        <span>{label}</span><Ellipsis size={15} aria-hidden="true" />
       </button>
     </h3>;
   }
@@ -34,12 +34,12 @@ export function RunGroupHeading({ label, collapsed, onToggle, onDelete, onManage
     <h3 className="run-group-heading" aria-label={label}>
       <button type="button" className="run-group-toggle" aria-expanded={!collapsed} onClick={onToggle}
         onContextMenu={onDelete && openMenu} onKeyDown={onDelete && openMenu}>
-        <span>{label}</span><ChevronDown size={12} aria-hidden="true" />
+        <span>{label}</span><ChevronDown size={13} aria-hidden="true" />
       </button>
       {onManageHooks && (
         <button type="button" className="run-group-more" aria-label={t("管理 Ambient Hook")}
           aria-haspopup="dialog" onClick={onManageHooks}>
-          <Ellipsis size={14} aria-hidden="true" />
+          <Ellipsis size={15} aria-hidden="true" />
         </button>
       )}
       {onDelete && (
@@ -49,7 +49,7 @@ export function RunGroupHeading({ label, collapsed, onToggle, onDelete, onManage
             const anchor = contextMenuAnchor(event);
             setMenu(menu || !anchor ? null : { ...anchor, fromButton: true });
           }}>
-          <Ellipsis size={14} aria-hidden="true" />
+          <Ellipsis size={15} aria-hidden="true" />
         </button>
       )}
       {onDelete && menu && (

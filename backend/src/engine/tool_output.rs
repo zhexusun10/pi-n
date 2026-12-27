@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const PREVIEW_BYTES: usize = 100 * 1024;
+use crate::transcript::{projection, DISPLAY_TOOL_PREVIEW_BYTES as PREVIEW_BYTES};
 const ELLIPSIS: &str = "\n...";
 
 struct ReadImageStore {
@@ -43,7 +43,7 @@ pub(crate) fn project_background_end(frame: &Value) -> Option<Value> {
     match tool {
         "codemode" => {
             projected["piNCalls"] =
-                crate::compact_transcript::background_script_summary(details, id)?;
+                crate::transcript::calls::background_script_summary(details, id)?;
             for key in ["piNOutputStart", "piNOutputEnd"] {
                 if let Some(offset) = details[key].as_u64() {
                     projected[key] = offset.into();
@@ -64,54 +64,50 @@ pub(crate) fn project_background_end(frame: &Value) -> Option<Value> {
     }))
 }
 
-/// A fork rebuilds its display log from Pi's original session, so its image
-/// references must belong to the new Run even if the source is later deleted.
-pub(crate) fn project_session_read_image(message: &mut Value, root: &Path, run: &str) -> bool {
-    if !message["content"]
-        .as_array()
-        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image"))
-    {
+/// Project a display copy only. The native tree retains full bodies and
+/// provider IDs. A fork has no live child events, so keep its nested receipts.
+pub(crate) fn project_inherited_message(event: &mut Value, root: &Path, run: &str) -> bool {
+    if !crate::transcript::project_message(event, true) {
         return false;
     }
-    // Strip media data and supplied IDs from every tool's display copy.
-    // Only a successful read is allowed to create a preview in the new Run.
-    let store = ReadImageStore::accepts(message).then(|| ReadImageStore {
-        root: root.to_owned(),
-        run: run.to_owned(),
-    });
-    limit_result(message, store.as_ref());
+    let message = &mut event["message"];
+    if message["role"] == "toolResult" {
+        let images = ReadImageStore::accepts(message).then(|| ReadImageStore {
+            root: root.to_owned(),
+            run: run.to_owned(),
+        });
+        let tool = message["toolName"].as_str().unwrap_or_default().to_owned();
+        project_result(message, &tool, images.as_ref(), true);
+    }
+    limit_arguments(event);
     true
 }
 
-// Keep counts and failures without child events. Do not repeat child arguments
-// in the result and message_end.
-fn project_codemode(result: &mut Value) {
-    let Some(counts) = crate::compact_transcript::codemode_summary(&result["details"]) else {
-        return;
-    };
-    if let Some(details) = result["details"].as_object_mut() {
-        details.remove("calls");
-        details.insert("piNCalls".into(), counts);
+fn project_result(result: &mut Value, tool: &str, images: Option<&ReadImageStore>, inherited: bool) {
+    if tool == "codemode" {
+        if let Some(counts) = crate::transcript::calls::codemode_summary(&result["details"]) {
+            result["details"]["piNCalls"] = counts;
+            if !inherited {
+                if let Some(object) = result.as_object_mut() {
+                    object.remove("nestedCalls");
+                }
+            }
+        }
     }
-    if let Some(object) = result.as_object_mut() {
-        object.remove("nestedCalls");
-    }
+    projection::details(result, tool);
+    limit_result(result, images);
 }
 
 impl ToolOutputProjection {
     pub(super) fn for_request(request: &super::PiRequest<'_>) -> Self {
-        let read_images = request
-            .environment
-            .iter()
-            .find(|(key, _)| *key == "PI_N_ACTIVE_RUN_ID")
-            .and_then(|(_, run)| {
-                // All Pi sessions, including planner-sessions/<run>, live two
-                // levels below the owning Runtime's data directory.
-                Some(ReadImageStore {
-                    root: request.session_dir.parent()?.parent()?.to_owned(),
-                    run: run.clone(),
-                })
-            });
+        let read_images = request.binding.run_id.as_ref().and_then(|run| {
+            // All Pi sessions, including planner-sessions/<run>, live two
+            // levels below the owning Runtime's data directory.
+            Some(ReadImageStore {
+                root: request.session_dir.parent()?.parent()?.to_owned(),
+                run: run.clone(),
+            })
+        });
         Self {
             read_images,
             ..Self::default()
@@ -137,30 +133,12 @@ impl ToolOutputProjection {
     pub(super) fn project(&mut self, event: &mut Value) -> bool {
         match event["type"].as_str().unwrap_or_default() {
             "message_update" => {
-                // Usage is authoritative on message_end, not on every token.
-                // The UI uses complete tool args from toolcall_end/start, not
-                // the partial JSON fragments emitted while generating them.
-                if let Some(object) = event.as_object_mut() {
-                    object.remove("usage");
+                if !projection::delta(event) { return false; }
+                // Only a completed call carries an argument subtree.
+                if let Some(call) = event["assistantMessageEvent"].get_mut("toolCall") {
+                    limit_arguments(call);
                 }
-                let update = &mut event["assistantMessageEvent"];
-                match update["type"].as_str() {
-                    Some("toolcall_delta") => return false,
-                    Some("text_delta" | "thinking_delta") => {
-                        // Some Pi transports also repeat cumulative snapshots;
-                        // these consumers only need the lossless delta itself.
-                        if let Some(object) = update.as_object_mut() {
-                            object.remove("partial");
-                        }
-                        if let Some(object) = event.as_object_mut() {
-                            object.remove("message");
-                        }
-                        // Text/thinking deltas carry no tool results or tool arguments;
-                        // skip the recursive `limit_arguments` walk on the 95%+ hot path.
-                        return true;
-                    }
-                    _ => {}
-                }
+                return true;
             }
             "tool_execution_start" => {
                 if let Some(id) = event["toolCallId"].as_str() {
@@ -194,17 +172,14 @@ impl ToolOutputProjection {
                     .read_images
                     .as_ref()
                     .filter(|_| ReadImageStore::accepts(event));
-                let codemode = event["toolName"] == "codemode";
+                let tool = event["toolName"].as_str().unwrap_or_default().to_owned();
                 if let Some(result) = event.get_mut("result") {
                     // Pi may leave the pre-filter flag inside result. The
                     // execution event alone carries the committed verdict.
                     if let Some(object) = result.as_object_mut() {
                         object.remove("isError");
                     }
-                    if codemode {
-                        project_codemode(result);
-                    }
-                    limit_result(result, images);
+                    project_result(result, &tool, images, false);
                 }
             }
             "message_start" => {
@@ -215,35 +190,18 @@ impl ToolOutputProjection {
                     return false;
                 }
             }
-            "message_end" => {
-                if event["message"]["role"] == "toolResult" {
-                    if event["message"]["toolName"] == "codemode" {
-                        project_codemode(&mut event["message"]);
-                    }
-                    let already_recorded = event["message"]["toolCallId"]
-                        .as_str()
-                        .is_some_and(|id| self.ended_tool_calls.contains(id));
-                    // Pi message_end middleware may replace the body, but
-                    // never the committed execution facts or fee.
-                    if already_recorded && event["message"]["piNResultBody"] != true {
-                        if let Some(msg) = event.get_mut("message").and_then(Value::as_object_mut) {
-                            // Keep `role`, `toolCallId`, `toolName`, `isError`,
-                            // `details.exitCode`, `timestamp` for metadata/file-change
-                            // readers, but omit the duplicate `content` payload already
-                            // persisted on `tool_execution_end`.
-                            msg.remove("content");
-                            msg.remove("structuredContent");
-                            if let Some(truncation) = msg
-                                .get_mut("details")
-                                .and_then(|d| d.get_mut("truncation"))
-                                .and_then(Value::as_object_mut)
-                            {
-                                truncation.remove("content");
-                            }
-                        }
-                        return true;
-                    }
+            "message_end" if event["message"]["role"] == "toolResult" => {
+                let message = &mut event["message"];
+                let recorded = message["toolCallId"].as_str()
+                    .is_some_and(|id| self.ended_tool_calls.contains(id));
+                if recorded && message["piNResultBody"] != true {
+                    // Preserve the charge and metadata, but never repeat a body.
+                    message.as_object_mut().unwrap().remove("content");
                 }
+                self.finish_read(message);
+                let images = self.read_images.as_ref().filter(|_| ReadImageStore::accepts(message));
+                let tool = message["toolName"].as_str().unwrap_or_default().to_owned();
+                project_result(message, &tool, images, false);
             }
             "turn_end" => {
                 // Runtime error/context checks already read the original event
@@ -268,19 +226,6 @@ impl ToolOutputProjection {
             }
             _ => {}
         }
-        // Limit any remaining standalone tool result copies while retaining
-        // errors, assistant replies, exit status and timing for runtime consumers.
-        if let Some(message) = event
-            .get_mut("message")
-            .filter(|m| m["role"] == "toolResult")
-        {
-            self.finish_read(message);
-            let images = self
-                .read_images
-                .as_ref()
-                .filter(|_| ReadImageStore::accepts(message));
-            limit_result(message, images);
-        }
         // `write`/`edit` arguments carry whole file bodies; the browser only
         // needs a preview and would otherwise hold megabytes per card.
         limit_arguments(event);
@@ -290,18 +235,7 @@ impl ToolOutputProjection {
 
 fn limit_result(result: &mut Value, images: Option<&ReadImageStore>) {
     if let Some(object) = result.as_object_mut() {
-        // `structuredContent` duplicates raw bash output or base64 image
-        // payloads already summarized in `content` and is never read by the UI.
         object.remove("structuredContent");
-        if let Some(truncation) = object
-            .get_mut("details")
-            .and_then(|d| d.get_mut("truncation"))
-            .and_then(Value::as_object_mut)
-        {
-            // Keep boolean/counter metadata (`truncated`, `totalLines`, ...),
-            // but drop the redundant raw `content` copy.
-            truncation.remove("content");
-        }
     }
     // ReadImageStore::accepts has already checked the committed verdict.
     let Some(content) = result.get_mut("content") else {
@@ -513,7 +447,7 @@ mod tests {
         for result in [&end["result"], &message["message"]] {
             assert!(result.get("nestedCalls").is_none());
             assert_eq!(result["details"], json!({"piNCalls":{"total":2,"failed":1}}));
-            assert_eq!(crate::compact_transcript::codemode_summary(&result["details"]),
+            assert_eq!(crate::transcript::calls::codemode_summary(&result["details"]),
                 Some(json!({"total":2,"failed":1})));
         }
     }
@@ -569,11 +503,11 @@ mod tests {
         let mut fork = expected.clone();
         fork["tools"] = json!([{"index":3,"ordinal":2,"name":"read","status":"ok"}]);
         assert_eq!(
-            crate::compact_transcript::background_script_summary(&details, "s"),
+            crate::transcript::calls::background_script_summary(&details, "s"),
             Some(fork)
         );
         assert_eq!(
-            crate::compact_transcript::background_script_summary(&details, "other"),
+            crate::transcript::calls::background_script_summary(&details, "other"),
             Some(expected.clone())
         );
         let compact =
@@ -589,14 +523,14 @@ mod tests {
             .collect();
         calls.push(json!({"name":"models.classify","status":"ok","args":"private"}));
         let summary =
-            crate::compact_transcript::background_script_summary(&json!({"calls":calls}), "batch")
+            crate::transcript::calls::background_script_summary(&json!({"calls":calls}), "batch")
                 .unwrap();
         assert_eq!(summary["total"], 301);
         assert_eq!(summary["tools"].as_array().unwrap().len(), 255);
         assert_eq!(summary["models"][0]["index"], 300);
         assert!(!summary.to_string().contains("private"));
         assert_eq!(
-            crate::compact_transcript::codemode_summary(&json!({"piNCalls":summary})),
+            crate::transcript::calls::codemode_summary(&json!({"piNCalls":summary})),
             Some(summary)
         );
     }
@@ -624,7 +558,7 @@ mod tests {
         let original = json!({ "type": "tool_execution_end", "toolCallId": "one", "toolName": "bash",
             "durationMs": 1234, "isError": true,
             "result": { "content": [{ "type": "text", "text": "中文🚀".repeat(PREVIEW_BYTES) }],
-                "isError": true, "details": { "exitCode": 2, "other": "retained" } } });
+                "isError": true, "details": { "exitCode": 2, "other": "private" } } });
         let mut event = original.clone();
         assert!(ToolOutputProjection::default().project(&mut event));
         let preview = event["result"]["content"][0]["text"].as_str().unwrap();
@@ -632,7 +566,7 @@ mod tests {
         assert!(preview.ends_with("\n..."));
         assert_eq!(event["result"]["details"]["displayTruncated"], true);
         assert_eq!(event["result"]["details"]["exitCode"], 2);
-        assert_eq!(event["result"]["details"]["other"], "retained");
+        assert!(event["result"]["details"].get("other").is_none());
         assert_eq!(event["durationMs"], 1234);
         assert_eq!(event["isError"], true);
         assert!(
@@ -807,8 +741,8 @@ mod tests {
             extension: None,
             tools: None,
             session_id: Some(&run),
-            extra_args: vec![],
-            environment: vec![("PI_N_ACTIVE_RUN_ID", run.clone())],
+            thinking: None,
+            binding: crate::engine::ExecutionBinding { run_id: Some(run.clone()), ..Default::default() },
             system_prompt: None,
             images: None,
         });
@@ -880,7 +814,9 @@ mod tests {
         let fork = uuid::Uuid::new_v4().to_string();
         let mut parent = json!({"role":"toolResult", "toolName":"codemode", "toolCallId":"batch",
             "content":[image], "nestedCalls":{"calls":[{"id":"batch/1","name":"read","status":"ok"}]}});
-        assert!(project_session_read_image(&mut parent, root.path(), &fork));
+        let mut entry = json!({"type":"message","message":parent});
+        assert!(project_inherited_message(&mut entry, root.path(), &fork));
+        parent = entry["message"].take();
         assert!(parent["content"][0].get("piNReadImageId").is_none());
         assert!(!parent.to_string().contains("iVBOR"));
         assert_eq!(parent["nestedCalls"]["calls"][0]["id"], "batch/1");

@@ -57,10 +57,12 @@ export function toolOutcome(event: ToolEnd, knownName?: string) {
   const exitCode = typeof details?.exitCode === "number" ? details.exitCode : null;
   // isError is the engine's verdict. Process metadata and nested diagnostics
   // may explain it, but must not replace it. Stops have no delivered result.
+  const hasVerdict = typeof event.isError === "boolean";
   const failed = phase !== "stopped" && event.isError === true;
+  const status = !hasVerdict || phase === "stopped" ? "interrupted" : failed ? "error" : receipt ? "background" : "success";
 
   function keepsBody(item: TranscriptItem) {
-    return (receipt && !!item.toolBodyKind) || (kind === "result" && item.toolBodyKind === "message");
+    return ((receipt || !hasVerdict) && !!item.toolBodyKind) || (kind === "result" && item.toolBodyKind === "message");
   }
 
   function apply(item: TranscriptItem, evidence: unknown = event, nested?: TranscriptItem[]): TranscriptItem {
@@ -75,19 +77,18 @@ export function toolOutcome(event: ToolEnd, knownName?: string) {
     if (keepsBody(item)) {
       return { ...item, toolDelivery, codeModeChildren: item.codeModeChildren ?? nested };
     }
-    const status = phase === "stopped" ? "interrupted" : failed ? "error" : receipt ? "background" : "success";
     const codeModeCalls = codeModeSummary(toolName, details);
     return {
       ...item, toolName, toolDelivery,
       ...(event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {}),
       ...(codeModeCalls ? { codeModeCalls } : {}),
       ...(nested ? { codeModeChildren: nested } : {}),
-      ...settledFileActivity(item, toolName, evidence, details?.piNCreatedFile, failed),
+      ...(hasVerdict && settledFileActivity(item, toolName, evidence, details?.piNCreatedFile, failed)),
       result: text, codeModeOutput, toolBodyKind: kind, exitCode, bashStatus: details?.bashStatus,
       readImage: status === "success" ? toolReadImage(toolName, result?.content) : undefined,
       status, isError: failed, truncated,
       durationMs: status === "background" ? undefined : typeof event.durationMs === "number" ? event.durationMs : item.durationMs,
     };
   }
-  return { apply, failed, keepsBody };
+  return { apply, successful: status === "success", keepsBody };
 }

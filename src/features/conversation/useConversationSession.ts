@@ -196,12 +196,9 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
     const drafts = landingComposerDraftsRef.current;
     landingGoal.clear(repository);
     drafts.clearAttachments(key);
-    for (const mode of ["serial", "graph"]) {
-      const draftKey = ComposerDrafts.extensionKey(key, mode);
-      const instance = drafts.extensionDraftIds.get(draftKey);
-      drafts.extensionDraftIds.delete(draftKey);
-      if (instance) void conversationApi.extensionCommand({ operation: "release", repository, instance }).catch(() => {});
-    }
+    const instance = drafts.homeSessions.get(key)?.id;
+    drafts.homeSessions.delete(key);
+    if (instance) void conversationApi.extensionCommand({ operation: "release", repository, instance }).catch(() => {});
   };
 
   // Change the view identity only when the target snapshot is accepted, not
@@ -213,7 +210,7 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
 
   const composerDrafts = runDrafts.forRun(state.runId, workspaceKey(config.repository));
   return {
-    landingGoal, handleLandingGoalChange, landingComposerDraftsRef, composerDrafts,
+    landingGoal, handleLandingGoalChange, landingComposerDraftsRef, composerDrafts, runDrafts,
     sessionEntries, setSessionEntries, effectiveMessages, messagesByRunRef, workbenchKey: workbenchIdentityRef.current.key,
     editingMessage: editor?.session, editPrefillText: editor?.draft ?? "", setEditPrefillText, handleStartEditMessage, handleCancelEditMessage,
     revertedPlannerSteers: rejectedByRun.get(state.runId), revertPlannerSteer,

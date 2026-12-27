@@ -270,7 +270,9 @@ fn planner_replacement_survives_unclaimed_and_claimed_restarts() {
         assert_eq!(input.request.images.as_ref().unwrap()[0].data, data);
         assert_eq!(input.request.literal_slash, compiled);
         let replay = preparation::prepare(&turn, input).unwrap();
-        let task = replay.task(&turn).unwrap();
+        let preparation::PlannerTask::User { text: task, literal_slash, .. } = replay.task(&turn).unwrap()
+            else { panic!("undelivered edit must prepare user input") };
+        assert_eq!(literal_slash, compiled);
         assert!(task.contains("attachment-inputs") && task.ends_with(goal));
         assert!(!task.contains("untrusted"));
         let retried = replay.running.planning_id.clone();
@@ -295,7 +297,7 @@ fn planner_replacement_survives_unclaimed_and_claimed_restarts() {
         assert!(resumed.continues_context());
         assert!(resumed.request.images.is_none());
         let resumed = preparation::prepare(&turn, resumed).unwrap();
-        assert!(resumed.task(&turn).unwrap().is_empty());
+        assert!(matches!(resumed.task(&turn).unwrap(), preparation::PlannerTask::Continue));
         resumed.session(&turn).unwrap();
     }
 }

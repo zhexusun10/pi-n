@@ -97,7 +97,7 @@ test("steered Bash stays live through follow-ups and replay without rewriting th
     { type: "message_start", message: { role: "user", content: "continue" } },
     { type: "agent_end" }, { type: "agent_settled" },
   ];
-  const end: PlannerAgentEvent = { type: "tool_execution_end", ...call, durationMs: 700,
+  const end: PlannerAgentEvent = { type: "tool_execution_end", isError: false, ...call, durationMs: 700,
     result: { content: [{ type: "text", text: "done" }], details: { bashStatus: "completed", exitCode: 0 } } };
   const live = render(waiting, false);
   assert.ok(live.includes(t("后台执行中…")));
@@ -130,7 +130,7 @@ test("a follow-up in the same live execution settles only the preceding unfinish
     const html = render([
       ...interruptedTool,
       { type: "tool_execution_start", toolCallId: "done", toolName: "read" },
-      { type: "message_end", message: { role: "toolResult", toolCallId: "done", toolName: "read", content: [] } },
+      { type: "message_end", message: { role: "toolResult", isError: false, toolCallId: "done", toolName: "read", content: [] } },
       boundary, start(), next,
     ], false);
     assert.equal((html.match(/tool-status interrupted/g) || []).length, 1);

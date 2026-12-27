@@ -11,11 +11,14 @@ struct Owner {
     rpc_id: String,
     running: bool,
     abandoned: bool,
+    acknowledged: usize,
+    offered: usize,
     last_seen: Instant,
 }
 
 #[derive(Default)]
 pub(crate) struct CommandUi {
+    display: session_ui::View,
     owner: Option<Owner>,
     events: Vec<Value>,
     dialogs: HashSet<String>,
@@ -38,6 +41,9 @@ fn cancel(sender: &mpsc::Sender<String>, id: &str) {
 }
 
 impl CommandUi {
+    pub(in crate::engine) fn attached(display: &Arc<session_ui::Display>) -> Self {
+        Self { display: Arc::downgrade(display), ..Default::default() }
+    }
     pub(crate) fn begin(
         &mut self,
         command_id: &str,
@@ -62,23 +68,43 @@ impl CommandUi {
         }
         self.cancel_dialogs(sender);
         self.events.clear();
+        if let Some(display) = self.display.upgrade() {
+            display.command_started(rpc_id);
+        }
         self.owner = Some(Owner {
             command_id: command_id.into(),
             rpc_id: rpc_id.into(),
             running: true,
             abandoned: false,
+            acknowledged: 0,
+            offered: 0,
             last_seen: Instant::now(),
         });
         Ok(())
     }
 
     pub(crate) fn completed(&mut self, rpc_id: &str) {
+        if let Some(display) = self.display.upgrade() {
+            display.command_completed(rpc_id);
+        }
         if let Some(owner) = self.owner.as_mut().filter(|owner| owner.rpc_id == rpc_id) {
             owner.running = false;
         }
     }
 
-    pub(crate) fn poll(&mut self, command_id: &str) -> Vec<Value> {
+    /// Home polls are consuming writes with their own HTTP response receipt.
+    #[cfg(not(feature = "fixture"))]
+    pub(crate) fn take_for_receipt(&mut self, command_id: &str) -> Vec<Value> {
+        let Some(owner) = self.owner.as_mut()
+            .filter(|owner| owner.command_id == command_id && !owner.abandoned)
+        else { return Vec::new() };
+        owner.last_seen = Instant::now();
+        std::mem::take(&mut self.events)
+    }
+
+    /// A read may be lost after serialization. Only a later cursor from the
+    /// same invocation acknowledges events, and only up to the last offer.
+    pub(crate) fn poll(&mut self, command_id: &str, cursor: usize) -> Result<Vec<Value>, String> {
         let Some(owner) = self
             .owner
             .as_mut()
@@ -86,10 +112,16 @@ impl CommandUi {
         else {
             // Includes polls racing initial registration or arriving after the
             // next command acquired the same still-live Pi process.
-            return Vec::new();
+            return Ok(Vec::new());
         };
+        if !(owner.acknowledged..=owner.offered).contains(&cursor) {
+            return Err("Invalid composer event cursor".into());
+        }
+        self.events.drain(..cursor - owner.acknowledged);
+        owner.acknowledged = cursor;
+        owner.offered = cursor + self.events.len();
         owner.last_seen = Instant::now();
-        std::mem::take(&mut self.events)
+        Ok(self.events.clone())
     }
 
     pub(crate) fn respond(
@@ -186,7 +218,7 @@ mod tests {
             json!({"type":"extension_ui_request","id":"b-dialog","method":"input"}),
             &sender,
         );
-        assert!(ui.poll(&a).is_empty());
+        assert!(ui.poll(&a, 0).unwrap().is_empty());
         assert!(ui
             .respond(
                 &a,
@@ -200,7 +232,7 @@ mod tests {
             ui.begin(&a, "rpc-again", &sender).is_err(),
             "a late response cannot release b"
         );
-        assert_eq!(ui.poll(&b)[0]["id"], "b-dialog");
+        assert_eq!(ui.poll(&b, 0).unwrap()[0]["id"], "b-dialog");
         ui.respond(
             &b,
             json!({"type":"extension_ui_response","id":"b-dialog","value":"answer"}),
@@ -214,6 +246,26 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_poll_replays_only_unacknowledged_events_and_never_skips_new_dialogs() {
+        let (sender, _) = mpsc::channel();
+        let mut ui = CommandUi::default();
+        let id = uuid::Uuid::new_v4().to_string();
+        ui.begin(&id, "rpc", &sender).unwrap();
+        let first = json!({"id":"first","method":"input"});
+        let second = json!({"id":"second","method":"confirm"});
+        ui.push(first.clone(), &sender);
+        assert!(ui.poll(&id, 1).is_err());
+        assert_eq!(ui.poll(&id, 0).unwrap(), [first.clone()]);
+        ui.push(second.clone(), &sender);
+        assert!(ui.poll(&id, 2).is_err());
+        assert_eq!(ui.poll(&id, 0).unwrap(), [first, second.clone()]);
+        assert_eq!(ui.poll(&id, 1).unwrap(), [second]);
+        assert!(ui.poll(&id, 0).is_err());
+        assert!(ui.poll(&id, 2).unwrap().is_empty());
+        assert_eq!(ui.dialogs.len(), 2);
+    }
+
+    #[test]
     fn outstanding_dialogs_stay_bounded_even_when_the_event_queue_is_polled() {
         let (sender, receiver) = mpsc::channel();
         let mut ui = CommandUi::default();
@@ -221,10 +273,10 @@ mod tests {
         ui.begin(&id, "rpc", &sender).unwrap();
         for index in 0..MAX_EVENTS {
             ui.push(json!({"id":index.to_string(),"method":"input"}), &sender);
-            assert_eq!(ui.poll(&id).len(), 1);
+            assert_eq!(ui.poll(&id, index).unwrap().len(), 1);
         }
         ui.push(json!({"id":"overflow","method":"input"}), &sender);
-        assert!(ui.poll(&id).is_empty());
+        assert!(ui.poll(&id, MAX_EVENTS).unwrap().is_empty());
         assert_eq!(ui.dialogs.len(), MAX_EVENTS);
         assert_eq!(
             serde_json::from_str::<Value>(&receiver.recv().unwrap()).unwrap()["id"],
@@ -240,7 +292,7 @@ mod tests {
         let next = uuid::Uuid::new_v4().to_string();
         ui.begin(&id, "rpc", &sender).unwrap();
         ui.push(json!({"id":"shown","method":"input"}), &sender);
-        ui.poll(&id); // Already delivered dialogs must also be cancelled.
+        ui.poll(&id, 0).unwrap(); // Already delivered dialogs must also be cancelled.
         ui.owner.as_mut().unwrap().last_seen =
             Instant::now() - CLIENT_IDLE_TIMEOUT - Duration::from_secs(1);
         ui.expire(&sender);
@@ -256,6 +308,6 @@ mod tests {
         );
         ui.completed("rpc");
         ui.begin(&next, "rpc-next", &sender).unwrap();
-        assert!(ui.poll(&id).is_empty());
+        assert!(ui.poll(&id, 0).unwrap().is_empty());
     }
 }

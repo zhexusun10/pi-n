@@ -7,7 +7,6 @@ import type { TranscriptItem } from "../types";
 import { ConversationBranches } from "./ConversationBranches";
 import { MessageTime } from "./MessageTime";
 
-/** Fallback for older execution logs and plain-text final responses. */
 export const ExecutionEnd = createContext<number | null>(null);
 
 export function BranchDivider({ compile = false }: { compile?: boolean }) {

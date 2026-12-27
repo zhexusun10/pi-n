@@ -254,8 +254,12 @@ process.stdin.on('end', () => console.log(JSON.stringify({
             role: PiRole::NodeAgent, config: &config, cwd: root.path(), task: "work".into(),
             session_dir: &root.path().join("sessions").join(&e.id),
             session_id: Some(&e.session_id), extension: None, tools: Some(""),
-            environment: vec![("PI_N_ACTIVE_RUN_ID", run.clone()), ("PI_N_NODE_EXECUTION_ID", e.id.clone())],
-            extra_args: vec![], system_prompt: None, images: None,
+            binding: crate::engine::ExecutionBinding {
+                run_id: Some(run.clone()),
+                execution_id: Some(e.id.clone()),
+                ..Default::default()
+            },
+            thinking: None, system_prompt: None, images: None,
         },
         |line| {
             let frame: Value = serde_json::from_str(&line).unwrap_or_default();

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { before, after } from "node:test";
 import { createServer } from "vite";
-import { completed, homeFixture, runFixture, settledFixture } from "./fixtures/run-snapshot.ts";
+import { completed, fixtureConfig, homeFixture, runFixture, settledFixture } from "./fixtures/run-snapshot.ts";
 import { executionFixture } from "./fixtures/execution.ts";
 import { connectOrLaunchBrowser } from "./fixtures/ui-browser.mjs";
 
@@ -146,7 +146,24 @@ for (const platform of ["macOS", "Windows"]) {
   });
 }
 
-test("focused desktop completion uses the workspace selected at delivery", { timeout: 15_000 }, async () => {
+async function viewOtherConversation(page, repository) {
+  await page.evaluate(other => {
+    const audit = window.notificationsAudit;
+    audit.setWorkspace(other.config.repository);
+    audit.snapshot(other);
+    audit.select(other.runId);
+  }, { ...settledFixture("other", 1), phase: "completed", config: fixtureConfig({ repository }) });
+  await page.waitForFunction(path => document.querySelector("[data-workspace]")?.dataset.workspace === path, repository);
+}
+
+async function completeTurn(page, id, owner) {
+  await page.evaluate(({ id, owner }) => {
+    window.notificationsAudit.commit(id, true, owner);
+    window.notificationsAudit.commit(id, false, owner);
+  }, { id, owner });
+}
+
+test("focused desktop completion uses the conversation or workspace selected at delivery", { timeout: 15_000 }, async () => {
   const context = await browser.newContext();
   const requested = Promise.withResolvers(), release = Promise.withResolvers();
   try {
@@ -156,8 +173,8 @@ test("focused desktop completion uses the workspace selected at delivery", { tim
       window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
         if (command === "backend_url") return location.origin;
         if (command === "send_desktop_notification") {
-          window.sentNotifications.push({ title: args.title, runId: args.runId, isOtherWorkspace: args.isOtherWorkspace });
-          return args.isOtherWorkspace;
+          window.sentNotifications.push({ title: args.title, runId: args.runId, foregroundReason: args.foregroundReason ?? null });
+          return !!args.foregroundReason;
         }
         throw new Error(`Unexpected command: ${command}`);
       } };
@@ -181,15 +198,59 @@ test("focused desktop completion uses the workspace selected at delivery", { tim
     await page.waitForFunction(() => window.sentNotifications.length === 1);
     await page.evaluate(() => window.notificationsAudit.setWorkspace("c:/work/other"));
     await page.locator('[data-workspace="c:/work/other"]').waitFor({ state: "attached" });
-    await page.evaluate(owner => {
-      window.notificationsAudit.commit("second", true, owner);
-      window.notificationsAudit.commit("second", false, owner);
-    }, owner);
+    await completeTurn(page, "second", owner);
     await page.waitForFunction(() => window.sentNotifications.length === 2);
+    await viewOtherConversation(page, owner);
+    await completeTurn(page, "third", owner);
+    await page.waitForFunction(() => window.sentNotifications.length === 3);
+    assert.equal(await page.evaluate(() => window.notificationsAudit.view()), "other");
+    await page.evaluate(() => window.notificationsAudit.select("run"));
+    await completeTurn(page, "fourth", owner);
+    await page.waitForFunction(() => window.sentNotifications.length === 4);
     assert.deepEqual(await page.evaluate(() => window.sentNotifications), [
-      { title: "first", runId: "run", isOtherWorkspace: false },
-      { title: "second", runId: "run", isOtherWorkspace: true },
+      { title: "first", runId: "run", foregroundReason: null },
+      { title: "second", runId: "run", foregroundReason: "otherWorkspace" },
+      { title: "third", runId: "run", foregroundReason: "otherConversation" },
+      { title: "fourth", runId: "run", foregroundReason: null },
     ]);
+  } finally { release.resolve(); await context.close(); }
+});
+
+test("a focused browser notifies for another conversation in the same workspace unless opened during loading", { timeout: 15_000 }, async () => {
+  const context = await browser.newContext();
+  const release = Promise.withResolvers();
+  try {
+    await context.addInitScript(() => {
+      document.hasFocus = () => true;
+      window.sentNotifications = [];
+      window.Notification = class {
+        static permission = "granted";
+        constructor(title) { window.sentNotifications.push(title); }
+      };
+    });
+    await context.route("**/api/get_execution_output", async route => {
+      const { executionId } = route.request().postDataJSON();
+      if (executionId === "second") await release.promise;
+      await route.fulfill({ json: executionOutput(executionId) });
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(5_000);
+    await page.goto(`${origin}/__notifications`);
+    await page.waitForFunction(() => document.querySelector("[data-working]")?.textContent === "true");
+    const owner = "/repo";
+    await viewOtherConversation(page, owner);
+    await page.evaluate(owner => window.notificationsAudit.commit("first", false, owner), owner);
+    await page.waitForFunction(() => window.sentNotifications.length === 1);
+    assert.equal(await page.evaluate(() => window.notificationsAudit.view()), "other");
+    const request = page.waitForRequest("**/api/get_execution_output");
+    await completeTurn(page, "second", owner);
+    await request;
+    await page.evaluate(() => window.notificationsAudit.select("run"));
+    const finished = page.waitForEvent("requestfinished", req => req.url().endsWith("/get_execution_output"));
+    release.resolve();
+    await finished;
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.deepEqual(await page.evaluate(() => window.sentNotifications), ["first"]);
   } finally { release.resolve(); await context.close(); }
 });
 

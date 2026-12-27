@@ -85,8 +85,6 @@ export class ConversationIndex {
     const retainedSections = sectionsAfterRebind(cache, runs);
     const runSections = withoutIds(retainedSections, new Set(Object.keys(retainedSections)
       .filter(id => !known(id) || isReservedSectionName(retainedSections[id]))));
-    // Older caches only recorded membership. Recover the section names after
-    // validating ownership, but keep explicitly saved sections even with no runs.
     let workspaceSections = cache.workspaceSections;
     for (const owner of new Set([...Object.keys(workspaceSections), ...Object.keys(runs)])) {
       const stored = workspaceSections[owner] ?? [];

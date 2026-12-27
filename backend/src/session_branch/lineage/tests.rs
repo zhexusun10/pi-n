@@ -369,7 +369,7 @@ fn large_escaped_rows_share_one_active_path_but_seal_even_ignored_bytes() {
         r#"{"type":"message","id":"old","parentId":"Root","message":{"role":"user","timestamp":10,"content":"猫🚀"}}"#.into(),
         r#"{"mess\u0061ge":{"cont\u0065nt":[{"t\u0065xt":"\u732b","type":"te\u0078t"},{"type":"image","data":"BLOB"},{"type":"text","text":"\ud83d\ude80"}],"timestamp":10,"piNGoal":true,"r\u006fle":"u\u0073er"},"i\u0064":"u\u0031","type":"mess\u0061ge","parent\u0049d":"R\u006fot"}"#.replace("BLOB", &blob),
         r#"{"type":"message","id":"call","parentId":"u1","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","arguments":{"input":"BLOB"}}]}}"#.replace("BLOB", &blob),
-        r#"{"type":"message","id":"tool","parentId":"call","message":{"content":[{"type":"text","text":"BLOB"},{"type":"image","data":"BLOB"}],"role":"toolResult"}}"#.replace("BLOB", &blob),
+        r#"{"type":"message","id":"tool","parentId":"call","message":{"content":[{"type":"text","text":"BLOB"},{"type":"image","data":"BLOB"}],"role":"toolResult","toolCallId":"t","isError":false}}"#.replace("BLOB", &blob),
         r#"{"type":"message","id":"a\u0031","parentId":"tool","message":{"role":"assist\u0061nt","stopReason":"stop","timestamp":11}}"#.into(),
         r#"{"type":"compaction","id":"c","parentId":"a1","firstKeptEntryId":"u1"}"#.into(),
     ].join("\r\n") + "\r\n";
@@ -384,7 +384,7 @@ fn large_escaped_rows_share_one_active_path_but_seal_even_ignored_bytes() {
     let pending = select();
     assert_eq!(pending.selected_id, "u1");
     assert_eq!(pending.selected_occurrence, 1);
-    assert!(pending.selected_goal && pending.first_user_turn);
+    assert!(pending.selected_task.is_some() && pending.first_user_turn);
     let changed = raw.replacen(r#""input":"A"#, r#""input":"B"#, 1);
     assert!(changed != raw && changed.len() == raw.len());
     fs::write(&path, &changed).unwrap();

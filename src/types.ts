@@ -113,6 +113,7 @@ export interface PlannerCut {
   prefix?: PlannerPrefix;
 }
 export interface GraphEvent {
+  approval_required?: boolean;
   previous_execution_id?: string;
   writer_execution_id?: string;
   // The backend owns verification of the edit's session boundary.
@@ -167,8 +168,6 @@ export interface ProjectItem extends WorkspaceDirectory {
   archived?: boolean;
 }
 
-// The catalog and saved sidebar hints are read-only. Only the latter can
-// predate the status/index fields. Neither is a basis for a Run command.
 export type WireSummary = Readonly<import("./services/apiContract.generated").ConversationSummary>;
 export type ConversationSummary = Pick<WireSummary, "runId" | "repository" | "title"> & Partial<WireSummary>;
 
@@ -292,13 +291,14 @@ export interface ChatMessage {
   animateAppear?: boolean;
 }
 
+type DeltaType = typeof import("../engine/contracts/execution.generated").TRANSCRIPT.delta.types;
 type PlannerToolCall = { id?: string; name?: string; arguments?: Record<string, unknown>; argsTruncated?: boolean };
 export type ToolCallEvent =
-  | { type: "toolcall_start"; contentIndex: number; id?: string; toolName?: string }
-  | { type: "toolcall_end"; contentIndex: number; toolCall: PlannerToolCall };
+  | { type: DeltaType["CallStart"]; contentIndex: number; id?: string; toolName?: string }
+  | { type: DeltaType["CallEnd"]; contentIndex: number; toolCall: PlannerToolCall };
 type PlannerAssistantUpdate =
   | import("./services/thinkingTranscript").ThinkingUpdate
-  | { type: "text_delta"; delta?: string }
+  | { type: DeltaType["Text"]; delta?: string }
   | ToolCallEvent;
 
 /** The live Planner consumes a subset of the same records as history. */
@@ -311,8 +311,10 @@ export type PlannerAgentEvent =
       piNTiming?: import('./services/turnTiming').TurnTiming;
       message?: { role: string; content?: unknown; [key: string]: unknown } }
   | { type: RecordType["MessageDelta"]; assistantMessageEvent?: PlannerAssistantUpdate; piNTiming?: import('./services/turnTiming').TurnTiming }
-  | { type: RecordType["ToolStarted"] | RecordType["ToolOutcome"]; toolCallId?: string; parentToolCallId?: string; toolName: string;
-      args?: Record<string, unknown>; argsTruncated?: boolean; durationMs?: number; isError?: boolean;
+  | { type: RecordType["ToolStarted"]; toolCallId?: string; parentToolCallId?: string; toolName: string;
+      args?: Record<string, unknown>; argsTruncated?: boolean }
+  | { type: RecordType["ToolOutcome"]; toolCallId: string; parentToolCallId?: string; toolName: string;
+      args?: Record<string, unknown>; argsTruncated?: boolean; durationMs?: number; isError: boolean;
       result?: { content?: { type: string; text?: string }[]; isError?: boolean;
         details?: { exitCode?: number | null; bashStatus?: TranscriptItem["bashStatus"]; truncation?: { truncated?: boolean }; [key: string]: unknown } } }
   | { type: RecordType["Compacting"] | RecordType["Compacted"] | RecordType["Compaction"]; [key: string]: unknown }

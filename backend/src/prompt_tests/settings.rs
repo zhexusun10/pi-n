@@ -238,9 +238,8 @@ fn saving_node_model_settings_targets_failed_and_unstarted_nodes_only_in_the_req
         reloaded["modelConfig"]["roleModels"]["nodeAgent"]["model"], "new/coder",
         "a reloaded conversation must project the saved model selection"
     );
-    let root = second.runtime.lock().unwrap().root.clone();
-    let saved = fs::read(root.join("config.json")).unwrap();
-    let saved_defaults: Config = serde_json::from_slice(&saved).unwrap();
+    let saved = second.runtime.lock().unwrap().store.settings_payload().unwrap();
+    let saved_defaults: Config = serde_json::from_str(&saved).unwrap();
     assert_eq!(
         saved_defaults.model, "old/model",
         "a conversation save must not replace the global model defaults"
@@ -250,7 +249,7 @@ fn saving_node_model_settings_targets_failed_and_unstarted_nodes_only_in_the_req
     assert!(dispatch(&selected, "save_config", mismatched)
         .unwrap_err().message
         .contains("repository"));
-    assert_eq!(fs::read(root.join("config.json")).unwrap(), saved);
+    assert_eq!(second.runtime.lock().unwrap().store.settings_payload().unwrap(), saved);
 }
 
 #[test]
@@ -358,10 +357,10 @@ fn save_config_updates_bootstrap_and_persists() {
         "openai/gpt-4o"
     );
 
-    // 3. Verify config.json file was written
-    let config_file = temp_dir.path().join("config.json");
-    assert!(config_file.exists());
-    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&config_file).unwrap()).unwrap();
+    // Verify the current durable preferences independently of the HTTP reply.
+    let payload = service.runtime.lock().unwrap().store.settings_payload().unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert!(!temp_dir.path().join("config.json").exists());
     assert!(saved.get("isolateParallelNodes").is_none());
     assert!(saved.get("strictWorkspaceIsolation").is_none());
     assert!(saved.get("plannerWriteTools").is_none());
@@ -452,28 +451,49 @@ fn pending_graph_run(
     .unwrap();
     let run_id = {
         let mut runtime = service.runtime.lock().unwrap();
-        runtime
-            .emit(EventKind::Created {
-                goal: String::new(),
-                graph: Graph {
-                    nodes: vec![Node {
-                        isolated_workspace: None,
-                        id: "work".into(),
-                        task: "work".into(),
-                    }],
-                    ..Graph::default()
-                },
-                config: config.clone(),
-                planning_id: None,
-                planning: None,
-            })
-            .unwrap();
+        let graph = Graph {
+            nodes: vec![Node {
+                isolated_workspace: None,
+                id: "work".into(),
+                task: "work".into(),
+            }],
+            ..Graph::default()
+        };
+        runtime.create(graph, config.clone()).unwrap();
         runtime.set_route("graph").unwrap();
+        assert!(runtime.state.run_projection().capabilities.approve.allowed);
         assert_eq!(runtime.state.phase, "awaiting_approval");
         assert!(!runtime.state.approved);
         runtime.state.run_id.clone()
     };
     (temp, repository, service, config, run_id)
+}
+
+#[test]
+fn settings_event_failure_cannot_publish_defaults_or_approve_the_draft() {
+    let (temp, _, service, config, run_id) = pending_graph_run(false);
+    let root = temp.path().join("runtime");
+    service.runtime.lock().unwrap().save_default_config(&config).unwrap();
+    let before = service.runtime.lock().unwrap().store.settings_payload().unwrap();
+    let cursor = service.runtime.lock().unwrap().state.event_cursor();
+    let db = rusqlite::Connection::open(root.join("events.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_event BEFORE INSERT ON events
+        BEGIN SELECT RAISE(ABORT,'failed model commit'); END;").unwrap();
+    let mut next = config.clone();
+    next.model = "test/replacement".into();
+    next.auto_approve = true;
+    next.max_parallel = 7;
+    let result = dispatch(&service, "save_config", serde_json::json!({
+        "runId": run_id, "config": next, "hideCompileMode": true,
+    }));
+    let error = result.unwrap_err();
+    assert_eq!(error.code, ErrorCode::InternalError);
+    assert!(error.message.contains("failed model commit"));
+    assert_eq!(service.runtime.lock().unwrap().store.settings_payload().unwrap(), before);
+    let runtime = service.runtime.lock().unwrap();
+    assert!(!runtime.state.approved);
+    assert_eq!(runtime.state.event_cursor(), cursor);
+    assert_eq!(runtime.store.load(&run_id).unwrap().event_cursor(), cursor);
 }
 
 #[test]
@@ -596,8 +616,8 @@ fn independent_role_settings_persist_and_invalid_levels_do_not_replace_saved_con
     save_config(config.clone(), &service).unwrap();
     let reloaded = bootstrap(&service, false).unwrap();
     assert_eq!(reloaded.config.role_models, config.role_models);
-    let saved = fs::read(temp.path().join("config.json")).unwrap();
-    let from_disk: Config = serde_json::from_slice(&saved).unwrap();
+    let saved = service.runtime.lock().unwrap().store.settings_payload().unwrap();
+    let from_disk: Config = serde_json::from_str(&saved).unwrap();
     assert_eq!(from_disk.role_models, config.role_models);
     let mut invalid = config.clone();
     invalid
@@ -609,7 +629,7 @@ fn independent_role_settings_persist_and_invalid_levels_do_not_replace_saved_con
         .err()
         .unwrap().message
         .contains("planner thinking level"));
-    assert_eq!(fs::read(temp.path().join("config.json")).unwrap(), saved);
+    assert_eq!(service.runtime.lock().unwrap().store.settings_payload().unwrap(), saved);
 
     let mut runtime = service.runtime.lock().unwrap();
     runtime

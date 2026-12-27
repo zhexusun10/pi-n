@@ -1,3 +1,4 @@
+import { TRANSCRIPT } from "../../engine/contracts/execution.generated";
 import type { TranscriptItem } from "../types";
 import { truncateToolArgs } from "./toolOutput";
 import { toolBody, type ToolEnd } from "./toolOutcome";
@@ -185,27 +186,27 @@ export function extractHydratedCardPatches(
     if (!event || typeof event !== "object") continue;
     const range = parseRawRange(event.piNRawRange);
 
-    if (event.type === "tool_execution_start") {
+    if (event.type === TRANSCRIPT.records.ToolStarted) {
       const key = toolKeyFor(event.toolCallId, range);
       if (key) mergeToolArgsPatch(patches, key, event.args, !!event.argsTruncated);
       continue;
     }
 
-    if (event.type === "tool_execution_end") {
+    if (event.type === TRANSCRIPT.records.ToolOutcome) {
       mergeResult(event, range);
       continue;
     }
 
-    if (event.type === "message_update" && event.assistantMessageEvent?.type === "toolcall_end") {
-      const tool = event.assistantMessageEvent.toolCall;
+    if (event.type === TRANSCRIPT.records.MessageDelta && event[TRANSCRIPT.delta.body]?.type === TRANSCRIPT.delta.types.CallEnd) {
+      const tool = event[TRANSCRIPT.delta.body].toolCall;
       if (tool) {
         const key = toolKeyFor(tool.id, range);
-        if (key) mergeToolArgsPatch(patches, key, tool.arguments || tool.args, !!tool.argsTruncated);
+        if (key) mergeToolArgsPatch(patches, key, tool.arguments, !!tool.argsTruncated);
       }
       continue;
     }
 
-    if ((event.type === "message_end" || event.type === "message") && event.message) {
+    if ((event.type === TRANSCRIPT.records.MessageEnd || event.type === TRANSCRIPT.records.InheritedMessage) && event.message) {
       const msg = event.message;
       if (msg.role === "toolResult") {
         mergeResult({ toolCallId: msg.toolCallId, toolName: msg.toolName, result: msg }, range);
@@ -215,7 +216,7 @@ export function extractHydratedCardPatches(
         msg.content.forEach((part: any, contentIndex: number) => {
           if (part?.type === "toolCall") {
             const key = toolKeyFor(part.id, range);
-            if (key) mergeToolArgsPatch(patches, key, part.arguments || part.args, !!part.argsTruncated);
+            if (key) mergeToolArgsPatch(patches, key, part.arguments, !!part.argsTruncated);
           } else if (part?.type === "thinking" && range) {
             const matched = targetByRange.get(`${range[0]}:${range[1]}`)?.find(
               item => item.type === "thinking" && (item.thinkingContentIndex ?? 0) === contentIndex,

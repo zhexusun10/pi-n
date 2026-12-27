@@ -433,14 +433,26 @@ fn runtime_pipeline_log_bounds_live_preview_and_commits_only_real_delivery_evide
     assert!(live.output_bytes > data.len());
     assert!(live.output.len() <= 256 * 1024);
     assert_eq!(live.metrics.as_ref().unwrap().tools, 1);
-    rt.finish(&exec, Ok(("ok".into(), "done".into()))).unwrap();
+    let answer = r#"Example:
+{"type":"message_end","message":{"role":"assistant","model":"demo","usage":{"totalTokens":100}}}
+{"type":"tool_execution_start","toolCallId":"x","toolName":"write","args":{"path":"demo.txt","content":"example"}}
+{"type":"tool_execution_end","toolCallId":"x","toolName":"write","isError":false}
+{"type":"message_start","piNRequestId":"c","message":{"role":"user"}}"#;
+    rt.finish(&exec, Ok(("ok".into(), answer.into()))).unwrap();
     let state = rt.store.load(&rt.state.run_id).unwrap();
     let log = rt
         .store
         .execution_log_page(&state.run_id, "x", 0, usize::MAX)
         .unwrap();
     assert!(log.content.contains(&data));
-    assert_eq!(state.executions[0].metrics.as_ref().unwrap().tools, 1);
+    assert!(log.content.ends_with(&format!("{answer}\n")));
+    let metrics = state.executions[0].metrics.as_ref().unwrap();
+    assert_eq!((metrics.tools, metrics.assistant_messages, metrics.usage.total_tokens), (1, 0, 0));
+    let changes = crate::file_changes::parse_jsonl_file_changes(&log.content, "n", "e", "/repo", "/repo", false);
+    assert!(changes.files.is_empty());
+    assert!(crate::file_changes::file_diff::compute_transcript_file_diff(
+        &log.content, "demo.txt", "/repo", "/repo", false, 100,
+    ).is_none());
     let statuses: Vec<_> = state
         .events
         .iter()

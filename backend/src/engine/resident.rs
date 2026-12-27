@@ -7,11 +7,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(feature = "fixture"))]
 use super::lingering::{self, LingeringWorker};
 
+#[cfg(all(test, not(feature = "fixture")))]
+mod tests;
+
 /// Soft LRU target, never a reason to tear down a background service.
 pub const DEFAULT_MAX_PARKED_AGENTS: usize = 8;
 
 #[cfg(not(feature = "fixture"))]
-use super::{prewarm::Worker, PiRequest, PiRole, SessionChannels};
+use super::{diagnostics::DiagnosticTail, prewarm::Worker, PiRequest, PiRole, SessionChannels};
 #[cfg(not(feature = "fixture"))]
 use crate::process_control;
 #[cfg(not(feature = "fixture"))]
@@ -121,6 +124,7 @@ pub struct ResidentReleaseResult {
 
 #[cfg(not(feature = "fixture"))]
 pub(super) struct ParkedSerial {
+    pub(super) commands: super::idle::Commands,
     pub(super) child: std::process::Child,
     pub(super) tree: process_control::ProcessTree,
     pub(super) channels: SessionChannels,
@@ -146,7 +150,7 @@ impl Worker for ParkedSerial {
 #[cfg(not(feature = "fixture"))]
 impl LingeringWorker for ParkedSerial {
     fn can_evict(&self) -> bool {
-        self.allow_lru && self.tree.leader_is_alone()
+        !self.commands.pending() && self.allow_lru && self.tree.leader_is_alone()
     }
 
     fn evict_preserving_services(self, run_id: &str) {
@@ -171,6 +175,7 @@ pub(super) fn reclaim_agent_preserving_services(
 ) {
     channels.parked.store(true, Ordering::Release);
     drop(channels.receiver); // Release any pipe reader blocked on the byte budget.
+    channels.display.clear();
     drop(channels.rpc_sender.take());
     let wait_deadline = Instant::now() + Duration::from_secs(2);
     let exited = loop {
@@ -292,6 +297,8 @@ pub(crate) fn park_test_shell(run_id: &str, session_id: &str) -> process_control
         rpc_sender: Some(rpc_tx),
         rpc_pending: Some(Arc::new(Mutex::new(HashMap::new()))),
         rpc_ui: Arc::new(Mutex::new(composer::CommandUi::default())),
+        display: Default::default(),
+        opening: Default::default(),
         parked: Arc::new(AtomicBool::new(true)),
     };
     lingering_pool().park(
@@ -301,6 +308,7 @@ pub(crate) fn park_test_shell(run_id: &str, session_id: &str) -> process_control
         },
         run_id.into(),
         ParkedSerial {
+            commands: Default::default(),
             child,
             tree: tree.clone(),
             channels,
@@ -453,12 +461,7 @@ pub(super) fn retain_source_services(
     if !process_tree.has_live_members() {
         return false;
     }
-    let Some(run_id) = request
-        .environment
-        .iter()
-        .find(|(key, _)| *key == "PI_N_ACTIVE_RUN_ID")
-        .map(|(_, run_id)| run_id.clone())
-        .filter(|run_id| !run_id.is_empty())
+    let Some(run_id) = request.binding.run_id.clone().filter(|run| !run.is_empty())
     else {
         return false;
     };
@@ -517,13 +520,8 @@ pub fn release_resident_processes(
 pub(super) fn serial_linger_key(request: &PiRequest<'_>) -> Option<lingering::SessionKey> {
     // A Serial Agent is never identified by cwd alone: source-direct Graph Node
     // Agents can also run from the bound source and must not claim parked shells.
-    let agent_kind = request
-        .environment
-        .iter()
-        .find(|(key, _)| *key == "PI_N_AGENT_KIND")
-        .map(|(_, value)| value.as_str());
     if request.role != PiRole::NodeAgent
-        || agent_kind != Some("serial")
+        || request.binding.agent_kind != Some(super::AgentKind::Serial)
         || request.config.environment.is_some()
     {
         return None;
@@ -545,12 +543,7 @@ pub(super) fn serial_linger_key(request: &PiRequest<'_>) -> Option<lingering::Se
 // finalization fails. Do not resume it with stale model settings on retry.
 #[cfg(not(feature = "fixture"))]
 pub(super) fn serial_selection(request: &PiRequest<'_>) -> (String, Option<String>) {
-    let thinking = request
-        .extra_args
-        .windows(2)
-        .find(|args| args[0] == "--thinking")
-        .map(|args| args[1].to_string());
-    (request.config.model.clone(), thinking)
+    (request.config.model.clone(), request.thinking.map(str::to_owned))
 }
 
 #[cfg(not(feature = "fixture"))]
@@ -562,32 +555,49 @@ pub(super) fn send_parked_rpc(
     mut payload: serde_json::Value,
     timeout: Duration,
 ) -> Result<serde_json::Value, String> {
-    let sender = host
+    let rpc_id = uuid::Uuid::new_v4().to_string();
+    payload["id"] = serde_json::Value::String(rpc_id.clone());
+    // Only the host-authored operation name may appear in a transport error.
+    // A prompt's message can contain the entire private execution binding.
+    let method = payload["type"].as_str().unwrap_or("unknown");
+    let interactive = matches!(method, "get_state" | "get_commands");
+    let mut stderr = DiagnosticTail::default();
+    let started = Instant::now();
+    let mut deadline = started + timeout;
+    if host
         .channels
         .rpc_sender
         .as_ref()
-        .ok_or_else(|| "Parked session has no RPC input".to_string())?;
-    let rpc_id = uuid::Uuid::new_v4().to_string();
-    payload["id"] = serde_json::Value::String(rpc_id.clone());
-    sender
-        .send(payload.to_string())
-        .map_err(|error| format!("Cannot send RPC to parked session: {error}"))?;
-    let deadline = Instant::now() + timeout;
-    loop {
+        .is_none_or(|sender| sender.send(payload.to_string()).is_err())
+    {
+        return Err(parked_rpc_failure(
+            host,
+            method,
+            RpcFailure::Input(std::io::ErrorKind::BrokenPipe),
+            stderr,
+            deadline,
+        ));
+    }
+    let failure = loop {
         process_control::check_current_owner_stop()?;
         if let Ok(Err(error)) = host.channels.input_receiver.try_recv() {
-            return Err(format!("Cannot write RPC to parked session: {error}"));
+            break RpcFailure::Input(error.kind());
+        }
+        // A startup question can legitimately outlast ordinary metadata RPC.
+        // Keep the usual timeout for silent hosts and bound abandoned reads.
+        if interactive && host.channels.display.waiting_for_user() {
+            deadline = (Instant::now() + timeout).min(started + Duration::from_secs(300));
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err("Timed out waiting for parked session RPC response".into());
+            break RpcFailure::Timeout;
         }
         match host
             .channels
             .receiver
             .recv_timeout(remaining.min(Duration::from_millis(50)))
         {
-            Ok((true, _)) => continue,
+            Ok((true, line)) => stderr.push(&line),
             Ok((false, line)) => {
                 let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
                     continue;
@@ -605,11 +615,68 @@ pub(super) fn send_parked_rpc(
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("Parked session exited before replying to RPC".into());
+            Err(mpsc::RecvTimeoutError::Disconnected) => break RpcFailure::Disconnected,
+        }
+    };
+    Err(parked_rpc_failure(host, method, failure, stderr, deadline))
+}
+
+#[cfg(not(feature = "fixture"))]
+enum RpcFailure {
+    Input(std::io::ErrorKind),
+    Disconnected,
+    Timeout,
+}
+
+#[cfg(not(feature = "fixture"))]
+fn parked_rpc_failure(
+    host: &mut ParkedSerial,
+    method: &str,
+    failure: RpcFailure,
+    mut stderr: DiagnosticTail,
+    deadline: Instant,
+) -> String {
+    // The stdin writer can see a broken pipe before the two output readers
+    // deliver the startup exception. Never wait for inherited pipes indefinitely.
+    let until = deadline.min(Instant::now() + Duration::from_millis(50));
+    if matches!(failure, RpcFailure::Input(_)) {
+        while Instant::now() < until {
+            let remaining = until.saturating_duration_since(Instant::now());
+            match host.channels.receiver.recv_timeout(remaining) {
+                Ok((true, line)) => stderr.push(&line),
+                Ok((false, _)) => {}
+                Err(_) => break,
             }
         }
     }
+
+    // EOF can precede exit, or the child can close both pipes and stay alive.
+    let status = loop {
+        match host.child.try_wait() {
+            Ok(None) if Instant::now() < until => thread::sleep(Duration::from_millis(1)),
+            result => break result.ok().flatten(),
+        }
+    };
+    let Some(status) = status else {
+        return match failure {
+            RpcFailure::Disconnected => {
+                format!("Parked session disconnected before replying to RPC {method}")
+            }
+            RpcFailure::Input(error) => {
+                format!("Cannot write RPC {method} to parked session: {error}")
+            }
+            RpcFailure::Timeout => {
+                format!("Timed out waiting for parked session RPC {method} response")
+            }
+        };
+    };
+    let message = format!("Parked session exited before replying to RPC {method} ({status})");
+    if !status.success() {
+        if let Some(hint) = stderr.startup_hint() {
+            return format!("{message}. {hint}");
+        }
+    }
+    message
 }
 
 #[cfg(not(feature = "fixture"))]

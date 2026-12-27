@@ -111,13 +111,8 @@ fn run_planner(
         fallback_edit: None,
         snapshots: Vec::new(),
     };
-    let environment = tools.environment()?;
+    let binding = tools.binding();
     tools.allow_current_batch()?;
-    let extra_args = model
-        .thinking
-        .as_deref()
-        .map(|value| vec!["--thinking", value])
-        .unwrap_or_default();
     let planning_id = turn.running.planning_id.clone();
     let start = std::time::Instant::now();
     // From here on even an error cannot prove that Pi did not receive input.
@@ -127,31 +122,20 @@ fn run_planner(
             role: PiRole::Planner,
             config: &planner_config,
             cwd: &turn.input.repository,
-            task: if turn.input.continues_context() {
-                crate::engine::ExecutionInput::Continue
-            } else {
-                crate::engine::ExecutionInput::Text {
-                    text: &task,
-                    literal_slash: turn.input.request.literal_slash,
-                }
-            },
+            task: task.input(),
             session_dir: &session.directory,
             extension: Some(&lifecycle.service.extension),
             tools: None,
             session_id: Some(&session.id),
-            extra_args,
-            environment,
+            thinking: model.thinking.as_deref(),
+            binding,
             system_prompt: Some(&planner_system_prompt),
             images: turn.input.request.images.as_deref(),
         },
         &planning_id,
         |text| {
-            if let Some(text) = review_transcript_line(&text, turn.input.kind == TurnKind::Review) {
-                if let Some(event) =
-                    output.line(lifecycle, &mut turn.running, &text, callbacks.line)
-                {
-                    tools.observe(&event);
-                }
+            if let Some(event) = output.line(lifecycle, &mut turn.running, &text, callbacks.line) {
+                tools.observe(&event);
             }
         },
     );
@@ -214,7 +198,7 @@ struct PlannerTools<'a> {
 }
 
 impl PlannerTools<'_> {
-    fn environment(&self) -> ApiResult<Vec<(&'static str, String)>> {
+    fn binding(&self) -> crate::engine::ExecutionBinding {
         let service = &self.lifecycle.service;
         let request = &self.input.request;
         // Use the same live protections as read_graph and edit_graph.
@@ -226,35 +210,16 @@ impl PlannerTools<'_> {
                 (runtime.state.run_id == *run_id).then(|| runtime.planner_unremovable_nodes())
             })
             .unwrap_or_default();
-        let mut planner_env = vec![
-            ("PI_N_MODE", "planner".into()),
-            (
-                "PI_N_PLANNER_RUN_ID",
-                request
-                    .target
-                    .run_id()
-                    .map(str::to_owned)
-                    .unwrap_or_default(),
-            ),
-            ("PI_N_ACTIVE_RUN_ID", self.lifecycle.owner.clone()),
-            ("PI_N_GRAPH_PATH", self.graph_path.to_string_lossy().into()),
-            (
-                "PI_N_COMPILER_PATH",
-                std::env::current_exe()
-                    .map_err(ApiError::internal)?
-                    .to_string_lossy()
-                    .into(),
-            ),
-            (
-                "PI_N_UNREMOVABLE_NODES",
-                serde_json::to_string(&unremovable_nodes).unwrap_or_else(|_| "[]".into()),
-            ),
-        ];
-        if let Some(guard) = &self.rpc {
-            planner_env.push(("PI_N_PLANNER_RPC_URL", guard.url().to_owned()));
-            planner_env.push(("PI_N_PLANNER_RPC_TOKEN", guard.token().to_owned()));
+        crate::engine::ExecutionBinding {
+            run_id: Some(self.lifecycle.owner.clone()),
+            planner: Some(crate::engine::PlannerBinding {
+                revision_run_id: request.target.run_id().map(str::to_owned),
+                graph_path: self.graph_path.to_owned(),
+                unremovable_nodes,
+                rpc: self.rpc.as_ref().map(|guard| (guard.url().to_owned(), guard.token().to_owned())),
+            }),
+            ..Default::default()
         }
-        Ok(planner_env)
     }
 
     // A foreground revision can deliver eligible results while the Planner

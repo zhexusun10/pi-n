@@ -54,11 +54,11 @@ def install(run):
     class Trial(run.Trial):
         def write_hook(self, arm, scenario, form):
             b=self.b
-            b.api('save_config',config=dict(repository=str(self.repo),**lab.PROFILE))
+            b.save_profile(self.repo, lab.PROFILE)
             if self.case=='mail':
                 b.author=b.start(self.repo, '你在排查客户报错。后续收到 Issue 编号和线索，只在 out/issue-<编号>.txt 追加一行，格式为「'+scenario.prefix+'|线索原文」，保留花括号。现在只回复 READY。')
                 self.r['setup'].append(b.charge(b.settled(b.author)))
-            d=b.api('ambient_hook_draft',repository=str(self.repo),sourceRunId=b.author,modelCatalog=True)
+            d=b.hook_draft(self.repo,b.author)
             require(d.get('currentRunId')==b.author,'draft-binding')
             self.manifest=Path(d['definitionPath']); self.local=Path(d['localData'])
             self.conn=self.manifest.with_name('connection.json')

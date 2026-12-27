@@ -47,7 +47,7 @@ test("Code Mode copy uses the returned blocks and preserves literal report text"
   const output = "\n  " + header + "🚀\nFull output: user text\n";
   const read = (parts: string[], start?: number, toolName = "codemode") => {
     const content = parts.map(text => ({ type: "text", text }));
-    const { text, codeModeOutput } = toolBody({ toolName, result: { content, details: { calls: [], piNOutputStart: start } } });
+    const { text, codeModeOutput } = toolBody({ toolName, result: { content, details: { piNCalls: { total: 0, failed: 0 }, piNOutputStart: start } } });
     return codeModeOutput ? text.slice(...codeModeOutput) : text;
   };
   assert.equal(read(["report", output], 7), output);

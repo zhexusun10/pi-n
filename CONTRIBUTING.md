@@ -2,7 +2,7 @@
 
 ## Setup
 
-Install Node.js 22.19+, npm, Git, stable Rust, and native linker tools (macOS Xcode CLI Tools; Windows MSVC + Git Bash; Linux `bubblewrap` with unprivileged namespaces).
+Install Node.js 22.19+, npm, Git, stable Rust and native build tools (Xcode Command Line Tools on macOS; MSVC Build Tools and Git Bash on Windows). On Linux, Compile also requires `bubblewrap` at `/usr/bin/bwrap` and permission to create unprivileged namespaces.
 
 ```sh
 git clone --recurse-submodules https://github.com/zhexusun10/pi-n.git
@@ -16,10 +16,11 @@ npm run dev
 - Desktop shell: `npm run desktop:dev` / `npm run desktop:build`
 - Targeted tests: `npm run test:list` (run only the smallest targeted file/filter for your change)
 - Without running tests: `npm run test:inventory` checks suite wiring; after Pi setup, `npm run check:tests` type-checks TypeScript tests and browser fixtures.
+- [Native acceptance checks](scripts/native-acceptance/README.en.md): offline probes and disposable VM requirements.
 - [Runtime architecture and invariants](docs/architecture/runtime.md): Run ownership, projection ordering, lock rules and focused checks.
 
 Never commit credentials, `.env`, auth files, or local `engine/model-data-local/` overrides. Report security issues privately per [SECURITY.md](SECURITY.md).
 
 ## Releases
 
-A `v*` tag builds and verifies the release assets, then uploads them to a GitHub release draft. To publish a stable release automatically, push the release commit to `main` first, then create and push a tag with `git tag -a vX.Y.Z -m 'Publish-Release: true'`. The draft is published only after asset and updater signature verification and a successful Planner Source Contract run for the same commit on `main`. Other tags still leave a draft for manual review.
+A `v*` tag builds and verifies the release assets, then uploads them to a GitHub release draft. To publish a stable release automatically, push the release commit to `main` first, then create an annotated tag with `git tag -a vX.Y.Z -m 'Publish-Release: true'` and push it with `git push origin vX.Y.Z` (replace `X.Y.Z` with the release version). The draft is published only after asset and updater signature verification and a successful Planner Source Contract run for the same commit on `main`. Other tags still leave a draft for manual review.

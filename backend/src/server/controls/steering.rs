@@ -124,6 +124,14 @@ impl Input {
             return Ok(state.clone());
         }
 
+        // A suspended command may resume only its own parked host. Never
+        // reinterpret a late opening as a steer into a newer execution.
+        if self.command_instance.is_some() && (self.action != ControlAction::Intervene ||
+            execution.is_some() || cfg!(feature = "fixture") ||
+            state.executions.iter().any(|e| e.node == node && e.status == "running")) {
+            return Err(changed());
+        }
+
         // An unbound intervention can meet a task that started since the
         // browser poll. Never rewrite an explicit fence or select a Merger.
         let id = if self.action == ControlAction::Intervene {
@@ -159,7 +167,7 @@ impl Input {
             Ok(claim())
         };
         let reservation = match slot {
-            Ok(slot) => Ok(self.queued(slot?, &self.instruction)),
+            Ok(slot) => Ok(self.queued(slot?, &self.instruction, None)),
             Err(error) => Err(error),
         };
         let event = EventKind::Steered {
@@ -178,12 +186,20 @@ impl Input {
         mut runtime: MutexGuard<'_, Runtime>,
         node: &str,
     ) -> ApiResult<Snapshot> {
+        #[cfg(not(feature = "fixture"))]
+        let opening = if runtime.is_serial() || self.command_instance.is_some() {
+            crate::engine::idle::reserve(&runtime.state, node, self.command_instance.as_deref(),
+                &self.request_id, &self.instruction, self.images.as_deref())
+                .map_err(ApiError::conflict)?
+        } else { None };
         if runtime.queue_waiting_node_message(
             node, &self.instruction, self.images.clone(),
             Some(self.request_id.clone()), self.literal_slash,
         )? {
             // No drive/unpause: this belongs to the next normal dispatch,
             // including while a Planner revision holds the Run.
+            #[cfg(not(feature = "fixture"))]
+            if let Some(opening) = opening { opening.commit(); }
             return Ok(runtime.state.clone());
         }
         if service.planning.load(Ordering::SeqCst) {
@@ -192,6 +208,8 @@ impl Input {
         runtime.intervene_with_request_id(
             node, &self.instruction, self.images, Some(self.request_id), self.literal_slash,
         )?;
+        #[cfg(not(feature = "fixture"))]
+        if let Some(opening) = opening { opening.commit(); }
         let snapshot = runtime.state.clone();
         drive_locked(service, runtime);
         Ok(snapshot)

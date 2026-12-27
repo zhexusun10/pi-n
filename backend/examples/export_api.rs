@@ -15,7 +15,9 @@ fn main() {
         export const MAX_HYDRATE_RANGES = {MAX_HYDRATE_RANGES};\n\
         export const MAX_HYDRATE_RAW_BYTES = {MAX_HYDRATE_RAW_BYTES};\n");
     let check = std::env::args().any(|arg| arg == "--check");
+    println!("Run database schema: {}", pi_n::store::schema_id().expect("Run database schema"));
     if check {
+        pi_n::store::verify_schema_binding().expect("Run database schema review required");
         pi_n::api_contract::verify_binding().expect("API review required");
     }
     for (file, content) in [

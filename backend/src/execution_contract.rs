@@ -9,12 +9,19 @@ pub const VERSION: u16 = 1;
 pub(crate) const FILE_EVIDENCE: &str = "pi-n:tool-file-evidence:v1";
 pub(crate) const CONTROL_PREFIX: &str = "\0pi-n-v1:";
 pub(crate) const RESERVED: &str = "\0pi-n-";
+pub(crate) const HOME_OPENING: &str = "pi_n_home_opening";
+pub(crate) const STARTUP_DISMISS: &str = "pi_n_startup_dismiss";
+pub(crate) const EDITOR_EVENT: &str = "pi_n_editor";
 
 /// A continuation is not an empty prompt. Feedback is an identified opening,
 /// never a queue receipt. In particular its identity must survive text edits.
 #[derive(Clone, Copy)]
 pub enum ExecutionInput<'a> {
     Text { text: &'a str, literal_slash: bool },
+    /// User input and model-only guidance have separate provenance.
+    PlannerRework { text: &'a str, literal_slash: bool, note: &'a str },
+    /// Entirely host-authored. Never a user command or an editable turn.
+    PlannerReview { text: &'a str },
     Feedback { text: &'a str, delivery_id: &'a str },
     Continue,
 }
@@ -31,6 +38,8 @@ impl<'a> From<&'a str> for ExecutionInput<'a> {
 macro_rules! field_type {
     (text, $a:lifetime) => { &$a str };
     (uuid, $a:lifetime) => { &$a str };
+    (queueId, $a:lifetime) => { Option<&$a str> };
+    (note, $a:lifetime) => { &$a str };
     (flag, $a:lifetime) => { bool };
     (object, $a:lifetime) => { &$a Value };
 }
@@ -52,13 +61,19 @@ macro_rules! commands {
 }
 commands! {
     Text => "text" { text: text => "text", literal: flag => "literal" },
+    PlannerRework => "plannerRework" { text: text => "text", literal: flag => "literal", note: note => "note", request_id: queueId => "requestId" },
+    PlannerReview => "plannerReview" { text: note => "text" },
     Feedback => "feedback" { text: text => "text", delivery_id: uuid => "deliveryId" },
     Continue => "continue" {},
     Queue => "queue" { text: text => "text", literal: flag => "literal", request_id: uuid => "requestId", planner: flag => "planner" },
     Withdraw => "withdraw" { request_id: uuid => "requestId" },
     Send => "send" { request_id: uuid => "requestId" },
     Refresh => "refresh" {},
-    Promote => "promote" { binding: object => "binding" },
+    Park => "park" {},
+    Editor => "editor" { id: uuid => "id", request: object => "request" },
+    ResidentCommand => "residentCommand" { text: text => "text" },
+    ResidentOpening => "residentOpening" { accept: flag => "accept" },
+    Promote => "promote" { binding: object => "binding", opening: flag => "opening" },
 }
 
 /// Sampling requests cross an awaitable adapter channel. Paths and commands
@@ -178,15 +193,18 @@ fn observation_types() -> String {
 fn descriptor() -> Value {
     json!({
         "version": VERSION, "commands": commands(), "reserved": RESERVED, "prefix": CONTROL_PREFIX,
-        "fileEvidence": FILE_EVIDENCE, "observation": observation_types(),
+        "fileEvidence": FILE_EVIDENCE, "observation": observation_types(), "editor": EDITOR_EVENT,
+        "startupDismiss": STARTUP_DISMISS,
         "roles": ["node", "planner", "merger"],
-        "opening": {"feedback":"nodeExecution", "continue":["node", "planner"], "singleUse":true},
+        "opening": {"feedback":"nodeExecution", "continue":["node", "planner"], "singleUse":true,
+            "home": HOME_OPENING},
         "tool": {"execution":["completed","failed","timed_out"],
             "processing":["unchanged","cleared","rejected","failed"], "verdict":["completed","failed"]},
         "job": {"event":"pi_n_bash_result", "identity":["toolCallId","jobId","toolName"],
             "terminals":TERMINALS, "body":"singleText", "truncation":"required",
+            "settlement":"firstMatchingTerminal",
             "codemode":"calls", "bash":"bashStatus"},
-        "admission":["queued","started","handled"], "consumption":"identifiedUserStart",
+        "admission":crate::transcript::DISPOSITIONS, "consumption":"identifiedUserStart",
         "deliveryScope":["run","role","attempt","requestId"],
     })
 }
@@ -225,11 +243,13 @@ pub fn typescript() -> String {
         export const EXECUTION = {} as const;\n\
         export const TRANSCRIPT = {} as const;\n\
         export const SESSION = {} as const;\n\
+        export {}\n\
         {}\n",
         binding(),
         descriptor(),
         crate::transcript::descriptor(),
         crate::session_metadata::descriptor(),
+        crate::session_metadata::PlannerContext::decl(),
         observation_types()
             .lines()
             .map(|declaration| format!("export {declaration}"))

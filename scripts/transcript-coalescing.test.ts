@@ -92,7 +92,7 @@ test("omitting tool argument fragments preserves the complete tool card and resu
   const prefix = [start(), update("toolcall_start", 0, { id: "tool", toolName: "bash" })];
   const suffix = [update("toolcall_end", 0, { toolCall: { id: "tool", name: "bash", arguments: { command: "echo ok" } } }),
     { type: "tool_execution_start", toolCallId: "tool", toolName: "bash", args: { command: "echo ok" } },
-    { type: "tool_execution_end", toolCallId: "tool", toolName: "bash", durationMs: 12,
+    { type: "tool_execution_end", isError: false, toolCallId: "tool", toolName: "bash", durationMs: 12,
       result: { content: [{ type: "text", text: "ok" }], details: { exitCode: 0 } } }];
   assert.deepEqual(parse([...prefix, ...suffix]), parse([...prefix,
     update("toolcall_delta", 0, { delta: '{"command":' }),
@@ -171,7 +171,7 @@ test("message_end backfills subsumed tail deltas onto the existing assistant tex
 test("Code Mode groups live executions with replayed calls without losing evidence, ranges or revisions", () => {
   const script = { toolName: "codemode", toolCallId: "script" };
   const child = { toolName: "write", toolCallId: "script/1", parentToolCallId: "script" };
-  const result = { role: "toolResult", ...script, nestedCalls: { complete: true, calls: [
+  const result = { role: "toolResult", isError: false, ...script, nestedCalls: { complete: true, calls: [
     { id: "script/1", name: "write", arguments: { path: "a.ts" }, status: "ok", durationMs: 102 },
     { id: "script/2", name: "read", arguments: { path: "b.ts" }, status: "error", error: "missing" },
   ] } };
@@ -179,9 +179,9 @@ test("Code Mode groups live executions with replayed calls without losing eviden
     { type: "tool_execution_start", ...script },
     { type: "tool_execution_start", ...child, args: { path: "a.ts" } },
     { type: "tool_execution_update", ...child },
-    { type: "tool_execution_end", ...child, durationMs: 100, piNBodyOmitted: true, piNRawRange: [130, 210],
+    { type: "tool_execution_end", isError: false, ...child, durationMs: 100, piNBodyOmitted: true, piNRawRange: [130, 210],
       result: { details: { piNCreatedFile: true } }, piNFileChanges: [{ path: "src/a.ts", status: "added" }] },
-    { type: "tool_execution_end", ...script, result: { content: "done" } },
+    { type: "tool_execution_end", isError: false, ...script, result: { content: "done" } },
     { type: "message_end", message: result },
   ];
   const observed = parseItems(events.map((event, i) => i === 3 ? { ...event, result: undefined } : event));
@@ -216,12 +216,12 @@ test("Code Mode groups live executions with replayed calls without losing eviden
 
 test("background Code Mode replay fills successful calls after launch without duplicating the receipt", () => {
   const script = { toolName: "codemode", toolCallId: "alias" };
-  const launch = { type: "message", message: { role: "toolResult", ...script,
+  const launch = { type: "message", message: { role: "toolResult", isError: false, ...script,
     details: { backgroundStatus: "launched" }, nestedCalls: { complete: false, calls: [
       { id: "alias/1", name: "read", status: "unfinished" },
       { id: "alias/2", name: "read", status: "ok", arguments: { path: "keep.txt" } },
     ] } } };
-  const end = { type: "tool_execution_end", ...script, result: { details: {
+  const end = { type: "tool_execution_end", isError: false, ...script, result: { details: {
     backgroundStatus: "completed", piNCalls: { total: 5, failed: 1,
       tools: [
         { index: 0, ordinal: 1, name: "read", status: "ok", durationMs: 900, args: "private" },
@@ -253,7 +253,7 @@ test("Code Mode keeps the recorded duration when nested validation fails before 
   const script = { toolCallId: "code", toolName: "codemode" };
   const child = { toolCallId: "code/1", parentToolCallId: "code", toolName: "read", isError: true };
   const result = { content: [{ type: "text", text: "invalid path details" }] };
-  const parent = { role: "toolResult", ...script, nestedCalls: { complete: true, calls: [
+  const parent = { role: "toolResult", isError: false, ...script, nestedCalls: { complete: true, calls: [
     { id: "code/1", name: "read", status: "error", error: "invalid path", durationMs: 4 },
   ] } };
   for (const event of [

@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useSyncExternalStore, type ComponentProps, type Dispatch, type SetStateAction } from "react";
+import { version as appVersion } from "../../package.json";
 import { lazyDialog } from "../components/ui/lazySurface";
 import { LazyConfirmModal } from "../components/modals/lazyDialogs";
 import { AnimatePresence } from "motion/react";
@@ -10,6 +11,9 @@ import { editableGraphDraft } from "../services/snapshotOrdering";
 import { capabilityReason, runPermissions } from "../lib/runCapabilities";
 import { workspaceKey } from "../services/workspaceConversations";
 
+// This is an announcement for exactly one release, not a general startup screen.
+const UpgradeNotice = appVersion === "3.0.0"
+  ? lazyDialog("UpgradeNotice", () => import("../components/modals/UpgradeNotice")) : null;
 const ApprovalModal = lazyDialog("ApprovalModal", () => import("../components/modals/ApprovalModal"));
 const SettingsModal = lazyDialog("SettingsModal", () => import("../components/modals/SettingsModal"));
 const EditorModal = lazyDialog("EditorModal", () => import("../components/modals/EditorModal"));
@@ -39,6 +43,8 @@ type Props = {
   setError: (message: string) => void;
   currentRunId: string;
   dataPath: string;
+  previousDataPath?: string;
+  onDismissDataNotice: () => void;
   envOverrides: Record<string, string>;
   focusUpdate: boolean;
   onCloseSettings: () => void;
@@ -50,7 +56,7 @@ type Props = {
 
 export const ModalHost = memo(function ModalHost({
   modal, setModal, confirmModal, setConfirmModal, index, config, busy, repositoryBlocked, setError,
-  snapshots, currentRunId, dataPath, envOverrides, focusUpdate, onCloseSettings, onSaveConfig, onSaveGraph,
+  snapshots, currentRunId, dataPath, previousDataPath, onDismissDataNotice, envOverrides, focusUpdate, onCloseSettings, onSaveConfig, onSaveGraph,
   onApprove, onSelectMatch,
 }: Props) {
   useEffect(() => {
@@ -82,6 +88,9 @@ export const ModalHost = memo(function ModalHost({
   const close = () => setModal(null);
   return (
       <AnimatePresence>
+        {UpgradeNotice && previousDataPath && !modal && !confirmModal && (
+          <UpgradeNotice key={previousDataPath} path={previousDataPath} onClose={onDismissDataNotice} />
+        )}
         {modal === "settings" && (
           <SettingsModal key="settings-modal" isOpen onClose={onCloseSettings} config={config}
             dataPath={dataPath} envOverrides={envOverrides} conversationScoped={!!currentRunId}

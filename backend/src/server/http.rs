@@ -480,7 +480,7 @@ pub(super) fn handle_http_request_with_options(
             let service_clone = match &turn.target {
                 #[cfg(not(feature = "fixture"))]
                 TurnTarget::New { draft: Some(draft), mode } => {
-                    crate::engine::home::reserve(draft, &turn.config, Some(mode)).and_then(|reservation| {
+                    crate::engine::home::reserve(draft, &turn.config, Some(mode), &turn.goal, turn.images.as_deref()).and_then(|reservation| {
                         let owner = service_for_run(service, reservation.run_id(), true)?;
                         home = Some(reservation);
                         Ok(owner)

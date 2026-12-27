@@ -1,4 +1,6 @@
+import { hash as sha256 } from 'fast-sha256';
 import { t } from '../i18n';
+import { BoundedLruCache } from '../lib/BoundedLruCache';
 import { createUuid } from '../lib/uuid';
 import { fetchApi, getBackendInstance, isCurrentApiResponse, observeBackendInstance, responseStart, type BackendInstance } from './apiBase';
 import { findContract } from './apiPolicy';
@@ -56,10 +58,12 @@ function responseEpoch(response: Response) {
   return canonicalUuid(value) ? value : undefined;
 }
 
-function observeApiResponse(response: Response, signal?: AbortSignal): void {
+function observeApiResponse(response: Response, signal?: AbortSignal) {
   signal?.throwIfAborted();
-  if (response.status === 415 || !observeBackendInstance(response, responseEpoch(response))) return;
-  if (response.headers.get('x-pi-n-events') === '1') enableRuntimeEvents();
+  if (response.status === 415) return;
+  const observed = observeBackendInstance(response, responseEpoch(response));
+  if (observed !== 'stale' && response.headers.get('x-pi-n-events') === '1') enableRuntimeEvents();
+  return observed;
 }
 
 function requestHeaders() {
@@ -72,6 +76,49 @@ const probes = new WeakMap<Readonly<BackendInstance>, Promise<void>>();
 // A key represents a user action, not a connection. Forgetting an older
 // binding on reconnect or capacity eviction would permit a second issuance.
 const issuedTokens = new Map<string, string>();
+// A lost response can hide a server-side idempotency conflict. Check the
+// original command and JSON before reusing its token or reading its receipt.
+// Keep only a digest, never prompt text, attachments or credentials.
+interface RequestBinding {
+  digest: Promise<string>;
+  verified: boolean;
+}
+const keyedRequests = new Map<string, RequestBinding>();
+// Even a one-off write can later be retried by token. Bound this history
+// independently of business keys so terminal traffic cannot displace them.
+const recentRequests = new BoundedLruCache<string, RequestBinding>(() => 32, 1024);
+
+function requestBinding(token: string) {
+  return keyedRequests.get(token) ?? recentRequests.get(token);
+}
+
+function rememberRequest(token: string, key: string | undefined, binding: RequestBinding) {
+  if (key !== undefined) {
+    issuedTokens.set(key, token);
+    keyedRequests.set(token, binding);
+    recentRequests.delete(token);
+  } else if (binding.verified && !keyedRequests.has(token)) {
+    recentRequests.set(token, binding);
+  }
+}
+
+async function requestDigest(command: string, payload: string) {
+  const bytes = new TextEncoder().encode(command + "\n" + payload);
+  // Web Crypto is restricted to secure contexts and can reject a digest.
+  // Both paths must bind the same bytes, even if availability changes on retry.
+  try {
+    if (globalThis.crypto?.subtle) {
+      const digest = await crypto.subtle.digest('SHA-256', bytes);
+      return String.fromCharCode(...new Uint8Array(digest));
+    }
+  } catch { /* Compute locally below. */ }
+  return String.fromCharCode(...sha256(bytes));
+}
+
+function orderedFields(_key: string, value: unknown) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+}
 
 function requireEpoch(instance: Readonly<BackendInstance>, signal?: AbortSignal) {
   let task = probes.get(instance);
@@ -130,7 +177,9 @@ function prepareOperation(command: ApiCommand, body: Record<string, unknown>, op
   let operationId = options.operationId === undefined ? boundToken() : options.operationId;
   let dispatched = false;
   const invalidBusinessId = policy.identity === 'businessRequestId' && !canonicalUuid(body.requestId);
-  const payload = JSON.stringify(body);
+  let binding: RequestBinding | undefined;
+  const payload = JSON.stringify(body, needsToken ? orderedFields : undefined);
+  const digest = () => requestDigest(command, payload);
 
   async function send(signal?: AbortSignal) {
     signal?.throwIfAborted();
@@ -149,7 +198,15 @@ function prepareOperation(command: ApiCommand, body: Record<string, unknown>, op
       }
       signal?.throwIfAborted();
     }
-    const response = await fetchApi(`/api/${command}`, {
+    const token = operationId ?? boundToken();
+    const original = token === undefined ? undefined : requestBinding(token);
+    const conflict = () => responseError({ errorInfo: { code: 'IDEMPOTENCY_CONFLICT' } }, 409, requestId, token);
+    if (original) {
+      const [expected, actual] = await Promise.all([original.digest, digest()]);
+      signal?.throwIfAborted();
+      if (expected !== actual) throw conflict();
+    }
+    const dispatch = () => fetchApi(`/api/${command}`, {
       method: 'POST', headers, cache: 'no-store', body: payload, signal, keepalive: options.keepalive,
     }, {
       retrySafe: contract.retry === 'Read',
@@ -163,17 +220,41 @@ function prepareOperation(command: ApiCommand, body: Record<string, unknown>, op
             if (!current.epoch) throw new Error(t('后端未返回操作标识，未发送请求。请重新连接。'));
             operationId = `${current.epoch}:${Date.now()}:${createUuid()}`;
           }
-          if (key !== undefined) issuedTokens.set(key, operationId);
+          // Another waiter may have bound the key during readiness. An
+          // unfamiliar supplied token cannot prove which request it names.
+          if (requestBinding(operationId) !== original) throw conflict();
+          binding = original ?? { digest: digest(), verified: token === undefined };
+          rememberRequest(operationId, key, binding);
           headers['X-Pi-N-Operation'] = operationId;
         }
         dispatched = true;
       },
     });
-    observeApiResponse(response, signal);
-    return response;
+    for (let attempt = 0; ; attempt++) {
+      const response = await dispatch();
+      const observed = observeApiResponse(response, signal);
+      // Only an acknowledged write can bind a supplied token after eviction.
+      // Caching a lost attempt would block the real owner on its next retry.
+      if (operationId && binding && !binding.verified && response.status === 200 && responseEpoch(response)) {
+        binding.verified = true;
+        rememberRequest(operationId, key, binding);
+      }
+      if (observed !== 'replaced' || !response.ok || !read || contract.retry !== 'Read' || contract.handler !== 'Json') {
+        return response;
+      }
+      // The read that discovered the restart began before the new connection.
+      // Get a real dispatch order on that connection, never redate the old read.
+      void response.body?.cancel().catch(() => {});
+      if (attempt) throw new ReadTransportError(t('后端实例连续切换，请稍后重试。'));
+    }
   }
 
-  return { contract, policy, requestId, send, get operationId() { return operationId; }, get dispatched() { return dispatched; } };
+  return {
+    contract, policy, requestId, send,
+    get operationId() { return operationId; },
+    get dispatched() { return dispatched; },
+    get verifiedRequest() { return binding?.verified; },
+  };
 }
 
 export function waitForRetry(delay: number, signal?: AbortSignal): Promise<void> {
@@ -230,14 +311,15 @@ async function dispatchJson<T>(command: JsonCommand, body: Record<string, unknow
       if (signal?.aborted) throw signal.reason ?? error;
       // A media-type refusal is final, even if the error body was truncated.
       if (response?.status === 415) throw responseError(null, response.status, requestId, operationId);
-      // A 409 can reject reuse of a token whose receipt belongs to another
-      // request. Only an original, dispatched reply can recover its own 409.
-      const conflict = !read && response?.status === 409;
-      const canProbe = !conflict || response?.headers.get('x-pi-n-replayed') === '0';
-      const recovered = !read && operationId && canProbe ? await recoverOperationResponse(operationId, signal) : null;
+      // A lost conflict can hide a receipt for a different request. Without
+      // a verified binding (or on 409), require an original response with
+      // matching status. Repeating an unknown token is never evidence.
+      const needsReply = !operation.verifiedRequest || response?.status === 409;
+      const canProbe = !needsReply || response?.headers.get('x-pi-n-replayed') === '0';
+      const recovered = operationId && canProbe ? await recoverOperationResponse(operationId, signal) : null;
       if (signal?.aborted) throw signal.reason ?? error;
-      if (conflict && recovered?.status !== 409) {
-        throw responseError({ errorInfo: { code: 'OPERATION_OUTCOME_UNKNOWN' } }, 409, requestId, operationId);
+      if (operationId && needsReply && response && recovered?.status !== response.status) {
+        throw responseError({ errorInfo: { code: 'OPERATION_OUTCOME_UNKNOWN' } }, response.status, requestId, operationId);
       }
       if (recovered instanceof Response) {
         response = recovered;
@@ -248,7 +330,7 @@ async function dispatchJson<T>(command: JsonCommand, body: Record<string, unknow
             recovered.projection !== operation.contract.compactProjection) throw new CompletedWithoutResultError();
         return options.recoverProjection(recovered, signal);
       } else if (!response) {
-        if (error instanceof DesktopBackendError) throw error;
+        if (error instanceof DesktopBackendError || error instanceof ReadTransportError) throw error;
         if (read) throw new ReadTransportError(t('无法连接后端，请在终端运行 npm run backend。'), { cause: error });
         throw new Error(t('请求连接中断，操作结果尚未确认，请刷新检查后再重试。'), { cause: error });
       } else if (read && !response.ok) throw responseError(null, response.status, requestId);

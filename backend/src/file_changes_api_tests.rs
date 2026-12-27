@@ -2376,8 +2376,6 @@ fn lazy_snapshot_run_hydrates_publication_file_changes_when_state_base_is_empty(
             planning: None,
         })
         .unwrap();
-    // Adaptive batch approval leaves `base` empty; lazy `SourceSnapshotted`
-    // records `latest_source_base`.
     runtime
         .emit(EventKind::Approved {
             base: String::new(),

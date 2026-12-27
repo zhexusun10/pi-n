@@ -7,193 +7,119 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Removed
+### Upgrade notice
 
-- Local scripts must use the same versioned `/api/` POST contract and write identities as the workbench. Plain JSON and unknown operations are rejected before dispatch. Use `pi-n --api-inventory` to inspect the current contract.
-- Planner review records carry only the delivery identity. Obsolete checklists are rejected, not silently reinterpreted.
-
-- Removed the mandatory per-line Compile checklist, its extra Planner instructions and tool, and the workbench card. Post-task review can finish with a normal reply or schedule more work by editing the graph.
-- Compile delivery no longer waits for post-task review. A failed or stopped background Planner cannot turn delivered work or a later answer into a failure, trigger another completion notice, or require a review retry. New work still follows normal approval and execution.
-
-- The workbench requires indexed output updates, explicit transcript projections, versioned file-change pages and terminal host metadata. Missing read images no longer open the current workspace file instead.
-- ACP keeps valid preferences and uses current defaults for invalid ones. T3 setup only matches the current installation’s launch command.
-- Removed the `modelRetry` snapshot flag and revision-zero aliases. Retry details compare the selected model with the latest failed attempt. Slash commands require explicit extension provenance.
-
-- File activity labels a write as a creation only when the tool confirms it. An added path in a diff is no longer treated as proof.
-- Session details use recorded token counts and context windows. Opening a transcript no longer changes its metrics. Saved session edits require their exact marker; invalid workspace evidence stops publication before source files change.
-- Planner sessions now stay in the source project. History edits require recorded cuts and a reserved replacement. Steers use request IDs instead of text markers; withdrawal references alone no longer hide messages.
-
-- Compile uses dependency scheduling and per-node workspace choices only. Omitted choices use the shared project directory; the number of ready nodes no longer selects a private batch.
+**Piⁿ 3.0.0 no longer loads earlier conversations or Run history.** The new storage format uses a separate database. Your original data stays on disk, and you stay signed in to your providers. Check your settings before your first Run: **Auto Approve is on by default**. If you want a backup, copy your data directory before upgrading.
 
 ### Added
 
-- Established Execution Contract v1, Transcript Format v1 and Session Metadata v1 with independent reviewed fingerprints. Managed workers verify their binding. Stores without the current transcript identity are refused without rewriting them.
-- Feedback and continuation no longer reserve user-authored text. Session metadata identifies feedback after restart, and conflicting background results cannot restore a successful response.
-
-- Graph cards mark private workspaces with a monochrome overlapping-squares icon. The execution overview shows how many nodes use private workspaces or when all nodes share the source workspace.
-
-- After a backend restart, the app can look up a recent write and recover the Run or Planner attempt without repeating the request.
-- Desktop composer drops now insert editable `@` paths for project files and folders without copying them. External files remain attachments. Inline images keep their original bytes up to the shared turn budget, leaving model-specific resizing to Pi. When a batch exceeds the budget, the composer processes the largest images first so more originals can fit without changing their order.
-
-- The Windows taskbar now shows the sidebar’s theme-aware Royal Blue pin with a stronger glow at the upper-right edge of the app icon for unread conversations. The macOS Dock shows the unread count. Both include background updates across workspaces. Viewing a conversation clears its badge contribution. Archived and unavailable conversations, renames and model settings changes don’t add to the count.
-- Select **Switch account** next to **Manage usage** in the Codex quota card to sign in through your browser without opening Settings.
-- Claude and Codex quota rings are on by default. Both switches are always visible directly below **Composer buttons** in **Settings → UI**. Only signed-in subscription providers show rings. Failed refreshes leave the ring and card unchanged, without adding an update timestamp. Hover, focus or tap a ring for remaining weekly and five-hour limits, reset times, and available credits or extra usage costs. Below 10%, only the remaining arc and its percentage turn red for both providers. The track and diamond keep their original colors. The rings highlight on hover like the theme switch. Only **Manage usage** in the card opens the provider’s usage page. Press Tab from the ring to reach it. Hovering refreshes readings at least 15 seconds old. Windows share a login-bound cache, refresh active providers every 30 seconds and check again after turns and quota resets. Failed reads back off and honor `Retry-After`.
-- Pinch or use the mouse wheel to zoom in full-size image previews. Drag to pan, or double-click to toggle between 2× and fit.
-- Bidirectional A2A 1.0: Direct, Planner and graph nodes can delegate to configured agents. An opt-in, bearer-protected JSON-RPC listener serves Direct or Compile with discovery, streaming, task lookup and cancellation. Starting the server grants tool execution to bearer holders. The public Direct Agent Card refreshes its “with available tools:” list at startup and after each turn, showing `codemode`, `bash`, `read`, `edit`, `write` and `web_search` first when available. The Compile Agent Card describes Piⁿ as a multi-agent system. Settings → Integrations has independent, animated ACP and A2A switches. A2A is off by default; its tool requires a configured agent and is deferred when Code Mode is active. See [docs/a2a.md](docs/a2a.md).
-
-### Fixed
-
-- Browser and desktop development builds now recheck files embedded by Cargo, including protocol locks and extension declarations, even when the Git commit stays the same.
-- Release checks can verify downloaded archives and desktop packages from a checkout without the Pi submodule. Only local model catalog generation needs the upstream manifest tools.
-- Background Bash and Code Mode notifications preserve literal `<`, `>` and `&` characters and the same output preview as the foreground. Tags and log links no longer displace output.
-- A malformed cleanup request cannot broaden its target to all history or all resident processes. Database owners, including private Compile, refuse partial SQLite restores and incomplete per-Run indexes without repairing or replacing the originals.
-- After a desktop reconnect, startup restores the active conversation and a recovered graph save opens the new Run without resending the write or taking over another conversation.
-- Late output from a failed task now removes obsolete recovery actions even when the Run's event cursor has not changed.
-- Continuing a Direct or node conversation after Pi rejects a prompt resends the undelivered input with its images and literal slash intent, including after a provider switch. Editing follows the original message through retries. Already delivered prompts are not resent.
-- Retrying a failed private task keeps newly created environment directories without changing the original snapshot. Large transcript groups load in bounded batches. Retrying a failed card reloads its contents without moving the conversation cursor.
-- ACP and A2A reject contradictory Compile results instead of reporting success or cancellation when the final message also contains failure evidence.
-- Ambient Hooks now report the same Planner outcome as the workbench and headless clients. A Stop arriving during cleanup no longer changes a committed result.
-- A malformed Stop, queue, graph or settings request can no longer silently target a whole Run, an entire queue, a new Run or global defaults. Messages and Merger continuations must match the intended attempt.
-- Settings no longer treats a malformed save result as confirmation of the defaults. Invalid extension or MCP catalog replies leave the previous list usable.
-- Private task retries and manual conflict resolution reject redirected workspaces and stale Git inputs. On Windows, deep private checkouts and write-back staging no longer require passing long absolute Git directory names.
-- Browser and desktop now obtain the required operation identity before the first save or Planner request. If a reply is lost, the app checks the original write rather than sending it again.
-- A delayed reply cannot approve a replacement draft or dismiss a newer conversation’s editor. Completion notices use the Run’s recorded result and reply source.
-- Stop acknowledgements no longer stand in for process exit. Recovery checks the specific queued message or Git delivery before reporting success, preserving newer messages and edits.
-- Startup refuses to initialize a missing or empty database over surviving SQLite side files.
-- Chat now shows Markdown strikethrough during streaming and replay, including suggested deletions that start with a comma or end with a space.
-- The Codex usage card keeps the last confirmed credits for the same login when a refresh omits them, without extending their 24-hour cache lifetime. If Codex reports available credits without an amount, the card shows **Available**.
-- Graph dependencies now enter each card with a centered row of arrows, one per parent. Overlapping routes use separate tracks, including where long connections leave and rejoin the graph.
-- Windows taskbar and macOS Dock badges no longer count a conversation as unread when work starts or output streams in. Background results and pauses still count until viewed.
-- Saving a graph now rejects unqualified model names before creating or editing a Run. A historical model name without a provider no longer blocks startup or triggers prewarming. The original Run and settings file stay intact.
-- Desktop packaging selects the backend from the same Cargo target as the shell. Native builds check the compiled frontend and backend protocols, ACP launcher and transport dependencies even when reusing staged resources.
-- The Windows installer now leaves unrelated `node` and `runtime` directories alone in an unrecognized destination. Cancelling uninstall keeps the running backend connected. An installer launch failure still appears if the window has begun closing.
-- On Windows, the main window opens centered and fits the monitor’s work area down to its minimum size. Dropped files retain their bytes when WebView2 switches to the fallback IPC transport.
-- The desktop shell, terminal and backend share Windows drive and UNC path handling. Git and Node overrides accept Git Bash drive paths. A stale Git override no longer prevents discovery of managed Git.
-- Windows PowerShell 5.1 and cmd now open the embedded terminal in the selected project when its path contains brackets or uses an extended drive prefix.
-- Leaving a note on a completed Compile node does not replace its delivery. An interrupted review can restart without a draft when the saved attempt proves the Planner never received it.
-- Retrying a queue recall after a lost response or a database error can no longer remove messages added later. If Pi confirmed the recall, the app can recover the original messages. An uncertain recall prompts you to check the queue.
-- An approval, edit or new node stays accepted if polling already displayed a newer version. Delayed receipts cannot close another conversation’s editor.
-- After reconnecting, the first save or Planner request can recover a lost response even when the replacement backend uses the same port. Heavy terminal traffic no longer hides a saved receipt that is still in the database.
-- The external Rust integration tests now compare typed Run phases. The production frontend keeps the shared Run client in its own bundle.
-- On Windows, ACP and A2A Compile can prepare private workspaces even when a long project metadata path with non-ASCII characters exceeds Git’s argument limit.
-- Windows file history and diffs now recognize Git Bash, Cygwin and WSL drive paths and local file URLs used by Pi tools. Markdown previews resolve the same drive aliases within the selected workspace.
-- Dropping a Windows directory junction into the composer now creates a folder reference without reading its contents.
-- Pinch zoom and Ctrl+wheel no longer interrupt automatic scrolling in streaming conversations or reasoning cards.
-- On Windows, dropping a project file from a network share or a workspace with an extended path now inserts an editable `@` reference. The sidebar also displays network paths with Windows separators.
-- On Windows, Planner images with reserved, invalid or overlong filenames get a usable fallback name in storage. The image bytes stay unchanged.
-- Windows checkouts keep LF line endings in the generated Run phase definitions so `npm run api:check` can compare them byte for byte.
-- Reloading a Run just after an approval, edit or Merger repair no longer pauses newly queued work before its first worker starts.
-- A stale permission from another Run or a local preview can no longer authorize a graph edit or a recovery action. Publication retries with concurrent writers require the backend to confirm their workspaces are independent.
-- If the backend exits while saving a Direct or node edit, the next reader can restore the committed Pi branch after verifying the writer and history. An uncommitted edit leaves the previous branch selected.
-- A late scroll gesture, measurement or reveal from a previous conversation can no longer take over the newly opened view.
-- A failed Pi queue setup restores the original session methods so another startup can safely reuse the session.
-- ACP v2 acknowledges queued Compile messages before reporting Direct-only command errors. A2A keeps those commands as literal user text.
-- A2A Compile checks the submitted text without counting the transport label as an extra requirement.
-- An interrupted HTTP conflict response can no longer turn an earlier write under the same operation ID into a success for a different request.
-- After a failed first plan, newly submitted text and images now receive their own checks. Continuing an interrupted turn does not duplicate its requirements.
-- Continuing an interrupted Planner edit checks whether its message reached the active session. Undelivered edits retain their text and images. If the evidence conflicts, the app asks you to check the conversation before sending anything.
-- Recovering a lost Settings reply refreshes the latest defaults while keeping the original conversation selected. Recovering a reset no longer reopens another conversation.
-- Switching conversations while a Direct plan finishes loading can no longer approve the conversation you just left. Returning to its original draft can resume automatic approval. A refused approval still requires a manual retry.
-- Planner requests reject conflicting or misspelled targets before a new conversation can start. Both HTTP entry points use the same request contract.
-- Reopening a conversation after an interrupted Planner edit offers the saved replacement turn, including its images. Retrying starts that turn once and preserves the existing history cut.
-- Old workspace preflight results can no longer narrow a newer schedule or grant an outdated fallback after a revision.
-- Opening an editor pins the original task or message. A poll during typing can no longer let an old draft overwrite a newer Direct, node or Planner branch, even if the text changes back. Saving an unstarted task after dispatch cannot stop its new worker. A live Merger edit can no longer turn into a continuation while an image is being prepared.
-- Scrolling away while expanding an execution keeps your reading position. Late animation callbacks can no longer cancel a newer scroll or pull the conversation back to the bottom.
-- Hovering over a workspace during its initial status read now checks the upstream. A removed workspace or replaced backend can no longer update a preview with an old response.
-- Bash and Code Mode recheck output files before announcing them, keep valid full output if reserving the public log fails and clean up late output after a cancelled launch.
-- Clicking an image to enlarge it no longer highlights the Close button. Press Tab to focus it.
-- The send arrow stays still during uploads and message submission instead of switching to a spinner. The composer no longer dims or flashes red as Send changes to Stop. Send and upload errors appear in the app’s error banner instead of inside the composer.
-- Resending an edited message keeps the session details bar above the composer, just like a new send. Scrolling while the edit is pending keeps your reading position, including during image conversion.
-- Editing a Graph node task keeps inline file references exactly once and respects deletions. Merger edits no longer resend the last image after you remove it.
-- Scrolling up through long conversations now fetches earlier messages farther ahead and joins them before you reach the top, reducing pauses and loading indicators.
-- Scrolling back through a conversation keeps earlier replies in place when tool and reasoning cards appear or update below them.
-- Quota checks after a turn survive early hover refreshes and slow polls, including reads shared with other windows. Reopening a quota ring drops expired limits immediately, keeps other valid limits during a cooldown and releases pending startup reads on sign-out.
-- Conversations no longer flicker under the sidebar’s bottom fade when switching between light and dark modes.
-- **Model configuration** and **Manage visible models** now show newer versions first within each model family, even when names include suffixes like “Astra” or “(Global)”.
-- The API credential removal confirmation now covers the full window. Clicking outside Settings dismisses only the confirmation.
-- Windows Graph acceptance tests now time cold startup separately so preparing the private runtime no longer consumes the background Bash and workspace tool deadlines.
-- ACP and A2A acceptance tests now clean up Linux sandbox masks after private Compile runs without weakening isolation during execution.
-- Desktop packaging tests now use production staging and verify that the private Graph runtime can load A2A. Direct startup tests check that Web Search activates alongside Bash.
-- Double-clicking the sidebar divider to restore its default width now tolerates slight pointer movement. The center grip is also easier to hit.
-- Restoring an extension’s original tool list now revokes temporary grants, including write access. A2A respects explicit tool restrictions and checks task and context IDs in ordinary replies as well as streams.
-- Reopening Settings during an ACP or A2A save keeps the latest selection until all queued changes finish.
-- Shared graph connectors no longer merge with unrelated straight dependencies. Crossing paths no longer imply a dependency between unrelated cards in the same column.
-- Standalone conversation views keep the last reply clear of the composer.
-- Reopening an inactive workspace preview no longer lets a late fetch overwrite a newer commit. Fetches have a 15-second budget and no longer hold the source lock or replace `FETCH_HEAD`; Pull still locks the worktree.
-- Claude and Codex quota checks honor `Retry-After` during temporary provider outages, not just rate limits.
-- A2A respects Agent Card interface order without forwarding credentials to another origin, preserves empty task pages, and reports incomplete streams and mismatched contexts, including single-message replies. The listener validates both Protobuf and JSON field names before starting a turn. Direct can still call configured agents when both Code Mode and MCP are disabled.
-- A2A Compile reports failed write-back without disclosing local diagnostics. After fixing the cause, send `/retry-publication` as one text part in the same context to deliver saved results and resume review.
-- Hovering over the active workspace refreshes its local branch and commit even while an earlier fetch is pending. A late response cannot replace a newer checkout.
-- Tool and reasoning updates keep the focused card or selected text in view, even inside an expanded activity summary. Appending to a command or its arguments preserves text selected earlier in the block.
-- ACP v2 now finishes tool updates and reports `idle` with `stopReason: "cancelled"` before closing an active turn. Cancelling a queued request withdraws its retries without interrupting other turns. ACP v1 and v2 validate session roots and MCP transports up front and list unique commands, including `/bg` when the timeout plugin is enabled.
-- A2A rejects malformed task IDs and list options before they can cancel a task or return unintended artifacts. Empty replies and echoed user messages no longer count as successful agent responses. ACP validates MCP server names and HTTP URLs before opening or replacing a worker.
-- Copying Code Mode results uses the returned text for foreground and background scripts. Status, timing and log links stay on the card, including when foreground output is truncated. Text printed by the script is preserved even when it resembles a status report or log link.
-- Stopping a running Bash command that moved to the background during steering keeps the empty log named in its receipt when a result filter is active. Unreviewed output is discarded.
-- Web Search honors Keenable opt-outs in UTF-8 BOM settings and keeps public access off when preferences cannot be read. Choosing Automatic in `/web-search-api keenable` requires a key, even after a key is removed. Changing another provider no longer saves the public default as explicit consent.
-- Compile refreshes source snapshots for new private nodes after an aborted Planner revision, without resetting retained retries. Workspace-only Planner edits also preserve the task in local previews.
-- Graph IR saves check the draft version from when the editor opened. Rejecting a draft or opening a new review invalidates stale edits and decisions even when the graph text stays the same.
-- Compile now checks the displayed plan for both Approve and Reject. Planner previews remove redundant dependencies even when only node tasks change.
-- A delayed Continue, automatic resume or write-back retry can no longer act on a newer failure, including a failed relaunch of a published result. If another client finishes a paused task, the old Continue won't retry an unrelated failed branch. Node retries wait for upstream results to settle, including through completed intermediate nodes.
-- Sending a message or editing a turn respects a later Pause even if the pause arrives during an attachment upload, image conversion or confirmation of a running task edit. A Direct Hook also keeps its delivered message without undoing a newer Pause.
-- Run file changes and transcript diffs retain earlier Planner writes across follow-ups, review and reload, respecting branch cuts and the recorded order of Planner, node and Merger writes. A later batch that changes other files no longer hides a Planner rewrite between write-backs.
-- Planner diffs exclude later checkout edits and patches superseded by a complete rewrite. If a newer published snapshot is unavailable, the diff no longer presents an older Planner write as the final result.
-- ACP Compile reports write-back failures with their cause. After fixing the cause, send `/retry-publication` as a single text block in the same thread to retry the saved delivery and resume scheduling and review. Attachments cannot trigger a retry.
-- A delayed Direct startup Stop no longer interrupts a later turn or a resumed launch. Failed approvals stay manual for that draft even across conversation switches.
-- A rejected first send restores Home text and attachments in the original project, including storage failures before admission and returns to Home with a separate unbound draft. Drafts typed before selecting a project stay with their files even when storage is full. Uncertain delivery warns without overwriting newer typing or offering an accidental resend.
-- Edits preserve Markdown, literal `[@...]` text and inline managed attachments. Editing a reloaded steer message keeps each attachment once. Direct opening versions retain verified local timestamps and file details while using durable execution identities, even for identical prompts.
-- Direct file diffs follow execution order even when the system clock moves backwards. After a Direct or node edit, the Run list and diff keep changes from the retained part of the transcript and exclude abandoned writes. Opening a specific older attempt still shows its original changes after reload.
+- **Agent-to-agent collaboration (A2A 1.0).** Direct, the Planner and graph nodes can delegate work to configured agents. A2A is off by default and has its own switch in **Settings → Integrations**, independent of ACP. Enabling it does not start a server.
+- **Incoming A2A tasks.** Start a separate loopback listener to serve Direct or Compile over JSON-RPC, with streaming, task lookup and cancellation. The public Direct Agent Card lists available tools. **Anyone with the bearer token can run those tools with the server user's permissions.** See [A2A setup](docs/a2a.md).
+- **Claude and Codex quota rings.** Signed-in subscribers can check five-hour and weekly limits, reset times and available credits or extra usage from the sidebar. Both rings default on in **Settings → UI**. The Codex card also lets you switch accounts. App windows share readings for the same login. A failed refresh keeps the last valid values and respects `Retry-After`.
+- **Desktop drag and drop.** Drop project files or folders into the composer to insert editable `@` references without copying them. External files remain attachments. Image batches keep their original order and preserve original bytes where the turn budget allows.
+- **Image previews.** Pinch or scroll to zoom, drag to pan and double-click to switch between fit and 2×.
+- **Unread conversations.** The Windows taskbar shows a blue pin and the macOS Dock shows a count across workspaces. Background results and pauses count; starting work, streaming output and changing settings do not. Opening a conversation clears its contribution.
+- **Write recovery.** After a lost reply or backend restart, Piⁿ can look up recent writes and recover the affected Run or Planner attempt. If it cannot verify the outcome, it reports uncertainty rather than repeating an action that may already have started.
 
 ### Changed
 
-- Completion notifications now lead with the reply to the current message instead of the conversation title. Longer replies continue in the notification body.
-- Piⁿ uses v1 for its API, command inventory, persisted formats, workspace layouts and cache markers.
-- Hook checks report `format: "v1"` for every status. Turn notifications use only the trigger chain committed with the Run. Search and cached readers verify the Run database identity, and Hook startup refuses partial SQLite restores.
+#### Compile
 
-- The local API pins one reviewed v1 contract independently of the application version. Desktop startup rejects a mismatched sidecar before opening Run data. Ambiguous JSON, unknown request fields and invalid control targets are rejected before receipt admission.
-- The backend, workbench and offline API inventory share one command contract. Requests select their result type and recovery policy. A snapshot-like extension or queue response cannot grant permission to recover a Run from a compact receipt.
-- When a provider reports a usage limit without a reset time, bundled `pi-continuity` now retries every 10 minutes for up to 24 hours instead of 5. Explicit retry delays and the 20-minute buffer on later windows after exhaustion are unchanged.
-- A2A Direct passes user text without a prefix or local command expansion. The A2A tool now describes only its operations and returns JSON without a separate 64,000-character cutoff.
-- Stopped background Bash commands and Code Mode scripts now retain reviewed partial output and end with `Background command aborted` or `Background script aborted`. Stopping a job still does not wake the agent.
-- Extensions can request background Bash via `ctx.executeTool` when Bash offers `background`. Activating Code Mode disables background Bash without changing the session preference or stopping existing jobs.
-- Background Code Mode notifications keep Pi’s script report without adding a `status` attribute or repeating the verdict. They repeat the log path only when the output is truncated.
-- Updated `pi-simple-timeout` to 0.5.2. Bash and Code Mode share six-digit IDs for `/bg stop`, independent of log filenames. Quick Bash requests keep native output and errors without a log unless truncated. Completion tags carry only the job ID; nonzero exits appear in the body.
-- The composer’s + menu opens and closes a little more slowly, and the terminal shortcut fades out more gradually when the terminal closes.
-- Planner graph tools now clarify that edits update the draft immediately and take effect after the planning turn ends.
-- Clicking outside Settings no longer closes it or interrupts browser sign-in.
-- The Codex quota ring now shows both limits around a central diamond instead of using two concentric rings. The upper arc shows the remaining five-hour quota and the lower arc shows the remaining weekly quota.
-- In **Code Mode only**, OpenAI Responses models can write JavaScript without grammar constraints. Piⁿ requests one top-level tool call at a time, while scripts can still run operations in parallel. A gateway that rejects one feature no longer disables the other. Older calls without a script replay as JSON without changing other conversations. Automatic Code Mode selection is unchanged.
-- Code Mode’s “Contains errors” label now uses the same icon as “Failed”, with a softer color for both the icon and text.
-- Upgraded the bundled Pi runtime and extension SDK from 1.11.0 to 1.12.0. Bash timeout messages now account for time spent setting up the shell after launch. The model catalog is unchanged.
-- Compile separates scheduling decisions from workspace checks, publication and worker launches. The backend reports which Run controls are available, the reason for each restriction and the version to check before acting.
-- Run controls, graph changes, conversation edits and forks now save their successful operation receipts in the same transaction as the Run events. A lost reply can be reconciled after a restart. If an external action may have started, the app leaves its outcome unknown and never repeats it automatically.
-- Run replay validates phase and scheduling flags together. Repeated reads of Planner review and pending edit status reuse an index updated as events arrive.
-- The desktop can now be selected as a workspace. Sending in Compile at the desktop root shows an error and keeps the draft. Direct and project folders on the desktop work as usual.
-- **Control API compatibility** — Clients must send `runId` for graph controls and history edits, `draftSequence` for Approve and Reject, and `recoverySequence` for recovery or write-back retry. Direct startup Stop requires both `directStartIndex` and `directStartSequence`. Capture `branchSequence` when opening the editor for `edit_planner`, `edit_node` and `update_unstarted_node_task`. A later Save captures its own recovery cursor.
-- Browser and desktop requests now carry the application version and protocol revision. An incompatible backend refuses the request before any changes. After upgrading, restart the backend and reload the workbench together. The desktop sidecar check verifies both matching and mismatched WebView versions.
-- Pull requests and pushes to `main` now run the browser concurrency checks and production HTTP checks. Broader browser tests run weekly and on request.
-- The workbench and scripted clients share the same control targets. File lists and diffs share branch history, and editing, sending and steering share submission and attachment handling.
-- On Windows, the divider below the titlebar now appears only above the workbench, not across the sidebar or Home.
-- In windowed macOS, the first message starts 12px below the titlebar and the sidebar logo stays at 20px. In macOS fullscreen, on Windows and in browsers, both start 24px from the top of the content area.
-- Execution graphs use rounded connectors and shared paths for matching dependencies. Straight runs take less vertical space than wide branches. Node cards keep their width and four-line preview at a 1.4:1 base aspect ratio.
-- Softened borders and dividers in dark mode, including the outline of blue user messages.
-- Removed the retired batch isolation settings. Compile defaults to shared source for every node. Enable **Private workspaces** to let the Planner choose per node. When off, the Planner prompt and graph tools omit private workspace guidance and fields.
-- **Feedback** now defaults off. **Auto Approve** and **Post-task Planner review** remain on by default. The Planner uses the standard `write` and `edit` tools without a separate toggle.
-- Stacked images in Markdown now show only the previous, next and expand icons, without circular backgrounds.
-- Outline icons are slightly larger and bolder without changing button sizes or spacing. Send arrows and sidebar quota rings match the 1.4px stroke without scaling up. The Workspace and Conversation headings are now one pixel smaller than the sidebar entries at standard widths.
-- The standard composer now uses an 11px Stop icon with the same 1.4px stroke as Send. The plus button’s 30px hover background matches the Send button.
-- **Settings → UI** now uses **Enable Compile mode** instead of **Hide Compile mode**. Its **Show execution graph overview** suboption defaults to on and preserves saved choices.
-- Provider searches such as `open` list OpenAI Codex before OpenAI. The sidebar quota setting now explains which sign-in it requires.
-- File changes and the execution graph now use the same resize grip as the sidebar, with a subtle handle on hover or drag instead of a full-height highlight.
-- Increased the sidebar divider shadow opacity from 3% to 15% in dark mode, leaving light mode unchanged.
-- Code Mode cards now say “Contains errors” when a script succeeds despite failed tool calls.
-- Bash and Code Mode now share session-owned background job admission and cleanup without relying on the timeout plugin's job controller. Bash keeps its native execution settings, and moving a command to the background no longer relies on parsing log notices from its output.
-- Web Search now enables Keenable’s free public endpoint by default when no dedicated retrieval key is available. Existing opt-outs are preserved. Queries and URLs sent there may be public; turn it off in **Settings → Extensions → pi-better-web-search → Configure → Keenable**.
-- Reduced the default sidebar width by 5% at all window sizes.
-- Refreshed the English and Chinese README galleries for macOS and Windows in light and dark themes to show the new spacing above the sidebar logo and first message. The context comparison shows the previously published readings in the current UI. Workbench screenshots show the Codex Pro weekly quota ring with its diamond and a narrower File changes pane. Dark screenshots reflect the softer borders and dividers. The quota close-up keeps the Claude ring visible beside the hovered Codex ring in both themes.
-- Model settings group Node and Planner together, show provider names and the model inherited by Planner, and report the visible model count next to the visibility controls.
-- Settings shows a compact, searchable Provider list and a brief confirmation after sign-in or re-authorization. Open Provider sections collapse after 2 seconds unless you start another action.
-- Hovering over a workspace card refreshes its Git branch and commit immediately and checks the upstream without pulling. While fetching, only the ahead/behind counts are replaced with a skeleton; branch details stay visible. Previews and workspace switches share a five-minute fetch window per branch and upstream, even after the local changes page is evicted.
-- Clarified the Planner prompt's workspace handoff wording: isolated workspace dependencies merge completed upstream workspaces rather than passing node ids, tasks or conversations, and the harness integrates isolated workspaces back into the source workspace while resolving cross-node conflicts, and the Pi extension contract now asserts this bundled prompt wording (backend/resources/prompts/planner.md, scripts/check-pi-extension.ts).
+- **Workspace selection is per node.** Ready nodes run as their dependencies allow, not in fixed batches. All nodes share the source project by default. Enable **Private workspaces** before creating a Run to let the Planner choose private snapshots for individual nodes. An omitted choice still means shared source.
+- The Planner always works in the source project and can edit files before approval. Shared writes are visible immediately and are not rolled back on failure. Piⁿ integrates private results into the source project without creating a commit.
+- **Auto Approve** and **Post-task Planner review** default on. **Feedback** and **Private workspaces** default off. The execution graph overview defaults on, shows workspace counts and marks private nodes with overlapping squares. Each dependency has its own arrow into the destination card.
+- **Delivery and review are separate.** The workbench can report completion while the Planner reviews delivered work. A stopped or failed review does not undo delivery, repeat the completion notification or require a retry. The Planner can reply normally or propose more work. New work follows the current Auto Approve setting.
+- **ACP and A2A Compile** wait for execution, write-back and review before returning. They use automatic approval and review independently of workbench settings. Set `PI_N_ISOLATED_WORKSPACES_ENABLED=true` on the host to allow private nodes. After fixing a write-back failure, send `/retry-publication` alone in the same thread or context to retry the saved delivery.
+
+#### Workbench
+
+- Standalone File changes now opens and resets to the sidebar’s responsive default width, independently of the graph split.
+- Completion notifications lead with the reply to the current message. With notifications enabled, another conversation can notify you even in the same workspace. The conversation you are viewing stays quiet while the window has focus.
+- Hovering over a workspace refreshes its local branch and commit and checks the upstream without pulling. Previews and workspace switches share a five-minute fetch window. A background fetch does not replace `FETCH_HEAD`.
+- The desktop itself can be a Direct workspace. Compile requires a project folder and keeps your draft if you try to send from the desktop root.
+- **Settings** groups Node and Planner models, shows inherited choices and lists newer versions first within each model family. You can search providers, and clicking outside Settings no longer interrupts browser sign-in.
+- The sidebar is narrower, resize handles are consistent across panels and dark-mode dividers are softer. The composer keeps its layout during uploads, sends and edits. Errors appear in the app banner.
+
+#### Tools and integrations
+
+- **Web Search** uses Keenable’s free public endpoint by default when no enabled dedicated retrieval key is available. **Queries and URLs sent there may be public.** Disable it in **Settings → Extensions → pi-better-web-search → Configure → Keenable**. Explicit opt-outs are respected, and unreadable preferences do not enable public access.
+- In **Code Mode only**, OpenAI Responses models can emit JavaScript without grammar constraints. Piⁿ requests one top-level tool call at a time; scripts can still run operations in parallel. Gateways can reject either feature independently.
+- Bash and Code Mode share six-digit background job IDs for `/bg stop`. Stopping a job keeps reviewed partial output without waking the agent. Activating Code Mode disables new background Bash requests without stopping existing jobs. A successful script with failed tool calls is labeled **Contains errors**.
+- Updated the bundled Pi runtime and extension SDK to 1.12.0 and `pi-simple-timeout` to 0.5.2.
+- Updated `pi-continuity` to 0.6.0. Piⁿ now sets `--continuity-usage-poll-hours=24` instead of patching the plugin. Without a known reset time, retries run every 10 minutes for up to 24 hours per request, with no extra 20 minutes on later requests. Explicit provider delays still take precedence.
+
+#### Storage and local API
+
+- Run databases use format v1 with a separate schema fingerprint. Startup preserves incompatible databases and reports the selected path. A damaged current database or incomplete SQLite restore stops startup. Only 3.0.0 shows a one-time notice on a store switch with a copyable path to the original data.
+- Run defaults and the **Enable Compile mode** preference live in the active database. Piⁿ leaves existing `config.json` files untouched. Clearing history keeps these preferences. Settings, affected conversation models and their write receipt commit together. Invalid preferences use current defaults without discarding valid fields.
+- **Local scripts must use the current API contract.** Run `pi-n --api-inventory` for the exact v1 media type, operation names, required fields and write identities. Plain `application/json`, ambiguous JSON and unknown operations are rejected. The desktop also checks the sidecar’s application version and contract before opening data. Restart the backend and reload the workbench together.
+- Controls and history edits require `runId`. Use `draftSequence` for approval or rejection, `recoverySequence` for recovery or write-back retry and the original `branchSequence` for message and unstarted-task edits. Stopping a Direct launch requires both `directStartIndex` and `directStartSequence`.
+- `save_config` requires an explicit `autoApprove` choice. For `composer_command.poll`, start `cursor` at zero for each invocation and advance it by the number of events consumed. Use `/api/extension_command` for extension operations outside a live Run. See the [local API contract](docs/architecture/api.md).
+- Managed workers verify execution, transcript and session metadata identities. The workbench expects indexed output updates, explicit transcript projections, versioned file-change pages and terminal host metadata. Ambient Hook checks report `format: "v1"`.
+
+### Removed
+
+- The mandatory Compile checklist, its Planner instructions, tool and workbench card.
+- Batch-based workspace isolation and the separate switch for the Planner’s standard `write` and `edit` tools.
+- Extension command dispatch through `/api/provider_auth`. That endpoint remains available for provider and account operations.
+- The `modelRetry` snapshot flag and revision-zero aliases. Retry details compare the selected model with the latest failed attempt.
+
+### Fixed
+
+- Ambient Hook messages that start with `/` now reach Direct and Compile as text rather than Pi commands. Creating a Hook from Compile with `/ambient hook` clears the submitted command when the new Direct opens, just like `/ambienthook`.
+- Pausing an Ambient Hook no longer loses a queued turn that was about to be claimed. The sidebar refreshes when a manifest becomes invalid or is removed, including while Piⁿ is closed. Explicitly null destinations are rejected instead of starting a new Direct.
+- One-time Ambient Hook listeners no longer restart while a slow final event is still being handed off.
+- The Ambient Hook benchmark now omits the source Run ID for unbound drafts and verifies the current authoring template and check command.
+- Session details now use consistent spacing below the heading and no longer insert blank lines between fields when copied.
+- Added English editions of the benchmark and native acceptance guides and separated English and Chinese documentation for A2A, T3 Code and model-facing text.
+- Corrected the setup and user guides for Compile prerequisites, approval, backups and extension commands. The local API guide now lists the fields accepted at each step of an idle command.
+- Corrected the runtime guide’s checkpoint and retry rules. It now distinguishes a committed command from evidence that a message was consumed, a process stopped or files were installed.
+- Browser development (`npm run dev`) keeps using the running backend’s API fingerprint when hot reload picks up new frontend bindings. Desktop and release checks are unchanged.
+- The composer’s plus menu now expands without resizing the action row on every animation frame. Tool icons fade in at their final positions.
+- Home now opens a Pi session before a Run exists. Direct and Compile share its identity and retain separate role-specific plugin state. The first message or extension-triggered turn adopts the selected runtime, including when the extension sends its message after the command returns.
+- Pi extension widgets and status lines keep updating after a command returns. Home labels background components when switching between Direct and Compile. The first Run keeps the selected role’s display. Typing and dismissing notices leave live widgets intact.
+- The focused composer now supports Pi extension shortcuts, terminal input listeners, command argument completions and custom autocomplete providers. Extensions can read the current draft and paste at the caret or replace a selection. These interactions stay in the active Pi session and do not create Run messages by themselves.
+- Home sessions stay open across idle periods and project switches. Direct commands reuse their resident Pi process after a turn, so an extension can continue work it started earlier.
+- Home no longer reports a command loading error when a background extension check overlaps the first send or an expired session. Temporary read failures retry silently, and an unused Home can reconnect without losing the draft.
+- When a Home or idle Pi session disconnects before replying, the error now identifies the RPC, reports the exit status when available and explains recognized startup failures without exposing extension output.
+- Commands in saved Direct, Planner and graph-node conversations reopen the selected Pi transcript on demand if its process has exited. Repeated commands share that session. Opening the command menu does not start a model turn.
+- Extensions can ask questions during session startup and send notifications, questions or editor updates after a command returns. If the editor already contains a draft, you can append the incoming text or dismiss it.
+- Home, Direct, Planner and graph nodes pick up delayed Pi input without clearing or sending the draft and attachments in the composer. Planner and node turns resume the original Pi call after the scheduler admits it. A released private checkout can reopen for its last writer after publication.
+- Pi registrations take priority over workbench command aliases. Startup questions disappear when the extension cancels them or their timer expires.
+- Pi assigns extension invocation names, including collision suffixes. Bundled task, speed, search and timeout controls follow the registration that owns them. A third-party command with the same name keeps its own behavior. Use the exact name shown in the command menu, including `/codex-fast` when that is the registered spelling.
+- Project Home and idle Direct can accept a turn from extension startup, timers and external events without a preceding slash command. Pi prepares the input first. An input hook can consume a message without creating a Run, and follow-up calls retain their native delivery options.
+- Slash commands and file mentions share the inline area above the editor with extension widgets. Status text scrolls between the tools button and model controls without shifting either. Live changes wake the display through runtime events.
+- Command replies, errors and extension questions appear above the editor divider. Typing `/fast` shows the plugin reply. The lightning button stays quiet on success and shows warnings and errors. Widgets marked `belowEditor` share the horizontal status area to the right of the tools button.
+- Pending extension forms keep their typed answers and filters when switching Home roles or hiding the window. Search matches the visible option label and returns the original value to Pi. Long status lines support keyboard scrolling without moving the composer controls.
+- The upper composer panel opens with a short upward reveal and fade. Text and the divider stay in place throughout, and reduced motion skips the animation. Spacing stays even around the divider. Extension choices, slash commands and file completions use the input field’s font and appear as plain text with an underline on hover.
+
+#### Conversations and recovery
+
+- Delayed approvals, edits, stops and retries can no longer act on a replacement draft, a newer attempt or another conversation. A Stop acknowledgement is not treated as proof that the worker exited.
+- A rejected first send restores the original draft and attachments. Continuing an undelivered turn preserves images, Markdown, file references and literal slash commands without resending messages Pi already accepted.
+- Interrupted edits recover the committed conversation branch or the saved replacement turn. A queue recall cannot withdraw messages added later. Steers and feedback use recorded identities rather than matching user text.
+- The composer recognizes Pi’s registered command names, including Unicode, slashes, punctuation and conflict suffixes. Unregistered paths stay literal. Planner guidance follows the intended turn through extension hooks and queues; quoting it no longer hides text or triggers an unintended `/goal` review.
+- Reconnecting refreshes the active conversation, Planner state and file and skill suggestions even when the backend reuses its address. A changed request cannot claim an earlier write’s success by reusing its operation ID.
+- Graph saves reject unqualified model names. Private retries and conflict resolution check workspace locations and Git inputs before writing to source. Old preflight results cannot override a revised schedule.
+
+#### Transcripts and file changes
+
+- Collapsed Code Mode summaries append new activities in call order so existing labels stay in place as parallel tools start and finish.
+- Live, replayed and forked conversations use the same Code Mode summaries. Forks reject tool results missing a call ID or verdict without modifying the original session.
+- JSON examples in replies no longer change token counts, models or file activity. Opening a transcript does not change its recorded metrics.
+- File diffs follow the retained conversation branch and the order of Planner, node and Merger writes. Later checkout edits no longer appear as earlier Planner changes. A file is labeled as newly created only when the tool confirms it.
+- Missing read images no longer fall back to the current workspace file. Copying Code Mode output excludes status and log decorations while preserving literal output. Background Bash and Code Mode previews retain special characters.
+- Long conversations load earlier messages in bounded batches. Streaming updates, expanding cards and switching conversations no longer pull you away from the text you are reading or selecting.
+
+#### Integrations and desktop
+
+- Restoring an extension’s tool list revokes temporary permissions. A2A respects tool restrictions, verifies task and context IDs and does not forward credentials to another origin. ACP validates session roots and MCP transports and distinguishes cancelling queued work from stopping an active turn.
+- ACP and A2A reject contradictory Compile results. Invalid ACP preferences no longer discard valid choices. T3 setup recognizes only the current installation’s launch command.
+- Ambient Hooks use the committed turn outcome and trigger chain. Malformed cleanup requests cannot expand to all history or all resident processes.
+- Windows handles long paths, network shares, junctions and Git Bash, Cygwin and WSL drive aliases more consistently across terminals, drops, diffs and private workspaces. The installer preserves unrelated directories, and cancelling uninstall leaves the backend connected.
+- Desktop packages pair the shell with the correct backend target and verify protocol and transport dependencies. Development builds notice changed embedded files even without a new commit. Release artifacts can be verified without checking out the Pi submodule.
+
+---
 
 ## [2.9.1] - 2026-12-25
 
@@ -1648,7 +1574,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Add a cross-platform, model-free private Graph acceptance that verifies path mapping at native launch, after a Planner workspace switch, and after a backend restart and node resume.
-- Record the file-change attribution model, execution-mode boundaries, evidence precedence, coverage budgets, historical persistence and the separate activity-summary semantics in [file-change-review.md](docs/architecture/file-change-review.md), linked from the documentation index and runtime contract.
+- Record the file-change attribution model, execution-mode boundaries, evidence precedence, coverage budgets, historical persistence and the separate activity-summary semantics.
 
 ### Fixed
 
@@ -2578,7 +2504,7 @@ This release is a refinement pass over the workbench rather than a new surface: 
 ### Highlights
 
 - **UI refinement across the workbench.** Settings and the **Graph IR · Edit and compile** dialog now share one shell and one entrance/exit motion instead of reading as two different layers; transcripts keep a single card rhythm and reveal a new reasoning or tool card by its own height instead of jumping the conversation; the task-route badge reads `serial`/`graph` at a glance; Settings remembers what a reader had open; and removing a conversation collapses that card's own box so the rest of the sidebar slides up instead of snapping. Native `title` tooltips are gone, copy and Markdown affordances only show what a pointer can actually activate, and paging, overscroll and route resolution no longer move the viewport under a reader who is scrolling history.
-- **One identity: the home dot pattern.** The home screen now defaults to the static dot pattern (an explicit **Animated paths** choice is still honored), the texture is a real component ([dot-pattern.tsx](src/components/ui/dot-pattern.tsx)) rather than a one-off, and the browser tab icon became the dot grid itself: [assets/icon-dots.svg](assets/icon-dots.svg) replaces the old letterform mark with twelve dots on a transparent canvas, a centre-out size ramp and a `prefers-color-scheme` fill, cache-busted from `index.html` so a tab actually refetches it.
+- **One identity: the home dot pattern.** The home screen now defaults to the static dot pattern (an explicit **Animated paths** choice is still honored), the texture is a real component rather than a one-off, and the browser tab icon became the dot grid itself: [assets/icon-dots.svg](assets/icon-dots.svg) replaces the old letterform mark with twelve dots on a transparent canvas, a centre-out size ramp and a `prefers-color-scheme` fill, cache-busted from `index.html` so a tab actually refetches it.
 - **Performance: less to load, less to write back.** Opening a conversation no longer downloads the topology workbench, React Flow and the Markdown engine with the landing page — the initial JS chunk drops from about 869 kB to about 294 kB (288 kB to 98 kB gzipped) and every emitted chunk now fits under Vite's 500 kB warning. Publication stops preparing and re-hashing the same project view twice, merges clean terminal heads at tree level without a private checkout, and hashes small files in parallel: the measured pass on a 4,000-file project drops from 6.6 s to about 2.2 s, and private workspaces materialize about 40% faster.
 
 ### Added
@@ -2769,7 +2695,7 @@ This release is a refinement pass over the workbench rather than a new surface: 
 
 ### Added
 
-- A completed **Serial** conversation now stays resident. A successful Serial turn **parks** its whole process boundary (the Pi process, its pipes and its tracked process tree) instead of terminating it, and the next turn of the same conversation **reuses** that warm process, so the conversation — and any server it started, such as a dev server — keeps running and hot-reloading across follow-ups. Every other role is unaffected: a Planner turn (whose launch binding is per planning attempt) and a Graph node agent still have their shell and Pi process reclaimed at the end of the turn. A parked shell has **no idle TTL**: a Serial conversation that ran in this backend stays warm for the whole backend process, and it is retired only when the Run or its workspace is deleted, or when the backend stops. Because a parked boundary is re-keyed off its execution owner, invalidating or retrying that turn no longer kills it, and the turn's lifecycle guard now terminates a boundary only when it is the last owner. See [Process lifecycle](docs/architecture/filesystem-isolation.md#parked-serial-shells-and-held-planner-services).
+- A completed **Serial** conversation now stays resident. A successful Serial turn **parks** its whole process boundary (the Pi process, its pipes and its tracked process tree) instead of terminating it, and the next turn of the same conversation **reuses** that warm process, so the conversation — and any server it started, such as a dev server — keeps running and hot-reloading across follow-ups. Every other role is unaffected: a Planner turn (whose launch binding is per planning attempt) and a Graph node agent still have their shell and Pi process reclaimed at the end of the turn. A parked shell has **no idle TTL**: a Serial conversation that ran in this backend stays warm for the whole backend process, and it is retired only when the Run or its workspace is deleted, or when the backend stops. Because a parked boundary is re-keyed off its execution owner, invalidating or retrying that turn no longer kills it, and the turn's lifecycle guard now terminates a boundary only when it is the last owner.
 
 ### Changed
 

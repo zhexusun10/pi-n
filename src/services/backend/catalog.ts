@@ -1,36 +1,77 @@
 import { getApiTransportSignal } from "../apiBase";
+import type { SkillItem } from "../../types";
 import { metadata } from "./metadata";
 import { workspaceKey } from "../workspaceConversations";
 
-// Replacing the entry revokes the previous request's right to publish. Keep
-// the last success on a failed refresh, but never across a backend restart.
-function listing<T>(read: (repository?: string) => Promise<T[]>) {
-  const entries = new Map<string, { owner: AbortSignal; value?: T[] }>();
-  return {
-    async list(repository?: string, forceRefresh = false) {
-      const key = repository ? workspaceKey(repository) : "";
-      const owner = getApiTransportSignal();
-      const previous = entries.get(key);
-      const cached = previous?.owner === owner ? previous.value : undefined;
-      if (!forceRefresh && cached) return cached;
-      const entry = { owner, value: cached };
-      entries.set(key, entry);
-      // A late response only updates its own entry, never its successor.
-      entry.value = await read(repository);
-      return entry.value;
-    },
-    forget(repository: string) { entries.delete(repository ? workspaceKey(repository) : ""); },
+type Listings = { files: string[]; skills: SkillItem[] };
+type Catalog = Readonly<Partial<Listings>>;
+interface Entry {
+  snapshot: Catalog;
+}
+
+const entries = new Map<string, Entry>();
+const listeners = new Set<() => void>();
+const keyFor = (repository?: string) => repository ? workspaceKey(repository) : "";
+const publish = () => listeners.forEach(listener => listener());
+let empty: Catalog = {};
+let owner: AbortSignal | undefined;
+
+// Retire the snapshot even if both reads are still pending. A mounted menu
+// must observe the new lifetime before any old response can supply rows.
+function entryFor(key: string): Entry {
+  const signal = getApiTransportSignal();
+  if (owner !== signal) {
+    owner = signal;
+    signal.addEventListener("abort", () => {
+      entries.clear();
+      empty = {};
+      publish();
+    }, { once: true });
+  }
+  let entry = entries.get(key);
+  if (!entry) {
+    entry = { snapshot: empty };
+    entries.set(key, entry);
+  }
+  return entry;
+}
+
+function listing<K extends keyof Listings>(field: K, read: (repository?: string) => Promise<Listings[K]>) {
+  const pending = new WeakMap<Entry, Promise<Listings[K]>>();
+  return async (repository?: string, forceRefresh = false): Promise<Listings[K]> => {
+    const key = keyFor(repository);
+    const entry = entryFor(key);
+    const cached = entry.snapshot[field];
+    if (!forceRefresh && cached) return cached;
+    const existing = pending.get(entry);
+    if (!forceRefresh && existing) return existing;
+    const task = read(repository);
+    pending.set(entry, task);
+    try {
+      const value = await task;
+      if (entries.get(key) === entry && pending.get(entry) === task) {
+        entry.snapshot = { ...entry.snapshot, [field]: value };
+        publish();
+      }
+      return value;
+    } finally {
+      if (pending.get(entry) === task) pending.delete(entry);
+    }
   };
 }
 
-const files = listing(async repository =>
-  (await metadata("list_files", repository ? { repository } : {}))?.files ?? []);
-const skills = listing(async repository =>
-  (await metadata("list_skills", repository ? { repository } : {}))?.skills ?? []);
-
-export const workspaceCatalog = { listFiles: files.list, listSkills: skills.list };
+export const workspaceCatalog = {
+  listFiles: listing("files", async repository =>
+    (await metadata("list_files", repository ? { repository } : {}))?.files ?? []),
+  listSkills: listing("skills", async repository =>
+    (await metadata("list_skills", repository ? { repository } : {}))?.skills ?? []),
+  snapshot: (repository?: string): Catalog => entries.get(keyFor(repository))?.snapshot ?? empty,
+  subscribe(listener: () => void) {
+    listeners.add(listener);
+    return () => { listeners.delete(listener); };
+  },
+};
 
 export function forgetWorkspaceCatalog(repository: string) {
-  files.forget(repository);
-  skills.forget(repository);
+  if (entries.delete(keyFor(repository))) publish();
 }

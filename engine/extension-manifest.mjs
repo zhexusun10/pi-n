@@ -34,7 +34,8 @@ function declaration(key, item) {
       typeof defaultEnabled !== 'boolean' || required !== (key === 'trim') ||
       factory !== (key === 'search' || key === 'timeout' ? key : undefined) ||
       !roles?.length || !unique(roles, required ? /^\*$/ : /^(direct|node|planner|merger)$/) ||
-      !unique(item.commands, /^[\w-]+$/) || item.commands.some(command => commands.has(command))) {
+      !unique(item.commands, /^[\w-]+$/) || item.commands.some(command => commands.has(command)) ||
+      Object.keys(item.actions ?? {}).some(command => !item.commands.includes(command))) {
     throw new Error('Invalid or duplicate bundled Pi extension: ' + key);
   }
   names.add(name);

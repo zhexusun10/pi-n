@@ -1,5 +1,6 @@
-//! A draft owns a real Pi RPC process, but no Run, files or inference rights.
-//! Its random browser handle is distinct from the server-chosen Pi session ID.
+//! One Home identity per composer, before a Run exists. Direct may load
+//! project extensions that Planner cannot trust. Isolate role-specific Pi
+//! runtimes and let only the selected one acquire the session writer.
 use super::*;
 use crate::api_contract::{ApiError, ApiResult};
 use resident::{send_parked_rpc, switch_parked_serial_selection};
@@ -8,8 +9,7 @@ use uuid::Uuid;
 
 const EXPIRED: &str = "Extension draft not found. Run the extension command again.";
 const TIMEOUT: Duration = Duration::from_secs(25);
-const MAX_DRAFTS: usize = 8;
-const DRAFT_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+const ABANDONED_COMMAND: Duration = Duration::from_secs(90);
 
 type Slots = HashMap<String, Arc<Slot>>;
 static SLOTS: OnceLock<Mutex<Slots>> = OnceLock::new();
@@ -19,19 +19,35 @@ fn slots() -> &'static Mutex<Slots> {
 struct Slot {
     root: PathBuf,
     repository: PathBuf,
-    role: PiRole,
     session: String,
     // A Direct transcript belongs to its first execution. Reserve that ID
     // with the draft, without starting an execution or creating its directory.
-    first_execution: Option<String>,
-    inner: Mutex<Draft>,
+    first_execution: String,
+    // A cold role handshake can hold inner across several slow Pi requests.
+    // Keep the other role's display readable throughout that switch.
+    views: Mutex<HomeViews>,
+    inner: Mutex<Home>,
 }
+
+#[derive(Default)]
+struct HomeViews {
+    serial: session_ui::View,
+    graph: session_ui::View,
+}
+
 impl Slot {
-    fn directory(&self) -> Result<PathBuf, String> {
+    fn same_project(&self, repository: &Path) -> bool {
+        if self.repository.as_os_str().is_empty() || repository.as_os_str().is_empty() {
+            return self.repository == repository;
+        }
+        crate::path_identity::same_path(&self.repository, repository)
+    }
+
+    fn directory(&self, role: PiRole) -> Result<PathBuf, String> {
         use crate::session_branch::files;
-        match (self.role, &self.first_execution) {
-            (PiRole::NodeAgent, Some(id)) => files::node_directory(&self.root, id),
-            (PiRole::Planner, None) => files::planner_directory(&self.root, &self.session),
+        match role {
+            PiRole::NodeAgent => files::node_directory(&self.root, &self.first_execution),
+            PiRole::Planner => files::planner_directory(&self.root, &self.session),
             _ => Err("Invalid home session owner".into()),
         }
     }
@@ -39,17 +55,16 @@ impl Slot {
     // A retry before the first message keeps the transcript directory but
     // gets a new worker. Validate the worker against the driver's live owner.
     fn owns_request(&self, request: &PiRequest<'_>) -> Result<bool, String> {
-        let owner = match (request.role, request.binding("PI_N_NODE_EXECUTION_ID")) {
-            (PiRole::NodeAgent, Some(id)) if request_agent_kind(request) == Some("serial") => {
+        let owner = match (request.role, request.binding.execution_id.as_deref()) {
+            (PiRole::NodeAgent, Some(id)) if request.binding.agent_kind == Some(AgentKind::Serial) => {
                 process_control::execution_owner(&self.session, "task", id)
             }
             (PiRole::Planner, None) => process_control::planning_owner(&self.session),
             _ => return Ok(false),
         };
-        Ok(request.role == self.role
-            && request.binding("PI_N_ACTIVE_RUN_ID") == Some(self.session.as_str())
+        Ok(request.binding.run_id.as_deref() == Some(self.session.as_str())
             && process_control::current_owner().as_deref() == Some(owner.as_str())
-            && request.session_dir == self.directory()?
+            && request.session_dir == self.directory(request.role)?
             && crate::path_identity::same_path(&self.repository, request.cwd))
     }
 }
@@ -61,18 +76,37 @@ enum Phase {
     Bound,
     Retired,
 }
-struct Draft {
+struct Home {
     phase: Phase,
     touched: Instant,
-    host: Option<ParkedSerial>,
-    commands: Vec<Value>,
-    fast_mode: Option<String>,
-    job: Option<Job>,
+    adopting_opening: bool,
+    active: Draft,
+    alternate: Option<Draft>,
 }
-struct Job {
-    command: String,
-    rpc: String,
-    status: &'static str,
+
+impl Home {
+    fn new(role: PiRole) -> Self {
+        Self { phase: Phase::Home, touched: Instant::now(), adopting_opening: false, active: Draft::new(role), alternate: None }
+    }
+
+    fn pending(&self) -> bool { self.active.pending() }
+
+    fn catalog(&mut self, slot: &Slot, id: &str, role: PiRole, body: &Value) -> Result<Value, String> {
+        if self.pending() { return Err("Another home command is running".into()); }
+        if self.active.role == role {
+            return self.active.catalog(slot, id, body);
+        }
+        // Complete the other role's handshake before changing selection.
+        let mut next = self.alternate.take().unwrap_or_else(|| Draft::new(role));
+        let catalog = next.catalog(slot, id, body)?;
+        self.alternate = Some(std::mem::replace(&mut self.active, next));
+        Ok(catalog)
+    }
+}
+
+struct Draft {
+    role: PiRole,
+    host: Option<ParkedSerial>,
 }
 impl Drop for Draft {
     fn drop(&mut self) {
@@ -86,11 +120,7 @@ pub(crate) fn handles(body: &Value) -> bool {
     body["instance"]
         .as_str()
         .is_some_and(|id| id.starts_with("home:"))
-        || (body["operation"] == "catalog"
-            && body["home"] == true
-            && body["repository"]
-                .as_str()
-                .is_some_and(|repo| !repo.is_empty()))
+        || (body["operation"] == "catalog" && body["home"] == true)
 }
 
 fn selection(body: &Value) -> Result<(String, Option<String>), String> {
@@ -114,11 +144,14 @@ fn selection(body: &Value) -> Result<(String, Option<String>), String> {
 
 fn launch(
     slot: &Slot,
+    draft: &Draft,
+    id: &str,
     body: &Value,
     mut command: std::process::Command,
 ) -> Result<ParkedSerial, String> {
+    let role = draft.role;
     let selection = selection(body)?;
-    let directory = slot.directory()?;
+    let directory = slot.directory(role)?;
     if crate::session_branch::files::directory_exists(&directory)? {
         return Err("Expected an unused home session directory".into());
     }
@@ -136,12 +169,11 @@ fn launch(
         "--offline",
         "--session-dir",
     ]).arg(crate::native::host_path(&directory));
-    if slot.role == PiRole::Planner {
-        command
-            .env("PI_N_MODE", "planner")
-            .args(["--no-approve", "--no-context-files"]);
+    command.env("PI_N_MODE", if role == PiRole::Planner { "planner" } else { "node" });
+    if role == PiRole::Planner || slot.repository.as_os_str().is_empty() {
+        command.args(["--no-approve", "--no-context-files"]);
     } else {
-        command.env("PI_N_MODE", "node").arg("--approve");
+        command.arg("--approve");
     }
     if !selection.0.is_empty() {
         command.args(["--model", &selection.0]);
@@ -154,44 +186,13 @@ fn launch(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     process_control::configure_command(&mut command);
-    let resource_generation = current_resource_generation();
-    let (mut child, tree) =
-        process_control::with_owner("", || process_control::spawn_tracked(&mut command, None))?;
-    let parked = Arc::new(AtomicBool::new(false));
-    let receiver = process_output_channels(
-        child.stdout.take().unwrap(),
-        child.stderr.take().unwrap(),
-        parked.clone(),
-        true,
+    let host = idle::spawn(command, selection,
         Some(cache_usage::Owner::new(slot.root.clone(), &slot.session, &slot.session)),
-    );
-    let (sender, input_receiver) = mpsc::channel();
-    let (tx, rx) = mpsc::channel::<String>();
-    let mut stdin = child.stdin.take().unwrap();
-    thread::spawn(move || {
-        for line in rx {
-            if let Err(error) = writeln!(stdin, "{line}").and_then(|_| stdin.flush()) {
-                let _ = sender.send(Err(error));
-                break;
-            }
-        }
-    });
-    Ok(ParkedSerial {
-        child,
-        tree,
-        selection,
-        resource_generation,
-        allow_lru: false,
-        run_id: slot.session.clone(),
-        channels: SessionChannels {
-            receiver,
-            input_receiver,
-            parked,
-            rpc_sender: Some(tx),
-            rpc_pending: Some(Default::default()),
-            rpc_ui: Default::default(),
-        },
-    })
+        &slot.session, Some(id), "", None)?;
+    let mut views = slot.views.lock().unwrap_or_else(|e| e.into_inner());
+    let view = Arc::downgrade(&host.channels.display);
+    if role == PiRole::Planner { views.graph = view; } else { views.serial = view; }
+    Ok(host)
 }
 
 fn fresh(host: &mut ParkedSerial) -> bool {
@@ -222,17 +223,22 @@ fn sync_selection(
 }
 
 impl Draft {
+    fn new(role: PiRole) -> Self {
+        Self { role, host: None }
+    }
+
     fn pending(&self) -> bool {
-        self.job.as_ref().is_some_and(|job| job.status == "pending")
+        self.host.as_ref().is_some_and(|host| host.commands.executing())
     }
 
     fn catalog(&mut self, slot: &Slot, id: &str, body: &Value) -> Result<Value, String> {
-        if self.pending() {
-            return Err("Another home command is running".into());
-        }
         if self.host.is_none() {
-            let command = crate::native::command(slot.role, &slot.repository, &slot.repository)?;
-            self.host = Some(launch(slot, body, command)?);
+            let command = if slot.repository.as_os_str().is_empty() {
+                crate::native::global_home_command()?
+            } else {
+                crate::native::command(self.role, &slot.repository, &slot.repository)?
+            };
+            self.host = Some(launch(slot, self, id, body, command)?);
         }
         let host = self.host.as_mut().unwrap();
         if !fresh(host) {
@@ -249,131 +255,15 @@ impl Draft {
         sync_selection(host, &selection(body)?)?;
         let reply = send_parked_rpc(host, json!({"type":"get_commands"}), TIMEOUT)?;
         host.channels.parked.store(true, Ordering::Release);
-        self.commands = reply["data"]["commands"]
-            .as_array()
-            .ok_or("Invalid home command catalog")?
-            .iter()
-            .filter(|item| {
-                item["source"] == "extension"
-                    && item["name"].as_str().is_some_and(|name| {
-                        !composer::blocked(name)
-                            && !matches!(name, "compact" | "stats" | "session" | "copy")
-                    })
-            })
-            .cloned()
-            .collect();
-        Ok(json!({"instance": id, "draftId": id, "commands": self.commands}))
+        host.commands.catalog(reply)
     }
 
     fn command(&mut self, body: &Value) -> Result<Value, String> {
-        let command = body["commandId"]
-            .as_str()
-            .ok_or("Missing home command ID")?;
-        let operation = body["operation"]
-            .as_str()
-            .ok_or("Missing home command operation")?;
         let host = self.host.as_mut().ok_or(EXPIRED)?;
         if !fresh(host) {
             return Err(EXPIRED.into());
         }
-        let channels = &host.channels;
-        let sender = channels.rpc_sender.as_ref().ok_or(EXPIRED)?;
-        let mut ui = channels.rpc_ui.lock().map_err(|e| e.to_string())?;
-        if operation == "execute" {
-            if self.job.as_ref().is_some_and(|job| job.command == command) {
-                return Err("Home command already submitted".into());
-            }
-            let text = body["text"]
-                .as_str()
-                .filter(|s| s.len() <= 8192)
-                .ok_or("Invalid extension command")?;
-            let mut request = composer::command_request(text, &json!({"commands":self.commands}))?;
-            if request["type"] != "prompt" {
-                return Err("Expected an extension command".into());
-            }
-            let rpc = Uuid::new_v4().to_string();
-            ui.begin(command, &rpc, sender)?;
-            request["id"] = json!(rpc);
-            channels.parked.store(false, Ordering::Release);
-            sender.send(request.to_string()).map_err(|_| EXPIRED)?;
-            self.job = Some(Job {
-                command: command.into(),
-                rpc,
-                status: "pending",
-            });
-            return Ok(json!({"status":"pending"}));
-        }
-        let job = self
-            .job
-            .as_mut()
-            .filter(|j| j.command == command)
-            .ok_or("Home command changed")?;
-        match operation {
-            "respond" => {
-                ui.respond(command, body["response"].clone(), sender)?;
-                Ok(json!({"accepted":true}))
-            }
-            "poll" | "cancel" => {
-                // A cancelled dialog can keep its session once the handler has
-                // actually returned. Never overlap two calls on the same Pi.
-                let deadline = if operation == "cancel" {
-                    ui.abandon(sender);
-                    Instant::now() + Duration::from_secs(1)
-                } else {
-                    Instant::now()
-                };
-                // Only return UI events, never raw exceptions, custom entries or stderr.
-                for _ in 0..512 {
-                    if job.status != "pending" {
-                        break;
-                    }
-                    let wait = deadline.saturating_duration_since(Instant::now());
-                    let Ok((stderr, line)) = channels.receiver.recv_timeout(wait) else {
-                        break;
-                    };
-                    if stderr {
-                        continue;
-                    }
-                    let Ok(event) = serde_json::from_str::<Value>(&line) else {
-                        continue;
-                    };
-                    match event["type"].as_str() {
-                        Some("extension_ui_request")
-                            if event["method"] == "setStatus"
-                                && event["statusKey"] == crate::pi_extensions::fast_id() =>
-                        {
-                            // Display only: the extension owns the actual in-memory selection.
-                            self.fast_mode = event["statusText"]
-                                .as_str()
-                                .filter(|mode| matches!(*mode, "fast" | "ultra" | "off"))
-                                .map(str::to_owned);
-                        }
-                        Some("extension_ui_request") => ui.push(event, sender),
-                        Some("extension_error") => ui.push(
-                            json!({"method":"notify","message":"An extension operation failed."}),
-                            sender,
-                        ),
-                        Some("response") if event["id"] == job.rpc => {
-                            ui.completed(&job.rpc);
-                            channels.parked.store(true, Ordering::Release);
-                            job.status = if event["success"] == true {
-                                "complete"
-                            } else {
-                                "failed"
-                            };
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                if operation == "cancel" && job.status == "pending" {
-                    job.status = "cancelled";
-                }
-                Ok(json!({"status":job.status, "events":ui.poll(command),
-                    "error":(job.status == "failed").then_some("Extension command failed")}))
-            }
-            _ => Err("Unknown home command operation".into()),
-        }
+        host.commands.command(&host.channels, body)
     }
 }
 
@@ -382,9 +272,10 @@ fn remove(id: &str) {
     drop(removed);
 }
 
-pub(crate) fn dispatch(body: &Value) -> Result<Value, String> {
+pub(crate) fn dispatch(body: &Value) -> ApiResult<Value> {
     let catalog = body["operation"] == "catalog";
-    let repository = Path::new(body["repository"].as_str().ok_or("Missing home project")?);
+    let listening = body["operation"] == "pending_opening";
+    let repository = Path::new(body["repository"].as_str().unwrap_or_default());
     let role = if body["mode"] == "graph" {
         PiRole::Planner
     } else {
@@ -400,63 +291,53 @@ pub(crate) fn dispatch(body: &Value) -> Result<Value, String> {
             if catalog {
                 return Ok(json!({"draftExpired":true}));
             }
+            if listening {
+                return Err(ApiError::missing(EXPIRED));
+            }
             return Err(EXPIRED.into());
         };
-        if !crate::path_identity::same_path(&slot.repository, repository)
-            || (catalog && slot.role != role)
-        {
-            return Err("Home session project or role changed".into());
+        if !slot.same_project(repository) {
+            return Err("Home session project changed".into());
         }
         (id.to_owned(), slot)
     } else if catalog {
         reap();
-        let id = format!("home:{}", Uuid::new_v4());
+        let id = format!("home:{}", body["openingId"].as_str().map_or_else(|| Uuid::new_v4().to_string(), str::to_owned));
         let slot = Arc::new(Slot {
             root: crate::workspace::data_root(),
-            repository: crate::path_identity::actual_path(repository)?,
-            role,
+            repository: if repository.as_os_str().is_empty() {
+                PathBuf::new()
+            } else {
+                crate::path_identity::actual_path(repository)?
+            },
             session: Uuid::new_v4().to_string(),
-            first_execution: (role == PiRole::NodeAgent).then(|| Uuid::new_v4().to_string()),
-            inner: Mutex::new(Draft {
-                phase: Phase::Home,
-                touched: Instant::now(),
-                host: None,
-                commands: Vec::new(),
-                fast_mode: None,
-                job: None,
-            }),
+            first_execution: Uuid::new_v4().to_string(),
+            views: Default::default(),
+            inner: Mutex::new(Home::new(role)),
         });
-        let mut slots = slots().lock().unwrap();
-        // A closed tab may never send an explicit release. Prefer a menu-only
-        // draft, then the least recently used idle draft. Never evict a Run.
-        let evicted = if slots.len() >= MAX_DRAFTS {
-            let victim = slots
-                .iter()
-                .filter_map(|(handle, slot)| {
-                    if Arc::strong_count(slot) != 1 {
-                        return None;
-                    }
-                    let draft = slot.inner.try_lock().ok()?;
-                    (draft.phase == Phase::Home && !draft.pending()).then_some((
-                        draft.job.is_some(),
-                        draft.touched,
-                        handle.clone(),
-                    ))
-                })
-                .min()
-                .ok_or("Too many busy home sessions")?;
-            slots.remove(&victim.2)
-        } else {
-            None
-        };
-        slots.insert(id.clone(), slot.clone());
-        drop(slots);
-        drop(evicted);
+        // A quiet Pi session can still own live extension state. Opening
+        // another project must never decide the lifetime of this one.
+        let mut registry = slots().lock().unwrap();
+        if registry.contains_key(&id) { return Err("Home session already exists".into()); }
+        registry.insert(id.clone(), slot.clone());
+        drop(registry);
         (id, slot)
     } else {
         return Err(EXPIRED.into());
     };
-    let mut draft = slot.inner.lock().map_err(|e| e.to_string())?;
+    let mut draft = slot.inner.lock()?;
+    if listening {
+        // A first send can reserve this Home while its last read is in flight.
+        // Never expose its ticket twice or invalidate a reversible reservation.
+        if draft.phase != Phase::Home || draft.active.role != role {
+            return Ok(Value::Null);
+        }
+        let host = draft.active.host.as_mut().ok_or_else(|| ApiError::missing(EXPIRED))?;
+        if !host.alive() {
+            return Err(ApiError::missing(EXPIRED));
+        }
+        return Ok(host.commands.deferred()?);
+    }
     if draft.phase != Phase::Home {
         return Err("Home session already in use".into());
     }
@@ -471,13 +352,17 @@ pub(crate) fn dispatch(body: &Value) -> Result<Value, String> {
         remove(&id);
         return Ok(Value::Null);
     }
+    let switching = catalog && draft.active.role != role;
     let result = if catalog {
-        draft.catalog(&slot, &id, body)
+        draft.catalog(&slot, &id, role, body)
     } else {
-        draft.command(body)
+        if body["operation"] == "execute" && body.get("mode").is_some() && draft.active.role != role {
+            return Err("Home role changed; reopen the command menu".into());
+        }
+        draft.active.command(body)
     };
-    let discard = (catalog && result.is_err() && !draft.pending())
-        || draft.job.as_ref().is_some_and(|j| j.status == "cancelled");
+    let discard = (catalog && !switching && result.is_err() && !draft.pending())
+        || draft.active.host.as_ref().is_some_and(|host| host.commands.cancelled());
     if discard {
         draft.phase = Phase::Retired;
         remove(&id);
@@ -485,7 +370,7 @@ pub(crate) fn dispatch(body: &Value) -> Result<Value, String> {
             return Ok(json!({"draftExpired":true}));
         }
     }
-    result
+    result.map_err(ApiError::invalid)
 }
 
 /// A failed admission must return the same session to its composer. Once
@@ -499,6 +384,14 @@ impl Reservation {
         let mut draft = self.0.inner.lock().unwrap();
         draft.touched = Instant::now();
         draft.phase = Phase::Bound;
+        if let Some(host) = &draft.active.host {
+            let session = self.run_id();
+            host.channels.display.bind(session, (draft.active.role == PiRole::NodeAgent).then_some(session));
+        }
+        *self.0.views.lock().unwrap_or_else(|e| e.into_inner()) = HomeViews::default();
+        let unused = draft.alternate.take();
+        drop(draft);
+        drop(unused);
     }
 }
 impl Drop for Reservation {
@@ -511,29 +404,51 @@ impl Drop for Reservation {
 }
 
 pub(crate) fn reserve(
-    id: &str,
+    ticket: &str,
     config: &Config,
     mode: Option<&str>,
+    goal: &str,
+    images: Option<&[crate::model::ImageAttachment]>,
 ) -> ApiResult<Reservation> {
+    let id = ticket.split_once('/').map_or(ticket, |(id, _)| id);
     let slot = slots().lock()?.get(id).cloned().ok_or_else(|| ApiError::missing(EXPIRED))?;
-    if !crate::path_identity::same_path(&slot.repository, Path::new(&config.repository))
-        || (slot.role == PiRole::Planner) != (mode == Some("graph"))
-    {
+    if slot.repository.as_os_str().is_empty() || !slot.same_project(Path::new(&config.repository)) {
         return Err(ApiError::missing(EXPIRED));
     }
     let mut draft = slot.inner.lock()?;
-    if draft.phase == Phase::Retired {
+    if draft.phase == Phase::Retired || (draft.active.role == PiRole::Planner) != (mode == Some("graph")) {
         return Err(ApiError::missing(EXPIRED));
     }
-    if draft.phase != Phase::Home || draft.pending() {
+    if draft.phase != Phase::Home {
         return Err(ApiError::conflict("Home session already in use"));
     }
-    if !draft.host.as_mut().is_some_and(fresh) {
+    let host = draft.active.host.as_ref().ok_or_else(|| ApiError::missing(EXPIRED))?;
+    match host.commands.opening()? {
+        Some(opening) if opening.ticket == ticket && opening.goal == goal && opening.images.as_deref() == images => {}
+        None if !draft.pending() && id == ticket => {}
+        _ => return Err(ApiError::conflict("Home input has changed")),
+    }
+    if !draft.active.host.as_mut().is_some_and(fresh) {
         return Err(ApiError::missing(EXPIRED));
     }
     draft.phase = Phase::Reserved;
+    draft.adopting_opening = id != ticket;
     drop(draft);
     Ok(Reservation(slot))
+}
+
+/// Read both roles without switching, preparing an idle host, or renewing the
+/// draft lease. An expired or already admitted Home has no display to show.
+pub(crate) fn display(id: &str, repository: &Path) -> Result<crate::api_contract::HomeDisplay, String> {
+    let Some(slot) = slots().lock().unwrap().get(id).cloned() else { return Ok(Default::default()) };
+    if !slot.same_project(repository) {
+        return Err("Home session project changed".into());
+    }
+    let views = slot.views.lock().map_err(|e| e.to_string())?;
+    Ok(crate::api_contract::HomeDisplay {
+        serial: session_ui::snapshot(&views.serial),
+        graph: session_ui::snapshot(&views.graph),
+    })
 }
 
 /// Peek without allocating a host or extending the lifetime of a draft.
@@ -547,10 +462,10 @@ pub(crate) fn fast_mode(draft_id: Option<&str>, run: Option<&str>) -> Option<Str
         .clone()
     };
     let draft = slot.inner.lock().ok()?;
-    if draft.host.as_ref()?.resource_generation != current_resource_generation() {
+    if draft.active.host.as_ref()?.resource_generation != current_resource_generation() {
         return None;
     }
-    draft.fast_mode.clone()
+    draft.active.host.as_ref()?.channels.display.fast_mode()
 }
 
 pub(crate) fn bound_execution(run: &str) -> Option<String> {
@@ -559,7 +474,7 @@ pub(crate) fn bound_execution(run: &str) -> Option<String> {
     if draft.phase != Phase::Bound {
         return None;
     }
-    slot.first_execution.clone()
+    (draft.active.role == PiRole::NodeAgent).then(|| slot.first_execution.clone())
 }
 
 pub(super) fn claim(
@@ -579,10 +494,11 @@ pub(super) fn claim(
         return Ok(None);
     };
     let mut draft = slot.inner.lock().map_err(|e| e.to_string())?;
-    if draft.phase != Phase::Bound || !slot.owns_request(request)? {
+    if draft.phase != Phase::Bound || draft.active.role != request.role || !slot.owns_request(request)? {
         return Err("Home session does not belong to this execution".into());
     }
-    let mut host = draft.host.take().ok_or(EXPIRED)?;
+    let mut host = draft.active.host.take().ok_or(EXPIRED)?;
+    let opening = draft.adopting_opening;
     drop(draft);
     remove(&id);
     let mut promote = || -> Result<(), String> {
@@ -590,16 +506,16 @@ pub(super) fn claim(
             return Err(EXPIRED.into());
         }
         process_control::assign_to_current_owner(&host.tree)?;
-        if slot.role == PiRole::NodeAgent {
+        if request.role == PiRole::NodeAgent {
             process_control::drain_session_prewarm(session, Duration::from_secs(2))?;
             process_control::bind_session_writer(&host.tree, session)?;
         }
         host.channels.parked.store(false, Ordering::Release);
         sync_selection(&mut host, &serial_selection(request))?;
-        let binding = process_prewarm::binding(slot.role, command)?;
+        let binding = process_prewarm::binding(request.role, command)?;
         let reply = send_parked_rpc(
             &mut host,
-            crate::execution_contract::Command::Promote { binding: &binding }.command(),
+            crate::execution_contract::Command::Promote { binding: &binding, opening }.command(),
             TIMEOUT,
         )?;
         if reply["data"]["disposition"] != "handled" {
@@ -623,13 +539,8 @@ pub(super) fn reap() {
         if draft.phase == Phase::Reserved || Arc::strong_count(slot) != 1 {
             return true;
         }
-        let ttl = if draft.pending() {
-            Duration::from_secs(90)
-        } else {
-            DRAFT_IDLE_TTL
-        };
-        if draft.touched.elapsed() >= ttl
-            || (draft.phase == Phase::Home && draft.host.as_mut().is_some_and(|host| !fresh(host)))
+        if (draft.phase == Phase::Home && draft.pending() && draft.touched.elapsed() >= ABANDONED_COMMAND)
+            || draft.active.host.as_mut().is_some_and(|host| !host.alive())
         {
             removed.push(slot.clone());
             return false;

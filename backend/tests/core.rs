@@ -148,13 +148,12 @@ fn settings_do_not_change_approved_run_or_future_jobs() {
         assert_eq!(job.config.repository, config().repository);
         assert_eq!(job.config.model, config().model);
     }
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(
-            &fs::read(temp.path().join("config.json")).unwrap()
-        )
-        .unwrap()["model"],
-        next.model
-    );
+    let db = rusqlite::Connection::open(temp.path().join("events.sqlite")).unwrap();
+    let model: String = db.query_row(
+        "SELECT json_extract(payload,'$.model') FROM settings WHERE id=1", [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(model, next.model);
+    assert!(!temp.path().join("config.json").exists());
 }
 
 #[test]
@@ -332,7 +331,6 @@ fn compiler_reports_each_transitive_dependency() {
         serde_json::to_value(&diagnostics[0]).unwrap()["dependencyPath"],
         serde_json::json!(["server", "server_tests", "acceptance"]),
     );
-    // Older diagnostic payloads remain readable and do not acquire null fields.
     let old = serde_json::json!({ "code": "E209", "message": "Legacy diagnostic" });
     let decoded: pi_n::compiler::Diagnostic = serde_json::from_value(old.clone()).unwrap();
     assert!(decoded.dependency_path.is_none());

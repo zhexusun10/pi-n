@@ -1,3 +1,4 @@
+import { TRANSCRIPT } from "../../engine/contracts/execution.generated";
 import type { TranscriptItem } from "../types";
 import { fileToolKind } from "./fileChangeActivity";
 
@@ -19,7 +20,7 @@ export function toolReadImage(toolName: string, content: unknown): TranscriptIte
 }
 
 /** Display-only limit. Agent tool results and saved Pi sessions are not trimmed. */
-export const TOOL_OUTPUT_PREVIEW_BYTES = 100 * 1024;
+export const TOOL_OUTPUT_PREVIEW_BYTES = TRANSCRIPT.payload.previewBytes;
 const ELLIPSIS = "\n...";
 
 interface ResultDetails {

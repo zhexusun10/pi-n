@@ -7,8 +7,35 @@ use super::*;
 #[derive(Default)]
 pub(crate) struct CommitOptions<'a> {
     pub(crate) receipt: Option<&'a CommandReceipt>,
+    pub(crate) settings: Option<SettingsUpdate<'a>>,
     pub(crate) select_run: bool,
     pub(crate) withdrawal: Option<&'a WithdrawalSeal>,
+}
+
+/// All durable effects of a command precede the one COMMIT. A global
+/// preferences write has no Run and must never bind the current selection.
+fn commit(
+    tx: rusqlite::Transaction<'_>,
+    run: Option<&str>,
+    fallback: Option<&crate::model::Config>,
+    settings: Option<SettingsUpdate<'_>>,
+    receipt: Option<&CommandReceipt>,
+) -> Result<(), String> {
+    if let Some(update) = settings {
+        if update.run != run {
+            return Err("Settings belong to another Run".into());
+        }
+        update.write(&tx, fallback)?;
+    }
+    if let Some(receipt) = receipt {
+        receipt.insert(&tx, run)?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    // Observers may fail or unwind. Transfer evidence before calling them.
+    if let Some(receipt) = receipt {
+        receipt.committed.set(true);
+    }
+    Ok(())
 }
 
 struct PendingChange {
@@ -17,6 +44,24 @@ struct PendingChange {
 }
 
 impl Store {
+    /// Home and preference-only edits have no event, checkpoint or wakeup.
+    pub(crate) fn save_settings(
+        &self,
+        update: SettingsUpdate<'_>,
+        state: Option<&Snapshot>,
+        receipt: Option<&CommandReceipt>,
+    ) -> Result<(), String> {
+        let _guard = store_write_guard()?;
+        if let Some(state) = state {
+            self.ensure_not_deleted(&state.run_id)?;
+        }
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.connection, rusqlite::TransactionBehavior::Immediate,
+        ).map_err(|e| e.to_string())?;
+        commit(tx, state.map(|s| s.run_id.as_str()), state.and_then(|s| s.config.as_ref()),
+            Some(update), receipt)
+    }
+
     pub(super) fn append_events(
         &self,
         state: &mut Snapshot,
@@ -45,7 +90,7 @@ impl Store {
             .iter()
             .all(|kind| matches!(kind, EventKind::Output { .. }))
         {
-            if options.receipt.is_some() || options.select_run || options.withdrawal.is_some() {
+            if options.receipt.is_some() || options.settings.is_some() || options.select_run || options.withdrawal.is_some() {
                 return Err("A command receipt requires a business event".into());
             }
             return self.append_logs(state, kinds, observe);
@@ -120,9 +165,12 @@ impl Store {
                 };
                 blobs.persist(&tx, &state.run_id).map_err(|e| e.to_string())?;
                 let (direct, nested) = created_planning_ids(&kind);
-                insert.execute(
+                let written = insert.execute(
                     params![state.run_id, timestamp, payload, direct, nested, event_kind_name(&kind), event_execution_id(&kind)],
                 ).map_err(|e| e.to_string())?;
+                if written != 1 {
+                    return Err("Run event was not inserted".into());
+                }
                 // The durable receipt replaces the external handoff atomically.
                 // A failed event batch must retain the original Pi evidence.
                 if let EventKind::QueueWithdrawalRecorded {
@@ -160,15 +208,7 @@ impl Store {
                     [&state.run_id],
                 ).map_err(|e| e.to_string())?;
             }
-            if let Some(receipt) = options.receipt {
-                receipt.insert(&tx, &state.run_id)?;
-            }
-            tx.commit().map_err(|e| e.to_string())?;
-            // A projection/observer may unwind before returning to the
-            // caller. Hand off acceptance before any post-commit work.
-            if let Some(receipt) = options.receipt {
-                receipt.committed.set(true);
-            }
+            commit(tx, Some(&state.run_id), state.config.as_ref(), options.settings, options.receipt)?;
         }
         trace.finish("events", count);
         drop(insert);

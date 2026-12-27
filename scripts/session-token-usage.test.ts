@@ -16,7 +16,7 @@ const usage: TokenUsage = {
 const render = (value?: TokenUsage | null, context?: SessionContext | null) =>
   renderToStaticMarkup(createElement(SessionTokenUsage, { usage: value, context }));
 const rows = (html: string) => Array.from(html.matchAll(/<div[^>]*>(.*?)<\/div>/g), ([, row]) =>
-  Array.from(row.matchAll(/<p>(.*?)<\/p>/g), ([, field]) => field));
+  Array.from(row.matchAll(/<span>(.*?)<\/span>/g), ([, field]) => field));
 
 test("session details separate model output, cache usage, and current context", () => {
   const html = renderToStaticMarkup(createElement(SessionTokenUsage, {
@@ -33,11 +33,11 @@ test("session details separate model output, cache usage, and current context", 
 test("a compacted prompt never renders a peak or a zero context", () => {
   // After compaction the newest prompt shrank; only the current reading shows.
   const html = render(usage, { tokens: 8_000, peak: 40_000, window: 100_000 });
-  assert.ok(html.includes("Context Used: 8k / 100k (8%)</p>"), html);
+  assert.ok(html.includes("Context Used: 8k / 100k (8%)</span>"), html);
   assert.ok(!html.includes("40k"), html);
   // A zero or missing prompt is unknown, never "0k".
   for (const context of [{ tokens: 0, peak: 40_000 }, { tokens: 0, peak: 0 }, undefined]) {
-    assert.ok(render(usage, context).includes("Context Used: —</p>"), JSON.stringify(context));
+    assert.ok(render(usage, context).includes("Context Used: —</span>"), JSON.stringify(context));
   }
 });
 
@@ -49,7 +49,7 @@ test("token counts use only k or M, with at most two decimals and automatic prom
     [1_234_567, "1.23M"], [1_000_000_000, "1000M"],
   ] as const) assert.equal(formatTokenCount(count), expected);
   const html = render(usage, { tokens: 1_234_567, peak: 1_234_567, window: 2_000_000 });
-  assert.ok(html.includes("Context Used: 1.23M / 2M (62%)</p>"), html);
+  assert.ok(html.includes("Context Used: 1.23M / 2M (62%)</span>"), html);
 });
 
 test("context window is the model capacity and current context is the full latest prompt", () => {

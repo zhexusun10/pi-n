@@ -34,7 +34,10 @@ fn execution_contract_cross_language_admission() {
         Input::Send { request_id: id },
         Input::Withdraw { request_id: id },
         Input::Refresh {},
-        Input::Promote { binding: &binding },
+        Input::Promote {
+            binding: &binding,
+            opening: false,
+        },
     ];
     let frame = json!({"type":"pi_n_bash_result","toolCallId":"t","jobId":"j","toolName":"bash",
         "isError":false,"result":{"content":[{"type":"text","text":"ok"}],"details":{

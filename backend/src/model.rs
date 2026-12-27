@@ -1280,8 +1280,6 @@ pub enum EventKind {
         instruction: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         images: Option<Vec<ImageAttachment>>,
-        /// Only a fork needs a separate writer. Older and same-session
-        /// edits resume the execution named by the cut.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         writer_execution_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

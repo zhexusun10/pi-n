@@ -54,7 +54,9 @@ tiny_http = "0.12"
 notify = "9"
 pi-n-host = { path = "../crates/host" }
 signal-hook = "0.3"
-ts-rs = { version = "11", features = ["serde-json-impl"] }
+# ts-rs 11 warns about deny_unknown_fields on enums (PlannerContext).
+# This is a Serde-only input check; api:check verifies the generated types.
+ts-rs = { version = "11", features = ["serde-json-impl", "no-serde-warnings"] }
 # Stage immutable attachments before publishing without overwriting a winner.
 tempfile = "3"
 

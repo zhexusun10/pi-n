@@ -2,7 +2,7 @@
 //! process registry or starting the process. The same command is inspected
 //! for warm admission and consumed by the cold fallback.
 use super::{
-    is_source_native_agent, process_control, request_agent_kind, ExecutionFailure, PiRequest,
+    is_source_native_agent, process_control, AgentKind, ExecutionFailure, PiRequest,
     PiRole, ACP_COMPILE,
 };
 use std::{
@@ -19,13 +19,20 @@ pub(super) struct BoundCommand {
 
 impl BoundCommand {
     pub(super) fn build(request: &PiRequest<'_>) -> Result<Self, ExecutionFailure> {
+        Self::prepare(request, None)
+    }
+
+    fn prepare(request: &PiRequest<'_>, restore: Option<(&Path, bool)>) -> Result<Self, ExecutionFailure> {
         let mut command = executable(request)?;
         // Node Agents working directly in the source preserve host temp variables;
         // private Graph/Planner sessions remain bound to their owned session temp.
         if !is_source_native_agent(request) {
             crate::native::bind_process_paths(&mut command, request.session_dir);
         }
-        let rpc_agent = arguments(&mut command, request)?;
+        if let Some((_, between_attempts)) = restore {
+            command.arg(if between_attempts { "--pi-n-between-attempts" } else { "--pi-n-resident" });
+        }
+        let rpc_agent = arguments(&mut command, request, restore.map(|(file, _)| file))?;
         bind_paths(&mut command, request)?;
         let managed = bind_managed_environment(&mut command, request)?;
         process_control::configure_command(&mut command);
@@ -35,6 +42,13 @@ impl BoundCommand {
             managed,
         })
     }
+}
+
+#[cfg(not(feature = "fixture"))]
+pub(in crate::engine) fn restored(request: &PiRequest<'_>, file: &Path, between_attempts: bool) -> Result<Command, String> {
+    let mut bound = BoundCommand::prepare(request, Some((file, between_attempts))).map_err(|e| e.to_string())?;
+    if request.role == PiRole::Planner { bound.command.arg("--no-context-files"); }
+    Ok(bound.command)
 }
 
 fn executable(request: &PiRequest<'_>) -> Result<Command, ExecutionFailure> {
@@ -54,15 +68,7 @@ fn executable(request: &PiRequest<'_>) -> Result<Command, ExecutionFailure> {
                 .is_some_and(|(source, current)| {
                     crate::path_identity::same_path(&source, &current)
                 });
-        let active_run = needs_sandbox
-            .then(|| {
-                request
-                    .environment
-                    .iter()
-                    .find(|(key, _)| *key == "PI_N_ACTIVE_RUN_ID")
-                    .map(|(_, id)| id.as_str())
-            })
-            .flatten();
+        let active_run = request.binding.run_id.as_deref().filter(|_| needs_sandbox);
         if let Some(run_id) = active_run {
             let db = data_root.join("events.sqlite");
             let needs_store =
@@ -137,15 +143,15 @@ fn executable(request: &PiRequest<'_>) -> Result<Command, ExecutionFailure> {
     Ok(command)
 }
 
-fn arguments(command: &mut Command, request: &PiRequest<'_>) -> Result<bool, ExecutionFailure> {
+fn arguments(command: &mut Command, request: &PiRequest<'_>, file: Option<&Path>) -> Result<bool, ExecutionFailure> {
     let config = request.config;
     // RPC's stdin-EOF shutdown exits promptly after agent_settled. Print mode
     // can keep Node's provider handles alive for seconds after the route text.
-    let rpc_agent = !cfg!(feature = "fixture")
-        || request
-            .environment
-            .iter()
-            .any(|(key, value)| *key == "PI_N_TEST_NODE_RPC" && value == "1");
+    #[cfg(not(feature = "fixture"))]
+    let rpc_agent = true;
+    #[cfg(feature = "fixture")]
+    let rpc_agent = request.binding.test_environment.iter()
+        .any(|(key, value)| *key == "PI_N_TEST_NODE_RPC" && value == "1");
     // End-to-end tests enter through HTTP, not a hand-built PiRequest.
     #[cfg(all(test, feature = "fixture"))]
     let rpc_agent = rpc_agent || config.pi_args.iter().any(|arg| arg == "--pi-n-test-rpc");
@@ -171,7 +177,7 @@ fn arguments(command: &mut Command, request: &PiRequest<'_>) -> Result<bool, Exe
     } else {
         // Continuity applies to Merger as an exception, so do not pass --no-extensions here.
         // User extensions/MCP/skills remain excluded at the host launcher boundary.
-        command.args(["--no-skills", "--no-approve"]);
+        command.args(["--no-skills", "--no-approve", "--no-context-files"]);
     }
     command.args(request.role.tool_args(request.tools));
     if let Some(_extension) = request.extension {
@@ -205,11 +211,13 @@ fn arguments(command: &mut Command, request: &PiRequest<'_>) -> Result<bool, Exe
     if !config.model.trim().is_empty() {
         command.args(["--model", config.model.as_str()]);
     }
-    if let Some(session_id) = request.session_id {
+    if let Some(file) = file {
+        command.arg("--session").arg(crate::native::host_path(file));
+    } else if let Some(session_id) = request.session_id {
         command.args(["--session-id", session_id]);
     }
-    if !request.extra_args.is_empty() {
-        command.args(&request.extra_args);
+    if let Some(level) = request.thinking {
+        command.args(["--thinking", level]);
     }
     if let Some(system_prompt) = request.system_prompt {
         let prompt_path = if Path::new(system_prompt).is_file() {
@@ -238,10 +246,51 @@ fn arguments(command: &mut Command, request: &PiRequest<'_>) -> Result<bool, Exe
     Ok(rpc_agent)
 }
 
+// Identity travels from the admitted request to the pipe in one direction.
+// A parked worker keeps its environment, while its next turn gets a new binding.
+fn bind_worker(command: &mut Command, request: &PiRequest<'_>) -> Result<(), ExecutionFailure> {
+    let binding = &request.binding;
+    #[cfg(any(test, feature = "fixture"))]
+    let overrides = binding.test_environment.as_slice();
+    #[cfg(not(any(test, feature = "fixture")))]
+    let overrides = &[];
+    bind_session_environment(command, overrides);
+    if let Some(run) = &binding.run_id {
+        command.env("PI_N_ACTIVE_RUN_ID", run);
+    }
+    if let Some(id) = &binding.execution_id {
+        command.env("PI_N_NODE_EXECUTION_ID", id);
+    }
+    if let Some(kind) = binding.agent_kind {
+        command.env("PI_N_AGENT_KIND", kind.as_str());
+        command.env("PI_N_FEEDBACK_SOURCE", binding.feedback_source.to_string());
+    }
+    if let Some(root) = &binding.data_root {
+        command.env("PI_N_ENVIRONMENT_DATA", root);
+    }
+    // Merger commands stage against the graph index, including repair turns.
+    if let Some(dir) = &binding.git_dir {
+        command.env("GIT_DIR", crate::native::host_path(dir));
+        command.env("GIT_WORK_TREE", crate::native::host_path(request.cwd));
+    }
+    if let Some(planner) = &binding.planner {
+        command.env("PI_N_PLANNER_RUN_ID", planner.revision_run_id.as_deref().unwrap_or_default());
+        command.env("PI_N_GRAPH_PATH", &planner.graph_path);
+        command.env("PI_N_COMPILER_PATH", std::env::current_exe().map_err(|e| e.to_string())?);
+        command.env("PI_N_UNREMOVABLE_NODES",
+            serde_json::to_string(&planner.unremovable_nodes).map_err(|e| e.to_string())?);
+        if let Some((url, token)) = &planner.rpc {
+            command.env("PI_N_PLANNER_RPC_URL", url);
+            command.env("PI_N_PLANNER_RPC_TOKEN", token);
+        }
+    }
+    Ok(())
+}
+
 fn bind_paths(command: &mut Command, request: &PiRequest<'_>) -> Result<(), ExecutionFailure> {
     let config = request.config;
     crate::native::clear_git_environment(command);
-    bind_session_environment(command, &request.environment);
+    bind_worker(command, request)?;
     // The launch, not a caller-supplied environment value, selects the
     // context policy. The actual continuation still requires a typed input.
     command.env("PI_N_CONTINUE_INTERRUPTED", matches!(request.task, super::ExecutionInput::Continue).to_string());
@@ -266,7 +315,7 @@ fn bind_paths(command: &mut Command, request: &PiRequest<'_>) -> Result<(), Exec
         },
     );
     if request.role == PiRole::Planner
-        || (request.role == PiRole::NodeAgent && request_agent_kind(request) == Some("node"))
+        || (request.role == PiRole::NodeAgent && request.binding.agent_kind == Some(AgentKind::Node))
     {
         command.env(
             "PI_N_ISOLATED_WORKSPACES_ENABLED",
@@ -333,54 +382,31 @@ fn bind_managed_environment(
     let session_dir = request.session_dir;
     // Node Agents and publication/Git Mergers use the same validated native
     // launch boundary when a managed environment is available.
-    let managed = matches!(request.role, PiRole::NodeAgent | PiRole::Merger)
-        && config.environment.is_some()
-        && request
-            .environment
-            .iter()
-            .any(|(key, _)| *key == "PI_N_ENVIRONMENT_DATA")
-        && request
-            .environment
-            .iter()
-            .any(|(key, _)| *key == "PI_N_NODE_EXECUTION_ID");
-    if managed {
-        let environment = config
-            .environment
-            .as_ref()
-            .ok_or("Missing managed launch policy")?;
-        let data = request
-            .environment
-            .iter()
-            .find(|(key, _)| *key == "PI_N_ENVIRONMENT_DATA")
-            .map(|(_, value)| PathBuf::from(value))
-            .ok_or("Missing environment data binding")?;
-        let execution = request
-            .environment
-            .iter()
-            .find(|(key, _)| *key == "PI_N_NODE_EXECUTION_ID")
-            .map(|(_, value)| value.as_str())
-            .ok_or("Missing managed execution identity")?;
-        let run = request
-            .cwd
-            .parent()
-            .and_then(Path::file_name)
-            .and_then(|name| name.to_str())
-            .ok_or("Missing native Run layout")?;
-        let store = crate::environment::Environments::new(&data, run, environment)?;
-        // The owning native writer validated live/stored bytes during prepare.
-        // Bind that sealed generation; do not hash the whole environment again.
-        let input = store.load_record_metadata(execution, "before")?;
-        crate::environment::bind_command(
-            command,
-            &data,
-            run,
-            environment,
-            &input,
-            request.cwd,
-            session_dir,
-        )?;
-    }
-    Ok(managed)
+    let (Some(environment), Some(data), Some(execution)) = (
+        config.environment.as_ref(), request.binding.data_root.as_deref(),
+        request.binding.execution_id.as_deref(),
+    ) else { return Ok(false) };
+    if request.role == PiRole::Planner { return Ok(false); }
+    let run = request
+        .cwd
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .ok_or("Missing native Run layout")?;
+    let store = crate::environment::Environments::new(data, run, environment)?;
+    // The owning native writer validated live/stored bytes during prepare.
+    // Bind that sealed generation; do not hash the whole environment again.
+    let input = store.load_record_metadata(execution, "before")?;
+    crate::environment::bind_command(
+        command,
+        data,
+        run,
+        environment,
+        &input,
+        request.cwd,
+        session_dir,
+    )?;
+    Ok(true)
 }
 
 // The backend can itself be started by a Pi tool or an idle command worker.
@@ -411,4 +437,75 @@ pub(in crate::engine) fn bind_session_environment(
         command.env_remove(key);
     }
     command.env("PI_N_EXECUTION_CONTRACT", crate::execution_contract::binding());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{ExecutionBinding, PlannerBinding};
+
+    #[test]
+    fn typed_launch_binding_owns_worker_identity_and_options() {
+        let config = serde_json::from_value(serde_json::json!({
+            "repository":".", "model":"p/m"
+        })).unwrap();
+        let mut request = PiRequest {
+            role: PiRole::NodeAgent,
+            config: &config,
+            cwd: Path::new("."),
+            task: "task".into(),
+            session_dir: Path::new("session"),
+            session_id: Some("session"),
+            extension: None,
+            tools: None,
+            thinking: Some("medium"),
+            binding: ExecutionBinding {
+                run_id: Some("run".into()),
+                execution_id: Some("attempt".into()),
+                agent_kind: Some(AgentKind::Serial),
+                feedback_source: true,
+                ..Default::default()
+            },
+            system_prompt: None,
+            images: None,
+        };
+        let inspect = |r: &PiRequest<'_>| {
+            r.binding.validate(r.role).unwrap();
+            let mut command = Command::new("unused");
+            arguments(&mut command, r, None).unwrap();
+            bind_worker(&mut command, r).unwrap();
+            let args: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap().to_owned()).collect();
+            let env = command.get_envs().filter_map(|(k,v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+                .collect::<std::collections::HashMap<_, _>>();
+            (args, env)
+        };
+        let (args, env) = inspect(&request);
+        assert!(args.windows(2).any(|pair| pair == ["--thinking", "medium"]));
+        assert_eq!(env["PI_N_NODE_EXECUTION_ID"], "attempt");
+        assert_eq!(env["PI_N_ACTIVE_RUN_ID"], "run");
+        assert_eq!(env["PI_N_FEEDBACK_SOURCE"], "true");
+        assert_eq!(env["PI_N_AGENT_KIND"], "serial");
+        request.role = PiRole::Planner;
+        assert!(request.binding.validate(request.role).is_err());
+        request.binding = ExecutionBinding {
+            run_id: Some("run".into()),
+            planner: Some(PlannerBinding {
+                revision_run_id: Some("revision".into()),
+                graph_path: "draft.json".into(),
+                unremovable_nodes: vec!["locked".into()],
+                rpc: None,
+            }),
+            ..Default::default()
+        };
+        let (_, env) = inspect(&request);
+        assert_eq!(env["PI_N_PLANNER_RUN_ID"], "revision");
+        assert_eq!(env["PI_N_GRAPH_PATH"], "draft.json");
+        assert_eq!(env["PI_N_UNREMOVABLE_NODES"], r#"["locked"]"#);
+        assert!(!env.contains_key("PI_N_NODE_EXECUTION_ID"));
+        request.role = PiRole::Merger;
+        assert!(request.binding.validate(request.role).is_err());
+        request.binding = Default::default();
+        let (args, _) = inspect(&request);
+        assert_eq!(args.iter().filter(|arg| *arg == "--no-context-files").count(), 1);
+    }
 }

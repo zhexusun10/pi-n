@@ -2,6 +2,7 @@
 import type { AgentSession, ExtensionAPI, ExtensionContext, ToolDefinition } from './pi-compat.ts';
 import type { LoadoutHooks } from './pi-session-compat.ts';
 import type { SessionJobs } from './session-jobs.ts';
+import { bindCommandActions } from './command-actions.ts';
 
 type Actions = {
   setRpcMode(rpc: boolean): void;
@@ -62,6 +63,7 @@ export function createSessionOwner(session: AgentSession, actions: Actions) {
     bind() {
       retireReplaced();
       if (registry) return;
+      bindCommandActions(session.resourceLoader.getExtensions());
       registry = session.extensionRunner.getModelRegistry();
       owners.set(registry, owner);
     },

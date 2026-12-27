@@ -377,7 +377,7 @@ controls! {
     InterruptSteer => (node, executionId, requestId, instruction; images, literalSlash, streamingBehavior),
     InterruptSteerPlanner => (planningId, requestId, instruction; images, literalSlash, streamingBehavior),
     MessageNode => (node, instruction; images),
-    Intervene => (node, requestId, instruction; images, literalSlash, streamingBehavior),
+    Intervene => (node, requestId, instruction; images, literalSlash, streamingBehavior, commandInstance),
     ContinueMerger => (node, executionId, requestId, instruction; images, literalSlash, streamingBehavior),
 }
 
@@ -406,6 +406,8 @@ pub enum StreamingBehavior {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ControlRequest {
     pub action: ControlAction,
+    #[ts(optional)]
+    pub command_instance: Option<String>,
     // Approval and rejection target the reviewed proposal (approvalSequence).
     #[ts(type = "number", optional)]
     pub draft_sequence: Option<i64>,
@@ -463,6 +465,45 @@ pub(crate) struct PlannerRequest {
     pub edit_sequence: Option<i64>,
     #[ts(optional)]
     pub extension_draft_id: Option<String>,
+    #[ts(optional)]
+    pub command_instance: Option<String>,
+    #[ts(optional)]
+    pub request_id: Option<String>,
+}
+
+/// Keyed displays and outstanding Pi UI requests live only in the host.
+#[derive(Clone, PartialEq, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum SessionComponent {
+    Editor {
+        key: String,
+        shortcuts: Vec<String>,
+        terminal: bool,
+        providers: bool,
+        triggers: Vec<String>,
+        arguments: Vec<String>,
+    },
+    Widget { key: String, lines: Vec<String>, below: bool },
+    Status { key: String, text: String },
+    Interaction { key: String, #[ts(type = "JsonValue")] request: Value },
+}
+
+#[derive(Default, Serialize, TS)]
+pub(crate) struct HomeDisplay {
+    pub serial: Vec<SessionComponent>,
+    pub graph: Vec<SessionComponent>,
+}
+
+/// The native input stays inside the exact Pi process that suspended it.
+#[derive(Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CommandOpening {
+    pub instance: String,
+    pub ticket: String,
+    pub goal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "ImageAttachment[]")]
+    pub images: Option<Vec<crate::model::ImageAttachment>>,
 }
 
 // The write handlers deserialize these exact types; the client cannot choose
@@ -624,6 +665,9 @@ pub(crate) fn declarations() -> impl IntoIterator<Item = String> {
         WorkspaceTarget::decl(),
         BranchEdit::decl(),
         PlannerRequest::decl(),
+        SessionComponent::decl(),
+        HomeDisplay::decl(),
+        CommandOpening::decl(),
         Value::decl(),
         ErrorCode::decl(),
         ApiErrorInfo::decl(),

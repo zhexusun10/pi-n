@@ -1,9 +1,4 @@
 //! Turn-scoped internal loopback RPC for Planner `edit_graph` / `read_graph`.
-//!
-//! Replaces the four split IPC channels (static `PI_N_UNREMOVABLE_NODES`,
-//! `.impact-<hash>.json` file polling, per-call `--compile` subprocess spawn,
-//! and post-tool disk re-read for `PlannerPreviewProgress`) with a single
-//! authenticated in-memory RPC bound to one active Planner turn.
 use super::*;
 use serde::Deserialize;
 use std::collections::HashMap;

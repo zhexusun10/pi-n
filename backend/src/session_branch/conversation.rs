@@ -45,9 +45,25 @@ struct Message<'a> {
     role: Cow<'a, str>,
     #[serde(borrow)]
     tool_call_id: Option<Text<'a>>,
+    #[serde(default, deserialize_with = "read_verdict")]
+    is_error: Option<bool>,
+    #[serde(default, rename = "piNPlannerContext", deserialize_with = "read_planner_context")]
+    review: Option<Result<bool, &'static str>>,
     timestamp: Option<u64>,
     #[serde(borrow)]
     stop_reason: Option<Text<'a>>,
+}
+
+// A malformed verdict can occur after the selected checkpoint. Only the
+// selected tool results must carry a boolean, checked before creating a fork.
+fn read_verdict<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<bool>, D::Error> {
+    Value::deserialize(input).map(|value| value.as_bool())
+}
+
+// As with verdicts, validate only the ancestry selected for this fork.
+fn read_planner_context<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Result<bool, &'static str>>, D::Error> {
+    let value = Value::deserialize(input)?;
+    Ok(Some(crate::session_metadata::PlannerContext::decode(&value).map(|context| context.is_review())))
 }
 
 pub(crate) struct Prefix<'a> {
@@ -156,6 +172,15 @@ pub(crate) fn parse_prefix<'a>(
         .take_while(|(entry, _)| checkpoint.is_none() && entry.kind != "message")
         .count();
     active.truncate(end + 1 + trailing);
+    for (entry, _) in &active {
+        if let Some(Err(error)) = entry.message.as_ref().and_then(|m| m.review) {
+            return Err(format!("{error} in session entry {}", entry.id));
+        }
+        if let Some(message) = entry.message.as_ref().filter(|m| m.role == "toolResult") {
+            crate::transcript::validate_tool_result(message.tool_call_id.as_deref(), message.is_error)
+                .map_err(|error| format!("{error} in session entry {}", entry.id))?;
+        }
+    }
     Ok(Prefix {
         header,
         entries: active,
@@ -197,7 +222,7 @@ impl Prefix<'_> {
         let mut calls = background::BackgroundCalls::default();
         let mut ids = call_ids::DisplayIds::default();
         for (entry, raw) in &self.entries {
-            let user = entry.message.as_ref().filter(|msg| msg.role == "user");
+            let user = entry.message.as_ref().filter(|msg| msg.role == "user" && msg.review != Some(Ok(true)));
             let mut line = std::borrow::Cow::Borrowed(*raw);
             if entry.kind == "custom"
                 && entry.custom_type.as_deref() == Some("pi-n:background-stop")
@@ -260,43 +285,34 @@ impl Prefix<'_> {
                 }
             }
             writeln!(file, "{line}").map_err(|e| e.to_string())?;
-            // Like live output, the display log must not expose Pi's delivery envelopes.
-            if !is_opening && user.is_some() && line.contains(crate::session_metadata::FEEDBACK_ID) {
-                let mut display: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-                crate::session_metadata::project_display(&mut display);
-                line = std::borrow::Cow::Owned(display.to_string());
-            }
+            // The native line has already been written. Resolve aliases and
+            // receipts before publishing the same message fields as live RPC.
             let mut background_end = None;
-            if let Some(message) = &entry.message {
-                if message.role == "assistant" {
-                    ids.assistant(&mut line)?;
-                } else if message.role == "toolResult" {
-                    let raw_id = message.tool_call_id.as_deref().unwrap_or_default();
+            if entry.kind == "message" && !is_opening {
+                let mut display: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+                let msg = &mut display["message"];
+                if msg["role"] == "assistant" {
+                    ids.assistant(msg)?;
+                } else if msg["role"] == "toolResult" {
+                    let raw_id = entry.message.as_ref().and_then(|m| m.tool_call_id.as_deref()).unwrap_or_default();
                     let id = ids.result(raw_id);
-                    if id != raw_id || line.contains("\"image\"") || line.contains("\"jobId\"") {
-                        let mut display: Value =
-                            serde_json::from_str(&line).map_err(|e| e.to_string())?;
-                        let msg = &mut display["message"];
-                        background_end = calls.receipt(msg, &id);
-                        if id != raw_id {
-                            call_ids::remap_result(msg, raw_id, &id);
-                        }
-                        if crate::engine::project_session_read_image(msg, root, run) || id != raw_id
-                        {
-                            line = std::borrow::Cow::Owned(display.to_string());
-                        }
+                    background_end = calls.receipt(msg, &id);
+                    if id != raw_id {
+                        call_ids::remap_result(msg, raw_id, &id);
                     }
+                }
+                if crate::engine::project_inherited_message(&mut display, root, run) {
+                    history.output.push_str(&display.to_string());
+                    history.output.push('\n');
                 }
             } else if entry.kind == "custom" {
                 background_end = calls.completion(raw);
-            }
-            // The outer conversation bubble owns the opening text and images.
-            if !is_opening
-                && matches!(
-                    entry.kind.as_ref(),
-                    "message" | "compaction" | "usage" | "branch_summary"
-                )
-            {
+            } else if entry.kind == "usage" {
+                let mut display: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+                crate::transcript::projection::usage_entry(&mut display);
+                history.output.push_str(&display.to_string());
+                history.output.push('\n');
+            } else if matches!(entry.kind.as_ref(), "compaction" | "branch_summary") {
                 history.output.push_str(&line);
                 history.output.push('\n');
             }

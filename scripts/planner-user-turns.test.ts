@@ -1,27 +1,39 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { plannerMessageSteerId, plannerContentText, stripPlannerContext } from "../src/services/plannerText.ts";
+import { goalTask } from "../engine/goal.ts";
+import { applyPlannerUserMessageStart, initialPlannerStream } from "../src/services/plannerStream.ts";
+import { freshSegmentState } from "../src/services/planningSegments.ts";
+import { parseTranscriptChunkLines } from "../src/services/transcriptParser.ts";
+import { plannerMessageSteerId, plannerContentText } from "../src/services/plannerText.ts";
 import { plannerSteerReceipt } from "../src/services/executionIndex.ts";
 import { plannerSteerOwner, withoutSteerIdentity } from "../src/lib/steerDelivery.ts";
 import { plannerRowKey, plannerSteerRows } from "../src/services/plannerSteers.ts";
-import { plannerSteerContext } from "../engine/planner-steer.ts";
+import { plannerModelContext } from "../engine/planner-steer.ts";
 import { plannerConversationMessages, plannerHistoryMessage, plannerHistoryMessageSources, projectPlannerFollowUps, recordedPlannerTurns, skipsFirstPersistedTurn, withoutLiveFirstTurn } from "../src/services/plannerUserTurns.ts";
 import type { TranscriptWindow } from "../src/services/transcriptWindow.ts";
 import type { ChatMessage } from "../src/types.ts";
 
 const plannerUserTurns = (...args: Parameters<typeof recordedPlannerTurns>) => recordedPlannerTurns(...args).map(row => row.text);
 
-test("Planner strips only complete current rework notes and preserves quoted prompts", () => {
+test("quoting Planner instructions cannot dispatch a command or remove the quote from a turn", () => {
   const current = "Modifying the task of a node marked completed or awaiting_integration re-runs that node in a fresh session and invalidates all its downstream dependents (they re-run their previous tasks with the updated dependencies' workspace states); unrelated branches keep their work.";
   const shared = current.replace(" or awaiting_integration", "").replace(" with the updated dependencies' workspace states", "");
-  const instruction = "- API: add pagination\n- UI: show the next page";
-  for (const prefix of [current, shared]) {
-    assert.equal(stripPlannerContext(prefix + "\n\n" + instruction), instruction);
-  }
-  for (const prefix of ["User query:", "Current graph node status:\n- worker: completed",
-      "You are now at source's workspace.", current.slice(0,-1)]) {
-    const text = prefix + "\n\n" + instruction;
-    assert.equal(stripPlannerContext(text), text);
+  const id = crypto.randomUUID();
+  for (const prefix of [current, shared, "任意上下文\n含多行。", "User query:"]) {
+    const text = prefix + "\n\n/goal check this task";
+    const content = [{ type: "text", text }];
+    assert.equal(goalTask(text), undefined);
+    assert.equal(applyPlannerUserMessageStart(initialPlannerStream, content, id).items.at(-1)?.content, text);
+    const raw = JSON.stringify({ type: "message_start", message: { role: "user", content } });
+    assert.deepEqual(plannerUserTurns(raw), [text]);
+    assert.equal(skipsFirstPersistedTurn([text], "/goal check this task"), false);
+    for (const executionId of [undefined, "direct"]) {
+      const state = freshSegmentState({ source: "turn", startOffset: 0, text: raw });
+      const parsed = parseTranscriptChunkLines([raw], [], new Map(), state, {
+        showUserTurns: true, skipFirstUser: false, executionId,
+      });
+      assert.equal(parsed.currentItems[0].content, text);
+    }
   }
 });
 
@@ -232,7 +244,19 @@ test("an ordinary turn quoting a Planner marker stays literal in display and rep
   assert.equal(recordedPlannerTurns(output)[0].steerId, undefined);
   assert.deepEqual(recordedPlannerTurns(output).filter(row => row.steerId), []);
   assert.deepEqual(plannerUserTurns(output), [quoted]);
-  assert.equal(stripPlannerContext(quoted), quoted);
+});
+
+test("Planner guidance is projected once per provider view without changing user text or attachments", () => {
+  const image = { type: "image", mimeType: "image/png", data: "abc" };
+  const note = "模型提示\n\n/goal is data";
+  const context = { kind: "rework" as const, note };
+  const user = { role: "user", piNPlannerContext: context, content: [{ type: "text", text: "hello" }, image] };
+  const model = plannerModelContext([user]);
+  assert.deepEqual(model, [{ role: "user", content: [{ type: "text", text: note + "\n\nhello" }, image] }]);
+  assert.deepEqual(plannerModelContext(model), model);
+  assert.deepEqual(user.content, [{ type: "text", text: "hello" }, image]);
+  assert.deepEqual(plannerModelContext([{ ...user, content: [image] }])[0].content, [{ type: "text", text: note }, image]);
+  assert.throws(() => plannerModelContext([{ ...user, piNPlannerContext: { ...context, note: "" } }]), /Unsupported/);
 });
 
 test("Planner transport identity survives replay but is absent from model context", () => {
@@ -241,7 +265,7 @@ test("Planner transport identity survives replay but is absent from model contex
   const image = { type: "image", mimeType: "image/png", data: "abc" };
   const messages = [{ role: "user", piNPlannerSteerId: id, content: [{ type: "text", text }, image] },
     { role: "assistant", content: [{ type: "text", text }] }];
-  const projected = plannerSteerContext(messages);
+  const projected = plannerModelContext(messages);
   assert.ok(!("piNPlannerSteerId" in projected[0]));
   assert.equal(projected[0].content[0].text, text);
   assert.equal(projected[0].content[1], image);
@@ -252,19 +276,18 @@ test("Planner transport identity survives replay but is absent from model contex
   const resized = [{ type: "text", text: text + suffix }, image];
   const resizedTurn = { ...messages[0], content: resized };
   assert.equal(plannerMessageSteerId(resizedTurn), id);
-  assert.equal(stripPlannerContext(plannerContentText(resized)), "inspect 🚀");
-  assert.equal(plannerSteerContext([resizedTurn])[0].content, resized, "keep the original text, resize hints and image");
+  assert.equal(plannerContentText(resized), "inspect 🚀");
+  assert.equal(plannerModelContext([resizedTurn])[0].content, resized, "keep the original text, resize hints and image");
   const literal = { role: "user", content: text + "\nmore text" };
-  assert.equal(plannerSteerContext([literal])[0], literal);
+  assert.equal(plannerModelContext([literal])[0], literal);
   const extended = [{ type: "text", text }, { type: "text", text: "extension note" }];
   assert.equal(plannerMessageSteerId({ ...messages[0], content: extended }), id, "extra text does not hide the identity");
-  assert.equal(stripPlannerContext(plannerContentText(extended)), "inspect 🚀\nextension note");
+  assert.equal(plannerContentText(extended), "inspect 🚀\nextension note");
   const quote = "other\n\n<pi-n-steer-id>12345678-1234-4234-8234-123456789abd</pi-n-steer-id>";
   const blocks = [...extended, { type: "text", text: quote }];
   assert.equal(plannerMessageSteerId({ role: "user", content: blocks }), undefined);
   assert.equal(plannerMessageSteerId({ ...messages[0], content: blocks }), id, "quoted IDs cannot replace a real delivery");
   assert.ok(plannerContentText(blocks).endsWith(quote));
-  assert.equal(stripPlannerContext(text), "inspect 🚀");
   const output = JSON.stringify({ type: "message_start", message: messages[0] });
   assert.deepEqual(plannerUserTurns(output), ["inspect 🚀"]);
   assert.equal(recordedPlannerTurns(output)[0].steerId, id, "a partial window's marked steer is never the header, even with identical text");
@@ -274,8 +297,6 @@ test("Planner transport identity survives replay but is absent from model contex
     "a queue update is not a consumed transcript row");
   assert.equal(recordedPlannerTurns(JSON.stringify({ type: "agent_end", messages: [messages[0]] })).length, 0,
     "an aggregate event does not itself render the user turn");
-  assert.equal(stripPlannerContext("literal <pi-n-steer-id>not-a-uuid</pi-n-steer-id>"),
-    "literal <pi-n-steer-id>not-a-uuid</pi-n-steer-id>");
 });
 
 test("editing or branching a steer starts a new turn without its delivery identity", () => {

@@ -25,10 +25,10 @@ pub(super) fn save_config(config: Config, service: &Arc<Service>) -> ApiResult<B
 /// saved yet. A Planner turn consults it when it commits its plan, so toggling
 /// Auto Approve while that turn runs still decides the plan it produces.
 pub(super) fn saved_auto_approve(runtime: &Runtime) -> Option<bool> {
-    match runtime.app.settings.load() {
-        Ok(saved) => saved.map(|config| config.auto_approve),
+    match runtime.store.settings() {
+        Ok(saved) => saved.map(|s| s.config.auto_approve),
         Err(error) => {
-            // Only a missing file permits the request's (possibly stale) opt-in.
+            // Only an absent row permits the request's initial choice.
             eprintln!("Cannot read Auto Approve setting; requiring manual approval: {error}");
             Some(false)
         }
@@ -42,7 +42,7 @@ pub(super) fn save_config_projection(
     service: &Arc<Service>,
     metadata: bool,
 ) -> ApiResult<Bootstrap> {
-    save_settings_projection(config, None, run_id, service, metadata)
+    save_settings_projection(config, None, run_id, service, metadata, None)
 }
 
 pub(super) fn save_settings_projection(
@@ -51,6 +51,7 @@ pub(super) fn save_settings_projection(
     run_id: Option<String>,
     service: &Arc<Service>,
     metadata: bool,
+    receipt: Option<&mut api_transport::ReceiptGuard>,
 ) -> ApiResult<Bootstrap> {
     config.environment = None; // Native admission is Runtime-owned, never a UI default.
     crate::runtime::validate_run_settings(&config)?;
@@ -70,12 +71,15 @@ pub(super) fn save_settings_projection(
             }
         }
     }
-    if run_id.is_some() {
-        runtime.app.settings.save_conversation(&config, runtime.state.config.as_ref(), hide_compile_mode)
-            .map_err(ApiError::internal)?;
-        runtime.update_node_models(&config)?;
+    let root = runtime.root.clone();
+    let update = crate::store::SettingsUpdate { config: &config, hide_compile_mode, run: run_id.as_deref() };
+    let commit = |receipt: Option<&crate::store::CommandReceipt>| {
+        runtime.commit_settings(update, receipt).map_err(ApiError::internal)
+    };
+    if let Some(guard) = receipt {
+        guard.commit_settings(&root, run_id.as_deref(), |receipt| commit(Some(receipt)))?;
     } else {
-        runtime.app.settings.replace(&config, hide_compile_mode).map_err(ApiError::internal)?;
+        commit(None)?;
     }
     // A live turn will reconcile the saved toggle after releasing its slot.
     let draft = if run_id.is_some()
@@ -107,5 +111,6 @@ pub(super) fn save_settings_projection(
         crate::engine::warm_planning_engines(config);
     }
     // Saving settings must not depend on a global sidebar read after commit.
-    bootstrap_projection(service, metadata, false, false).map_err(ApiError::internal)
+    bootstrap_projection(service, metadata, false, false)
+        .map_err(|error| ApiError::new(ErrorCode::OperationOutcomeUnknown, error))
 }

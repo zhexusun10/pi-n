@@ -3,9 +3,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AgentSession } from './pi-compat.ts';
 import { continuationMessage, type openingAdmission } from './execution-host.ts';
+import { sessionOpening, isExtensionCommand } from './command-opening.ts';
 import { decodeMailboxFrame, type MailboxAction, type MailboxInput } from './rpc-prompt.ts';
+import { editorRequest, editorSubmitted } from './session-editor.ts';
 import { bindQueueAccess, type PiQueue, type QueueIdentity, type UserMessage } from './queue-access.ts';
-import { bundledGoalRail, goalTask } from './goal.ts';
+import { bindTaskCommand } from './goal.ts';
 import type { InputAdmission } from './session-startup.ts';
 
 type Agent = AgentSession['agent'];
@@ -14,6 +16,7 @@ type PromptOptions = NonNullable<Parameters<AgentSession['prompt']>[1]>;
 export type Transport = 'rpc' | 'literal-rpc' | 'mailbox';
 interface QueuePolicy {
   admission: InputAdmission;
+  initiallyParked?: boolean;
   opening: ReturnType<typeof openingAdmission>;
   transport(): Transport | undefined;
   run(work: () => Promise<void>): Promise<void>;
@@ -24,6 +27,8 @@ interface QueuePolicy {
 type QueueInput = {
   agent: Agent;
   identity?: QueueIdentity;
+  // Nested prompts share only this one-shot model note, never delivery IDs.
+  guidance?: { context?: Extract<MailboxInput['plannerContext'], { kind: 'rework' }> };
   // Only Pi's unread lane should keep a steer alive until acknowledgement.
   message?: WeakRef<UserMessage>;
   opening?: boolean;
@@ -39,8 +44,15 @@ function claimIdentity(input: QueueInput) {
   return identity;
 }
 
-type Goal = { session: AgentSession; original: string; task: string; started: () => void; run?: Promise<void> };
-const goals = new AsyncLocalStorage<Goal>();
+// A fulfilled Pi prompt may still be deferred until agent_settled. Its
+// preflight owns the normal release. A rejection has no such callback.
+async function submitInput(scope: QueueInput | undefined, work: () => Promise<void>) {
+  try { await queueInput.run(scope, work); }
+  catch (error) {
+    if (scope) delete scope.guidance;
+    throw error;
+  }
+}
 
 // Order just the RPC input checks. Once Pi accepts an input the next one can
 // proceed while the model is still running. Controls and native RPC steers
@@ -82,6 +94,9 @@ function orderRpcInputs(admission: InputAdmission) {
 }
 
 export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: QueuePolicy) {
+  // A restored Direct can run session_start before the first stdin frame.
+  let resident = policy.initiallyParked ? sessionOpening(session) : undefined;
+  const tasks = bindTaskCommand(session, markedPrompt);
   // During agent_settled Pi re-enters the public method with the options
   // it received. Give each submission a private copy, even if the caller
   // reuses an options object or supplies none.
@@ -122,16 +137,7 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
     input = queue.promptInput(input);
     const user = Array.isArray(input) ? input.find(message => message.role === 'user')
       : input.role === 'user' ? input : undefined;
-    // Preserve the original /goal command for history. Only the task goes
-    // into the provider context, including on later turns.
-    const goal = goals.getStore();
-    if (goal?.original && goal.session === session && Array.isArray(input)) {
-      if (user && Array.isArray(user.content) && user.content[0]?.type === 'text' && user.content[0].text === goal.task) {
-        user.content[0].text = goal.original;
-        Object.assign(user, { piNGoal: true });
-      }
-      goal.original = '';
-    }
+    if (Array.isArray(input)) tasks.record(user);
     const scope = queueInput.getStore();
     // Only Pi's prepared opening can inherit a receipt. A raw Agent call
     // from an input hook or a failed preparation cannot claim it.
@@ -155,8 +161,10 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
   }, () => 'handled' as const);
   const postCustom: AgentSession['sendCustomMessage'] = (message, options) => {
     const deferred = options && deferredInputs.get(options);
-    return (deferred?.submit ?? admission.submit)(
+    const invoke = () => (deferred?.submit ?? admission.submit)(
       () => queueInput.run(undefined, () => sendCustomMessage.call(session, message, handoff(options ?? {}))), () => undefined);
+    return resident && options?.triggerTurn && options.deliverAs !== 'nextTurn'
+      ? resident.input(invoke) : invoke();
   };
   const postPrompt: AgentSession['prompt'] = async (text, options) => {
     // Replay Pi's already prepared options under the original attempt, even
@@ -164,15 +172,47 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
     const deferred = options && deferredInputs.get(options);
     const cancelled = () => options?.preflightResult?.('handled');
     if (deferred) return deferred.submit(
-      () => queueInput.run(deferred.input, () => submit.call(session, text, options)), cancelled);
+      () => submitInput(deferred.input, () => submit.call(session, text, options)), cancelled);
 
     const transport = policy.transport();
+    if (resident && options?.source === 'extension' && !isExtensionCommand(session, text, options)) {
+      return resident.input(() => admission.submit(() => markedPrompt(text, options), cancelled));
+    }
     let input: MailboxInput | undefined;
     if (transport === 'literal-rpc' && options?.source === 'rpc') {
       // The host supplies the literal flag. Never decode peer text as a mailbox frame.
       input = { kind: 'text', text, literal: true };
     } else if (transport === 'mailbox' && options?.source === 'rpc') {
       const frame = decodeMailboxFrame(text);
+      if (frame?.kind === 'editor') {
+        editorRequest(session, frame.id, frame.request);
+        return cancelled();
+      }
+      if (frame?.kind === 'residentCommand' || (!frame && text.startsWith('/'))) editorSubmitted(session);
+      if (frame?.kind === 'park') {
+        resident ??= sessionOpening(session);
+        return cancelled();
+      }
+      if (frame?.kind === 'residentCommand') {
+        if (!session.isIdle || !isExtensionCommand(session, frame.text, options) || resident?.pending) {
+          throw new Error('Expected a registered command in an idle Pi session');
+        }
+        resident ??= sessionOpening(session);
+        return resident.command(() => admission.submit(() => markedPrompt(frame.text, options), cancelled));
+      }
+      if (frame?.kind === 'residentOpening') {
+        const opening = resident;
+        if (!opening?.pending) throw new Error('No suspended Pi command');
+        resident = undefined;
+        if (!frame.accept) { opening.cancel(); resident = sessionOpening(session); return cancelled(); }
+        opening.seal(true);
+        return opening.resume(options);
+      }
+      if (resident && !options.streamingBehavior) {
+        // An unrelated new turn cannot adopt a racing extension callback.
+        resident.cancel();
+        resident = undefined;
+      }
       if (frame?.kind === 'refresh' || frame?.kind === 'promote') throw new Error('Expected a home draft');
       if (frame?.kind === 'continue') {
         const role = policy.opening.resume(!!options.streamingBehavior, !!options.images?.length);
@@ -193,30 +233,56 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
           } finally { unsubscribe(); }
         }));
       }
-      if (!frame || 'text' in frame) {
-        policy.opening.prompt(frame?.kind === 'feedback' ? frame.deliveryId : undefined, !!options.streamingBehavior);
-      }
-      if (frame?.kind === 'text' || frame?.kind === 'queue' || frame?.kind === 'feedback') input = frame;
-      else if (frame) {
+      if (frame && !('text' in frame)) {
         // For a withdrawal, 'handled' certifies actual removal. Propagate
         // cancellation to Pi's RPC error path, even while awaiting preflight.
         return admission.commit(() => queueInput.run(undefined, () =>
           inOrder('waitOnly', () => applyAction(frame, options))));
       }
+      const queued = !!options.streamingBehavior;
+      if (frame?.kind === 'plannerRework') {
+        policy.opening.planner(queued, frame.requestId !== null);
+        const { text, literal, note, requestId } = frame;
+        const plannerContext = { kind: 'rework', note } as const;
+        input = requestId === null ? { kind: 'text', text, literal, plannerContext }
+          : { kind: 'queue', text, literal, requestId, planner: true, plannerContext };
+      } else if (frame?.kind === 'plannerReview') {
+        policy.opening.planner(queued, false);
+        input = { kind: 'text', text: frame.text, literal: true, plannerContext: { kind: 'review' } };
+      } else input = frame;
+      policy.opening.prompt(input?.kind === 'feedback' ? input.deliveryId : undefined, queued);
     }
-    return admission.submit(() => queueInput.run(undefined, () =>
+    // A command or input hook may start another prompt before it returns.
+    // sendUserMessage itself returns before preflight.
+    const parent = queueInput.getStore();
+    const guidance = options?.source === 'extension' && parent?.agent === agent ? parent.guidance
+      : input?.kind === 'text' && !input.literal && input.plannerContext?.kind === 'rework'
+        ? { context: input.plannerContext } : undefined;
+    const scope: QueueInput | undefined = guidance ? { agent, guidance } : undefined;
+    return admission.submit(() => submitInput(scope, () =>
       transport ? dispatch(text, options, input) : markedPrompt(text, options)), cancelled);
   };
 
   function markedPrompt(text: string, options?: PromptOptions, frame?: MailboxInput) {
-    const identity = frame?.kind === 'queue' ? { requestId: frame.requestId, planner: frame.planner }
-      : frame?.kind === 'feedback' ? { feedbackId: frame.deliveryId } : undefined;
-    const input: QueueInput | undefined = identity || options?.streamingBehavior ? { agent, identity } : undefined;
+    const scope = queueInput.getStore();
+    const guidance = scope?.guidance;
+    const identity: QueueIdentity | undefined = frame?.kind === 'queue'
+      ? { requestId: frame.requestId, planner: frame.planner, plannerContext: frame.plannerContext }
+      : frame?.kind === 'feedback' ? { feedbackId: frame.deliveryId }
+      : !guidance && frame?.plannerContext ? { plannerContext: frame.plannerContext } : undefined;
+    const input: QueueInput | undefined = scope ?? (identity || options?.streamingBehavior ? { agent, identity } : undefined);
     const prepared: PromptOptions = handoff(options ?? {}, input);
     if (input) {
       const steer = prepared.source === 'rpc' && prepared.streamingBehavior === 'steer';
       const report = prepared.preflightResult;
       prepared.preflightResult = disposition => {
+        // Pi may start an idle session even with deliverAs set. Only a real
+        // start can claim the note. A queued or handled prompt cannot.
+        delete input.guidance;
+        if (disposition === 'started' && guidance?.context) {
+          input.identity = { plannerContext: guidance.context };
+          delete guidance.context;
+        }
         if (steer && disposition === 'queued') policy.steered(input.message?.deref());
         report?.(disposition);
         input.opening = disposition === 'started';
@@ -230,19 +296,9 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
   }
   const inOrder = orderRpcInputs(admission);
 
-  // pi-goal-rail launches a nested, fire-and-forget sendUserMessage. Bind the
-  // RPC receipt to that actual turn, including auth errors and queue ordering.
   async function dispatch(text: string, options?: PromptOptions, input?: MailboxInput) {
-    const goal = goals.getStore();
-    if (goal?.session === session && !goal.run && options?.source === 'extension' && text === goal.task) {
-      goal.run = markedPrompt(text, { ...options, preflightResult(disposition) {
-        if (disposition !== 'started') throw new Error('Goal did not start');
-        goal.started();
-      } });
-      // The outer RPC owns this promise; don't also emit a send_user_message error.
-      return;
-    }
-    if (options?.source !== 'rpc') return markedPrompt(text, options);
+    if (tasks.nested(text, options, input)) return;
+    if (options?.source !== 'rpc') return markedPrompt(text, options, input);
     if (input) text = input.text;
     const order = options.streamingBehavior === undefined ? 'opening' : input?.kind === 'queue' ? 'queued' : 'waitOnly';
     return inOrder(order, async release => {
@@ -251,15 +307,7 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
         options.preflightResult?.(disposition);
         release();
       };
-      const task = input?.kind === 'feedback' || input?.literal ? undefined : goalTask(text, process.env.PI_N_MODE === 'planner');
-      const command = task === undefined ? undefined : session.extensionRunner.getCommand('goal');
-      if (command?.sourceInfo.path !== bundledGoalRail) return markedPrompt(text, { ...options, preflightResult }, input);
-      if (order !== 'opening' || !task) throw new Error('Use /goal <task> in an idle conversation');
-      if (options.images?.length) throw new Error('Goal commands cannot include attachments');
-      const launch: Goal = { session, original: text, task, started: () => preflightResult('started') };
-      await goals.run(launch, () => command.handler(task, session.extensionRunner.createCommandContext()));
-      if (!launch.run) throw new Error('Goal did not start');
-      await launch.run;
+      return tasks.dispatch(text, { ...options, preflightResult }, input);
     });
   }
 

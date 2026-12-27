@@ -8,6 +8,28 @@ pub(super) struct Turn {
     pub dispatched: bool,
 }
 
+/// Decide the source once, while the Run still owns admission. Only user
+/// turns have editable text and a possible literal-slash preference.
+pub(super) enum PlannerTask {
+    Continue,
+    Review(String),
+    User { text: String, literal_slash: bool, rework: Option<&'static str> },
+}
+
+impl PlannerTask {
+    pub(super) fn input(&self) -> crate::engine::ExecutionInput<'_> {
+        use crate::engine::ExecutionInput;
+        match self {
+            Self::Continue => ExecutionInput::Continue,
+            Self::Review(text) => ExecutionInput::PlannerReview { text },
+            Self::User { text, literal_slash, rework } => match rework {
+                Some(note) => ExecutionInput::PlannerRework { text, literal_slash: *literal_slash, note },
+                None => ExecutionInput::Text { text, literal_slash: *literal_slash },
+            },
+        }
+    }
+}
+
 pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn> {
     lifecycle.check_cancelled()?;
     let request = &input.request;
@@ -205,10 +227,10 @@ impl Turn {
         Ok(())
     }
 
-    pub fn task(&self, lifecycle: &Lifecycle) -> ApiResult<String> {
+    pub fn task(&self, lifecycle: &Lifecycle) -> ApiResult<PlannerTask> {
         let request = &self.input.request;
         if self.input.continues_context() {
-            return Ok(String::new());
+            return Ok(PlannerTask::Continue);
         }
         let owner = &lifecycle.owner;
         let mut goal = request.goal.clone();
@@ -233,23 +255,27 @@ impl Turn {
             }
             let stored =
                 crate::attachment_inputs::store_run_images(&self.input.root, owner, images)?;
-            goal = crate::attachment_inputs::prepend_mentions(&stored, &goal);
+            // Pi has already prepared the extension's exact input, including
+            // images. Only a new prompt needs filesystem mentions.
+            if !matches!(request.target, TurnTarget::CommandRevision { .. }) {
+                goal = crate::attachment_inputs::prepend_mentions(&stored, &goal);
+            }
         }
         let mut runtime = lifecycle.service.runtime.lock()?;
-        let include_rework_note =
-            planner_rework_note_pending(&runtime.state, request.target.run_id());
-        let task = if self.input.kind == TurnKind::Review {
-            post_task_review_task(include_rework_note.then(|| planner_rework_note(&runtime.state)))
-        } else if include_rework_note {
-            planner_followup_prompt_text(&goal, &runtime.state, true)
-        } else {
-            goal
+        // A suspended Pi call cannot consume an extra rework message. Keep
+        // the one-shot note for the next host-authored Planner prompt.
+        let note = match request.target {
+            TurnTarget::CommandRevision { .. } => None,
+            _ => pending_rework_note(&runtime.state, request.target.run_id()),
         };
         // Reviews and follow-ups share the one-shot marker.
-        if include_rework_note {
+        if note.is_some() {
             runtime.emit(EventKind::PlannerReworkNoteInjected)?;
         }
-        Ok(task)
+        if self.input.kind == TurnKind::Review {
+            return Ok(PlannerTask::Review(post_task_review_task(note)));
+        }
+        Ok(PlannerTask::User { text: goal, literal_slash: request.literal_slash, rework: note })
     }
 
     pub fn session(&self, lifecycle: &Lifecycle) -> ApiResult<PlannerSession> {

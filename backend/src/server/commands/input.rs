@@ -7,7 +7,22 @@ use serde_json::json;
 #[derive(Clone, Copy, Serialize)]
 enum Kind {
     Text, Id, Node, Uuid, NullableText, Bool, Uint, Cursor, Object, Array, Strings,
-    Version, Mode, Behavior, HistoryView, Projection, ReleaseScope,
+    Version, Mode, Behavior, HistoryView, Projection, ReleaseScope, Settings,
+}
+
+// A settings replacement is a user decision. Defaults for stored preferences
+// and new Run construction cannot fill in missing choices on this endpoint.
+const SETTINGS_REQUIRED: &[(&str, Kind)] = &[
+    ("repository", Kind::Text),
+    ("model", Kind::Text),
+    ("thinkingLevel", Kind::Text),
+    ("maxParallel", Kind::Uint),
+    ("maxFeedback", Kind::Uint),
+    ("autoApprove", Kind::Bool),
+];
+
+pub(super) fn settings_required() -> Value {
+    json!(SETTINGS_REQUIRED.iter().copied().collect::<BTreeMap<_, _>>())
 }
 
 impl Kind {
@@ -24,6 +39,7 @@ impl Kind {
             Uint | Cursor => value.as_u64().is_some_and(|n|
                 n <= 9_007_199_254_740_991 && (n != 0 || matches!(self, Uint))),
             Object => value.is_object(),
+            Settings => SETTINGS_REQUIRED.iter().all(|(field, kind)| kind.accepts(&value[*field])),
             Array => value.is_array(),
             Strings => value.as_array().is_some_and(|items| items.iter().all(Value::is_string)),
             Version => value == 1,
@@ -43,6 +59,7 @@ impl Kind {
             Bool => "boolean",
             Uint | Cursor => "number",
             Object => "object",
+            Settings => "Config",
             Array => "readonly unknown[]",
             Strings => "string[]",
             Version => "1",
@@ -95,10 +112,10 @@ inputs! {
     SaveGraph { graph: Object, config: Object; runId: Id, draftSequence: Cursor, originalGoal: Text }
     UpdateTask { runId: Id, node: Node, oldTask: Text, task: Text, branchSequence: Cursor; }
     AddNode { runId: Id, request: Object; }
-    SaveConfig { config: Object; runId: Id, hideCompileMode: Bool }
+    SaveConfig { config: Settings; runId: Id, hideCompileMode: Bool }
     ControlRequest { runId: Id, action: Id; node: Node, executionId: Id, planningId: Id,
         draftSequence: Cursor, recoverySequence: Cursor, directStartIndex: Uint, directStartSequence: Uint,
-        instruction: Text, images: Array, literalSlash: Bool, requestId: Uuid, streamingBehavior: Behavior }
+        instruction: Text, images: Array, literalSlash: Bool, requestId: Uuid, streamingBehavior: Behavior, commandInstance: Id }
     PlannerEdit { runId: Id, branchSequence: Cursor, oldText: Text, instruction: Text; versionIndex: Uint,
         requestId: Uuid, images: Array, messageTimestamp: Uint, plannerSteerId: Id, hasImages: Bool,
         planningId: Id, userTurnOffset: Uint }
@@ -106,7 +123,8 @@ inputs! {
         versionIndex: Uint, images: Array, userTurnOffset: Uint }
     Fork { runId: Id; checkpoint: Object, mode: Mode }
     PlannerRequest { goal: Text, config: Object; mode: Mode, images: Array, literalSlash: Bool,
-        revisionRunId: Id, continuePlanningId: Id, editSequence: Cursor, extensionDraftId: Id }
+        revisionRunId: Id, continuePlanningId: Id, editSequence: Cursor, extensionDraftId: Id,
+        commandInstance: Id, requestId: Uuid }
     PlanOpening { goal: Text, config: Object; mode: Mode, images: Array, literalSlash: Bool }
     PlanningId { planningId: Id; }
     PlanningSnapshot { planningId: Id, repository: Text; }
@@ -122,7 +140,7 @@ inputs! {
     QueueAction { runId: Id, requestId: Uuid; node: Node, executionId: Id, planningId: Id, instance: Id, queuedMessageId: Uuid }
     SendQueued { runId: Id, requestId: Uuid, queuedMessageId: Uuid; node: Node, executionId: Id, planningId: Id, instance: Id }
     StoppedQueue { runId: Id, node: Node, executionId: Id, requestId: Uuid; instance: Id }
-    ComposerInvocation { runId: Id, instance: Id, commandId: Uuid; node: Node, executionId: Id, planningId: Id }
+    ComposerInvocation { runId: Id, instance: Id, commandId: Uuid, cursor: Uint; node: Node, executionId: Id, planningId: Id }
     ComposerExecute { runId: Id, instance: Id, commandId: Uuid, text: Text; node: Node, executionId: Id, planningId: Id }
     ComposerAnswer { runId: Id, instance: Id, commandId: Uuid, response: Object; node: Node, executionId: Id, planningId: Id }
     Provider { version: Version; }
@@ -135,18 +153,21 @@ inputs! {
     LoginId { version: Version, id: Id; }
     LoginAnswer { version: Version, id: Id, promptId: Id, value: Text; }
     Logout { version: Version, provider: Id; }
-    ExtensionCommand { version: Version, command: Object; }
     ExtensionSelection { version: Version, id: Id, enabled: Bool; keenablePublic: Bool, fastScope: Text, codeMode: Text }
     McpCatalog { version: Version, repository: Text; }
     FastStatus { version: Version; runId: Id, sessionId: Id, draftId: Id }
     SearchSettings { version: Version, change: Object; }
     ExtensionCatalog { ; repository: Text, model: Text, home: Bool, draftId: Id, nodeScope: Bool,
-        mode: Mode, thinkingLevel: Text, refresh: Bool }
-    ExtensionInvocation { instance: Id, commandId: Id; repository: Text }
-    ExtensionAnswer { instance: Id, commandId: Id, response: Object; repository: Text }
+        mode: Mode, thinkingLevel: Text, refresh: Bool, sessionRunId: Id, sessionId: Id, sessionNode: Node, openingId: Uuid }
+    ExtensionInvocation { instance: Id, commandId: Id; repository: Text, sessionRunId: Id, sessionId: Id }
+    ExtensionAnswer { instance: Id, commandId: Id, response: Object; repository: Text, sessionRunId: Id, sessionId: Id }
     ExtensionExecute { instance: Id, commandId: Id, text: Text; repository: Text, model: Text, home: Bool, draftId: Id,
-        nodeScope: Bool, mode: Mode, fastRunId: Id, timeoutRunId: Id, timeoutNodeSessionId: Id }
-    ExtensionRelease { instance: Id; repository: Text }
+        nodeScope: Bool, mode: Mode, fastRunId: Id, timeoutRunId: Id, timeoutNodeSessionId: Id, sessionRunId: Id, sessionId: Id }
+    ExtensionInstance { instance: Id; repository: Text }
+    RunSession { runId: Id; sessionId: Id }
+    SessionResponse { key: Uuid, response: Object; }
+    EditorInput { key: Uuid, request: Object; }
+    OpeningListener { mode: Mode; repository: Text, instance: Id, sessionRunId: Id, sessionId: Id }
     HookDraft { repository: Text; sourceRunId: Id, modelCatalog: Bool, language: Text }
     Hook { repository: Text, hookId: Id; }
     HookPause { repository: Text, hookId: Id, paused: Bool; }

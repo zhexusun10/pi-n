@@ -83,28 +83,29 @@ test("sending a project draft leaves unrelated unbound files and previews intact
 test("rejected Planner drafts recover attachments once, never displacing a newer draft or reviving an expired process", () => {
   const drafts = new ComposerDrafts();
   const key = landingDraftKey("/repo");
-  const extension = ComposerDrafts.extensionKey(key, "graph");
+  const home = drafts.home(key);
   const image = new File(["preview"], "image.png");
   const url = registerImageBlobUrl(URL.createObjectURL(image), image);
   const attachment = { attachmentId: "old", file: image, imagePreview: url, previewIsObjectUrl: true };
   drafts.setAttachments(key, [attachment]);
-  drafts.extensionDraftIds.set(extension, "extension");
+  home.id = "extension";
+  home.selected = "graph";
   const landing = new LandingGoal("/repo");
   const first = claimPlannerDraft(drafts, "/repo", "graph", landing, "extension");
   assert.equal(drafts.attachment(key), null);
-  assert.equal(drafts.extensionDraftIds.has(extension), false);
+  assert.equal(drafts.homeSessions.has(key), false);
   first.restore(false);
   first.release();
   assert.equal(getRegisteredImageBlob(url), image);
   assert.equal(drafts.attachment(key), attachment);
-  assert.equal(drafts.extensionDraftIds.get(extension), "extension");
+  assert.equal(drafts.homeSessions.get(key), home);
   const second = claimPlannerDraft(drafts, "/repo", "graph", landing, "extension");
   drafts.setAttachments(key, [{ attachmentId: "new", file: image, imagePreview: null }]);
   second.restore(true);
   second.release();
   assert.equal(getRegisteredImageBlob(url), null);
   assert.equal(drafts.attachment(key)?.attachmentId, "new");
-  assert.equal(drafts.extensionDraftIds.has(extension), false);
+  assert.equal(drafts.homeSessions.has(key), false);
 });
 
 test("live Planner steers use the recorded message time, not the time of rendering", () => {
@@ -188,7 +189,7 @@ test("each Planner request owns its tool arguments and text cursor, including de
 test("unidentified arguments cannot be reused by another assistant message or another call ID", () => {
   const run = request();
   run.agent({ type: "tool_execution_start", toolName: "edit_graph", args: { nodes: [{ id: "stale" }] } });
-  run.agent({ type: "tool_execution_end", toolName: "edit_graph", result: { content: [] } });
+  run.agent({ type: "tool_execution_end", toolCallId: "", isError: false, toolName: "edit_graph", result: { content: [] } });
   assert.deepEqual(run.graph().nodes, []);
   run.agent({ type: "message_start", message: { role: "assistant" } });
   run.agent({ type: "tool_execution_start", toolName: "edit_graph", toolCallId: "new" });
@@ -199,6 +200,19 @@ test("unidentified arguments cannot be reused by another assistant message or an
   run.agent({ type: "tool_execution_start", toolName: "edit_graph", toolCallId: "known" });
   run.end("known");
   assert.deepEqual(run.graph().nodes.map(node => node.id), ["current"]);
+});
+
+test("missing tool verdicts cannot approve Planner edits", () => {
+  const run = request();
+  run.start("bad", "not confirmed");
+  // Simulate invalid wire data that bypassed the Rust host.
+  run.agent({ type: "tool_execution_end", toolName: "edit_graph", toolCallId: "bad",
+    result: { isError: false } } as PlannerAgentEvent);
+  assert.deepEqual(run.graph().nodes, []);
+  assert.equal(run.stream().tools[0].status, "interrupted");
+  run.start("good", "confirmed");
+  run.end("good");
+  assert.equal(run.graph().nodes[0].task, "confirmed");
 });
 
 test("a duplicate buffered tool result cannot erase an accepted out-of-order edit", () => {
@@ -438,7 +452,7 @@ test("Planner preserves Code Mode nesting while applying graph edits independent
   run.agent({ type: "tool_execution_start", toolName: "edit_graph", toolCallId: "script/1", parentToolCallId: "script",
     args: { nodes: [{ id: "task", task: "nested" }] } });
   run.end("script/1");
-  run.agent({ ...script, type: "tool_execution_end" });
+  run.agent({ ...script, type: "tool_execution_end", isError: false });
   assert.equal(run.graph().nodes[0].task, "nested");
   assert.equal(run.stream().tools[1].parentToolCallId, "script");
   assert.equal(run.stream().tools[1].status, "success");

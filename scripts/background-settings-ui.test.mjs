@@ -289,7 +289,8 @@ test("Codex quota switches accounts through browser OAuth even after the hover c
     await panel.getByText("12% left").waitFor();
     const manage = await panel.getByRole("button", { name: "Manage usage" }).boundingBox();
     const change = await switchAccount.boundingBox();
-    assert.ok(change.x >= manage.x + manage.width && change.y === manage.y);
+    assert.equal(change.y, manage.y);
+    assert.equal(change.x - (manage.x + manage.width), 8);
     await switchAccount.click();
     await panel.getByRole("button", { name: "Open the authorization page in your browser" }).waitFor();
     await panel.getByRole("button", { name: "Cancel sign-in" }).click();

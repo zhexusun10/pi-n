@@ -1431,6 +1431,7 @@ struct PendingTool {
 
 #[derive(Default, Clone)]
 struct ChangeAccumulator {
+    boundary: crate::transcript::RecordBoundary,
     known_existing: HashSet<String>,
     settled_ids: HashSet<String>,
     pending: HashMap<String, PendingTool>,
@@ -1859,6 +1860,7 @@ fn apply_jsonl(
     };
 
     for raw_line in jsonl.lines() {
+        if !acc.boundary.accepts(raw_line) { break; }
         let line = raw_line.trim();
         if line.is_empty() || (!line.contains("\"tool") && !line.contains("\"pi_n_process")) {
             continue;

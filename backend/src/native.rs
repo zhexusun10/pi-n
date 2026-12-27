@@ -1120,6 +1120,12 @@ pub(crate) fn direct_prewarm_command() -> Result<Command, String> {
     Ok(command)
 }
 
+/// An unbound Home uses only global resources, never the installation's cwd.
+#[cfg(not(feature = "fixture"))]
+pub(crate) fn global_home_command() -> Result<Command, String> {
+    source_cli_command(&agent_dir()?)
+}
+
 fn source_cli_command(cwd: &Path) -> Result<Command, String> {
     let mut command = Command::new(trusted_node()?);
     command.arg(host_path(

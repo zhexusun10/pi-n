@@ -1,16 +1,19 @@
 // Decode the private Piⁿ envelope exactly once, before Pi sees any text.
 // Native RPC and peer transports do not enable this adapter.
-import { EXECUTION } from './contracts/execution.generated.ts';
+import { EXECUTION, type PlannerContext } from './contracts/execution.generated.ts';
 import { isQueueRequestId } from './contracts/planner-steer.ts';
 
 type Grammar = typeof EXECUTION.commands;
-type Fields = { text: string; flag: boolean; uuid: string; object: Record<string, unknown> };
+type Fields = { text: string; flag: boolean; uuid: string; object: Record<string, unknown>;
+  note: string; queueId: string | null };
 type MailboxFrame = {
   [Kind in keyof Grammar]: { kind: Kind } & {
     [Key in keyof Grammar[Kind]]: Fields[Grammar[Kind][Key] & keyof Fields]
   }
 }[keyof Grammar];
-export type MailboxInput = Extract<MailboxFrame, { text: string }>;
+export type MailboxInput = Extract<MailboxFrame, { kind: 'text' | 'queue' | 'feedback' }> & {
+  plannerContext?: PlannerContext;
+};
 export type MailboxAction = Extract<MailboxFrame, { kind: 'send' | 'withdraw' }>;
 
 // JSON.parse has already checked the grammar, but silently overwrites duplicate
@@ -42,6 +45,8 @@ const valid: { [K in keyof Fields]: (value: unknown) => boolean } = {
   text: value => typeof value === 'string',
   flag: value => typeof value === 'boolean',
   uuid: isQueueRequestId,
+  queueId: value => value === null || isQueueRequestId(value),
+  note: value => typeof value === 'string' && !!value.trim(),
   object: value => !!value && typeof value === 'object' && !Array.isArray(value),
 };
 

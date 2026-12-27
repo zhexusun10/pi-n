@@ -151,8 +151,8 @@ pub(super) fn interrupt_bound<T>(
     work()
 }
 
-pub fn poll(id: &str, instance: &str, command_id: &str) -> Result<Vec<Value>, String> {
-    with_ui(RpcTarget::Session { id, instance }, |ui, _| Ok(ui.poll(command_id)))
+pub fn poll(id: &str, instance: &str, command_id: &str, cursor: usize) -> Result<Vec<Value>, String> {
+    with_ui(RpcTarget::Session { id, instance }, |ui, _| ui.poll(command_id, cursor))
 }
 
 pub fn respond(id: &str, instance: &str, command_id: &str, response: Value) -> Result<(), String> {
@@ -189,6 +189,20 @@ pub fn blocked(name: &str) -> bool {
 pub(crate) fn extension_name(item: &Value) -> Option<&str> {
     let name = item.get("name")?.as_str()?;
     (item.get("source")? == "extension" && !name.is_empty() && !blocked(name)).then_some(name)
+}
+
+/// All command menus publish the resolved Pi invocation, never the package
+/// path or other loader metadata. Only a managed registration has an action.
+pub(crate) fn catalog_item(item: &Value) -> Option<Value> {
+    let name = extension_name(item)?;
+    let mut row = serde_json::json!({"name": name, "source": "extension"});
+    if let Some(text) = item["description"].as_str() {
+        row["description"] = text.into();
+    }
+    if let Some(action) = item["sourceInfo"]["piNAction"].as_str() {
+        row["action"] = action.into();
+    }
+    Some(row)
 }
 
 pub fn command_request(text: &str, commands: &Value) -> Result<Value, String> {
@@ -286,10 +300,10 @@ mod tests {
             let request = PiRequest {
                 role: PiRole::NodeAgent, config: &config, cwd: Path::new("."), task: "start".into(),
                 session_dir: Path::new("sessions"), session_id: Some("shared"),
-                extension: None, tools: None, extra_args: vec![], system_prompt: None, images: None,
-                environment: vec![("PI_N_NODE_EXECUTION_ID", id.into())],
+                extension: None, tools: None, thinking: None, system_prompt: None, images: None,
+                binding: crate::engine::ExecutionBinding { execution_id: Some(id.into()), ..Default::default() },
             };
-            let guard = host::start(&request, None, sender.clone(), pending.clone(), ui.clone(), "open").unwrap();
+            let guard = host::start(&request, None, sender.clone(), pending.clone(), ui.clone(), "open", false).unwrap();
             assert_eq!(serde_json::from_str::<Value>(&pipe.try_recv().unwrap()).unwrap()["id"], "open");
             guard
         };
@@ -300,7 +314,7 @@ mod tests {
         let mut dialogs = ui.lock().unwrap();
         let cancel = json!({"type":"extension_ui_response","id":"same","cancelled":true});
         thread::scope(|s| {
-            let drain = s.spawn(|| poll(&id, &instance, &command));
+            let drain = s.spawn(|| poll(&id, &instance, &command, 0));
             let reply = s.spawn(|| respond(&id, &instance, &command, cancel.clone()));
             let deadline = Instant::now() + Duration::from_secs(3);
             // Both requests passed lookup but neither has entered the UI.
@@ -320,7 +334,7 @@ mod tests {
             let stale = (drain.join().unwrap(), reply.join().unwrap());
             assert_eq!(pipe.try_recv(), Err(mpsc::TryRecvError::Empty));
             assert!(stale.0.is_err() && stale.1.is_err());
-            assert_eq!(poll(&next, &current, &command).unwrap(), [request]);
+            assert_eq!(poll(&next, &current, &command, 0).unwrap(), [request]);
             respond(&next, &current, &command, cancel.clone()).unwrap();
             assert_eq!(serde_json::from_str::<Value>(&pipe.try_recv().unwrap()).unwrap(), cancel);
         });
@@ -425,8 +439,11 @@ sys.stdin.read()
                     extension: None,
                     tools: None,
                     session_id: None,
-                    extra_args: vec![],
-                    environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+                    thinking: None,
+                    binding: crate::engine::ExecutionBinding {
+                        test_environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
+                        ..Default::default()
+                    },
                     system_prompt: None,
                     images: None,
                 },
@@ -465,7 +482,7 @@ sys.stdin.read()
         });
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let events = poll(&id, &instance, &command_id).unwrap();
+            let events = poll(&id, &instance, &command_id, 0).unwrap();
             if !events.is_empty() {
                 assert_eq!(events[0]["id"], "dialog");
                 break;
@@ -483,7 +500,7 @@ sys.stdin.read()
         .contains("still running"));
         respond(&id, &instance, &command_id, serde_json::json!({"type":"extension_ui_response","id":"dialog","value":"secret-value"})).unwrap();
         assert_eq!(command.join().unwrap().unwrap()["disposition"], "handled");
-        let errors = poll(&id, &instance, &command_id).unwrap();
+        let errors = poll(&id, &instance, &command_id, 1).unwrap();
         assert_eq!(
             errors[0]["error"], "invalid secret-value",
             "command errors reach their UI owner, not the durable log"
@@ -508,10 +525,10 @@ sys.stdin.read()
         .unwrap();
         thread::sleep(Duration::from_millis(100));
         assert!(
-            poll(&id, &instance, &command_id).unwrap().is_empty(),
+            poll(&id, &instance, &command_id, 2).unwrap().is_empty(),
             "the old poll cannot steal MCP notifications"
         );
-        let notifications = poll(&id, &instance, &mcp_id).unwrap();
+        let notifications = poll(&id, &instance, &mcp_id, 0).unwrap();
         assert_eq!(
             notifications[0]["message"], "demo: connected",
             "a command-only reply remains readable after a settled turn"

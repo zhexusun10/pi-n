@@ -42,6 +42,15 @@ class Backend:
     def api(self, name, **body):
         return self.client.call(name, body, timeout=120)
 
+    def save_profile(self, repo, profile):
+        config = self.api('bootstrap', detail='metadata')['config']
+        return self.api('save_config', config={**config, 'repository': str(repo), **profile})
+
+    def hook_draft(self, repo, source_run_id):
+        # An unbound draft omits the optional ID; null is not a Run identity.
+        binding = {} if source_run_id is None else {"sourceRunId": source_run_id}
+        return self.api('ambient_hook_draft', repository=str(repo), modelCatalog=True, **binding)
+
     def start(self, repo, goal):
         return self.api('plan_goal', goal=goal, config={'repository': str(repo), **PROFILE}, mode='serial')['runId']
 
@@ -107,6 +116,7 @@ def sidecar(*, credentials=True):
                     child.wait(timeout=20)
                 except subprocess.TimeoutExpired:
                     child.kill(); child.wait()
+                child.stdout.close()
                 (agent/'auth.json').unlink(missing_ok=True)
 
 
@@ -118,6 +128,6 @@ if __name__ == '__main__':
             raise RuntimeError('Required model unavailable; refusing to substitute')
         run = b.start(repo, '只回复 OK。')
         usage = b.messages(b.settled(run))
-        draft = b.api('ambient_hook_draft', repository=str(repo), sourceRunId=run, modelCatalog=True)
+        draft = b.hook_draft(repo, run)
         assert draft['currentRunId'] == run and all(Path(draft[k]).exists() for k in ('localData','sourceLogPath','modelCatalogPath'))
         print(json.dumps({'preflight': list(usage.values()), 'verified': PROFILE, 'draft':sorted(draft)}))

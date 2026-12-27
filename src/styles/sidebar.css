@@ -6,23 +6,33 @@
   initial-value: 1;
 }
 
-/* 侧边栏：贴边白底，仅在右侧分隔主内容区。 */
-.sidebar {
-  --text-primary: var(--sidebar-text-primary);
-  color: var(--text-primary);
-  font-weight: var(--font-weight-medium);
+/* Expose the computed length to keyboard and pointer resizing. */
+@property --sidebar-default-width {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 266px;
+}
+
+:root {
   --sidebar-default-width: calc(
     266px
     + clamp(0px, (100vw - 1080px) * 66.5 / 840, 66.5px)
     + clamp(0px, (100vw - 1920px) * 142.5 / 1920, 142.5px)
   );
+}
+
+/* 侧边栏：贴边白底，仅在右侧分隔主内容区。 */
+.sidebar {
+  --text-primary: var(--sidebar-text-primary);
+  color: var(--text-primary);
+  font-weight: var(--font-weight-medium);
   --sidebar-max-width: min(100vw, var(--sidebar-default-width) * 1.2);
   --sidebar-width: min(var(--sidebar-max-width), var(--sidebar-preferred-width, var(--sidebar-default-width)));
   --sidebar-card-radius: var(--radius-compact);
   --sidebar-heading-inset: 9px;
   --sidebar-label-inset: 19px;
   --sidebar-padding-left: calc(var(--sidebar-label-inset) - var(--sidebar-heading-inset));
-  /* The 16px Add icon extends 2px beyond the centered 12px status slot. */
+  /* The 17px Add icon extends 2.5px beyond the centered 12px status slot. */
   --sidebar-padding-right: calc(var(--sidebar-padding-left) + 2px);
   --sidebar-footer-inset: 6px;
   /* Center the 26px Add button over the card's 12px status slot. */

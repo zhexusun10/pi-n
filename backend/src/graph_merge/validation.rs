@@ -54,18 +54,9 @@ pub(super) fn run_validated_merger(
         let mut output_error = None;
         let result = run_pi_scoped(
             PiRequest {
-                role: request.role,
-                config: request.config,
-                cwd: request.cwd,
                 task: if turn == 0 { request.task } else { repair.as_str().into() },
-                session_dir: request.session_dir,
-                extension: request.extension,
-                tools: request.tools,
-                session_id: request.session_id,
-                extra_args: request.extra_args.clone(),
-                environment: request.environment.clone(),
-                system_prompt: request.system_prompt,
                 images: if turn == 0 { request.images } else { None },
+                ..request.clone()
             },
             |text| {
                 if let Err(error) = output(text) {

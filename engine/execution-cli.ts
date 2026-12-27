@@ -65,7 +65,16 @@ if (args[0] === '--pi-n-run-result') {
 // Pi decides whether this invocation needs a session. Even --help can
 // load extensions to obtain their flags, while auth and version need none.
 applyLaunchBinding();
+// Attempt credentials arrive only after the corresponding turn is admitted.
+const betweenAttempts = managed && args[0] === '--pi-n-between-attempts';
+const initiallyParked = managed && args[0] === '--pi-n-resident';
+if (betweenAttempts || initiallyParked) args = args.slice(1);
 if (process.env.PI_N_MODE) bindBashOutputDirectory(parsePiArgs(args));
 const discover = executionResourcePlan(args, resolveAgentDir(), process.env.PI_N_MODE || 'node', preparedExtensions);
 preparedExtensions = undefined;
-await runPiCli(args, { discover, transport: managed ? 'mailbox' : 'rpc' });
+if (betweenAttempts) {
+  const { runBetweenAttempts } = await import('./command-drafts.ts');
+  await runBetweenAttempts(args);
+} else {
+  await runPiCli(args, { discover, transport: managed ? 'mailbox' : 'rpc', initiallyParked });
+}

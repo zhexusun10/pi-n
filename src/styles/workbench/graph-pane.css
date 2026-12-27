@@ -1,5 +1,6 @@
 /* 工作台面板与可调节分割器 */
 .workbench {
+  --workbench-right-min: max(15cqw, 320px);
   --workbench-split-ratio: 0.6;
   --workbench-left-width: 60%;
   --workbench-pane-duration: 450ms;
@@ -227,6 +228,10 @@
 
 /* The aperture follows the divider while the canvas keeps its full width.
    This avoids reflowing the toolbar and refitting React Flow on every frame. */
+.main-view-stage, .workbench.standalone-changes {
+  --workbench-right-min: var(--sidebar-default-width);
+}
+
 .graph-pane-presence {
   display: contents;
 }
@@ -242,7 +247,7 @@
   position: absolute;
   inset: 0 0 0 auto;
   /* Mirror .conversation-pane.split's width, minimum and maximum constraints. */
-  width: calc(100cqw - max(280px, min(calc(100cqw * var(--workbench-split-ratio)), 85cqw, calc(100cqw - 320px))));
+  width: calc(100cqw - max(280px, min(calc(100cqw * var(--workbench-split-ratio)), calc(100cqw - var(--workbench-right-min)))));
   min-width: 0;
   display: flex;
   flex-direction: column;

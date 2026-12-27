@@ -150,15 +150,21 @@ impl Snapshot {
         // A phase from a partial snapshot is never terminal evidence.
         let status = if sequence.is_some() { status } else { Pending };
         let notification = sequence.and_then(|sequence| {
-            if !self.has_version() || !matches!(status, Completed | AwaitingApproval)
-                || (status == AwaitingApproval && self.config.as_ref().is_none_or(|c| c.auto_approve))
-            {
+            if !self.has_version() || !matches!(status, Completed | AwaitingApproval) {
                 return None;
             }
             let source = turn.reply.and_then(|i| {
                 let answer = &self.events[i];
-                if status == AwaitingApproval && answer.sequence != sequence {
-                    return None;
+                if status == AwaitingApproval {
+                    // The review commits its own gate using the choice at review
+                    // time. The Run's original approval preference can differ.
+                    let manual = match &answer.kind {
+                        EventKind::PlannerReviewFinished { approval_required, .. } => *approval_required,
+                        _ => self.config.as_ref().is_some_and(|c| !c.auto_approve),
+                    };
+                    if answer.sequence != sequence || !manual {
+                        return None;
+                    }
                 }
                 self.reply(answer, status)
             });

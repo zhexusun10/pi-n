@@ -19,6 +19,7 @@ import {
   buildReleaseDownloadUrl,
   consolidateReleaseAssets,
   extractChangelogNotes,
+  releaseUpgradeNotice,
   generateUpdaterManifest,
   normalizeVersion,
   resolveConfiguredUpdaterPubkey,
@@ -676,6 +677,21 @@ test('desktop-build helpers guard tags, signing secrets, notarization config, an
     updaterName: 'Pi-n_1.9.9_x64-setup.exe',
     signatureName: 'Pi-n_1.9.9_x64-setup.exe.sig',
   });
+});
+
+test('3.0.0 updater and GitHub downloads lead with the same upgrade notice only for that release', () => {
+  const history = readFileSync(join(root, 'CHANGELOG.md'), 'utf8');
+  const changelog = extractChangelogNotes(history, '3.0.0') ? history :
+    history.replace('## [Unreleased]', '## [3.0.0]');
+  const notice = releaseUpgradeNotice(changelog, 'v3.0.0');
+  assert.ok(extractChangelogNotes(changelog, '3.0.0').startsWith(notice));
+  assert.match(notice, /no longer loads earlier conversations/);
+  assert.doesNotMatch(notice, /\p{Script=Han}/u);
+  assert.doesNotMatch(notice, /### Removed/);
+  assert.equal(releaseUpgradeNotice('## [3.0.1]\n### Fixed\n- Fix\n' + changelog, '3.0.1'), '');
+  assert.throws(() => releaseUpgradeNotice('## [Unreleased]\n### Upgrade notice', '3.0.0'), /Missing 3.0.0/);
+  const workflow = readFileSync(join(root, '.github/workflows/release.yml'), 'utf8');
+  assert.match(workflow, /const notice = releaseUpgradeNotice\([\s\S]*console\.log\(notice\)[\s\S]*### Desktop App/);
 });
 
 test('release preflight checks the tag before Pi checkout or npm installation', t => {

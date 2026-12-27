@@ -111,7 +111,8 @@ export function usePlannerLifecycle({
     // A fresh Run is not necessarily a Home send: an edit or separate Hook
     // writer can also allocate one without owning anything in that composer.
     const draft = provisionalId && options.fromHome
-      ? claimPlannerDraft(landingComposerDraftsRef.current, targetRepo, effectiveMode, landing, extensionId) : undefined;
+      ? claimPlannerDraft(landingComposerDraftsRef.current, targetRepo, effectiveMode, landing, extensionId,
+          options.preserveComposer ? session.runDrafts.forRun(provisionalId, targetRepo) : undefined) : undefined;
     const message: ChatMessage = {
       ...editedMessage, id: editedMessage?.id || `msg-${options.requestId ?? Date.now()}`,
       parentId: isContinuing ? sessionEntries.at(-1)?.id ?? null : null,

@@ -69,10 +69,10 @@ Same Pi<sup>n</sup> repo, same GPT-6 Luna model (`max`), same `Hi` in a fresh se
 
 </details>
 
-Independent benchmarks confirm both the **Harness Tax** and the strength of Pi's minimal scaffold:
+Two independent studies compared **upstream Pi**, not Pi<sup>n</sup>, with other harnesses:
 
-- **[Coding Agents Harness Tax](https://arena.ai/blog/coding-agents-harness-tax)** *(Arena.ai, 2026)* evaluated 21 model–harness pairs across Claude Code, Codex CLI, and Pi on SWE-bench Lite and Terminal-Bench 2.0: Claude Code started with **>10× Pi's mean initial context** and cost **1.5–2.0× as much as Pi** for comparable task success, while an alternative harness outperformed the model's native vendor harness in **9 of 12** Anthropic/OpenAI comparisons (e.g., GPT-5.6 Sol hit **83.3% in Pi vs. 78.9% in Codex** on Terminal-Bench 2.0 at roughly half the cost).
-- **[Finding the Right Fit: Model-Harness Interactions across Agent Tasks](https://arxiv.org/html/2610.00917v1)** *(Li et al., arXiv:2610.00917, 2026)* evaluated 66 configurations across TUA-Bench, ALE-CLI, and Terminal-Bench 4: GPT-6 Astra achieved its best ALE-CLI and Terminal-Bench 4 scores under **Pi's lean scaffold**—beating native Codex on both (`+2.15` and `+4.76` pts) and outperforming DeepSeek Harness on Terminal-Bench 4 (`60.32%` vs. `52.38%`) at **under a quarter of the cost per task** (`$4.66` vs. `$19.94`).
+- **[HarnessTax](https://arena.ai/blog/coding-agents-harness-tax)** *(Arena.ai, 2026)* evaluated 21 model–harness pairs across Claude Code, Codex CLI, and Pi on 30 randomly sampled tasks per benchmark (SWE-bench Lite and Terminal-Bench 2.0), with three attempts per task: Claude Code started with **>10× Pi's mean initial context** and cost **1.5–2.0× as much as Pi** for comparable task success, while an alternative harness had the highest observed success rate in **9 of 12** Anthropic/OpenAI comparisons (e.g., GPT-5.6 Sol hit **83.3% in Pi vs. 78.9% in Codex** on Terminal-Bench 2.0 at roughly half the cost).
+- **[Finding the Right Fit: Model-Harness Interactions across Agent Tasks](https://arxiv.org/html/2610.00917v1)** *(Li et al., arXiv:2610.00917, 2026)* evaluated 66 configurations across TUA-Bench, ALE-CLI, and a 63-task non-H100 subset of Terminal-Bench 4: GPT-6 Astra achieved its best ALE-CLI and Terminal-Bench 4 scores under **Pi's lean scaffold**—beating native Codex on both (`+2.15` and `+4.76` pts) and outperforming DeepSeek Harness on Terminal-Bench 4 (`60.32%` vs. `52.38%`) at **under a quarter of the estimated model cost per task** (`$4.66` vs. `$19.94`).
 
 **But Pi is a minimal runtime, not an out-of-the-box product.** By design, Pi keeps anything outside the minimal agent loop out of its core repository—and in day-to-day engineering, five real gaps show up fast:
 
@@ -249,11 +249,11 @@ Outside Code Mode, when `pi-simple-timeout` is enabled, foreground and backgroun
 | **[`pi-trim`](https://github.com/zhexusun10/pi-trim)** | Always on | System prompt repeats tool descriptions and includes Pi's own documentation index | *"Less Pi in Pi."* `aggressive` mode cuts Pi 1.9.0's default system text from **459 to 124 tokens (−73.0%)** while preserving tool schemas, `<rules>`, and your instructions. |
 | **[`pi-continuity`](https://github.com/zhexusun10/pi-continuity)** | On | Output-limit truncations, dropped streams, and transient errors fail turns with no clean recovery | Resumes output-cap truncations, dropped streams, retry cooldowns, quota polling, empty replies, and dangling tool tails cleanly via Pi's public session boundaries—zero synthetic `"Continue"` prompts. |
 | **[`pi-goal-rail`](https://github.com/zhexusun10/pi-goal-rail)** | On | The agent can stop before verifying the result | `/goal <task>` rechecks the original requirements after the first completion claim. The loop stops after two consecutive confirmations or six rounds by default. Available in Direct and the Compile Planner. |
-| **[`pi-simple-timeout`](https://github.com/zhexusun10/pi-timeout)** | On | Models that omit timeouts can hang test suites or shell commands indefinitely | Foreground `bash` commands default to **120s**. Use `/timeout` to change the current session and the default for new sessions. Outside Code Mode, Direct and Planner support background Bash jobs. Use `/bg` to list them, `/bg stop <id>` to stop one, or `/bg on` and `/bg off` to change the default for new sessions. |
+| **[`pi-simple-timeout`](https://github.com/zhexusun10/pi-timeout)** | On | Models that omit timeouts can hang test suites or shell commands indefinitely | Foreground `bash` commands default to **120s**. Use `/timeout` to change the current session and the default for new sessions. Outside Code Mode, Direct, Planner and graph nodes support background Bash jobs. In the Direct or Planner composer, use `/bg` to list jobs, `/bg stop <id>` to stop one, or `/bg on` and `/bg off` to change the default for new sessions. |
 | **[`pi-better-web-search`](https://github.com/zhexusun10/pi-better-web-search)** | On | Ships with no `web_search` tool for live docs, RFCs, or API lookups | Unified `web_search` + URL fetching across **Parallel, Octen, Keenable, Exa, Perplexity, and DeepSeek**. Parallel and Octen use dedicated schemas without cross-provider fallback; other routes fall back automatically. Keenable’s free public endpoint is on by default. Queries and URLs sent there may be public. Open **Settings → Extensions → Configure** to turn it off in the Keenable row, manage keys, or choose a preferred provider for search and fetch. |
-| **`pi-n-fast`** | Off | Switch OpenAI service tiers per conversation | For supported OpenAI models, including those accessed through Codex, click the lightning bolt beside the model name or use `/fast` and `/ultra` to switch tiers. **Global** starts new sessions in Fast. |
+| **`pi-n-fast`** | Off | Request a faster service tier per conversation | Use `/fast` or, where supported, `/ultra`. The lightning button is available for `openai` and `openai-codex`. Support and pricing depend on the provider. **Global** starts new sessions in Fast. |
 
-> **100% Pi ecosystem compatible:** Auto-discovers `~/.pi/agent` extensions (opt-in in Settings), supports Pi's built-in **MCP** client (`mcp.json` / `.pi/mcp.json`, managed via `/mcp`), loads workspace and global **Skills** (`/skill:...`), and stays synced with `~/.pi/agent/models.json`.
+> **Pi integration:** Opt in to extensions from `~/.pi/agent` in Settings. Piⁿ reads `~/.pi/agent/models.json` and supports **Skills** (`/skill:...`) and **MCP** (`/mcp`). Direct can load project extensions and `.pi/mcp.json`; the Planner does not. Use the exact [command names](docs/user-guide.md#pi-slash-commands) shown in the `/` menu if extensions share a name.
 
 ---
 
@@ -292,7 +292,7 @@ Coding goal
 1. **Self-contained tasks** — Dependencies carry workspace results, not conversations. The [default Planner](backend/resources/prompts/planner.md) spells out key decisions, a concrete approach and how to check the result. For integration and verification, it also describes what users should see and how to resolve disagreements between components. [See an example](docs/user-guide.md#what-a-node-receives).
 2. **No Supervisor in the Execution Loop** — The Planner compiles the execution graph once, then steps out completely. No middle-manager LLM summarizing instructions, babysitting workers, or burning tokens between hops.
 3. **Deterministic** — Dependency resolution, bounded concurrency (2–40 workers), per-node workspace selection (macOS Seatbelt / Linux `bubblewrap` for private workspaces), retries, invalidation, and on-demand write-back are all deterministic Rust state transitions.
-4. **Autonomous Loops & Bounded Feedback** — **Auto Approve** and **Post-task Planner review** are on by default so the Planner inspects delivered code and drives follow-up iterations automatically. **Feedback** is off by default. Turn it on to let nodes refine their work based on downstream feedback.
+4. **Autonomous Loops & Bounded Feedback** — **Auto Approve** and **Post-task Planner review** are on by default. After delivery, the Planner can reply or propose more work. Review failures do not undo delivery. **Feedback** is off by default. Turn it on to let nodes refine their work based on downstream feedback.
 5. **Node-level recovery** — A failed or paused private node leaves independent branches running. Retries reuse its session and workspace. Shared consumers get their upstream results without waiting for unrelated private branches. [Recovery and retries →](docs/user-guide.md#recover-without-starting-over)
 6. **Zero Hardcoded Role Theater** — Every node runs a full-capability Pi coding agent; specialization comes purely from its task objective and inherited repository state.
 
@@ -306,7 +306,7 @@ Coding goal
 | **Workspace** | Direct in your project | Nodes share the source project by default. Enable **Private workspaces** to let the Planner choose per node. |
 | **Scheduling** | Sequential | Dependency-aware, bounded parallelism (2–40 workers) in Rust |
 
-> **Tip:** Adjust the feedback budget or turn off **Enable Feedback** under **Settings → Compile mode settings**.
+> **Before you run:** To review graphs before execution, turn off **Auto Approve** in **Settings → Compile**. The Planner can still edit project files before approval. Rejecting a graph does not undo those edits. [Safety and workspace isolation →](docs/user-guide.md#before-you-approve)
 
 ---
 
@@ -348,6 +348,8 @@ The Hook card shows recent activity and lets you edit, pause, or resume the rule
 
 ## Quick Start
 
+> **Upgrading?** Back up your data directory first. If the current build detects an unsupported Run database, it preserves the original and uses a separate store without importing the old conversations or settings. Check **Settings → Storage** and **Auto Approve** (on by default). [Data and backups →](docs/user-guide.md#data-and-removal)
+
 ### 1. Desktop App (Recommended — macOS & Windows)
 
 Download the latest installer from **[GitHub Releases](https://github.com/zhexusun10/pi-n/releases/latest)** and verify its SHA-256 against `SHA256SUMS.txt`:
@@ -362,13 +364,13 @@ No separate Node.js, npm, Rust, or Git installation required—the bundle ships 
 <summary>Data directory &amp; signed in-app updates</summary>
 
 - **Data storage:** Runtime state lives in your OS app-data directory (`~/Library/Application Support/io.github.zhexusun10.pi-n/data` on macOS; `%APPDATA%\io.github.zhexusun10.pi-n\data` on Windows); provider logins remain shared in `~/.pi-n/pi-agent`.
-- **In-app updates:** Signed releases update directly from **Settings → Software Update** (macOS swaps the app bundle in place and relaunches; Windows hands off to the signed NSIS installer).
+- **In-app updates:** **Settings → Software Update** verifies the update package signature before installation. macOS replaces the app and relaunches; Windows starts the NSIS installer. Windows Authenticode signing is separate and optional.
 
 </details>
 
 ### 2. Prebuilt CLI / Browser Archive (macOS, Linux & Windows)
 
-Download `pi-n-*.tar.gz` or `pi-n-windows-x64.zip` from [GitHub Releases](https://github.com/zhexusun10/pi-n/releases/latest), verify `SHA256SUMS.txt`, extract, and run `./start.sh` (macOS/Linux) or `start.bat` (Windows). *(Requires Node.js 22.19+ and Git on `PATH`.)*
+Download `pi-n-macos-arm64.tar.gz`, `pi-n-macos-x64.tar.gz`, `pi-n-linux-x64.tar.gz` or `pi-n-windows-x64.zip` from [GitHub Releases](https://github.com/zhexusun10/pi-n/releases/latest), verify `SHA256SUMS.txt`, extract, and run `./start.sh` (macOS/Linux) or `start.bat` (Windows). Open <http://127.0.0.1:1421>. Requires Node.js 22.19+ and Git on `PATH` (Git for Windows with Git Bash on Windows). On Linux, Compile also requires `bubblewrap` and unprivileged namespaces, even for shared workspaces.
 
 ### 3. Run or Build from Source
 
@@ -382,7 +384,7 @@ npm run dev
 
 - **Browser workbench:** Open <http://127.0.0.1:1420> in dev mode, or run `npm run build && npm start` and open <http://127.0.0.1:1421>.
 - **Desktop dev (Tauri v2):** `npm run desktop:dev`
-- **Build installers:** `npm run desktop:build` *(supports `--target macos-arm64`, `macos-x64`, or `windows-x64` on the matching OS)*.
+- **Build installers:** `npm run desktop:build`. To specify a target, use e.g. `npm run desktop:build -- --target macos-arm64` (`macos-arm64`, `macos-x64` or `windows-x64` on the matching OS).
 
 ### Use Piⁿ in T3 Code (ACP)
 
@@ -390,7 +392,7 @@ npm run dev
 
 ### Your First 60 Seconds
 
-1. **Bind & sign in** — Choose a project folder under **Workspace → +**. In **Settings**, sign in to your model provider (OAuth browser/device flow, API key, or `npm run pi`) and choose your default `provider/model`.
+1. **Bind & sign in** — Choose a trusted project folder under **Workspace → +**. Direct can load project extensions before you send a message. In **Settings**, sign in to your model provider (OAuth browser/device flow, API key, or `npm run pi`) and choose your default `provider/model`.
 2. **Code in Direct mode** — Send a task directly or use `/goal` with explicit acceptance criteria. Review inline diffs in **File changes** and rerun tests in the docked terminal.
 3. **Scale to Compile mode** — Compile independent workstreams into an execution graph, then review and commit the resulting changes in your repo.
 
@@ -404,8 +406,8 @@ npm run dev
 <details>
 <summary>System requirements &amp; platform isolation notes</summary>
 
-- **Desktop installers:** Network access and model provider auth only.
-- **source builds:** Node.js 22.19+, Git, and npm; source builds also require stable Rust and native toolchains (macOS Xcode Command Line Tools; Windows MSVC Build Tools).
+- **Desktop installers:** macOS 12+ (Apple Silicon or Intel) or Windows x64. Sign in to your model provider. If Git is missing, the app needs network access to download it.
+- **Source builds:** Node.js 22.19+, Git, npm, stable Rust and native build tools (macOS Xcode Command Line Tools; Windows MSVC Build Tools and Git Bash).
 - **[Workspace isolation](docs/user-guide.md#choose-node-workspace-isolation):** Compile has no project size limit. Pi^n adjusts private workspace concurrency to available disk space. Ready shared nodes can still start when a private checkout won't fit. If scheduling pauses, free space on the indicated drive and click **Resume**. macOS uses Seatbelt, Linux uses `bubblewrap` with unprivileged namespaces, and Windows uses separate directories with the current user's filesystem permissions.
 - **Keep screen on:** On macOS and Windows, turn on **Settings → Desktop → Keep screen on** to prevent idle sleep from pausing agents. Off by default.
 
@@ -418,15 +420,15 @@ npm run dev
 | Guide | What it covers |
 | --- | --- |
 | **[User Guide](docs/user-guide.md)** | Everyday workflow, steering controls, slash commands, workspace isolation, and recovery |
-| **[Benchmarks](benchmark/README.md)** | Blind pairwise Planner evaluations, end-to-end Ambient Hook checks, and offline reproduction |
+| **[Benchmarks](benchmark/README.en.md)** | Blind pairwise Planner evaluations, end-to-end Ambient Hook checks, and offline reproduction |
 | **[Contributing](CONTRIBUTING.md)** | Development setup and targeted test suites |
 | **[Security](SECURITY.md)** | Security boundaries and vulnerability reporting |
 
 ## References
 
-- Pan, M. Z., Yang, S., Arabzadeh, N., Chiang, W.-L., Stoica, I., & Zaharia, M. (2026). *Coding Agents Harness Tax* (*HarnessTax: How Much Does Harness Matter for Coding Agents?*). Arena.ai. <https://arena.ai/blog/coding-agents-harness-tax>
+- Pan, M. Z., Yang, S., Arabzadeh, N., Chiang, W.-L., Stoica, I., & Zaharia, M. (2026). *HarnessTax: How Much Does Harness Matter for Coding Agents?* Arena.ai. <https://arena.ai/blog/coding-agents-harness-tax>
 - Li, Y., Zhou, Y., Teng, Y. L., Yang, F., Deng, Y., Lyu, Z., Dong, X., Chen, F., & An, B. (2026). *Finding the Right Fit: Model-Harness Interactions across Agent Tasks*. arXiv:2610.00917v1. <https://arxiv.org/html/2610.00917v1>
 
 ## License
 
-Original Pi<sup>n</sup> code is licensed under the [MIT License](LICENSE), copyright © 2026 Sun Zhe-xu. The upstream `pi/` submodule is governed by its own [MIT license](pi/LICENSE). Bundled plugins and third-party dependencies retain their respective licenses.
+Original Pi<sup>n</sup> code is licensed under the [MIT License](LICENSE), copyright © 2026 Sun Zhe-xu. The upstream `pi/` submodule is governed by its own [MIT license](https://github.com/earendil-works/pi/blob/145f6b3a1f9239e82e587ad60a17290227ae1b55/LICENSE). Bundled plugins and third-party dependencies retain their respective licenses.

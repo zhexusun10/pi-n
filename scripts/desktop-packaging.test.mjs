@@ -781,7 +781,6 @@ test('macOS nested signer identifies Mach-O binaries, excludes Java classes, and
   assert.equal(foundBundled[0], trackedPiPrebuild);
   assert.equal(foundBundled.at(-1), mainBin);
 
-  // Re-sealing updates `.pi-n-pi-runtime-manifest.json` after signing mutates a bundled prebuild.
   const bundledPiRoot = join(app, 'Contents', 'Resources', 'runtime', 'pi');
   const bundledManifestPath = join(bundledPiRoot, BUNDLED_PI_MANIFEST_FILE);
   writeFileSync(bundledManifestPath, '{}\n');

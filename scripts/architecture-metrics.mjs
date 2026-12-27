@@ -1,6 +1,4 @@
 // npm run --silent architecture:metrics -- [--compare REV] [--feature REV[,REV...]]
-// Audit: --compare 6c4890da --feature 88c9f112,4453306a,6c4890da
-//   --feature afae43e6,a7e93157 --feature 62891fa8,338b486a
 // One --feature per reviewed set of commits. Without --compare, --feature
 // shows change breadth versus HEAD. With no options, Git is not needed.
 // Tests share the same walkers. Never check out or execute historical code.

@@ -50,10 +50,7 @@ impl Owner {
     }
 
     pub(super) fn for_request(request: &PiRequest<'_>) -> Option<Self> {
-        let (_, run) = request
-            .environment
-            .iter()
-            .find(|(key, _)| *key == "PI_N_ACTIVE_RUN_ID")?;
+        let run = request.binding.run_id.as_deref()?;
         Some(Self::new(
             request.session_dir.parent()?.parent()?.into(),
             run,

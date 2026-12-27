@@ -110,6 +110,15 @@ export function extractChangelogNotes(changelogText, version) {
   return body || null;
 }
 
+// GitHub shows the same leading notice as the in-app updater, above the downloads.
+export function releaseUpgradeNotice(changelogText, version) {
+  const notes = extractChangelogNotes(changelogText, version);
+  const notice = notes?.split('\n### ', 1)[0].trim();
+  if (notice?.startsWith('### Upgrade notice\n')) return `${notice}\n`;
+  if (normalizeVersion(version) === '3.0.0') throw new Error('Missing 3.0.0 upgrade notice in CHANGELOG.md');
+  return '';
+}
+
 /**
  * Validate a Tauri minisign public key string (base64-encoded 2-line minisign `.pub` payload,
  * matching `tauri-plugin-updater`'s `pubkey` config format).

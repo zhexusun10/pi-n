@@ -128,18 +128,27 @@ fn fallback_macos_osascript_notification(
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ForegroundReason {
+    OtherConversation,
+    OtherWorkspace,
+}
+
 fn suppress_desktop_notification(
     platform: &str,
-    is_other_workspace: Option<bool>,
+    foreground_reason: Option<ForegroundReason>,
     is_foreground: impl FnOnce() -> bool,
 ) -> bool {
-    let allow_in_foreground =
-        matches!(platform, "macos" | "windows") && is_other_workspace == Some(true);
+    let allow_in_foreground = match foreground_reason {
+        Some(ForegroundReason::OtherConversation) => true,
+        Some(ForegroundReason::OtherWorkspace) => matches!(platform, "macos" | "windows"),
+        None => false,
+    };
     !allow_in_foreground && is_foreground()
 }
 
-/// Sends a native OS notification when the window is not in the foreground,
-/// or when a run in another workspace completes on macOS or Windows.
+/// Sends a native OS notification for a background window or conversation.
 /// Returns `Ok(true)` if dispatched and `Ok(false)` if suppressed.
 #[tauri::command]
 pub(crate) async fn send_desktop_notification(
@@ -149,9 +158,9 @@ pub(crate) async fn send_desktop_notification(
     body: String,
     run_id: Option<String>,
     sound: Option<bool>,
-    is_other_workspace: Option<bool>,
+    foreground_reason: Option<ForegroundReason>,
 ) -> Result<bool, String> {
-    if suppress_desktop_notification(std::env::consts::OS, is_other_workspace, || {
+    if suppress_desktop_notification(std::env::consts::OS, foreground_reason, || {
         window.is_focused().unwrap_or(false)
             && window.is_visible().unwrap_or(false)
             && !window.is_minimized().unwrap_or(false)
@@ -407,23 +416,21 @@ mod tests {
     }
 
     #[test]
-    fn desktop_notification_policy_allows_foreground_only_for_other_workspaces_on_supported_platforms(
-    ) {
-        for (platform, suppress_other_in_foreground) in
+    fn desktop_notification_policy_allows_other_conversations_in_foreground() {
+        for (platform, suppress_other_workspace) in
             [("macos", false), ("windows", false), ("linux", true)]
         {
-            assert_eq!(
-                suppress_desktop_notification(platform, Some(true), || true),
-                suppress_other_in_foreground,
-                "other workspace in foreground on {platform}",
-            );
-            for workspace in [None, Some(false)] {
-                assert!(suppress_desktop_notification(platform, workspace, || true));
-            }
-            for workspace in [None, Some(false), Some(true)] {
-                assert!(!suppress_desktop_notification(platform, workspace, || {
-                    false
-                }));
+            for (reason, suppress_focused) in [
+                (None, true),
+                (Some("otherConversation"), false),
+                (Some("otherWorkspace"), suppress_other_workspace),
+            ] {
+                let suppress = |focused| {
+                    let reason = serde_json::from_value(serde_json::json!(reason)).unwrap();
+                    suppress_desktop_notification(platform, reason, || focused)
+                };
+                assert_eq!(suppress(true), suppress_focused, "{platform} {reason:?}");
+                assert!(!suppress(false), "{platform} {reason:?}");
             }
         }
     }

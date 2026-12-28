@@ -29,7 +29,8 @@ fn publish(service: &Service) {
 }
 
 fn drain(service: &Arc<Service>) -> mpsc::Receiver<(Lifecycle, ApiResult<()>)> {
-    let mut turn = Lifecycle::acquire(service, true).unwrap();
+    let run = service.runtime.lock().unwrap().state.run_id.clone();
+    let mut turn = Lifecycle::acquire_revision(service, &run).unwrap();
     let service = service.clone();
     let (ready, locked) = mpsc::channel();
     let (done, result) = mpsc::channel();
@@ -40,8 +41,8 @@ fn drain(service: &Arc<Service>) -> mpsc::Receiver<(Lifecycle, ApiResult<()>)> {
         let plan =
             RevisionPlan::prepare(changed, &turn.owner, runtime.state.config.as_ref().unwrap())
                 .unwrap();
-        // No competing commit can enter until the gate has atomically
-        // unlocked the Run in wait (or returned without waiting).
+        // No competing commit can enter until the gate has observed the
+        // generation and released the Run (or returned without waiting).
         ready.send(()).unwrap();
         let outcome = drain_revision(&mut turn, &plan, runtime);
         done.send((turn, outcome)).unwrap();
@@ -176,10 +177,10 @@ fn publication_wake_is_not_permission_to_skip_the_next_writer() {
         })
         .unwrap();
     let merger = begin_merger(&mut runtime);
-    let changed = runtime.revision_barrier.changed.clone();
-    let (mut runtime, _) = changed
-        .wait_timeout_while(runtime, Duration::from_secs(5), |rt| !rt.state.paused)
-        .unwrap();
+    let observed = runtime.changes.observe();
+    drop(runtime);
+    assert!(observed.wait_until(std::time::Instant::now() + Duration::from_secs(5)));
+    let mut runtime = service.runtime.lock().unwrap();
     assert!(runtime.state.paused, "did not re-evaluate affected writers");
     assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
     runtime

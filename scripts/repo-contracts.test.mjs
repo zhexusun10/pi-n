@@ -365,6 +365,7 @@ function assertHostCapabilities(files) {
       'engine/acp/compile.mjs': ['openAcpTranscriptWriter'],
       'engine/pi-cli-compat.ts': ['getHostSessionManager'],
       'engine/pi-cli-services.ts': ['claimDraft', 'getHostSessionManager', 'retireSessionWriter'],
+      'engine/pi-session-compat.ts': ['stageCustomTurn'],
     },
     'engine/pi-host-urls': {
       'engine/pi-history-compat.ts': ['hostSessions'],
@@ -408,6 +409,7 @@ test('host-only capabilities stay with their owners, including destructured lazy
     "const { openAcpTranscriptWriter } = await import('../pi-history-compat.ts');",
     "const { readPiSnapshot } = await import('../pi-transcript-compat.ts');",
     "const { claimDraft: claim } = await import('../pi-history-compat.ts');",
+    "const { stageCustomTurn: stamp } = await import('../pi-history-compat.ts');",
     "const { forkAcpTranscript, ...all } = await import('../pi-history-compat.ts');",
     "const all = await import('../pi-history-compat.ts');",
     "export { forkAcpTranscript } from '../pi-history-compat.ts';",

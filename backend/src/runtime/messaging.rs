@@ -314,14 +314,18 @@ impl Runtime {
         let session = reservation.as_ref().and_then(|held| held.prepared_session())
             .ok_or("Missing prepared Pi input")?;
         let state = self.state.nodes.get(node).ok_or("Select a node")?;
+        let writer = self.state.latest_attempt(node)
+            .filter(|writer| writer.session_id == session)
+            .ok_or("The prepared Pi input belongs to another writer")?;
         if !matches!(state.status.as_str(), "completed" | "failed")
             || !state.pending_messages.is_empty() || state.edit_execution_id.is_some()
             || state.feedback_continuation.is_some() || self.launches.contains_key(node)
-            || self.state.latest_attempt(node).is_none_or(|writer| writer.session_id != session)
         {
             return Err("The node is not ready for a prepared Pi input".into());
         }
-        let events = self.intervention_events(node, instruction, images, Some(request), literal_slash, Some(session.into()))?;
+        let receipt = self.before_prepared_call(writer)?;
+        let mut events = self.intervention_events(node, instruction, images, Some(request), literal_slash, Some(session.into()))?;
+        if let Some(receipt) = receipt { events.insert(0, receipt); }
         let mut admitted = None;
         let transfer = || {
             admitted = reservation.take().and_then(|held| held.commit());

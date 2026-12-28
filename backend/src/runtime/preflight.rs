@@ -354,15 +354,14 @@ impl BatchPreflight {
         }
     }
 
-    /// Only the immutable request crosses to a worker. The slot stays
-    /// with the driver and tracks physical ownership until completion.
+    /// End the admission pass outside the Run lock. A pause or Planner hold
+    /// can skip consumption entirely: drop the prepared result (including
+    /// its disk lease) and any unclaimed version before the driver waits.
     pub(crate) fn take_background(&mut self) -> Option<PreflightWork> {
-        let Stage::Requested(request) = &self.stage else { return None };
-        let work = PreflightWork(Arc::clone(request));
-        self.active.push(Arc::clone(request));
-        self.stage = Stage::Idle;
         self.discard_unclaimed();
-        Some(work)
+        let Stage::Requested(request) = std::mem::take(&mut self.stage) else { return None };
+        self.active.push(Arc::clone(&request));
+        Some(PreflightWork(request))
     }
 
     pub(crate) fn receive(&mut self, completed: PreflightResult) {
@@ -380,7 +379,6 @@ impl BatchPreflight {
 
     #[cfg(all(test, feature = "fixture"))]
     pub(crate) fn run_pending(&mut self) -> bool {
-        self.discard_unclaimed();
         let Some(work) = self.take_background() else { return false };
         self.receive(work.execute(false));
         true

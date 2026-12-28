@@ -21,8 +21,9 @@ export function reserveNodeTurn(session: AgentSession, turnId: string) {
   let pending = admitting.get(session);
   if (!pending) admitting.set(session, pending = new Set());
   if (pending.has(turnId) || session.sessionManager.getBranch().some(entry =>
-    entry.type === 'message' && entry.message.role === 'user' &&
-      (Reflect.get(entry.message, SESSION.turnId) === turnId || Reflect.get(entry.message, SESSION.feedbackId) === turnId))) {
+    entry.type === 'custom_message' ? Reflect.get(entry, SESSION.customTurnId) === turnId :
+      entry.type === 'message' && entry.message.role === 'user' &&
+        (Reflect.get(entry.message, SESSION.turnId) === turnId || Reflect.get(entry.message, SESSION.feedbackId) === turnId))) {
     throw new Error('Node turn already delivered or in flight');
   }
   pending.add(turnId);
@@ -83,7 +84,7 @@ export function sessionOpening(session: AgentSession) {
     const images = trigger.messageType === 'user' ? trigger.images : undefined;
     const gate = Promise.withResolvers<Admission | undefined>();
     const finished = gate.promise.then(admission => admission && delivering.run(true, () =>
-      start(() => admission.ack('started'), trigger.messageType === 'user' ? admission.turnId : undefined)));
+      start(() => admission.ack('started'), admission.turnId)));
     pending = { release: gate.resolve, reject: gate.reject, finished };
     const late = !commands.getStore()?.active;
     writeRawStdout(JSON.stringify({ type: EXECUTION.opening.home, late, goal, images }) + '\n');

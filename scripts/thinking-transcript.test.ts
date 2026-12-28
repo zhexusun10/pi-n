@@ -809,7 +809,7 @@ test("consecutive transcript errors render as a compact counted card with full e
 
 test("live activity summary bars show activity icons instead of a spinner", () => {
   const activities: Array<[TranscriptItem, string, string]> = [
-    [{ id: "thought", type: "thinking", role: "assistant", status: "running" }, "sparkles", "思考"],
+    [{ id: "thought", type: "thinking", role: "assistant", status: "running" }, "thought-bubble", "思考"],
     [{ id: "command", type: "tool_call", role: "assistant", toolName: "bash", status: "running" }, "square-terminal", "1 条命令"],
   ];
   for (const [child, icon, label] of activities) {

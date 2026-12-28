@@ -223,6 +223,78 @@ fn parked_rpc_drains_startup_diagnostics_on_input_failure() {
     assert!(!error.contains("private"));
 }
 
+// A command and an idle read share a bounded reader. If the command
+// outlives its last poll, the read cannot get past an undrained pipe.
+fn command_host() -> ParkedHost {
+    let mut host = rpc_host(r#"
+        import { createInterface } from 'node:readline';
+        const respond = id => console.log(JSON.stringify({type:'response', id, success:true}));
+        let stalled, probe;
+        createInterface({input: process.stdin}).on('line', line => {
+            const {id, type, message, cancelled} = JSON.parse(line);
+            if (type === 'prompt' && message.includes('/delegate')) {
+                console.log(JSON.stringify({type:'pi_n_home_opening', goal:'prepared', late:false}));
+            } else if (type === 'prompt' && message.includes('/stall')) {
+                stalled = id;
+            } else if (type === 'get_commands') {
+                for (let i = 0; i < 512; i++) console.log('{"type":"diagnostic"}');
+                if (!stalled) return respond(id);
+                probe = id;
+                console.log(JSON.stringify({type:'extension_ui_request',method:'confirm',id:'late'}));
+            } else if (type === 'extension_ui_response' && id === 'late' && cancelled) {
+                respond(stalled);
+                respond(probe);
+            } else respond(id);
+        });
+    "#);
+    host.channels.parked.store(true, Ordering::Release);
+    host.commands.catalog(json!({"data":{"commands":[
+        {"source":"extension","name":"delegate"}, {"source":"extension","name":"stall"}
+    ]}})).unwrap();
+    host
+}
+
+#[test]
+fn delegated_command_releases_the_reader_before_the_opening_is_consumed() {
+    let mut host = command_host();
+    let mut command = json!({"operation":"execute","text":"/delegate","commandId":uuid::Uuid::new_v4()});
+    host.commands.command(&host.channels, &command).unwrap();
+    command["operation"] = json!("poll");
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let reply = host.commands.command(&host.channels, &command).unwrap();
+        if reply["status"] == "complete" {
+            assert_eq!(reply["opening"]["goal"], "prepared");
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let probe = host.commands.read(&host.channels, json!({"type":"get_commands"})).unwrap();
+    probe.wait(Duration::from_secs(2)).unwrap();
+    assert!(host.channels.parked.load(Ordering::Acquire));
+    assert!(host.commands.pending(), "parking output must not revoke the opening");
+    host.retire();
+}
+
+#[test]
+fn cancelled_command_keeps_exclusion_until_the_late_wire_receipt() {
+    let mut host = command_host();
+    let mut command = json!({"operation":"execute","text":"/stall","commandId":uuid::Uuid::new_v4()});
+    host.commands.command(&host.channels, &command).unwrap();
+    command["operation"] = json!("cancel");
+    let reply = host.commands.command(&host.channels, &command).unwrap();
+    assert_eq!(reply["status"], "cancelled");
+    let next = json!({"operation":"execute","text":"/delegate","commandId":uuid::Uuid::new_v4()});
+    assert!(host.commands.command(&host.channels, &next).is_err(), "the first handler is still running");
+    let probe = host.commands.read(&host.channels, json!({"type":"get_commands"})).unwrap();
+    probe.wait(Duration::from_secs(2)).unwrap();
+    assert!(host.channels.parked.load(Ordering::Acquire));
+    assert!(!host.channels.display.waiting_for_user());
+    assert!(host.commands.command(&host.channels, &next).is_ok());
+    host.retire();
+}
+
 #[test]
 fn parked_rpc_forwards_abort_and_restores_the_previous_reader_mode() {
     let mut host = rpc_host(r#"

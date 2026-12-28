@@ -59,7 +59,10 @@ pub(in crate::server) fn idle_command(primary: &Arc<Service>, body: &Value) -> A
     saved_session::Access::with(&service, runtime, &session, writer_node.as_deref(), |access| {
         // Only discovery may open a saved transcript. Waiting for the
         // previous command or cancellation is outside the Runtime mutex.
-        let exists = !catalog || idle::has_owner(run, repository, &session)?;
+        let exists = !catalog || matches!(
+            idle::prepare_catalog(run, repository, &session, binding.agent_kind).map_err(ApiError::conflict)?,
+            idle::CatalogTarget::Resident
+        );
         let (file, checkout) = {
             let current = access.command_runtime()?;
             let writer = writer_node.as_deref().and_then(|name| current.state.node_edit_writer(name));

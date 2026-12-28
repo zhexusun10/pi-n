@@ -90,9 +90,10 @@ fn check_owner(runtime: &Runtime, lifecycle: &Lifecycle) -> ApiResult<()> {
 fn drain_revision(
     lifecycle: &mut Lifecycle,
     plan: &RevisionPlan,
-    mut runtime: std::sync::MutexGuard<'_, Runtime>,
+    initial: std::sync::MutexGuard<'_, Runtime>,
 ) -> ApiResult<()> {
-    let changed = runtime.revision_barrier.changed.clone();
+    let service = lifecycle.service.clone();
+    let mut runtime = initial;
     loop {
         check_owner(&runtime, lifecycle)?;
         match plan.gate(&runtime)? {
@@ -120,9 +121,12 @@ fn drain_revision(
             }
             RevisionGate::DrainWriters => lifecycle.pause_for_revision(&mut runtime)?,
         }
-        // Checking the gate and entering wait share one Run lock with
-        // commits, Stop and driver retirement. No source lock is held.
-        runtime = changed.wait(runtime)?;
+        // Gate changes, Stop and driver retirement take this Run lock.
+        // Capture the generation before releasing it, after any own pause.
+        let observed = runtime.changes.observe();
+        drop(runtime);
+        observed.wait();
+        runtime = service.runtime.lock()?;
     }
 }
 

@@ -46,7 +46,12 @@
   z-index: 1;
 }
 
-.app-shell:not(.landing-active) .landing-screen,
+.landing-screen[data-departing] {
+  pointer-events: none;
+  z-index: 2;
+}
+
+.app-shell:not(.landing-active) .landing-screen:not([data-departing]),
 .app-shell.landing-active .workspace-view-wrapper {
   pointer-events: none;
   visibility: hidden;

@@ -136,7 +136,7 @@ test("a rejected Home claim belongs to its repository and cannot resurrect an ab
   goal.open("/b", drafts);
   saveLandingDraft("", "unrelated unbound draft");
   goal.edit("/b", "unrelated", false);
-  assert.equal(first.restore(""), true);
+  assert.equal(first.restore(), true);
   assert.equal(loadLandingDraft(""), "unrelated unbound draft");
   clearLandingDraft("");
   assert.equal(goal.getSnapshot(), "unrelated");
@@ -271,6 +271,33 @@ test("a delayed plugin opening returns only the unsent draft, including edits, i
     assert.deepEqual(drafts.recall(key).images, [newer ? image : edited]);
     assert.equal(drafts.attachment(key), newer ? null : file);
     assert.equal(carry.attachment(main), newer ? file : null);
+  }
+});
+
+test("a detached plugin returns the edited provisional draft to its own Home, including a clear", t => {
+  useDraftStorage(t);
+  const drafts = new ComposerDrafts(), landing = new LandingGoal("/a");
+  const main = ComposerDrafts.viewKey(), key = landingDraftKey("/a");
+  for (const latest of ["edited while waiting", ""]) {
+    const carry = new ComposerDrafts();
+    landing.edit("/a", "original", true);
+    const claim = claimPlannerDraft(drafts, "/a", landing, carry);
+    const image = { type: "image" as const, mimeType: "image/png", data: "YWJj" };
+    const file = { file: new File(["mine"], "note.txt"), imagePreview: null, attachmentId: "new" };
+    if (latest) carry.set(main, latest);
+    else carry.delete(main); // handleComposerChange removes an empty Run slot.
+    carry.setImages(main, [image]);
+    carry.setAttachment(main, file);
+    landing.open("/b", drafts);
+    landing.edit("/b", "other project", true);
+    claim.settle("accepted"); // A receipt without a Run projection.
+    carry.dispose();
+    assert.equal(landing.getSnapshot(), "other project");
+    assert.equal(loadLandingDraft("/a"), latest);
+    landing.open("/a", drafts);
+    assert.equal(landing.getSnapshot(), latest);
+    assert.deepEqual(drafts.recall(key).images, [image]);
+    assert.equal(drafts.attachment(key), file);
   }
 });
 

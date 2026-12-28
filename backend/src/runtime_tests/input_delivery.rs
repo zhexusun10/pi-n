@@ -355,6 +355,24 @@ fn missing_pi_receipt_despite_recorded_model_activity_cannot_repeat_a_turn() {
 }
 
 #[test]
+fn a_prepared_call_must_not_take_an_unread_turn_and_can_claim_a_late_receipt() {
+    let (_tmp, mut rt, file) = direct();
+    let prior = rejection(&mut rt, "old question");
+    let writer = rt.state.latest_attempt("task").unwrap();
+    assert!(rt.before_prepared_call(writer).unwrap_err().contains("undelivered"));
+    let history = fs::read_to_string(&file).unwrap();
+    let tip: serde_json::Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+    let receipt = json!({"type":"message","id":"late","parentId":tip["id"],
+        "message":{"role":"user","content":"transformed","piNTurnId":prior.turn_id()}});
+    fs::write(&file, format!("{history}{receipt}\n")).unwrap();
+    let event = rt.before_prepared_call(writer).unwrap().unwrap();
+    assert!(matches!(&event, EventKind::NodeInputDelivered { execution_id } if execution_id == &prior.execution.id));
+    assert!(rt.input_deferred(writer), "preflight cannot mutate delivery");
+    rt.emit(event).unwrap();
+    assert!(rt.before_prepared_call(rt.state.latest_attempt("task").unwrap()).unwrap().is_none());
+}
+
+#[test]
 fn late_receipt_before_admission_leaves_only_the_queued_suffix_to_dispatch() {
     let (_tmp, mut rt, file) = direct();
     let prior = rejection(&mut rt, "old question");

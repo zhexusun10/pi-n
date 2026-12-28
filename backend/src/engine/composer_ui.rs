@@ -52,10 +52,9 @@ impl CommandUi {
     ) -> Result<(), String> {
         uuid::Uuid::parse_str(command_id).map_err(|_| "Invalid composer command identity")?;
         self.expire(sender);
+        const BUSY: &str = "Another Pi command is still running; wait for it to finish before retrying";
         if self.owner.as_ref().is_some_and(|owner| owner.running) {
-            return Err(
-                "Another Pi command is still running; wait for it to finish before retrying".into(),
-            );
+            return Err(BUSY.into());
         }
         if self
             .owner
@@ -66,11 +65,11 @@ impl CommandUi {
                 "Pi command was already submitted; verify its result before retrying".into(),
             );
         }
+        if self.display.upgrade().is_some_and(|display| !display.try_start_command(rpc_id)) {
+            return Err(BUSY.into());
+        }
         self.cancel_dialogs(sender);
         self.events.clear();
-        if let Some(display) = self.display.upgrade() {
-            display.command_started(rpc_id);
-        }
         self.owner = Some(Owner {
             command_id: command_id.into(),
             rpc_id: rpc_id.into(),
@@ -182,7 +181,9 @@ impl CommandUi {
     pub(crate) fn abandon(&mut self, sender: &mpsc::Sender<String>) {
         self.cancel_dialogs(sender);
         self.events.clear();
-        self.owner = None;
+        if let (Some(display), Some(owner)) = (self.display.upgrade(), self.owner.take()) {
+            display.abandon_command(&owner.rpc_id);
+        }
     }
 
     pub(crate) fn expire(&mut self, sender: &mpsc::Sender<String>) {

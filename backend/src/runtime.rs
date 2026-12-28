@@ -18,6 +18,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod changes;
+pub(crate) use changes::RunChanges;
 mod completion;
 mod context;
 mod creation;
@@ -215,9 +217,9 @@ pub struct Runtime {
     /// Only the active foreground Planner owns this gate. Never persist an
     /// admission permit or hold it while workers execute or publish files.
     pub(crate) planner_batch_gate: std::sync::Weak<std::sync::RwLock<()>>,
-    /// Paired with the owning Run mutex, not the driver's completion queue.
-    /// A revision waits for projected state, never for raw worker receipts.
-    pub(crate) revision_barrier: planning::RevisionBarrier,
+    /// Waiters observe this Runtime only. Neither field is replay evidence.
+    pub(crate) changes: Arc<RunChanges>,
+    unconfirmed_writers: BTreeSet<String>,
     /// Optional live subscriber for the driver's post-task Planner turns.
     pub(crate) review_output: Option<fn(&str)>,
     // Changes whenever the in-memory snapshot changes. The epoch prevents a
@@ -301,7 +303,8 @@ impl Runtime {
             deferred_sidecar: None,
             disk_permits: BTreeMap::new(),
             planner_batch_gate: Default::default(),
-            revision_barrier: Default::default(),
+            changes: Default::default(),
+            unconfirmed_writers: Default::default(),
             review_output: None,
             root: app.root.clone(),
             app,
@@ -337,7 +340,8 @@ impl Runtime {
             self.disk_permits.clear();
         }
         self.projection.state = next;
-        self.revision_barrier.replaced();
+        self.unconfirmed_writers.clear();
+        self.changes.notify();
     }
 
     /// Initialize a detached projection, never a registered Service.
@@ -727,7 +731,7 @@ impl Runtime {
         if has_non_output {
             // COMMIT and reduction succeeded. A single batch may settle
             // writers and start publication; never wake on a partial view.
-            self.revision_barrier.notify();
+            self.changes.notify();
             #[cfg(not(feature = "fixture"))]
             self.prune_launches();
             let events = &self.projection.state.events[prior..];
@@ -775,7 +779,7 @@ impl Runtime {
         });
         for (execution_id, after_bytes, settled) in notifications {
             if settled {
-                self.revision_barrier.confirmed(&execution_id);
+                self.unconfirmed_writers.remove(&execution_id);
                 self.cache.replies.finish(&execution_id);
             }
             crate::committed::RuntimeNotice::Output {

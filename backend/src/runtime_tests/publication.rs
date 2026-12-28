@@ -206,29 +206,12 @@ fn post_publication_revision_rebuilds_from_published_head_and_merges_new_termina
     let (_temp, source, mut runtime) = setup(true, graph.clone());
     let host_head = workspace::git(&source, &["rev-parse", "HEAD"]).unwrap();
     runtime.approve().unwrap();
-    let mut root_job = runtime.jobs().unwrap().remove(0);
-    prepare_edit_job(&mut runtime, &mut root_job);
-    let path = Path::new(&root_job.execution.worktree);
-    fs::write(path.join("root.txt"), "root v1").unwrap();
-    let root_head =
-        workspace::snapshot_node_for_run(path, &source, "root", Some(&runtime.state.run_id))
-            .unwrap();
-    runtime
-        .finish(&root_job.execution, Ok((root_head, "completed".into())))
-        .unwrap();
-    let mut child_job = runtime.jobs().unwrap().remove(0);
-    prepare_edit_job(&mut runtime, &mut child_job);
-    let path = Path::new(&child_job.execution.worktree);
-    fs::write(path.join("child.txt"), "child v1").unwrap();
-    let child_head =
-        workspace::snapshot_node_for_run(path, &source, "child", Some(&runtime.state.run_id))
-            .unwrap();
-    runtime
-        .finish(
-            &child_job.execution,
-            Ok((child_head.clone(), "completed".into())),
-        )
-        .unwrap();
+    let root_job = runtime.jobs().unwrap().remove(0);
+    prepare_edit_job(&mut runtime, &root_job);
+    finish_prepared_turn(&mut runtime, &root_job, "root v1");
+    let child_job = runtime.jobs().unwrap().remove(0);
+    prepare_edit_job(&mut runtime, &child_job);
+    finish_prepared_turn(&mut runtime, &child_job, "child v1");
     assert!(runtime.jobs().unwrap().is_empty());
     let publication = runtime.state.publication.clone().unwrap();
     let published =
@@ -307,50 +290,17 @@ fn post_publication_revision_rebuilds_from_published_head_and_merges_new_termina
         .position(|job| job.execution.node == "root")
         .unwrap();
     let root_job = jobs.remove(root_position);
-    let path = Path::new(&root_job.execution.worktree);
-    workspace::prepare(&source, path, &root_job.execution.before, &[]).unwrap();
-    fs::write(path.join("root.txt"), "root v2").unwrap();
-    let root_head =
-        workspace::snapshot_node_for_run(path, &source, "root", Some(&runtime.state.run_id))
-            .unwrap();
-    runtime
-        .finish(&root_job.execution, Ok((root_head, "completed".into())))
-        .unwrap();
+    prepare_edit_job(&mut runtime, &root_job);
+    finish_prepared_turn(&mut runtime, &root_job, "root v2");
     let extra_job = jobs.remove(0);
     assert_eq!(extra_job.execution.node, "extra");
-    let path = Path::new(&extra_job.execution.worktree);
-    workspace::prepare(&source, path, &extra_job.execution.before, &[]).unwrap();
-    fs::write(path.join("extra.txt"), "extra v1").unwrap();
-    let extra_head =
-        workspace::snapshot_node_for_run(path, &source, "extra", Some(&runtime.state.run_id))
-            .unwrap();
-    runtime
-        .finish(
-            &extra_job.execution,
-            Ok((extra_head.clone(), "completed".into())),
-        )
-        .unwrap();
+    prepare_edit_job(&mut runtime, &extra_job);
+    let extra_head = finish_prepared_turn(&mut runtime, &extra_job, "extra v1");
     let child_job = runtime.jobs().unwrap().remove(0);
     assert_eq!(child_job.execution.node, "child");
     assert_eq!(child_job.execution.before, revision_base);
-    let path = Path::new(&child_job.execution.worktree);
-    workspace::prepare(
-        &source,
-        path,
-        &child_job.execution.before,
-        &child_job.parent_heads,
-    )
-    .unwrap();
-    fs::write(path.join("child.txt"), "child v2").unwrap();
-    let child_head =
-        workspace::snapshot_node_for_run(path, &source, "child", Some(&runtime.state.run_id))
-            .unwrap();
-    runtime
-        .finish(
-            &child_job.execution,
-            Ok((child_head.clone(), "completed".into())),
-        )
-        .unwrap();
+    prepare_edit_job(&mut runtime, &child_job);
+    let child_head = finish_prepared_turn(&mut runtime, &child_job, "child v2");
     assert!(runtime.jobs().unwrap().is_empty());
     let publication = runtime.state.publication.clone().unwrap();
     assert!(publication.heads.contains(&child_head));
@@ -393,14 +343,11 @@ fn published_node_ids_excludes_unpublished_completed_private_nodes() {
     let jobs = runtime.jobs().unwrap();
     let first = jobs.iter().find(|job| job.execution.node == "first").unwrap();
     let second = jobs.iter().find(|job| job.execution.node == "second").unwrap();
-    let first_head = "1111111111111111111111111111111111111111".to_string();
-    let second_head = "2222222222222222222222222222222222222222".to_string();
-    runtime
-        .finish(&first.execution, Ok((first_head.clone(), "done".into())))
-        .unwrap();
-    runtime
-        .finish(&second.execution, Ok((second_head, "done".into())))
-        .unwrap();
+    prepare_edit_job(&mut runtime, first);
+    let first_head = finish_prepared_turn(&mut runtime, first, "first");
+    prepare_edit_job(&mut runtime, second);
+    let second_head = finish_prepared_turn(&mut runtime, second, "second");
+    assert_ne!(first_head, second_head);
     // Only `first` has been published so far; `second` holds an unpublished private head.
     runtime
         .emit(EventKind::PublicationStarted {

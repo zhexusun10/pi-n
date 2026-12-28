@@ -56,11 +56,16 @@ enum Claim<'a> {
     Replace,
 }
 
-fn reserve_saved(
-    run: &str, key: lingering::SessionKey, kind: Option<AgentKind>, claim: Claim<'_>,
-) -> Result<Option<SavedReservation>, String> {
-    let opening = match &claim { Claim::Input { opening, .. } => *opening, Claim::Replace => None };
-    let host = lingering_pool().claim_checked(Some(run), &key, |host| {
+/// All saved writer acquisitions use the same retirement barrier. Being
+/// alive is not permission to use a writer; a failed preparation can leave
+/// a reserved source host waiting for the next borrower to finish fencing it.
+/// The caller holds the session gate, not Runtime or the resident pool lock.
+fn checkout_writer(
+    run: &str, key: &lingering::SessionKey, kind: Option<AgentKind>,
+    check: impl FnOnce(&mut ParkedHost) -> Result<(), String>,
+) -> Result<Option<CheckedWriter>, String> {
+    let mut retire = false;
+    let host = lingering_pool().claim_checked(Some(run), key, |host| {
         let expected = match kind {
             None => Some(PiRole::Planner),
             Some(AgentKind::Node) => Some(PiRole::NodeAgent),
@@ -69,6 +74,42 @@ fn reserve_saved(
         if host.run_id != run || host.commands.attempt.as_ref().map(|a| a.role) != expected {
             return Err("Invalid saved Pi owner".into());
         }
+        retire = host.commands.retiring() || host.exited();
+        if retire { Ok(()) } else { check(host) }
+    })?;
+    let Some((host, checkout)) = host else { return Ok(None) };
+    if retire {
+        resident::retire_checked(host, &checkout)?;
+        return Ok(None);
+    }
+    Ok(Some(CheckedWriter { host: Box::new(host), checkout }))
+}
+
+pub(crate) enum CatalogTarget {
+    Resident,
+    Transcript,
+}
+
+/// Only discovery may open a replacement. A command, poll or cancellation
+/// addressed to the old instance must never trigger this handoff.
+pub(crate) fn prepare_catalog(
+    run: &str, repository: &Path, session: &str, kind: Option<AgentKind>,
+) -> Result<CatalogTarget, String> {
+    let key = lingering::SessionKey::new(repository, session)?;
+    let writer = checkout_writer(run, &key, kind, |host| {
+        if !host.commands.accepts_commands() { return Err("Pi input is reserved".into()); }
+        Ok(())
+    })?;
+    let Some(writer) = writer else { return Ok(CatalogTarget::Transcript) };
+    writer.restore();
+    Ok(CatalogTarget::Resident)
+}
+
+fn reserve_saved(
+    run: &str, key: lingering::SessionKey, kind: Option<AgentKind>, claim: Claim<'_>,
+) -> Result<Option<SavedReservation>, String> {
+    let opening = match &claim { Claim::Input { opening, .. } => *opening, Claim::Replace => None };
+    let writer = checkout_writer(run, &key, kind, |host| {
         if opening.is_none() && host.channels.display.waiting_for_user() {
             return Err("Pi is waiting for user input".into());
         }
@@ -78,16 +119,9 @@ fn reserve_saved(
             Claim::Replace => check_input(host, None, "", None),
         }
     })?;
-    let Some((host, checkout)) = host else {
+    let Some(mut writer) = writer else {
         return if opening.is_some() { Err(EXPIRED.into()) } else { Ok(None) };
     };
-    if host.commands.retiring() {
-        // A previous turn has already fenced this writer. Never reserve
-        // another input on it or launch over an unconfirmed retirement.
-        resident::retire_checked(host, &checkout)?;
-        return Ok(None);
-    }
-    let mut writer = CheckedWriter { host: Box::new(host), checkout };
     if writer.host.commands.direct_reserved() {
         // Another message can join the same paused Direct batch. Its
         // refusal must not roll back the already committed queue fence.
@@ -102,10 +136,6 @@ fn reserve_saved(
         }
         host.commands.admit_opening();
         return Ok(Some(SavedReservation { input: Some(ReservedInput::Prepared(writer)) }));
-    }
-    if writer.host.exited() {
-        writer.retire()?;
-        return Ok(None);
     }
     let reservation_id = Uuid::new_v4().to_string();
     let request = Command::ReserveInput { reservation_id: &reservation_id, opening: false };
@@ -381,9 +411,6 @@ fn check_input(
     host: &mut ParkedHost, opening: Option<(&str, &str)>,
     text: &str, images: Option<&[crate::model::ImageAttachment]>,
 ) -> Result<(), String> {
-    if host.commands.retiring() {
-        return if opening.is_some() { Err(EXPIRED.into()) } else { Ok(()) };
-    }
     if !host.commands.pending() {
         return if opening.is_some() { Err(EXPIRED.into()) } else { Ok(()) };
     }

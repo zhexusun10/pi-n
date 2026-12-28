@@ -3,7 +3,7 @@
 use super::*;
 use crate::api_contract::{ControlAction, ControlRequest};
 use serde_json::{json, Value};
-use std::time::Duration;
+use super::run_lifecycle::compile::{settled_result, CompileError, CompilePhase, CompileProgress};
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -199,21 +199,6 @@ fn select_turn(state: &Snapshot, control: Option<&str>) -> Result<CompileTurn, C
     }
 }
 
-#[derive(Debug)]
-enum CompileError {
-    PublicationFailed,
-    ExecutionFailed(FailureKind),
-    Stopped,
-    Incomplete,
-    Other(String),
-}
-
-impl<T: Into<String>> From<T> for CompileError {
-    fn from(error: T) -> Self {
-        Self::Other(error.into())
-    }
-}
-
 struct Admission {
     revision: Option<String>,
     stopped_graph: Option<Graph>,
@@ -398,91 +383,28 @@ fn finish_run(
     owner: &str,
     cancelled: &AtomicBool,
 ) -> Result<(), CompileError> {
-    wait_for_run(service, owner, cancelled)?;
+    service.wait_for_compile(owner, cancelled, send_progress)?;
     if let Err(error) = retry_cleanup_tasks_with_gc(service, false) {
         eprintln!("ACP Compile cleanup deferred: {error}");
     }
     Ok(())
 }
 
-// 'Planner finished' is not 'Run finished'. The driver owns execution,
-// publication, and any number of subsequent review / rework cycles.
-fn wait_for_run(
-    service: &Service,
-    owner: &str,
-    cancelled: &AtomicBool,
-) -> Result<(), CompileError> {
-    let mut previous = None;
-    let mut cursor = None;
-    loop {
-        let runtime = service.runtime.lock().map_err(|e| e.to_string())?;
-        let state = &runtime.state;
-        if state.run_id != owner {
-            return Err("Compile Run changed".into());
-        }
-        let done =
-            !service.driving.load(Ordering::Acquire) && !service.planning.load(Ordering::Acquire);
-        let outcome = done.then(|| {
-            if cancelled.load(Ordering::SeqCst) {
-                Err(CompileError::Stopped)
-            } else {
-                settled_result(state)
-            }
-        });
-        let changed = cursor != Some(state.event_cursor()) || done;
-        cursor = Some(state.event_cursor());
-        let progress = changed
-            .then(|| graph_progress(state, outcome.as_ref()))
-            .flatten();
-        drop(runtime);
-        // A slow adapter must not block the Run mutex or the stop path.
-        if changed && previous != progress {
-            if let Some(frame) = progress.as_ref() {
-                send(frame.clone());
-            }
-            previous = progress;
-        }
-        if let Some(result) = outcome {
-            return result;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-}
-
-fn graph_progress(state: &Snapshot, outcome: Option<&Result<(), CompileError>>) -> Option<Value> {
-    if state.nodes.is_empty() {
-        return None;
-    }
-    let activity = state.activity_facts();
-    let phase = match outcome {
-        Some(Ok(())) => "completed",
-        Some(Err(CompileError::Stopped)) => "cancelled",
-        Some(Err(_)) => "failed",
-        None if state.review_graph.is_some() => "review",
-        None if activity.publishing || activity.merger_running => "delivery",
-        None => "execution",
+// Only the native adapter knows the wire vocabulary. No Run or signal
+// lock is held while encoding the nodes or writing to a slow pipe.
+fn send_progress(progress: &CompileProgress) {
+    let phase = match progress.phase {
+        CompilePhase::Execution => "execution",
+        CompilePhase::Delivery => "delivery",
+        CompilePhase::Review => "review",
+        CompilePhase::Completed => "completed",
+        CompilePhase::Cancelled => "cancelled",
+        CompilePhase::Failed => "failed",
     };
-    let nodes: Vec<_> = state
-        .nodes
-        .iter()
-        .map(|(id, node)| json!({"id": id, "status": node.status}))
+    let nodes: Vec<_> = progress.nodes.iter()
+        .map(|(id, status)| json!({"id": id, "status": status}))
         .collect();
-    Some(json!({"type":"progress","phase":phase,"nodes":nodes}))
-}
-
-fn settled_result(state: &Snapshot) -> Result<(), CompileError> {
-    let view = state.run_projection();
-    let outcome = state.turn_outcome(view.activity);
-    match outcome.status {
-        TurnStatus::Completed => return Ok(()),
-        TurnStatus::Stopped => return Err(CompileError::Stopped),
-        TurnStatus::Failed if view.capabilities.retry_publication.allowed => {
-            return Err(CompileError::PublicationFailed)
-        }
-        TurnStatus::Failed => Err(outcome.worker_failure.map(CompileError::ExecutionFailed)
-            .unwrap_or_else(|| "Piⁿ Compile failed".into())),
-        TurnStatus::Pending | TurnStatus::AwaitingApproval => Err(CompileError::Incomplete),
-    }
+    send(json!({"type":"progress","phase":phase,"nodes":nodes}));
 }
 
 #[cfg(test)]

@@ -44,7 +44,7 @@ fn dag_removing_last_explicit_workspace_preserves_shared_peer_as_previewed() {
             .is_empty());
         rt.state.run_id.clone()
     };
-    let mut lifecycle = Lifecycle::acquire(&service, true).unwrap();
+    let mut lifecycle = Lifecycle::acquire_revision(&service, &id).unwrap();
     let request = TurnRequest {
         goal: "delete task".into(),
         literal_slash: false,

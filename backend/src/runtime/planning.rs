@@ -5,7 +5,7 @@ use crate::compiler::RevisionDelta;
 mod revision;
 mod target;
 pub(crate) use target::{PlannerIntent, PlannerTargetError, PlannerTurnKind};
-pub(crate) use revision::{RevisionBarrier, RevisionGate, RevisionPlan, RevisionPolicy};
+pub(crate) use revision::{RevisionGate, RevisionPlan, RevisionPolicy};
 
 impl Runtime {
     /// The first durable attempt selects a new Run. A retry is another

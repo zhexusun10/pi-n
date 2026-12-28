@@ -100,9 +100,13 @@ export function usePlannerSession(state: Snapshot, inputs: PlannerInputs, isInit
   type Start = { ready: Promise<Admission | undefined>; stopping?: Promise<void>; mode: PlanMode };
   const pendingStarts = useRef(new Map<string, Start>());
   const lastStart = useRef(0);
-  const beginRun = (mode: PlanMode, revisionId?: string) => {
+  // Home can reserve a stable rendering key without registering a request or Stop target.
+  const nextProvisionalId = () => {
     lastStart.current = Math.max(Date.now(), lastStart.current + 1);
-    const key = revisionId || `pending-${lastStart.current}`;
+    return `pending-${lastStart.current}`;
+  };
+  const beginRun = (mode: PlanMode, revisionId?: string, previewId?: string) => {
+    const key = revisionId || previewId || nextProvisionalId();
     const starts = pendingStarts.current;
     let resolve!: (owner?: Admission) => void;
     const ready = new Promise<Admission | undefined>(done => { resolve = done; });
@@ -229,7 +233,7 @@ export function usePlannerSession(state: Snapshot, inputs: PlannerInputs, isInit
 
   return {
     goal, setGoal, planMode, setPlanMode, routeType, setRouteType, selected, setSelected, selectedMergerId, setSelectedMergerId,
-    planningRecovery, recoveredPlanning, failedPlanning, isPlanning, setIsPlanning, liveWorkRef, beginRun,
+    planningRecovery, recoveredPlanning, failedPlanning, isPlanning, setIsPlanning, liveWorkRef, nextProvisionalId, beginRun,
     stream, plannerRunId, setPlannerStream, queuePlannerStream, hasAttachedRequest: () => attached.current !== null,
     active, publishing, publicationFailed, backendPlanning, plannerRunning, isAgentWorking, transcriptRunId, detach, handleInterrupt,
   };

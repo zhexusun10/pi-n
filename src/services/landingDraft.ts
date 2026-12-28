@@ -197,10 +197,11 @@ export class LandingGoal {
         this.unknown.add(key);
         if (this.key === key) this.notify();
       },
-      restore: (fallback: string) => {
+      // The claim, not the visible editor, owns the return address. An
+      // explicit empty value also matters: the provisional draft was cleared.
+      restore: (value = draft.text) => {
         if (!release() || !token.restorable || (this.key === key && this.current.text) || projectText(key)) return false;
-        restore();
-        const value = draft.text || fallback;
+        if (value === draft.text) restore();
         let baseline = projectText(key);
         if (baseline && baseline !== draft.saved) return false;
         if (value !== baseline) {

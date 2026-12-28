@@ -172,7 +172,11 @@ creates a second notification or Hook result. A committed revision needing
 more work follows normal approval and scheduling. A standalone follow-up
 has its own outcome. ACP and A2A Compile wait for execution, write-back
 and review before returning, even when the workbench can already report
-delivery.
+delivery. `server/run_lifecycle/compile.rs` waits for both live owners
+to release the Run, then reads the same turn outcome as the workbench.
+Cancellation changes the final answer but does not skip cleanup of active
+work. Only changed phases or node statuses produce progress. The adapter
+encodes and writes frames outside the Run lock.
 
 `engine/headless` handles worker lifetime, settlement, provider identities
 and native stdio. Only ACP translates provider IDs into short client aliases.
@@ -646,6 +650,18 @@ messages directly, not synthetic browser requests. The Run projection in
 retry, a revision or a review. It checks the exact failed attempt and pins
 the review observation across preflight. A transport does not get to
 reinterpret a failed review as an ordinary revision.
+
+Foreground admission in `planning_turn/lifecycle/slot.rs` allows up to
+1.5 seconds for a previous Planner to release its slot. Each active
+turn owns its own condition variable. The registry identifies both the
+service and the reserved Run: a new opening can own a different UUID
+before the service changes selection. A waiter releases Runtime before
+sleeping on the registry mutex, then drops the registry before retrying
+in Run → registry order. Wakes do not grant a slot or extend the deadline.
+Recheck revision and workbench identities and the opening's driver
+exclusion before claiming. Automatic review tries once under the Run
+lock; it never waits behind a foreground Planner. Stop requests
+cancellation; only settlement or Drop releases the reservation.
 
 HTTP, ACP, Ambient Hooks and the driver's reserved review converge at
 `planning_turn::run_reserved`. Only HTTP supplies an admission journal
@@ -1249,7 +1265,7 @@ delivery, and recovery does not parse worker logs.
 | Pending | Binding or retry committed with `Started`. Workspace preparation is not delivery. |
 | Observed | `NodeInputObserved` records Pi progress with the first relevant output. It can block replay but is not a receipt. |
 | Deferred | `NodeInputDeferred` commits with `Failed` if delivery is absent or uncertain. |
-| Delivered | `NodeInputDelivered` records a matching Pi user receipt, including late delivery. |
+| Delivered | `NodeInputDelivered` records a matching Pi turn receipt, including late delivery. |
 | Completed | `Finished` closes the turn, including a successful continuation. |
 
 A saved Pi invocation is not a replayable user prompt. Its `Invalidated`
@@ -1258,8 +1274,20 @@ native payload. The queue sequence links that event to the original
 `Started`; retries follow the immutable turn's payload. The Run keeps one
 non-cloneable launch per affected node, pinning the service until the last
 launch leaves it. Only the matching prepared worker may take the host.
-Do not merge a suspended call into a batch or move it to a fork. Without
-the live host or delivery evidence, refuse replay rather than use the title.
+Do not merge a suspended call into a batch or move it to a fork. A previous
+turn can be unread even with an empty FIFO. Reconcile its writer before
+committing the new call: refuse a required replay and include a verified
+late receipt in the claim transaction. Without the live host or delivery
+evidence, refuse replay rather than use the title.
+
+For a native Direct or node trigger, Pi may persist a `custom_message`
+instead of a user. The queue binds the actual trigger object until
+`message_end`. After listeners return, the isolated manager stamps the
+synchronous append with `piNCustomTurnId` on the entry, never in its
+content or plugin details. This is the same immutable turn UUID. Only a
+native claim permits this receipt, at its recorded byte cursor and on the
+active branch. A provider failure after this append can resume without
+running the plugin again. A custom message alone proves nothing.
 
 The adapter rejects duplicate in-flight and persisted openings, including
 deferred prompts during `agent_settled`. An extension can rewrite content
@@ -1410,11 +1438,19 @@ waiter even if no work was scheduled. It does not create another scheduling
 request. Review and final cleanup require an empty pass with no outstanding
 workers and no newer wakeup.
 
-A Planner revision waits on the Run mutex and a separate condition
-variable, not the driver's work queue. A worker receipt is too early:
-the writer still owns its inputs until the terminal batch commits.
-Non-output commits, projection replacement, Planner cancellation and
-driver retirement wake the revision. Each wake rechecks the Run, Stop
+Runtime owns a separate change generation in `runtime/changes.rs`. It
+advances on committed non-output batches, projection replacement, owner
+transitions and cancellation or uncertain writer results. Output-only
+batches and driver work requests do not advance it. Capture the generation
+under the Run lock before checking live owners. Release the Run lock
+before waiting; a change during a slow progress write is already visible
+when the observer returns. Never acquire Runtime under the signal mutex.
+Published result launches use the same signal with a two-second deadline
+only during completed-driver teardown, then recheck identity and ownership.
+
+A Planner revision does not wait on the driver's work queue. A worker
+receipt is too early: the writer still owns its inputs until the terminal
+batch commits. Each wake rechecks the Run, Stop
 and `RevisionPlan::gate` before taking the source lock. Commit rechecks
 the gate again under both locks. Neither waiting nor notification
 requests another dispatch.

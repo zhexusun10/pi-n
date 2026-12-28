@@ -406,6 +406,66 @@ fn checkpoint_import_replays_only_the_selected_path_and_resumes_independently() 
     assert_eq!(fs::read(path).unwrap(), original);
 }
 
+fn custom_opening_source() -> (tempfile::TempDir, Runtime, PathBuf) {
+    let (temp, runtime, path) = source();
+    let original = fs::read_to_string(&path).unwrap();
+    let records = format!("{}\n", original.lines().next().unwrap())
+        + &line(json!({"type":"custom_message","id":"call","parentId":null,"customType":"plugin",
+            "display":false,"content":"private opening","piNCustomTurnId":"one"}))
+        + &reply("a1", "call", 10, "Initial reply")
+        + &line(json!({"type":"message","id":"u2","parentId":"a1","message":{
+            "role":"user","timestamp":15,"content":[{"type":"text","text":"Follow-up"},
+                {"type":"image","mimeType":"image/png","data":"AAAA"}]}}))
+        + &reply("a2", "u2", 20, "Second reply");
+    fs::write(&path, records).unwrap();
+    (temp, runtime, path)
+}
+
+#[test]
+fn direct_custom_opening_keeps_the_first_typed_followup_in_branch_history() {
+    let (_temp, runtime, _) = custom_opening_source();
+    for mode in ["serial", "graph"] {
+        let fork = import(&runtime, None, mode).unwrap();
+        let EventKind::ConversationBranched { execution_id, opening_timestamp, .. } =
+            &fork.events.last().unwrap().kind else { panic!("missing branch") };
+        let log = runtime.store.execution_log_page(&fork.run_id, execution_id, 0, 10000).unwrap();
+        assert!(log.content.contains("Follow-up"), "{mode}: {}", log.content);
+        assert!(!log.content.contains("private opening"));
+        assert!(opening_timestamp.is_none());
+        assert!(!fork.events.iter().any(|e| matches!(e.kind, EventKind::Routed { images: Some(_), .. })));
+    }
+}
+
+#[test]
+fn direct_custom_opening_does_not_let_a_followup_edit_replace_the_task() {
+    let (_temp, runtime, path) = custom_opening_source();
+    let writer = &runtime.state.executions[0];
+    let branch = crate::session_branch::prepare_node_user_branch(
+        path.parent().unwrap(), &writer.session_id, std::path::Path::new(&writer.worktree), "Follow-up", 11, 20, None,
+    ).unwrap();
+    assert!(branch.first_in_execution);
+    assert!(!branch.first_user_turn);
+}
+
+#[test]
+fn direct_sidebar_fork_stops_before_a_custom_turn_without_a_completed_reply() {
+    let (_temp, runtime, path) = source();
+    let records = fs::read_to_string(&path).unwrap()
+        + &line(json!({"type":"custom_message","id":"meta","parentId":"a2","customType":"plugin",
+            "display":false,"content":"setup","details":{"piNCustomTurnId":"not a receipt"}}))
+        + &line(json!({"type":"custom_message","id":"pending","parentId":"meta","customType":"plugin",
+            "display":false,"content":"pending input","piNCustomTurnId":"two"}));
+    fs::write(&path, &records).unwrap();
+    for mode in ["serial", "graph"] {
+        let fork = import(&runtime, None, mode).unwrap();
+        let (file, _) = session_export::main_session_file(&runtime.root, &fork).unwrap().unwrap();
+        let saved = fs::read_to_string(file).unwrap();
+        assert!(saved.contains("setup"));
+        assert!(!saved.contains("pending input"), "{mode}");
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), records);
+}
+
 #[test]
 fn fork_background_bash_replays_only_delivered_results_on_the_selected_path() {
     let (_temp, runtime, path) = source();

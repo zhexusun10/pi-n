@@ -24,7 +24,7 @@ pub(in crate::server) fn review_after_delivery(
         if config.engine != "pi" {
             return Ok(false);
         }
-        let Some(mut lifecycle) = Lifecycle::try_acquire_locked(service, &runtime, true)? else {
+        let Some(mut lifecycle) = Lifecycle::try_review_locked(service, &runtime, owner)? else {
             // The existing Planner owns the graph. The driver waits for it
             // to settle before considering its resulting delivery.
             return Ok(true);

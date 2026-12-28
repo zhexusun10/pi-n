@@ -4,6 +4,8 @@ use crate::model::RunPhase;
 use super::*;
 use std::collections::HashMap;
 
+mod slot;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::server) enum StopScope {
     Planner,
@@ -12,13 +14,21 @@ pub(in crate::server) enum StopScope {
 
 // Register the actual owner. A new Run can be admitted before the service's
 // previous selection is replaced, so the busy bit alone cannot identify it.
-#[derive(Default)]
 struct ActiveTurn {
+    // The service may still be displaying a different Run until publication.
+    service: Weak<Service>,
+    released: Arc<Condvar>,
     stop: Option<StopScope>,
     // Only discover a turn after publication. The same lifecycle that owns
     // cancellation also retires this hint on completion, failure or unwind.
     published: Option<(PathBuf, String)>,
 }
+impl ActiveTurn {
+    fn belongs_to(&self, service: &Service) -> bool {
+        std::ptr::eq(self.service.as_ptr(), service)
+    }
+}
+
 type ActiveTurns = HashMap<String, ActiveTurn>;
 fn active_turns() -> &'static Mutex<ActiveTurns> {
     static ACTIVE: OnceLock<Mutex<ActiveTurns>> = OnceLock::new();
@@ -51,14 +61,14 @@ pub(in crate::server) fn cancel_planning(
     }
     let run_id = &runtime.state.run_id;
     let mut active = active_turns().lock()?;
-    if let Some(turn) = active.get_mut(run_id) {
+    if let Some(turn) = active.get_mut(run_id).filter(|turn| turn.belongs_to(service)) {
         let status = &mut turn.stop;
         // A conversation Stop cannot downgrade an existing Run-wide Stop.
         if *status != Some(StopScope::Run) {
             *status = Some(scope);
         }
         // Planner-only Stop has no Run event to wake a draining revision.
-        runtime.revision_barrier.notify();
+        runtime.changes.notify();
         // Mark the process owner even for Run-wide Stop. A process may still
         // be between the pre-launch check and native process registration.
         // The lifecycle already owns cancellation (including the launch
@@ -87,61 +97,13 @@ pub(in crate::server) struct Lifecycle {
     pub(super) service: Arc<Service>,
     pub(super) owner: String,
     revision: bool,
+    changes: Arc<crate::runtime::RunChanges>,
     pub(super) review: Option<ReviewTarget>,
     pause_sequence: Option<i64>,
     released: bool,
 }
 
 impl Lifecycle {
-    pub(in crate::server) fn acquire(service: &Arc<Service>, revision: bool) -> ApiResult<Self> {
-        // Allow an interrupted predecessor up to 1.5 s to finish.
-        for _ in 0..30 {
-            if !revision && service.driving.load(Ordering::SeqCst) {
-                break;
-            }
-            if !service.planning.load(Ordering::SeqCst) {
-                let runtime = service.runtime.lock()?;
-                if let Some(turn) = Self::try_acquire_locked(service, &runtime, revision)? {
-                    return Ok(turn);
-                }
-            }
-            thread::sleep(std::time::Duration::from_millis(50));
-        }
-        Err(ApiError::conflict("Another operation is running"))
-    }
-
-    pub(super) fn try_acquire_locked(
-        service: &Arc<Service>,
-        runtime: &Runtime,
-        revision: bool,
-    ) -> ApiResult<Option<Self>> {
-        if service.planning.load(Ordering::SeqCst)
-            || (!revision && service.driving.load(Ordering::SeqCst))
-        {
-            return Ok(None);
-        }
-        let state = &runtime.state;
-        let owner = if !revision && (state.run_id.is_empty() || !state.events.is_empty()) {
-            Uuid::new_v4().to_string()
-        } else {
-            state.run_id.clone()
-        };
-        let mut active = active_turns().lock()?;
-        if active.contains_key(&owner) {
-            return Ok(None);
-        }
-        active.insert(owner.clone(), ActiveTurn::default());
-        service.planning.store(true, Ordering::SeqCst);
-        Ok(Some(Self {
-            service: service.clone(),
-            owner,
-            revision,
-            review: None,
-            pause_sequence: None,
-            released: false,
-        }))
-    }
-
     pub(in crate::server) fn publish_identity(&self, root: &std::path::Path, planning_id: &str) {
         let mut active = active_turns().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(turn) = active.get_mut(&self.owner) {
@@ -197,17 +159,23 @@ impl Lifecycle {
         let mut active = active_turns()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let stop = active.remove(&self.owner).and_then(|turn| turn.stop);
+        let turn = active.remove(&self.owner);
         crate::process_control::clear_owner_stop(&crate::process_control::planning_owner(
             &self.owner,
         ));
         self.service.planning.store(false, Ordering::SeqCst);
         self.released = true;
+        // Admission waiters use the registry lock, never the driver's work
+        // signal. Only the predecessor they observed can release them.
+        if let Some(turn) = &turn {
+            turn.released.notify_all();
+        }
         drop(active);
         // Even an unscheduled finish or unwinding reservation releases
         // the hold that can be the driver's only remaining wait condition.
+        self.changes.notify();
         planner_released(&self.service);
-        stop
+        turn.and_then(|turn| turn.stop)
     }
 
     pub fn finish(mut self, mut result: TurnResult) -> TurnResult {

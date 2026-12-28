@@ -25,7 +25,7 @@ pub(super) fn graph() -> Graph {
 }
 
 pub(super) fn start(service: &Arc<Service>, config: &Config) -> (Lifecycle, Turn) {
-    let lifecycle = Lifecycle::acquire(service, false).unwrap();
+    let lifecycle = Lifecycle::acquire_opening(service, None).unwrap();
     let request =
         TurnRequest::literal_message("work".into(), config.clone(), None, "graph", None).unwrap();
     let turn = submission::publish_turn(&lifecycle, request, PendingAdmission::default()).unwrap();

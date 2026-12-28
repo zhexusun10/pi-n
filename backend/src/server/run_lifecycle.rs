@@ -4,8 +4,47 @@
 use crate::model::RunPhase;
 use super::*;
 use std::sync::MutexGuard;
+use std::time::{Duration, Instant};
+
+#[cfg(not(feature = "fixture"))]
+pub(super) mod compile;
+#[cfg(test)]
+mod tests;
 
 impl Service {
+    /// The driver can briefly outlive the publication it just completed.
+    /// Only wait for teardown, never for execution, planning or a new Run.
+    /// Return the checked guard so the caller can reserve the result atomically.
+    pub(super) fn result_launch_runtime(&self, owner: &str) -> ApiResult<MutexGuard<'_, Runtime>> {
+        let busy = || ApiError::conflict(
+            "Wait for the Run driver/Planner before launching its published result",
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        if self.planning.load(Ordering::Acquire) {
+            return Err(busy());
+        }
+        loop {
+            let runtime = self.runtime.lock()?;
+            if runtime.state.run_id != owner {
+                return Err(ApiError::conflict("Run changed before launching its result"));
+            }
+            if self.planning.load(Ordering::Acquire) {
+                return Err(busy());
+            }
+            if !self.driving.load(Ordering::Acquire) {
+                return Ok(runtime);
+            }
+            if runtime.state.phase != RunPhase::Completed || runtime.active() || Instant::now() >= deadline {
+                return Err(busy());
+            }
+            let observed = runtime.changes.observe();
+            drop(runtime);
+            if !observed.wait_until(deadline) {
+                return Err(busy());
+            }
+        }
+    }
+
     /// Complete the event transaction under the Run mutex. Keep expensive
     /// sidecar merges synchronous with the worker, not with Stop and polling.
     /// Flush even if a later operation failed after committing a prefix.
@@ -86,10 +125,16 @@ impl RunLifecycle {
     pub(super) fn driver_finished(service: &Arc<Service>, owner: &str, allow_restart: bool) {
         let locked = service.runtime.lock();
         service.driving.store(false, Ordering::SeqCst);
-        let Ok(runtime) = locked else { return };
-        // An unconfirmed publication leaves the phase unchanged. A waiting
-        // revision must also observe loss of the driver, not just events.
-        runtime.revision_barrier.notify();
+        // Retirement may be the only change after an unconfirmed publication.
+        // Wake observers even if the next lock acquisition will report poison.
+        let runtime = match locked {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                error.get_ref().changes.notify();
+                return;
+            }
+        };
+        runtime.changes.notify();
         // Follow-ups or a durable publication may have arrived while the old
         // driver was draining output. Never resume after a writer failure.
         let state = &runtime.state;

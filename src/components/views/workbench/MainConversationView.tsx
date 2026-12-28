@@ -13,6 +13,7 @@ import { openingEdit } from "../../../services/conversationBranch";
 import type { ViewScrollState } from "../../../services/conversationScroll";
 import type { PlannerStreamState } from "../../../services/plannerStream";
 import type { SubmitMessage } from "../../../features/conversation/application/submission";
+import { WorkbenchSessionContext } from "../../../hooks/useWorkbenchSession";
 import { PromptBox } from "../../ui/chatgpt-prompt-input";
 import { MarkdownRenderer } from "../../MarkdownRenderer";
 import { ConversationBranches } from "../../ConversationBranches";
@@ -239,6 +240,9 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   onContinuePlanner,
   mainComposerDisabled,
 }) => {
+  // Startup dialogs still belong to Home. The conversation is visible,
+  // but cannot address a Run or accept another input until selection commits.
+  const selectingHome = !!React.useContext(WorkbenchSessionContext);
   // A restored opening prompt may only have a run creation record, not a local message.
   const inherited = React.useContext(ConversationBranches)?.inherited;
   const firstEvent = state.events[0];
@@ -590,7 +594,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
         onChange={handleComposerChange}
         layoutId="conversation-composer"
         repository={config?.repository}
-        runId={state.runId}
+        runId={selectingHome ? undefined : state.runId}
         node={isSerialExecution ? state.graph.nodes[0]?.id : undefined}
         nodeSessionId={isSerialExecution ? serialExecution?.sessionId : undefined}
         conversationModel
@@ -599,7 +603,8 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
         draftKey={composerDraftKey}
         destination={destination}
         onSubmit={submitComposerMessage}
-        isWorking={isMainViewWorking}
+        isBusy={selectingHome}
+        isWorking={!selectingHome && isMainViewWorking}
         onInterrupt={onInterrupt}
         onWithdraw={withdrawMessages}
         onSendQueued={sendQueuedMessage}

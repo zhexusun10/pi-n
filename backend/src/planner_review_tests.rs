@@ -667,7 +667,7 @@ fn post_task_review_waits_for_the_planner_and_respects_a_newer_pause() {
     };
 
     // A foreground revision can take the slot after the driver's idle check.
-    let foreground = Lifecycle::acquire(&service, true).unwrap();
+    let foreground = Lifecycle::acquire_revision(&service, &run).unwrap();
     assert!(planning_turn::review_after_delivery(&service, &run).unwrap());
     assert!(service.runtime.lock().unwrap().pending_review().is_some());
     drop(foreground);

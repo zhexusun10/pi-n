@@ -123,7 +123,9 @@ jobs:
         timeout-minutes: 4
         run: node scripts/cargo.mjs test --manifest-path backend/Cargo.toml --no-default-features --lib linux_sandbox::tests
       - name: Verify prewarm and shared native runtime acceptance
-        timeout-minutes: 15
+        # Serial native sessions plus the Rust build: Intel macOS reached
+        # only 37 of 71 cases in 15 minutes. Keep per-case deadlines in Node.
+        timeout-minutes: ${{ runner.os == 'Linux' && 20 || 35 }}
         run: npm run test:prewarm
       - name: Verify macOS filesystem policy with real child processes
         if: runner.os == 'macOS'

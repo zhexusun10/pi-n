@@ -1252,7 +1252,8 @@ test('a parked session admits autonomous extension input once and lets Pi queue 
   directSource(t);
   const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
-  const h = await createHarness({ host: { transport: 'mailbox' } });
+  const manager = (await getHostSessionManager()).inMemory();
+  const h = await createHarness({ host: { transport: 'mailbox' }, sessionManager: manager });
   t.after(() => h.cleanup());
   const events: string[] = [];
   const options = { source: 'rpc' as const, preflightResult: (kind: string) => events.push(kind) };
@@ -1294,9 +1295,19 @@ test('a parked session admits autonomous extension input once and lets Pi queue 
     [turnId, undefined]);
   await assert.rejects(resume(true), /No suspended/);
   await park();
-  const custom = h.session.sendCustomMessage({ customType: 'timer', content: 'private', display: false }, { triggerTurn: true });
+  const customId = '22222222-2222-4222-8222-222222222222';
+  const payload = { customType: 'timer', content: 'private', display: false, details: { piNCustomTurnId: 'plugin data' } };
+  await h.session.sendCustomMessage(payload);
+  const custom = h.session.sendCustomMessage(payload, { triggerTurn: true });
   h.setResponses([fauxAssistantMessage('three')]);
-  await Promise.all([resume(true, '22222222-2222-4222-8222-222222222222'), custom]);
+  await Promise.all([resume(true, customId), custom]);
+  await h.session.sendCustomMessage(payload);
+  const entries = manager.getBranch().filter(e => e.type === 'custom_message' && e.customType === 'timer');
+  assert.deepEqual(entries.map(e => Reflect.get(e, 'piNCustomTurnId')), [undefined, customId, undefined]);
+  assert.ok(entries.every(e => Reflect.get(e, 'details') === payload.details));
+  assert.ok(!JSON.stringify(h.session.messages).includes(customId));
+  await assert.rejects(h.session.prompt(mailboxFrame({ kind: 'nodeTurn', literal: true, text: 'duplicate', turnId: customId }),
+    options), /already delivered/);
   assert.deepEqual(events, ['started', 'started']);
   assert.equal(h.eventsOfType('agent_start').length, 2);
 });

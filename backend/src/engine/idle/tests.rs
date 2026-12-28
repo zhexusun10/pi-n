@@ -110,6 +110,7 @@ fn a_committed_direct_queue_keeps_one_reservation_until_launch() {
     assert!(held.commit().is_none());
     let id = fence();
     assert!(retire_for_replacement(&run, repo, &run, Some(AgentKind::Serial)).is_err());
+    assert!(prepare_catalog(&run, repo, &run, Some(AgentKind::Serial)).is_err());
     assert_eq!(fence(), id, "a history cut cannot consume a committed queue");
     // A second queued message may be refused by SQLite. It cannot
     // obtain a rollback right over the first message's committed fence.
@@ -119,6 +120,28 @@ fn a_committed_direct_queue_keeps_one_reservation_until_launch() {
     assert_eq!(fence(), id);
     stop_lingering_for_run(&run);
     assert!(!lingering_pool().has_live(&key));
+}
+
+#[test]
+fn catalog_resolves_a_quiet_writer_only_after_confirmed_retirement() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let run = Uuid::new_v4().to_string();
+    let (key, _) = park(&run, repo, false, "retireWriter");
+    assert!(matches!(prepare_catalog(&run, repo, &run, None), Ok(CatalogTarget::Resident)));
+    let held = reserve_planner(&run, repo, None, "next", None).unwrap().unwrap();
+    assert!(held.commit().is_none());
+    thread::scope(|scope| {
+        let catalog = scope.spawn(|| prepare_catalog(&run, repo, &run, None));
+        wait_for_pipe(repo);
+        assert!(lingering_pool().has_live(&key));
+        assert!(prepare_catalog(&run, repo, &run, None).is_err());
+        fs::write(repo.join("resume"), "").unwrap();
+        assert!(matches!(catalog.join().unwrap(), Ok(CatalogTarget::Transcript)));
+    });
+    assert!(!lingering_pool().has_live(&key));
+    assert_eq!(resident::planner_service_count_for_run(&run), 1);
+    stop_lingering_for_run(&run);
 }
 
 #[test]

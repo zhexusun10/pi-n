@@ -592,7 +592,7 @@ fn planner_conversation_stop_does_not_pause_running_nodes_and_restart_offers_con
         planning: AtomicBool::new(false),
         extension: temp.path().join("unused.ts"),
     });
-    let turn = planning_turn::Lifecycle::acquire(&service, true).unwrap();
+    let turn = planning_turn::Lifecycle::acquire_revision(&service, &run_id).unwrap();
     turn.publish_identity(&service.runtime.lock().unwrap().root, &Uuid::new_v4().to_string());
     let stopped = control(
         "stop_planner".into(),

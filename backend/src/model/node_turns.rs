@@ -34,6 +34,8 @@ struct Turn {
     node: String,
     channel: NodeChannel,
     payload: usize,
+    // Original Invalidated position. Retries never claim the queue again.
+    saved_call: Option<usize>,
     owner: String,
     delivery: InputDelivery,
     observed: bool,
@@ -70,6 +72,8 @@ pub(crate) struct DispatchInput<'a> {
     pub channel: NodeChannel,
     pub session_bytes: Option<u64>,
     pub prepared: bool,
+    /// The payload came from a suspended Pi invocation, not a typed prompt.
+    pub native: bool,
     pub replay_of: Option<&'a str>,
     pub text: &'a str,
     pub images: Option<&'a [ImageAttachment]>,
@@ -301,6 +305,9 @@ impl NodeTurns {
                         node: execution.node.clone(),
                         channel,
                         payload: binding,
+                        saved_call: self.prepared_calls.get(&execution.node).copied().filter(|&index| {
+                            message_sequences.as_ref().is_some_and(|ids| ids.contains(&history[index].sequence))
+                        }),
                         owner: execution.id.clone(),
                         delivery: InputDelivery::Pending,
                         observed: false,
@@ -465,10 +472,17 @@ impl Snapshot {
             } if execution_id == id => (*session_bytes, Some(replay_of.as_str())),
             _ => return None,
         };
+        // Authorization must survive a Delivered decision. opening_claim()
+        // deliberately returns nothing once the launch has been consumed.
+        let native = turn.saved_call.is_some() || (self.plan_type.as_deref() == Some("serial")
+            && self.planning.as_ref().and_then(|plan| plan.workbench_input) == Some(WorkbenchInput::Prepared)
+            && self.executions.first().and_then(|first| self.node_turns.attempts.get(&first.id))
+                .is_some_and(|first| first.turn_id == *turn_id));
         Some(DispatchInput {
             turn_id: *turn_id,
             channel: *channel,
             prepared: attempt.prepared,
+            native,
             session_bytes,
             replay_of,
             text: instruction,
@@ -498,7 +512,8 @@ impl Snapshot {
     /// Follow the original queue claim, including retries that reference
     /// the immutable turn without taking its messages a second time.
     pub(crate) fn prepared_call(&self, node: &str) -> Option<(&str, &str, Option<&Execution>)> {
-        let event = self.events.get(*self.node_turns.prepared_calls.get(node)?)?;
+        let position = *self.node_turns.prepared_calls.get(node)?;
+        let event = self.events.get(position)?;
         let EventKind::Invalidated {
             prepared_session: Some(session), request_id: Some(ticket), target, ..
         } = &event.kind else { return None };
@@ -510,9 +525,7 @@ impl Snapshot {
         let owner = self.latest_attempt(node)?;
         let turn = self.node_turns.owned(&owner.id)?;
         if matches!(turn.delivery, InputDelivery::Completed | InputDelivery::Delivered) { return None; }
-        let EventKind::Started { message_sequences: Some(claims), .. } =
-            &self.events.get(turn.payload + 1)?.kind else { return None };
-        claims.contains(&event.sequence).then_some((session, ticket, Some(owner)))
+        (turn.saved_call == Some(position)).then_some((session, ticket, Some(owner)))
     }
 
     pub(crate) fn deferred_seal(&self, id: &str) -> Result<Option<&[u8; 20]>, String> {

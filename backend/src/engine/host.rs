@@ -5,7 +5,7 @@ use crate::byte_channel;
 #[cfg(not(feature = "fixture"))]
 mod parked;
 #[cfg(not(feature = "fixture"))]
-pub(super) use parked::ParkedHost;
+pub(super) use parked::{Forwarding, ParkedHost};
 
 type Frame = (bool, String);
 pub(super) type Pipe = byte_channel::Receiver<Frame>;

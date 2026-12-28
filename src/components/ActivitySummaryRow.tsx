@@ -13,7 +13,6 @@ import {
   Layers,
   Network,
   Search,
-  Sparkles,
   SquareTerminal,
   Wrench,
 } from "lucide-react";
@@ -23,6 +22,7 @@ import { CollapsibleCardBody } from "./CollapsibleCardBody";
 import { ReadImagePreview } from "./ReadImagePreview";
 import { ToolCallCard } from "./ToolCallCard";
 import { ThinkingCard } from "./ThinkingCard";
+import { ThinkingIcon } from "./ThinkingIcon";
 import { CompactedCard } from "./CompactedCard";
 import { TranscriptErrorCard } from "./TranscriptErrorCard";
 import { TranscriptNoticeCard } from "./TranscriptNoticeCard";
@@ -153,7 +153,7 @@ function renderSummaryIcon(icon: ActivitySummaryIcon) {
     case "error":
       return <AlertCircle size={14} className="activity-summary-icon" />;
     case "thinking":
-      return <Sparkles size={14} className="activity-summary-icon" />;
+      return <ThinkingIcon size={14} className="activity-summary-icon" />;
     default:
       return <Wrench size={14} className="activity-summary-icon" />;
   }

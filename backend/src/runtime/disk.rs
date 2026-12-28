@@ -715,7 +715,7 @@ mod tests {
         rt.pause(true).unwrap();
         rt.collect_dispatch(DispatchMode::Normal, &[], &mut jobs, None, Some(&mut slot))
             .unwrap();
-        assert!(!slot.run_pending());
+        assert!(slot.take_background().is_none());
         assert!(!RESERVED.lock().unwrap().contains_key(&volume));
         assert!(jobs.is_empty() && rt.state.executions.is_empty());
         rt.pause(false).unwrap();

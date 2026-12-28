@@ -91,6 +91,7 @@ impl Runtime {
         };
         let id = input.turn_id.to_string();
         let turn = match input.channel {
+            NodeChannel::User if input.native => session_branch::TurnReceipt::NativeNode(&id),
             NodeChannel::User => session_branch::TurnReceipt::Node(&id),
             NodeChannel::Feedback => session_branch::TurnReceipt::Feedback(&id),
         };
@@ -232,6 +233,22 @@ impl Runtime {
                 seal: current,
                 late_receipt: matches!(delivery, InputDelivery::Deferred { .. }).then_some(owner),
             })
+        }
+    }
+
+    /// A prepared call cannot absorb a previous unread payload. Use the
+    /// same writer evidence as dispatch, before committing the new claim.
+    /// A late delivery belongs in the *same* transaction as that claim.
+    #[cfg(any(test, not(feature = "fixture")))]
+    pub(in crate::runtime) fn before_prepared_call(&self, writer: &Execution) -> Result<Option<EventKind>, String> {
+        match self.reconcile_turn(writer)? {
+            Reconciliation::None => Ok(None),
+            Reconciliation::Received { late_receipt, .. } => Ok(late_receipt.map(|owner| {
+                EventKind::NodeInputDelivered { execution_id: owner.id.clone() }
+            })),
+            Reconciliation::Replay { .. } => Err(
+                "Resume the undelivered node input before submitting a prepared Pi call".into()
+            ),
         }
     }
 

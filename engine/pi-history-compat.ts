@@ -9,6 +9,7 @@ import {
 } from './pi-transcript-compat.ts';
 import { resolveToCwd as resolvePiPath } from './pi-storage-compat.ts';
 import { hostSessions } from './pi-host-urls.ts';
+import { SESSION } from './contracts/execution.generated.ts';
 
 let hostManager: Promise<typeof SdkSessionManager> | undefined;
 
@@ -128,6 +129,22 @@ export function retireSessionWriter(manager: SdkSessionManager) {
   retiredWriters.add(manager);
 }
 
+// After message_end listeners return, Pi immediately constructs a new
+// custom_message entry from the trigger fields. Transfer the receipt only
+// across that synchronous append, never into model content or plugin details.
+type Custom = Extract<ReturnType<SdkSessionManager['getBranch']>[number], { type: 'custom_message' }>;
+type PendingCustom = { message: Pick<Custom, 'content' | 'display' | 'customType' | 'details'>; id: string };
+const pendingCustom = new WeakMap<SdkSessionManager, PendingCustom>();
+
+export function stageCustomTurn(manager: SdkSessionManager, message: PendingCustom['message'], id: string) {
+  if (!hostConstructor || !(manager instanceof hostConstructor) || pendingCustom.has(manager)) {
+    throw new Error('Expected an exclusive Pi custom message writer');
+  }
+  const pending = { message, id };
+  pendingCustom.set(manager, pending);
+  queueMicrotask(() => { if (pendingCustom.get(manager) === pending) pendingCustom.delete(manager); });
+}
+
 function bindSessionFiles(SessionManager: typeof SdkSessionManager) {
   const sessionPrototype = SessionManager.prototype;
   const setSessionFile = sessionPrototype['_setSessionFile'];
@@ -139,7 +156,18 @@ function bindSessionFiles(SessionManager: typeof SdkSessionManager) {
   }
   hostConstructor = SessionManager;
   sessionPrototype._persist = function (entry) {
-    if (!retiredWriters.has(this)) persist.call(this, entry);
+    if (retiredWriters.has(this)) return;
+    const pending = pendingCustom.get(this);
+    if (pending) {
+      pendingCustom.delete(this);
+      const { message, id } = pending;
+      if (entry.type !== 'custom_message' || entry.customType !== message.customType ||
+          entry.content !== message.content || entry.display !== message.display || entry.details !== message.details) {
+        throw new Error('Pi changed the custom opening before persistence');
+      }
+      Object.assign(entry, { [SESSION.customTurnId]: id });
+    }
+    persist.call(this, entry);
   };
   sessionPrototype['_rewriteFile'] = function () {
     if (!retiredWriters.has(this)) rewriteFile.call(this);

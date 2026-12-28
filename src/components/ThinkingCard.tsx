@@ -1,8 +1,9 @@
 import { t } from "../i18n";
 import React, { useState, useEffect, useLayoutEffect, useRef } from "react";
-import { ChevronDown, ChevronRight, Copy, Check, Loader2, Sparkles } from "lucide-react";
+import { ChevronDown, ChevronRight, Copy, Check, Loader2 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { TranscriptItem } from "../types";
+import { ThinkingIcon } from "./ThinkingIcon";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { useSmoothStreamText } from "../hooks/useSmoothStreamText";
 import { useThinkingProgress } from "./TranscriptStreamOrder";
@@ -302,7 +303,7 @@ export const ThinkingCard: React.FC<ThinkingCardProps> = React.memo(
                 style={isVisuallyStreaming ? { animationDelay: pulsePhase.glowDelay } : undefined}
               >
                 <span className="thinking-icon-glyph">
-                  <Sparkles size={14} />
+                  <ThinkingIcon size={14} aria-hidden="true" />
                 </span>
               </div>
               <span className="thinking-title">{title}</span>

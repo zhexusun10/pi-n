@@ -36,7 +36,7 @@ import { useWorkbenchLoading } from "./hooks/useWorkbenchLoading";
 import { preloadWorkbench } from "./hooks/workbenchLoader";
 import { useAmbientHookAuthor } from "./features/ambientHooks/useAmbientHooks";
 import { useConversationActions } from "./features/conversation/useConversationActions";
-import { useConversationSession } from "./features/conversation/useConversationSession";
+import { useConversationSession, workbenchKeyFor } from "./features/conversation/useConversationSession";
 import { useMessageActions } from "./features/conversation/useMessageActions";
 import { useRunReceipts } from "./features/conversation/useRunReceipts";
 import { useRunForeground } from "./hooks/useRunForeground";
@@ -143,7 +143,18 @@ export default function App() {
     !recoveredPlanning &&
     !failedPlanning &&
     state.phase !== "planning_failed";
-  const workbench = useWorkbenchLoading(isLandingView, navigationPending);
+  // The picker already knows the restriction before the first status poll.
+  const directOnly = repositoryStatus?.directOnly ?? workspaceStore.findProject(config.repository)?.directOnly;
+  const compileError = directOnly ? t("系统桌面仅支持 Direct 模式。要使用 Compile，请选择具体的项目文件夹。") : undefined;
+  const home = useWorkbenchSession(session.workbenchRefs, config, envOverrides, planner.planMode,
+    isLandingView && isBootstrapReady && !repositoryBlocked);
+  const { startPlanGoal, handlePlanGoal, continuePlanner, opening } = usePlannerLifecycle({
+    home, onHomeSelection: preloadWorkbench,
+    ...runs, state, foreground, planner, session, isBootstrapReady, envOverrides, repositoryStatus,
+    compileError, setModal, publishRunReceipt, snapshotForRun: runQueries.snapshotForRun,
+    planning: plannerApi, getCatalog: providerAuth.getCachedCatalog,
+  });
+  const workbench = useWorkbenchLoading(isLandingView && !opening, navigationPending);
   const { Workbench, workbenchLoadFailed, waitingForConversation, showLandingView, showWorkbenchLoadStatus } = workbench;
   const conversation = useConversationActions({
     state, snapshots, index, foreground, session, planner, settings, workspace, workbench,
@@ -158,17 +169,6 @@ export default function App() {
   const graph = useGraphActions(state, planner, session.composerDrafts, {
     config, snapshots, index, foreground, repository, receipts, setModal, commands: graphApi, conversation: conversationApi,
     dialog: modal === "editor" || modal === "approval" ? modal : null,
-  });
-  // The picker already knows the restriction before the first status poll.
-  const directOnly = repositoryStatus?.directOnly ?? workspaceStore.findProject(config.repository)?.directOnly;
-  const compileError = directOnly ? t("系统桌面仅支持 Direct 模式。要使用 Compile，请选择具体的项目文件夹。") : undefined;
-  const home = useWorkbenchSession(session.workbenchRefs, config, envOverrides, planner.planMode,
-    isLandingView && isBootstrapReady && !repositoryBlocked);
-  const { startPlanGoal, handlePlanGoal, continuePlanner } = usePlannerLifecycle({
-    home, onHomeSelection: preloadWorkbench,
-    ...runs, state, foreground, planner, session, isBootstrapReady, envOverrides, repositoryStatus,
-    compileError, setModal, publishRunReceipt, snapshotForRun: runQueries.snapshotForRun,
-    planning: plannerApi, getCatalog: providerAuth.getCachedCatalog,
   });
   const messages = useMessageActions(state, {
     ...runs, foreground, repository, receipts, conversation: conversationApi,
@@ -427,10 +427,12 @@ export default function App() {
 
             {/* Shared inputs must stay opaque; only local content/decorations fade. */}
             <div className="main-view-stage" ref={stageRef}>
-              {showLandingView || !Workbench ? (
-                <WorkbenchSessionContext.Provider value={home}>
+              <WorkbenchSessionContext.Provider value={home}>
+              <AnimatePresence initial={false} custom={!!opening || isPlanning}>
+              {showLandingView && (
                 <SessionLandingView
                   key="landing-view"
+                  leaving={!!opening || isPlanning}
                   goal={session.landingGoal}
                   setGoal={session.handleLandingGoalChange}
                   onPlanGoal={plan}
@@ -443,8 +445,9 @@ export default function App() {
                   draftStore={session.landingComposerDraftsRef.current}
                   draftKey={landingDraftKey(config?.repository)}
                 />
-                </WorkbenchSessionContext.Provider>
-              ) : (
+              )}
+              </AnimatePresence>
+              {!showLandingView && Workbench && (
                 <div
                   key="workspace-view"
                   className="workspace-view-wrapper"
@@ -453,21 +456,21 @@ export default function App() {
                 >
                   <ConversationBranches.Provider value={branches}>
                   <Workbench
-                    key={session.workbenchKey}
+                    key={opening ? workbenchKeyFor(opening.state.runId) : session.workbenchKey}
                     generation={foregroundGeneration.current}
                     plannerBase={isPlanning ? snapshots.latest(state.runId) : undefined}
-                    state={state}
-                    transcriptRunId={planner.transcriptRunId}
-                    composerDrafts={session.composerDrafts}
+                    state={opening?.state ?? state}
+                    transcriptRunId={opening?.state.runId ?? planner.transcriptRunId}
+                    composerDrafts={opening ? undefined : session.composerDrafts}
                     snapshots={snapshots}
-                    routeType={routeType}
+                    routeType={opening?.state.planType ?? routeType}
                     selected={planner.selected}
                     setSelected={planner.setSelected}
                     selectedMergerId={planner.selectedMergerId}
                     setSelectedMergerId={planner.setSelectedMergerId}
                     failedPlanning={failedPlanning || (state.planning?.status === "failed" ? state.planning : null)}
-                    effectiveMessages={session.effectiveMessages}
-                    onEditMessage={session.handleStartEditMessage}
+                    effectiveMessages={opening?.messages ?? session.effectiveMessages}
+                    onEditMessage={opening ? undefined : session.handleStartEditMessage}
                     editingMessage={session.editingMessage}
                     editPrefillText={session.editPrefillText}
                     onEditPrefillTextChange={session.setEditPrefillText}
@@ -476,8 +479,8 @@ export default function App() {
                     onSwitchMessageVersion={messages.switchVersion}
                     revertedPlannerSteerIds={session.revertedPlannerSteers}
                     onWithdrawMessages={messages.withdrawMessages}
-                    onInterrupt={graph.interrupt}
-                    isPlanning={planner.plannerRunning}
+                    onInterrupt={opening ? undefined : graph.interrupt}
+                    isPlanning={!!opening || planner.plannerRunning}
                     streamingPlanner={isPlanning}
                     stream={planner.stream}
                     recoveredPlanning={recoveredPlanning}
@@ -494,7 +497,7 @@ export default function App() {
                     localReview={localReview}
                     config={config}
                     active={planner.active}
-                    locked={locked}
+                    locked={!!opening || locked}
                     pendingRequest={busy}
                     publishing={planner.publishing}
                     publicationFailed={planner.publicationFailed}
@@ -502,6 +505,7 @@ export default function App() {
                   </ConversationBranches.Provider>
                 </div>
               )}
+              </WorkbenchSessionContext.Provider>
               {showLandingView && <AnimatePresence>
                 {localReview && <LandingChangesPane key="local" review={localReview} stageRef={stageRef} />}
               </AnimatePresence>}

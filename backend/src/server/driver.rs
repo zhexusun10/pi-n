@@ -52,6 +52,7 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
         wake_driver(service);
         return;
     }
+    runtime.changes.notify();
     let run_id = runtime.state.run_id.clone();
     let root = runtime.root.clone();
     drop(runtime);

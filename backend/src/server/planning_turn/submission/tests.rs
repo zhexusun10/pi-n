@@ -68,7 +68,7 @@ fn admission_survives_a_lost_stream_and_restart_before_run_started() {
     let owner = receipt_owner(&service).unwrap();
     let body = request(root);
     let (token, mut guard, turn) = operation(&service, &body);
-    let lifecycle = Lifecycle::acquire(&turn.service, false).unwrap();
+    let lifecycle = Lifecycle::acquire_opening(&turn.service, None).unwrap();
     let input = admission::admit(&lifecycle, turn.request).unwrap();
     let prepared = preparation::prepare_turn(&lifecycle, input, PendingAdmission {
         journal: Some(&mut guard),
@@ -130,14 +130,14 @@ fn post_admission_failure_finishes_the_same_receipt_without_reselecting_on_retry
     assert!(!reopened.to_string().contains("private goal"));
 
     let next = TurnRequest::decode(&body).unwrap().route(&service).unwrap();
-    let newer = Lifecycle::acquire(&next.service, false).unwrap();
+    let newer = Lifecycle::acquire_opening(&next.service, None).unwrap();
     let input = admission::admit(&newer, next.request).unwrap();
     let _prepared = preparation::prepare(&newer, input).unwrap();
 
     let mut retry = body;
     retry["revisionRunId"] = json!(run);
     let (retry_token, mut receipt, retry) = operation(&service, &retry);
-    let mut lifecycle = Lifecycle::acquire(&retry.service, true).unwrap();
+    let mut lifecycle = Lifecycle::acquire_revision(&retry.service, run).unwrap();
     let input = admission::admit(&lifecycle, retry.request).unwrap();
     assert!(input.kind == TurnKind::InitialRetry);
     let prepared = preparation::prepare_turn(&lifecycle, input, PendingAdmission {

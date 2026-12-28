@@ -118,6 +118,9 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
   const queue = bindQueueAccess(session, pi, {
     start: (trigger, run) => startPreparedTurn(session, trigger, (accepted, turnId) => {
       if (!turnId) return run(accepted);
+      // A custom trigger never transfers its ID to a user message that
+      // before_agent_start or another extension might append to this run.
+      if (trigger.messageType === 'custom') return run(accepted, turnId);
       const scope: QueueInput = { agent, identity: { turnId } };
       return queueInput.run(scope, () => run(() => {
         scope.opening = true;

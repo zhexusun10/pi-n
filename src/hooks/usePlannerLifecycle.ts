@@ -1,6 +1,7 @@
+import { useState } from "react";
 import { t } from "../i18n";
 import { canDispatchFrom, captureDecision, currentObservation } from "../lib/runCapabilities";
-import { emptySnapshot, type ChatMessage, type PlanningSummary, type Snapshot } from "../types";
+import { emptySnapshot, type ChatMessage, type Config, type PlanMode, type PlanningSummary, type Snapshot } from "../types";
 import type { ConversationSession } from "../features/conversation/useConversationSession";
 import { ownsOpening, sessionProblem } from "../features/conversation/application/workbenchRefs";
 import type { RunContext } from "../features/conversation/application/runPublication";
@@ -29,6 +30,22 @@ import { snapshotBelongsToWorkspace } from "../services/workspaceConversations";
 import { plannerContinuation } from "../services/planningRecovery";
 import { ownsForegroundRun } from "../features/conversation/application/foreground";
 import { plannerRequest, type PlannerStartOptions, type StartPlanner } from "../features/planner/application/launch";
+
+function userMessage(goal: string, options: PlannerStartOptions, runId?: string, edited?: ChatMessage): ChatMessage {
+  return {
+    ...edited, id: edited?.id || `msg-${options.requestId ?? Date.now()}`,
+    parentId: null, role: "user", text: options.displayText ?? goal, images: options.images,
+    files: options.files?.length ? options.files.map(({ name, size, type }) => ({ name, size, type })) : edited?.files,
+    timestamp: Date.now(), runId,
+  };
+}
+
+function openingView(runId: string, mode: PlanMode, config: Config, goal: string, message: ChatMessage) {
+  const state = { ...emptySnapshot, runId, planType: mode, config, originalGoal: goal };
+  return { state, messages: [message] };
+}
+
+type OpeningView = ReturnType<typeof openingView>;
 
 export interface PlannerLifecycleOptions extends RunContext {
   state: Snapshot;
@@ -67,7 +84,24 @@ export function usePlannerLifecycle({
   const { recordRunToWorkspace, noteRunMessage, rememberMode } = index;
 
   const visit = foregroundGeneration.current;
-  const startPlanGoal: StartPlanner = launch => {
+  const [preview, setPreview] = useState<{
+    scope: NonNullable<WorkbenchSession>["scope"]; visit: number; view: OpeningView;
+  }>();
+  // The snapshot store can publish the provisional identity one render before
+  // React commits its messages. Keep the same opening row across that boundary.
+  const opening = preview && preview.visit === visit &&
+    (preview.scope === home?.scope || preview.view.state.runId === state.runId) ? preview.view : undefined;
+
+  const preflight = (mode: PlanMode) => {
+    const problem = mode === "graph" && compileError ? { error: compileError }
+      : plannerPreflight(config, mode, envOverrides, repositoryStatus, getCatalog());
+    if (!problem) return true;
+    if (problem.settings) setModal("settings");
+    setError(problem.error);
+    return false;
+  };
+
+  const startPlanGoal = (launch: Parameters<StartPlanner>[0], view?: OpeningView): ReturnType<StartPlanner> => {
     const { options, target, editedMessage } = launch;
     const request = plannerRequest(launch, config);
     const { goal: targetGoal, revisionRunId: revisionId, continuePlanningId, mode: effectiveMode } = request;
@@ -96,13 +130,8 @@ export function usePlannerLifecycle({
     const planningGeneration = foregroundGeneration.current;
     const isContinuing = !!revisionId;
     const liveRevision = isContinuing && state.approved && (active || state.phase === "running");
-    if (effectiveMode === "graph" && compileError) return reject(compileError);
     const targetRepo = config.repository;
-    const problem = plannerPreflight(config, effectiveMode, envOverrides, repositoryStatus, getCatalog());
-    if (problem) {
-      if (problem.settings) setModal("settings");
-      return reject(problem.error);
-    }
+    if (!preflight(effectiveMode)) return reject();
 
     const ref = target.kind === "new" ? target.workbench : undefined;
     const binding = ref && session.workbenchRefs.claim(targetRepo, ref);
@@ -112,7 +141,7 @@ export function usePlannerLifecycle({
     const scope = planningRecovery.begin(targetRepo);
     const current = () => planningGeneration === foregroundGeneration.current && planningRecovery.current(scope);
     if (completionNotificationsEnabled()) void requestBrowserNotificationPermission();
-    const admission = planner.beginRun(effectiveMode, revisionId);
+    const admission = planner.beginRun(effectiveMode, revisionId, view?.state.runId);
     // Direct startup Stop has an immutable execution boundary. Only a
     // Planner Stop needs to hold the stream open until its reply arrives.
     const waitingForPlannerStop = () => effectiveMode !== "serial" && !!admission.stopping();
@@ -123,14 +152,7 @@ export function usePlannerLifecycle({
       ? claimPlannerDraft(landingComposerDraftsRef.current, targetRepo, landing,
           options.opening ? session.runDrafts.forRun(provisionalId, targetRepo) : undefined) : undefined;
     const submission = openingAdmission(binding, draft, () => options.rawText ?? stripManagedAttachmentMentions(targetGoal));
-    const message: ChatMessage = {
-      ...editedMessage, id: editedMessage?.id || `msg-${options.requestId ?? Date.now()}`,
-      parentId: isContinuing ? sessionEntries.at(-1)?.id ?? null : null,
-      role: "user", text: options.displayText ?? targetGoal, images: options.images,
-      files: options.files?.length ? options.files.map(({ name, size, type }) => ({ name, size, type })) : editedMessage?.files,
-      timestamp: Date.now(), runId: provisionalId ?? revisionId,
-      ...(isContinuing ? { animateAppear: !editedMessage } : {}),
-    };
+    const message = view?.messages[0] ?? userMessage(targetGoal, options, provisionalId ?? revisionId, editedMessage);
     setIsPlanning(true);
     if (provisionalId) {
       setGoal("");
@@ -139,12 +161,14 @@ export function usePlannerLifecycle({
       setSelected("");
       recordRunToWorkspace(provisionalId, targetRepo, targetGoal, effectiveMode);
       // Only an explicit opening edit carries versions into a fresh Run.
-      setSessionEntries([message]);
+      const initial = view ?? openingView(provisionalId, effectiveMode, config, targetGoal, message);
+      setSessionEntries(initial.messages);
       setPlannerStream({ ...initialPlannerStream, runId: provisionalId,
         stage: effectiveMode === "graph" ? "planning" : "idle", startedAt: Date.now() });
-      snapshots.updateView({ ...emptySnapshot, runId: provisionalId, planType: effectiveMode,
-        config: { ...config, repository: targetRepo }, originalGoal: targetGoal, graph: { nodes: [], edges: [] } });
+      snapshots.updateView(initial.state);
     } else {
+      message.parentId = sessionEntries.at(-1)?.id ?? null;
+      message.animateAppear = !editedMessage;
       if (revisionId) beginLocalWork(scope, revisionId);
       if (!editedMessage && !continuePlanningId) setSessionEntries(previous => [...(previous.length ? previous : effectiveMessages), message]);
       setPlannerStream(previous => ({ ...previous, runId: revisionId || previous.runId, stage: "planning", isContinuation: true,
@@ -301,19 +325,29 @@ export function usePlannerLifecycle({
       setError(t("正在加载后端设置，请稍后重试；若加载失败，请在侧边栏重试。"));
       return false;
     }
+    // A held plugin opening already has a binding. Remember it before any
+    // refusal; only an explicit retry may offer it a second time.
+    const held = options?.opening;
+    if (!held && !preflight(planMode)) return false;
     const selection = scope.ready();
-    onHomeSelection(); // The shell may preload its view; Home still owns the draft.
-    const ref = await selection;
-    if (!scope.current(ref) || visit !== foregroundGeneration.current) return false;
-    const opening = options?.opening;
-    if (opening) {
-      if (!ownsOpening(ref, opening)) return false;
-      // Remember the held call even when local preflight refuses before
-      // draft claim. Only an explicit retry may offer it a second time.
-      scope.hold(ref, opening);
+    onHomeSelection();
+    // Present the actual workbench, but do not publish a Run, claim Home's
+    // draft or create an interrupt target until selection succeeds.
+    const id = !held && !home.ref ? planner.nextProvisionalId() : undefined;
+    const view = id ? openingView(id, planMode, config, input.trim(), userMessage(input.trim(), options ?? {}, id)) : undefined;
+    if (view) setPreview({ scope, visit, view });
+    try {
+      const ref = await selection;
+      if (!scope.current(ref) || visit !== foregroundGeneration.current) return false;
+      if (held) {
+        if (!ownsOpening(ref, held)) return false;
+        scope.hold(ref, held);
+      }
+      return startPlanGoal({ goal: input, options: { ...options, fromHome: true },
+        target: { kind: "new", mode: planMode, workbench: ref } }, view).completion;
+    } finally {
+      if (view) setPreview(current => current?.view === view ? undefined : current);
     }
-    return startPlanGoal({ goal: input, options: { ...options, fromHome: true },
-      target: { kind: "new", mode: planMode, workbench: ref } }).completion;
   };
-  return { startPlanGoal, handlePlanGoal, continuePlanner };
+  return { startPlanGoal, handlePlanGoal, continuePlanner, opening };
 }

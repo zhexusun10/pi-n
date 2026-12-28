@@ -20,6 +20,8 @@ interface SessionInputs extends RunContext {
   closeDialogs: () => void;
 }
 
+export const workbenchKeyFor = (runId: string) => runId ? `workbench:${runId}` : "initial";
+
 /** Owns transient turns, editor state and drafts across navigation. */
 export function useConversationSession(state: Snapshot, inputs: SessionInputs, planner: PlannerSession,
   dataPath: string) {
@@ -205,7 +207,7 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
   // when navigation begins. Otherwise the old Conversation remounts and flashes
   // while its replacement's metadata is still in flight.
   if (workbenchIdentityRef.current.runId !== state.runId) {
-    workbenchIdentityRef.current = { runId: state.runId, key: state.runId ? `workbench:${state.runId}` : "initial" };
+    workbenchIdentityRef.current = { runId: state.runId, key: workbenchKeyFor(state.runId) };
   }
 
   const composerDrafts = runDrafts.forRun(state.runId, workspaceKey(config.repository));

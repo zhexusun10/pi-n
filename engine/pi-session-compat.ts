@@ -1,6 +1,7 @@
 // Only the host composition root imports this binding at runtime. Keep all
 // hooks on the admitted session, never on the SDK's shared prototypes.
 import { overrideMethods, restoreSlot } from './contracts/instance-methods.ts';
+import { stageCustomTurn } from './pi-history-compat.ts';
 import { runToolCall, type AgentToolCallOutcome } from '../pi/packages/agent/src/index.ts';
 import type {
   ToolExecutionStartEvent, ToolExecutionUpdateEvent, ToolExecutionEndEvent,
@@ -100,7 +101,7 @@ export type QueueUpdate = Extract<AgentSessionEvent, { type: 'queue_update' }>;
 // Public preflight runs *after* Pi chooses a lane (possibly after awaiting
 // auth) and publishes it. Guard all three commit points on this session only.
 export function bindPiQueue(session: AgentSession, hooks: {
-  start(trigger: Parameters<AgentSession['_startRun']>[0], run: (accepted?: () => void) => Promise<void>): Promise<void>;
+  start(trigger: Parameters<AgentSession['_startRun']>[0], run: (accepted?: () => void, customTurnId?: string) => Promise<void>): Promise<void>;
   commit(work: () => Promise<void>): Promise<void>;
   allowed(): boolean;
   post(lane: 'steering' | 'followUp', work: () => Promise<void>): Promise<void>;
@@ -125,10 +126,20 @@ export function bindPiQueue(session: AgentSession, hooks: {
     throw new Error('Unsupported Pi session input boundary');
   }
   // An attempt may be cancelled while before_agent_start is awaiting.
-  const startRun: typeof start = (trigger, started) => hooks.start(trigger, accepted =>
-    hooks.commit(() => start.call(session, trigger, () => {
-      if (hooks.allowed()) { started?.(); accepted?.(); }
-    })));
+  const customTurns = new WeakMap<object, string>();
+  const startRun: typeof start = (trigger, started) => hooks.start(trigger, (accepted, customTurnId) =>
+    hooks.commit(() => {
+      // Match by object identity, never by display text or plugin details.
+      const message = trigger.messageType === 'custom' ? trigger.message : undefined;
+      if (customTurnId) {
+        if (!message) throw new Error('Expected a prepared Pi custom trigger');
+        customTurns.set(message, customTurnId);
+      }
+      const run = start.call(session, trigger, () => {
+        if (hooks.allowed()) { started?.(); accepted?.(); }
+      });
+      return message && customTurnId ? run.finally(() => customTurns.delete(message)) : run;
+    }));
   const queueSteer: typeof steer = (...args) => hooks.commit(() => hooks.post('steering', () => steer.call(session, ...args)));
   const queueFollowUp: typeof followUp = (...args) => hooks.commit(() => hooks.post('followUp', () => followUp.call(session, ...args)));
 
@@ -145,7 +156,14 @@ export function bindPiQueue(session: AgentSession, hooks: {
         return emit(envelope);
       }
     }
-    return emit(event);
+    emit(event);
+    if (event.type === 'message_end' && event.message.role === 'custom') {
+      const id = customTurns.get(event.message);
+      if (id) {
+        customTurns.delete(event.message);
+        stageCustomTurn(session.sessionManager, event.message, id);
+      }
+    }
   };
 
   // No public interrupt-without-drain or priority poll. Pi can poll again

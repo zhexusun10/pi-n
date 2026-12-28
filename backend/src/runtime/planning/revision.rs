@@ -3,30 +3,6 @@
 //! publication at commit, including after a scheduling pause.
 use super::*;
 
-/// Local liveness hints only. Never treat a worker's return as durable
-/// completion. A later successful terminal removes it from the live writer
-/// set, and a replacement projection has its own recovery evidence.
-#[derive(Default)]
-pub(crate) struct RevisionBarrier {
-    pub(crate) changed: Arc<std::sync::Condvar>,
-    unconfirmed: BTreeSet<String>,
-}
-
-impl RevisionBarrier {
-    pub(crate) fn notify(&self) {
-        self.changed.notify_all();
-    }
-
-    pub(in crate::runtime) fn replaced(&mut self) {
-        self.unconfirmed.clear();
-        self.notify();
-    }
-
-    pub(in crate::runtime) fn confirmed(&mut self, id: &str) {
-        self.unconfirmed.remove(id);
-    }
-}
-
 pub(crate) struct RevisionPlan {
     run: String,
     private_enabled: bool,
@@ -76,7 +52,7 @@ impl RevisionPlan {
         let delta = RevisionDelta::between(&state.graph, &self.graph);
         if state.approved {
             let mut writers = runtime.revision_writers(&delta.affected).peekable();
-            let lost = &runtime.revision_barrier.unconfirmed;
+            let lost = &runtime.unconfirmed_writers;
             if writers.peek().is_some() {
                 if !lost.is_empty() && writers.any(|writer| lost.contains(&writer.id)) {
                     return Ok(RevisionGate::UnconfirmedWriter);
@@ -158,8 +134,8 @@ impl Runtime {
         if self.state.executions.iter().chain(&self.state.mergers)
             .any(|writer| writer.id == id && writer.status == "running")
         {
-            self.revision_barrier.unconfirmed.insert(id.to_owned());
-            self.revision_barrier.notify();
+            self.unconfirmed_writers.insert(id.to_owned());
+            self.changes.notify();
         }
     }
 

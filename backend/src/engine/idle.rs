@@ -7,7 +7,9 @@ use serde_json::json;
 use uuid::Uuid;
 
 mod transfer;
-pub(crate) use transfer::{reserve_node, reserve_planner, retire_for_replacement, SavedLaunch, SavedReservation};
+pub(crate) use transfer::{
+    prepare_catalog, reserve_node, reserve_planner, retire_for_replacement, CatalogTarget, SavedLaunch, SavedReservation,
+};
 pub(super) use transfer::retire_quiet_writer;
 
 #[cfg(test)]
@@ -158,8 +160,30 @@ struct Attempt {
 struct Job {
     command: String,
     rpc: String,
-    status: &'static str,
-    delegated: bool,
+    state: JobState,
+}
+
+enum JobState {
+    Polling { _forwarding: host::Forwarding },
+    Delegated,
+    Complete,
+    Failed,
+    Cancelled,
+}
+
+impl JobState {
+    fn executing(&self) -> bool {
+        matches!(self, Self::Polling { .. } | Self::Delegated)
+    }
+
+    fn status(&self) -> &'static str {
+        match self {
+            Self::Polling { .. } => "pending",
+            Self::Delegated | Self::Complete => "complete",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
 }
 
 impl Commands {
@@ -219,6 +243,10 @@ impl Commands {
         }
     }
 
+    fn accepts_commands(&self) -> bool {
+        matches!(self.writer, WriterState::Available)
+    }
+
     pub(super) fn direct_reserved(&self) -> bool {
         matches!(self.writer, WriterState::DirectQueue(_))
     }
@@ -254,13 +282,13 @@ impl Commands {
     pub(super) fn rollback_delegation(&mut self) {
         // A completed delegation can now be rediscovered by the listener.
         // Keep the exact inbox and never invoke the slash handler again.
-        if let Some(job) = &mut self.job {
-            job.delegated = false;
+        if let Some(job) = self.job.as_mut().filter(|job| matches!(job.state, JobState::Delegated)) {
+            job.state = JobState::Complete;
         }
     }
 
     pub(super) fn executing(&self) -> bool {
-        self.job.as_ref().is_some_and(|job| job.status == "pending" || job.delegated)
+        self.job.as_ref().is_some_and(|job| job.state.executing())
     }
 
     pub(super) fn has_opening(&self) -> bool {
@@ -278,7 +306,7 @@ impl Commands {
     }
 
     pub(super) fn cancelled(&self) -> bool {
-        self.job.as_ref().is_some_and(|job| job.status == "cancelled")
+        self.job.as_ref().is_some_and(|job| matches!(job.state, JobState::Cancelled))
     }
 
     // A suspended callback may only become the actual next admitted input,
@@ -342,14 +370,12 @@ impl Commands {
             }
             ui.begin(command, &rpc, sender)?;
             request["id"] = json!(rpc);
-            channels.parked.store(false, Ordering::Release);
-            sender.send(request.to_string()).map_err(|_| EXPIRED)?;
-            self.job = Some(Job {
-                command: command.into(),
-                rpc,
-                status: "pending",
-                delegated: false,
-            });
+            let state = JobState::Polling { _forwarding: channels.forward() };
+            if sender.send(request.to_string()).is_err() {
+                ui.completed(&rpc);
+                return Err(EXPIRED.into());
+            }
+            self.job = Some(Job { command: command.into(), rpc, state });
             return Ok(json!({"status":"pending"}));
         }
         let job = self
@@ -373,7 +399,7 @@ impl Commands {
                 };
                 // Only return UI events, never raw exceptions, custom entries or stderr.
                 for _ in 0..512 {
-                    if job.status != "pending" {
+                    if !matches!(job.state, JobState::Polling { .. }) {
                         break;
                     }
                     let wait = deadline.saturating_duration_since(Instant::now());
@@ -391,8 +417,7 @@ impl Commands {
                             // The command has delegated to Pi. Don't wait for its
                             // return: the new turn itself may be what it awaits.
                             ui.completed(&job.rpc);
-                            job.delegated = true;
-                            job.status = "complete";
+                            job.state = JobState::Delegated;
                             break;
                         }
                         Some("extension_ui_request") => ui.push(event, sender),
@@ -402,24 +427,18 @@ impl Commands {
                         ),
                         Some("response") if event["id"] == job.rpc => {
                             ui.completed(&job.rpc);
-                            channels.parked.store(true, Ordering::Release);
-                            job.status = if event["success"] == true {
-                                "complete"
-                            } else {
-                                "failed"
-                            };
+                            job.state = if event["success"] == true { JobState::Complete } else { JobState::Failed };
                             break;
                         }
                         _ => {}
                     }
                 }
-                if operation == "cancel" && (job.status == "pending" || job.delegated) {
-                    job.status = "cancelled";
-                    job.delegated = false;
+                if operation == "cancel" && job.state.executing() {
+                    job.state = JobState::Cancelled;
                 }
-                let mut result = json!({"status":job.status, "events":ui.take_for_receipt(command),
-                    "error":(job.status == "failed").then_some("Extension command failed")});
-                if job.delegated {
+                let mut result = json!({"status":job.state.status(), "events":ui.take_for_receipt(command),
+                    "error":matches!(job.state, JobState::Failed).then_some("Extension command failed")});
+                if matches!(job.state, JobState::Delegated) {
                     result["opening"] = json!(self.opening()?.ok_or(EXPIRED)?);
                 }
                 Ok(result)
@@ -449,7 +468,7 @@ pub(crate) fn dispatch_checked(body: &Value, authorize: impl FnOnce() -> bool) -
     let repository = Path::new(body["repository"].as_str().ok_or(EXPIRED)?);
     let key = lingering::SessionKey::new(repository, session)?;
     let dispatch = |host: &mut ParkedHost| {
-        if host.commands.retiring() || host.commands.direct_reserved() {
+        if !host.commands.accepts_commands() {
             return if listening { Ok(Value::Null) } else { Err(EXPIRED.into()) };
         }
         if listening {
@@ -490,11 +509,6 @@ pub(crate) fn dispatch_checked(body: &Value, authorize: impl FnOnce() -> bool) -
         None if catalog => Ok(None),
         None => Err(EXPIRED.into()),
     }
-}
-
-pub(crate) fn has_owner(run: &str, repository: &Path, session: &str) -> Result<bool, String> {
-    let key = lingering::SessionKey::new(repository, session)?;
-    Ok(lingering_pool().with_parked(run, &key, |host| host.alive()) == Some(true))
 }
 
 /// Caller holds the same setup gate as a normal launch. All path and writer

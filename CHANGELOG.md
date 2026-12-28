@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Chain of Thought cards and activity summaries now use a thought bubble instead of sparkles.
 - Direct wakes the transcript reader as soon as the first visible reply is committed, including after inline reasoning. Compile shows the first phrase without waiting for the next scheduled frame. Later chunks still batch.
 - Blue user message bubbles are slightly brighter in dark mode.
 - New settings default to `max` thinking for the Planner and `high` for Node, Direct and Merger. Saved thinking levels are unchanged.
@@ -40,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Compile carries a single execution plan from admission to the worker. Workers recheck live workspace and session evidence without reconstructing the launch from flags. Planner revisions and reviews share one graph validation and commit path, including for ACP and Ambient Hooks.
 - Compile workers now use only the dependency heads selected at admission. A failed preparation cannot fork a conversation, record a feedback cursor or consume its waiting Pi process. Managed nodes reject missing environment inputs before checkout.
 - Compile recovery now selects conversation history, undelivered input and prepared files separately. A failed session fork can reuse its original history without discarding local repairs. A late receipt prevents the old input from being added to the next queued message.
+- ACP and A2A Compile now report graph changes and completion without polling. They wait for delivery and review to finish, including when cancellation arrives during teardown. Launching a published result also wakes when the driver exits.
+- Planner requests waiting for a previous turn now wake when that turn releases its slot. A queued revision cannot take over a different Run after a selection change.
 - Compile graph revisions now wait for committed worker and publication results instead of polling. If a result cannot be confirmed, the Planner reports the interruption rather than waiting indefinitely or retrying publication.
 - Compile now uses the same Planner lifecycle for workbench requests, ACP, Ambient Hooks and automatic reviews. Batched Planner output keeps exact input offsets and live usage, and a failed graph preview blocks delivery against an older draft.
 - Compile now wakes the driver when the Planner releases its slot, including after cancellation. Stale publication errors cannot fail a newer retry of the same inputs. Superseded private preflights release their unclaimed environment versions.
@@ -51,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Workbench
 
+- Home shows the opening message and the existing Working… indicator while Direct or Compile prepares the session. The same conversation stays mounted through startup. A refused selection returns to the original draft.
 - The Tauri window can open while Git discovery and the local backend start. **Retry** can replace a failed or exited backend without repeating a submitted action. The workbench rechecks Git after reconnecting and tracks a retried download through completion. Windows titlebar queries are coalesced during resizing.
 - Desktop image save and preview use binary IPC and short-lived, content-checked references. Concurrent downloads of the same name get separate files. The native terminal preserves startup output while the renderer loads, accepts binary and WebView2 postMessage frames, closes the shell on channel failure and coalesces resizes.
 - Muted text and icons are slightly darker in both themes. Activity summary labels, Working… and Worked indicators, and the Session details row now share this gray. Summary labels and footer controls darken slightly on hover in light mode and brighten slightly in dark mode.
@@ -97,12 +101,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Pausing Compile before a private workspace starts now releases its reserved disk space and unclaimed environment version before the driver waits.
+- A slow Direct process exit no longer causes the same automatic cleanup pass to close newer sessions to meet the idle agent limit.
+- Direct conversations started by a custom extension message keep the first typed follow-up and its images when branching or switching to Compile. Editing that follow-up no longer replaces the original task, and sidebar branches exclude unanswered custom turns.
 - Text-only extension widgets no longer load the terminal adapter, screen stream or xterm styles at startup. Native plugin screens and workspace terminals share the on-demand renderer but can retry their own downloads independently.
 - Standalone Pi, ACP and A2A processes no longer write a temporary V8 compile cache on exit by default. This avoids forced shutdowns on Windows while keeping backend prewarm and explicitly configured caches.
 - ACP and A2A Compile now use the source checkout’s selected Cargo target instead of silently launching a stale backend from the default build directory. Packaged launchers use only the bundled binary.
 - Image thumbnails no longer load the full preview and zoom code at startup. Opening a preview loads it on demand, and a failed download can be retried without losing the draft or attachment.
 - Offline Ambient Hook reports verify the original sampling and judge inputs independently of changes to the current workbench and benchmark drivers.
 - Compile nodes and Direct follow-ups keep the original suspended Pi call through worker preparation and retries. If the host is lost, recovery no longer sends the extension’s display title as a new prompt.
+- Direct and Compile can resume after a provider rejects a delivered custom plugin message, including after restart. A plugin call can no longer displace an unread question. Compile command menus can reopen after worker preparation fails.
 - Compile can review graphs opened by a native extension message after restart. A revision can no longer discard a pending Planner input or send its display title through a replacement process.
 - Direct retains the original Pi session through a stopped or failed worker startup, even after switching conversations. If the backend restarts before delivery, it refuses to resend the opening in a replacement process.
 - Starting a conversation now saves the Run, workspace selection and admission receipt together. A lost stream can recover the admitted attempt, and finishing an earlier plan no longer changes the selected Run.
@@ -142,7 +150,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Direct can rotate a stale writer without stopping a server inside Pi or a child that depends on it. A missing retirement acknowledgement blocks a second writer instead of risking concurrent session writes.
 - Compile keeps servers running inside the Planner or a shared-source node when the turn finishes or a revision replaces its writer. A retired host cannot append to the next turn’s transcript.
 - Recovery now checks the original Pi process before accepting a retry. Losing one prepared node input does not release another node’s pending call or allow its display title to be sent as text.
-- Home no longer loses an unsent draft when a plugin starts a conversation but the Run cannot be displayed. Switching roles and sending cannot claim the same session binding at the same time.
+- Home restores the latest unsent draft, including edits made while a plugin starts a conversation, if the Run cannot be displayed. Switching projects returns it to the original project. Switching roles and sending cannot claim the same session binding at the same time.
 - Switching modes immediately after opening a new conversation no longer has to start the previous role first. Sending a message downloads the conversation view while Pi finishes selection; typing alone does not load it.
 - Switching to Compile during the initial Direct startup no longer waits for Direct's startup dialog or selects it in the background. The two roles can prepare independently; only the selected one can submit.
 - Desktop startup opens fewer SDK files. A Home loads the chosen transport while you compose, without sending a request. On Windows the main WebView uses CPU rasterization with GPU compositing to shorten first paint.
@@ -165,6 +173,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Editing Direct history during a follow-up interrupts the model without stopping a local server in Pi or a child process. The host receives the abort reply without waiting for a timeout. Cold and resumed sessions accept edits only after their initial input is queued. Direct and Planner edits also preserve parked and retired services. If writer retirement cannot be confirmed, the edit is refused.
 - Saved Planner commands can open as soon as the previous writer confirms retirement, even if its process is still shutting down. An unconfirmed writer continues to block replacement.
 - Deleting a Run now revokes in-flight agent eviction as well as saved launches. A slow exit cannot register a service after deletion, and an unavailable process status no longer counts as exit.
+- A suspended or cancelled extension command no longer leaves the idle output pipe unread. Cancelling a poll cannot start a second handler before the first replies, and late dialogs are dismissed on their original connection.
 - A slow Pi command or input rollback no longer blocks other requests for the same Run. A late response cannot authorize a changed session or restore a writer or service after Run deletion.
 - On Windows, retrying a prepared input immediately after Pi exits now rejects that attempt without interrupting another node’s pending input.
 - Commands in saved Direct, Planner and graph-node conversations reopen the selected Pi transcript on demand if its process has exited. Repeated commands share that session. Opening the command menu does not start a model turn.

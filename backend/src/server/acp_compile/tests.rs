@@ -3,6 +3,8 @@ use super::*;
 use crate::model::EventKind as E;
 use ambient_hooks::internal;
 
+mod observation;
+
 #[test]
 fn headless_compile_uses_the_browser_turn_outcome() {
     let state = Snapshot {

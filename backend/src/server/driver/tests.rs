@@ -46,7 +46,8 @@ fn service(rt: Runtime) -> Arc<Service> {
 fn releasing_an_unscheduled_planner_wakes_the_driver_without_requesting_work() {
     let temp = tempfile::tempdir().unwrap();
     let service = service(runtime(temp.path(), temp.path(), &["task"], false));
-    let turn = planning_turn::Lifecycle::acquire(&service, true).unwrap();
+    let run = service.runtime.lock().unwrap().state.run_id.clone();
+    let turn = planning_turn::Lifecycle::acquire_revision(&service, &run).unwrap();
     let (ready, waiting) = mpsc::channel();
     let waiter = {
         let service = service.clone();

@@ -4,6 +4,28 @@ use super::*;
 use crate::execution_contract::Command;
 use resident::{parked_exchange, ParkedRpcError};
 
+/// A synchronous exchange or a command spanning multiple polls borrows
+/// the turn pipe. Listener reads never borrow it. Releasing the last poll
+/// must restore idle draining even on delegation, cancellation or failure.
+#[must_use = "retain this guard until the pipe reader relinquishes the exchange"]
+pub(in crate::engine) struct Forwarding {
+    parked: Arc<AtomicBool>,
+    previous: bool,
+}
+
+impl SessionChannels {
+    pub(in crate::engine) fn forward(&self) -> Forwarding {
+        let previous = self.parked.swap(false, Ordering::AcqRel);
+        Forwarding { parked: self.parked.clone(), previous }
+    }
+}
+
+impl Drop for Forwarding {
+    fn drop(&mut self) {
+        self.parked.store(self.previous, Ordering::Release);
+    }
+}
+
 pub(in crate::engine) struct ParkedHost {
     pub(in crate::engine) commands: idle::Commands,
     pub(in crate::engine) process: ChildReaper,

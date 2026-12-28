@@ -8,6 +8,8 @@ pub(crate) const MAX_INHERITED: u64 = (1 << 53) - 1;
 pub(crate) const NATIVE_VERSION: u16 = 3;
 pub(crate) const CODEX_AFFINITY: &str = "piNCodexAffinity";
 pub(crate) const TURN_ID: &str = "piNTurnId";
+// Entry metadata, not plugin-owned content/details or model input.
+pub(crate) const CUSTOM_TURN_ID: &str = "piNCustomTurnId";
 pub(crate) const FEEDBACK_ID: &str = "piNFeedbackId";
 pub(crate) const PLANNER_ID: &str = "piNPlannerSteerId";
 pub(crate) const PLANNER_CONTEXT: &str = "piNPlannerContext";
@@ -50,7 +52,7 @@ pub(crate) fn descriptor() -> Value {
         "version": VERSION, "nativeVersion": NATIVE_VERSION,
         "format": "piNFormat", "owner": "piNRunId", "inherited": "piNInheritedEntries",
         "codexAffinity": CODEX_AFFINITY,
-        "turnId": TURN_ID, "feedbackId": FEEDBACK_ID, "plannerId": PLANNER_ID, "aliases": "piNToolIds",
+        "turnId": TURN_ID, "customTurnId": CUSTOM_TURN_ID, "feedbackId": FEEDBACK_ID, "plannerId": PLANNER_ID, "aliases": "piNToolIds",
         "plannerContext": {"field": PLANNER_CONTEXT, "schema": PlannerContext::decl()},
         "job": "piNJobResult", "acpId": "piNAcpMessageId",
         "terminal": "pi-n:background-result", "stop": "pi-n:background-stop",

@@ -694,7 +694,7 @@ async function verifyTerminalRetry(name) {
   } finally { created.resolve(); await context.close(); }
 }
 
-test("a Home send downloads the workbench during selection without admitting a Run", { timeout: 30000 }, async () => {
+test("a Home send previews during selection without admitting a Run and restores a refused draft", { timeout: 30000 }, async () => {
   const { context, page, errors } = await setupPage();
   const release = Promise.withResolvers();
   const select = Promise.withResolvers();
@@ -716,13 +716,56 @@ test("a Home send downloads the workbench during selection without admitting a R
     await select.promise;
     assert.ok(!requests.includes(asset), "no eager download for editing or speculative selection");
     await Promise.all([page.waitForRequest("**" + asset, { timeout: 5000 }), input.press("Enter")]);
-    assert.equal(await page.locator(".workbench").count(), 0);
+    await page.locator(".conversation-ready .chat-bubble-user", { hasText: "preserve this draft" }).waitFor();
+    await page.getByRole("status", { name: "Working…" }).waitFor();
+    assert.equal(await page.locator('[data-run-id^="pending-"]').count(), 0);
+    assert.equal(await page.locator(".pane-bottom-chat textarea").isDisabled(), true);
+    assert.equal(await page.locator(".prompt-box-stop-icon, .prompt-box-spin").count(), 0);
     release.resolve();
     await page.locator(".landing-delivery-warning").waitFor({ timeout: 5000 });
     assert.ok(!requests.includes("/api/plan_goal_stream"));
     assert.equal(await input.inputValue(), "preserve this draft");
     assert.deepEqual(errors, []);
   } finally { release.resolve(); await context.close(); }
+});
+
+for (const mode of ["Direct", "Compile"]) test(`${mode} keeps the Home bubble, Working dots and composer through selection`, { timeout: 30000 }, async () => {
+  const { context, page, errors } = await setupPage();
+  const selection = Promise.withResolvers(), submission = Promise.withResolvers();
+  const requests = [];
+  await page.route("**/api/workbench_session", async route => {
+    if (route.request().postDataJSON().operation === "select") await selection.promise;
+    await route.fallback();
+  });
+  await page.route("**/api/plan_goal_stream", async route => {
+    requests.push(route.request().postDataJSON());
+    await submission.promise;
+    await route.abort().catch(() => {});
+  });
+  try {
+    await page.goto(origin, { waitUntil: "domcontentloaded" });
+    await page.getByRole("button", { name: mode, exact: true }).click();
+    const input = page.locator(".landing-screen textarea");
+    await input.fill("Opening message");
+    await input.press("Enter");
+    const bubble = page.locator(".conversation-ready .chat-bubble-user");
+    await bubble.waitFor();
+    assert.equal(await bubble.innerText(), "Opening message");
+    const dots = page.locator(".working-indicator-dot");
+    await dots.first().waitFor();
+    assert.equal(await dots.count(), 3);
+    assert.equal(requests.length, 0);
+    const mounted = await page.evaluateHandle(() => [...document.querySelectorAll(
+      ".chat-bubble-user, .working-indicator-dot, .pane-bottom-chat textarea")]);
+    selection.resolve();
+    await page.locator('.run-item[data-run-id^="pending-"]').waitFor();
+    await page.getByRole("button", { name: "Click to interrupt execution" }).waitFor();
+    assert.equal(await mounted.evaluate(nodes => nodes.length === 5 && nodes.every(node => node.isConnected)), true);
+    assert.equal(await bubble.count(), 1);
+    assert.equal(await dots.count(), 3);
+    assert.deepEqual(requests.map(body => [body.mode, body.goal]), [[mode === "Direct" ? "serial" : "graph", "Opening message"]]);
+    assert.deepEqual(errors, []);
+  } finally { selection.resolve(); submission.resolve(); await context.close(); }
 });
 
 test("navigation downloads the workbench while its snapshot is pending without adopting a late Run", { timeout: 30_000 }, async () => {

@@ -40,7 +40,14 @@ struct Contents {
     items: Vec<SessionComponent>,
     fast_mode: Option<String>,
     input: Option<Sender<String>>,
-    command: Option<String>,
+    command: Option<CommandRoute>,
+}
+
+// Routing outlives a cancelled poller. Only the matching reply on stdout
+// proves that Pi has stopped producing dialogs for this invocation.
+struct CommandRoute {
+    id: String,
+    abandoned: bool,
 }
 
 impl Contents {
@@ -91,13 +98,24 @@ impl Display {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).input = Some(input);
     }
 
-    pub(super) fn command_started(&self, id: &str) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).command = Some(id.into());
+    pub(super) fn try_start_command(&self, id: &str) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.command.is_some() { return false; }
+        state.command = Some(CommandRoute { id: id.into(), abandoned: false });
+        true
+    }
+
+    #[cfg(not(feature = "fixture"))]
+    pub(super) fn abandon_command(&self, id: &str) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(route) = state.command.as_mut().filter(|route| route.id == id) {
+            route.abandoned = true;
+        }
     }
 
     pub(super) fn command_completed(&self, id: &str) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.command.as_deref() == Some(id) { state.command = None; }
+        if state.command.as_ref().is_some_and(|route| route.id == id) { state.command = None; }
     }
 
     // Observe the acknowledgement on the pipe, before the consumer can park
@@ -195,9 +213,13 @@ impl Display {
             return false;
         }
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        // Invocation requests already have ordered, replayable delivery.
-        if state.command.is_some() { return false; }
-        if state.items.len() >= MAX_ITEMS || bytes + 36 + state.items.iter().map(SessionComponent::bytes).sum::<usize>() > MAX_BYTES {
+        // A live command consumes its own dialogs. After cancellation there
+        // may be no more polls; answer on the pipe rather than leaking the
+        // request into the next command or leaving the handler suspended.
+        if state.command.as_ref().is_some_and(|route| !route.abandoned) { return false; }
+        if state.command.is_some() || state.items.len() >= MAX_ITEMS
+            || bytes + 36 + state.items.iter().map(SessionComponent::bytes).sum::<usize>() > MAX_BYTES
+        {
             if !matches!(event["method"].as_str(), Some("notify" | "set_editor_text")) {
                 if let Some(tx) = &state.input {
                     let _ = tx.send(json!({"type":"extension_ui_response","id":id,"cancelled":true}).to_string());
@@ -410,9 +432,10 @@ mod tests {
         let request = |method, id| json!({"type":"extension_ui_request", "method":method,
             "id":id,"title":"Choose","private":"not UI","message":"ready"}).to_string();
         assert!(display.observe(&request("notify", "startup")));
-        display.command_started("rpc");
+        assert!(display.try_start_command("rpc"));
         assert!(!display.observe(&request("input", "in-command")));
         assert!(!display.observe(&json!({"type":"response","id":"different"}).to_string()));
+        assert!(!display.try_start_command("competing"));
         assert!(!display.observe(&request("notify", "in-command")));
         assert!(!display.observe(&json!({"type":"response","id":"rpc"}).to_string()));
         assert!(display.observe(&request("confirm", "after")));

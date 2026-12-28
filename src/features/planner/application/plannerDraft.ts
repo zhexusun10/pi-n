@@ -21,11 +21,12 @@ export function claimPlannerDraft(drafts: ComposerDrafts, repository: string, la
   // A plugin opening never submits the person's text or files. Move that
   // draft with the provisional conversation, including on admission failure.
   function restore(fallback = "") {
-    if (drafts.attachment(key) || drafts.recall(key).images.length || !claim.restore(carry ? "" : fallback)) return;
+    // The provisional slot was initialized above. The Run composer deletes
+    // its key on clear; absence must not resurrect the original Home text.
+    const latest = carry ? carry.get(destination) ?? "" : text || fallback;
+    if (drafts.attachment(key) || drafts.recall(key).images.length || !claim.restore(latest)) return;
     if (!carry && images.length) drafts.setImages(key, images);
     if (carry) {
-      const latest = carry.get(destination);
-      if (latest !== undefined && latest !== text) landing.edit(repository, latest, false);
       drafts.setImages(key, carry.recall(destination).images);
       attachments.push(...carry.attachments(destination));
       carry.clearAttachments(destination, { revoke: false });

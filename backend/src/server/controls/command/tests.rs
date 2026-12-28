@@ -434,7 +434,7 @@ fn stale_versions_and_foreign_owners_do_not_publish_success() {
 fn process_handoff_requires_a_durable_intent_and_never_recovers_as_success() {
     let (root, service, run) = draft();
     let db = rusqlite::Connection::open(root.path().join("events.sqlite")).unwrap();
-    let turn = planning_turn::Lifecycle::acquire(&service, true).unwrap();
+    let turn = planning_turn::Lifecycle::acquire_revision(&service, &run).unwrap();
     let id = Uuid::new_v4().to_string();
     turn.publish_identity(root.path(), &id);
     let body = json!({"runId":run, "action":"stop_planner", "planningId":id});

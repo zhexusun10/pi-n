@@ -766,7 +766,7 @@ mod turn_lifecycle {
         let (_temp, service, run) = draft();
         // Keep the driver parked so we can count wakeups and approvals.
         service.driving.store(true, Ordering::SeqCst);
-        let turn = Lifecycle::acquire(&service, true).unwrap();
+        let turn = Lifecycle::acquire_revision(&service, &run).unwrap();
         let (old, committed) = {
             let mut runtime = service.runtime.lock().unwrap();
             let old = PendingDraft::capture(&runtime.state).unwrap();
@@ -1192,7 +1192,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     #[test]
     fn user_pause_takes_precedence_over_the_revision_drain_pause() {
         let (_temp, service, run) = approved();
-        let mut turn = Lifecycle::acquire(&service, true).unwrap();
+        let mut turn = Lifecycle::acquire_revision(&service, &run).unwrap();
         turn.publish_identity(&service.runtime.lock().unwrap().root, &Uuid::new_v4().to_string());
         turn.pause_for_revision(&mut service.runtime.lock().unwrap())
             .unwrap();
@@ -1210,7 +1210,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     #[test]
     fn run_stop_cannot_be_downgraded_by_a_conversation_stop() {
         let (_temp, service, run) = approved();
-        let turn = Lifecycle::acquire(&service, true).unwrap();
+        let turn = Lifecycle::acquire_revision(&service, &run).unwrap();
         turn.publish_identity(&service.runtime.lock().unwrap().root, &Uuid::new_v4().to_string());
         command(&service, &run, "stop");
         command(&service, &run, "stop_planner");
@@ -1232,7 +1232,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         let (_temp, service, run) = approved();
         let id = Uuid::new_v4().to_string();
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let turn = Lifecycle::acquire(&service, true).unwrap();
+            let turn = Lifecycle::acquire_revision(&service, &run).unwrap();
             turn.publish_identity(&service.runtime.lock().unwrap().root, &id);
             command(&service, &run, "stop_planner");
             assert!(turn.check_cancelled().is_err());
@@ -1244,7 +1244,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
             "action":"stop_planner", "runId":run, "planningId":id,
         }));
         assert_eq!(late().unwrap_err().code, ErrorCode::Conflict);
-        let retry = Lifecycle::acquire(&service, true).unwrap();
+        let retry = Lifecycle::acquire_revision(&service, &run).unwrap();
         retry.publish_identity(&service.runtime.lock().unwrap().root, &Uuid::new_v4().to_string());
         assert_eq!(late().unwrap_err().code, ErrorCode::Conflict);
         retry.check_cancelled().unwrap();

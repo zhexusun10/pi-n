@@ -28,7 +28,7 @@ const hidden = 'private Pi payload not present in the display title';
 const image = { type: 'image', mimeType: 'image/png',
   data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' };
 
-function scenario(name, run, afterRestart, { timeout = 120_000, trace = false, createGraph = false } = {}) {
+function scenario(name, run, afterRestart, { timeout = 120_000, trace = false, createGraph = false, rejectCustomOnce = false } = {}) {
   test(name, { timeout }, async t => {
     const home = await realpath(await mkdtemp(join(tmpdir(), 'pi-n-first-turn-')));
     const source = join(home, 'source'), agent = join(home, 'agent');
@@ -73,7 +73,9 @@ function scenario(name, run, afterRestart, { timeout = 120_000, trace = false, c
       const body = JSON.parse(Buffer.concat(chunks).toString());
       received.push(performance.now());
       requests.push(body);
-      if (JSON.stringify(body.messages.at(-1)).includes('refuse-direct-follow-up')) {
+      const rejectCustom = rejectCustomOnce && JSON.stringify(body.messages.at(-1)).includes(hidden);
+      if (rejectCustom) rejectCustomOnce = false;
+      if (rejectCustom || JSON.stringify(body.messages.at(-1)).includes('refuse-direct-follow-up')) {
         res.writeHead(400, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: 'explicit validation failure' } }));
         return;
@@ -458,6 +460,10 @@ async function visitService(t, file) {
   return async () => (await fetch(url, { signal: AbortSignal.timeout(3000) })).text();
 }
 
+// The backend sweeps retained services, parked agents and unconsumed
+// launches every 30s. Allow a second pass if the first finds a busy Run.
+const maintenanceWait = { interval: 250, timeout: 65_000 };
+
 // An acknowledged handoff revokes writing before the replacement process
 // finishes exiting. Check the final count and identify the surviving parent
 // by PID *and* by its uninterrupted request counter, not just a pool entry.
@@ -466,7 +472,7 @@ async function onlyServingParent(t, api, runId, pid, visit, nonce) {
     const resident = await api('get_resident_processes');
     assert.equal(resident.workbenchSessions, 0);
     assert.equal(resident.backgroundServices.find(item => item.runId === runId)?.count, 1);
-  }, { timeout: 10_000 });
+  }, maintenanceWait);
   process.kill(pid, 0);
   assert.equal(await visit(), nonce + ':3');
 }
@@ -505,10 +511,15 @@ scenario('Direct protects a localhost service started AFTER settlement under rea
     assert.equal(await visit(), nonce + ':1');
     await read('workbench_session', { operation: 'abandon', leaseIds: [lease] });
     const next = await start();
-    for (let i = 1; i < maxParkedAgents; i++) await start();
-    const { parkedAgents } = await api('get_resident_processes');
-    assert.ok(parkedAgents.some(agent => agent.runId === runId), 'lost the serving agent');
-    assert.ok(!parkedAgents.some(agent => agent.runId === next), 'should evict the oldest eligible agent');
+    const expected = [runId];
+    for (let i = 1; i < maxParkedAgents; i++) expected.push(await start());
+    // EOF initiates shutdown, but a slow exit can outlive settlement.
+    // Verify the exact survivors, not just that the pool is below its cap.
+    await t.waitFor(async () => {
+      const { parkedAgents } = await api('get_resident_processes');
+      assert.ok(!parkedAgents.some(agent => agent.runId === next), 'should evict the oldest eligible agent');
+      assert.deepEqual(parkedAgents.map(agent => agent.runId).sort(), [...expected].sort());
+    }, maintenanceWait);
     assert.equal((await read('release_resident_processes', { runId, scope: 'agents' })).releasedAgents, 0);
     assert.equal(await visit(), nonce + ':2');
     await read('control', { action: 'intervene', runId, node: 'task', requestId: randomUUID(), instruction: 'follow-up' });
@@ -1270,11 +1281,11 @@ scenario('Only a retired source parent with no remaining service releases its ow
       { timeout: 5000 });
     await t.waitFor(() => assert.rejects(visit()), { timeout: 5000 });
     // Observe an actual process exit, not just disappearance of the listener
-    // or removal of the entry. Leave time for two maintenance passes.
+    // or removal of the entry.
     await t.waitFor(async () => {
       assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
       assert.equal(await count(), 0);
-    }, { interval: 250, timeout: 65_000 });
+    }, maintenanceWait);
     assert.equal(requests.length, 2);
     await deleteSettled(t, post, runId);
   });
@@ -1328,6 +1339,45 @@ scenario('Direct reservation rollback keeps the exact writer, literal input and 
     assert.deepEqual(user.content.map(item => item.text ?? item.image_url.url),
       ['/first-turn', 'data:image/png;base64,' + image.data]);
   });
+
+scenario('Compile reopens a fenced writer after preparation failure but cannot batch a plugin with unread input',
+  async fixture => {
+    const { api, t, read, post, db, requests, calls } = fixture;
+    const original = await savedNodeMenu(fixture);
+    const { runId, node } = original;
+    const snapshot = () => api('snapshot', { runId });
+    const instruction = 'recover just the typed question';
+    db.exec(`CREATE TRIGGER reject_worker BEFORE INSERT ON events WHEN NEW.kind='prepared'
+      BEGIN SELECT RAISE(ABORT, 'worker preparation failed'); END`);
+    try {
+      await read('control', { action: 'intervene', runId, node, instruction, requestId: randomUUID() });
+      await t.waitFor(async () => {
+        assert.deepEqual((await snapshot()).executions.map(e => e.status), ['completed', 'failed']);
+      }, { timeout: 20000 });
+    } finally { db.exec('DROP TRIGGER reject_worker'); }
+    const next = await nodeMenu(fixture, runId, (await snapshot()).executions.at(-1));
+    assert.notEqual(next.instance, original.instance);
+    assert.equal((await next.command(next.catalog)).instance, next.instance);
+    const { msg } = await prepareNodeCall(fixture, next);
+    const before = await snapshot();
+    const refusal = await post('control', msg);
+    assert.equal(refusal.status, 409);
+    assert.match(await refusal.text(), /undelivered node input/);
+    const state = await snapshot();
+    assert.equal(state.eventCursor, before.eventCursor);
+    assert.equal(state.nodes[node].status, 'failed');
+    assert.equal(requests.length, 3);
+    const pending = await next.command({ operation: 'pending_opening', mode: next.mode });
+    assert.equal(pending.ticket, msg.requestId);
+    await next.command({ operation: 'cancel', instance: next.instance, commandId: pending.ticket });
+    await read('control', { action: 'resume_node', ...recoveryTarget(await snapshot()), node });
+    await completed(api, runId, 3);
+    assert.equal(requests.length, 4);
+    const text = JSON.stringify(requests.at(-1).messages);
+    assert.equal(text.split(instruction).length, 2);
+    assert.ok(!text.includes(hidden) && !text.includes('/native'));
+    assert.equal((await readFile(calls, 'utf8')).trim().split('\n').length, 1);
+  }, undefined, { createGraph: true });
 
 async function interruptPreparedNode(fixture) {
   const { api, t, read, post, db, requests, calls } = fixture;
@@ -1414,7 +1464,9 @@ scenario('Compile keeps the sibling launch pinned when one of two unconsumed hos
     assert.equal(requests.length, 4);
     process.kill(lost.pid, 0);
     await writeFile(join(source, 'exit-' + lost.nonce), '');
-    await t.waitFor(() => assert.throws(() => process.kill(lost.pid, 0), { code: 'ESRCH' }), { timeout: 10000 });
+    // On Unix kill(pid, 0) still succeeds for a zombie until the backend
+    // reaps this launch. Check the sibling after that cleanup has run.
+    await t.waitFor(() => assert.throws(() => process.kill(lost.pid, 0), { code: 'ESRCH' }), maintenanceWait);
     const retry = async node => ({ action: 'resume_node', ...recoveryTarget(await snapshot()), node });
     const rejected = await post('control', await retry(lost.msg.node));
     assert.equal(rejected.status, 409);
@@ -1443,6 +1495,29 @@ scenario('Compile node recovery cannot replay a lost extension call as its title
     assert.equal(await readFile(calls, 'utf8'), nonce + '\n');
   }, { createGraph: true });
 
+scenario('Direct native opening keeps the first typed turn separate through fork and edit', async fixture => {
+  const { open, select, plan, api, read, requests } = fixture;
+  const ref = await select(await open());
+  const opening = await prepareOpening(fixture, ref);
+  const { runId } = await frames(await plan(ref, opening.goal, { openingTicket: opening.ticket, literalSlash: true }));
+  await completed(api, runId, 1);
+  const oldText = 'first typed follow-up';
+  await read('control', { action: 'intervene', runId, node: 'task', requestId: randomUUID(), instruction: oldText });
+  const followup = await completed(api, runId, 2);
+  const fork = await read('branch_conversation', { runId, mode: 'serial' });
+  const page = await api('get_execution_output', { runId: fork.runId, executionId: fork.executions[0].id, full: true });
+  assert.ok(page.content.includes(oldText));
+  assert.ok(!page.content.includes(hidden));
+
+  const snapshot = await api('snapshot', { runId });
+  await read('edit_node', { runId, node: 'task', branchSequence: snapshot.eventCursor,
+    executionId: followup.id, oldText, instruction: 'edited follow-up' });
+  await completed(api, runId, 3);
+  assert.equal((await api('snapshot', { runId })).originalGoal, opening.goal);
+  const messages = JSON.stringify(requests.at(-1).messages);
+  assert.ok(messages.includes(hidden) && messages.includes('edited follow-up') && !messages.includes(oldText));
+});
+
 scenario('A saved Direct opening uses the same one-shot handoff without cold launching its title', async fixture => {
   const { read, api, requests, calls } = fixture;
   const { runId, worker, msg } = await savedNodeOpening(fixture, true);
@@ -1453,6 +1528,47 @@ scenario('A saved Direct opening uses the same one-shot handoff without cold lau
   assert.ok(JSON.stringify(requests[1].messages).includes(hidden));
   assert.equal(await readFile(calls, 'utf8'), requests[1].probe.nonce + '\n');
 });
+
+for (const mode of ['Home Direct', 'saved Direct', 'Compile node']) {
+  scenario(mode + ' custom receipt survives provider failure and restart without replaying its title',
+    async fixture => {
+      const { api, t, open, select, plan, read, requests, calls } = fixture;
+      let runId, node;
+      if (mode === 'Home Direct') {
+        const ref = await select(await open());
+        const turn = await prepareOpening(fixture, ref);
+        ({ runId } = await frames(await plan(ref, turn.goal, { openingTicket: turn.ticket, literalSlash: true })));
+        node = 'task';
+      } else {
+        const { msg } = await savedNodeOpening(fixture, mode === 'saved Direct');
+        ({ runId, node } = msg);
+        await read('control', msg);
+      }
+      let failed;
+      await t.waitFor(async () => {
+        failed = await api('snapshot', { runId });
+        assert.equal(failed.executions.at(-1)?.status, 'failed');
+        assert.match(failed.nodes[node].error, /explicit validation failure/);
+      }, { timeout: 30000 });
+      assert.ok(JSON.stringify(requests.at(-1).messages).includes(hidden));
+      return { runId, node, attempts: failed.executions.length, count: requests.length, calls: await readFile(calls, 'utf8') };
+    }, async ({ api, read, requests, calls }, saved) => {
+      const { runId, node, attempts, count } = saved;
+      const state = await api('snapshot', { runId });
+      if (mode === 'saved Direct') {
+        await read('control', { action: 'intervene', runId, node, requestId: randomUUID(), instruction: 'new question' });
+      } else {
+        await read('control', { action: 'resume_node', ...recoveryTarget(state), node });
+      }
+      await completed(api, runId, attempts + 1);
+      assert.equal(requests.length, count + 1);
+      const text = JSON.stringify(requests.at(-1).messages);
+      assert.equal(text.split(hidden).length, 2, 'one copy of the original native input in history');
+      assert.ok(!text.includes('/native'));
+      if (mode === 'saved Direct') assert.match(text, /new question/);
+      assert.equal(await readFile(calls, 'utf8'), saved.calls);
+    }, { createGraph: mode === 'Compile node', rejectCustomOnce: true });
+}
 
 scenario('Native image openings keep their exact input through Direct and Compile promotion',
   async ({ t, open, select, display, read, requests, api, plan, source, starts }) => {

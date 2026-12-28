@@ -38,6 +38,14 @@ struct Entry<'a> {
     message: Option<Message<'a>>,
 }
 
+impl Entry<'_> {
+    // Only the host's turn receipt distinguishes a native input from
+    // extension metadata. Use the same validation as delivery and edits.
+    fn is_custom_turn(&self, raw: &str) -> Result<bool, String> {
+        Ok(self.kind == "custom_message" && edit_tree::Row::parse(raw, true)?.is_custom_turn())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Message<'a> {
@@ -167,11 +175,14 @@ pub(crate) fn parse_prefix<'a>(
     });
     // Preserve trailing compaction/model state on a sidebar fork, never the
     // next prompt. A clicked checkpoint ends exactly at that reply.
-    let trailing = active[end + 1..]
-        .iter()
-        .take_while(|(entry, _)| checkpoint.is_none() && entry.kind != "message")
-        .count();
-    active.truncate(end + 1 + trailing);
+    let mut limit = end + 1;
+    if checkpoint.is_none() {
+        for (entry, raw) in &active[limit..] {
+            if entry.kind == "message" || entry.is_custom_turn(raw)? { break; }
+            limit += 1;
+        }
+    }
+    active.truncate(limit);
     for (entry, _) in &active {
         if let Some(Err(error)) = entry.message.as_ref().and_then(|m| m.review) {
             return Err(format!("{error} in session entry {}", entry.id));
@@ -265,6 +276,9 @@ impl Prefix<'_> {
                     }
                 }
             }
+            // A native opening already has a Run goal. Do not consume the
+            // next user row or move its attachments onto that goal.
+            if opening && entry.is_custom_turn(raw)? { opening = false; }
             let is_opening = opening && user.is_some();
             if let Some(user) = user {
                 if opening || raw.contains(crate::attachment_inputs::BUCKET) {

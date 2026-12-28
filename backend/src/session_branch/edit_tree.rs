@@ -114,6 +114,8 @@ pub(super) struct EditTree {
     pub prefix: Option<History>,
     pub index: WriterIndex,
     pub users: BTreeMap<usize, User>,
+    // Native inputs are ancestors of editable users, never edit candidates.
+    pub custom_turns: HashSet<usize>,
     body: Sha1,
     pub handle: fs::File,
     pub len: u64,
@@ -137,6 +139,7 @@ pub(crate) struct Row<'a> {
     kind: Option<Cow<'a, str>>,
     timestamp: Option<Cow<'a, str>>,
     message: Option<Message<'a>>,
+    custom_turn: Option<Cow<'a, str>>,
 }
 
 impl<'a> Row<'a> {
@@ -147,7 +150,17 @@ impl<'a> Row<'a> {
             .deserialize(&mut json)
             .and_then(|_| json.end())
             .map_err(|_| "Invalid Pi session entry")?;
+        if row.custom_turn.is_some() {
+            if row.kind.as_deref() != Some("custom_message") || row.message.is_some() {
+                return Err("Misplaced Pi custom turn receipt".into());
+            }
+            validate_custom_message(line)?;
+        }
         Ok(row)
+    }
+
+    pub(super) fn is_custom_turn(&self) -> bool {
+        self.custom_turn.is_some()
     }
 
     pub fn role(&self) -> Option<&str> {
@@ -157,7 +170,17 @@ impl<'a> Row<'a> {
         self.message.as_ref()?.role.as_deref()
     }
 
-    pub(crate) fn verify_turn(&self, expected: TurnReceipt<'_>) -> Result<(), String> {
+    fn verify_turn(&self, expected: TurnReceipt<'_>) -> Result<(), String> {
+        if let Some(id) = self.custom_turn.as_deref() {
+            if expected != TurnReceipt::NativeNode(id) {
+                return Err("Pi custom receipt does not match the bound turn".into());
+            }
+            return Ok(());
+        }
+        let expected = match expected {
+            TurnReceipt::NativeNode(id) => TurnReceipt::Node(id),
+            other => other,
+        };
         let message = self.message.as_ref().ok_or(CHANGED)?;
         let receipt = match (message.turn.as_deref(), message.feedback.as_deref()) {
             (Some(id), None) => Some(TurnReceipt::Node(id)),
@@ -186,14 +209,16 @@ pub(crate) fn turn_receipt(
     while let Some(row) = read_session_entry(reader, &mut line)? {
         let first = suffix.entries.is_empty();
         if first {
-            if row.role() != Some("user") {
+            if row.role() != Some("user") && row.custom_turn.is_none() {
                 let entry = serde_json::from_str(&line).map_err(|e| e.to_string())?;
                 if startup_metadata(&entry) { continue; }
                 return Err("Unexpected Pi activity after the input boundary".into());
             }
             let Some(expected) = expected else { return Ok(true) };
             row.verify_turn(expected)?;
-        } else if row.message.as_ref().is_some_and(|m| m.turn.is_some() || m.feedback.is_some()) {
+        } else if row.custom_turn.is_some()
+            || row.message.as_ref().is_some_and(|m| m.turn.is_some() || m.feedback.is_some())
+        {
             return Err("Multiple Pi opening receipts after the input boundary".into());
         }
         // The receipt's parent can predate the cursor. A later branch to
@@ -211,6 +236,17 @@ pub(crate) fn turn_receipt(
         return Err("The Pi turn receipt is no longer on the active branch".into());
     }
     Ok(true)
+}
+
+fn validate_custom_message(line: &str) -> Result<(), String> {
+    let message: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+    if message["customType"].as_str().is_none_or(str::is_empty)
+        || !message["display"].is_boolean()
+        || !(message["content"].is_string() || message["content"].is_array())
+    {
+        return Err("Invalid Pi custom message".into());
+    }
+    Ok(())
 }
 
 /// A triggered Pi custom message has no user row. Unlike ordinary extension
@@ -234,13 +270,7 @@ pub(crate) fn planner_input_received(reader: &mut impl BufRead, prepared: bool) 
         let evidence = match (prior, row.role(), kind) {
             (_, Some("user"), _) | (Evidence::Custom, Some("assistant"), _) => Evidence::Confirmed,
             (Evidence::Empty, _, "custom_message") => {
-                let message: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-                if message["customType"].as_str().is_none_or(str::is_empty)
-                    || !message["display"].is_boolean()
-                    || !(message["content"].is_string() || message["content"].is_array())
-                {
-                    return Err("Invalid Pi custom message".into());
-                }
+                validate_custom_message(&line)?;
                 Evidence::Custom
             }
             _ => prior,
@@ -411,6 +441,12 @@ impl<'de> de::Visitor<'de> for Pick<'_, 'de> {
                     return Err(de::Error::custom("Ambiguous Pi session entry"));
                 }
                 (Self::Row(row, _), "timestamp") => map.next_value_seed(Pick::Text(&mut row.timestamp))?,
+                (Self::Row(row, true), crate::session_metadata::CUSTOM_TURN_ID) => {
+                    if row.custom_turn.is_some() {
+                        return Err(de::Error::duplicate_field(crate::session_metadata::CUSTOM_TURN_ID));
+                    }
+                    row.custom_turn = Some(map.next_value::<Text>()?.0);
+                }
                 (Self::Row(row, true), "message") => {
                     if row.message.is_some() { return Err(de::Error::duplicate_field("message")); }
                     map.next_value_seed(Pick::Message(row.message.insert(Message::default())))?;
@@ -663,6 +699,7 @@ impl EditTree {
         }
         let mut prefix = None;
         let mut users = BTreeMap::new();
+        let mut custom_turns = HashSet::new();
         let mut line = String::new();
         loop {
             line.clear();
@@ -676,6 +713,9 @@ impl EditTree {
             len += size as u64;
             hash.update(line.as_bytes());
             let row = Row::parse(&line, selection.is_some() || followup.is_some())?;
+            if selection.is_some() && row.is_custom_turn() {
+                custom_turns.insert(index.topology.entries.len());
+            }
             let kind = row.kind.as_deref().ok_or("Missing Pi session entry type")?;
             let id = row.id.ok_or("Pi session entry has no identity")?;
             let parent = row.parent.ok_or("Invalid Pi session parent")?;
@@ -732,6 +772,7 @@ impl EditTree {
             prefix,
             index,
             users,
+            custom_turns,
             handle: input.into_inner(),
             len,
         })

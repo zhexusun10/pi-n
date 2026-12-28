@@ -187,6 +187,8 @@ fn read_header_line(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TurnReceipt<'a> {
     Node(&'a str),
+    /// Pi can resume either a user or a custom trigger for this admission.
+    NativeNode(&'a str),
     Feedback(&'a str),
 }
 
@@ -1166,24 +1168,20 @@ fn prepare_user_branch(
         return Err("This saved Planner version no longer has an active parent".into());
     }
     // One execution can contain the opening prompt and many consumed steers.
-    // Only a turn with no user ancestor may replace the node's original task.
+    // A native opening also owns the original task, even without a user row.
     let mut retained_requests = HashSet::new();
     let mut previous_user = None;
     let mut previous_user_index = None;
-    let mut first_user_turn = true;
     for index in std::iter::successors(parent, |&index| entries[index].parent) {
-        if let Some(user) = users.remove(&index).filter(|user| user.has_content) {
-            first_user_turn = false;
-            previous_user_index.get_or_insert(index);
-            if !planner {
-                break;
+        let user = users.remove(&index).filter(|user| user.has_content);
+        if user.is_none() && !tree.custom_turns.contains(&index) { continue; }
+        previous_user_index.get_or_insert(index);
+        if !planner { break; }
+        if let Some(user) = user.and_then(|user| user.planner).filter(|_| index >= inherited) {
+            if let Some(request) = &user.request_id {
+                retained_requests.insert(request.clone());
             }
-            if let Some(user) = user.planner.filter(|_| index >= inherited) {
-                if let Some(request) = &user.request_id {
-                    retained_requests.insert(request.clone());
-                }
-                previous_user.get_or_insert(user);
-            }
+            previous_user.get_or_insert(user);
         }
     }
     let user = users.remove(&candidate).unwrap();
@@ -1201,7 +1199,7 @@ fn prepare_user_branch(
         previous_user,
         previous_user_index,
         parent: parent.map(|index| entries[index].id.to_string()),
-        first_user_turn,
+        first_user_turn: previous_user_index.is_none(),
         first_in_execution: first == Some(candidate),
         writer_index: tree.index,
     })
@@ -1297,6 +1295,41 @@ mod tests {
             }
             value
         }};
+    }
+
+    #[test]
+    fn only_an_exact_native_turn_can_claim_a_custom_receipt() {
+        let custom = json!({"type":"custom_message","customType":"plugin","content":"private",
+            "display":false,"id":"call","parentId":"prior","piNCustomTurnId":"one"});
+        let reply = json!({"type":"message","id":"reply","parentId":"call","message":{"role":"assistant"}});
+        let native = TurnReceipt::NativeNode("one");
+        let received = |rows: &[&Value], expected| {
+            let data: String = rows.iter().map(|row| format!("{row}\n")).collect();
+            turn_receipt(&mut data.as_bytes(), Some(expected))
+        };
+        assert!(received(&[&custom, &reply], native).unwrap());
+        for other in [TurnReceipt::Node("one"), TurnReceipt::Feedback("one"), TurnReceipt::NativeNode("two")] {
+            assert!(received(&[&custom], other).is_err());
+        }
+        let mut duplicate = custom.clone();
+        duplicate["id"] = json!("duplicate");
+        duplicate["parentId"] = json!("call");
+        assert!(received(&[&custom, &duplicate], native).is_err());
+        let mut changed = reply.clone();
+        changed["parentId"] = Value::Null;
+        assert!(received(&[&custom, &changed], native).is_err());
+        let mut setup = custom.clone();
+        setup.as_object_mut().unwrap().remove("piNCustomTurnId");
+        setup["details"] = json!({"piNCustomTurnId":"one"});
+        assert!(received(&[&setup, &reply], native).is_err());
+        for field in ["display", "content", "customType", "parentId"] {
+            let mut bad = custom.clone();
+            bad.as_object_mut().unwrap().remove(field);
+            assert!(received(&[&bad], native).is_err(), "{field}");
+        }
+        let user = json!({"type":"message","id":"user","parentId":null,
+            "message":{"role":"user","piNTurnId":"one"}});
+        assert!(received(&[&user], native).unwrap());
     }
 
     #[test]

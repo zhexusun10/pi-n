@@ -271,7 +271,14 @@ impl<W: LingeringWorker> Lingering<W> {
             // before releasing the same lock used for the eligibility check.
             let agent = slot.take().expect("owned resident");
             drop(slot);
-            released += usize::from(agent.evict_preserving_services(&checkout));
+            if agent.evict_preserving_services(&checkout) {
+                released += 1;
+            } else if limit > 0 {
+                // EOF may already be in flight. Don't close more writers to
+                // meet a soft target while the oldest exit is unconfirmed.
+                // Maintenance will recheck; explicit release still visits all.
+                break;
+            }
         }
         released
     }
@@ -575,6 +582,7 @@ mod tests {
 
     struct FakeWorker {
         protected: bool,
+        slow_exit: bool,
         alive: Arc<AtomicBool>,
         retired: Arc<AtomicUsize>,
         evicted: Arc<AtomicUsize>,
@@ -596,6 +604,10 @@ mod tests {
         fn evict_preserving_services(self, checkout: &Checkout<'_, Self>) -> bool {
             assert!(checkout.current());
             self.evicted.fetch_add(1, Ordering::SeqCst);
+            if self.slow_exit && self.alive.load(Ordering::SeqCst) {
+                checkout.restore(self);
+                return false;
+            }
             true
         }
     }
@@ -619,6 +631,7 @@ mod tests {
         (
             FakeWorker {
                 protected: false,
+                slow_exit: false,
                 alive: alive.clone(),
                 retired: retired.clone(),
                 evicted: evicted.clone(),
@@ -658,6 +671,24 @@ mod tests {
         assert!(!pool.has_live(&key("2")));
         assert_eq!(retired.load(Ordering::SeqCst), 0);
         assert_eq!(evicted.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn slow_lru_exit_does_not_cascade_to_newer_writers() {
+        let pool = Lingering::new();
+        let (mut oldest, alive, _, attempts) = worker();
+        oldest.slow_exit = true;
+        pool.park(key("old"), "old".into(), oldest);
+        let limit = super::super::resident::DEFAULT_MAX_PARKED_AGENTS;
+        for i in 0..limit {
+            pool.park(key(&i.to_string()), format!("run-{i}"), worker().0);
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.snapshot_entries().len(), limit + 1);
+        alive.store(false, Ordering::SeqCst);
+        assert_eq!(pool.reap_idle(), 1);
+        assert_eq!(pool.snapshot_entries().len(), limit);
+        assert!(!pool.has_live(&key("old")));
     }
 
     #[test]

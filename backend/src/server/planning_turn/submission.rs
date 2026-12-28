@@ -216,19 +216,14 @@ impl RoutedTurn {
         if let Some(journal) = journal {
             journal.authorize_turn(&self.service)?;
         }
-        let lifecycle = Lifecycle::acquire(&self.service, self.request.target.run_id().is_some())?;
-        #[cfg(not(feature = "fixture"))]
-        if self
-            .home
-            .as_ref()
-            .is_some_and(|home| home.run_id() != lifecycle.owner)
-        {
-            return Err(ApiError::new(
-                ErrorCode::SessionInUse,
-                "Workbench session already has a Run",
-            ));
+        if let Some(run) = self.request.target.run_id() {
+            return Lifecycle::acquire_revision(&self.service, run);
         }
-        Ok(lifecycle)
+        #[cfg(not(feature = "fixture"))]
+        let reserved = self.home.as_ref().map(|home| home.run_id());
+        #[cfg(feature = "fixture")]
+        let reserved = None;
+        Lifecycle::acquire_opening(&self.service, reserved)
     }
 
     pub(in crate::server) fn submit(

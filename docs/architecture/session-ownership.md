@@ -54,6 +54,10 @@ saved-session pool enforce their own admission rules.
    parking interval occupied but unavailable to other borrowers. Rollback
    replaces only that interval. Explicit cleanup revokes the return right;
    a late refusal cannot register the old process under a reused key.
+   Catalog discovery and input admission share the same writer check.
+   A retiring writer can still be alive after preparation failed. Finish
+   its exact retirement before opening the transcript; a queued Direct
+   reservation is neither a command endpoint nor permission to replace it.
    A handoff to background services rechecks this right under the destination
    lock. Full cleanup revokes checkouts first, then drains the service pool.
    Execution, eviction and exited-leader maintenance also hold this exact
@@ -121,6 +125,9 @@ not a delivery assertion.
 
 | Injected failure | Required observation | Verification |
 | --- | --- | --- |
+| Prepared invocation after an unread typed turn | Reopen the command catalog once, refuse admission without changing the Run, and recover only the typed input after cancellation | HTTP, `Compile reopens a fenced writer` |
+| Provider rejects a delivered custom trigger | After restart, resume or accept a new prompt without replaying the display title or the extension | HTTP, `custom receipt survives provider failure` |
+| Switch projects before a plugin's provisional view is promoted | Return the latest unsent text, images and files to the original project, not the currently visible composer | [Landing drafts](../../scripts/landing-draft.test.ts), `a detached plugin` |
 | Navigate A → B → A under cache pressure | A consumes its original launch once. B retains its writer and HTTP counter. | HTTP, `A B A navigation` |
 | Edit while an active, parked or retired parent serves requests | Old inference cancelled, fresh session context, same parent PID and increasing parent or child HTTP counter until Run deletion | HTTP, `Direct history edit preserves` |
 | Delete during LRU shutdown | Child born at EOF cannot be retained after deletion | HTTP, `LRU cannot publish` |

@@ -139,7 +139,7 @@ fn planner_replacement_survives_unclaimed_and_claimed_restarts() {
             },
         };
         let owner = reopen();
-        let turn = Lifecycle::acquire(&owner, true).unwrap();
+        let turn = Lifecycle::acquire_revision(&owner, &run).unwrap();
         for sequence in [None, Some(seq - 1), Some(seq + 1)] {
             assert!(admission::admit(&turn, revision(sequence)).is_err());
         }
@@ -178,7 +178,7 @@ fn planner_replacement_survives_unclaimed_and_claimed_restarts() {
         drop(turn);
         drop(owner);
         let owner = reopen();
-        let turn = Lifecycle::acquire(&owner, true).unwrap();
+        let turn = Lifecycle::acquire_revision(&owner, &run).unwrap();
         let input = admission::admit(&turn, revision(Some(seq))).unwrap();
         assert_eq!(
             fs::read(&path).unwrap(),
@@ -199,7 +199,7 @@ fn planner_replacement_survives_unclaimed_and_claimed_restarts() {
         // Once claimed, recover a failed attempt. Never issue a second model
         // request for the same edit, even after a crash before the callback.
         let owner = reopen();
-        let turn = Lifecycle::acquire(&owner, true).unwrap();
+        let turn = Lifecycle::acquire_revision(&owner, &run).unwrap();
         assert!(admission::admit(&turn, revision(Some(seq))).is_err());
         let rt = owner.runtime.lock().unwrap();
         let final_plan = rt.state.planning.as_ref().unwrap();
@@ -291,7 +291,7 @@ fn planner_replacement_survives_unclaimed_and_claimed_restarts() {
         drop(turn);
         drop(owner);
         let owner = reopen();
-        let turn = Lifecycle::acquire(&owner, true).unwrap();
+        let turn = Lifecycle::acquire_revision(&owner, &run).unwrap();
         let resumed = admission::admit(&turn, retry(&retried)).unwrap();
         assert!(resumed.continues_context());
         assert!(resumed.request.images.is_none());

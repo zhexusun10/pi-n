@@ -7,7 +7,37 @@ use uuid::Uuid;
 
 const EXPIRED: &str = "Pi session ended. Reopen the command menu.";
 
-type Inbox = OnceLock<Result<CommandOpening, String>>;
+// Non-mutating probes share the stdout observer with opening delivery. They
+// never unpark output, borrow the turn receiver or keep a parking interval alive.
+const READ_PREFIX: &str = "pi-n-idle-read:";
+
+#[derive(Default)]
+struct Inbox {
+    opening: OnceLock<Result<CommandOpening, String>>,
+    reads: Mutex<HashMap<String, mpsc::Sender<Value>>>,
+}
+
+pub(super) struct ReadReply {
+    inbox: std::sync::Weak<Inbox>,
+    id: String,
+    reply: mpsc::Receiver<Value>,
+}
+
+impl ReadReply {
+    pub(super) fn wait(self, timeout: Duration) -> Result<Value, String> {
+        let reply = self.reply.recv_timeout(timeout).map_err(|_| "Pi session read expired")?;
+        if reply["success"] != true { return Err("Pi session read failed".into()); }
+        Ok(reply)
+    }
+}
+
+impl Drop for ReadReply {
+    fn drop(&mut self) {
+        if let Some(inbox) = self.inbox.upgrade() {
+            inbox.reads.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        }
+    }
+}
 
 fn decode_opening(instance: &str, event: &Value) -> Result<CommandOpening, String> {
     let goal = event["goal"].as_str().ok_or("Invalid command input")?.trim();
@@ -18,8 +48,7 @@ fn decode_opening(instance: &str, event: &Value) -> Result<CommandOpening, Strin
     {
         return Err("Invalid command input".into());
     }
-    let id = Uuid::new_v4();
-    let ticket = if instance.starts_with("home:") { format!("{instance}/{id}") } else { id.to_string() };
+    let ticket = Uuid::new_v4().to_string();
     Ok(CommandOpening { instance: instance.to_owned(), ticket, goal: goal.into(), images })
 }
 
@@ -34,12 +63,23 @@ impl Listener {
     }
 
     pub(super) fn observe(&self, line: &str) -> bool {
-        if !line.contains(crate::execution_contract::HOME_OPENING) { return false; }
+        if !line.contains(crate::execution_contract::HOME_OPENING) && !line.contains(READ_PREFIX) { return false; }
         let Ok(event) = serde_json::from_str::<Value>(line) else { return false };
+        if event["type"] == "response" {
+            if let Some(id) = event["id"].as_str().filter(|id| id.starts_with(READ_PREFIX)) {
+                if let Some(inbox) = self.0.lock().unwrap().1.upgrade() {
+                    if let Some(tx) = inbox.reads.lock().unwrap().remove(id) {
+                        let _ = tx.send(event);
+                    }
+                }
+                // A late reply must never be interpreted as a turn receipt.
+                return true;
+            }
+        }
         if event["type"] != crate::execution_contract::HOME_OPENING { return false; }
         let (handle, inbox) = &*self.0.lock().unwrap();
         let Some(inbox) = inbox.upgrade() else { return true };
-        if inbox.set(decode_opening(handle, &event)).is_ok() && event["late"] == true {
+        if inbox.opening.set(decode_opening(handle, &event)).is_ok() && event["late"] == true {
             crate::committed::RuntimeNotice::CommandOpening.publish();
         }
         event["late"] == true
@@ -53,7 +93,7 @@ pub(super) struct Commands {
     commands: Vec<Value>,
     job: Option<Job>,
     instance: String,
-    opening: Arc<Inbox>,
+    inbox: Arc<Inbox>,
     admitted: Arc<AtomicBool>,
 }
 
@@ -84,23 +124,60 @@ impl Commands {
 
     fn bound(instance: &str, listener: &Listener) -> Self {
         let commands = Self { instance: instance.into(), ..Default::default() };
-        listener.bind(instance, &commands.opening);
+        listener.bind(instance, &commands.inbox);
         commands
     }
 
+    pub(super) fn read(&self, channels: &SessionChannels, mut request: Value) -> Result<ReadReply, String> {
+        let sender = channels.rpc_sender.as_ref().ok_or(EXPIRED)?;
+        let id = format!("{READ_PREFIX}{}", Uuid::new_v4());
+        let (tx, reply) = mpsc::channel();
+        {
+            let mut reads = self.inbox.reads.lock().unwrap();
+            if reads.len() >= 8 { return Err("Too many pending Pi session reads".into()); }
+            reads.insert(id.clone(), tx);
+        }
+        request["id"] = json!(id);
+        let pending = ReadReply { inbox: Arc::downgrade(&self.inbox), id, reply };
+        sender.send(request.to_string()).map_err(|_| EXPIRED)?;
+        Ok(pending)
+    }
+
+    pub(super) fn cancel_reads(&self) {
+        self.inbox.reads.lock().unwrap().clear();
+    }
+
     pub(super) fn opening(&self) -> Result<Option<&CommandOpening>, String> {
-        self.opening.get().map(Result::as_ref).transpose().map_err(Clone::clone)
+        self.inbox.opening.get().map(Result::as_ref).transpose().map_err(Clone::clone)
     }
 
     pub(super) fn admitted(&self) -> bool {
         self.admitted.load(Ordering::Acquire)
     }
+    /// Promotion already owns the Pi-side reservation. Only a prepared
+    /// call uses residentOpening instead of the ordinary initial prompt.
+    pub(super) fn admit_home_opening(&mut self) {
+        self.admitted.store(true, Ordering::Release);
+    }
+
+    pub(super) fn rollback_home(&mut self) {
+        // A completed delegation can now be rediscovered by the listener.
+        // Keep the exact inbox and never invoke the slash handler again.
+        if let Some(job) = &mut self.job {
+            job.delegated = false;
+        }
+    }
+
     pub(super) fn executing(&self) -> bool {
         self.job.as_ref().is_some_and(|job| job.status == "pending" || job.delegated)
     }
 
+    pub(super) fn has_opening(&self) -> bool {
+        self.inbox.opening.get().is_some()
+    }
+
     pub(super) fn pending(&self) -> bool {
-        self.executing() || self.opening.get().is_some()
+        self.executing() || self.has_opening()
     }
 
     // Never race a synchronous command receipt or an already accepted turn.
@@ -119,7 +196,7 @@ impl Commands {
         if !self.pending() { return Ok(()); }
         if let (true, Some(Ok(turn)), ExecutionInput::Text { text, .. } | ExecutionInput::NodeTurn { text, .. }
             | ExecutionInput::PlannerRework { text, .. }) =
-            (self.admitted(), self.opening.get(), request.task)
+            (self.admitted(), self.inbox.opening.get(), request.task)
         {
             if turn.goal == text && turn.images.as_deref() == request.images {
                 return Ok(());
@@ -136,10 +213,11 @@ impl Commands {
             .filter_map(composer::catalog_item)
             .filter(|item| !matches!(item["name"].as_str(), Some("compact" | "stats" | "session" | "copy")))
             .collect();
-        if self.instance.starts_with("home:") {
-            return Ok(json!({"instance": self.instance, "draftId": self.instance, "commands": self.commands}));
-        }
-        Ok(json!({"instance": self.instance, "commands": self.commands}))
+        Ok(self.cached_catalog())
+    }
+
+    pub(super) fn cached_catalog(&self) -> Value {
+        json!({"instance": self.instance, "commands": self.commands})
     }
 
     pub(super) fn command(&mut self, channels: &SessionChannels, body: &Value) -> Result<Value, String> {
@@ -272,9 +350,6 @@ pub(crate) fn dispatch(body: &Value) -> Result<Option<Value>, String> {
     let run = body["sessionRunId"].as_str().ok_or(EXPIRED)?;
     let session = body["sessionId"].as_str().unwrap_or(run);
     let repository = Path::new(body["repository"].as_str().ok_or(EXPIRED)?);
-    if body["home"] == true {
-        return Err("Expected a Run-owned Pi session".into());
-    }
     let key = lingering::SessionKey {
         repository: crate::path_identity::actual_path(repository)?,
         session_id: session.into(),
@@ -294,7 +369,7 @@ pub(crate) fn dispatch(body: &Value) -> Result<Option<Value>, String> {
         if catalog {
             if host.commands.pending() {
                 // Returning to this composer can rediscover its pending turn.
-                return Ok(json!({"instance":host.commands.instance, "commands":host.commands.commands}));
+                return Ok(host.commands.cached_catalog());
             }
             host.channels.parked.store(false, Ordering::Release);
             let reply = resident::send_parked_rpc(host, json!({"type":"get_commands"}), Duration::from_secs(10));
@@ -302,15 +377,15 @@ pub(crate) fn dispatch(body: &Value) -> Result<Option<Value>, String> {
             return host.commands.catalog(reply?);
         }
         if body["operation"] == "cancel" && !host.commands.admitted() &&
-            host.commands.opening.get().is_some_and(|result| result.as_ref().is_ok_and(|turn| body["commandId"] == turn.ticket))
+            host.commands.inbox.opening.get().is_some_and(|result| result.as_ref().is_ok_and(|turn| body["commandId"] == turn.ticket))
         {
             host.channels.parked.store(false, Ordering::Release);
             let result = resident::send_parked_rpc(host,
                 crate::execution_contract::Command::ResidentOpening { accept: false, turn_id: None }.command(), Duration::from_secs(5));
             host.channels.parked.store(true, Ordering::Release);
             result?;
-            host.commands.opening = Default::default();
-            host.channels.opening.bind(&host.commands.instance, &host.commands.opening);
+            host.commands.inbox = Default::default();
+            host.channels.opening.bind(&host.commands.instance, &host.commands.inbox);
             host.commands.job = None;
             return Ok(json!({"status":"cancelled"}));
         }
@@ -478,7 +553,7 @@ pub(crate) fn reserve_session(
         let commands = &mut host.commands;
         if !commands.pending() { return absent(); }
         if !alive { return Err(EXPIRED.into()); }
-        let Some(Ok(turn)) = commands.opening.get() else {
+        let Some(Ok(turn)) = commands.inbox.opening.get() else {
             return Err("Another Pi command is running".into());
         };
         if instance != Some(commands.instance.as_str()) { return Err(EXPIRED.into()); }

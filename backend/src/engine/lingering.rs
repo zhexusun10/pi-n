@@ -98,8 +98,9 @@ impl<W: LingeringWorker> Lingering<W> {
         }
     }
 
-    fn trim(&self) -> usize {
-        let limit = super::resident::DEFAULT_MAX_PARKED_AGENTS;
+    // Pressure and an explicit agent-only release use the same safety rule.
+    // Even stdin EOF can stop a server that depends on its parent.
+    fn evict_eligible(&self, limit: usize, matches: impl Fn(&str) -> bool) -> usize {
         let candidates = {
             let entries = self.lock();
             if entries.len() <= limit {
@@ -107,36 +108,37 @@ impl<W: LingeringWorker> Lingering<W> {
             }
             entries
                 .iter()
-                .map(|entry| (entry.key.clone(), entry.last_used))
+                .filter(|entry| matches(&entry.run_id))
+                .map(|entry| (entry.key.session_id.clone(), entry.worker.clone()))
                 .collect::<Vec<_>>()
         };
         let mut released = 0;
-        for (key, parked_at) in candidates {
+        for (session_id, worker) in candidates {
             // A follow-up must not start a second writer during stdin EOF / exit.
             // Never wait for a session that is already being claimed or edited.
-            let Ok(access) = crate::process_control::session_access(&key.session_id) else {
+            let Ok(access) = crate::process_control::session_access(&session_id) else {
                 continue;
             };
             let Ok(_gate) = access.try_lock() else {
                 continue;
             };
+            // Probing the OS and the live extension runner can block. Hold
+            // only this writer, then revalidate the exact parking interval.
+            if self.lock().len() <= limit { break; }
+            let Ok(mut slot) = worker.try_lock() else { continue };
+            if !slot.as_ref().is_some_and(LingeringWorker::can_evict) { continue; }
             let victim = {
                 let mut entries = self.lock();
-                if entries.len() <= limit {
-                    break;
-                }
-                let Some(index) = entries
-                    .iter()
-                    .position(|entry| entry.key == key && entry.last_used == parked_at)
-                else {
-                    continue;
-                };
-                if !entries[index].worker.try_lock().is_ok_and(|slot| slot.as_ref().is_some_and(LingeringWorker::can_evict)) {
-                    continue;
-                }
+                if entries.len() <= limit { break; }
+                let Some(index) = entries.iter().position(|entry| Arc::ptr_eq(&entry.worker, &worker))
+                    else { continue };
                 entries.remove(index)
             };
-            victim.take().evict_preserving_services(&victim.run_id);
+            // A concurrent command may already have copied the Arc. Fence it
+            // before releasing the same lock used for the eligibility check.
+            let agent = slot.take().expect("owned resident");
+            drop(slot);
+            agent.evict_preserving_services(&victim.run_id);
             released += 1;
         }
         released
@@ -180,13 +182,14 @@ impl<W: LingeringWorker> Lingering<W> {
     pub(crate) fn reap_idle(&self) -> usize {
         let dead = self.release_agents(|entry| !entry.alive());
         // A previously protected server may have stopped since the last pass.
-        dead + self.trim()
+        dead + self.evict_eligible(super::resident::DEFAULT_MAX_PARKED_AGENTS, |_| true)
     }
 
     /// Evict parked agents matching `predicate` while preserving any background
     /// services they started. Returns the number of evicted agents.
     pub(crate) fn evict_where(&self, predicate: impl Fn(&str) -> bool) -> usize {
-        self.release_agents(|entry| predicate(&entry.run_id))
+        let dead = self.release_agents(|entry| predicate(&entry.run_id) && !entry.alive());
+        dead + self.evict_eligible(0, predicate)
     }
 
     fn release_agents(&self, predicate: impl FnMut(&mut Entry<W>) -> bool) -> usize {
@@ -526,7 +529,14 @@ mod tests {
         pool.park(key("a"), "run-a".into(), first);
         let (second, _b, r2, e2) = worker();
         pool.park(key("b"), "run-b".into(), second);
+        let (mut serving, _, retired, evicted) = worker();
+        serving.protected = true;
+        pool.park(key("serving"), "run-a".into(), serving);
         assert_eq!(pool.evict_where(|run_id| run_id == "run-a"), 1);
+        assert!(pool.has_live(&key("serving")));
+        assert_eq!(evicted.load(Ordering::SeqCst), 0);
+        assert_eq!(pool.retire_where(|run| run == "run-a"), 1);
+        assert_eq!(retired.load(Ordering::SeqCst), 1);
         assert_eq!(r1.load(Ordering::SeqCst), 0);
         assert_eq!(e1.load(Ordering::SeqCst), 1);
         assert_eq!(pool.retire_where(|run_id| run_id == "run-b"), 1);

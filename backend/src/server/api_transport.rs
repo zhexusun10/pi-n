@@ -63,6 +63,7 @@ enum ReceiptState {
     NotDispatched,
     // A Run can have multiple Planner attempts. Bind both IDs at admission or neither.
     Pending(Option<(String, String)>),
+    Interrupted((String, String)),
     Finished {
         completed_at: u64,
         response: Option<(u16, Value)>,
@@ -118,7 +119,7 @@ impl Receipt {
         let since = match self.state {
             ReceiptState::Pending(_) => return None,
             ReceiptState::Finished { completed_at, .. } => completed_at,
-            ReceiptState::NotDispatched | ReceiptState::Unknown => self.created,
+            ReceiptState::NotDispatched | ReceiptState::Interrupted(_) | ReceiptState::Unknown => self.created,
         };
         Some(since.saturating_add(RETENTION_MS))
     }
@@ -311,6 +312,10 @@ fn operation_status_at(receipts: &Receipts, token: &str, now: u64) -> Value {
         Some(ReceiptState::Pending(attempt)) => {
             pending_attempt = attempt.clone();
             (OperationState::Pending, None, None)
+        }
+        Some(ReceiptState::Interrupted(attempt)) => {
+            pending_attempt = Some(attempt.clone());
+            (OperationState::Interrupted, None, None)
         }
         Some(ReceiptState::Finished { response, outcome, .. }) => (
             OperationState::Completed,

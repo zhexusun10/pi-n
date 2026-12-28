@@ -13,12 +13,14 @@ mod removal_tests;
 #[cfg(all(test, feature = "fixture"))]
 mod replacement_tests;
 mod request;
+mod submission;
 
 use admission::{Admitted, TurnKind};
 pub(super) use lifecycle::Lifecycle;
 use preparation::Turn;
-use request::Callbacks;
-pub(super) use request::{Callbacks as PlannerCallbacks, TurnRequest, TurnTarget};
+use request::{Callbacks, TurnTarget};
+use submission::PendingAdmission;
+pub(super) use request::{Callbacks as PlannerCallbacks, TurnRequest};
 
 #[cfg(all(test, feature = "fixture"))]
 pub(super) use lifecycle::planner_conversation_stopped;
@@ -33,9 +35,11 @@ mod fixture_calls;
 pub(super) use fixture_calls::*;
 
 fn run(service: &Arc<Service>, request: TurnRequest, callbacks: Callbacks<'_>) -> PlanningResult<CapturedSnapshot> {
-    let lifecycle = Lifecycle::acquire(service, request.target.run_id().is_some())
+    // Internal callers (ACP, hooks and plan_opening) already own their
+    // service. A workbench target must always reserve its own identity.
+    let turn = request.on_service(service)
         .map_err(|error| (error.before_planning_admission(), None))?;
-    run_reserved(lifecycle, request, callbacks)
+    turn.submit(None, callbacks)
 }
 
 /// Select the delivery and reserve the Planner in one critical section.
@@ -77,6 +81,7 @@ pub(super) fn review_after_delivery(service: &Arc<Service>, owner: &str) -> ApiR
     let result = run_reserved(
         lifecycle,
         request,
+        PendingAdmission::default(),
         Callbacks {
             started: &mut |_, _| {},
             route: &mut |_| {},
@@ -95,6 +100,7 @@ pub(super) fn review_after_delivery(service: &Arc<Service>, owner: &str) -> ApiR
 fn run_reserved(
     mut lifecycle: Lifecycle,
     request: TurnRequest,
+    pending: PendingAdmission<'_>,
     mut callbacks: Callbacks<'_>,
 ) -> PlanningResult<CapturedSnapshot> {
     let process_owner = crate::process_control::planning_owner(&lifecycle.owner);
@@ -118,7 +124,7 @@ fn run_reserved(
             #[cfg(feature = "fixture")]
             _ => (),
         };
-        let mut turn = preparation::prepare(&lifecycle, input)
+        let mut turn = preparation::prepare_turn(&lifecycle, input, pending)
             .map_err(|error| (error.before_planning_admission(), None))?;
         // From publication onward every failure has a durable turn identity.
         let result = execution::execute(&lifecycle, &mut turn, &mut callbacks)

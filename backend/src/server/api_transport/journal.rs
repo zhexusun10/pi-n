@@ -141,6 +141,36 @@ impl ExternalEffect {
     }
 }
 
+fn transaction_receipt(
+    token: &str,
+    run: Option<String>,
+    evidence: Evidence,
+) -> Result<crate::store::CommandReceipt, ApiError> {
+    Ok(crate::store::CommandReceipt {
+        token: token.to_owned(),
+        run,
+        payload: serde_json::to_string(&evidence).map_err(ApiError::internal)?,
+        sealed: matches!(evidence, Evidence::Finished { .. }),
+        committed: Default::default(),
+        retention_ms: RETENTION_MS,
+        capacity: MAX_RECEIPTS,
+    })
+}
+
+/// The event writer inserts this provisional result in the same transaction
+/// as PlanningStarted. It identifies an attempt, not a successful response.
+pub(super) fn planning_receipt(
+    token: &str,
+    run: &str,
+    planning: &str,
+) -> Result<crate::store::CommandReceipt, ApiError> {
+    let canonical = |id: &str| Uuid::parse_str(id).ok()
+        .filter(|uuid| uuid.to_string() == id)
+        .ok_or_else(|| ApiError::internal("Invalid planning admission identity"));
+    let evidence = Evidence::Admitted { run: canonical(run)?, planning: canonical(planning)? };
+    transaction_receipt(token, Some(run.to_owned()), evidence)
+}
+
 pub(super) fn command_receipt(
     token: &str,
     run: Option<&str>,
@@ -161,19 +191,8 @@ pub(super) fn command_receipt(
         projection: Some(projection),
         error_info: None,
     };
-    let payload =
-        serde_json::to_string(&Evidence::finished(outcome.clone())).map_err(ApiError::internal)?;
-    Ok((
-        crate::store::CommandReceipt {
-            token: token.to_owned(),
-            run: outcome.run_id.clone(),
-            payload,
-            committed: Default::default(),
-            retention_ms: RETENTION_MS,
-            capacity: MAX_RECEIPTS,
-        },
-        outcome,
-    ))
+    let receipt = transaction_receipt(token, outcome.run_id.clone(), Evidence::finished(outcome.clone()))?;
+    Ok((receipt, outcome))
 }
 
 fn persist(root: &Path, token: &str, evidence: Evidence, target: Option<&str>) -> bool {
@@ -211,8 +230,8 @@ fn evidence(root: &Path, token: &str, now: u64) -> Option<Evidence> {
     serde_json::from_str(&data).ok()
 }
 
-/// Only a previous process can be reported as interrupted. Cache pressure
-/// in a live registry says nothing about the completion of a Planner attempt.
+/// Cache pressure alone does not prove that a live attempt was interrupted.
+/// Only recover a terminal result when the in-memory entry is gone.
 pub(super) fn evicted_outcome(root: &Path, token: &str, now: u64) -> Option<Value> {
     let evidence @ Evidence::Finished { .. } = evidence(root, token, now)? else {
         return None;

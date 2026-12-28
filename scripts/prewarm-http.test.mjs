@@ -290,15 +290,19 @@ test('NodeAgent refills during execution and model changes retain the unbound re
         const model = mode === 'serial' ? nextConfig.model : env.PLANNER_MODEL;
         const before = requests.length;
         const start = homeRequests.length;
-        let draftId, probe;
+        let ref = await api('workbench_session', { operation: 'open', repository: source, leaseId: randomUUID() });
+        let probe;
         for (let count = 1; count <= 3; count++) {
-          const menu = await api('extension_command', { operation: 'catalog', repository: source, mode, home: true,
-            draftId, model, thinkingLevel: 'off', refresh: count === 2 });
+          const prior = ref;
+          ref = await api('workbench_session', { operation: 'select', repository: source, mode,
+            ...prior, model, thinkingLevel: 'off', refresh: count === 2 });
+          assert.equal(ref.workbenchSessionId, prior.workbenchSessionId);
+          assert.notEqual(ref.sessionBinding, prior.sessionBinding);
+          const menu = await api('extension_command', { operation: 'catalog', repository: source, mode, ...ref });
           assert.ok(menu.commands.some(command => command.name === 'speed-test'));
-          draftId ??= menu.draftId;
-          assert.equal(menu.draftId, draftId);
-          const fields = { instance: menu.instance, repository: source, commandId: randomUUID() };
-          await api('extension_command', { ...fields, operation: 'execute', text: '/speed-test' });
+          assert.equal(menu.instance, ref.workbenchSessionId);
+          const fields = { instance: menu.instance, sessionBinding: ref.sessionBinding, repository: source, commandId: randomUUID() };
+          await api('extension_command', { ...fields, operation: 'execute', mode, text: '/speed-test' });
           const events = [];
           await until(async () => {
             const reply = await api('extension_command', { ...fields, operation: 'poll' });
@@ -311,12 +315,12 @@ test('NodeAgent refills during execution and model changes retain the unbound re
           assert.deepEqual(observed, probe);
         }
         assert.equal(requests.length, before, 'commands must not start a model turn');
-        const body = { mode, goal: 'Return Completed', extensionDraftId: draftId, config: nextConfig };
+        const body = { mode, goal: 'Return Completed', ...ref, config: nextConfig };
         const response = await post('plan_goal_stream', body);
         const frames = (await response.text()).split(/\r?\n/).filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
         const runId = frames[0]?.runId;
         assert.equal(runId, probe.session);
-        assert.notEqual(runId, draftId);
+        assert.notEqual(runId, ref.workbenchSessionId);
         if (mode === 'serial') {
           const complete = async n => until(async () => {
             const { executions } = await api('snapshot', { runId });
@@ -341,8 +345,7 @@ test('NodeAgent refills during execution and model changes retain the unbound re
         const replay = await post('plan_goal_stream', body);
         assert.equal(replay.status, 404, 'a consumed handle must not create a second Run');
         const failure = await replay.json();
-        assert.equal(failure.errorInfo.code, 'NOT_FOUND');
-        assert.match(failure.error, /Extension draft not found/);
+        assert.equal(failure.errorInfo.code, 'SESSION_NOT_FOUND');
       }
     });
     if (scaled) await t.test('scale probe: long resumed session and large worktree', async () => {
@@ -490,7 +493,10 @@ test('NodeAgent refills during execution and model changes retain the unbound re
             const snapshot = () => api('snapshot', { runId });
             await page.locator('.chat-bubble-assistant', { hasText: 'Completed' }).first().waitFor();
             await until(async () => (await snapshot()).phase === 'completed', 'First Direct turn did not finish');
-            const composer = page.locator('.pane-bottom-chat textarea');
+            // The backend can settle before the visible execution changes
+            // from a steer target to an ordinary follow-up. Keep Stop held.
+            const composer = page.locator('.pane-bottom-chat textarea[placeholder="Type..."]');
+            await composer.waitFor({ timeout: 10_000 });
             await composer.fill(heldPrompt);
             await composer.press('Enter');
             await until(async () => (await snapshot()).executions[1]?.status === 'running', 'Direct follow-up did not start');
@@ -503,18 +509,19 @@ test('NodeAgent refills during execution and model changes retain the unbound re
         });
       } finally { await browser.close(); }
     });
-    await t.test('changing Fast scope preserves a home draft with Fast manually turned off', async () => {
+    await t.test('changing Fast scope preserves a workbench session with Fast manually turned off', async () => {
       const setScope = fastScope => api('pi_extensions', {
         version: 1, operation: 'set_enabled', id: 'pi-n:fast', enabled: true, fastScope,
       });
       await setScope('global');
-      const { instance, draftId } = await api('extension_command', {
-        operation: 'catalog', repository: source, mode: 'serial', home: true, model: nextConfig.model, thinkingLevel: 'off',
-      });
-      const status = () => api('pi_extensions', { version: 1, operation: 'fast_status', draftId });
+      const opened = await api('workbench_session', { operation: 'open', repository: source, leaseId: randomUUID() });
+      const ref = await api('workbench_session', { operation: 'select', repository: source,
+        ...opened, mode: 'serial', model: nextConfig.model, thinkingLevel: 'off' });
+      const { instance } = await api('extension_command', { operation: 'catalog', repository: source, mode: 'serial', ...ref });
+      const status = () => api('pi_extensions', { version: 1, operation: 'fast_status', ...ref });
       assert.equal((await status()).mode, 'fast');
-      const command = { instance, repository: source, commandId: randomUUID() };
-      await api('extension_command', { ...command, operation: 'execute', text: '/fast off' });
+      const command = { instance, sessionBinding: ref.sessionBinding, repository: source, commandId: randomUUID() };
+      await api('extension_command', { ...command, operation: 'execute', mode: 'serial', text: '/fast off' });
       await until(async () => {
         const { status } = await api('extension_command', { ...command, operation: 'poll' });
         assert.notEqual(status, 'failed');
@@ -523,7 +530,7 @@ test('NodeAgent refills during execution and model changes retain the unbound re
       assert.equal((await status()).mode, 'off');
       await setScope('session');
       const response = await post('plan_goal_stream', {
-        mode: 'serial', goal: 'Send the home draft', extensionDraftId: draftId, config: nextConfig,
+        mode: 'serial', goal: 'Send the home message', ...ref, config: nextConfig,
       });
       const stream = await response.text();
       assert.equal(response.status, 200, stream);

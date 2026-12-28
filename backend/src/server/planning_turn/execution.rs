@@ -114,6 +114,10 @@ fn run_planner(
     let binding = tools.binding();
     tools.allow_current_batch()?;
     let planning_id = turn.running.planning_id.clone();
+    #[cfg(not(feature = "fixture"))]
+    if turn.running.workbench_input != turn.first_turn.as_ref().map(|first| first.input()) {
+        return Err(ApiError::new(ErrorCode::SessionContinuityLost, "Missing the admitted Planner host"));
+    }
     let start = std::time::Instant::now();
     // From here on even an error cannot prove that Pi did not receive input.
     turn.dispatched = true;
@@ -138,6 +142,8 @@ fn run_planner(
                 tools.observe(&event);
             }
         },
+        #[cfg(not(feature = "fixture"))]
+        turn.first_turn.take(),
     );
     // Close admission before inspecting the final graph, including on Pi failure.
     drop(tools);

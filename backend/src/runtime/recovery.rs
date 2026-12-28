@@ -25,7 +25,7 @@ impl Runtime {
         } else {
             select()?;
         }
-        self.projection.state = state;
+        self.install_projection(state);
         self.touch();
         self.recover_interrupted_run()?;
         Ok(self.capture_snapshot())

@@ -8,6 +8,10 @@ import type { EditorRequest } from "../../../engine/contracts/editor";
 export const conversationApi = {
   ...createConversationCommands(request),
   snapshotForRun: runQueries.snapshotForRun,
+  // A selection can wait for an interactive session_start. The caller
+  // already has the display address from open; catalog is not a handshake.
+  workbenchSession: <const B extends ApiRequest<"workbench_session">>(target: B, signal?: AbortSignal) =>
+    request("workbench_session", target, signal, target.operation === "select" ? 310_000 : 15_000),
   async sessionUi(target: ApiRequest<"session_ui", { policy: { identity: "read" } }>, signal: AbortSignal) {
     const reply = await metadata("session_ui", target, signal);
     signal.throwIfAborted();

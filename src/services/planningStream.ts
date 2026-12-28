@@ -1,6 +1,6 @@
 import { t } from "../i18n";
 import { admitPlanner, type PlannerAdmission } from "../lib/plannerAdmission";
-import type { PlannerRequest } from "./apiContract.generated";
+import type { ApiRequest } from "./apiTypes";
 import type { PlanStreamEvent, PlanningSummary, Snapshot, WireSnapshot } from "../types";
 import type { postPlanningStream } from "./planningTransport";
 import { CompletedWithoutResultError, RunNotFoundError } from "./apiErrors";
@@ -17,7 +17,7 @@ export function createPlanningStream(
   snapshotForRun: (runId: string, signal?: AbortSignal) => Promise<Snapshot>,
 ) {
   return async function planGoalStream(
-    request: PlannerRequest, onEvent: (event: PlanStreamEvent) => void, signal?: AbortSignal, detached?: AbortSignal,
+    request: ApiRequest<"plan_goal_stream">, onEvent: (event: PlanStreamEvent) => void, signal?: AbortSignal, detached?: AbortSignal,
   ): Promise<WireSnapshot> {
     const { revisionRunId, mode } = request;
     let owner: PlannerAdmission = { runId: revisionRunId };

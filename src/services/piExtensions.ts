@@ -2,6 +2,7 @@ import manifest from '../../engine/contracts/bundled-extensions.json' with { typ
 import type { WebSearchSettings } from './webSearchSettings';
 import { jsonRequest, type ApiRequestOptions } from './apiClient';
 import type { ApiRequest } from './apiTypes';
+import type { WorkbenchSessionRef } from './apiContract.generated';
 import { ApiRequestError } from './apiErrors';
 import { createUuid } from '../lib/uuid';
 
@@ -153,9 +154,9 @@ const remember = (catalog: ExtensionCatalog, settled?: SelectionChange) => {
 };
 
 export const piExtensions = {
-  fastStatus: (runId: string | undefined, sessionId: string | undefined, draftId: string | undefined, signal: AbortSignal) =>
+  fastStatus: (runId: string | undefined, sessionId: string | undefined, workbench: WorkbenchSessionRef | undefined, signal: AbortSignal) =>
     jsonRequest('pi_extensions', {
-      version: 1, operation: 'fast_status', runId, sessionId, draftId,
+      version: 1, operation: 'fast_status', ...(workbench ?? { runId, sessionId }),
     }, { signal, timeoutMs: 5_000 }),
   projectMcpCatalog: (repository: string, signal: AbortSignal) => jsonRequest('pi_extensions', {
     version: 1, operation: 'mcp_catalog', repository,

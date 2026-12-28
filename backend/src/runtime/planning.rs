@@ -3,6 +3,31 @@ use super::*;
 use crate::compiler::RevisionDelta;
 
 impl Runtime {
+    /// The first durable attempt selects a new Run. A retry is another
+    /// attempt on the same Run and must leave workspace selection alone.
+    pub(crate) fn start_planning(
+        &mut self,
+        goal: String,
+        config: Config,
+        planning: PlanningSummary,
+        select_run: bool,
+        receipt: Option<&crate::store::CommandReceipt>,
+        after_commit: Option<Box<dyn FnOnce() + '_>>,
+    ) -> Result<(), String> {
+        if planning.run_id.as_deref() != Some(&self.state.run_id) {
+            return Err("Planning attempt belongs to another Run".into());
+        }
+        let start = EventKind::PlanningStarted {
+            goal,
+            config,
+            plan_type: planning.plan_type.clone(),
+            planning,
+        };
+        self.commit_batch_with_options(vec![start], None, crate::store::CommitOptions {
+            select_run, receipt, after_commit, ..Default::default()
+        })
+    }
+
     pub fn approve(&mut self) -> Result<(), String> {
         let events = self.approval_events()?;
         self.emit_outputs(events)

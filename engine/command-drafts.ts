@@ -1,4 +1,4 @@
-// The Home composer owns a Pi session before any Run exists. Rust clears
+// Rust owns the Home role host before any Run exists. It clears
 // parent bindings and grants project MCP separately from project extensions.
 import { readFileSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';

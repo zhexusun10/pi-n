@@ -440,10 +440,7 @@ pub(super) fn handle_http_request_with_options(
             return;
         }
         if matches!(endpoint.handler, commands::Handler::PlanStream) {
-            let turn = match TurnRequest::decode(&body).and_then(|turn| {
-                validate_planning_preflight(&turn.config, Some(turn.target.mode()))?;
-                Ok(turn)
-            }) {
+            let turn = match TurnRequest::decode(&body) {
                 Ok(turn) => turn,
                 Err(err) => {
                     let (status, reply) = api_transport::error_response(ApiError::invalid(err), &request_id);
@@ -483,22 +480,8 @@ pub(super) fn handle_http_request_with_options(
             let plan_stream_slot = Arc::new(PlanStreamSlot);
             let mut stream_receipt = receipt;
             let (tx, rx) = std::sync::mpsc::sync_channel(512);
-            #[cfg(not(feature = "fixture"))]
-            let mut home = None;
-            let service_clone = match &turn.target {
-                #[cfg(not(feature = "fixture"))]
-                TurnTarget::New { draft: Some(draft), mode } => {
-                    crate::engine::home::reserve(draft, &turn.config, Some(mode), &turn.goal, turn.images.as_deref()).and_then(|reservation| {
-                        let owner = service_for_run(service, reservation.run_id(), true)?;
-                        home = Some(reservation);
-                        Ok(owner)
-                    })
-                }
-                TurnTarget::New { .. } => endpoint.service(service, &body),
-                target => service_for_run(service, target.run_id().expect("existing Run"), false),
-            };
-            let service_clone = match service_clone {
-                Ok(service) => service,
+            let turn = match turn.route(service) {
+                Ok(turn) => turn,
                 Err(error) => {
                     let busy = error.code == ErrorCode::RunLookupBusy;
                     let (status, body) = api_transport::error_response(error.before_planning_admission(), &request_id);
@@ -530,7 +513,7 @@ pub(super) fn handle_http_request_with_options(
                 let tx_route = tx.clone();
                 let tx_plan = tx.clone();
                 let tx_preview = tx.clone();
-                let result = turn.submit(&service_clone, PlannerCallbacks {
+                let result = turn.submit(stream_receipt.as_mut(), PlannerCallbacks {
                     preview: Some(Arc::new(move |graph: &Graph| {
                         send_sse_event(
                             &tx_preview,
@@ -540,13 +523,6 @@ pub(super) fn handle_http_request_with_options(
                         );
                     })),
                     started: &mut |run_id, planning_id| {
-                        if let Some(receipt) = &mut stream_receipt {
-                            receipt.planner_started(run_id, planning_id);
-                        }
-                        #[cfg(not(feature = "fixture"))]
-                        if let Some(reservation) = home.take() {
-                            reservation.commit();
-                        }
                         send_sse_event(
                             &tx,
                             "run_started",

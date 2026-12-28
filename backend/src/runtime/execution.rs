@@ -705,11 +705,12 @@ impl Runtime {
             lineage: workspace_lineage,
         } = location;
         let session = self.bind_session(&node.id, recovery, Path::new(&worktree), workspace);
-        // A home command has already selected both identities. Take them
-        // together only on the first dispatch of its admitted Direct Run.
+        // Borrow the reserved identities during scheduling. The host stays
+        // with the Run through worker creation, Stop and preparation.
         #[cfg(not(feature = "fixture"))]
         let home = if request.target == DispatchTarget::Serial && self.state.executions.is_empty() {
-            engine::home::bound_execution(&self.state.run_id)
+            self.first_turn.as_ref().filter(|first| first.run_id() == self.state.run_id)
+                .and_then(|first| first.first_execution()).map(str::to_owned)
         } else {
             None
         };

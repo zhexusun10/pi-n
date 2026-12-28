@@ -74,9 +74,17 @@ pub(in crate::server) fn wire_manifest() -> Value {
         "method": "POST",
         "pathPrefix": "/api/",
         "defaultOperation": "",
+        "workbenchSession": {
+            "identity": ["workbenchSessionId", "sessionBinding"],
+            "open": "AllocateBeforeHostStartup",
+            "select": "RotateBindingAfterHostReady",
+            "homeInstance": "workbenchSessionId",
+            "openingTicket": "SinglePreparedInput"
+        },
         "plannerTurn": {
             "new": "NewRun",
-            "extensionDraftId": "ReservedDraftRun",
+            "workbench": ["workbenchSessionId", "sessionBinding", "mode"],
+            "openingTicket": "WorkbenchOnly",
             "revisionRunId": "ExistingRun",
             "admission": ["runId", "planningId"],
             "success": ["complete.snapshot", "jsonReplay.result.snapshot"]

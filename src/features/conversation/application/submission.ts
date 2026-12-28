@@ -1,8 +1,9 @@
 import type { EditSession } from "./editSession";
-import { createUuid } from "../../../lib/uuid";
+import { canonicalUuid, createUuid } from "../../../lib/uuid";
 import type { ChatMessage, ImageAttachment } from "../../../types";
 import type { ConversationCursor } from "../domain/composerTarget";
-import type { CommandOpening } from "../../../services/apiContract.generated";
+import type { CommandOpening, WorkbenchSessionRef } from "../../../services/apiContract.generated";
+import type { WorkbenchOpening } from "./workbenchRefs";
 
 export interface SubmissionId {
   readonly cursor?: ConversationCursor;
@@ -40,9 +41,8 @@ export function beginSubmission<T extends object>(kind: "send" | "edit", intent:
 }
 
 export interface ComposerSubmission extends SubmissionId {
-  /** The plugin supplied the message. The GUI draft belongs to the next input. */
-  preserveComposer?: boolean;
-  extensionDraftId?: string;
+  /** The plugin supplied the message. Any remaining draft belongs to the next input. */
+  opening?: WorkbenchOpening;
   commandInstance?: string;
   files?: File[];
   images?: ImageAttachment[];
@@ -55,13 +55,22 @@ export interface ComposerSubmission extends SubmissionId {
 
 export type SubmitMessage = (message: string, options: ComposerSubmission) => SubmissionResult;
 
+export function validOpening(turn: CommandOpening, ref?: WorkbenchSessionRef) {
+  return typeof turn?.instance === "string" && !!turn.instance && typeof turn.ticket === "string" && !!turn.ticket &&
+    (!ref || (turn.instance === ref.workbenchSessionId && canonicalUuid(turn.ticket))) && typeof turn.goal === "string" &&
+    (turn.images === undefined || (Array.isArray(turn.images) && turn.images.every(image =>
+      image?.type === "image" && typeof image.mimeType === "string" && typeof image.data === "string"))) &&
+    (!!turn.goal.trim() || !!turn.images?.length);
+}
+
 // An immediate handler and a deferred callback carry the same Pi input.
 // Home creates a Run. Direct resumes a particular suspended invocation.
-export function commandSubmission(request: ComposerSubmission, opening: CommandOpening, runId?: string): ComposerSubmission {
-  return {
-    ...request, images: opening.images, literalSlash: true,
-    ...(runId ? { requestId: opening.ticket, commandInstance: opening.instance } : { extensionDraftId: opening.ticket }),
-  };
+export function commandSubmission(request: ComposerSubmission, opening: CommandOpening, runId?: string,
+  ref?: WorkbenchSessionRef): ComposerSubmission {
+  const input = { ...request, images: opening.images, literalSlash: true };
+  if (runId) return { ...input, requestId: opening.ticket, commandInstance: opening.instance };
+  if (!ref || opening.instance !== ref.workbenchSessionId) throw new Error("Missing opening owner");
+  return { ...input, opening: { ...opening, sessionBinding: ref.sessionBinding } };
 }
 
 // A body hides its managed file references. The task editor and version

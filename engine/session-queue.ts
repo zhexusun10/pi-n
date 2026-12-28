@@ -4,7 +4,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AgentSession } from './pi-compat.ts';
 import { continuationMessage, type openingAdmission } from './execution-host.ts';
 import { reserveNodeTurn, sessionOpening, isExtensionCommand, startPreparedTurn } from './command-opening.ts';
-import { decodeMailboxFrame, type MailboxAction, type MailboxInput } from './rpc-prompt.ts';
+import { decodeMailboxFrame, isHomeControl, type MailboxAction, type MailboxInput } from './rpc-prompt.ts';
 import { editorRequest, editorSubmitted, tuiRequest } from './session-editor.ts';
 import { bindQueueAccess, type PiQueue, type QueueIdentity, type UserMessage } from './queue-access.ts';
 import { bindTaskCommand } from './goal.ts';
@@ -17,6 +17,7 @@ export type Transport = 'rpc' | 'literal-rpc' | 'mailbox';
 interface QueuePolicy {
   admission: InputAdmission;
   initiallyParked?: boolean;
+  canEvictAgent(): boolean;
   opening: ReturnType<typeof openingAdmission>;
   transport(): Transport | undefined;
   run(work: () => Promise<void>): Promise<void>;
@@ -205,10 +206,18 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
         editorRequest(session, frame.id, frame.request);
         return cancelled();
       }
+      // Reject misdirected controls before changing an idle writer's inbox.
+      if (isHomeControl(frame) || frame?.kind === 'promote') throw new Error('Unexpected Pi session control');
       if (frame?.kind === 'residentCommand' || (!frame && text.startsWith('/')) ||
           (frame?.kind === 'nodeTurn' && !frame.literal && frame.text.startsWith('/'))) editorSubmitted(session);
       if (frame?.kind === 'park') {
         resident ??= sessionOpening(session);
+        return cancelled();
+      }
+      if (frame?.kind === 'checkEviction') {
+        if (!resident?.idle || !session.isIdle || !policy.canEvictAgent()) {
+          throw new Error('Pi session still in use');
+        }
         return cancelled();
       }
       if (frame?.kind === 'residentCommand') {
@@ -223,15 +232,14 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
         if (!opening?.pending) throw new Error('No suspended Pi command');
         resident = undefined;
         if (!frame.accept) { opening.cancel(); resident = sessionOpening(session); return cancelled(); }
-        opening.seal(true);
-        return opening.resume(options, frame.turnId ?? undefined);
+        opening.seal(null);
+        return opening.resume(options, { kind: 'prepared', turnId: frame.turnId ?? undefined });
       }
       if (resident && !options.streamingBehavior) {
         // An unrelated new turn cannot adopt a racing extension callback.
         resident.cancel();
         resident = undefined;
       }
-      if (frame?.kind === 'refresh' || frame?.kind === 'promote') throw new Error('Expected a home draft');
       if (frame?.kind === 'continue') {
         const role = policy.opening.resume(!!options.streamingBehavior, !!options.images?.length);
         return admission.commit(() => inOrder('opening', async release => {

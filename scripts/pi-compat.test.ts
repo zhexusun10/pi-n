@@ -1182,6 +1182,72 @@ test('RPC steers cannot replace a rejected opening prompt', async t => {
   assert.deepEqual(inputs, ['opening']);
 });
 
+test('Home reservation rollback preserves queued input order, images and the caller’s async scope',
+  { timeout: 10000 }, async t => {
+    const { sessionOpening } = await import('../engine/command-opening.ts');
+    const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
+    const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
+    const { AsyncLocalStorage } = await import('node:async_hooks');
+    const caller = new AsyncLocalStorage<string>();
+    const image = { type: 'image' as const, mimeType: 'image/png',
+      data: readFileSync(new URL('../src-tauri/icons/32x32.png', import.meta.url)).toString('base64') };
+    const inputs: string[] = [], starts: unknown[] = [];
+    const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [pi => {
+      pi.on('input', async event => {
+        inputs.push(event.text);
+        if (event.text === 'local') return { action: 'handled' };
+        return { action: 'transform', text: 'prepared ' + event.text, images: event.images };
+      });
+      pi.on('before_agent_start', event => {
+        if (event.messageType === 'user') starts.push([caller.getStore(), event.images]);
+      });
+    }] });
+    const gate = sessionOpening(h.session);
+    t.after(() => { gate.cancel(); h.cleanup(); });
+    gate.reserve('ordinary', false);
+    const first = gate.input(() => h.session.sendUserMessage('local'));
+    const next = caller.run('extension', () => gate.input(() =>
+      h.session.sendUserMessage([{ type: 'text', text: 'external' }, image])));
+    assert.deepEqual(inputs, []);
+    gate.rollback('ordinary');
+    assert.throws(() => gate.reserve('too-soon', false), /changed/);
+    await first;
+    await t.waitFor(() => assert.equal(gate.pending, true));
+    assert.equal(h.eventsOfType('agent_start').length, 0);
+    gate.reserve('failed-admission', true);
+    gate.rollback('failed-admission');
+    assert.throws(() => gate.seal('failed-admission'), /reservation/);
+    gate.reserve('accepted', true);
+    gate.seal('accepted');
+    const reported: string[] = [];
+    const options = { source: 'rpc' as const, preflightResult: (status: string) => reported.push(status) };
+    h.setResponses([fauxAssistantMessage('ok')]);
+    const start = () => gate.resume(options, { kind: 'prepared' });
+    const running = start();
+    await assert.rejects(start(), /admitted/);
+    await Promise.all([running, next]);
+    assert.deepEqual(inputs, ['local', 'external']);
+    assert.deepEqual(getUserTexts(h), ['prepared external']);
+    assert.deepEqual(starts, [['extension', [image]]]);
+    assert.deepEqual(reported, ['started']);
+  });
+
+test('a failed Home input cannot hand its admitted turn to a waiting callback', async t => {
+  const { sessionOpening } = await import('../engine/command-opening.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const h = await createHarness();
+  t.after(() => h.cleanup());
+  const gate = sessionOpening(h.session);
+  gate.reserve('primary', false);
+  const waiting = gate.input(async () => assert.fail('a timer took the first turn'));
+  gate.seal('primary');
+  assert.throws(() => gate.rollback('primary'), /reservation/);
+  const options = { source: 'rpc' as const, preflightResult: () => assert.fail('unexpected acknowledgement') };
+  const start = () => gate.resume(options, { kind: 'prompt', async submit() { throw new Error('no auth'); } });
+  await Promise.all([assert.rejects(waiting, /did not start/), assert.rejects(start(), /no auth/)]);
+  await assert.rejects(start(), /admitted/);
+});
+
 test('a parked session admits autonomous extension input once and lets Pi queue the remaining calls', { timeout: 15000 }, async t => {
   const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
@@ -1206,6 +1272,11 @@ test('a parked session admits autonomous extension input once and lets Pi queue 
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(h.eventsOfType('agent_start').length, 0);
   assert.deepEqual(getUserTexts(h), []);
+  for (const control of [
+    { kind: 'reserveInput', reservationId: turnId, opening: true },
+    { kind: 'rollbackInput', reservationId: turnId },
+    { kind: 'promoteInput', reservationId: turnId, binding: {} },
+  ]) await assert.rejects(h.session.prompt(mailboxFrame(control), options), /Unexpected Pi session control/);
   h.setResponses([fauxAssistantMessage('one'), fauxAssistantMessage('two')]);
   await Promise.all([resume(true), first, second]);
   assert.deepEqual(events, ['started']);

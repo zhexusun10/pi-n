@@ -14,31 +14,6 @@ export type ExecutionQueue = { runId: string; node: string; executionId: string;
 export type PlannerQueue = { runId: string; planningId: string; node?: never; executionId?: never };
 export type QueueOwner = ExecutionQueue | PlannerQueue;
 
-/** A project's Home owns one session until first admission. Role changes
- * share its handle and serialize selection, including across remounts. */
-export class HomeSession {
-  id?: string;
-  opening?: string;
-  selected?: string;
-  used = false;
-  revision?: number;
-  private tail: Promise<void> = Promise.resolve();
-
-  reset() {
-    this.id = undefined;
-    this.opening = undefined;
-    this.selected = undefined;
-    this.used = false;
-    this.tail = Promise.resolve();
-  }
-
-  select<T>(work: () => Promise<T>): Promise<T> {
-    const next = this.tail.then(work);
-    this.tail = next.then(() => {}, () => {});
-    return next;
-  }
-}
-
 export interface ComposerDraftAttachment {
   file: File;
   imagePreview: string | null;
@@ -130,12 +105,6 @@ export class ComposerDrafts {
     };
   }
 
-  readonly homeSessions = new Map<string, HomeSession>();
-  home(key: string) {
-    let session = this.homeSessions.get(key);
-    if (!session) this.homeSessions.set(key, session = new HomeSession());
-    return session;
-  }
   private recalls = new Map<string, RecallState>();
   private attachmentLists = new Map<string, ComposerDraftAttachment[]>();
   private listeners = new Set<() => void>();

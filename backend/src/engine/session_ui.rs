@@ -244,6 +244,11 @@ impl Display {
         self.0.lock().ok()?.fast_mode.clone()
     }
 
+    #[cfg(not(feature = "fixture"))]
+    pub(super) fn clear_home_fast_mode(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).fast_mode = None;
+    }
+
     pub(super) fn bind(self: &Arc<Self>, run: &str, node_session: Option<&str>) {
         let mut runs = RUNS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
         runs.retain(|_, view| view.strong_count() != 0);
@@ -334,9 +339,20 @@ pub(super) fn home(serial: &View, graph: &View, previous: Option<&str>) -> Displ
     })
 }
 
+fn run_view(run: &str, node_session: Option<&str>) -> Option<Arc<Display>> {
+    RUNS.get()?.lock().unwrap_or_else(|e| e.into_inner())
+        .get(&(run.into(), node_session.map(str::to_owned))).and_then(View::upgrade)
+}
+
+// An admitted Home is already a Run display while Pi is waiting for its
+// first writer. Never consult the Home registry by Run ID.
+#[cfg(not(feature = "fixture"))]
+pub(crate) fn admitted_fast_mode(run: &str) -> Option<String> {
+    run_view(run, Some(run)).or_else(|| run_view(run, None))?.fast_mode()
+}
+
 pub(crate) fn run_display(run: &str, node_session: Option<&str>, previous: Option<&str>) -> DisplayRead<Vec<SessionComponent>> {
-    let display = RUNS.get().and_then(|runs| runs.lock().unwrap_or_else(|e| e.into_inner())
-        .get(&(run.into(), node_session.map(str::to_owned))).and_then(View::upgrade));
+    let display = run_view(run, node_session);
     let state = display.as_ref().map(|d| d.0.lock().unwrap_or_else(|e| e.into_inner()));
     read(&[state.as_deref()], previous, || state.as_deref().map(Contents::items).unwrap_or_default())
 }

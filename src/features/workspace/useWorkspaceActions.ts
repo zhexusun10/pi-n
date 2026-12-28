@@ -114,6 +114,7 @@ export function useWorkspaceActions(workspace: WorkspaceStore, settings: Setting
         // Only the backend knows the complete set, including Runs never opened here.
         const deleted = await retentionApi.deleteWorkspace(project.path);
         forgetRuns(new Set(deleted), key);
+        session.workbenchRefs.forget(project.path);
         clearWorkspaceDraft(project.path);
         workspaceTerminals.closeTerminalForPath(project.path);
         workspace.remove(project.path);

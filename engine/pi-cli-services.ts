@@ -16,7 +16,7 @@ import { CodexBranchAffinity } from './codex-branch-affinity.ts';
 import { bindHostSession, type HostBinding } from './host-session.ts';
 import { applyBundledFlagDefaults, type CliDiscovery } from './global-extensions.ts';
 import { executionRetryPolicy } from './retry-policy.ts';
-import { decodeMailboxFrame } from './rpc-prompt.ts';
+import { decodeMailboxFrame, isHomeControl } from './rpc-prompt.ts';
 import { editorRequest, editorSubmitted, tuiRequest } from './session-editor.ts';
 import { overrideMethods } from './contracts/instance-methods.ts';
 
@@ -173,6 +173,7 @@ export async function runPiCommandCli(args: string[], discover: CliDiscovery,
   const cancel = () => live ? undefined : { cancel: true };
   const restore: (() => void)[] = [];
   const release = () => { for (const reset of restore.splice(0)) reset(); };
+  let detachInputs: (() => void) | undefined;
   const guard: InlineExtension = { name: 'pi-n-command-session', hidden: true, factory(pi) {
     pi.on('session_before_switch', cancel);
     pi.on('session_before_fork', cancel);
@@ -211,7 +212,7 @@ export async function runPiCommandCli(args: string[], discover: CliDiscovery,
     const { sendCustomMessage, prompt } = session;
     const restoreInputs = overrideMethods(session, {
       async sendCustomMessage(message, options) {
-        if (live && !opening?.pending) return sendCustomMessage.call(session, message, options);
+        if (live && opening?.native) return sendCustomMessage.call(session, message, options);
         if (options?.triggerTurn && options.deliverAs !== 'nextTurn') {
           if (!opening) return blocked();
           return opening.input(() => sendCustomMessage.call(session, message, options));
@@ -227,31 +228,63 @@ export async function runPiCommandCli(args: string[], discover: CliDiscovery,
           promptOptions?.preflightResult?.('handled');
           return;
         }
-        if (live && (promptOptions?.source === 'rpc' || !opening?.pending)) {
-          if (!opening?.pending) return prompt.call(this, text, promptOptions);
-          const turnId = action?.kind === 'nodeTurn' || action?.kind === 'residentOpening'
-            ? action.turnId : undefined;
-          const run = opening.resume(promptOptions, turnId ?? undefined);
-          restoreInputs();
-          return run;
-        }
-        if (home && (action?.kind === 'promote' || action?.kind === 'refresh')) {
-          if (!this.isIdle || this.sessionManager !== manager ||
+        if (live && opening?.native) return prompt.call(this, text, promptOptions);
+        if (home && opening && isHomeControl(action)) {
+          if (live || !promptOptions?.preflightResult || promptOptions.streamingBehavior || promptOptions.images?.length ||
+              !this.isIdle || this.sessionManager !== manager ||
               this.messages.some(message => message.role === 'user' || message.role === 'assistant')) {
-            throw new Error('Expected an idle draft');
+            throw new Error('Expected an idle Home session');
           }
-          if (action.kind === 'refresh') {
-            if (await home.refresh()) await this.reload();
-            promptOptions?.preflightResult?.('handled');
-            return;
+          switch (action.kind) {
+            case 'refresh':
+              await opening.refresh(async () => { if (await home.refresh()) await this.reload(); });
+              break;
+            case 'reserveInput':
+              opening.reserve(action.reservationId, action.opening);
+              break;
+            case 'rollbackInput':
+              opening.rollback(action.reservationId);
+              break;
+            case 'promoteInput':
+              opening.seal(action.reservationId);
+              try {
+                await home.promote(action.binding, this);
+                claimDraft(manager);
+                live = true;
+                release();
+              } catch (error) {
+                // Binding can already have changed the process environment.
+                // A failed promotion is terminal, never a reversible claim.
+                opening.cancel(true);
+                throw error;
+              }
+              break;
           }
-          opening!.seal(action.opening);
-          await home.promote(action.binding, this);
-          claimDraft(manager);
-          live = true;
-          release();
-          promptOptions?.preflightResult?.('handled');
+          promptOptions.preflightResult('handled');
           return;
+        }
+        if (live && opening && promptOptions?.source === 'rpc') {
+          // Promotion grants writer access, not the right to run another
+          // input. Keep the gate across the gap up to real Pi preflight.
+          if (promptOptions.streamingBehavior && (action?.kind === 'queue' ||
+              (action?.kind === 'plannerRework' && action.requestId !== null))) {
+            return opening.input(() => prompt.call(this, text, promptOptions));
+          }
+          const report = promptOptions.preflightResult;
+          if (!report) throw new Error('Expected a Pi input receipt');
+          const options: typeof promptOptions = { ...promptOptions, preflightResult(disposition) {
+            restoreInputs();
+            detachInputs = undefined;
+            report(disposition);
+          } };
+          if (action?.kind === 'residentOpening' && action.accept && !options.images?.length) {
+            return opening.resume(options, { kind: 'prepared', turnId: action.turnId ?? undefined });
+          }
+          if (action && action.kind !== 'nodeTurn' && action.kind !== 'text' &&
+              !(action.kind === 'plannerRework' && action.requestId === null)) {
+            throw new Error('Expected the admitted Pi input');
+          }
+          return opening.resume(options, { kind: 'prompt', submit: input => prompt.call(this, text, input) });
         }
         const registered = isExtensionCommand(this, text, promptOptions);
         if (opening && promptOptions?.source === 'extension' && !registered) {
@@ -263,11 +296,18 @@ export async function runPiCommandCli(args: string[], discover: CliDiscovery,
         return opening ? opening.command(invoke) : invoke();
       },
     });
-    restore.push(() => { if (!live || !opening?.pending) restoreInputs(); });
+    // The input gate outlives the file guard during promotion, but not the CLI.
+    detachInputs = () => {
+      opening?.cancel();
+      restoreInputs();
+    };
   }
   try {
     await runPiCli(args, {
       discover, transport: home ? 'mailbox' : 'rpc', draftDirectory: home?.directory, bindCommands: bind, extensionFactories: [guard],
     });
-  } finally { release(); }
+  } finally {
+    detachInputs?.();
+    release();
+  }
 }

@@ -1,40 +1,181 @@
 use super::*;
 
+fn workbench(selected: &Value, opening: Option<&str>) -> WorkbenchTurn {
+    WorkbenchTurn {
+        session: WorkbenchSessionRef {
+            workbench_session_id: selected["workbenchSessionId"].as_str().unwrap().into(),
+            session_binding: selected["sessionBinding"].as_str().unwrap().into(),
+        },
+        opening_ticket: opening.map(str::to_owned),
+    }
+}
+
+fn select(request: &mut Value) {
+    let next = dispatch(request).unwrap();
+    assert_eq!(next["workbenchSessionId"], request["workbenchSessionId"]);
+    assert_ne!(next["sessionBinding"], request["sessionBinding"]);
+    request["sessionBinding"] = next["sessionBinding"].clone();
+    request["refresh"] = json!(false);
+}
+
+fn catalog(selected: &Value) -> Value {
+    dispatch(&json!({
+        "operation":"catalog", "repository":selected["repository"], "mode":selected["mode"],
+        "workbenchSessionId":selected["workbenchSessionId"], "sessionBinding":selected["sessionBinding"]
+    })).unwrap()
+}
+
 #[test]
 fn quiet_home_survives_until_release_and_old_handles_cannot_recreate_it() {
-    let id = format!("home:{}", Uuid::new_v4());
-    let session = Uuid::new_v4().to_string();
-    slots().lock().unwrap().insert(
-        id.clone(),
-        Arc::new(Slot {
-            root: std::env::temp_dir(),
-            repository: std::env::current_dir().unwrap(),
-            session: session.clone(),
-            first_execution: Uuid::new_v4().to_string(),
-            views: Default::default(),
-            inner: Mutex::new(Home {
-                touched: Instant::now() - Duration::from_secs(24 * 3600),
-                ..Home::new(PiRole::NodeAgent)
-            }),
-        }),
-    );
+    let repository = std::env::current_dir().unwrap();
+    let mut home = dispatch(&json!({"operation":"open","repository":repository,"leaseId":Uuid::new_v4()})).unwrap();
+    let id = home["workbenchSessionId"].as_str().unwrap();
+    let slot = Slot::lookup(id, &repository).unwrap();
     reap();
-    let slot = slots().lock().unwrap().get(&id).cloned().unwrap();
-    let listen = json!({"operation":"pending_opening","mode":"serial","instance":id,
-        "repository":std::env::current_dir().unwrap()});
-    for phase in [Phase::Reserved, Phase::Bound] {
-        slot.inner.lock().unwrap().phase = phase;
-        assert!(dispatch(&listen).unwrap().is_null());
+    let view = display(id, &repository).unwrap();
+    assert!(view.serial.is_empty() && view.graph.is_empty());
+    let binding = home["sessionBinding"].clone();
+    home["operation"] = json!("catalog");
+    home["mode"] = json!("serial");
+    home["repository"] = json!(repository);
+    assert_eq!(dispatch(&home).unwrap_err().code, ErrorCode::SessionBindingStale);
+    assert!(matches!(slot.inner.lock().unwrap().direct, RoleSession::Cold));
+    home["operation"] = json!("release");
+    home["sessionBinding"] = json!(Uuid::new_v4());
+    assert_eq!(dispatch(&home).unwrap_err().code, ErrorCode::SessionBindingStale);
+    home["sessionBinding"] = binding;
+    dispatch(&home).unwrap();
+    assert_eq!(dispatch(&home).unwrap_err().code, ErrorCode::SessionNotFound);
+    assert!(matches!(slot.inner.lock().unwrap().phase, Phase::Closed));
+}
+
+#[test]
+fn a_lost_open_response_can_leave_only_a_bounded_empty_allocation() {
+    let repository = std::env::current_dir().unwrap();
+    let open = json!({"operation":"open","repository":repository,"leaseId":Uuid::new_v4()});
+    let home = dispatch(&open).unwrap();
+    assert_eq!(dispatch(&open).unwrap_err().code, ErrorCode::SessionInUse);
+    let id = home["workbenchSessionId"].as_str().unwrap();
+    let slot = Slot::lookup(id, &repository).unwrap();
+    slot.inner.lock().unwrap().allocated = Instant::now() - UNATTACHED;
+    reap();
+    assert!(!slots().lock().unwrap().contains_key(id));
+    assert!(matches!(slot.inner.lock().unwrap().phase, Phase::Closed));
+}
+
+#[test]
+fn abandonment_during_a_reservation_retires_only_an_uncommitted_host() {
+    for commit in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        let lease = Uuid::new_v4();
+        let slot = Arc::new(Slot::new(repo.into(), repo.into(), lease));
+        let mut child = std::process::Command::new(crate::native::trusted_node().unwrap());
+        child.args(["-e", r#"
+            require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+                console.log(JSON.stringify({type:'response', command:'prompt', id:JSON.parse(line).id,
+                    success:true, data:{disposition:'handled'}}));
+            });
+        "#]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        process_control::configure_command(&mut child);
+        let host = idle::spawn(child, Default::default(), None, &slot.identity.session, Some(&slot.id), "", None).unwrap();
+        let tree = host.tree.clone();
+        host.channels.parked.store(true, Ordering::Release);
+        let session = {
+            let mut state = slot.inner.lock().unwrap();
+            state.selected = Some(PiRole::NodeAgent);
+            state.direct = RoleSession::Ready(Host::new(host));
+            state.allocated = Instant::now() - UNATTACHED;
+            slot.reference(&state)
+        };
+        slots().lock().unwrap().insert(slot.id.clone(), slot.clone());
+        let turn = WorkbenchTurn { session, opening_ticket: None };
+        let config = serde_json::from_value(json!({"repository":repo,"model":"test/model"})).unwrap();
+        let held = reserve(&turn, &config, "serial", "typed", None).unwrap();
+        reap(); // The host is in the Reservation; its role slot now looks empty.
+        assert!(slots().lock().unwrap().contains_key(&slot.id));
+        let leave = json!({"operation":"abandon","leaseIds":[lease]});
+        dispatch(&leave).unwrap();
+        assert!(!slots().lock().unwrap().contains_key(&slot.id));
+        assert!(slot.lock(&turn.session.session_binding).is_err(), "fence copied references");
+        assert!(tree.has_live_members());
+        drop(slot);
+        if commit {
+            let first = held.commit();
+            dispatch(&leave).unwrap();
+            reap();
+            assert!(tree.has_live_members(), "a late page release reached a Run-owned binding");
+            drop(first);
+        } else {
+            drop(held);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tree.has_live_members() {
+            assert!(Instant::now() < deadline, "unowned Pi host did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
-    slot.inner.lock().unwrap().phase = Phase::Home;
-    drop(slot);
-    dispatch(&json!({"operation":"release","instance":id,"repository":std::env::current_dir().unwrap()})).unwrap();
-    assert_eq!(dispatch(&listen).unwrap_err().code, crate::api_contract::ErrorCode::NotFound);
-    assert!(bound_execution(&session).is_none());
-    let catalog = dispatch(&json!({"operation":"catalog", "home":true, "draftId":id,
-        "repository":std::env::current_dir().unwrap()}))
-    .unwrap();
-    assert_eq!(catalog["draftExpired"], true);
+}
+
+// The child deliberately withholds get_commands until reserveInput. A
+// second stdout consumer would steal one of these out-of-order responses.
+#[test]
+fn a_stalled_catalog_does_not_own_admission_or_receive_the_next_binding() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    let slot = Arc::new(Slot::new(repo.into(), repo.into(), Uuid::new_v4()));
+    let signal = repo.join("catalog-started");
+    let mut child = std::process::Command::new(crate::native::trusted_node().unwrap());
+    child.args(["-e", r#"
+        let held, timer;
+        const reply = (req, data) => console.log(JSON.stringify({
+            type: 'response', command: req.type, id: req.id, success: true, data
+        }));
+        require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+            const req = JSON.parse(line);
+            if (req.type === 'get_commands') {
+                held = req;
+                require('node:fs').writeFileSync(process.env.SIGNAL, 'waiting');
+                timer = setTimeout(() => {
+                    require('node:fs').writeFileSync(process.env.SIGNAL, 'blocked');
+                    reply(held, {commands: []});
+                }, 3000);
+            } else {
+                clearTimeout(timer);
+                reply(req, {disposition: 'handled'});
+                if (held) reply(held, {commands: [{name:'obsolete',source:'extension'}]});
+                held = undefined;
+            }
+        });
+    "#]).env("SIGNAL", &signal).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    process_control::configure_command(&mut child);
+    let host = idle::spawn(child, Default::default(), None, &slot.identity.session, Some(&slot.id), "", None).unwrap();
+    host.channels.parked.store(true, Ordering::Release);
+    let reference = {
+        let mut state = slot.inner.lock().unwrap();
+        state.selected = Some(PiRole::NodeAgent);
+        state.direct = RoleSession::Ready(Host::new(host));
+        slot.reference(&state)
+    };
+    slots().lock().unwrap().insert(slot.id.clone(), slot.clone());
+    slot.inner.lock().unwrap().allocated = Instant::now() - Duration::from_secs(24 * 3600);
+    reap(); // A live Home cannot expire even if it was never issued a command.
+    let read = json!({"operation":"catalog","mode":"serial","repository":repo,
+        "workbenchSessionId":slot.id,"sessionBinding":reference.session_binding});
+    let catalog = thread::spawn(move || dispatch(&read));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !signal.exists() {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let config = serde_json::from_value(json!({"repository":repo,"model":"test/model"})).unwrap();
+    let turn = WorkbenchTurn { session: reference, opening_ticket: None };
+    let reserved = reserve(&turn, &config, "serial", "typed", None).unwrap();
+    let result = catalog.join().unwrap();
+    let first = reserved.commit();
+    assert_eq!(fs::read_to_string(signal).unwrap(), "waiting", "catalog blocked the first input");
+    assert!(result.is_err(), "a retired selection published a stale catalog");
+    drop(first);
 }
 
 // Exercise the real CLI against a loopback-only provider. Check both the
@@ -194,17 +335,10 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             serde_json::from_value(json!({"repository":repository,"model":"probe/second",
             "thinkingLevel":"off","maxParallel":2,"maxFeedback":0}))
             .unwrap();
-        let id = format!("home:{}", Uuid::new_v4());
-        let session = Uuid::new_v4().to_string();
-        let execution = (!planner).then(|| Uuid::new_v4().to_string());
-        let slot = Arc::new(Slot {
-            root: temp.path().to_owned(),
-            repository: repository.clone(),
-            session: session.clone(),
-            first_execution: execution.clone().unwrap_or_else(|| Uuid::new_v4().to_string()),
-            views: Default::default(),
-            inner: Mutex::new(Home::new(role)),
-        });
+        let slot = Arc::new(Slot::new(temp.path().to_owned(), repository.clone(), Uuid::new_v4()));
+        let id = slot.id.clone();
+        let session = slot.identity.session.clone();
+        let execution = (!planner).then(|| slot.identity.first_execution.clone());
         let make_command = |role| {
             let mut command = crate::native::command(role, &repository, &repository).unwrap();
             command
@@ -223,29 +357,32 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
                 .env("PI_OFFLINE", "1");
             command
         };
-        let mut catalog = json!({"operation":"catalog","home":true,"mode":mode,"draftId":id,
-            "repository":repository,"model":"probe/first","thinkingLevel":"off"});
-        let session_dir = slot.directory(role).unwrap();
+        let mut selected = json!({"operation":"select", "mode":mode, "workbenchSessionId":id,
+            "sessionBinding": slot.inner.lock().unwrap().binding, "repository":repository,
+            "model":"probe/first", "thinkingLevel":"off"});
+        let session_dir = slot.identity.directory(role).unwrap();
         fs::create_dir_all(&session_dir).unwrap();
         let unused = std::process::Command::new("must-not-launch");
-        assert!(matches!(launch(&slot, &slot.inner.lock().unwrap().active, &id, &catalog, unused),
+        assert!(matches!(launch(&slot, role, selection(&selected).unwrap(), unused),
             Err(error) if error.contains("unused home session directory")));
         fs::remove_dir(&session_dir).unwrap();
         let mut initial = make_command(role);
         if retry { initial.env("PI_N_TEST_STARTUP_UI", "yes"); }
-        let host = launch(&slot, &slot.inner.lock().unwrap().active, &id, &catalog, initial).unwrap();
+        let host = launch(&slot, role, selection(&selected).unwrap(), initial).unwrap();
         let pid = host.child.id();
-        slot.inner.lock().unwrap().active.host = Some(host);
+        *slot.inner.lock().unwrap().role_mut(role) = RoleSession::Ready(Host::new(host));
         slots().lock().unwrap().insert(id.clone(), slot.clone());
-        assert!(bound_execution(&session).is_none());
         if retry {
             // get_state can be buffered on the same pipe as the answer.
             // Neither a catalog nor a command invocation exists yet.
-            let request = catalog.clone();
-            let loading = thread::spawn(move || dispatch(&request));
+            let mut request = selected.clone();
+            let loading = thread::spawn(move || {
+                select(&mut request);
+                request
+            });
             let deadline = Instant::now() + Duration::from_secs(15);
             // The same early input reader must serve both GUI and native
-            // prompts without consuming the pending catalog request.
+            // prompts without consuming the pending selection request.
             let mut prior = Value::Null;
             for (label, data) in [("startup", "a"), ("overlay", "b")] {
                 let screen = loop {
@@ -278,32 +415,37 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
                 thread::sleep(Duration::from_millis(15));
             };
             session_ui::respond(&key, &json!({"confirmed":true})).unwrap();
-            assert_eq!(loading.join().unwrap().unwrap()["instance"], id);
+            selected = loading.join().unwrap();
             assert!(session_ui::respond(&key, &json!({"confirmed":false})).is_err());
+        } else {
+            select(&mut selected);
         }
         if !planner {
-            assert_eq!(dispatch(&catalog).unwrap()["instance"], id);
+            assert_eq!(catalog(&selected)["instance"], id);
             fs::write(
                 agent.join("extensions/extra.ts"),
                 "export default pi => { pi.registerCommand('extra-home', {handler: async () => {}}); }",
             )
             .unwrap();
-            catalog["refresh"] = json!(true);
-            let updated = dispatch(&catalog).unwrap();
+            selected["refresh"] = json!(true);
+            select(&mut selected);
+            let updated = catalog(&selected);
             assert!(updated["commands"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|cmd| cmd["name"] == "extra-home"));
-            catalog["refresh"] = json!(false);
+
         }
         for (index, model) in ["first", "second"].iter().enumerate() {
             if index == 1 {
                 // A refresh with unchanged resources must not reset plugin memory.
-                catalog["refresh"] = json!(true);
+                selected["refresh"] = json!(true);
             }
-            catalog["model"] = json!(format!("probe/{model}"));
-            assert_eq!(dispatch(&catalog).unwrap()["instance"], id);
+            selected["model"] = json!(format!("probe/{model}"));
+            select(&mut selected);
+            let binding = selected["sessionBinding"].clone();
+            assert_eq!(catalog(&selected)["instance"], id);
             if index == 0 {
                 let view = json!(display(&id, &repository).unwrap());
                 let binding = view[mode].as_array().unwrap().iter().find(|row| row["kind"] == "editor").unwrap();
@@ -339,7 +481,7 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
                 let dialog = Uuid::new_v4().to_string();
                 let ask = |op: &str| {
                     json!({"operation":op,"instance":id,"repository":repository,
-                    "commandId":dialog,"text":"/ask-home"})
+                    "sessionBinding":binding,"mode":mode,"commandId":dialog,"text":"/ask-home"})
                 };
                 dispatch(&ask("execute")).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(5);
@@ -361,10 +503,10 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             let command = Uuid::new_v4().to_string();
             let fields = |op: &str| {
                 json!({"operation":op,"instance":id,"repository":repository,
-                "commandId":command,"text":text})
+                "sessionBinding":binding,"mode":mode,"commandId":command,"text":text})
             };
             dispatch(&fields("execute")).unwrap();
-            assert!(reserve(&id, &config, Some(mode), "Hello", None).is_err());
+            assert!(reserve(&workbench(&selected, None), &config, mode, "Hello", None).is_err());
             let mut messages = Vec::new();
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
@@ -396,31 +538,41 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
                 thread::sleep(Duration::from_millis(15));
             }
             if index == 0 && retry {
-                let mut alternate = Draft::new(PiRole::Planner);
-                let mut other = catalog.clone();
+                let mut other = selected.clone();
                 other["mode"] = json!("graph");
-                alternate.host = Some(launch(&slot, &alternate, &id, &other, make_command(PiRole::Planner)).unwrap());
-                let other_pid = alternate.host.as_ref().unwrap().child.id();
+                let alternate = launch(&slot, PiRole::Planner, selection(&other).unwrap(), make_command(PiRole::Planner)).unwrap();
+                let other_pid = alternate.child.id();
                 assert_ne!(pid, other_pid);
-                slot.inner.lock().unwrap().alternate = Some(alternate);
-                assert_eq!(dispatch(&other).unwrap()["draftId"], id);
+                slot.inner.lock().unwrap().compile = RoleSession::Ready(Host::new(alternate));
+                select(&mut other);
                 let ui = json!(display(&id, &repository).unwrap());
                 assert_eq!(ui["serial"][1]["lines"][0], "ready 1");
                 assert_eq!(ui["graph"][0]["text"], other_pid.to_string());
                 assert!(display(&id, &global).is_err());
-                assert_eq!(slot.inner.lock().unwrap().active.host.as_ref().unwrap().child.id(), other_pid);
-                let mut stale = fields("execute");
-                stale["mode"] = json!("serial");
-                assert!(dispatch(&stale).is_err());
-                assert!(reserve(&id, &config, Some(mode), "Hello", None).is_err());
-                assert_eq!(dispatch(&catalog).unwrap()["draftId"], id);
-                assert_eq!(slot.inner.lock().unwrap().active.host.as_ref().unwrap().child.id(), pid);
+                let stale = fields("execute");
+                let first = workbench(&selected, None);
+                assert_eq!(fast_mode(&id, &first.session.session_binding).unwrap_err().code,
+                    ErrorCode::SessionBindingStale);
+                let mut invalid = other.clone();
+                invalid["mode"] = json!("serial");
+                invalid["model"] = json!("-invalid");
+                assert!(dispatch(&invalid).is_err());
+                assert_eq!(catalog(&other)["instance"], id, "failed switch keeps the Planner binding");
+                assert_eq!(dispatch(&stale).unwrap_err().code, ErrorCode::SessionBindingStale);
+                assert!(reserve(&first, &config, mode, "Hello", None).is_err());
+                selected["sessionBinding"] = other["sessionBinding"].clone();
+                select(&mut selected);
+                assert_eq!(dispatch(&stale).unwrap_err().code, ErrorCode::SessionBindingStale);
+                assert!(matches!(reserve(&first, &config, mode, "Hello", None),
+                    Err(error) if error.code == ErrorCode::SessionBindingStale));
+                assert_eq!(slot.inner.lock().unwrap().direct.current().unwrap().child.id(), pid);
+                assert_eq!(catalog(&selected)["instance"], id);
             }
         }
         let speed = Uuid::new_v4().to_string();
         let fast = |op: &str| {
             json!({"operation":op, "instance":id, "repository":repository,
-            "commandId":speed, "text":"/fast on"})
+            "sessionBinding":selected["sessionBinding"],"mode":mode,"commandId":speed, "text":"/fast on"})
         };
         dispatch(&fast("execute")).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -437,24 +589,25 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             assert!(Instant::now() < deadline, "{poll}");
             thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(fast_mode(Some(&id), None).as_deref(), Some("fast"));
+        let binding = selected["sessionBinding"].as_str().unwrap();
+        assert_eq!(fast_mode(&id, binding).unwrap().as_deref(), Some("fast"));
         assert!(!agent.join("fast-sessions").exists());
         assert!(!agent.join("timeout-sessions").exists());
         assert!(!session_dir.exists() && !agent.join("sessions").exists());
         assert!(server.try_recv().unwrap().is_none());
-        let mut foreign = catalog.clone();
+        let mut foreign = selected.clone();
         foreign["repository"] = json!(global);
         assert!(dispatch(&foreign).is_err());
         assert!(dispatch(
             &json!({"operation":"execute", "repository":repository, "instance":id,
-            "commandId":Uuid::new_v4().to_string(),"text":"do not infer"})
+            "sessionBinding":binding, "mode":mode, "commandId":Uuid::new_v4().to_string(),"text":"do not infer"})
         )
         .is_err());
         let goal = if retry { "Hello" } else if planner { "/probe" } else { "native opening" };
-        let ticket = if retry { id.clone() } else {
+        let ticket = if retry { None } else {
             let command_id = Uuid::new_v4().to_string();
             let send = |operation: &str| json!({"operation":operation,"instance":id,"repository":repository,
-                "commandId":command_id,"text":if planner { "/start-home custom" } else { "/start-home" }});
+                "sessionBinding":binding, "mode":mode, "commandId":command_id,"text":if planner { "/start-home custom" } else { "/start-home" }});
             dispatch(&send("execute")).unwrap();
             let deadline = Instant::now() + Duration::from_secs(8);
             let opening = loop {
@@ -468,39 +621,64 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             } else {
                 assert!(opening.get("opening").is_none(), "the command ends before the deferred turn");
                 dispatch(&send("cancel")).unwrap();
-                let observe = |mode| json!({"operation":"pending_opening","instance":id,"repository":repository,"mode":mode});
+                let observe = |mode| json!({"operation":"pending_opening","workbenchSessionId":id,
+                    "sessionBinding":binding,"repository":repository,"mode":mode});
                 let late = loop {
                     let result = dispatch(&observe(mode)).unwrap();
                     if !result.is_null() { break result; }
                     assert!(Instant::now() < deadline, "no opening after command acknowledgment");
                     thread::sleep(Duration::from_millis(10));
                 };
-                assert!(dispatch(&observe("graph")).unwrap().is_null());
+                assert_eq!(dispatch(&observe("graph")).unwrap_err().code, ErrorCode::SessionBindingStale);
                 assert_eq!(dispatch(&observe(mode)).unwrap(), late, "reads cannot consume the input");
                 late
             };
             assert_eq!(opening["goal"], goal, "{opening}");
             assert!(!opening.to_string().contains("hidden request"));
             assert!(!session_dir.exists() && server.try_recv().unwrap().is_none());
-            assert!(reserve(&id, &config, Some(mode), goal, None).is_err());
+            assert!(reserve(&workbench(&selected, None), &config, mode, goal, None).is_err());
             let token = opening["ticket"].as_str().unwrap().to_string();
-            assert!(reserve(&token, &config, Some(mode), "other", None).is_err());
-            token
+            assert!(Uuid::parse_str(&token).is_ok());
+            assert!(reserve(&workbench(&selected, Some(&token)), &config, mode, "other", None).is_err());
+            Some(token)
         };
-        assert!(reserve(&ticket, &config, Some(if planner { "serial" } else { "graph" }), goal, None).is_err());
-        drop(reserve(&ticket, &config, Some(mode), goal, None).unwrap()); // rejected admission
-        let reservation = reserve(&ticket, &config, Some(mode), goal, None).unwrap();
+        let target = workbench(&selected, ticket.as_deref());
+        assert!(reserve(&target, &config, if planner { "serial" } else { "graph" }, goal, None).is_err());
+        let listen = json!({"operation":"pending_opening","workbenchSessionId":id,
+            "sessionBinding":binding,"repository":repository,"mode":mode});
+        let rejected = reserve(&target, &config, mode, goal, None).unwrap();
+        assert!(dispatch(&listen).unwrap().is_null());
+        let release = json!({"operation":"release","workbenchSessionId":id,
+            "sessionBinding":binding,"repository":repository});
+        assert_eq!(dispatch(&release).unwrap_err().code, ErrorCode::SessionInUse);
+        assert_eq!(dispatch(&selected).unwrap_err().code, ErrorCode::SessionInUse);
+        assert!(matches!(reserve(&target, &config, mode, goal, None),
+            Err(error) if error.code == ErrorCode::SessionInUse));
+        drop(rejected);
+        assert_eq!(dispatch(&listen).unwrap()["ticket"].as_str(), ticket.as_deref());
+        let reservation = reserve(&target, &config, mode, goal, None).unwrap();
         assert_eq!(reservation.run_id(), session);
-        assert!(bound_execution(&session).is_none());
-        reservation.commit();
+        let kind = if retry { crate::model::WorkbenchInput::Prompt } else { crate::model::WorkbenchInput::Prepared };
+        assert_eq!(reservation.input(), kind);
+        if !retry {
+            // Abandon can arrive after reserving a native opening and before
+            // COMMIT. Only the selected Run can release the suspended Pi call.
+            dispatch(&json!({"operation":"abandon","leaseIds":[slot.lease]})).unwrap();
+        }
+        let first = reservation.commit();
+        assert_eq!(first.input(), kind);
+        assert!(!slots().lock().unwrap().contains_key(&id));
+        assert_eq!(dispatch(&release).unwrap_err().code, ErrorCode::SessionNotFound);
         assert!(display(&id, &repository).unwrap().serial.is_empty());
         assert!(display(&id, &repository).unwrap().graph.is_empty());
         let admitted = json!(session_ui::for_run(&session, (!planner).then_some(session.as_str())));
         assert_eq!(admitted[1]["lines"][0], "ready 2");
         assert!(session_ui::for_run(&session, planner.then_some(session.as_str())).is_empty());
-        assert_eq!(bound_execution(&session), execution);
-        assert_eq!(fast_mode(None, Some(&session)).as_deref(), Some("fast"));
-        assert!(reserve(&ticket, &config, Some(mode), goal, None).is_err());
+        assert_eq!(first.first_execution(), execution.as_deref());
+        assert_eq!(first.run_id(), session);
+        assert_eq!(session_ui::admitted_fast_mode(&session).as_deref(), Some("fast"));
+        assert!(matches!(reserve(&target, &config, mode, goal, None),
+            Err(error) if error.code == ErrorCode::SessionNotFound));
         let incoming = thread::spawn(move || {
             let mut req = server
                 .recv_timeout(Duration::from_secs(20))
@@ -593,7 +771,7 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             // Neither a different worker nor a different session directory
             // may consume the still live draft, even within the same Run.
             let rejected = |request: &PiRequest<'_>| {
-                assert!(matches!(claim(request, &std::process::Command::new("must-not-launch")),
+                assert!(matches!(first.validate(request),
                     Err(error) if error.contains("does not belong to this execution")));
             };
             let original = request.binding.clone();
@@ -618,6 +796,7 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
                 Some(Duration::from_secs(20)),
                 None,
                 planner.then_some(attempt.as_str()),
+                Some(first),
             )
         });
         assert!(planner_registration(&session).unwrap().is_none());
@@ -768,6 +947,6 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
         assert_eq!(saved.matches("home-counter").count(), 2);
         assert_eq!(saved.matches("native-trigger").count(), usize::from(!retry));
         if !retry { assert!(!saved.contains("/start-home")); }
-        assert!(bound_execution(&session).is_none());
+        assert!(!slots().lock().unwrap().contains_key(&id));
     }
 }

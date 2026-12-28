@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- First-turn regression tests inject SQLite failures, interrupt Planner streams and check for duplicate submissions against a local test provider.
 - The Compile Planner now loads `.pi/mcp.json` from trusted projects.
 - ACP and A2A now share worker execution without sharing wire output. Compile reports graph progress and usage. ACP remembers the selected mode, reuses idle Compile workers, and forwards authorized client MCP servers only to the Planner.
 - The A2A listener persists tasks and contexts, deduplicates sends by message ID, supports a bounded optional queue, and separates progress from the final answer. The client adds configurable deadlines and tool subscriptions.
@@ -69,6 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Storage and local API
 
+- A Home message no longer waits for extension commands to load. Retrying a rejected extension opening neither reruns its handler nor puts the consumed slash command and its arguments back in the composer. Switching backends preserves unsent text, images and files without replaying the previous request.
+- Home clients use `workbench_session` independently of the command catalog. Supply a fresh `leaseId` on open. A departing page can relinquish its own Homes with `abandon` without stopping admitted Runs. Send `workbenchSessionId` and `sessionBinding` on the first turn. Only a prepared plugin call also needs `openingTicket`.
 - Desktop requests reuse CORS preflight permission. Detached Planners release their stream after admission and follow the original receipt, keeping room for Stop and other controls. Replacing a backend retires terminal and extension streams; incompatible protocols stop automatic retries.
 - Writes and reads of the same Run version share a single metadata projection. A newer poll can win without invalidating the write receipt. Settings saves no longer load the sidebar; `get_settings` reads committed preferences. Extension displays use scoped wakeups and conditional reads. Local API clients must use the updated contract.
 - Run databases use format v1 with a separate schema fingerprint. Startup preserves incompatible databases and reports the selected path. A damaged current database or incomplete SQLite restore stops startup. Only 3.0.0 shows a one-time notice on a store switch with a copyable path to the original data.
@@ -87,6 +90,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Direct retains the original Pi session through a stopped or failed worker startup, even after switching conversations. If the backend restarts before delivery, it refuses to resend the opening in a replacement process.
+- Starting a conversation now saves the Run, workspace selection and admission receipt together. A lost stream can recover the admitted attempt, and finishing an earlier plan no longer changes the selected Run.
 - ACP tests now match completion to the prompt receipt and report terminal errors instead of timing out. Regression tests distinguish per-turn usage from session totals and check A2A queue order, pagination, deadlines and preservation of unsupported history files.
 - ACP connections cannot write competing branches of the same session. Idle worker eviction no longer determines conversation ownership. A2A listeners can work in separate projects concurrently, and A2A uses provider model IDs rather than ACP aliases.
 - A2A validates recovery records before changing them, waits for durable terminal states at shutdown and releases waiting retries on storage failure.
@@ -116,10 +121,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Web development now starts Home and source sessions from the backend’s verified engine snapshot. Editing engine files mid-session no longer breaks the command list or first message. Restart dev to pick up engine changes. The `/` menu keeps one refresh button in its header.
 - The composer’s plus menu now expands without resizing the action row on every animation frame. Tool icons fade in at their final positions.
 - Home now opens a Pi session before a Run exists. Direct and Compile share its identity and retain separate role-specific plugin state. The first message or extension-triggered turn adopts the selected runtime, including when the extension sends its message after the command returns.
+- Pi can reserve the first Home input before a Run starts. An extension callback cannot take that slot during handoff, and a rejected admission leaves the original prepared call available without rerunning the command.
 - Pi extension widgets and status lines keep updating after a command returns. Home displays the plugin's text without Direct or Compile labels. Switching modes preserves each session's state, and the first Run keeps the selected session's display. Typing and dismissing notices leave live widgets intact.
 - The focused composer now supports Pi extension shortcuts, terminal input listeners, command argument completions and custom autocomplete providers. Extensions can read the current draft and paste at the caret or replace a selection. These interactions stay in the active Pi session and do not create Run messages by themselves.
-- Home sessions stay open across idle periods and project switches. Direct commands reuse their resident Pi process after a turn, so an extension can continue work it started earlier.
-- Home no longer reports a command loading error when a background extension check overlaps the first send or an expired session. Temporary read failures retry silently, and an unused Home can reconnect without losing the draft.
+- Home sessions stay open across idle periods and project switches. A busy selection can be retried without reopening the session or losing the draft.
+- A delayed Direct startup Stop no longer holds the composer after the first turn finishes. It can only stop the original attempt.
+- Direct now rechecks the running agent before reclaiming it, including on agent-only release. A localhost service started **after** a turn ended could previously be stopped when more than eight agents were parked. Pending input, active descendants and inconclusive checks keep the agent resident.
+- Home checks the selected role and its Pi process before sharing an opening or accepting a message. It rejects stale selections and reports lost extension state instead of silently restarting a host. A failed Direct process no longer discards a healthy Compile session, or vice versa.
 - When a Home or idle Pi session disconnects before replying, the error now identifies the RPC, reports the exit status when available and explains recognized startup failures without exposing extension output.
 - Commands in saved Direct, Planner and graph-node conversations reopen the selected Pi transcript on demand if its process has exited. Repeated commands share that session. Opening the command menu does not start a model turn.
 - Extensions can ask questions during session startup and send notifications, questions or editor updates after a command returns. If the editor already contains a draft, you can append the incoming text or dismiss it.
@@ -133,7 +141,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Plugin notifications, status lines, widgets, options and completions retain ANSI foreground and background colors, bold, italic and underline. Each widget line starts with its own formatting. Style resets restore the surrounding text color, including error and warning colors. Search and copying use plain text and Pi receives the original selection.
 - Pi components and the workspace terminal share a retryable download of the terminal renderer. Native plugin UI can load without the workspace terminal controls and add-ons. Ordinary plugin text does not load the renderer.
 - Informational plugin notifications now disappear after six seconds even when issued by a command. Warnings and errors stay visible, and plugins retain control over status lines and widgets.
-- Hover over a status next to the composer’s plus button and click × to hide it locally. The pin appears only when you preview a hidden status by hovering over the bottom row or focusing it with the keyboard. Click the pin to keep the status visible. Progress updates preserve this choice until the plugin withdraws the item or you leave the session.
+- Hover over a status next to the composer’s plus button and click × to hide it locally. Preview hidden statuses by hovering over the status area or focusing it with the keyboard, then click the pin to keep one visible. The rest of the toolbar no longer triggers previews. Progress updates preserve this choice until the plugin withdraws the item or you leave the session.
 - The upper composer panel opens upward and folds back down when its last notice is dismissed or expires. Text and the divider stay in place throughout, and reduced motion skips the animation. Spacing stays even around the divider. Extension choices, slash commands and file completions use the input field’s font and appear as plain text with an underline on hover.
 
 #### Conversations and recovery

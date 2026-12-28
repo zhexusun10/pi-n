@@ -13,6 +13,7 @@ import {
 } from "../../modelConfig";
 import { isTransientReadError } from "../../services/apiErrors";
 import { ComposerModels } from "../../services/composerCommands";
+import type { WorkbenchSessionRef } from "../../services/apiContract.generated";
 import { piExtensions, type FastMode } from "../../services/piExtensions";
 import { providerAuth } from "../../services/providerAuth";
 import type { ModelRole, PlanMode, RoleModelConfig } from "../../types";
@@ -72,8 +73,9 @@ interface ComposerModelSelectorProps {
   runId?: string;
   node?: string;
   nodeSessionId?: string;
-  extensionDraftKey?: string;
-  extensionDraftId?: string;
+  sessionScope?: string;
+  workbench?: WorkbenchSessionRef;
+  workbenchSessionId?: string;
   fastRevision: number;
   onToggleFast?: (enabled: boolean) => void;
   isWorking?: boolean;
@@ -93,35 +95,35 @@ interface ComposerModelSelectorProps {
 const fastModeHints = new BoundedLruCache<string, FastMode>(() => 1, 64);
 
 function useFastMode(eligible: boolean, {
-  fastRevision, isWorking, runId, nodeSessionId: sessionId, extensionDraftKey, extensionDraftId: draftId,
+  fastRevision, isWorking, runId, nodeSessionId: sessionId, sessionScope, workbench, workbenchSessionId,
 }: ComposerModelSelectorProps) {
   // A quick A → B → A needs a new verification even if B never replied.
   const selectionRevision = piExtensions.getSelectionRevision();
   const target = useMemo(() => {
     if (!eligible) return null;
-    const scope = JSON.stringify([runId, sessionId, extensionDraftKey, selectionRevision]);
-    // Until a draft is allocated, Direct and Compile read the same Fast
+    const scope = JSON.stringify([runId, sessionId, sessionScope, selectionRevision]);
+    // Until a session is selected, Direct and Compile read the same Fast
     // default. Share only the paint hint; each scope still verifies it.
-    const key = !runId && !sessionId && !draftId
+    const key = !runId && !sessionId && !workbench
       ? JSON.stringify(["default", selectionRevision])
-      : JSON.stringify([scope, draftId]);
-    return { scope, key, draftId, hint: fastModeHints.get(key) };
-  }, [eligible, runId, sessionId, extensionDraftKey, selectionRevision, draftId]);
+      : JSON.stringify([scope, workbench]);
+    return { scope, key, workbench, hint: fastModeHints.get(key) };
+  }, [eligible, runId, sessionId, sessionScope, selectionRevision, workbench]);
   const [status, setStatus] = useState<{
     target: NonNullable<typeof target>; mode: FastMode | null; revision: number;
   } | null>(null);
-  // A promoted draft writes its choice on the first provider request, after
+  // A promoted Home writes its choice on the first provider request, after
   // run_started. Reconcile once when a composer opened mid-turn goes idle.
   const [openedWorking, setOpenedWorking] = useState(isWorking);
   useEffect(() => {
     if (openedWorking && !isWorking) setOpenedWorking(false);
   }, [openedWorking, isWorking]);
   useEffect(() => {
-    if (!target) return;
+    if (!target || (workbenchSessionId && !workbench)) return;
     const controller = new AbortController();
     let retry: number | undefined;
     const verify = (attempt = 0) => {
-      void piExtensions.fastStatus(runId, sessionId, draftId, controller.signal).then(({ mode }) => {
+      void piExtensions.fastStatus(runId, sessionId, workbench, controller.signal).then(({ mode }) => {
         if (controller.signal.aborted) return;
         if (mode === null) fastModeHints.delete(target.key);
         else if (mode === "fast" || mode === "ultra" || mode === "off") fastModeHints.set(target.key, mode);
@@ -139,14 +141,17 @@ function useFastMode(eligible: boolean, {
       controller.abort();
       window.clearTimeout(retry);
     };
-  }, [target, fastRevision, runId, sessionId, draftId, openedWorking]);
+  }, [target, fastRevision, runId, sessionId, workbench, workbenchSessionId, openedWorking]);
 
   if (!target) return null;
   if (status?.target === target) return status.mode ? status : null;
-  // The first click allocates a draft ID. Keep the existing button under the
-  // pointer during that handoff, but never reuse a different draft's choice.
-  const allocatingDraft = draftId && status?.target.scope === target.scope && !status.target.draftId;
-  const mode = target.hint ?? (allocatingDraft ? status.mode : null);
+  // The initial selection binds a Home. Keep the existing button under the
+  // pointer during that handoff, but never reuse a different session's choice.
+  const selecting = workbench && status?.target.scope === target.scope && !status.target.workbench;
+  const sameHome = workbenchSessionId && status?.target.workbench?.workbenchSessionId === workbenchSessionId;
+  // Keep a neutral, disabled bolt during a role change. Never display a
+  // different role's override as the newly selected role's preference.
+  const mode = target.hint ?? (selecting ? status.mode : sameHome && status.mode ? "off" : null);
   return mode ? { mode, revision: null } : null;
 }
 
@@ -206,7 +211,7 @@ export function ComposerModelSelector(props: ComposerModelSelectorProps) {
   const present = useIsPresent();
   // Different drafts can share the same model save scope. A pending menu
   // belongs to the view that opened it, not the next consumer of that scope.
-  const menuScope = JSON.stringify([scopeKey, props.extensionDraftKey, props.nodeSessionId]);
+  const menuScope = JSON.stringify([scopeKey, props.sessionScope, props.nodeSessionId]);
   const [openScope, setOpenScope] = useState<string | null>(null);
   // The portaled menu isn't inside the retained workbench's inert subtree.
   // End its lifetime at navigation start, even without an outside pointer.

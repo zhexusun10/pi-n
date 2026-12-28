@@ -1,4 +1,5 @@
 import { t } from "../../i18n";
+import { canonicalUuid } from "../../lib/uuid";
 import type { WireSnapshot } from "../../types";
 import type { OperationOutcome } from "../apiContract.generated";
 import type { ApiContract, ApiRequest, ApiResult, JsonCommand } from "../apiTypes";
@@ -58,6 +59,17 @@ function projectionPolicy(contract: ApiContract, body: Record<string, unknown>) 
   let original: WireSnapshot | null | undefined;
 
   function validate(result: unknown, readStart?: number) {
+    if (contract.result === "WorkbenchSessionRef") {
+      if (!result || typeof result !== "object" ||
+          !("workbenchSessionId" in result) || typeof result.workbenchSessionId !== "string" ||
+          !result.workbenchSessionId.startsWith("home:") || !canonicalUuid(result.workbenchSessionId.slice(5)) ||
+          !("sessionBinding" in result) || !canonicalUuid(result.sessionBinding) ||
+          (body.operation === "select" && (body.workbenchSessionId !== result.workbenchSessionId ||
+            body.sessionBinding === result.sessionBinding))) {
+        throw new Error("Invalid workbench session binding");
+      }
+      return { workbenchSessionId: result.workbenchSessionId, sessionBinding: result.sessionBinding };
+    }
     if (view === "Bootstrap" || settings || queue) {
       if (view === "StoppedQueue" && result && typeof result === "object" &&
           "pending" in result && result.pending === true && !("snapshot" in result)) return result;
@@ -132,7 +144,7 @@ export async function request(command: JsonCommand, body: Record<string, unknown
   try {
     const { validate, ...receipts } = projectionPolicy(contract, body);
     return await sendMetadata(command, body, {
-      signal, timeoutMs,
+      signal, timeoutMs, ...(input === "WorkbenchAbandon" && { keepalive: true }),
       timeoutMessage: input === "SaveConfig" || input === "ModelSelection"
         ? t("保存设置请求超时，请刷新确认是否已生效后再重试。") : undefined,
       operationKey: typeof body.requestId === "string" ? JSON.stringify([command, body.operation, body.action,

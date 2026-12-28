@@ -1,13 +1,13 @@
 //! Parse transport data once. Routing, preflight and admission use the same
 //! target. Only the driver can construct an automatic review.
 use super::*;
-use crate::api_contract::PlannerRequest;
+use crate::api_contract::{PlannerRequest, WorkbenchSessionRef, WorkbenchTurn};
 use serde_json::Value;
 
 pub(in crate::server) enum TurnTarget {
     New {
         mode: &'static str,
-        draft: Option<String>,
+        workbench: Option<WorkbenchTurn>,
     },
     Revision(String),
     CommandRevision { run: String, instance: String, ticket: String },
@@ -112,20 +112,35 @@ impl TryFrom<PlannerRequest> for TurnRequest {
             mode,
             revision_run_id,
             continue_planning_id,
-            extension_draft_id,
+            workbench_session_id,
+            session_binding,
+            opening_ticket,
             command_instance,
             request_id,
             edit_sequence,
             literal_slash,
         } = input;
+        let workbench = match (workbench_session_id, session_binding, opening_ticket) {
+            (None, None, None) => None,
+            (Some(workbench_session_id), Some(session_binding), opening_ticket)
+                if mode.is_some()
+                    && commands::input::workbench_id(&workbench_session_id)
+                    && commands::input::canonical_uuid(&session_binding)
+                    && opening_ticket.as_deref().is_none_or(commands::input::canonical_uuid) =>
+                Some(WorkbenchTurn {
+                    session: WorkbenchSessionRef { workbench_session_id, session_binding },
+                    opening_ticket,
+                }),
+            _ => return Err("Expected a bound workbench session and mode for a first turn".into()),
+        };
         let mode = resolve_plan_mode(mode.as_deref())?;
         let target = match (
             revision_run_id,
             continue_planning_id,
             edit_sequence,
-            extension_draft_id,
+            workbench,
         ) {
-            (None, None, None, draft) => TurnTarget::New { mode, draft },
+            (None, None, None, workbench) => TurnTarget::New { mode, workbench },
             (Some(run), continuation, edit, None)
                 if mode == "graph" && is_valid_planning_id(&run) =>
             {
@@ -156,7 +171,7 @@ impl TryFrom<PlannerRequest> for TurnRequest {
         let target = match (target, command_instance, request_id) {
             (target, None, None) => target,
             (TurnTarget::Revision(run), Some(instance), Some(ticket))
-                if instance.starts_with("resident:") && Uuid::parse_str(&ticket).is_ok() =>
+                if instance.starts_with("resident:") && commands::input::canonical_uuid(&ticket) =>
                 TurnTarget::CommandRevision { run, instance, ticket },
             _ => return Err("A suspended Planner command requires its own revision and ticket".into()),
         };
@@ -180,7 +195,7 @@ impl TurnRequest {
         commands::decode_request::<PlannerRequest>(body)
             .map_err(|err| {
                 // Keep the name of a malformed selector in the diagnostic.
-                for key in ["revisionRunId", "continuePlanningId", "extensionDraftId"] {
+                for key in ["revisionRunId", "continuePlanningId", "workbenchSessionId", "sessionBinding", "openingTicket"] {
                     if !body[key].is_null() && !body[key].is_string() {
                         return format!("Invalid {key}: expected a string");
                     }
@@ -208,7 +223,7 @@ impl TurnRequest {
 
 pub(in crate::server) fn plan_opening(body: &Value, service: &Arc<Service>) -> ApiResult<CapturedSnapshot> {
     let input = TurnRequest::decode(body).map_err(ApiError::invalid)?;
-    if !matches!(input.target, TurnTarget::New { draft: None, .. }) {
+    if !matches!(input.target, TurnTarget::New { workbench: None, .. }) {
         return Err(ApiError::invalid(
             "Use plan_goal_stream for a targeted Planner turn",
         ));
@@ -246,7 +261,6 @@ mod tests {
     fn planner_target_is_decided_before_routing_or_fallible_preflight() {
         for (selectors, run, attempt, sequence) in [
             (json!({}), None, None, None),
-            (json!({"extensionDraftId":"home"}), None, None, None),
             (json!({"revisionRunId":"r"}), Some("r"), None, None),
             (
                 json!({"revisionRunId":"r","goal":"","continuePlanningId":"p"}),
@@ -266,6 +280,40 @@ mod tests {
             assert_eq!(target.continuation(), attempt);
             assert_eq!(target.edit_sequence(), sequence);
             assert!(!target.is_automatic_review());
+        }
+    }
+
+    #[test]
+    fn workbench_turn_requires_an_exact_owner_and_an_independent_optional_ticket() {
+        let id = format!("home:{}", Uuid::new_v4());
+        let binding = Uuid::new_v4().to_string();
+        let ticket = Uuid::new_v4().to_string();
+        let mut selectors = json!({"workbenchSessionId":id, "sessionBinding":binding});
+        for opening in [None, Some(ticket.as_str())] {
+            if let Some(ticket) = opening { selectors["openingTicket"] = json!(ticket); }
+            let wire = input(selectors.clone());
+            let request = TurnRequest::decode(&wire).unwrap();
+            let TurnTarget::New { workbench: Some(target), mode: "graph" } = request.target else {
+                panic!("missing workbench target");
+            };
+            assert_eq!(target.session.workbench_session_id, id);
+            assert_eq!(target.session.session_binding, binding);
+            assert_eq!(target.opening_ticket.as_deref(), opening);
+            for field in ["mode", "workbenchSessionId", "sessionBinding"] {
+                let mut incomplete = wire.clone();
+                incomplete.as_object_mut().unwrap().remove(field);
+                assert!(TurnRequest::decode(&incomplete).is_err(), "{field}");
+            }
+        }
+        for conflict in [
+            json!({"revisionRunId":"r"}), json!({"continuePlanningId":"p"}), json!({"editSequence":1}),
+            json!({"commandInstance":"resident:foreign","requestId":ticket}),
+            json!({"workbenchSessionId":ticket}), json!({"sessionBinding":"stale"}),
+            json!({"openingTicket":format!("{id}/{ticket}")}), json!({"openingTicket":null}),
+        ] {
+            let mut wire = input(selectors.clone());
+            wire.as_object_mut().unwrap().extend(conflict.as_object().unwrap().clone());
+            assert!(TurnRequest::decode(&wire).is_err(), "{conflict}");
         }
     }
 
@@ -294,7 +342,8 @@ mod tests {
             json!({"revisionRunId":null}),
             json!({"revisionRunId":"r","continuePlanningId":null}),
             json!({"revisionRunId":"r","editSequence":null}),
-            json!({"extensionDraftId":null}),
+            json!({"workbenchSessionId":null}),
+            json!({"openingTicket":Uuid::new_v4()}),
             json!({"revisionRunId":""}),
             json!({"revisionRunId":[]}),
             json!({"runId":"r"}),
@@ -304,7 +353,7 @@ mod tests {
             json!({"revisionRunId":"r","editSequence":4,"continuePlanningId":"p"}),
             json!({"revisionRunId":"r","editSequence":4,"images":[]}),
             json!({"revisionRunId":"r","editSequence":0}),
-            json!({"revisionRunId":"r","extensionDraftId":"draft"}),
+            json!({"extensionDraftId":"draft"}),
             json!({"revisionRunId":"r","continuePlanningId":"../p"}),
             json!({"revisionRunId":"r","backgroundReview":true}),
             json!({"revisionRunId":"r","continuePlanningId":"p","images":[{"mimeType":"image/png","data":"x"}]}),

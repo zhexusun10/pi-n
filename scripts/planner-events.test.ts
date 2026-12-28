@@ -71,7 +71,7 @@ test("sending a project draft leaves unrelated unbound files and previews intact
   drafts.setAttachment(unbound, { attachmentId: "waiting", file, imagePreview: url, previewIsObjectUrl: true });
   drafts.setAttachment(landingDraftKey("/repo"), { attachmentId: "sent", file, imagePreview: null });
   try {
-    claimPlannerDraft(drafts, "/repo", "serial", new LandingGoal("/repo")).release();
+    claimPlannerDraft(drafts, "/repo", new LandingGoal("/repo")).release();
     assert.equal(drafts.attachment(landingDraftKey("/repo")), null);
     assert.equal(drafts.attachment(unbound)?.attachmentId, "waiting");
     assert.equal(getRegisteredImageBlob(url), file);
@@ -80,32 +80,26 @@ test("sending a project draft leaves unrelated unbound files and previews intact
   }
 });
 
-test("rejected Planner drafts recover attachments once, never displacing a newer draft or reviving an expired process", () => {
+test("rejected Planner drafts recover attachments once without displacing a newer draft", () => {
   const drafts = new ComposerDrafts();
   const key = landingDraftKey("/repo");
-  const home = drafts.home(key);
   const image = new File(["preview"], "image.png");
   const url = registerImageBlobUrl(URL.createObjectURL(image), image);
   const attachment = { attachmentId: "old", file: image, imagePreview: url, previewIsObjectUrl: true };
   drafts.setAttachments(key, [attachment]);
-  home.id = "extension";
-  home.selected = "graph";
   const landing = new LandingGoal("/repo");
-  const first = claimPlannerDraft(drafts, "/repo", "graph", landing, "extension");
+  const first = claimPlannerDraft(drafts, "/repo", landing);
   assert.equal(drafts.attachment(key), null);
-  assert.equal(drafts.homeSessions.has(key), false);
-  first.restore(false);
+  first.restore();
   first.release();
   assert.equal(getRegisteredImageBlob(url), image);
   assert.equal(drafts.attachment(key), attachment);
-  assert.equal(drafts.homeSessions.get(key), home);
-  const second = claimPlannerDraft(drafts, "/repo", "graph", landing, "extension");
+  const second = claimPlannerDraft(drafts, "/repo", landing);
   drafts.setAttachments(key, [{ attachmentId: "new", file: image, imagePreview: null }]);
-  second.restore(true);
+  second.restore();
   second.release();
   assert.equal(getRegisteredImageBlob(url), null);
   assert.equal(drafts.attachment(key)?.attachmentId, "new");
-  assert.equal(drafts.homeSessions.has(key), false);
 });
 
 test("live Planner steers use the recorded message time, not the time of rendering", () => {

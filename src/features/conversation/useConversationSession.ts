@@ -7,7 +7,7 @@ import { ComposerDrafts, RunComposerDrafts } from "../../services/composerDrafts
 import { LandingGoal, landingDraftKey } from "../../services/landingDraft";
 import { isTauriDesktop } from "../../services/desktopPlatform";
 import { initialPlannerStream } from "../../services/plannerStream";
-import { conversationApi } from "../../services/backend/conversation";
+import { useWorkbenchRefs } from "../../hooks/useWorkbenchSession";
 import { workspaceKey } from "../../services/workspaceConversations";
 import { emptySnapshot, type ChatMessage, type PlanningSummary, type Snapshot } from "../../types";
 import { parseMessageAttachmentsAndText } from "../../utils/messageAttachments";
@@ -28,6 +28,7 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
   const { goal, setGoal, setSelected, recoveredPlanning, plannerRunId, stream, setPlannerStream, setRouteType, setPlanMode } = planner;
   const setState = snapshots.updateView;
   const workbenchIdentityRef = useRef({ runId: "", key: "initial" });
+  const workbenchRefs = useWorkbenchRefs();
   const landingComposerDraftsRef = useRef(new ComposerDrafts());
   const runDrafts = useMemo(() => new RunComposerDrafts(dataPath), [dataPath]);
   const [landingGoal] = useState(() => new LandingGoal(config.repository));
@@ -167,7 +168,8 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
     setState(emptySnapshot);
     setPlannerStream(initialPlannerStream);
     setRouteType("undecided");
-    setPlanMode("serial");
+    // A refused native input can only resume on its original role.
+    setPlanMode(workbenchRefs.refused(repository)?.mode ?? "serial");
     landingGoal.open(repository, landingComposerDraftsRef.current);
     setGoal("");
     setSelected("");
@@ -196,9 +198,7 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
     const drafts = landingComposerDraftsRef.current;
     landingGoal.clear(repository);
     drafts.clearAttachments(key);
-    const instance = drafts.homeSessions.get(key)?.id;
-    drafts.homeSessions.delete(key);
-    if (instance) void conversationApi.extensionCommand({ operation: "release", repository, instance }).catch(() => {});
+    drafts.setImages(key, []);
   };
 
   // Change the view identity only when the target snapshot is accepted, not
@@ -210,7 +210,7 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
 
   const composerDrafts = runDrafts.forRun(state.runId, workspaceKey(config.repository));
   return {
-    landingGoal, handleLandingGoalChange, landingComposerDraftsRef, composerDrafts, runDrafts,
+    landingGoal, handleLandingGoalChange, landingComposerDraftsRef, composerDrafts, runDrafts, workbenchRefs,
     sessionEntries, setSessionEntries, effectiveMessages, messagesByRunRef, workbenchKey: workbenchIdentityRef.current.key,
     editingMessage: editor?.session, editPrefillText: editor?.draft ?? "", setEditPrefillText, handleStartEditMessage, handleCancelEditMessage,
     revertedPlannerSteers: rejectedByRun.get(state.runId), revertPlannerSteer,

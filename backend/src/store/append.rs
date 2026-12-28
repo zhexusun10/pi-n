@@ -9,6 +9,9 @@ pub(crate) struct CommitOptions<'a> {
     pub(crate) receipt: Option<&'a CommandReceipt>,
     pub(crate) settings: Option<SettingsUpdate<'a>>,
     pub(crate) select_run: bool,
+    /// Transfer pre-reserved resources after COMMIT, before any observer can
+    /// fail or unwind. Never call application code under STORE_WRITE_LOCK.
+    pub(crate) after_commit: Option<Box<dyn FnOnce() + 'a>>,
     pub(crate) withdrawal: Option<&'a WithdrawalSeal>,
 }
 
@@ -90,7 +93,9 @@ impl Store {
             .iter()
             .all(|kind| matches!(kind, EventKind::Output { .. }))
         {
-            if options.receipt.is_some() || options.settings.is_some() || options.select_run || options.withdrawal.is_some() {
+            if options.receipt.is_some() || options.settings.is_some() || options.select_run
+                || options.after_commit.is_some() || options.withdrawal.is_some()
+            {
                 return Err("A command receipt requires a business event".into());
             }
             return self.append_logs(state, kinds, observe);
@@ -211,6 +216,9 @@ impl Store {
             }
             commit(tx, Some(&state.run_id), state.config.as_ref(), options.settings, options.receipt)?;
         }
+        if let Some(transfer) = options.after_commit {
+            transfer();
+        }
         trace.finish("events", count);
         drop(insert);
         // No projection or cache mutation precedes the durable commit, and
@@ -315,7 +323,10 @@ mod tests {
             )
             .unwrap();
         assert!(store
-            .commit_events(&mut state, batch(), |_| panic!("rolled back"))
+            .commit_command(&mut state, batch(), |_| panic!("rolled back"), CommitOptions {
+                after_commit: Some(Box::new(|| panic!("transferred a rejected batch"))),
+                ..Default::default()
+            })
             .is_err());
         assert!(state.executions.is_empty());
         assert_eq!(reader.log_bytes("run", "exec").unwrap(), 0);

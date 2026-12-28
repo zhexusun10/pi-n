@@ -93,6 +93,7 @@ impl Runtime {
             // The turn is already queued. Preserve its original input and session.
             return self.scheduling_events(false, None);
         }
+        self.check_opening_recovery(false)?;
         resolve_repository(
             &self.root,
             self.state.config.as_ref().ok_or("Missing config")?,
@@ -183,6 +184,7 @@ impl Runtime {
         }
         let mut events = Vec::new();
         if !paused {
+            self.check_opening_recovery(false)?;
             resolve_repository(
                 &self.root,
                 self.state.config.as_ref().ok_or("Missing config")?,
@@ -238,6 +240,7 @@ impl Runtime {
         request_id: Option<String>,
         literal_slash: bool,
     ) -> Result<bool, String> {
+        self.check_opening_recovery(true)?;
         let state = self.state.nodes.get(node).ok_or("Select a node")?;
         if !matches!(state.status.as_str(), "waiting" | "dirty" | "blocked") {
             return Ok(false);

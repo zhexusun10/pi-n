@@ -3,11 +3,13 @@ use crate::{
     compiler,
     engine::{PiModelConfig, PiRequest, PiRole},
     model::*,
-    runtime::{perform_with_merger, CapturedSnapshot, Runtime},
+    runtime::{CapturedSnapshot, Runtime},
     snapshot_view::{snapshot_metadata, snapshot_wire},
     source_capture::source_lock,
     source_error::SourceError,
 };
+#[cfg(all(test, feature = "fixture"))]
+use crate::runtime::perform_with_merger;
 use serde::Serialize;
 use std::{
     collections::BTreeSet,

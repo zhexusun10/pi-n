@@ -103,7 +103,7 @@ export function createConversationCommands(request: Send) {
     composerRename: (fields: ApiRequest<"composer_rename">) => request("composer_rename", fields),
     extensionCommand: <const B extends ApiRequest<"extension_command">>(fields: B) => withRequestTimeout(
       signal => request("extension_command", fields, signal, null),
-      fields.operation === "catalog" ? (fields.home || fields.sessionRunId ? 310_000 : 35_000) : metadataTimeoutMs,
+      fields.operation === "catalog" ? (fields.sessionRunId ? 310_000 : 35_000) : metadataTimeoutMs,
       t("Pi 指令请求超时，请确认执行结果后再重试。")),
     composerCommand,
     // One consumer owns each invocation. A lost response or rejected delivery

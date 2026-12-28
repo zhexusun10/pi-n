@@ -84,6 +84,7 @@ impl Runtime {
         let parent_heads =
             batch::admission_heads(&self.state, &request.parents, &node.id, request.target)?;
         let recovery = self.select_recovery(&request)?;
+        let requires_first_turn = self.requires_first_turn(recovery.late_receipt)?;
         let Some((location, workspace)) = self.assign_workspace(&request, &recovery)? else {
             return Ok(Admission::Busy);
         };
@@ -116,6 +117,7 @@ impl Runtime {
         };
         let job = Job {
             checkout_ticket: None,
+            requires_first_turn,
             execution,
             batch_workspaces,
             agent_kind: if batch_workspaces {

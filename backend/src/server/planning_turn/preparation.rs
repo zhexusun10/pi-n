@@ -6,6 +6,8 @@ pub(super) struct Turn {
     pub directory: PathBuf,
     pub running: PlanningSummary,
     pub dispatched: bool,
+    #[cfg(not(feature = "fixture"))]
+    pub first_turn: Option<crate::engine::home::FirstTurnBinding>,
 }
 
 /// Decide the source once, while the Run still owns admission. Only user
@@ -30,7 +32,16 @@ impl PlannerTask {
     }
 }
 
+#[cfg(all(test, feature = "fixture"))]
 pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn> {
+    prepare_turn(lifecycle, input, PendingAdmission::default())
+}
+
+pub(super) fn prepare_turn(
+    lifecycle: &Lifecycle,
+    input: Admitted,
+    mut pending: PendingAdmission<'_>,
+) -> ApiResult<Turn> {
     lifecycle.check_cancelled()?;
     let request = &input.request;
     let owner = &lifecycle.owner;
@@ -72,7 +83,7 @@ pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn>
         "formatVersion": 1,
         // A copied review draft is provisional until PlannerReviewStarted.
         // Recovery must not expose a rejected start as a foreground revision.
-        "requiresPlanningStarted": input.replacement_id.is_some() || matches!(input.kind, TurnKind::New | TurnKind::Review),
+        "requiresPlanningStarted": input.replacement_id.is_some() || input.kind != TurnKind::Revision,
         "editSequence": request.target.edit_sequence(),
         "goal": request.goal,
         "literalSlash": request.literal_slash,
@@ -90,6 +101,7 @@ pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn>
     )
     .map_err(ApiError::internal)?;
     let mut running = PlanningSummary {
+        workbench_input: pending.workbench_input(),
         planning_id,
         literal_slash: request.literal_slash,
         status: Some("running".into()),
@@ -122,13 +134,15 @@ pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn>
         running.review = Some(ReviewDelivery { execution_id: execution.to_owned() });
     }
     write_planning_summary(&directory, &running).map_err(ApiError::internal)?;
-    publish(lifecycle, &input, &running)?;
+    publish(lifecycle, &input, &running, &mut pending)?;
     lifecycle.publish_identity(&input.root, &running.planning_id);
     Ok(Turn {
         input,
         directory,
         running,
         dispatched: false,
+        #[cfg(not(feature = "fixture"))]
+        first_turn: pending.first_turn,
     })
 }
 
@@ -153,8 +167,16 @@ fn reserve_files(lifecycle: &Lifecycle, input: &Admitted, planning_id: &str) -> 
     Ok(())
 }
 
-fn publish(lifecycle: &Lifecycle, input: &Admitted, running: &PlanningSummary) -> ApiResult<()> {
+fn publish(
+    lifecycle: &Lifecycle,
+    input: &Admitted,
+    running: &PlanningSummary,
+    pending: &mut PendingAdmission<'_>,
+) -> ApiResult<()> {
     let mut runtime = lifecycle.service.runtime.lock()?;
+    // Stop also needs this Run lock. Recheck after the provisional files
+    // are ready and keep the lock through the actual admission.
+    lifecycle.check_cancelled()?;
     if input.kind == TurnKind::New {
         runtime.replace_state(Snapshot {
             run_id: lifecycle.owner.clone(),
@@ -166,7 +188,6 @@ fn publish(lifecycle: &Lifecycle, input: &Admitted, running: &PlanningSummary) -
     if let Some(id) = &input.replacement_id {
         // The claim and the last ownership check share the Run lock. The
         // running summary and request sidecar are still provisional here.
-        lifecycle.check_cancelled()?;
         if !runtime.state.pending_planner_edit().is_some_and(|edit| {
             Some(edit.sequence) == input.request.target.edit_sequence()
                 && edit.input.planning_id == *id
@@ -180,26 +201,16 @@ fn publish(lifecycle: &Lifecycle, input: &Admitted, running: &PlanningSummary) -
         }
     }
     if input.kind.initial() {
-        runtime.emit(EventKind::PlanningStarted {
-            goal: input.original_goal.clone(),
-            config: input.request.config.clone(),
-            planning: running.clone(),
-            plan_type: Some(input.request.target.mode().into()),
-        })?;
-        if input.kind == TurnKind::New {
-            runtime.store.select_run(Some(&lifecycle.owner))?;
-        }
+        return pending.start(&mut runtime, input, running);
     }
     if input.kind == TurnKind::Review {
-        // Cancellation also takes this Run lock. Nothing can revoke the
-        // admission between this final check and the two-event commit.
-        lifecycle.check_cancelled()?;
         if !runtime.start_review(running.clone(), lifecycle.review.as_ref())? {
             return Err(ApiError::conflict(
                 "Run is no longer ready for post-task review",
             ));
         }
     }
+    pending.publish_existing(&lifecycle.owner, &running.planning_id);
     Ok(())
 }
 
@@ -234,6 +245,8 @@ impl Turn {
         }
         let owner = &lifecycle.owner;
         let mut goal = request.goal.clone();
+        let prepared = self.running.workbench_input == Some(WorkbenchInput::Prepared)
+            || matches!(request.target, TurnTarget::CommandRevision { .. });
         if let Some(images) = request
             .images
             .as_deref()
@@ -257,17 +270,14 @@ impl Turn {
                 crate::attachment_inputs::store_run_images(&self.input.root, owner, images)?;
             // Pi has already prepared the extension's exact input, including
             // images. Only a new prompt needs filesystem mentions.
-            if !matches!(request.target, TurnTarget::CommandRevision { .. }) {
+            if !prepared {
                 goal = crate::attachment_inputs::prepend_mentions(&stored, &goal);
             }
         }
         let mut runtime = lifecycle.service.runtime.lock()?;
         // A suspended Pi call cannot consume an extra rework message. Keep
         // the one-shot note for the next host-authored Planner prompt.
-        let note = match request.target {
-            TurnTarget::CommandRevision { .. } => None,
-            _ => pending_rework_note(&runtime.state, request.target.run_id()),
-        };
+        let note = if prepared { None } else { pending_rework_note(&runtime.state, request.target.run_id()) };
         // Reviews and follow-ups share the one-shot marker.
         if note.is_some() {
             runtime.emit(EventKind::PlannerReworkNoteInjected)?;

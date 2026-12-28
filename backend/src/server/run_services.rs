@@ -12,7 +12,15 @@ use std::{
     sync::{atomic::AtomicBool, Arc, Condvar, Mutex, OnceLock, RwLock, TryLockError, Weak},
 };
 
-type HotQueue = Mutex<VecDeque<(String, Arc<Service>)>>;
+// Owned by the primary only. The LRU is an optimization; eviction must
+// never decide the lifetime of a paused, not-yet-delivered Direct input.
+// Launch pins keep Services alive but are never used to look anything up.
+#[derive(Default)]
+struct ServicePins {
+    recent: Mutex<VecDeque<(String, Arc<Service>)>>,
+    #[cfg(not(feature = "fixture"))]
+    launching: Mutex<Vec<Arc<Service>>>,
+}
 
 struct RunRegistry {
     root: PathBuf,
@@ -24,7 +32,7 @@ struct RunRegistry {
     reservations: KeyedGates<String>,
     // The primary binding alone owns this queue. Children cannot pin their
     // own registry through a strong cache cycle or outlive the data lease.
-    hot: Weak<HotQueue>,
+    hot: Weak<ServicePins>,
     primary: Weak<Service>,
 }
 
@@ -153,7 +161,7 @@ impl RunRegistry {
             return service;
         }
         if let Some(hot) = self.hot.upgrade() {
-            if let Ok(mut cache) = hot.lock() {
+            if let Ok(mut cache) = hot.recent.lock() {
                 cache.retain(|(key, saved)| key != id && !Arc::ptr_eq(saved, &service));
                 cache.push_back((id.to_owned(), service.clone()));
                 if cache.len() > 2 {
@@ -209,12 +217,27 @@ pub(super) fn try_all_live_services() -> Option<Vec<(String, Arc<Service>)>> {
 
 struct RunBinding {
     registry: Arc<RunRegistry>,
-    _pins: Option<Arc<HotQueue>>,
+    _pins: Option<Arc<ServicePins>>,
     owner: Weak<Service>,
     id: String,
 }
 
 impl crate::runtime::RunBinding for RunBinding {
+    #[cfg(not(feature = "fixture"))]
+    fn retain_first_turn(&self, retain: bool) {
+        // The primary already owns these pins. Pinning it would create a cycle.
+        if self.owner.ptr_eq(&self.registry.primary) { return; }
+        let (Some(pins), Some(owner)) = (self.registry.hot.upgrade(), self.owner.upgrade()) else {
+            return; // application shutdown
+        };
+        let mut held = pins.launching.lock().unwrap_or_else(|e| e.into_inner());
+        if retain {
+            held.push(owner);
+        } else {
+            held.retain(|s| !Arc::ptr_eq(s, &owner));
+        }
+    }
+
     fn rebind_after(
         &mut self,
         root: &Path,
@@ -275,7 +298,7 @@ fn attach(
     service: &Arc<Service>,
     runtime: &mut Runtime,
     registry: &Arc<RunRegistry>,
-    pins: Option<Arc<HotQueue>>,
+    pins: Option<Arc<ServicePins>>,
 ) -> Result<(), String> {
     let mut binding = RunBinding {
         registry: registry.clone(),
@@ -315,7 +338,7 @@ fn lookup_context(primary: &Arc<Service>) -> Result<Arc<RunRegistry>, String> {
             .retain(|_, registry| registry.strong_count() > 0);
         let entry = directory.roots.entry(runtime.root.clone()).or_default();
         entry.upgrade().unwrap_or_else(|| {
-            let hot = Arc::new(HotQueue::default());
+            let hot = Arc::new(ServicePins::default());
             let registry = Arc::new(RunRegistry {
                 root: runtime.root.clone(),
                 app: Arc::downgrade(&runtime.app),
@@ -370,7 +393,7 @@ fn lookup_contention<T>(error: TryLockError<T>) -> ApiError {
 pub(super) fn hot_count(service: &Arc<Service>) -> usize {
     known_context(service)
         .and_then(|r| r.hot.upgrade())
-        .map_or(0, |hot| hot.lock().unwrap().len())
+        .map_or(0, |hot| hot.recent.lock().unwrap().len())
 }
 
 pub(super) fn invalidate_service_cache(root: &Path, id: Option<&str>) {
@@ -380,7 +403,7 @@ pub(super) fn invalidate_service_cache(root: &Path, id: Option<&str>) {
         .and_then(|d| d.roots.get(root).and_then(Weak::upgrade));
     if let Some(registry) = registry {
         if let Some(hot) = registry.hot.upgrade() {
-            if let Ok(mut cache) = hot.lock() {
+            if let Ok(mut cache) = hot.recent.lock() {
                 cache.retain(|(key, _)| id.is_some_and(|id| key != id));
             }
         }

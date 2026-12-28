@@ -2,6 +2,7 @@ import { runFixture } from "./run-snapshot.ts";
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { PromptBox } from "../../src/components/ui/chatgpt-prompt-input";
+import { useWorkbenchRefs, useWorkbenchSession, WorkbenchSessionContext } from "../../src/hooks/useWorkbenchSession";
 import { ComposerModels, type ComposerModelPatch, type ComposerScope } from "../../src/services/composerCommands";
 import type { ComposerDestination } from "../../src/features/conversation/domain/composerTarget";
 import { piExtensions } from "../../src/services/piExtensions";
@@ -25,6 +26,8 @@ function Fixture() {
   const [snapshot, setSnapshot] = useState<Snapshot>(() =>
     params.has("run") ? { ...initial, ...composerRun("run-a") } : initial);
   const working = params.has("working");
+  const home = useWorkbenchSession(useWorkbenchRefs(), config, {}, mode,
+    params.has("ready") && !working && !snapshot.runId && !node && showComposer);
   const [attempt, setAttempt] = useState("A");
   const [publication, setPublication] = useState(false);
   const { runId } = snapshot;
@@ -64,13 +67,20 @@ function Fixture() {
       <button onClick={() => setConfig(previous => updateRoleModelConfig(previous, "planner", { model: "test/two", thinkingLevel: "off" }))}>Apply newer settings</button>
     </div>
     <div style={{ margin: "320px auto 0", maxWidth: 700 }}>
+      <WorkbenchSessionContext.Provider value={home}>
       {showComposer && <PromptBox repository={config.repository} runId={snapshot.runId || undefined} node={node}
         nodeSessionId={params.get("nodeSessionId") ?? undefined}
         conversationModel={conversationModel} planMode={mode} isWorking={working} isMerger={publication} destination={destination}
         value={value} onChange={event => setValue(event.target.value)}
-        onSubmit={(text, options) => { setCalls(calls => [...calls, { prompt: text, extensionDraftId: options?.extensionDraftId,
-          ...(options?.commandInstance && { commandInstance: options.commandInstance, requestId: options.requestId }),
-          ...(params.has('intent') ? { literalSlash: options?.literalSlash } : {}) }]); return true; }} />}
+        onSubmit={async (text, options) => {
+          const ref = await home?.scope.ready();
+          if (home && (!ref || !home.scope.current(ref))) return false;
+          setCalls(calls => [...calls, { prompt: text, ...ref, openingTicket: options?.opening?.ticket,
+            ...(options?.commandInstance && { commandInstance: options.commandInstance, requestId: options.requestId }),
+            ...(params.has('intent') ? { literalSlash: options?.literalSlash } : {}) }]);
+          return true;
+        }} />}
+      </WorkbenchSessionContext.Provider>
       {/* Keep test data out of layout so focusing a control cannot scroll the fixture sideways. */}
       <output hidden>{JSON.stringify({ calls, config, nodes: snapshot.nodes, title: snapshot.title })}</output>
     </div>

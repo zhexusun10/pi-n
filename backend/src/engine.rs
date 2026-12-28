@@ -704,6 +704,28 @@ pub fn execute(
     root: &Path,
     on_output: impl FnMut(String),
 ) -> Result<String, ExecutionFailure> {
+    execute_with_first_turn(
+        run_id, config, execution, task, feedback_source, agent_kind, resume_execution_id,
+        initial_recovery, images, root, on_output,
+        #[cfg(not(feature = "fixture"))] None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_with_first_turn(
+    run_id: &str,
+    config: &Config,
+    execution: &Execution,
+    task: ExecutionInput<'_>,
+    feedback_source: bool,
+    agent_kind: AgentKind,
+    resume_execution_id: Option<&str>,
+    initial_recovery: bool,
+    images: Option<&[crate::model::ImageAttachment]>,
+    root: &Path,
+    on_output: impl FnMut(String),
+    #[cfg(not(feature = "fixture"))] first_turn: Option<home::FirstTurnBinding>,
+) -> Result<String, ExecutionFailure> {
     #[cfg(feature = "fixture")]
     if config.engine == crate::fixture::ENGINE {
         let text = match task {
@@ -756,7 +778,7 @@ pub fn execute(
     }
     let model_config = PiModelConfig::resolve(PiRole::NodeAgent, config);
     let effective_config = model_config.effective_config(config);
-    run_pi_scoped(
+    launch::run_pi_inner(
         PiRequest {
             role: PiRole::NodeAgent,
             config: &effective_config,
@@ -781,6 +803,8 @@ pub fn execute(
         on_output,
         None,
         None,
+        None,
+        #[cfg(not(feature = "fixture"))] first_turn,
     )
 }
 

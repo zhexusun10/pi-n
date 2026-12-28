@@ -71,7 +71,7 @@ async function app(handler, projects = [{ id: repository, path: repository, name
       get_file_changes: fixtureFileChanges(body),
       repository_status: { repository, valid: true, error: null }, list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
       storage_usage: { dataBytes: 1024, workspaceBytes: 0, engineBytes: 0, partial: false },
-      provider_auth: catalog, extension_command: { instance: "standalone", commands: [] }, pi_extensions:
+      provider_auth: catalog, extension_command: { instance: body.workbenchSessionId ?? "standalone", commands: [] }, pi_extensions:
         body.operation === "mcp_catalog" ? emptyMcpCatalog : { globalDirectory: "mock", extensions: [] } };
     if (!Object.hasOwn(defaults, command)) errors.push(`Unexpected API: ${command}`);
     await route.fulfill({ headers: connectedEvents ? { "x-pi-n-events": "1" } : {}, json: { result: defaults[command] ?? null } });
@@ -1705,7 +1705,7 @@ test("sidebar keeps the live dot through planning, follow-ups and standalone Mer
     }
     if (command === "snapshot_if_changed") {
       const snapshot = snapshots[body.runId];
-      await route.fulfill({ json: { result: { version: snapshot.phase, snapshot } } });
+      await route.fulfill({ json: { result: fixturePoll(body, snapshot, String(snapshot.eventCursor)) } });
       return true;
     }
     return false;
@@ -1716,7 +1716,8 @@ test("sidebar keeps the live dot through planning, follow-ups and standalone Mer
     }
     assert.equal(await page.locator('[data-run-id="settled"] .run-dot').count(), 0, "a settled Run keeps its card quiet");
     assert.equal(await page.locator('[data-run-id="edited"] .run-dot').count(), 0, "a settled source-direct edit is not live work");
-    snapshots.standalone = { ...snapshots.standalone, mergers: [{ ...running, status: "success" }] };
+    snapshots.standalone = { ...snapshots.standalone, ...settledFixture("standalone", 2),
+      mergers: [{ ...running, status: "success" }] };
     // No SSE change is delivered: the bounded watchdog must retire the dot.
     await page.clock.runFor(4500);
     await until(async () => await page.locator('[data-run-id="standalone"] .run-dot').count() === 0);
@@ -2555,9 +2556,12 @@ for (const phase of ["planning", "draft"]) test(
     originalGoal: "First question", graph: empty.graph,
     ...(phase === "planning" ? { planningId: "routing", planning: { runId: "fast", planningId: "routing", planType: "serial",
       status: "running", repository, goal: "First question", createdAt: 1, roles: {} } } : {}) };
-  const { context, page, errors, calls } = await app(async (route, command) => {
-    if (["snapshot", "history", "load_run"].includes(command)) await route.fulfill({ json: { result: current } });
-    else if (command === "snapshot_if_changed") await route.fulfill({ json: { result: { version: "1", snapshot: current } } });
+  const { context, page, errors, calls } = await app(async (route, command, body) => {
+    // Do not seed a completed Run with the same ID and cursor as the
+    // starting Direct Run: that is a conflicting observation, not startup.
+    if (command === "bootstrap") await route.fulfill({ json: { result: recoveryBootstrap(current) } });
+    else if (["snapshot", "history", "load_run"].includes(command)) await route.fulfill({ json: { result: current } });
+    else if (command === "snapshot_if_changed") await route.fulfill({ json: { result: fixturePoll(body, current) } });
     else if (command === "control") await route.fulfill({ json: { result: current } });
     else return false;
     return true;
@@ -3282,7 +3286,8 @@ test("queued input for waiting or feedback-dirty nodes never resumes the Run or 
     const planning = { planningId: "revision", status: "running", goal: "Revise the graph", planType: "graph",
       runId: "fast", repository, createdAt: 2, roles: {}, totalPlanningDuration: 0, modelDuration: 0 };
     // completed is a stale browser: feedback has made it dirty by acceptance.
-    let current = { ...empty, ...runFixture("fast", 1), config, planType: "graph", approved: true, paused: true, phase: "paused",
+    const activity = status === "waiting" ? planningActivity : {};
+    let current = { ...empty, ...runFixture("fast", 1, activity), config, planType: "graph", approved: true, paused: true, phase: "paused",
       ...(status === "waiting" ? { planningId: planning.planningId, planning } : {}),
       originalGoal: "Wait for upstream", graph: { nodes: [{ id: "parent", task: "Parent" }, { id: "task", task: "Original task" }],
         edges: [{ from: "parent", to: "task", feedback: false }] },
@@ -3304,7 +3309,7 @@ test("queued input for waiting or feedback-dirty nodes never resumes the Run or 
         assert.equal(body.action, "intervene");
         assert.equal(body.node, "task");
         const sequence = current.eventCursor + 1;
-        current = { ...current, ...runFixture("fast", sequence + 1), nodes: { ...current.nodes, task: { ...current.nodes.task,
+        current = { ...current, ...runFixture("fast", sequence + 1, activity), nodes: { ...current.nodes, task: { ...current.nodes.task,
           status: status === "completed" ? "dirty" : status,
           pendingMessages: [...current.nodes.task.pendingMessages, { sequence, instruction: body.instruction }] } },
           events: [...current.events,
@@ -3778,14 +3783,56 @@ test("slash model menu matches all Settings choices and tracks catalog refresh w
   } finally { await context.close(); }
 });
 
+test("a plain Home send uses the selected session even if the command catalog never replies", { timeout: 30000 }, async () => {
+  const catalogGate = Promise.withResolvers();
+  const { context, page, calls, errors } = await app(async (route, command, body) => {
+    if (command === "extension_command" && body.operation === "catalog") {
+      await catalogGate.promise;
+      await route.fulfill({ json: { result: { instance: body.workbenchSessionId, commands: [] } } }).catch(() => {});
+      return true;
+    }
+    if (command !== "plan_goal_stream") return false;
+    await route.fulfill({ contentType: "text/event-stream", body:
+      `event: run_started\ndata: ${JSON.stringify({ runId: fast.runId, planningId: "first" })}\n\nevent: complete\ndata: ${completeFrame(fast)}\n\n` });
+    return true;
+  });
+  try {
+    const input = page.locator(".landing-composer textarea").first();
+    await input.waitFor();
+    await page.locator('[data-run-id="fast"]').waitFor();
+    // Leave an actual menu read in flight to prove an ordinary submission
+    // does not wait on it. Startup itself must not fetch get_commands.
+    assert.ok(!calls.some(c => c.command === "extension_command" && c.body.operation === "catalog"));
+    await input.fill("/");
+    await until(() => calls.some(c => c.command === "extension_command" && c.body.operation === "catalog"));
+    await input.fill("Only the typed message");
+    await Promise.all([page.waitForResponse("**/api/plan_goal_stream"), input.press("Enter")]);
+    const sent = calls.filter(call => call.command === "plan_goal_stream");
+    assert.equal(sent.length, 1);
+    const { body } = sent[0];
+    assert.equal(body.goal, "Only the typed message");
+    assert.equal(body.mode, "serial");
+    assert.ok(body.workbenchSessionId?.startsWith("home:") && body.sessionBinding);
+    assert.equal(body.openingTicket, undefined);
+    assert.equal(body.config.workbenchSessionId, undefined);
+    assert.equal(body.config.sessionBinding, undefined);
+    assert.ok(!calls.some(call => call.command === "extension_command" && call.body.operation === "execute"));
+    assert.deepEqual(errors, []);
+  } finally {
+    catalogGate.resolve();
+    await context.close();
+  }
+});
+
 test("a Home extension opening keeps its role and ticket across the application boundary", { timeout: 30000 }, async () => {
   for (const mode of ["serial", "graph"]) {
+    const ticket = crypto.randomUUID();
     const { context, page, calls } = await app(async (route, command, body) => {
       if (command === "extension_command") {
         const result = body.operation === "catalog"
-          ? { instance: "home:app", draftId: "home:app", commands: [{ name: "sample", source: "extension" }] }
+          ? { instance: body.workbenchSessionId, commands: [{ name: "sample", source: "extension" }] }
           : body.operation === "poll"
-            ? { status: "complete", events: [], opening: { instance: "home:app", ticket: "home:app/input", goal: "/literal from Pi" } }
+            ? { status: "complete", events: [], opening: { instance: body.instance, ticket, goal: "/literal from Pi" } }
             : body.operation === "pending_opening" ? null : { status: "pending" };
         await route.fulfill({ json: { result } });
         return true;
@@ -3799,8 +3846,6 @@ test("a Home extension opening keeps its role and ticket across the application 
       const input = page.locator(".landing-composer textarea").first();
       await input.waitFor();
       if (mode === "graph") await page.getByRole("button", { name: "Compile", exact: true }).click();
-      await until(() => calls.some(call => call.command === "extension_command" &&
-        call.body.mode === mode && call.body.operation === "catalog"));
       assert.ok(!calls.some(c => c.command === "plan_goal_stream"));
       await input.fill("/sample private-arguments");
       await input.press("Enter");
@@ -3809,7 +3854,11 @@ test("a Home extension opening keeps its role and ticket across the application 
       assert.equal(requests.length, 1);
       const { body } = requests[0];
       assert.equal(body.mode, mode);
-      assert.equal(body.extensionDraftId, "home:app/input");
+      const invocation = calls.find(call => call.command === "extension_command" && call.body.operation === "execute").body;
+      assert.ok(invocation.instance?.startsWith("home:") && invocation.sessionBinding);
+      assert.equal(body.workbenchSessionId, invocation.instance);
+      assert.equal(body.sessionBinding, invocation.sessionBinding);
+      assert.equal(body.openingTicket, ticket);
       assert.equal(body.literalSlash, true);
       assert.equal(body.goal, "/literal from Pi");
       assert.ok(!JSON.stringify(body).includes("private-arguments"));
@@ -3818,13 +3867,61 @@ test("a Home extension opening keeps its role and ticket across the application 
   }
 });
 
+test("a refused Home opening waits for explicit retry on the original binding without rerunning the handler", { timeout: 30_000 }, async () => {
+  const ticket = crypto.randomUUID();
+  for (const [mode, newer] of [["serial", ""], ["serial", "keep this newer draft"], ["graph", "keep this newer draft"]]) {
+    let attempt = 0;
+    const { context, page, calls, errors } = await app(async (route, command, body) => {
+      if (command === "extension_command") {
+        const result = body.operation === "catalog"
+          ? { instance: body.workbenchSessionId, commands: [{ name: "sample", source: "extension" }] }
+          : body.operation === "poll"
+            ? { status: "complete", events: [], opening: { instance: body.instance, ticket, goal: "/prepared" } }
+            : { status: "pending" };
+        await route.fulfill({ json: { result } });
+        return true;
+      }
+      if (command !== "plan_goal_stream") return false;
+      if (++attempt === 1) await route.fulfill({ status: 400, json: { error: "Refused before admission" } });
+      else await route.fulfill({ contentType: "text/event-stream", body:
+        `event: run_started\ndata: ${JSON.stringify({ runId: fast.runId, planningId: "retry" })}\n\nevent: complete\ndata: ${completeFrame(fast)}\n\n` });
+      return true;
+    });
+    try {
+      const editor = page.locator(".landing-composer textarea").first();
+      await editor.waitFor();
+      if (mode === "graph") await page.getByRole("button", { name: "Compile", exact: true }).click();
+      await editor.fill("/sample private");
+      await editor.press("Escape");
+      await editor.press("Enter");
+      await page.getByText(/Refused before admission/).first().waitFor();
+      await page.getByRole("button", { name: "New conversation", exact: true }).click();
+      const retry = page.locator(".landing-delivery-warning").getByRole("button", { name: "Retry", exact: true });
+      await retry.waitFor();
+      assert.equal(await editor.inputValue(), "", "the handler already consumed its private arguments");
+      if (newer) await editor.fill(newer);
+      await editor.press("Enter");
+      assert.equal(attempt, 1);
+      await retry.click();
+      await until(() => attempt === 2);
+      const sends = calls.filter(c => c.command === "plan_goal_stream").map(c => c.body);
+      assert.equal(sends[0].openingTicket, ticket);
+      assert.equal(sends[0].mode, mode);
+      assert.equal(sends[0].goal, "/prepared");
+      assert.deepEqual(sends[1], sends[0]);
+      assert.equal(calls.filter(c => c.command === "extension_command" && c.body.operation === "execute").length, 1);
+      await page.locator(".pane-bottom-chat textarea").first().waitFor();
+      assert.equal(await page.locator(".pane-bottom-chat textarea").first().inputValue(), newer);
+      assert.deepEqual(errors, []);
+    } finally { await context.close(); }
+  }
+});
+
 test("home extension state accompanies the first Direct or Compile message without changing settings", { timeout: 30_000 }, async () => {
   for (const mode of ["serial", "graph"]) {
-    let next = 0;
     const { context, page, calls } = await app(async (route, command, body) => {
       if (command === "extension_command") {
-        const id = body.draftId ?? (body.operation === "catalog" ? `home:${++next}` : body.instance);
-        const result = body.operation === "catalog" ? { instance: id, draftId: id, commands: [{ name: "codex-fast", source: "extension" }] }
+        const result = body.operation === "catalog" ? { instance: body.workbenchSessionId, commands: [{ name: "codex-fast", source: "extension" }] }
           : body.operation === "pending_opening" ? null : body.operation === "poll" ? { status: "complete", events: [] } : {};
         await route.fulfill({ json: { result } });
         return true;
@@ -3846,15 +3943,20 @@ test("home extension state accompanies the first Direct or Compile message witho
       const input = page.locator(".landing-composer textarea").first();
       await input.fill("/codex-fast"); await input.press("Escape"); await input.press("Enter");
       await until(async () => await input.inputValue() === "");
-      assert.equal(calls.find(call => call.command === "extension_command" && call.body.operation === "execute")?.body.text, "/codex-fast");
+      const invocation = calls.find(call => call.command === "extension_command" && call.body.operation === "execute")?.body;
+      assert.equal(invocation?.text, "/codex-fast");
+      assert.ok(invocation.instance?.startsWith("home:") && invocation.sessionBinding);
       assert.ok(!calls.some(call => call.command === "save_config" || call.command === "plan_goal_stream"));
       await input.fill("First message"); await input.press("Enter");
       await until(() => calls.some(call => call.command === "plan_goal_stream"));
       const { body } = calls.find(call => call.command === "plan_goal_stream");
       assert.equal(body.mode, mode);
       assert.equal(body.goal, "First message");
-      assert.equal(body.extensionDraftId, "home:1");
-      assert.equal(body.config.extensionDraftId, undefined);
+      assert.equal(body.workbenchSessionId, invocation.instance);
+      assert.equal(body.sessionBinding, invocation.sessionBinding);
+      assert.equal(body.openingTicket, undefined);
+      assert.equal(body.config.workbenchSessionId, undefined);
+      assert.equal(body.config.sessionBinding, undefined);
       // Admission failures keep the failed attempt mounted until we return home.
       await page.getByText(/fixture rejected before dispatch/).first().waitFor();
       await page.getByRole("button", { name: "New conversation", exact: true }).click();
@@ -3862,14 +3964,15 @@ test("home extension state accompanies the first Direct or Compile message witho
       await input.fill("Retry first message");
       await input.press("Enter");
       await until(() => calls.filter(call => call.command === "plan_goal_stream").length === 2);
-      assert.equal(calls.filter(call => call.command === "plan_goal_stream")[1].body.extensionDraftId, "home:1",
-        "a pre-dispatch failure restores the draft for retry");
+      const retry = calls.filter(call => call.command === "plan_goal_stream")[1].body;
+      assert.equal(retry.workbenchSessionId, body.workbenchSessionId, "a pre-dispatch failure keeps the logical Home");
+      assert.ok(retry.sessionBinding);
       await page.locator('.pane-bottom-chat textarea').first().waitFor();
       await page.getByRole("button", { name: "New conversation", exact: true }).click();
       await input.fill("Independent conversation"); await input.press("Enter");
       await until(() => calls.filter(call => call.command === "plan_goal_stream").length === 3);
-      const third = calls.filter(call => call.command === "plan_goal_stream")[2].body.extensionDraftId;
-      assert.ok(third && third !== body.extensionDraftId, "a new Home cannot reuse the admitted session");
+      const third = calls.filter(call => call.command === "plan_goal_stream")[2].body.workbenchSessionId;
+      assert.ok(third && third !== body.workbenchSessionId, "a new Home cannot reuse the admitted session");
     } finally { await context.close(); }
   }
 });

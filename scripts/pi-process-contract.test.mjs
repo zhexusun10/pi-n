@@ -1102,6 +1102,140 @@ test('a Home session can request a turn from session_start without a command or 
   }
 });
 
+// A real extension callback between admission and the worker's first RPC.
+// set_model is the same fence used by the Rust host during promotion.
+for (const prepared of [false, true]) test(`Home reserves a ${prepared ? 'prepared' : 'plain'} input across promotion`, { timeout: 25000 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'pi-n-reserve-'));
+  const agent = join(directory, 'agent');
+  const sessions = join(directory, 'sessions');
+  const requests = [];
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const part of request) chunks.push(part);
+    requests.push(JSON.parse(Buffer.concat(chunks).toString()));
+    const event = { id: 'ok', object: 'chat.completion.chunk', created: 1, model: 'two',
+      choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] };
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.end('data: ' + JSON.stringify(event) + '\n\ndata: [DONE]\n\n');
+  });
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+    rmSync(directory, { recursive: true, force: true, maxRetries: 5 });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  mkdirSync(join(agent, 'extensions'), { recursive: true });
+  writeFileSync(join(agent, 'models.json'), JSON.stringify({ providers: { local: {
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions', apiKey: 'fixture',
+    models: ['one', 'two'].map(id => ({ id, contextWindow: 32000, maxTokens: 4096 })),
+  } } }));
+  writeFileSync(join(agent, 'extensions/input.ts'), `import { appendFileSync } from 'node:fs';
+    export default pi => {
+      pi.on('input', (event, ctx) => {
+        appendFileSync('inputs', event.text + ':' + ctx.isIdle() + '\\n');
+        if (event.text === 'later') return { action: 'handled' };
+      });
+      pi.on('model_select', event => {
+        if (event.source !== 'set') return;
+        if (${prepared}) pi.sendMessage({ customType:'watch', content:'private payload', display:false }, { triggerTurn:true });
+        else pi.sendUserMessage('later', { deliverAs: 'followUp' });
+      });
+    }`);
+  const session = crypto.randomUUID();
+  const args = ['--mode', 'rpc', '--session-id', session, '--session-dir', sessions, '--approve', '--no-prompt-templates', '--no-themes'];
+  const environment = { PI_N_EXECUTION_CONTRACT: HOST_BINDING, PI_N_MODE: 'node', PI_N_EXECUTION_KIND: 'source' };
+  const child = spawn(process.execPath, [join(root, 'engine/entrypoint.mjs'), '--pi-n-home', '--no-session', '--offline',
+    ...args, '--model', 'local/one'], {
+    cwd: directory, timeout: 19000, env: { ...process.env, ...environment, PI_CODING_AGENT_DIR: agent,
+      PI_N_GLOBAL_PI_AGENT_DIR: directory, PI_N_ISOLATED_PI_MODELS: '1', PI_OFFLINE: '1' },
+  });
+  const close = new Promise(resolve => child.once('close', resolve));
+  let errors = '';
+  child.stderr.on('data', part => { errors += part; });
+  const events = [];
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  async function until(matches) {
+    for (;;) {
+      const next = await lines.next();
+      assert.equal(next.done, false, errors);
+      const event = JSON.parse(next.value);
+      events.push(event);
+      if (matches(event)) return event;
+    }
+  }
+  async function rpc(body, success = true) {
+    const id = crypto.randomUUID();
+    child.stdin.write(JSON.stringify({ id, ...body }) + '\n');
+    const response = await until(e => e.type === 'response' && e.id === id);
+    assert.equal(response.success, success, JSON.stringify(response));
+    return response.data?.disposition;
+  }
+  const frame = (body, success) => rpc({ type: 'prompt', message: EXECUTION.prefix + JSON.stringify(body) }, success);
+  const control = async (body, ok = true) => assert.equal(await frame(body, ok), ok ? 'handled' : undefined);
+  const reserve = (reservationId, opening, ok) => control({ kind: 'reserveInput', reservationId, opening }, ok);
+  const rollback = (reservationId, ok) => control({ kind: 'rollbackInput', reservationId }, ok);
+  const first = crypto.randomUUID();
+  const claim = crypto.randomUUID();
+  const binding = { type: 'pi_n_bind', role: 'node', cwd: directory, args: [...args, '--model', 'local/two'],
+    environment: { ...environment, PI_N_AGENT_KIND: 'serial', PI_N_ACTIVE_RUN_ID: session, PI_N_NODE_EXECUTION_ID: crypto.randomUUID(),
+      PI_N_WORKSPACE_ROOT: directory, PI_N_ORIGINAL_ROOT: directory, PI_N_SOURCE_ALIAS: directory } };
+  const promote = (reservationId, ok) => control({ kind: 'promoteInput', reservationId, binding }, ok);
+  try {
+    await reserve(first, false);
+    await reserve(first, false); // lost reservation acknowledgement
+    await reserve(first, true, false);
+    await reserve(claim, false, false);
+    await rollback(claim, false);
+    await promote(claim, false);
+    await control({ kind: 'refresh' }, false);
+    if (!prepared) {
+      await rollback(first);
+      await reserve(claim, false);
+    }
+    await rpc({ type: 'set_model', provider: 'local', modelId: 'two' });
+    assert.ok(!events.some(e => e.type === EXECUTION.opening.home));
+    assert.ok(!readdirSync(directory).includes('inputs'));
+    if (prepared) {
+      await rollback(first);
+      const opening = events.find(e => e.type === EXECUTION.opening.home) ?? await until(e => e.type === EXECUTION.opening.home);
+      assert.equal(opening.goal, '/watch');
+      await reserve(claim, false, false);
+      const rejected = crypto.randomUUID();
+      await reserve(rejected, true);
+      await rollback(rejected);
+      await reserve(claim, true);
+    }
+    await rollback(first); // delayed acknowledgement must not release a newer claim
+    await reserve(first, prepared, false);
+    await promote(first, false);
+    mkdirSync(sessions);
+    await promote(claim);
+    await rollback(claim, false);
+    await promote(claim, false);
+    const turnId = crypto.randomUUID();
+    const prompt = { kind: 'nodeTurn', turnId, text: 'ordinary', literal: false };
+    const resume = { kind: 'residentOpening', accept: true, turnId };
+    await frame(prepared ? prompt : resume, false);
+    assert.equal(requests.length, 0);
+    assert.ok(!events.some(e => e.type === 'agent_start'));
+    assert.ok(!JSON.stringify(events).includes('private payload'));
+    assert.ok(!readdirSync(directory).includes('inputs'));
+    assert.equal(await frame(prepared ? resume : prompt), 'started');
+    await frame(prepared ? resume : prompt, false);
+    if (!events.some(e => e.type === 'agent_settled')) await until(e => e.type === 'agent_settled');
+    settleRpc(child, 'node');
+    assert.equal(await close, 0, errors);
+    assert.equal(events.filter(e => e.type === EXECUTION.opening.home).length, Number(prepared));
+    assert.equal(requests.length, 1);
+    assert.ok(JSON.stringify(requests[0].messages).includes(prepared ? 'private payload' : 'ordinary'));
+    if (prepared) assert.ok(!readdirSync(directory).includes('inputs'));
+    else assert.equal(readFileSync(join(directory, 'inputs'), 'utf8'), 'ordinary:true\nlater:false\n');
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await close;
+  }
+});
+
 test('bundled /goal rechecks a Direct or Planner task before settling', { timeout: 45000 }, async () => {
   const directory = mkdtempSync(join(tmpdir(), 'pi-n-goal-'));
   const agent = join(directory, 'agent');

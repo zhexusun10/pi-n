@@ -14,7 +14,7 @@ pub(in crate::server) enum Shape {
     Bootstrap,
     CancellationRequested,
     CommandCatalog,
-    CommandCatalogOrExpiredDraft,
+    WorkbenchSessionRef,
     CommandEvents,
     CompiledPlan,
     ComposerCommandResult,

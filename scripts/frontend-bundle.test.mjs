@@ -569,7 +569,7 @@ test("Pi text stays lightweight and native plugin UI can retry xterm without the
       const command = new URL(route.request().url()).pathname.slice(5);
       const { operation } = route.request().postDataJSON();
       if (command === "extension_command" && operation === "catalog") {
-        return route.fulfill({ json: { result: { instance: "home", draftId: "home", commands: [] } } });
+        return route.fulfill({ json: { result: { instance: route.request().postDataJSON().workbenchSessionId, commands: [] } } });
       }
       if (command === "session_ui") {
         const result = operation === "home" ? {

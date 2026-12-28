@@ -135,8 +135,10 @@ fn fast_mode(directory: &Path, body: &Value) -> std::io::Result<Option<String>> 
     };
     let run = body["runId"].as_str();
     #[cfg(not(feature = "fixture"))]
-    if let Some(mode) = crate::engine::home::fast_mode(body["draftId"].as_str(), run) {
-        return Ok(Some(mode));
+    if let Some(run) = run.filter(|id| body["sessionId"].as_str().is_none_or(|session| session == *id)) {
+        if let Some(mode) = crate::engine::session_ui::admitted_fast_mode(run) {
+            return Ok(Some(mode));
+        }
     }
     let Some(run) = run else {
         return Ok(Some(default.into()));
@@ -257,7 +259,7 @@ fn discovery_command(root: &Path, agent_dir: &Path) -> Result<Command, String> {
 }
 
 /// Return the response and whether startup-loaded runtime resources changed.
-pub fn request(body: Value) -> Result<(Value, bool), String> {
+pub fn request(body: Value) -> crate::api_contract::ApiResult<(Value, bool)> {
     if body["version"] != 1
         || !matches!(
             body["operation"].as_str(),
@@ -284,11 +286,17 @@ pub fn request(body: Value) -> Result<(Value, bool), String> {
         return Err("Pi extension request too large".into());
     }
     if operation == Some("fast_status") {
+        #[cfg(not(feature = "fixture"))]
+        let selected = body["workbenchSessionId"].as_str().map(|id| {
+            crate::engine::home::fast_mode(id, body["sessionBinding"].as_str().unwrap_or_default())
+        }).transpose()?.flatten();
         let mode = speed_directory()
             .map(|dir| fast_mode(&dir, &body))
             .transpose()
             .map_err(|e| e.to_string())?
             .flatten();
+        #[cfg(not(feature = "fixture"))]
+        let mode = mode.map(|default| selected.unwrap_or(default));
         return Ok((serde_json::json!({ "mode": mode }), false));
     }
     // Serialize read-modify-write selections across HTTP workers.
@@ -356,7 +364,7 @@ pub fn request(body: Value) -> Result<(Value, bool), String> {
     tree.mark_reaped_if_empty();
     if let Ok(Err(error)) = write_rx.recv_timeout(Duration::from_secs(1)) {
         if !output.status.success() {
-            return Err(error.to_string());
+            return Err(error.to_string().into());
         }
     }
     let response: Value = serde_json::from_slice(&output.stdout).map_err(|_| {

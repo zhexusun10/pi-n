@@ -12,12 +12,13 @@ import { createUuid } from "../lib/uuid";
 import { commandSubtitle, defaultAction, isSpeedAction, registration, taskCandidate, unavailableCommand } from "../services/extensionActions";
 import { blockedCommands, canExpandWithoutCatalog, ComposerModels, extensionNotice, interactionKind, localAlias, mergeCommands, parseSlashCommand, slashQuery,
   type CommandInvocation, type ComposerModelPatch, type ExtensionAnswer, type ExtensionUIRequest, type PiCommandCatalog, type PluginTextSource } from "../services/composerCommands";
-import type { ComposerDrafts, QueueOwner } from "../services/composerDrafts";
-import type { CommandOpening } from "../services/apiContract.generated";
-import { startVisibilityPolling } from "../services/visibilityPolling";
-import { ApiRequestError, DesktopBackendError, isTransientReadError } from "../services/apiErrors";
-import { subscribeCommandOpenings, subscribeRuntimeEventsStatus, isRuntimeEventsConnected } from "../services/runtimeEvents";
-import { useStableCallback } from "./useStableCallback";
+import type { QueueOwner } from "../services/composerDrafts";
+import type { CommandOpening, WorkbenchSessionRef } from "../services/apiContract.generated";
+import { ApiRequestError, DesktopBackendError } from "../services/apiErrors";
+import { WorkbenchSessionContext } from "./useWorkbenchSession";
+import { useBackendLifetime } from "./useBackendLifetime";
+import { sessionProblem } from "../features/conversation/application/workbenchRefs";
+import { validOpening } from "../features/conversation/application/submission";
 import { rememberModelThinkingLevel, resolveRememberedThinkingLevel } from "../services/modelThinkingMemory";
 
 function scoreMatch(candidate: string, query: string): number {
@@ -30,10 +31,10 @@ function scoreMatch(candidate: string, query: string): number {
   return 0;
 }
 
-type CommandTarget = QueueOwner | { repository?: string; sessionRunId?: string; sessionId?: string };
+type CommandTarget = QueueOwner | { repository?: string; sessionRunId?: string; sessionId?: string; sessionBinding?: string };
 type CommandAddress = CommandTarget & CommandInvocation;
 type CommandSession = { address: CommandAddress; requests: ExtensionUIRequest[] };
-type CommandCatalog = { catalog: PiCommandCatalog; target: CommandTarget; draftId?: string };
+type CommandCatalog = { catalog: PiCommandCatalog; target: CommandTarget; ref?: WorkbenchSessionRef };
 class CommandCatalogError extends Error {}
 
 // Background reads may fail with arbitrary plugin or transport text. Only
@@ -53,17 +54,10 @@ function commandReadProblem(error: unknown): string | undefined {
   }
 }
 function catalogErrorMessage(error: unknown) {
-  return commandReadProblem(error) ?? t("扩展指令加载失败，请重试。");
+  return sessionProblem(error) ?? commandReadProblem(error) ?? t("扩展指令加载失败，请重试。");
 }
-type CommandCatalogState = { key: string; result?: CommandCatalog; loading: boolean; error: string };
-type StartCommandTurn = (opening: CommandOpening) => Promise<boolean>;
-function validOpening(turn: CommandOpening) {
-  return typeof turn?.instance === "string" && !!turn.instance && typeof turn.ticket === "string" &&
-    !!turn.ticket && typeof turn.goal === "string" &&
-    (turn.images === undefined || (Array.isArray(turn.images) && turn.images.every(image =>
-      image?.type === "image" && typeof image.mimeType === "string" && typeof image.data === "string"))) &&
-    (!!turn.goal.trim() || !!turn.images?.length);
-}
+type CommandCatalogState = { key: object; result?: CommandCatalog; loading: boolean; error: string };
+type StartCommandTurn = (opening: CommandOpening, ref?: WorkbenchSessionRef) => Promise<boolean>;
 const isCommandCatalog = (value: PiCommandCatalog | null | undefined): value is PiCommandCatalog =>
   typeof value?.instance === 'string' && !!value.instance.trim() && Array.isArray(value.commands) && value.commands.every(command =>
     typeof command?.name === 'string' && !!command.name && (command.source === undefined || typeof command.source === 'string')
@@ -86,14 +80,14 @@ async function cancelDialogs(address: CommandAddress, requests: ExtensionUIReque
     answerDialog(address, request.id, { cancelled: true }).catch(() => {})));
 }
 
-export function useComposerCommands({ text, repository, runId, node, nodeSessionId, isMerger, liveOwner, planMode, conversationModel, drafts, draftKey, setText, idle, receive }: {
+export function useComposerCommands({ text, repository, runId, node, nodeSessionId, isMerger, liveOwner, planMode, conversationModel, draftKey, setText }: {
   text: string; repository?: string; runId?: string; node?: string; nodeSessionId?: string; isMerger: boolean; planMode?: PlanMode; conversationModel?: boolean;
   liveOwner?: QueueOwner | null;
-  drafts: ComposerDrafts; draftKey: string; idle: boolean;
-  receive?: StartCommandTurn;
+  draftKey: string;
   setText: (text: string, caret?: number) => void;
 }) {
   const context = useContext(ComposerModels);
+  const backend = useBackendLifetime();
   const commandMode = planMode ?? context?.snapshot.planType;
   const role = isMerger || node || commandMode === "serial" ? "nodeAgent" : "planner";
   const modelNode = conversationModel ? undefined : node;
@@ -112,23 +106,22 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
     ? updateRoleModelConfig(context.config, role, context.snapshot.nodes[modelNode].modelConfig!) : context?.config;
   const settings = effectiveConfig ? roleModelConfig(effectiveConfig, isMerger ? "merger" : role, context?.envOverrides)
     : { model: "", thinkingLevel: defaultRoleThinkingLevel(role) };
-  const home = liveOwner === undefined && !runId && !node ? drafts.home(draftKey) : undefined;
+  const home = useContext(WorkbenchSessionContext)?.scope;
   const direct = useMemo(() => liveOwner === undefined && runId && !runId.startsWith("pending-") &&
     commandMode === "serial" && nodeSessionId && !modelNode && !isMerger
     ? { sessionRunId: runId, sessionId: nodeSessionId } : undefined,
     [liveOwner, runId, nodeSessionId, commandMode, modelNode, isMerger]);
-  const [openingHome, setOpeningHome] = useState<{ key: string; id: string }>();
   const idleOwner = useMemo(() => direct ?? (liveOwner === undefined && runId && !runId.startsWith("pending-") &&
     !isMerger && commandMode === "graph" && (modelNode ? !!nodeSessionId : !node && !nodeSessionId)
     ? { sessionRunId: runId, sessionId: nodeSessionId } : undefined),
     [direct, liveOwner, runId, node, nodeSessionId, modelNode, commandMode, isMerger]);
   const [refreshRevision, setRefreshRevision] = useState(0);
-  const catalogKey = JSON.stringify([scopeKey, selectionRevision, settings.model, settings.thinkingLevel, refreshRevision]);
+  const catalogKey = useMemo(() => ({}), [backend, scopeKey, home, selectionRevision, settings.model, settings.thinkingLevel, refreshRevision]);
   const catalogIdentity = useRef(catalogKey);
   catalogIdentity.current = catalogKey;
   const [commandCatalog, setCommandCatalog] = useState<CommandCatalogState>({ key: catalogKey, loading: false, error: '' });
   const [speedRevision, setSpeedRevision] = useState(0);
-  const catalogRequest = useRef<{ key: string; task: Promise<CommandCatalog | null> } | null>(null);
+  const catalogRequest = useRef<{ key: object; task: Promise<CommandCatalog | null> } | null>(null);
   const commands = commandCatalog.key === catalogKey ? commandCatalog.result?.catalog : undefined;
   const [ui, setUI] = useState<ExtensionUIRequest>();
   const [noticeState, setNoticeState] = useState<{
@@ -148,8 +141,8 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
     if (!session) return;
     active.current = null;
     setUI(undefined);
-    void cancelDialogs(session.address, session.requests.splice(0));
-  }, []);
+    if (!backend.aborted) void cancelDialogs(session.address, session.requests.splice(0));
+  }, [backend]);
   const settingsKey = JSON.stringify([settings.model, settings.thinkingLevel,
     context?.envOverrides[role], context?.envOverrides[`${role}Thinking`]]);
   const settingsIdentity = useRef(settingsKey);
@@ -172,18 +165,6 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
     return () => clearTimeout(timer);
   }, [noticeState]);
 
-  // Extension selection invalidates the loaded resources. Switching roles
-  // only selects another runtime within the same project session.
-  useLayoutEffect(() => {
-    if (!home) return;
-    if (home.revision !== undefined && home.revision !== selectionRevision && !home.used) {
-      const instance = home.id;
-      if (instance) void conversationApi.extensionCommand({ operation: 'release', repository: commandRepository, instance }).catch(() => {});
-      home.reset();
-    }
-    home.revision = selectionRevision;
-  }, [home, selectionRevision, commandRepository]);
-
   useLayoutEffect(() => {
     clearNotice(); setScopedModelsOpen(false);
     return () => {
@@ -193,7 +174,7 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
       catalogRequest.current = null;
       closeSession();
     };
-  }, [scopeKey, clearNotice, closeSession]);
+  }, [scopeKey, home?.owner, clearNotice, closeSession]);
   const loadCommandCatalog = useCallback((refresh = false): Promise<CommandCatalog | null> => {
     if (catalogIdentity.current !== catalogKey) return Promise.resolve(null);
     if (catalogRequest.current?.key === catalogKey) return catalogRequest.current.task;
@@ -208,47 +189,31 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
             !(liveOwner.executionId ?? liveOwner.planningId)) throw new CommandCatalogError(t("会话已切换，请重试。"));
         const target = { ...liveOwner };
         const catalog = await conversationApi.composerCommand({ ...target, operation: "catalog" });
-        if (!isCommandCatalog(catalog) || "draftId" in catalog) throw new CommandCatalogError(t("扩展指令加载失败，请重试。"));
+        if (!isCommandCatalog(catalog)) throw new CommandCatalogError(t("扩展指令加载失败，请重试。"));
         return { catalog, target };
       }
-      const read = (draftId?: string) => {
-        const openingId = home && !draftId ? createUuid() : undefined;
-        if (openingId) setOpeningHome({ key: catalogKey, id: "home:" + openingId });
-        return conversationApi.extensionCommand({
-          repository: commandRepository, model: settings.model, operation: 'catalog', nodeScope: !!modelNode, mode: commandMode,
-          ...idleOwner,
-          ...(idleOwner && modelNode ? { sessionNode: modelNode } : {}),
-          ...(home ? { home: true, draftId, openingId, thinkingLevel: settings.thinkingLevel, refresh } : {}),
-        });
-      };
-      const resolve = async () => {
-        const owns = () => !home || (drafts.homeSessions.get(draftKey) === home && home.revision === selectionRevision);
-        if (!owns()) return null;
-        let draftId = home?.id;
-        let catalog = await read(draftId);
-        if (catalog?.draftExpired && home && draftId && owns()) {
-          const used = home.used;
-          home.reset();
-          if (used) throw new CommandCatalogError(t('扩展会话已失效，请重新执行扩展指令。'));
-          draftId = undefined;
-          catalog = await read();
-        }
-        if (catalog?.draftExpired || !isCommandCatalog(catalog)) throw new CommandCatalogError(t("扩展指令加载失败，请重试。"));
-        if (home && (!owns() || (draftId && draftId !== catalog.draftId) ||
-            (catalog.draftId && catalog.draftId !== catalog.instance))) {
-          if (!draftId && catalog.draftId === catalog.instance) {
-            void conversationApi.extensionCommand({ operation: 'release', repository: commandRepository, instance: catalog.instance }).catch(() => {});
-          }
+      if (home) {
+        const ref = await home.ready(refresh);
+        if (!current() || !home.current(ref)) return null;
+        const catalog = await conversationApi.extensionCommand({
+          operation: "catalog", repository: home.repository, mode: home.mode, ...ref,
+        }).catch(error => { home.report(error, ref); throw error; });
+        if (!home.current(ref)) return null;
+        if (!isCommandCatalog(catalog) || catalog.instance !== ref.workbenchSessionId) {
           throw new CommandCatalogError(t("会话已切换，请重试。"));
         }
-        if (home && catalog.draftId) {
-          home.id = catalog.draftId;
-          home.selected = commandMode;
-        }
-        const resident = catalog.instance.startsWith("resident:") ? idleOwner : undefined;
-        return { catalog, target: { repository: commandRepository, ...resident }, draftId: catalog.draftId };
-      };
-      return home ? home.select(resolve) : resolve();
+        return { catalog, target: { repository: home.repository, sessionBinding: ref.sessionBinding }, ref };
+      }
+      if (context?.ready !== undefined && !runId && !node) throw new CommandCatalogError(t("会话已切换，请重试。"));
+      const catalog = await conversationApi.extensionCommand({
+        operation: "catalog", repository: commandRepository, model: settings.model, nodeScope: !!modelNode,
+        mode: commandMode, ...idleOwner, ...(idleOwner && modelNode ? { sessionNode: modelNode } : {}),
+      });
+      if (!isCommandCatalog(catalog) || catalog.instance.startsWith("home:")) {
+        throw new CommandCatalogError(t("扩展指令加载失败，请重试。"));
+      }
+      const resident = catalog.instance.startsWith("resident:") ? idleOwner : undefined;
+      return { catalog, target: { repository: commandRepository, ...resident } };
     })().then(result => {
       if (!current() || !result) return null;
       setCommandCatalog({ key: catalogKey, result, loading: false, error: '' });
@@ -261,102 +226,8 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
     catalogRequest.current = { key: catalogKey, task };
     return task;
   }, [catalogKey, runId, node, modelNode, commandRepository, settings.model, settings.thinkingLevel,
-    draftKey, drafts, home, commandMode, selectionRevision, idleOwner]);
-  const prepareHome = home && context?.ready && idle;
-  useEffect(() => {
-    if (prepareHome) void loadCommandCatalog().catch(() => {});
-  }, [prepareHome, loadCommandCatalog]);
-
-  // Pi can request input from session_start or a timer without ever running
-  // a slash command. Observing a ticket does not consume it.
+    context?.ready, home, commandMode, idleOwner]);
   const residentInstance = idleOwner && commands?.instance.startsWith("resident:") ? commands.instance : undefined;
-  // The session owns the pending input. The editor can independently hold a draft.
-  const listener = prepareHome && receive && commandRepository && !home.opening && home.selected === commandMode
-    ? home.id : idle && receive && commandRepository ? idleOwner : undefined;
-  const receiveTurn = useStableCallback((turn: CommandOpening, owner: string) =>
-    owner === catalogKey && listener ? receive?.(turn) : undefined);
-  // Don't repeatedly start plugins if a replacement dies before its first read.
-  const recoveringHome = useRef<typeof home>(undefined);
-  // A successful catalog read (including reopening /) restarts a stopped listener.
-  useEffect(() => {
-    if (!listener || !commandMode) return;
-    let retired = false;
-    let failures = 0;
-    const current = () => !retired && catalogIdentity.current === catalogKey &&
-      (!home || (drafts.homeSessions.get(draftKey) === home && home.id === listener &&
-        home.selected === commandMode && !home.opening));
-    const stop = startVisibilityPolling(async () => {
-      if (!current()) return null;
-      let turn: CommandOpening | null;
-      try {
-        turn = await conversationApi.extensionCommand(typeof listener === "string"
-          ? { operation: "pending_opening", instance: listener, repository: commandRepository, mode: commandMode }
-          : { operation: "pending_opening", ...listener, repository: commandRepository!, mode: commandMode });
-      } catch (error) {
-        if (!current()) return null;
-        // Retry only observation, never a command, admission or cancellation.
-        if (isTransientReadError(error)) return Math.min(1000 * 2 ** failures++, 10000);
-        if (!(error instanceof ApiRequestError)) throw error;
-        if (error.code === "RUN_NOT_FOUND") return null;
-        if (!home || error.code !== "NOT_FOUND") throw error;
-        if (active.current || catalogRequest.current || document.hidden) return 1000;
-
-        // Don't drop used plugin state silently. Keep its id for explicit
-        // revalidation, but don't let the next send skip that check.
-        if (home.used || recoveringHome.current === home) {
-          home.selected = undefined;
-          setCommandCatalog({ key: catalogKey, loading: false, error: t("扩展会话已失效，请重新执行扩展指令。") });
-        } else {
-          recoveringHome.current = home;
-          home.reset();
-          setCommandCatalog({ key: catalogKey, loading: false, error: "" });
-          void loadCommandCatalog().catch(() => {});
-        }
-        return null;
-      }
-      if (!current()) return null;
-      failures = 0;
-      if (home) recoveringHome.current = undefined;
-      if (!turn || active.current || document.hidden) return isRuntimeEventsConnected() ? 10000 : 1500;
-      if (!validOpening(turn) || (home && turn.instance !== listener)) {
-        throw new CommandCatalogError(t("扩展返回的消息无效，未发送。"));
-      }
-      const dispatch = receiveTurn(turn, catalogKey);
-      if (!dispatch) return null;
-      if (home) home.opening = turn.ticket;
-      let accepted = false;
-      try {
-        accepted = await dispatch;
-      }
-      finally {
-        if (!accepted && home?.opening === turn.ticket) {
-          home.reset();
-          await conversationApi.extensionCommand({ operation: "release", repository: commandRepository, instance: turn.instance });
-        } else if (!accepted && idleOwner) {
-          await conversationApi.extensionCommand({ ...idleOwner, operation: "cancel", commandId: turn.ticket,
-            repository: commandRepository, instance: turn.instance });
-        }
-      }
-      return null;
-    }, 0, document, Infinity, error => {
-      if (!current()) return;
-      const message = commandReadProblem(error) ?? t("无法检查扩展消息，请打开 / 菜单重试。");
-      showNotice(message, undefined, "warning");
-    });
-    const offOpening = subscribeCommandOpenings(stop.wake);
-    const offTransport = subscribeRuntimeEventsStatus(stop.wake);
-    return () => { retired = true; offOpening(); offTransport(); stop(); };
-  }, [home, idleOwner, listener, commandRepository, commandMode, drafts, draftKey, catalogKey, commands,
-    loadCommandCatalog, receiveTurn, showNotice]);
-
-  const sessionForSend = async () => {
-    if (!home) return;
-    if (!prepareHome && !home.id && !catalogRequest.current) return;
-    if (home.id && home.selected === commandMode && !catalogRequest.current) return home.id;
-    const resolved = await loadCommandCatalog();
-    if (!resolved || drafts.homeSessions.get(draftKey) !== home) throw new CommandCatalogError(t("会话已切换，请重试。"));
-    return resolved.draftId;
-  };
   const query = slashQuery(text, commands);
   const menu = argument ? "models" : query !== undefined || loginQuery !== undefined ? "commands" : null;
   // An old slash left on screen during hand-off is not a new menu request.
@@ -436,7 +307,7 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
     startTurn?: StartCommandTurn;
   }): Promise<"prompt" | "literal" | "handled" | "submitted" | "menu"> => {
     const view = scope.current;
-    const isCurrent = () => scope.current === view;
+    const isCurrent = () => !backend.aborted && scope.current === view;
     const isDraftCurrent = () => isCurrent() && options?.isDraftCurrent?.() !== false;
     const isCatalogCurrent = () => isDraftCurrent() && catalogIdentity.current === catalogKey;
     // The submit lock belongs to the view. Navigation releases it immediately
@@ -569,14 +440,13 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
     const knownExtensionCommand = view.extension === command.name;
     const requiresCommand = requiresHistory || !!defaultHint || !!lookup || knownExtensionCommand;
     if (liveOwner === undefined && commands && !commandCatalog.loading && !requiresCommand) return "prompt";
-    const hadDraft = home?.used;
     let resolved: CommandCatalog | null;
     try {
       resolved = lookup ?? await waitInView(loadCommandCatalog());
     } catch (error) {
       if (!isCatalogCurrent()) return 'menu';
       if (error instanceof CommandCatalogError) throw error;
-      if (liveOwner !== undefined || idleOwner || requiresCommand || hadDraft || needsMatch) {
+      if (liveOwner !== undefined || idleOwner || home || requiresCommand || needsMatch) {
         throw new Error(catalogErrorMessage(error));
       }
       return "prompt";
@@ -645,7 +515,7 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
           if (!options?.fromFastToggle || severity !== "info") {
             showNotice(event.message ?? event.error ?? "", autoDismissMs, severity);
           }
-        } else if (!live && !resolved.draftId && !("sessionRunId" in address)) {
+        } else if (!live && !home && !("sessionRunId" in address)) {
           // A one-shot, idle command worker has no surviving session view.
           if (event.method === "setStatus" && event.statusText) showNotice(event.statusText);
           else if (event.method === "setWidget" && event.widgetLines?.length) showNotice(event.widgetLines);
@@ -679,16 +549,15 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
           if (isActive()) showNotice(t("已复制"), AUTO_DISMISS_NOTICE_MS);
         }
       } else {
-        if (home && resolved.draftId) {
-          home.used = true;
-        }
-        await conversationApi.extensionCommand({ ...address, operation: 'execute', model: settings.model, home: !!home, nodeScope: !!modelNode, mode: commandMode,
+        if (home && (!resolved.ref || !home.current(resolved.ref))) throw new CommandCatalogError(t("会话已切换，请重试。"));
+        await conversationApi.extensionCommand({ ...address, operation: 'execute', mode: commandMode,
+          ...(!home && { model: settings.model, nodeScope: !!modelNode }),
           // The Planner may be idle while the rest of the graph is running.
           ...(speedCommand && runId && !runId.startsWith('pending-') && !modelNode
             ? { fastRunId: runId } : {}),
           ...(timeoutCommand && runId
             ? { timeoutRunId: runId, timeoutNodeSessionId: modelNode ? nodeSessionId : undefined } : {}),
-          draftId: resolved.draftId, text: commandText });
+          text: commandText });
         while (isActive()) {
           const state = await conversationApi.extensionCommand({ ...address, operation: 'poll' });
           if (!isActive()) return "menu";
@@ -697,26 +566,21 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
           if (state.status === 'cancelled') return editorChanged || !isDraftCurrent() ? "menu" : "handled";
           if (state.opening) {
             const turn = state.opening;
-            const owns = home ? home.id && drafts.homeSessions.get(draftKey) === home &&
-              home.selected === commandMode && home.id === resolved.draftId : "sessionRunId" in address;
+            const owns = home ? resolved.ref && home.current(resolved.ref) : "sessionRunId" in address;
             if (!owns || !options?.startTurn || state.status !== "complete" ||
-                !isCatalogCurrent() || editorChanged || !validOpening(turn) || turn.instance !== address.instance) {
+                !isCatalogCurrent() || editorChanged || !validOpening(turn, resolved.ref) || turn.instance !== address.instance) {
               throw new CommandCatalogError(t("会话已切换，请重试。"));
             }
             // The first real Pi input takes over this invocation. Navigation
             // during Run admission must not cancel it as an abandoned dialog.
             active.current = null;
             setUI(undefined);
-            if (home) home.opening = turn.ticket;
             let accepted = false;
             try {
-              accepted = await options.startTurn(turn);
+              accepted = await options.startTurn(turn, resolved.ref);
               return accepted ? "handled" : "menu";
             } finally {
-              if (!accepted) {
-                if (home?.opening === turn.ticket) home.reset();
-                await cancelDialogs(home ? address : { ...address, commandId: turn.ticket }, []);
-              }
+              if (!accepted && !home) await cancelDialogs({ ...address, commandId: turn.ticket }, []);
             }
           }
           if (state.status !== 'pending') break;
@@ -729,6 +593,7 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
       return editorChanged || !isDraftCurrent() ? "menu" : "handled";
     } catch (error) {
       if (!isActive()) return "menu";
+      if (resolved.ref) home?.report(error, resolved.ref);
       throw error;
     } finally {
       if (active.current === session) closeSession();
@@ -736,14 +601,12 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
   };
   return { suggestions, query, argumentMode: !!argument || completeWebSearchLogin || completeAmbientHook, execute, ui, respond, notice,
     noticeSeverity: noticeState.severity,
-    sessionForSend, homeId: home?.selected === commandMode ? home?.id : undefined,
-    displayHome: home?.id ?? (openingHome?.key === catalogKey && commandCatalog.loading ? openingHome.id : undefined),
-    commandRepository, commandMode,
+    idleOwner, commandRepository, commandMode, openingReadKey: home ? menu : commands,
     fastRevision: selectionRevision + speedRevision,
     taskCandidate: (name: string) => taskCandidate(commands, name),
     fastAvailable: !commands || !!registration(commands, 'speed'),
     commandsLoading: commandCatalog.key === catalogKey && commandCatalog.loading,
     commandsError: commandCatalog.key === catalogKey ? commandCatalog.error : '',
     refreshCommands: () => { void loadCommandCatalog(true).catch(() => {}); },
-    clearNotice, scopedModelsOpen, openScopedModels: () => setScopedModelsOpen(true), closeScopedModels: () => setScopedModelsOpen(false) };
+    clearNotice, showNotice, scopedModelsOpen, openScopedModels: () => setScopedModelsOpen(true), closeScopedModels: () => setScopedModelsOpen(false) };
 }

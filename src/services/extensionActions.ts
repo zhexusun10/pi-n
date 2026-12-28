@@ -26,6 +26,7 @@ export function unavailableCommand(action: CommandAction | undefined, node: bool
   if (isSpeedAction(action)) return t("当前会话未挂载 pi-n-fast。请先在设置 → Pi 全局扩展中添加该扩展。");
   if (action === "task") return node ? t("Compile 模式下请在 Planner 主对话中使用 /goal。")
     : t("当前会话未挂载 pi-goal-rail。请在设置 → Pi 全局扩展中添加该扩展。");
-  if (action === "jobs") return t("当前会话无法使用 /bg。");
+  if (action === "jobs") return node ? t("请在 Direct 或 Planner 主对话中使用 /bg。")
+    : t("当前会话无法使用 /bg。");
   if (action === "timeout") return t("当前会话无法使用 /timeout。请启用 pi-simple-timeout。");
 }

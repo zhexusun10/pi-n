@@ -2,6 +2,7 @@ import { t } from "../i18n";
 import { canDispatchFrom, captureDecision, currentObservation } from "../lib/runCapabilities";
 import { emptySnapshot, type ChatMessage, type PlanningSummary, type Snapshot } from "../types";
 import type { ConversationSession } from "../features/conversation/useConversationSession";
+import { ownsOpening, sessionProblem } from "../features/conversation/application/workbenchRefs";
 import type { RunContext } from "../features/conversation/application/runPublication";
 import type { RunReceipts } from "../features/conversation/useRunReceipts";
 import type { PlannerQueries } from "../services/runQueries";
@@ -15,7 +16,8 @@ import { appendPlannerError, initialPlannerStream, stopPlannerStream } from "../
 import { closeThinkingItems } from "../services/thinkingTranscript";
 import { deduceRouteType } from "../services/executionRoute";
 import type { ProviderCatalog } from "../services/providerAuth";
-import { planningFailureDisposition, PlanningRequestError } from "../services/planningErrors";
+import { planningFailureDisposition } from "../services/planningErrors";
+import type { WorkbenchSession } from "./useWorkbenchSession";
 import type { PlanGoalStream } from "../services/planningStream";
 import { dispatchTiming } from "../services/turnTiming";
 import { indexOriginalImagePath } from "../services/originalImagePreview";
@@ -37,6 +39,7 @@ export interface PlannerLifecycleOptions extends RunContext {
   snapshotForRun: PlannerQueries["snapshotForRun"];
   setModal: (modal: "settings") => void;
   session: ConversationSession;
+  home: WorkbenchSession;
   planner: PlannerSession;
   planning: { planGoalStream: PlanGoalStream };
   getCatalog: () => ProviderCatalog | null | undefined;
@@ -47,7 +50,7 @@ export interface PlannerLifecycleOptions extends RunContext {
 // This hook owns request lifetime and foreground effects. A detached turn can
 // still confirm its identity and publish a durable snapshot, never a preview.
 export function usePlannerLifecycle({
-  state, foreground, session, planner, planning, getCatalog, isBootstrapReady, envOverrides,
+  state, foreground, session, home, planner, planning, getCatalog, isBootstrapReady, envOverrides,
   config, repositoryStatus, compileError, snapshots, setModal, index, publishRunReceipt, snapshotForRun,
 }: PlannerLifecycleOptions) {
   const { foregroundGeneration, setError, run, runNavigation } = foreground;
@@ -66,8 +69,7 @@ export function usePlannerLifecycle({
   const startPlanGoal: StartPlanner = launch => {
     const { options, target, editedMessage } = launch;
     const request = plannerRequest(launch, config);
-    const { goal: targetGoal, revisionRunId: revisionId, continuePlanningId, mode: effectiveMode,
-      extensionDraftId: extensionId } = request;
+    const { goal: targetGoal, revisionRunId: revisionId, continuePlanningId, mode: effectiveMode } = request;
     const reject = (message?: string) => {
       if (message) setError(message);
       return { accepted: false, completion: Promise.resolve(false) };
@@ -101,18 +103,24 @@ export function usePlannerLifecycle({
       return reject(problem.error);
     }
 
+    const ref = target.kind === "new" ? target.workbench : undefined;
+    const binding = ref && session.workbenchRefs.claim(targetRepo, ref);
+    if (ref && !binding) return reject(t("会话已切换，请重试。"));
     if (target.kind === "new") resetPresentedCardIds();
     runNavigation.cancel();
     const scope = planningRecovery.begin(targetRepo);
     const current = () => planningGeneration === foregroundGeneration.current && planningRecovery.current(scope);
     if (completionNotificationsEnabled()) void requestBrowserNotificationPermission();
     const admission = planner.beginRun(effectiveMode, revisionId);
+    // Direct startup Stop has an immutable execution boundary. Only a
+    // Planner Stop needs to hold the stream open until its reply arrives.
+    const waitingForPlannerStop = () => effectiveMode !== "serial" && !!admission.stopping();
     const provisionalId = admission.provisionalId;
     // A fresh Run is not necessarily a Home send: an edit or separate Hook
     // writer can also allocate one without owning anything in that composer.
     const draft = provisionalId && options.fromHome
-      ? claimPlannerDraft(landingComposerDraftsRef.current, targetRepo, effectiveMode, landing, extensionId,
-          options.preserveComposer ? session.runDrafts.forRun(provisionalId, targetRepo) : undefined) : undefined;
+      ? claimPlannerDraft(landingComposerDraftsRef.current, targetRepo, landing,
+          options.opening ? session.runDrafts.forRun(provisionalId, targetRepo) : undefined) : undefined;
     const message: ChatMessage = {
       ...editedMessage, id: editedMessage?.id || `msg-${options.requestId ?? Date.now()}`,
       parentId: isContinuing ? sessionEntries.at(-1)?.id ?? null : null,
@@ -166,7 +174,8 @@ export function usePlannerLifecycle({
       let failureSummary: PlanningSummary | undefined;
       try {
         if (!current() || !authorized()) {
-          draft?.restore(false, options.rawText ?? stripManagedAttachmentMentions(targetGoal));
+          binding?.reject();
+          draft?.restore(options.rawText ?? stripManagedAttachmentMentions(targetGoal));
           return false;
         }
         const since = snapshots.capture();
@@ -224,7 +233,7 @@ export function usePlannerLifecycle({
             }
             // Admission has already promoted a provisional view to its durable id.
             const latest = publishRunReceipt(snapshot, { runId: snapshot.runId, generation: planningGeneration }, { since }).current();
-            if (!admission.stopping()) setIsPlanning(false);
+            if (!waitingForPlannerStop()) setIsPlanning(false);
             if (latest) setRouteType(deduceRouteType(latest));
             if (id) setPlannerStream(previous => previous.representedPlanningIds.includes(id)
               ? previous : { ...previous, representedPlanningIds: [...previous.representedPlanningIds, id] });
@@ -239,7 +248,7 @@ export function usePlannerLifecycle({
         const snapshot = await planning.planGoalStream(request, event => {
           if (snapshots.connected(since)) onEvent(event);
         }, signal, admission.detached);
-        if (admission.stopping()) await admission.settleStop();
+        if (waitingForPlannerStop()) await admission.settleStop();
         if (signal.aborted || !current() || !snapshots.connected(since) || snapshots.isDeleted(snapshot.runId)) return;
         rememberMode(snapshot.runId, effectiveMode);
         setPlannerStream(previous => ({ ...previous, runId: snapshot.runId, items: closeThinkingItems(previous.items),
@@ -248,11 +257,13 @@ export function usePlannerLifecycle({
         const error = cause as { message?: string; name?: string; summary?: PlanningSummary; planningId?: string } | null;
         // Settle the workspace claim independently of visible error handling.
         const disposition = planningFailureDisposition(cause, !!confirmedRun);
-        if (disposition === "rejected") draft?.restore(cause instanceof PlanningRequestError && cause.code === "NOT_FOUND",
-          options.rawText ?? stripManagedAttachmentMentions(targetGoal));
+        if (disposition === "rejected") {
+          binding?.reject();
+          draft?.restore(options.rawText ?? stripManagedAttachmentMentions(targetGoal));
+        }
         if (disposition === "unknown") draft?.uncertain();
         if (!current()) return;
-        const detail = String(error?.message || cause);
+        const detail = sessionProblem(cause) ?? String(error?.message || cause);
         const errorMessage = draft && disposition === "unknown"
           ? t("送达状态未知，请检查对话后再重试：{0}", detail) : detail;
         void restoreCommittedGraph();
@@ -269,6 +280,7 @@ export function usePlannerLifecycle({
         setPlannerStream(previous => appendPlannerError(previous, errorMessage, true));
         return disposition !== "rejected";
       } finally {
+        binding?.finish(!!confirmedRun);
         admission.finish();
         draft?.release();
         endLocalWork(scope);
@@ -289,7 +301,23 @@ export function usePlannerLifecycle({
     return startPlanGoal({ goal: previous.goal ?? (state.originalGoal || goal), options: {}, source,
       target: { kind: "continue", runId: state.runId, planningId: previous.planningId } }).accepted;
   };
-  const handlePlanGoal = (input: string, options?: PlannerStartOptions) =>
-    startPlanGoal({ goal: input, options: { ...options, fromHome: true }, target: { kind: "new", mode: planMode } }).completion;
+  const handlePlanGoal = async (input: string, options?: PlannerStartOptions) => {
+    const scope = home?.scope;
+    if (!scope || scope.repository !== config.repository || scope.mode !== planMode) {
+      setError(t("正在加载后端设置，请稍后重试；若加载失败，请在侧边栏重试。"));
+      return false;
+    }
+    const ref = await scope.ready();
+    if (!scope.current(ref) || visit !== foregroundGeneration.current) return false;
+    const opening = options?.opening;
+    if (opening) {
+      if (!ownsOpening(ref, opening)) return false;
+      // Remember the held call even when local preflight refuses before
+      // draft claim. Only an explicit retry may offer it a second time.
+      scope.hold(ref, opening);
+    }
+    return startPlanGoal({ goal: input, options: { ...options, fromHome: true },
+      target: { kind: "new", mode: planMode, workbench: ref } }).completion;
+  };
   return { startPlanGoal, handlePlanGoal, continuePlanner };
 }

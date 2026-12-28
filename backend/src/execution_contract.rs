@@ -74,10 +74,20 @@ commands! {
     Send => "send" { request_id: uuid => "requestId" },
     Refresh => "refresh" {},
     Park => "park" {},
+    CheckEviction => "checkEviction" {},
     Editor => "editor" { id: uuid => "id", request: object => "request" },
     Tui => "tui" { request: object => "request" },
     ResidentCommand => "residentCommand" { text: text => "text" },
     ResidentOpening => "residentOpening" { accept: flag => "accept", turn_id: queueId => "turnId" },
+    // Home: one fresh reservation UUID per attempt, pinned to this host.
+    // Retry reserve/rollback with the same ID if an acknowledgement is lost.
+    // Only a committed Run may promote; never repeat an uncertain promotion.
+    // After PromoteInput: send ResidentOpening { accept: true, turn_id } for
+    // an opening, or the ordinary initial RPC for a plain reservation.
+    ReserveInput => "reserveInput" { reservation_id: uuid => "reservationId", opening: flag => "opening" },
+    RollbackInput => "rollbackInput" { reservation_id: uuid => "reservationId" },
+    PromoteInput => "promoteInput" { reservation_id: uuid => "reservationId", binding: object => "binding" },
+    // An already persisted session uses its resident opening, not Home admission.
     Promote => "promote" { binding: object => "binding", opening: flag => "opening" },
 }
 

@@ -559,7 +559,7 @@ function ThemeButton() {
   const Icon = dark ? Moon : Sun;
   return (
     <button type="button" className="sidebar-theme-btn" onClick={toggleDarkMode} aria-label={label} aria-description={description}>
-      <Icon size={16} aria-hidden="true" />
+      <Icon size={dark ? 17 : 16} aria-hidden="true" />
     </button>
   );
 }

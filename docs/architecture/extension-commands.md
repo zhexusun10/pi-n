@@ -23,19 +23,29 @@ The workbench uses a bundled default spelling only to look up a pasted task or e
 
 ## Home is a Pi session before it is a Run
 
-The [Home composer](../../src/hooks/useComposerCommands.ts) opens its session once the workbench is ready. The [Rust owner](../../backend/src/engine/home.rs) allocates an opaque browser handle and a separate Pi session ID. Opening the menu, running a settings command, or switching modes does not publish a Run. An unbound Home uses global resources without project discovery. Selecting a project opens its own Home.
+The [workbench API](api.md) allocates a logical Home before starting a role host. This gives the UI an address for questions raised by `session_start` before selection returns. An unbound Home can use global resources but cannot start a Run. A project Home has a separate [Rust owner](../../backend/src/engine/home.rs). Opening a menu, selecting a model or switching modes does not create a Run.
 
-Direct and Compile are two possible roles of the same project Home. The selected role starts first. Switching roles lazily prepares the other environment, then selects it only after its catalog is ready. Both roles share a session ID but keep separate Pi processes, session managers and plugin state across switches. Only Direct loads project extensions. A failed switch leaves the previous role selected. Only the selected process may become the writer. The unused candidate is retired when admission commits.
+The [workbench selection hook](../../src/hooks/useWorkbenchSession.ts) publishes the display address while Pi starts. [Project references](../../src/features/conversation/application/workbenchRefs.ts) serialize selection writes and are scoped to one backend lifetime. The browser loads commands on demand. A stalled menu does not gate a normal send. The [opening listener](../../src/hooks/useSessionOpenings.ts) observes held input even if the menu has never opened.
+
+Direct and Compile share the logical identity but have separate Pi processes, session managers and plugin state. Only Direct loads project extensions. A successful selection rotates the binding, even when returning to a previous role. A failed switch leaves the previous selection intact. Catalog reads neither allocate a Home nor authorize a selection. Ordinary messages use the selected reference without waiting for a command catalog.
 
 ### First turn
 
-- A normal first message goes through `plan_goal_stream` with the Home handle. The registry reserves the session for the matching project and role. A rejected reservation releases the claim. `run_started` commits it. [Promotion](../../engine/command-drafts.ts) preserves the selected process and manager, attaches the Run resources and installs the Planner graph tools for Compile.
-- An extension can call `sendUserMessage` or trigger a custom turn during startup, a command, a timer or an external callback. The [session opening](../../engine/command-opening.ts) waits at the existing Pi queue commit boundary, after Pi has processed the input and chosen to start a turn. A consumed message or a failed model preflight produces no opening. The workbench receives an opaque ticket, the prepared text and optional images. Private custom payloads stay in Pi. Admission checks the ticket, project, role and input. The first Run RPC resumes the original call once. It never runs the command again.
-- The first prepared input supplies the opening. Further calls keep their async context, images and delivery options. Once the first turn starts, Pi handles the waiting calls through its native streaming behavior. If a hook handles an earlier input locally, the next call can supply the opening. Cancellation releases the waiting calls without starting inference.
-- A prompt started inside the handler can supply the opening through command polling. After `handled`, the visible Home listens for a deferred opening. A change of project or role invalidates the read. The opening uses its own input. The user's draft and attachments follow the conversation into the Run and can still be edited or sent separately. A direct provider call by an extension does not itself constitute an Agent turn.
-- An expired Home that ran commands reports lost state. A fresh conversation gets a fresh session. A Home without a selected project can operate global commands, while starting a Run requires project selection.
+Three boundaries have different failure semantics:
 
-Home keeps a quiet session until admission, explicit release, process exit or shutdown. Opening another project does not evict it. The timeout for an abandoned in-flight command is separate from session idleness.
+| Boundary | Evidence and ownership |
+| --- | --- |
+| Reserve input | The selected host reserves either the typed input slot or the exact prepared call in [Pi's queue](../../engine/command-opening.ts). An input hook still preparing a turn can block the reservation before an opening is visible. On definite refusal, roll back the claim without rerunning the handler. |
+| Admit a Run | [Planning admission](../../backend/src/server/planning_turn/submission.rs) commits `PlanningStarted`, the new Run selection and, for token-bearing requests, the admitted Run/attempt pair together. Only the selected role transfers to the Run. `run_started` reports this decision; disconnecting the stream cannot reverse it. |
+| Deliver to Pi | [Promotion](../../engine/command-drafts.ts) attaches the Run resources and, for Compile, the Planner tools. Pi acknowledges actual delivery separately. Direct can already have a successful Planner response when the first worker fails. A lost host is not evidence that a new prompt is safe. |
+
+An extension can request input during startup, a command, a timer or an external callback. A consumed input or failed model preflight produces no opening. A command can report an opening through polling, or the visible workbench can discover one after the command returns. Reads do not consume it. The ticket identifies one suspended call, not a write token. Admission checks the project, binding, role, ticket and input. Private custom payloads stay in Pi; the display title cannot reconstruct the call. After actual start, Pi handles waiting inputs with their original delivery options and async context.
+
+After a definite refusal, the workbench offers an explicit retry for the same suspended call and binding. The handler already consumed the slash invocation. Neither the command arguments nor the opening's display title belong in the next draft. Starting a new session instead releases the old reference, not the user's draft.
+
+The user's unsent text, images and files do not become the plugin's input. They follow the provisional conversation and can be edited independently. A refusal must not overwrite newer Home input. If admission is unknown, consult the original operation receipt, never the most recently selected Run. Neither a missing session nor a replacement backend authorizes replay.
+
+A quiet role can hold extension state even without a slash command. Do not infer replaceability from inactivity, an empty catalog or an empty transcript. Opening another project does not evict the session. A departing page can relinquish its own Homes by lease. A cached page retains them. A lease is a release capability, not a heartbeat. Ten minutes after allocation, maintenance may discard an open slot only if neither role has a host. A crashed client that never sends its departure notice may therefore leave a live Home until explicit cleanup or backend shutdown. A reservation owns its host independently until rollback or commit.
 
 ### Commands between turns
 
@@ -89,4 +99,14 @@ This provides an embedded text terminal. It does not replace the workbench edito
 
 ## Verification
 
-The [native Home tests](../../backend/src/engine/home/tests.rs) exercise isolated roles, in-memory extension state, ordinary and plugin-initiated admission, late callbacks, single-use tickets, session manager identity and model requests. The [composer tests](../../scripts/composer-commands-ui.test.mjs) cover slow initialization, role changes, project switches and delayed input. The [application tests](../../scripts/bootstrap-settings-ui.test.mjs) verify rejection, retry and the next independent conversation.
+Use a non-fixture backend for the HTTP → Pi tests. The SQLite fault probes operate on disposable databases, and the inference endpoint is loopback only.
+
+| Boundary | Targeted check |
+| --- | --- |
+| Rollback after selection or admission receipt failure; duplicate token and restart | [Production HTTP checks](../../scripts/check-project-binding.mjs) and [admission tests](../../backend/src/server/planning_turn/submission/tests.rs) |
+| In-flight input hook, rollback, prepared call, additional waiting inputs | [Session startup](../../scripts/session-startup.test.ts), [Pi queue](../../scripts/pi-compat.test.ts) and [RPC promotion](../../scripts/pi-process-contract.test.mjs) |
+| Role isolation, execution ownership, startup UI, TUI and Fast Mode | [Native Home tests](../../backend/src/engine/home/tests.rs) |
+| Stale binding after switching back, two independent writes, host/resource loss, native opening retry, backend replacement, stream loss under cache pressure | [First-turn HTTP acceptance](../../scripts/first-turn-admission.test.mjs) |
+| Stalled catalog, command ticket, newer edits, unsent images and attachments | [Browser application](../../scripts/bootstrap-settings-ui.test.mjs), [composer](../../scripts/composer-commands-ui.test.mjs) and [landing draft](../../scripts/landing-draft.test.ts) |
+
+Count persisted admissions, actual handler invocations and provider requests separately. An HTTP success alone cannot demonstrate single delivery. For changes to worker handoff, also exercise Stop before promotion, thread creation failure and loss of an unconsumed binding. Recovery must not turn a lost prepared call into a cold prompt.

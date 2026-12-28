@@ -49,6 +49,7 @@ pub(crate) fn run_planner_turn(
     request: PiRequest<'_>,
     planning_id: &str,
     on_output: impl FnMut(String),
+    #[cfg(not(feature = "fixture"))] first_turn: Option<home::FirstTurnBinding>,
 ) -> Result<String, ExecutionFailure> {
     if request.role != PiRole::Planner
         || planning_id.trim().is_empty()
@@ -56,7 +57,9 @@ pub(crate) fn run_planner_turn(
     {
         return Err("Expected an admitted Planner turn with a Run and planning ID".into());
     }
-    run_pi_inner(request, on_output, None, None, Some(planning_id))
+    run_pi_inner(request, on_output, None, None, Some(planning_id),
+        #[cfg(not(feature = "fixture"))] first_turn,
+    )
 }
 
 mod command;
@@ -81,7 +84,9 @@ pub(crate) fn run_pi_scoped(
     timeout: Option<Duration>,
     operation: Option<&process_control::OperationControl>,
 ) -> Result<String, ExecutionFailure> {
-    run_pi_inner(request, on_output, timeout, operation, None)
+    run_pi_inner(request, on_output, timeout, operation, None,
+        #[cfg(not(feature = "fixture"))] None,
+    )
 }
 
 pub(super) fn run_pi_inner(
@@ -90,6 +95,7 @@ pub(super) fn run_pi_inner(
     timeout: Option<Duration>,
     operation: Option<&process_control::OperationControl>,
     planning_id: Option<&str>,
+    #[cfg(not(feature = "fixture"))] first_turn: Option<home::FirstTurnBinding>,
 ) -> Result<String, ExecutionFailure> {
     crate::execution_contract::verify_binding()?;
     request.binding.validate(request.role)
@@ -160,7 +166,7 @@ pub(super) fn run_pi_inner(
         .transpose()?;
     process_control::check_current_owner_stop_typed()?;
     #[cfg(not(feature = "fixture"))]
-    let pending_attempt = idle::prepare_turn(&request)?;
+    let pending_attempt = if first_turn.is_some() { None } else { idle::prepare_turn(&request)? };
     if let Some(session) = writer_session {
         process_control::check_session_writer_stop(session)?;
     }
@@ -196,6 +202,21 @@ pub(super) fn run_pi_inner(
     if matches!(request.task, ExecutionInput::Continue) && !resuming_existing_session {
         return Err(ExecutionFailure::new(FailureKind::SessionStart,
             "Cannot continue without the retained session"));
+    }
+    // An admitted workbench input belongs exclusively to this process.
+    // A conflicting transcript or failed promotion can never fall through
+    // to a resident, prewarm or cold launch.
+    #[cfg(not(feature = "fixture"))]
+    if let Some(first) = first_turn {
+        if resuming_existing_session {
+            return Err("Workbench session already has a transcript".into());
+        }
+        first.validate(&request)?;
+        fs::create_dir_all(request.session_dir).map_err(|error| error.to_string())?;
+        let bound = command::BoundCommand::build(&request)?;
+        let host = first.promote(&request, &bound.command)?;
+        drop(gate);
+        return run_resumed(host, &request, planning_id, on_output, timeout, launch_started, true);
     }
     fs::create_dir_all(request.session_dir).map_err(|error| error.to_string())?;
     // Source-native conversations stay resident: reuse a parked shell for this
@@ -241,21 +262,6 @@ pub(super) fn run_pi_inner(
     }
     let started = Instant::now();
     let launch_resource_generation = current_resource_generation();
-    #[cfg(not(feature = "fixture"))]
-    if !resuming_existing_session && !host::requires_fresh_binding(&request) {
-        if let Some(host) = home::claim(&request, &command)? {
-            drop(gate);
-            return run_resumed(
-                host,
-                &request,
-                planning_id,
-                on_output,
-                timeout,
-                launch_started,
-                true,
-            );
-        }
-    }
     #[cfg(not(feature = "fixture"))]
     let warm_node = (resuming_existing_session
         && request.role == PiRole::NodeAgent

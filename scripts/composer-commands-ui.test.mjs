@@ -1,5 +1,5 @@
 import { runFixture } from "./fixtures/run-snapshot.ts";
-import { routeFixtureApi } from "./fixtures/ui-api.mjs";
+import { fixtureEpoch, routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import test, { before, after } from "node:test";
 import { expect } from "@playwright/test";
@@ -554,7 +554,6 @@ test('missing timeout commands explain availability and never become prompts', a
   const page = await browser.newPage({ locale: 'en-US' });
   try {
     const executions = [];
-    const released = [];
     let available = false;
     let fail = false;
     await routeFixtureApi(page, async route => {
@@ -568,10 +567,8 @@ test('missing timeout commands explain availability and never become prompts', a
       if (request.url().endsWith('/extension_command')) {
         if (body.operation === 'catalog') {
           if (fail) return route.fulfill({ status: 400, json: { error: 'unavailable' } });
-          const instance = body.draftId ?? (available ? 'home:new' : 'home:old');
-          result = { instance, draftId: instance, commands: instance === 'home:new' ? [{ name: 'timeout', source: 'extension', action: 'timeout' }] : [] };
+          result = { instance: 'standalone', commands: available ? [{ name: 'timeout', source: 'extension', action: 'timeout' }] : [] };
         }
-        if (body.operation === 'release') released.push(body.instance);
         if (body.operation === 'execute') executions.push(body.text);
         if (body.operation === 'poll') result = { events: [], status: 'complete' };
       }
@@ -595,7 +592,7 @@ test('missing timeout commands explain availability and never become prompts', a
     assert.deepEqual(executions, []);
     fail = false;
     await page.getByRole('button', { name: 'Disable fixture extension' }).click();
-    await expect.poll(() => released).toEqual(['home:old']);
+    await expect.poll(() => available).toBe(true);
     await composer.press('Enter');
     await expect(composer).toHaveValue('');
     assert.deepEqual(executions, ['/timeout 45s']);
@@ -906,7 +903,7 @@ test("native Pi components keep the draft, focus, paste and keys with the foregr
       const body = request.postDataJSON();
       let result = { providers: [], models: [] };
       if (request.url().endsWith("/extension_command")) {
-        result = { instance: "home:shared", draftId: "home:shared", commands: [] };
+        result = { instance: body.workbenchSessionId, commands: [] };
       }
       if (request.url().endsWith("/session_tui_stream")) {
         subscriptions.push(body.keys);
@@ -938,9 +935,9 @@ test("native Pi components keep the draft, focus, paste and keys with the foregr
     const strip = page.locator(".prompt-session-status");
     await strip.hover();
     await strip.getByRole("button", { name: "隐藏扩展状态" }).click();
-    await expect(strip).toBeHidden();
+    await expect(strip.locator(".prompt-status-entry")).toHaveCSS("opacity", "0");
     await page.mouse.move(1, 1);
-    await page.locator(".prompt-box-actions-row").hover();
+    await strip.hover();
     await strip.getByRole("button", { name: "固定扩展状态" }).click();
     await page.mouse.move(1, 1);
     await expect(strip.locator(".xterm-rows")).toContainText("ready");
@@ -987,7 +984,7 @@ test("Pi editor routes only foreground shortcuts, mirrors selections and preserv
       const body = route.request().postDataJSON();
       let result = { providers: [], models: [] };
       if (route.request().url().endsWith("/extension_command")) {
-        result = body.operation === "pending_opening" ? null : { instance: "home:shared", draftId: "home:shared", commands: [] };
+        result = body.operation === "pending_opening" ? null : { instance: body.workbenchSessionId, commands: [] };
       }
       if (route.request().url().endsWith("/session_ui")) {
         if (body.operation === "editor") {
@@ -1042,7 +1039,7 @@ test("Pi completions use the original provider and reject stale results, includi
       let result = { providers: [], models: [] };
       if (route.request().url().endsWith("/extension_command")) {
         result = body.operation === "pending_opening" ? null :
-          { instance: "home:shared", draftId: "home:shared", commands: [{ name: "choose", source: "extension" }] };
+          { instance: body.workbenchSessionId, commands: [{ name: "choose", source: "extension" }] };
       }
       if (route.request().url().endsWith("/session_ui")) {
         if (body.operation === "editor") {
@@ -1097,12 +1094,13 @@ test("session prompts can unblock startup and deliver delayed editor updates inl
     await routeFixtureApi(page, async route => {
       const body = route.request().postDataJSON();
       let result = { providers: [], models: [] };
+      if (route.request().url().endsWith("/workbench_session")) {
+        if (body.operation === "open") instance = "home:" + crypto.randomUUID();
+        if (body.operation === "select") await ready.promise;
+        result = { workbenchSessionId: instance, sessionBinding: crypto.randomUUID() };
+      }
       if (route.request().url().endsWith("/extension_command")) {
-        if (body.operation === "pending_opening") return route.fulfill({ json: { result: null } });
-        assert.equal(body.operation, "catalog");
-        instance = "home:" + body.openingId;
-        await ready.promise;
-        result = { instance, draftId: instance, commands: [] };
+        result = { instance: body.workbenchSessionId, commands: [] };
       }
       if (route.request().url().endsWith("/session_ui")) {
         if (body.operation === "respond") {
@@ -1111,11 +1109,11 @@ test("session prompts can unblock startup and deliver delayed editor updates inl
           if (body.key === ask.key) ready.resolve();
           result = null;
         } else {
-          result = { serial: [], graph: instance === body.instance ? pending : [] };
+          result = { serial: [], graph: instance === body.workbenchSessionId ? pending : [] };
         }
       }
       await route.fulfill({ json: { result } });
-    }, { sessionUi: true });
+    }, { sessionUi: true, workbenchSession: true });
     await page.goto('http://127.0.0.1:' + server.httpServer.address().port + '/__commands?ready');
     const panel = page.locator('.prompt-box-container > .prompt-session-panel[data-placement="above"]');
     const editor = page.locator(".prompt-box-textarea");
@@ -1174,8 +1172,7 @@ test("inline plugin forms retain their own edits across role and visibility chan
       const body = route.request().postDataJSON();
       let result = null;
       if (endpoint === "extension_command" && body.operation === "catalog") {
-        const id = body.draftId ?? "home:" + body.openingId;
-        result = { instance: id, draftId: id, commands: [] };
+        result = { instance: body.workbenchSessionId, commands: [] };
       } else if (endpoint === "session_ui" && body.operation === "respond") {
         answers.push([body.key, body.response]);
         for (const key of ["graph", "serial"]) pending[key] = pending[key].filter(row => row.key !== body.key);
@@ -1258,20 +1255,22 @@ test("Home session widgets follow both roles independently of commands and draft
   try {
     await routeFixtureApi(page, async route => {
       const command = route.request().url().split("/").at(-1);
-      const { operation, instance, repository, draftId, openingId } = route.request().postDataJSON();
+      const { operation, workbenchSessionId, repository } = route.request().postDataJSON();
       let result = { providers: [], models: [] };
+      if (workbenchSessionId) {
+        if (!homes.has(repository)) homes.set(repository, workbenchSessionId);
+        assert.equal(workbenchSessionId, homes.get(repository));
+      }
       if (command === "extension_command" && operation === "pending_opening") {
         return route.fulfill({ json: { result: null } });
       }
       if (command === "extension_command") {
         commands.push(operation);
-        const handle = draftId ?? "home:" + openingId;
-        if (!draftId) homes.set(repository, handle);
-        result = { instance: handle, draftId: handle, commands: [] };
+        result = { instance: workbenchSessionId, commands: [] };
       }
       if (command === "session_ui") {
         assert.equal(operation, "home");
-        assert.equal(instance, homes.get(repository));
+        assert.ok(workbenchSessionId?.startsWith('home:'));
         result = repository === "/project" ? display : { serial: [], graph: [] };
       }
       await route.fulfill({ json: { result } });
@@ -1335,7 +1334,7 @@ test("plugin status scrolls between tools and model without moving the composer 
       const endpoint = route.request().url().split("/").at(-1);
       const result = endpoint === "session_ui" ? { graph, serial: [] }
         : endpoint === "extension_command" && route.request().postDataJSON().operation === "pending_opening" ? null
-        : endpoint === "extension_command" ? { instance: "home:one", draftId: "home:one", commands: [] }
+        : endpoint === "extension_command" ? { instance: route.request().postDataJSON().workbenchSessionId, commands: [] }
         : { providers: [], models: [] };
       await route.fulfill({ json: { result } });
     }, { sessionUi: true });
@@ -1359,7 +1358,6 @@ test("plugin status scrolls between tools and model without moving the composer 
     assert.deepEqual(await layout(), before);
     const hide = strip.getByRole("button", { name: "隐藏扩展状态" });
     const pin = strip.getByRole("button", { name: "固定扩展状态" });
-    const bar = page.locator(".prompt-box-actions-row");
     const upload = strip.locator(".prompt-status-entry").filter({ hasText: "Uploading" });
     const pinIcon = upload.locator(".lucide-pin");
     await expect(hide).toHaveCSS("opacity", "0");
@@ -1372,26 +1370,34 @@ test("plugin status scrolls between tools and model without moving the composer 
     await hide.click();
     assert.equal(await pinIcon.evaluate(icon => icon.getAnimations().some(a =>
       a.effect.getKeyframes().some(frame => Number(frame.opacity) > 0))), false, "the pin cannot flash during dismissal");
-    await expect(strip).toBeHidden();
+    await expect(upload).toHaveCSS("opacity", "0");
+    assert.deepEqual(await strip.boundingBox(), rect, "the hidden hit target matches the rendered status");
     await expect(pinIcon).toHaveCSS("opacity", "0");
     await expect(pin).toHaveCount(0);
     await page.mouse.move(1, 1);
-    await bar.hover();
+    for (const selector of [".composer-tools-trigger", ".prompt-box-model-picker", ".prompt-box-send-btn"]) {
+      await page.locator(selector).hover();
+      await expect(upload).toHaveAttribute("data-state", "hidden");
+    }
+    const midY = rect.y + rect.height / 2;
+    await page.mouse.move(rect.x + rect.width + 2, midY);
+    await expect(upload).toHaveAttribute("data-state", "hidden");
+    await page.mouse.move(text.x + text.width / 2, midY);
     await expect(upload).toHaveCSS("opacity", "1");
     await expect(pin).toHaveCSS("opacity", "1");
     await expect(pinIcon).toHaveCSS("opacity", "1");
-    await page.mouse.move(1, 1);
-    await expect(strip).toBeHidden();
+    await page.mouse.move(rect.x + rect.width + 2, midY);
+    await expect(upload).toHaveCSS("opacity", "0");
     assert.deepEqual(await layout(), before);
     await strip.focus();
     await expect(pin).toBeVisible();
     await page.locator(".prompt-box-textarea").focus();
-    await expect(strip).toBeHidden();
+    await expect(upload).toHaveCSS("opacity", "0");
     graph = [{ ...graph[0], text: "Uploading 99%" }, { kind: "widget", key: "upload", below: true, lines: ["Connected"] }];
     const widget = strip.locator(".prompt-status-entry").filter({ hasText: "Connected" });
     await expect(widget).toBeVisible();
     await expect(upload).toBeHidden();
-    await bar.hover();
+    await strip.hover();
     await expect(upload).toHaveText("Uploading 99%");
     await pin.click();
     await page.mouse.move(1, 1);
@@ -1461,17 +1467,143 @@ test("session display ignores a late Run read after the composer changes owner",
   } finally { release.resolve(); await page.close(); }
 });
 
+test("a same-address restart retires the old Home opening, not the text or files in the editor", { timeout: 25_000 }, async () => {
+  const page = await browser.newPage();
+  const reply = Promise.withResolvers();
+  const oldInput = Promise.withResolvers();
+  const selected = [];
+  let epoch = fixtureEpoch;
+  try {
+    await routeFixtureApi(page, async route => {
+      const name = route.request().url().split("/").at(-1);
+      const body = route.request().postDataJSON();
+      const headers = { "x-pi-n-instance": epoch };
+      let result = {};
+      if (name === "workbench_session") {
+        assert.notEqual(body.operation, "release", "do not submit an old binding to the new backend");
+        result = { workbenchSessionId: body.workbenchSessionId ?? "home:" + crypto.randomUUID(),
+          sessionBinding: crypto.randomUUID() };
+        if (body.operation === "select") selected.push(result);
+      } else if (name === "session_ui") result = { serial: [], graph: [] };
+      else if (name === "extension_command") {
+        if (body.operation === "catalog") result = { instance: body.workbenchSessionId, commands: [] };
+        else {
+          assert.equal(body.operation, "pending_opening");
+          result = null;
+          if (epoch === fixtureEpoch) {
+            oldInput.resolve();
+            await reply.promise;
+            result = { instance: body.workbenchSessionId, ticket: crypto.randomUUID(), goal: "obsolete" };
+          }
+        }
+      } else if (name === "list_files") result = { files: [] };
+      else if (name === "provider_auth") result = { providers: [], models: [] };
+      return route.fulfill({ json: { result }, headers });
+    }, { workbenchSession: true, sessionUi: true, pendingOpening: true });
+    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?ready`);
+    await oldInput.promise;
+    const input = page.locator("textarea").first();
+    await input.fill("local input");
+    await page.locator('input[type="file"]').first().setInputFiles({
+      name: "local.txt", mimeType: "text/plain", buffer: Buffer.from("local"),
+    });
+    const badge = page.locator(".prompt-box-file-badge");
+    await expect(badge).toContainText("local.txt");
+    epoch = crypto.randomUUID();
+    await page.evaluate(async () => {
+      const { workspaceCatalog } = await import("/src/services/backend/catalog.ts");
+      await workspaceCatalog.listFiles("/probe", true);
+    });
+    await expect.poll(() => selected.length).toBe(2);
+    assert.notEqual(selected[0].workbenchSessionId, selected[1].workbenchSessionId);
+    reply.resolve();
+    await expect(input).toHaveValue("local input");
+    await expect(badge).toContainText("local.txt");
+    await expect(page.locator("output")).toContainText('"calls":[]');
+    await badge.locator("button").click();
+    await input.press("Enter");
+    await expect.poll(async () => JSON.parse(await page.locator("output").textContent()).calls)
+      .toEqual([{ prompt: "local input", ...selected[1] }]);
+  } finally { reply.resolve(); await page.close(); }
+});
+
+test("a transient workbench selection refusal retries only select on the same Home", { timeout: 15000 }, async () => {
+  const page = await browser.newPage({ locale: 'en-US' });
+  const writes = [];
+  const opened = { workbenchSessionId: 'home:' + crypto.randomUUID(), sessionBinding: crypto.randomUUID() };
+  const selected = { ...opened, sessionBinding: crypto.randomUUID() };
+  try {
+    await routeFixtureApi(page, async route => {
+      const body = route.request().postDataJSON();
+      let result = { providers: [], models: [] };
+      if (route.request().url().endsWith('/workbench_session')) {
+        writes.push(body);
+        if (writes.length === 2) return route.fulfill({ status: 409, json: { errorInfo: {
+          code: 'SESSION_IN_USE', message: 'still busy', retryable: false,
+        } } });
+        result = body.operation === 'open' ? opened : selected;
+      }
+      await route.fulfill({ json: { result } });
+    }, { workbenchSession: true });
+    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?ready`);
+    const input = page.locator('textarea').first();
+    await input.fill('do not lose this');
+    const retry = page.locator('.landing-delivery-warning').getByRole('button', { name: 'Retry', exact: true });
+    await expect(retry).toBeVisible({ timeout: 2500 });
+    await retry.click();
+    await expect.poll(() => writes.map(w => w.operation)).toEqual(['open', 'select', 'select']);
+    assert.equal(writes[2].sessionBinding, opened.sessionBinding);
+    assert.equal(writes[2].refresh, undefined);
+    await expect(page.locator('.landing-delivery-warning')).toHaveCount(0);
+    await expect(input).toHaveValue('do not lose this');
+    await input.press('Enter');
+    await expect.poll(async () => JSON.parse(await page.locator('output').textContent()).calls)
+      .toEqual([{ prompt: 'do not lose this', ...selected }]);
+  } finally { await page.close(); }
+});
+
+test("a leaving page relinquishes its own workbench references but a cached page keeps them", async () => {
+  const page = await browser.newPage();
+  const writes = [];
+  try {
+    page.on('request', request => {
+      if (request.url().endsWith('/workbench_session')) writes.push(request.postDataJSON());
+    });
+    await routeFixtureApi(page, route => route.fulfill({ json: { result: { providers: [], models: [] } } }));
+    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?ready`);
+    await expect.poll(() => writes.filter(w => w.operation === 'select').length).toBe(1);
+    await page.getByText('Switch project', {exact:true}).click();
+    await expect.poll(() => writes.filter(w => w.operation === 'select').length).toBe(2);
+    const leave = persisted => page.evaluate(persisted =>
+      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted })), persisted);
+    await leave(true);
+    assert.ok(!writes.some(w => w.operation === 'abandon'));
+    await leave(false);
+    await expect.poll(() => writes.filter(w => w.operation === 'abandon').length, {timeout: 2500}).toBe(1);
+    assert.deepEqual(writes.find(w => w.operation === 'abandon').leaseIds,
+      writes.filter(w => w.operation === 'open').map(w => w.leaseId));
+  } finally { await page.close(); }
+});
+
 test("Home shares one identity across modes and keeps each project separate", async () => {
   const page = await browser.newPage();
   try {
     const executed = [];
+    const selections = new Map();
+    page.on("request", request => {
+      if (request.url().endsWith("/workbench_session")) {
+        const data = request.postDataJSON();
+        if (data.operation === "select") selections.set(data.workbenchSessionId, data);
+      }
+    });
     await routeFixtureApi(page, async route => {
-      const { operation, model, home, draftId, mode, instance } = route.request().postDataJSON();
+      const { operation, model, workbenchSessionId, sessionBinding, mode, instance } = route.request().postDataJSON();
       let result = {};
       if (route.request().url().endsWith("/provider_auth")) result = { providers: [], models: [] };
       if (route.request().url().endsWith("/extension_command")) {
-        if (operation === "catalog") result = { instance: draftId ?? `home:${mode}`, draftId: draftId ?? `home:${mode}`, commands: [{ name: "codex-fast", source: "extension" }] };
-        if (operation === "execute") executed.push({ model, home, instance, mode });
+        assert.equal(model, undefined);
+        if (operation === "catalog") result = { instance: workbenchSessionId, commands: [{ name: "codex-fast", source: "extension" }] };
+        if (operation === "execute") executed.push({ model: selections.get(instance).model, instance, sessionBinding, mode });
         if (operation === "poll") {
           const times = executed.filter(call => call.mode === executed.at(-1).mode).length;
           result = { status: "complete", events: [{ method: "notify", message: `Fast mode ${times === 2 ? 'disabled' : 'enabled'} (${executed.at(-1).model}).` }] };
@@ -1479,7 +1611,7 @@ test("Home shares one identity across modes and keeps each project separate", as
       }
       await route.fulfill({ json: { result } });
     });
-    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands`);
+    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?ready`);
     const composer = page.locator("textarea").first();
     const notice = page.locator('.prompt-command-notice[role="status"]');
     for (const [button, expected] of [[null, "enabled (test/one)"], ["Apply newer settings", "disabled (test/two)"], ["Switch mode", "enabled (test/one)"]]) {
@@ -1489,20 +1621,27 @@ test("Home shares one identity across modes and keeps each project separate", as
       await composer.press("Enter");
       await expect(notice).toHaveText(`Fast mode ${expected}.`);
     }
-    assert.deepEqual(executed, [{ model: "test/one", home: true, instance: "home:graph", mode: "graph" },
-      { model: "test/two", home: true, instance: "home:graph", mode: "graph" }, { model: "test/one", home: true, instance: "home:graph", mode: "serial" }]);
+    const first = executed[0].instance;
+    assert.ok(first.startsWith("home:"));
+    assert.deepEqual(executed.map(({ model, instance, mode }) => [model, instance, mode]),
+      [["test/one", first, "graph"], ["test/two", first, "graph"], ["test/one", first, "serial"]]);
+    assert.equal(new Set(executed.map(call => call.sessionBinding)).size, 3);
     const send = async text => { await composer.fill(text); await composer.press('Enter'); await expect(composer).toHaveValue(''); };
     const switchProject = () => page.getByRole('button', { name: 'Switch project', exact: true }).click();
     await switchProject();
     await send('other');
     await switchProject();
     await send('first');
-    assert.deepEqual(JSON.parse(await page.locator('output').textContent()).calls,
-      [{ prompt: 'other' }, { prompt: 'first', extensionDraftId: 'home:graph' }]);
+    const [other, original] = JSON.parse(await page.locator("output").textContent()).calls;
+    assert.notEqual(other.workbenchSessionId, first);
+    assert.equal(other.prompt, "other");
+    assert.equal(selections.get(other.workbenchSessionId).repository, "/other-project");
+    assert.ok(other.sessionBinding);
+    assert.deepEqual(original, { prompt: "first", workbenchSessionId: first, sessionBinding: executed[2].sessionBinding });
   } finally { await page.close(); }
 });
 
-test("Home listener retries reads and replaces an expired unused session without touching the draft", { timeout: 20000 }, async () => {
+test("Home listener retries reads and requires explicit replacement of a missing session without touching the draft", { timeout: 20000 }, async () => {
   const page = await browser.newPage({ locale: "zh-CN" });
   const first = Promise.withResolvers(), release = Promise.withResolvers();
   const catalogs = [], probes = [];
@@ -1512,18 +1651,17 @@ test("Home listener retries reads and replaces an expired unused session without
       const body = route.request().postDataJSON();
       if (body.operation === "catalog") {
         catalogs.push(body);
-        const instance = "home:" + body.openingId;
-        return route.fulfill({ json: { result: { instance, draftId: instance, commands: [] } } });
+        return route.fulfill({ json: { result: { instance: body.workbenchSessionId, commands: [] } } });
       }
       assert.equal(body.operation, "pending_opening");
-      probes.push(body.instance);
+      probes.push({ workbenchSessionId: body.workbenchSessionId, sessionBinding: body.sessionBinding });
       if (probes.length === 1) {
         first.resolve();
         await release.promise;
         return route.fulfill({ status: 503, json: { error: "temporary failure" } });
       }
       if (probes.length === 2) return route.fulfill({ status: 404, json: { errorInfo: {
-        code: "NOT_FOUND", message: "private expired session", retryable: false,
+        code: "SESSION_NOT_FOUND", message: "private expired session", retryable: false,
       } } });
       return route.fulfill({ json: { result: null } });
     }, { pendingOpening: true });
@@ -1532,17 +1670,20 @@ test("Home listener retries reads and replaces an expired unused session without
     await first.promise;
     await input.fill("保留草稿");
     release.resolve();
+    const restart = page.getByRole("button", { name: "新建会话" });
+    await expect(restart).toBeVisible();
+    assert.equal(catalogs.length, 0);
+    assert.deepEqual(probes[0], probes[1]);
+    await restart.click();
     await expect.poll(() => probes.length).toBeGreaterThanOrEqual(3);
-    assert.equal(catalogs.length, 2);
-    assert.equal(catalogs[1].draftId, undefined);
-    assert.equal(probes[0], probes[1]);
-    assert.notEqual(probes[1], probes[2]);
+    assert.equal(catalogs.length, 0);
+    assert.notEqual(probes[1].workbenchSessionId, probes[2].workbenchSessionId);
     await expect(input).toHaveValue("保留草稿");
     await expect(page.locator(".prompt-command-notice")).toHaveCount(0);
     await expect(page.locator("output")).toContainText('"calls":[]');
     await input.press("Enter");
     await expect.poll(async () => JSON.parse(await page.locator("output").textContent()).calls)
-      .toEqual([{ prompt: "保留草稿", extensionDraftId: probes[2] }]);
+      .toEqual([{ prompt: "保留草稿", ...probes[2] }]);
   } finally { release.resolve(); await page.close(); }
 });
 
@@ -1555,9 +1696,10 @@ test("Home listener leaves used plugin state for explicit revalidation and never
       const body = route.request().postDataJSON();
       let result = null;
       if (body.operation === "catalog") {
-        if (!body.draftId) starts++;
-        result = used ? { draftExpired: true } :
-          { instance: "home:plugin", draftId: "home:plugin", commands: [{ name: "sample", source: "extension" }] };
+        if (!starts) starts = body.workbenchSessionId;
+        assert.equal(body.workbenchSessionId, starts);
+        if (used) return route.fulfill({ status: 409, json: { errorInfo: { code: "SESSION_CONTINUITY_LOST", message: "secret" } } });
+        result = { instance: body.workbenchSessionId, commands: [{ name: "sample", source: "extension" }] };
       } else if (body.operation === "execute") {
         executions++;
         result = { status: "pending" };
@@ -1566,7 +1708,7 @@ test("Home listener leaves used plugin state for explicit revalidation and never
         result = { status: "complete", events: [] };
       } else if (body.operation === "pending_opening" && used) {
         expirations++;
-        return route.fulfill({ status: 404, json: { errorInfo: { code: "NOT_FOUND", message: "secret" } } });
+        return route.fulfill({ status: 409, json: { errorInfo: { code: "SESSION_CONTINUITY_LOST", message: "secret" } } });
       }
       return route.fulfill({ json: { result } });
     }, { pendingOpening: true });
@@ -1579,9 +1721,10 @@ test("Home listener leaves used plugin state for explicit revalidation and never
     await expect.poll(() => expirations).toBeGreaterThan(0);
     await expect(page.locator(".prompt-command-notice")).toHaveCount(0);
     await input.fill("/");
-    await expect(page.locator(".prompt-box-suggestions-list [role=status]")).toContainText("扩展会话已失效");
+    await expect(page.locator(".prompt-box-suggestions-list [role=status]")).toContainText("当前会话已失效");
     assert.equal(executions, 1);
-    assert.equal(starts, 1);
+    assert.ok(starts.startsWith("home:"));
+    await expect(page.getByRole("button", { name: "新建会话" })).toBeVisible();
     await expect(page.locator("output")).toContainText('"calls":[]');
   } finally { await page.close(); }
 });
@@ -1595,7 +1738,7 @@ test("Home listener distinguishes background failures from catalog errors and re
       const body = route.request().postDataJSON();
       if (body.operation === "catalog") {
         if (mismatch) return route.fulfill({ status: 415, json: { error: "private server details" } });
-        return route.fulfill({ json: { result: { instance: "home:one", draftId: "home:one", commands: [] } } });
+        return route.fulfill({ json: { result: { instance: body.workbenchSessionId, commands: [] } } });
       }
       assert.equal(body.operation, "pending_opening");
       if (++reads === 1) return route.fulfill({ status: 400, json: { error: "private plugin details" } });
@@ -1619,24 +1762,26 @@ test("Home listener distinguishes background failures from catalog errors and re
 test("Home accepts one prepared extension turn without a previous slash command", async () => {
   const page = await browser.newPage();
   const calls = [];
-  const instance = "home:startup";
+  const ticket = crypto.randomUUID();
+  let owner;
   try {
     await routeFixtureApi(page, async route => {
       const body = route.request().postDataJSON();
       let result = { providers: [], models: [] };
       if (route.request().url().endsWith("/extension_command")) {
         calls.push(body.operation);
-        if (body.operation === "catalog") result = { instance, draftId: instance, commands: [] };
+        if (body.operation === "catalog") result = { instance: body.workbenchSessionId, commands: [] };
         else if (body.operation === "pending_opening") {
-          assert.equal(body.instance, instance);
-          result = { instance, ticket: instance + "/opening", goal: "input after hooks" };
+          owner = { workbenchSessionId: body.workbenchSessionId, sessionBinding: body.sessionBinding };
+          result = { instance: owner.workbenchSessionId, ticket, goal: "input after hooks" };
         }
       }
       await route.fulfill({ json: { result } });
     }, { pendingOpening: true });
     await page.goto("http://127.0.0.1:" + server.httpServer.address().port + "/__commands?ready&intent=1");
-    await expect.poll(async () => JSON.parse(await page.locator("output").innerText()).calls)
-      .toEqual([{ prompt: "input after hooks", extensionDraftId: instance + "/opening", literalSlash: true }]);
+    await expect.poll(async () => JSON.parse(await page.locator("output").innerText()).calls.length).toBe(1);
+    assert.deepEqual(JSON.parse(await page.locator("output").innerText()).calls,
+      [{ prompt: "input after hooks", ...owner, openingTicket: ticket, literalSlash: true }]);
     assert.ok(calls.every(operation => operation === "catalog" || operation === "pending_opening"));
   } finally { await page.close(); }
 });
@@ -1644,40 +1789,47 @@ test("Home accepts one prepared extension turn without a previous slash command"
 test("Home selects the role before a native extension starts one user turn", { timeout: 30000 }, async () => {
   for (const mode of ["serial", "graph"]) {
     const page = await browser.newPage();
-    const catalogs = [], calls = [];
+    const catalogs = [], calls = [], ticket = crypto.randomUUID();
     const first = Promise.withResolvers(), release = Promise.withResolvers();
     try {
       await routeFixtureApi(page, async route => {
         const body = route.request().postDataJSON();
         let result = { providers: [], models: [] };
+        if (route.request().url().endsWith("/workbench_session")) {
+          if (body.operation === "select") { first.resolve(); await release.promise; }
+          result = { workbenchSessionId: body.workbenchSessionId ?? "home:" + crypto.randomUUID(),
+            sessionBinding: crypto.randomUUID() };
+        }
         if (route.request().url().endsWith("/extension_command")) {
           if (body.operation === "catalog") {
             catalogs.push(body);
-            if (catalogs.length === 1) { first.resolve(); await release.promise; }
-            result = { instance: "home:one", draftId: "home:one", commands: [{ name: "sample", source: "extension" }] };
+            result = { instance: body.workbenchSessionId, commands: [{ name: "sample", source: "extension" }] };
           } else if (body.operation === "pending_opening") {
             result = null;
           } else {
             calls.push(body);
             result = body.operation === "poll"
-              ? { status: "complete", events: [], opening: { instance: "home:one", ticket: "home:one/ticket", goal: "expanded by Pi" } }
+              ? { status: "complete", events: [], opening: { instance: body.instance, ticket, goal: "expanded by Pi" } }
               : { status: "pending" };
           }
         }
         await route.fulfill({ json: { result } });
-      });
+      }, { workbenchSession: true });
       await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?ready&intent=1`);
       const input = page.locator("textarea").first();
       await first.promise;
       if (mode === "serial") await page.getByText("Switch mode").click();
-      release.resolve();
-      await expect.poll(() => catalogs.at(-1)?.mode).toBe(mode);
       await input.fill("/sample private");
       await input.press("Enter");
-      await expect.poll(async () => JSON.parse(await page.locator("output").textContent()).calls)
-        .toEqual([{ prompt: "expanded by Pi", extensionDraftId: "home:one/ticket", literalSlash: true }]);
-      assert.equal(catalogs.filter(c => !c.draftId).length, 1);
-      assert.ok(catalogs.slice(1).every(c => c.draftId === "home:one"));
+      assert.equal(catalogs.length, 0);
+      release.resolve();
+      await expect.poll(() => catalogs.at(-1)?.mode).toBe(mode);
+      await expect.poll(async () => JSON.parse(await page.locator("output").textContent()).calls.length).toBe(1);
+      const { workbenchSessionId, sessionBinding } = catalogs.at(-1);
+      assert.deepEqual(JSON.parse(await page.locator("output").textContent()).calls,
+        [{ prompt: "expanded by Pi", workbenchSessionId, sessionBinding, openingTicket: ticket, literalSlash: true }]);
+      assert.ok(catalogs.every(c => c.workbenchSessionId === workbenchSessionId));
+      assert.ok(calls.every(c => c.instance === workbenchSessionId && c.sessionBinding === sessionBinding));
       assert.deepEqual(calls.map(c => c.operation), ["execute", "poll"]);
       assert.equal(calls[0].mode, mode);
     } finally { release.resolve(); await page.close(); }
@@ -1688,7 +1840,8 @@ test("a late Home turn survives its command but cannot replace another role or a
   const page = await browser.newPage();
   const reply = Promise.withResolvers();
   const request = Promise.withResolvers();
-  const modes = [];
+  const modes = [], ticket = crypto.randomUUID();
+  let owner;
   let executions = 0;
   try {
     await routeFixtureApi(page, async route => {
@@ -1696,12 +1849,13 @@ test("a late Home turn survives its command but cannot replace another role or a
       let result = { providers: [], models: [] };
       if (route.request().url().endsWith("/extension_command")) {
         if (body.operation === "catalog") {
-          modes.push(body.mode);
-          result = { instance: "home:shared", draftId: "home:shared", commands: [{ name: "later", source: "extension" }] };
+          result = { instance: body.workbenchSessionId, commands: [{ name: "later", source: "extension" }] };
         } else if (body.operation === "pending_opening") {
+          modes.push(body.mode);
           request.resolve();
           await reply.promise;
-          result = body.mode === "graph" ? { instance: "home:shared", ticket: "home:shared/late", goal: "later turn" } : null;
+          owner = { workbenchSessionId: body.workbenchSessionId, sessionBinding: body.sessionBinding };
+          result = body.mode === "graph" ? { instance: body.workbenchSessionId, ticket, goal: "later turn" } : null;
         } else {
           if (body.operation === "execute") executions++;
           result = { status: "complete", events: [] };
@@ -1726,7 +1880,8 @@ test("a late Home turn survives its command but cannot replace another role or a
     await toggle.click();
     await expect.poll(() => modes.at(-1)).toBe("graph");
     await expect(input).toHaveValue("a newer draft");
-    await expect.poll(calls).toEqual([{ prompt: "later turn", extensionDraftId: "home:shared/late", literalSlash: true }]);
+    await expect.poll(async () => (await calls()).length).toBe(1);
+    assert.deepEqual(await calls(), [{ prompt: "later turn", ...owner, openingTicket: ticket, literalSlash: true }]);
     await expect(input).toHaveValue("a newer draft");
     assert.equal(executions, 1);
   } finally { reply.resolve(); await page.close(); }
@@ -1845,18 +2000,18 @@ test('Fast bolt toggles independently inside the OpenAI/Codex model picker witho
         } else {
           assert.equal(body.operation, 'fast_status');
           if (holdStatus) { pendingStatus = route; return; }
-          result = { mode: enabled ? modes.get(body.runId ?? body.draftId) ?? 'off' : null };
+          result = { mode: enabled ? modes.get(body.runId ?? body.workbenchSessionId) ?? 'off' : null };
         }
       }
       if (url.endsWith('/extension_command') || url.endsWith('/composer_command')) {
         const home = url.endsWith('/extension_command');
         if (!home) assert.equal(body.planningId, 'plan-A');
         if (body.operation === 'catalog') result = {
-          instance: home ? 'home:draft' : 'live', draftId: home ? 'home:draft' : undefined,
+          instance: home ? body.workbenchSessionId : 'live',
           commands: ['fast', 'ultra'].map(name => ({ name, source: 'extension', action: name === 'fast' ? 'speed' : 'alternateSpeed' })),
         };
         if (body.operation === 'execute') {
-          const scope = body.runId ?? body.draftId;
+          const scope = body.runId ?? body.instance;
           executions.push([scope, body.text]);
           modes.set(scope, body.text === '/fast off' ? 'off' : body.text === '/ultra' ? 'ultra' : 'fast');
           if (executions.length === 1) { firstToggle = route; return; }
@@ -1880,7 +2035,7 @@ test('Fast bolt toggles independently inside the OpenAI/Codex model picker witho
       await composer.press('Enter');
       await expect(composer).toHaveValue('');
     };
-    await page.goto(base);
+    await page.goto(base + '?ready');
     const switchMode = page.getByRole('button', { name: 'Switch mode' });
     await switchMode.click(); // Direct supplies the shared model, not the Planner's thinking level.
     await submit('/model openai/gpt');
@@ -1950,7 +2105,8 @@ test('Fast bolt toggles independently inside the OpenAI/Codex model picker witho
     const panel = page.locator('.prompt-box-container > .prompt-session-panel[data-placement="above"]');
     const notice = panel.locator('.prompt-command-notice');
     await expect(page.locator('.prompt-command-notice')).toHaveCount(0);
-    assert.deepEqual(executions, [['home:draft', '/fast on']]);
+    assert.deepEqual(executions, [[firstToggle.request().postDataJSON().instance, '/fast on']]);
+    assert.ok(executions[0][0].startsWith('home:'));
     await submit('/model other/gpt');
     await expect(toggle).toHaveCount(0);
     await submit('/model openai-codex/gpt');
@@ -2109,39 +2265,41 @@ test('Fast in an idle Compile composer targets its Run and never sends a model p
 test('Home exists before a command and an ordinary first message adopts its session', async () => {
   const page = await browser.newPage();
   try {
-    const catalogs = [];
-    let expired = false;
+    const catalogs = [], selections = [];
+    page.on("request", request => {
+      if (request.url().endsWith("/workbench_session")) selections.push(request.postDataJSON());
+    });
     await routeFixtureApi(page, async route => {
       const body = route.request().postDataJSON();
       let result = {};
       if (route.request().url().endsWith('/provider_auth')) result = { providers: [], models: [] };
       if (route.request().url().endsWith('/extension_command') && body.operation === 'catalog') {
         catalogs.push(body);
-        const instance = body.draftId ?? `home:${catalogs.length}`;
-        result = body.draftId && expired ? { draftExpired: true } : {
-          instance, draftId: instance, commands: [{ name: `preview-${catalogs.length}`, source: 'extension' }],
+        result = {
+          instance: body.workbenchSessionId, commands: [{ name: `preview-${catalogs.length}`, source: 'extension' }],
         };
       }
       await route.fulfill({ json: { result } });
     });
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?ready`);
     const composer = page.locator('textarea').first();
-    await expect.poll(() => catalogs.length).toBe(1);
+    await expect.poll(() => selections.map(s => s.operation)).toEqual(["open", "select"]);
+    assert.equal(catalogs.length, 0);
     await expect(page.locator('output')).toContainText('"calls":[]');
     await composer.fill('/');
-    await expect(page.getByText('/preview-2', { exact: true })).toBeVisible();
+    await expect(page.getByText('/preview-1', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: '刷新指令', exact: true }).click();
-    await expect(page.getByText('/preview-3', { exact: true })).toBeVisible();
-    assert.equal(catalogs[2].refresh, true);
+    await expect(page.getByText('/preview-2', { exact: true })).toBeVisible();
+    assert.equal(catalogs[1].refresh, undefined);
+    assert.equal(selections.at(-1).refresh, true);
+    assert.notEqual(catalogs[1].sessionBinding, catalogs[0].sessionBinding);
     await composer.fill('normal message');
     await composer.press('Enter');
     const calls = async () => JSON.parse(await page.locator('output').textContent()).calls;
-    await expect.poll(calls).toEqual([{ prompt: 'normal message', extensionDraftId: 'home:1' }]);
-    expired = true;
-    await composer.fill('/');
-    await expect(page.getByText('/preview-5', { exact: true })).toBeVisible();
-    assert.equal(catalogs[3].draftId, 'home:1');
-    assert.equal(catalogs[4].draftId, undefined, 'an unused session may be rediscovered after eviction');
+    const { workbenchSessionId, sessionBinding } = catalogs[1];
+    await expect.poll(calls).toEqual([{ prompt: 'normal message', workbenchSessionId, sessionBinding }]);
+    assert.equal(catalogs.length, 2, 'ordinary messages do not refresh the command catalog');
+    assert.equal(selections.filter(s => s.operation === 'open').length, 1);
   } finally { await page.close(); }
 });
 
@@ -2496,13 +2654,14 @@ test("a delayed Home command catalog cannot replace the session or clear newer t
       if (body.operation === "execute") executed.push(body);
       return route.fulfill({ json: { result: { providers: [], models: [], status: "complete", events: [] } } });
     });
-    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?replace`);
+    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?replace&ready`);
     const input = page.locator("textarea").first();
     await input.fill("/inspect private");
     await input.press("Enter");
     await expect.poll(() => !!catalog).toBe(true);
     await page.getByRole("button", { name: "Replace draft" }).click();
-    await catalog.fulfill({ json: { result: { instance: "home:old", draftId: "home:old", commands: [{ name: "inspect" }] } } });
+    const { workbenchSessionId, sessionBinding } = catalog.request().postDataJSON();
+    await catalog.fulfill({ json: { result: { instance: workbenchSessionId, commands: [{ name: "inspect" }] } } });
     await expect(input).toBeEnabled();
     await expect(input).toHaveValue("newer draft");
     // A menu handle can be reused, but its catalog cannot silently swap drafts.
@@ -2510,15 +2669,15 @@ test("a delayed Home command catalog cannot replace the session or clear newer t
     await input.fill("/inspect private");
     await input.press("Enter");
     await expect.poll(() => catalog !== previous).toBe(true);
-    assert.equal(catalog.request().postDataJSON().draftId, "home:old");
-    await catalog.fulfill({ json: { result: { instance: "foreign", draftId: "foreign", commands: [{ name: "inspect" }] } } });
+    assert.equal(catalog.request().postDataJSON().workbenchSessionId, workbenchSessionId);
+    await catalog.fulfill({ json: { result: { instance: "foreign", commands: [{ name: "inspect" }] } } });
     await expect(page.locator('.prompt-command-notice[role="alert"]')).toContainText("重试");
     await expect(input).toHaveValue("/inspect private");
     await input.fill("newer draft");
     await input.press("Enter");
     await expect(input).toHaveValue("");
     assert.deepEqual(executed, []);
-    assert.deepEqual(JSON.parse(await page.locator("output").textContent()).calls, [{ prompt: "newer draft", extensionDraftId: "home:old" }]);
+    assert.deepEqual(JSON.parse(await page.locator("output").textContent()).calls, [{ prompt: "newer draft", workbenchSessionId, sessionBinding }]);
   } finally { await page.close(); }
 });
 

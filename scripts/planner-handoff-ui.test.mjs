@@ -152,7 +152,8 @@ async function openFollowUp({ repository, firstRead = "ready", receipt }) {
         startOffset: body.offset ?? 0, nextOffset: 0, totalBytes: 0, complete: true, status: "completed" }; break;
       default: result = {};
     }
-    return route.fulfill({ json: { result }, headers: receipt ? { "x-pi-n-instance": "11111111-2222-4333-8444-555555555555" } : {} });
+    // Workbench startup, the stream and receipt reads use one backend epoch.
+    return route.fulfill({ json: { result } });
   });
   await page.goto(origin, { waitUntil: "networkidle" });
   await page.locator('[data-run-id="handoff-run"]').click();
@@ -785,7 +786,7 @@ test("a first-launch Planner sends only to its SSE admission and blocks missing 
     }
     const results = {
       bootstrap: { config, snapshot: empty, runs: [], conversations: [], dataPath: "/mock" },
-      extension_command: { instance: "home", draftId: "home", commands: [] },
+      extension_command: { instance: body.workbenchSessionId, commands: [] },
       snapshot_if_changed: { version: body.version ?? "", snapshot: null, busy: true },
       list_plannings: [],
       get_file_changes: fixtureFileChanges(body), repository_status: { repository: config.repository, valid: true },

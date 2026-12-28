@@ -31,6 +31,7 @@ mod disk;
 pub(crate) use context::{startup_settings, AppContext};
 mod retention;
 mod execution;
+mod first_turn;
 mod feedback;
 mod input;
 mod messaging;
@@ -45,6 +46,7 @@ mod slots;
 mod workspaces;
 mod worker;
 pub use worker::{perform, perform_with_merger, NodeResult};
+pub(crate) use worker::perform_dispatched;
 pub(crate) use result::perform_result;
 
 #[path = "feedback_continuation.rs"]
@@ -78,6 +80,8 @@ pub struct ManualNodeRequest {
 pub struct Job {
     // Cloning a Job must not extend its reservation past Prepared/Failed.
     checkout_ticket: Option<disk::Ticket>,
+    // A clone carries a requirement, never the right to consume a Pi host.
+    requires_first_turn: bool,
     pub execution: Execution,
     pub agent_kind: engine::AgentKind,
     /// Batch inputs are fully resolved by the scheduler, including an empty
@@ -207,6 +211,8 @@ pub struct RuntimeProjection {
 /// A host can reserve identities across a selection commit. Standalone runtimes
 /// need neither a service registry nor an HTTP server.
 pub(crate) trait RunBinding: Send {
+    #[cfg(not(feature = "fixture"))]
+    fn retain_first_turn(&self, retain: bool);
     fn rebind_after(
         &mut self,
         root: &Path,
@@ -217,6 +223,10 @@ pub(crate) trait RunBinding: Send {
 
 pub struct Runtime {
     pub store: Store,
+    // Only the pending Direct launch owns this capability. It is not
+    // cloneable job metadata or part of any snapshot.
+    #[cfg(not(feature = "fixture"))]
+    first_turn: Option<engine::home::FirstTurnBinding>,
     projection: RuntimeProjection,
     run_binding: Option<Box<dyn RunBinding>>,
     deferred_sidecar: Option<crate::file_changes::DeferredSidecar>,
@@ -299,6 +309,8 @@ impl Runtime {
         }
         let mut runtime = Self {
             store,
+            #[cfg(not(feature = "fixture"))]
+            first_turn: None,
             projection: RuntimeProjection { state },
             epoch: Uuid::new_v4(),
             cache: Default::default(),
@@ -329,11 +341,17 @@ impl Runtime {
         if let Some(binding) = &mut self.run_binding {
             binding.rebind_after(&self.root, &next.run_id, &|| Ok(()))?;
         }
+        self.install_projection(next);
+        Ok(())
+    }
+
+    fn install_projection(&mut self, next: Snapshot) {
         if next.run_id != self.state.run_id {
+            #[cfg(not(feature = "fixture"))]
+            self.retire_first_turn();
             self.disk_permits.clear();
         }
         self.projection.state = next;
-        Ok(())
     }
 
     /// Initialize a detached projection, never a registered Service.
@@ -699,6 +717,10 @@ impl Runtime {
             options,
         )?;
         if has_non_output {
+            #[cfg(not(feature = "fixture"))]
+            if self.first_turn.is_some() && matches!(self.state.phase, RunPhase::Rejected | RunPhase::Completed | RunPhase::PlanningFailed) {
+                self.retire_first_turn();
+            }
             let events = &self.projection.state.events[prior..];
             if !self.disk_permits.is_empty() {
                 for event in events {

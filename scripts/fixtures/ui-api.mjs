@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { BROWSER_API_MEDIA_TYPE } from "../../src/services/apiContract.generated.ts";
 import { executionFixture } from "./execution.ts";
 import { fixtureConfig } from "./run-snapshot.ts";
@@ -81,7 +81,7 @@ function fixtureResult(command, request, result) {
 
 // One synthetic sidecar per fixture. Keep probes separate from business
 // handlers (including stalled bootstrap and held stream replies).
-export function routeFixtureApi(target, handler, { sessionUi = false, pendingOpening = false } = {}) {
+export function routeFixtureApi(target, handler, { sessionUi = false, pendingOpening = false, workbenchSession = false } = {}) {
   return target.route("**/api/*", route => {
     const request = route.request();
     const headers = request.headers();
@@ -97,6 +97,26 @@ export function routeFixtureApi(target, handler, { sessionUi = false, pendingOpe
         ...options.headers,
       },
     });
+    // Fixtures testing the session lifecycle opt into handling it themselves.
+    // Otherwise issue real-shaped, separate logical IDs and selection bindings.
+    if (command === "workbench_session" && !workbenchSession) {
+      assert.ok(headers["x-pi-n-operation"]);
+      const { operation, workbenchSessionId, sessionBinding, mode, leaseId, leaseIds } = request.postDataJSON();
+      if (operation === "abandon") {
+        assert.ok(leaseIds.length && leaseIds.length <= 256 && leaseIds.every(id => typeof id === 'string'));
+        return fulfill({ json: { result: null } });
+      }
+      if (operation === "open") {
+        assert.ok(leaseId);
+        assert.equal(workbenchSessionId, undefined);
+        return fulfill({ json: { result: { workbenchSessionId: "home:" + randomUUID(), sessionBinding: randomUUID() } } });
+      }
+      assert.ok(workbenchSessionId?.startsWith("home:") && sessionBinding);
+      if (operation === "release") return fulfill({ json: { result: null } });
+      assert.equal(operation, "select");
+      assert.ok(mode === "serial" || mode === "graph");
+      return fulfill({ json: { result: { workbenchSessionId, sessionBinding: randomUUID() } } });
+    }
     // Most fixtures have no running Pi. Keep background display reads out of
     // command/receipt assertions unless the fixture supplies its own display.
     if (command === "extension_command" && !pendingOpening && request.postDataJSON().operation === "pending_opening") {

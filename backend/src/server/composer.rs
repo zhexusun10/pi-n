@@ -287,11 +287,11 @@ fn queue_action(
     if send_now && selected.is_none() {
         return Err("Missing queued message ID".into());
     }
-    if selected.as_deref().is_some_and(|id| !canonical_queue_id(id)) {
+    if selected.as_deref().is_some_and(|id| !commands::input::canonical_uuid(id)) {
         return Err("Invalid queued message ID".into());
     }
     let request_id: String = argument(body, "requestId")?;
-    if !canonical_queue_id(&request_id) {
+    if !commands::input::canonical_uuid(&request_id) {
         return Err("Invalid queue action request ID".into());
     }
     // Serialize queue actions, but never hold the Run mutex while awaiting Pi.
@@ -506,10 +506,6 @@ fn recover_stopped(
         Some(WithdrawalReceipt { request_id, node: Some(node.to_owned()), scope, seal: None }),
     )?;
     withdrawal_reply(body, &runtime, &messages, request.owner, QueueAction::RecoverStopped)
-}
-
-pub(super) fn canonical_queue_id(id: &str) -> bool {
-    Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
 }
 
 fn cleared_messages(mut result: Value) -> Result<Vec<RemovedInput>, String> {

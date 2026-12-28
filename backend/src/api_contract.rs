@@ -37,6 +37,11 @@ errors! {
     RunNotFound => (404, false),
     RunLookupBusy => (503, true),
     PlannerInactive => (409, false),
+    SessionNotFound => (404, false),
+    SessionBindingStale => (409, false),
+    SessionInUse => (409, false),
+    SessionContinuityLost => (409, false),
+    SessionInputChanged => (409, false),
     NotFound => (404, false),
     Conflict => (409, false),
     InvalidRequest => (400, false),
@@ -443,6 +448,21 @@ pub struct ControlRequest {
     pub images: Option<Vec<crate::model::ImageAttachment>>,
 }
 
+/// A logical Home and the current selection, never the Pi transcript ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkbenchSessionRef {
+    pub workbench_session_id: String,
+    pub session_binding: String,
+}
+
+/// A validated new-Run target. There is no ticket for a typed message.
+#[derive(Debug)]
+pub(crate) struct WorkbenchTurn {
+    pub session: WorkbenchSessionRef,
+    pub opening_ticket: Option<String>,
+}
+
 /// The two Planner entry points share this payload. The server converts
 /// selectors into one exclusive destination before looking up any Run.
 #[derive(Deserialize, TS)]
@@ -464,7 +484,11 @@ pub(crate) struct PlannerRequest {
     #[ts(optional, type = "number")]
     pub edit_sequence: Option<i64>,
     #[ts(optional)]
-    pub extension_draft_id: Option<String>,
+    pub workbench_session_id: Option<String>,
+    #[ts(optional)]
+    pub session_binding: Option<String>,
+    #[ts(optional)]
+    pub opening_ticket: Option<String>,
     #[ts(optional)]
     pub command_instance: Option<String>,
     #[ts(optional)]
@@ -678,6 +702,7 @@ pub(crate) fn declarations() -> impl IntoIterator<Item = String> {
         RunTarget::decl(),
         WorkspaceTarget::decl(),
         BranchEdit::decl(),
+        WorkbenchSessionRef::decl(),
         PlannerRequest::decl(),
         SessionComponent::decl(),
         HomeDisplay::decl(),

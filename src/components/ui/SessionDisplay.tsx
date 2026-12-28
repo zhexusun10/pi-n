@@ -20,7 +20,7 @@ import { interactionKind, type InteractionKind, type ExtensionUIRequest } from "
 type Props = {
   onBinding: (binding?: EditorBinding) => void;
   onCapture: (focused: boolean) => void;
-  instance?: string; repository?: string; mode?: PlanMode;
+  workbenchSessionId?: string; repository?: string; mode?: PlanMode;
   runId?: string; node?: string; sessionId?: string;
   busy: boolean; children: ReactNode; editor: SessionEditor;
 };
@@ -121,29 +121,37 @@ function StatusStrip({ statuses }: { statuses: (TextRow | NativeRow)[] }) {
   };
   useLayoutEffect(() => {
     const strip = ref.current!;
-    const bar = strip.closest<HTMLElement>(".prompt-box-actions-row")!;
-    // Entering the whole action row starts a preview. Clicking X while already
-    // over it must not immediately bring the item back under the pointer.
+    // Only re-entering the status strip previews a dismissed item. The tools,
+    // unused space and model controls are outside this hit target.
     const preview = (show: boolean) => setUnpinned(current => {
       const state = show ? "preview" : "hidden";
       if (![...current.values()].some(value => value !== state)) return current;
       return new Map([...current.keys()].map(key => [key, state]));
     });
-    const enter = () => preview(true);
+    // Layout changes alone can fire pointerenter under a stationary cursor.
+    // Wait for actual movement and only preview once per visit.
+    let inside = false;
+    const move = (event: PointerEvent) => {
+      if (inside || event.pointerType === "touch") return;
+      inside = true;
+      preview(true);
+    };
     const leave = (event: PointerEvent) => {
+      inside = false;
       if (event.pointerType !== "touch" && !strip.matches(":focus-visible, :has(:focus-visible)")) preview(false);
     };
     const tap = (event: PointerEvent) => {
-      if (event.pointerType === "touch" && !bar.contains(event.target as Node)) preview(false);
+      if (event.pointerType === "touch") preview(strip.contains(event.target as Node));
     };
+    const focus = () => preview(true);
     const blur = (event: FocusEvent) => {
       if (event.relatedTarget instanceof Node && strip.contains(event.relatedTarget)) return;
-      if (!bar.matches(":hover")) preview(false);
+      if (!strip.matches(":hover")) preview(false);
     };
     document.addEventListener("pointerdown", tap);
-    bar.addEventListener("pointerenter", enter);
-    bar.addEventListener("pointerleave", leave);
-    strip.addEventListener("focusin", enter);
+    strip.addEventListener("pointermove", move);
+    strip.addEventListener("pointerleave", leave);
+    strip.addEventListener("focusin", focus);
     strip.addEventListener("focusout", blur);
     // The available width can change when the model or tool menu changes,
     // even if the plugin has not published a new status.
@@ -170,9 +178,9 @@ function StatusStrip({ statuses }: { statuses: (TextRow | NativeRow)[] }) {
     return () => {
       observer.disconnect();
       document.removeEventListener("pointerdown", tap);
-      bar.removeEventListener("pointerenter", enter);
-      bar.removeEventListener("pointerleave", leave);
-      strip.removeEventListener("focusin", enter);
+      strip.removeEventListener("pointermove", move);
+      strip.removeEventListener("pointerleave", leave);
+      strip.removeEventListener("focusin", focus);
       strip.removeEventListener("focusout", blur);
       clearTimeout(timer);
       strip.removeEventListener("scroll", scroll);
@@ -257,14 +265,14 @@ export function SessionPanel({ suggestions, notice, dialog }: {
 
 // Updates rerender just the display. The editor is always the same child,
 // including while the selected Home role or the displayed items change.
-export function SessionDisplay({ instance, repository, mode, runId, node, sessionId, busy, children, editor, onBinding, onCapture }: Props) {
+export function SessionDisplay({ workbenchSessionId, repository, mode, runId, node, sessionId, busy, children, editor, onBinding, onCapture }: Props) {
   // A display's scopes, version and input handles expire with its backend.
   const backend = useBackendLifetime();
   const target = useMemo(() => {
-    if (instance && !runId) return { operation: "home", instance, repository } as const;
+    if (workbenchSessionId && !runId) return { operation: "home", workbenchSessionId, repository } as const;
     if (!runId || runId.startsWith("pending-") || (node && !sessionId)) return;
     return { operation: "run", runId, sessionId } as const;
-  }, [instance, repository, runId, node, sessionId, backend]);
+  }, [workbenchSessionId, repository, runId, node, sessionId, backend]);
   const [view, setView] = useState<{ target: typeof target; items: Row[]; stale: boolean }>();
   const controller = useRef<PollingController | null>(null);
   useEffect(() => {

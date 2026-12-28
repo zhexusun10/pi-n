@@ -78,8 +78,9 @@ JSON success is HTTP 200 with exactly `{"result": ...}`. JSON errors include
 `error` and `errorInfo`; use `errorInfo.code`, not message text. Image reads
 return bytes. Resume `terminal_stream` from each session's consumed cursor.
 
-For `plan_goal_stream`, the SSE event `run_started` identifies the admitted
-`runId` and `planningId`, not completion. `complete` carries
+For a new Run, the first `PlanningStarted`, Run selection and stream's
+admission receipt commit together. The `plan_goal_stream` event `run_started`
+reports that `runId` and `planningId`, not Pi input delivery or completion. `complete` carries
 `{"snapshot": ...}`; JSON replay wraps that object in `result`. An `error`
 event ends the stream. `GET /api/events` signals when to recheck state,
 not whether a write succeeded.
@@ -95,7 +96,8 @@ Tokens from earlier epochs are for lookup only.
 | `pending` | Do not resend. For Planner streams, keep checking the same receipt. |
 | `completed` | Check the status in the full `response` or compact `outcome`. They are mutually exclusive. |
 | `not_dispatched` | Only this state permits redispatch. Reuse the unexpired token with the same epoch, port, command and body. |
-| `interrupted`, `unknown` or missing receipt | Stop. None of these proves the write failed. |
+| `interrupted` | If the receipt provides `pendingRunId` and `pendingPlanningId`, inspect that admitted attempt. Never resend. |
+| `unknown` or missing receipt | Stop. Neither proves the write failed. |
 
 A compact success allows reconstruction only when `outcome.projection`
 is present and matches the operation's `compactProjection`. Refresh the
@@ -127,6 +129,58 @@ do not advance the Run cursor. The receipt does not cover later automatic
 approval or prewarming. To change only a conversation or node model, use
 `composer_models`; the change and its receipt also commit together.
 
+## Workbench sessions
+
+Before the first Run, use `workbench_session`. Every operation takes an
+HTTP write token and has process-local receipts. After a lost response
+look up that operation; never repeat a plugin startup as a read retry.
+Use the same `repository` for open, select and release, or omit it for a
+global Home (global commands only, no Run). An open or select reply is a
+`WorkbenchSessionRef`:
+
+```json
+{
+  "workbenchSessionId": "home:4d6c0f0c-5511-4727-83e3-c08ad5ba79d7",
+  "sessionBinding": "168e2d78-e383-4db9-9467-c4e5641abb7c"
+}
+```
+
+1. `open` takes a fresh client-generated UUID (`leaseId`) and allocates a
+   logical identity only. Keep the lease private to the opening page.
+   Subscribe to `session_ui.home` using `workbenchSessionId` **before**
+   selecting a host. A plugin may require an answer during startup.
+2. `select` takes both reference fields and `mode` (`serial` or `graph`).
+   It prepares the selected role, optionally with `model`, `thinkingLevel`
+   and an explicit `refresh: true`. A successful selection returns the same
+   ID and a new binding. Serialize selections using the last returned pair.
+   Do not route input through an unselected reference or an earlier binding,
+   even after switching back to the same mode.
+3. `release` takes both fields and returns null. Never release a Run-owned host.
+4. `abandon` takes only `leaseIds` (1–256 UUIDs) and returns null. Use it on
+   permanent page departure, not for a cached page or a project switch.
+   A lease can relinquish a Home even during selection, but cannot authorize
+   a message, revoke a reservation or terminate a host transferred to a Run.
+
+Treat the ID and binding as opaque. A binding is neither an operation
+token nor the `sessionId` of a saved Pi transcript. The display reads
+both roles without changing selection. `pi_extensions.fast_status` takes
+both reference fields instead of a Run/session target for a selected Home.
+
+For a first message use `plan_goal_stream` with the selected pair, explicit
+`mode`, `goal`, `config` and optional input fields. No catalog read is required.
+Only a prepared Home call adds `openingTicket` (a separate canonical UUID).
+A new Run without a workbench omits all three owner/ticket fields. Never
+combine them with a revision, continuation, edit or resident command.
+`plan_goal` accepts only a new Run without a workbench.
+
+`SESSION_NOT_FOUND` (404) identifies an absent logical owner.
+`SESSION_BINDING_STALE`, `SESSION_IN_USE`, `SESSION_CONTINUITY_LOST` and
+`SESSION_INPUT_CHANGED` (409) distinguish a stale selection, exclusive
+use, lost process state and a different pending input. None authorizes
+automatic replay. Use admission evidence, not a session error, to decide
+whether a Run exists. On backend replacement retire references, preserve
+user input and check any outstanding operation under its original identity.
+
 ## Pi commands
 
 Use the invocation name from `catalog` exactly, including any suffix.
@@ -152,27 +206,24 @@ Here, `poll` consumes events and requires a write token, not a cursor.
 
 | Owner | Fields on every call | Additional fields for `catalog` and `execute` |
 | --- | --- | --- |
-| Home | `repository` if selected | `home: true`, `mode` (`serial` or `graph`) |
+| Home | `repository` if selected, `sessionBinding` | `mode`; `workbenchSessionId` on catalog only |
 | Direct | `repository`, `sessionRunId`, `sessionId` | `mode: "serial"` |
 | Planner | `repository`, `sessionRunId` | `mode: "graph"` |
 | Graph node | `repository`, `sessionRunId`, `sessionId` | `mode: "graph"`, `nodeScope: true`; add `sessionNode` to `catalog` only |
 
-For Home, an optional fresh UUID `openingId` on the first catalog request
-lets you read `session_ui.home` at `home:<openingId>` during startup.
-To switch modes, use the returned `draftId` instead of a new `openingId`.
-Starting a Run requires a project. For an ordinary first message, pass
-`draftId` as `extensionDraftId` to `plan_goal_stream` in that project and mode.
+The Home catalog only queries the selected host. The returned `instance`
+is its `workbenchSessionId`. Echo that `instance` and the same `sessionBinding`
+on execute, poll, respond and cancel. Never send model selection or refresh
+fields to the Home catalog.
 
 ### Plugin-initiated turns
 
 A plugin can request a turn in `poll` (`opening`) or outside a command.
 Check `extension_command.pending_opening` on entry, reconnect and
-`command_opening` events. Send the table's “Fields on every call” plus
-`mode`, adding `instance` only for Home. This read returns a
-`CommandOpening` or `null` without consuming the input. A Home being
-admitted or showing a different role returns `null`. A missing Home
-returns `NOT_FOUND`: discard the stale listener, not the user's draft.
-Only an unused Home can be replaced silently. Never replay a plugin command.
+`command_opening` events. Use the Home catalog address (both reference
+fields, repository if selected and mode), or a saved session's address
+and mode. This read returns a `CommandOpening` or `null` without consuming
+the input. Never replay a plugin command.
 
 Submit the opening's exact goal and images with `literalSlash: true`.
 For saved conversations, also send its `instance` as `commandInstance`
@@ -181,7 +232,7 @@ to a replacement host.
 
 | Owner | Submission |
 | --- | --- |
-| Home | `plan_goal_stream` in the same project and mode, using `ticket` as `extensionDraftId` instead of `draftId`. |
+| Home | `plan_goal_stream` in the same project and mode with both reference fields and the returned `ticket` as `openingTicket`. |
 | Planner | `plan_goal_stream` with `mode: "graph"` and the Run ID as `revisionRunId`. |
 | Direct or graph node | `control` with `action: "intervene"`, `runId`, `node` and the goal as `instruction`. |
 
@@ -196,7 +247,7 @@ session IDs or input handles. Recheck on matching `session_ui_changed`
 scopes, on an unscoped binding change and after reconnecting. There is no
 replay cursor.
 
-- `home`: send `instance` and the catalog's repository, if any. The display
+- `home`: send `workbenchSessionId` and the session’s repository, if any. The display
   has separate `serial` and `graph` arrays.
 - `run`: send `runId` and, for Direct or a graph node, the Pi `sessionId`.
   Omit `sessionId` for Planner. The display is one array.

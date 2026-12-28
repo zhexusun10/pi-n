@@ -1084,32 +1084,21 @@ fn direct_lru_keeps_a_dependent_localhost_server_and_its_in_memory_state() {
             `], {stdio:'ignore', detached:process.platform === 'win32'});
             process.stdin.on('end', () => child.kill()).resume();"#
         } else {
-            "process.stdin.resume()"
+            r#"require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+                const { id, message } = JSON.parse(line);
+                if (message.includes('checkEviction')) console.log(JSON.stringify({
+                    type:'response', command:'prompt', id, success:true, data:{ disposition:'handled' }
+                }));
+            });"#
         };
         let mut command = std::process::Command::new(crate::native::trusted_node().unwrap());
         command.args(["-e", script]).current_dir(temp.path())
-            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         process_control::configure_command(&mut command);
-        let (mut child, tree) = process_control::with_owner(&run_id, || {
-            process_control::spawn_tracked(&mut command, Some(&key(i).session_id)).unwrap()
-        });
-        let stdin = child.stdin.take().unwrap();
-        let (sender, rx) = mpsc::channel::<String>();
-        thread::spawn(move || { let _ = rx.recv(); drop(stdin); });
-        let host = ParkedSerial {
-            commands: Default::default(),
-            child, tree, run_id: run_id.clone(), selection: Default::default(),
-            resource_generation: current_resource_generation(),
-            allow_lru: true,
-            channels: SessionChannels {
-                receiver: host::pipe().1, input_receiver: mpsc::channel().1,
-                rpc_sender: Some(sender), rpc_pending: None, rpc_ui: Default::default(),
-                display: Default::default(),
-                #[cfg(not(feature = "fixture"))]
-                opening: Default::default(),
-                parked: Arc::new(AtomicBool::new(true)),
-            },
-        };
+        let mut host = idle::spawn(command, Default::default(), None, &run_id, None, &run_id,
+            Some(&key(i).session_id)).unwrap();
+        host.channels.parked.store(true, Ordering::Release);
+        host.allow_lru = true;
         pool.park(key(i), run_id.clone(), host);
     };
     launch(0);
@@ -1136,6 +1125,9 @@ fn direct_lru_keeps_a_dependent_localhost_server_and_its_in_memory_state() {
     assert!(!pool.has_live(&key(1)), "oldest unprotected agent should be released");
     assert!(pool.has_live(&key(0)));
     assert_eq!(read_counter(), 2);
+    assert_eq!(pool.evict_where(|run| run == run_id), 7);
+    assert!(pool.has_live(&key(0)), "agents-only release must keep a server's parent");
+    assert_eq!(read_counter(), 3);
     // Even an unexpected parent exit must not drop the last Job/group owner.
     let mut host = pool.claim(&key(0)).unwrap();
     host.child.kill().unwrap();
@@ -1143,7 +1135,7 @@ fn direct_lru_keeps_a_dependent_localhost_server_and_its_in_memory_state() {
     pool.park(key(0), run_id.clone(), host);
     pool.reap_idle();
     assert_eq!(planner_service_count_for_run(&run_id), 1);
-    assert_eq!(read_counter(), 3);
+    assert_eq!(read_counter(), 4);
     pool.shutdown();
 }
 

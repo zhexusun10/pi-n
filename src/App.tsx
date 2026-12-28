@@ -15,6 +15,7 @@ import { graphApi } from "./services/backend/graph";
 import { plannerApi } from "./services/backend/planner";
 import { providerAuth } from "./services/providerAuth";
 import { ComposerModels } from "./services/composerCommands";
+import { useWorkbenchSession, WorkbenchSessionContext } from "./hooks/useWorkbenchSession";
 import { landingDraftKey } from "./services/landingDraft";
 import { applyAccentColor, useAccentColor, useCompileModeHidden, useCustomAccentHex, useCustomAccentSecondaryHex, useCustomLandingBackground, useLandingBackground } from "./services/displayPreferences";
 import { DesktopTitlebar, useDesktopTitlebar } from "./components/layout/DesktopTitlebar";
@@ -160,7 +161,10 @@ export default function App() {
   // The picker already knows the restriction before the first status poll.
   const directOnly = repositoryStatus?.directOnly ?? workspaceStore.findProject(config.repository)?.directOnly;
   const compileError = directOnly ? t("系统桌面仅支持 Direct 模式。要使用 Compile，请选择具体的项目文件夹。") : undefined;
+  const home = useWorkbenchSession(session.workbenchRefs, config, envOverrides, planner.planMode,
+    isLandingView && isBootstrapReady && !repositoryBlocked);
   const { startPlanGoal, handlePlanGoal, continuePlanner } = usePlannerLifecycle({
+    home,
     ...runs, state, foreground, planner, session, isBootstrapReady, envOverrides, repositoryStatus,
     compileError, setModal, publishRunReceipt, snapshotForRun: runQueries.snapshotForRun,
     planning: plannerApi, getCatalog: providerAuth.getCachedCatalog,
@@ -423,6 +427,7 @@ export default function App() {
             {/* Shared inputs must stay opaque; only local content/decorations fade. */}
             <div className="main-view-stage" ref={stageRef}>
               {showLandingView || !Workbench ? (
+                <WorkbenchSessionContext.Provider value={home}>
                 <SessionLandingView
                   key="landing-view"
                   goal={session.landingGoal}
@@ -437,6 +442,7 @@ export default function App() {
                   draftStore={session.landingComposerDraftsRef.current}
                   draftKey={landingDraftKey(config?.repository)}
                 />
+                </WorkbenchSessionContext.Provider>
               ) : (
                 <div
                   key="workspace-view"

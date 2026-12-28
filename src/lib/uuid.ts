@@ -1,3 +1,7 @@
+export function canonicalUuid(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/.test(value);
+}
+
 /** Generate a UUID v4, falling back when `crypto.randomUUID` is unavailable (for example over non-HTTPS origins). */
 export function createUuid(): string {
   if (typeof crypto !== "undefined") {

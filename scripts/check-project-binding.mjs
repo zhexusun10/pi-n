@@ -484,6 +484,42 @@ try {
   for (const action of ['approve', 'reject', 'editGraph', 'addManualNode']) {
     assert.deepEqual(preview.capabilities[action], { allowed: true });
   }
+  // A write failure after the first event is still a refusal. Check both
+  // later writes with an existing selection so a partial COMMIT is visible.
+  // The rejected operation may retain a diagnostic, never an admitted pair.
+  for (const [stage, statement] of [
+    ['selection', 'AFTER UPDATE OF run_id ON workspace_selection WHEN NEW.run_id IS NOT NULL'],
+    ['admission', "AFTER INSERT ON operation_receipts WHEN json_extract(NEW.payload,'$.kind')='Admitted'"],
+  ]) {
+    const prior = evidence();
+    const headers = writeHeaders();
+    const token = headers['X-Pi-N-Operation'];
+    const body = { goal: 'reject before dispatch', config, mode: 'graph' };
+    const fault = new DatabaseSync(journal);
+    let reply;
+    try {
+      requireRunStore(fault);
+      fault.exec(`CREATE TRIGGER reject_plan ${statement}
+        BEGIN SELECT RAISE(ABORT,'fault at ${stage}'); END`);
+      try {
+        const result = await post('plan_goal_stream', body, BROWSER_API_MEDIA_TYPE, headers);
+        reply = await result.text();
+      } finally { fault.exec('DROP TRIGGER reject_plan'); }
+    } finally { fault.close(); }
+    assert.deepEqual(evidence(), { ...prior, receipts: prior.receipts + 1 }, stage);
+    assert.doesNotMatch(reply, /event: run_started/);
+    assert.match(reply, new RegExp('fault at ' + stage));
+    assert.match(reply, /PLANNING_NOT_ADMITTED/);
+    const status = await api('operation_status', { operationId: token });
+    assert.equal(status.state, 'completed');
+    assert.equal(status.response.body.errorInfo.code, 'PLANNING_NOT_ADMITTED');
+    assert.equal(status.response.body.runId, undefined);
+    assert.equal(status.response.body.planningId, undefined);
+    const replay = await post('plan_goal_stream', body, BROWSER_API_MEDIA_TYPE, writeHeaders(token));
+    assert.equal(replay.headers.get('X-Pi-N-Replayed'), '1');
+    assert.deepEqual(await replay.json(), status.response.body);
+    assert.deepEqual(evidence(), { ...prior, receipts: prior.receipts + 1 });
+  }
   // SQLite sees all three writes before the injected fault. The error
   // itself may be journalled, but the sealed success and new Run may not.
   const beforeFault = evidence();
@@ -600,10 +636,13 @@ try {
   }
   // Both transports must reject contradictory selectors before dispatch.
   const planner = { goal: 'must not create a Run', mode: 'graph', config };
+  const workbench = { workbenchSessionId: 'home:' + randomUUID(), sessionBinding: randomUUID() };
   for (const selection of [
     { runId }, { revision_run_id: runId }, { revisionRunId: [runId] }, { continuePlanningId: 'p' }, { editSequence: 1 },
-    { revisionRunId: null }, { revisionRunId: runId, editSequence: null }, { extensionDraftId: null },
-    { revisionRunId: runId, extensionDraftId: 'draft' }, { revisionRunId: runId, mode: 'serial' },
+    { revisionRunId: null }, { revisionRunId: runId, editSequence: null }, { extensionDraftId: 'draft' },
+    { workbenchSessionId: workbench.workbenchSessionId }, { sessionBinding: workbench.sessionBinding },
+    { openingTicket: randomUUID() }, { ...workbench, openingTicket: null }, { ...workbench, mode: undefined },
+    { revisionRunId: runId, ...workbench }, { revisionRunId: runId, mode: 'serial' },
     { revisionRunId: runId, editSequence: 5, continuePlanningId: 'p' },
     { revisionRunId: runId, editSequence: 5, images: [] },
   ]) {
@@ -611,7 +650,7 @@ try {
       await assert.rejects(api(command, { ...planner, ...selection }), { code: 'INVALID_REQUEST' });
     }
   }
-  for (const selection of [{ revisionRunId: runId }, { extensionDraftId: 'draft' }]) {
+  for (const selection of [{ revisionRunId: runId }, workbench]) {
     await assert.rejects(api('plan_goal', { ...planner, ...selection }), { code: 'INVALID_REQUEST' });
   }
   assert.equal((await api('snapshot')).runId, runId);

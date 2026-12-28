@@ -143,6 +143,7 @@ impl Worker for ParkedSerial {
     fn retire(mut self) {
         self.tree.terminate();
         let _ = self.child.wait();
+        self.channels.display.clear();
         self.tree.mark_reaped_if_empty();
     }
 }
@@ -150,7 +151,16 @@ impl Worker for ParkedSerial {
 #[cfg(not(feature = "fixture"))]
 impl LingeringWorker for ParkedSerial {
     fn can_evict(&self) -> bool {
-        !self.commands.pending() && self.allow_lru && self.tree.leader_is_alone()
+        let idle = || !self.commands.pending() && !self.channels.display.waiting_for_user()
+            && self.tree.leader_is_alone();
+        if !self.allow_lru || !idle() { return false; }
+        // Settlement predates parked commands and async extension callbacks.
+        // Neither a missing reply nor a bare transport success is permission.
+        let request = crate::execution_contract::Command::CheckEviction {}.command();
+        let Ok(reply) = self.commands.read(&self.channels, request)
+            .and_then(|read| read.wait(Duration::from_millis(250))) else { return false };
+        crate::transcript::prompt_reply(&reply) == Some(Ok(crate::transcript::Disposition::Handled))
+            && idle()
     }
 
     fn evict_preserving_services(self, run_id: &str) {
@@ -358,7 +368,7 @@ pub fn stop_planner_services_for_run(run_id: &str) {
     }
 }
 
-/// Reclaim idle spares and drafts, then reap parked Serial shells (preserving
+/// Reclaim idle spares and dead Home hosts, then reap parked Serial shells (preserving
 /// live background services) and prune exited background service trees.
 #[cfg(not(feature = "fixture"))]
 pub fn reap_idle_lingering() -> usize {
@@ -443,7 +453,9 @@ pub fn release_resident_processes(
             }
         }
     }
-    if target_run.is_none() && !matches!(scope, ResidentReleaseScope::Services) {
+    // A pre-admission Home cannot give a resident eviction receipt. Only
+    // explicitly releasing everything may discard an unclaimed role host.
+    if target_run.is_none() && matches!(scope, ResidentReleaseScope::All) {
         released_agents += super::home::release_idle();
     }
     ResidentReleaseResult {
@@ -552,9 +564,40 @@ const PARKED_RPC_SWITCH_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(not(feature = "fixture"))]
 pub(super) fn send_parked_rpc(
     host: &mut ParkedSerial,
-    mut payload: serde_json::Value,
+    payload: serde_json::Value,
     timeout: Duration,
 ) -> Result<serde_json::Value, String> {
+    send_parked_rpc_until_detached(host, payload, timeout, None)
+}
+
+#[cfg(not(feature = "fixture"))]
+pub(super) fn send_parked_rpc_until_detached(
+    host: &mut ParkedSerial,
+    payload: serde_json::Value,
+    timeout: Duration,
+    detached: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<serde_json::Value, String> {
+    parked_exchange(host, payload, timeout, detached).map_err(|error| match error {
+        ParkedRpcError::Rejected(message) | ParkedRpcError::Unconfirmed(message) => message,
+    })
+}
+
+// Only a correlated negative response proves rejection. Losing a pipe or
+// timing out after a write leaves the remote input owner's state unknown.
+#[cfg(not(feature = "fixture"))]
+pub(super) enum ParkedRpcError {
+    Rejected(String),
+    Unconfirmed(String),
+}
+
+#[cfg(not(feature = "fixture"))]
+pub(super) fn parked_exchange(
+    host: &mut ParkedSerial,
+    mut payload: serde_json::Value,
+    timeout: Duration,
+    detached: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<serde_json::Value, ParkedRpcError> {
+    use ParkedRpcError::{Rejected, Unconfirmed};
     let rpc_id = uuid::Uuid::new_v4().to_string();
     payload["id"] = serde_json::Value::String(rpc_id.clone());
     // Only the host-authored operation name may appear in a transport error.
@@ -570,16 +613,19 @@ pub(super) fn send_parked_rpc(
         .as_ref()
         .is_none_or(|sender| sender.send(payload.to_string()).is_err())
     {
-        return Err(parked_rpc_failure(
+        return Err(Unconfirmed(parked_rpc_failure(
             host,
             method,
             RpcFailure::Input(std::io::ErrorKind::BrokenPipe),
             stderr,
             deadline,
-        ));
+        )));
     }
     let failure = loop {
-        process_control::check_current_owner_stop()?;
+        if detached.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(Unconfirmed("Workbench closed during selection".into()));
+        }
+        process_control::check_current_owner_stop().map_err(Unconfirmed)?;
         if let Ok(Err(error)) = host.channels.input_receiver.try_recv() {
             break RpcFailure::Input(error.kind());
         }
@@ -605,20 +651,22 @@ pub(super) fn send_parked_rpc(
                 if event["type"].as_str() == Some("response")
                     && event["id"].as_str() == Some(rpc_id.as_str())
                 {
-                    if event["success"].as_bool() == Some(true) {
-                        return Ok(event);
+                    if method == "prompt" && event["command"] != "prompt" {
+                        return Err(Unconfirmed("Unexpected parked RPC command".into()));
                     }
-                    let error = event["error"]
-                        .as_str()
-                        .unwrap_or("Parked session rejected RPC command");
-                    return Err(error.to_string());
+                    return match event["success"].as_bool() {
+                        Some(true) => Ok(event),
+                        Some(false) => Err(Rejected(event["error"].as_str()
+                            .unwrap_or("Parked session rejected RPC command").to_owned())),
+                        None => Err(Unconfirmed("Invalid parked RPC response".into())),
+                    };
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break RpcFailure::Disconnected,
         }
     };
-    Err(parked_rpc_failure(host, method, failure, stderr, deadline))
+    Err(Unconfirmed(parked_rpc_failure(host, method, failure, stderr, deadline)))
 }
 
 #[cfg(not(feature = "fixture"))]

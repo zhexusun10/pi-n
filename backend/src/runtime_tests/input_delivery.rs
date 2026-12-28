@@ -7,6 +7,37 @@ const OLD: &str = "openai-codex/test";
 const NEW: &str = "openai/test";
 const AUTH: &str = "No API key found for openai-codex.";
 
+#[test]
+fn lost_workbench_input_cannot_restart_as_text_before_started() {
+    for kind in [WorkbenchInput::Prepared, WorkbenchInput::Prompt] {
+        let graph = single();
+        let (_tmp, _, mut rt, config) = runtime_fixture(true, &graph);
+        let plan = PlanningSummary {
+            planning_id: Uuid::new_v4().to_string(),
+            plan_type: Some("serial".into()),
+            workbench_input: Some(kind),
+            ..Default::default()
+        };
+        rt.create_with_planning("opening".into(), graph, config, Some(plan.planning_id.clone()), Some(plan)).unwrap();
+        rt.set_route("serial").unwrap();
+        rt.approve().unwrap();
+        rt.pause(true).unwrap();
+        let id = rt.state.run_id.clone();
+        let mut recovered = rt.open_run(&id).unwrap();
+        assert_eq!(recovered.state.planning.as_ref().unwrap().workbench_input, Some(kind));
+        let cursor = recovered.state.event_cursor();
+        assert!(recovered.resume_node("task").unwrap_err().contains("original Pi host"));
+        assert!(recovered.intervene("task", "additional input").unwrap_err().contains("original Pi host"));
+        assert_eq!(recovered.state.event_cursor(), cursor);
+        assert_eq!(recovered.store.load(&id).unwrap().event_cursor(), cursor);
+        // Even a previously committed recovery decision is not authority
+        // to dispatch a new host on the next scheduler pass.
+        recovered.emit(EventKind::Paused { paused: false }).unwrap();
+        assert!(recovered.jobs().err().unwrap().contains("original Pi host"));
+        assert!(recovered.state.executions.is_empty());
+    }
+}
+
 fn direct() -> (TempDir, Runtime, PathBuf) {
     let graph = single();
     let (tmp, _source, mut rt, mut config) = runtime_fixture(true, &graph);

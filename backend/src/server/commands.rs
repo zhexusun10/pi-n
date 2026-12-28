@@ -189,7 +189,7 @@ impl Command {
         let contract = self.contract(body)?;
         let identity = contract.policy.identity;
         if identity == RequestIdentity::BusinessRequestId
-            && !body["requestId"].as_str().is_some_and(composer::canonical_queue_id)
+            && !body["requestId"].as_str().is_some_and(input::canonical_uuid)
         {
             return Err("Missing or invalid business requestId");
         }
@@ -641,14 +641,19 @@ static COMMANDS: &[Command] = &[
     ]).with_receipt(ReceiptPolicy::MemoryOnly),
     command("session_tui_stream", Primary, RequestPolicy { bounded: false, ..READ },
         Input::TuiStream, Handler::TuiStream),
+    json("workbench_session", Primary, WRITE, Input::RequiresOperation, Shape::RequiresOperation, workbench_session).operations(&[
+        inherit("open", Input::WorkbenchOpen, Shape::WorkbenchSessionRef),
+        inherit("select", Input::WorkbenchSelection, Shape::WorkbenchSessionRef),
+        inherit("release", Input::WorkbenchSession, Shape::Null),
+        inherit("abandon", Input::WorkbenchAbandon, Shape::Null),
+    ]).with_receipt(ReceiptPolicy::MemoryOnly),
     json("extension_command", Primary, WRITE, Input::RequiresOperation, Shape::RequiresOperation, extension_command).operations(&[
-        operation("catalog", READ, Input::ExtensionCatalog, Shape::CommandCatalogOrExpiredDraft),
+        operation("catalog", READ, Input::ExtensionCatalog, Shape::CommandCatalog),
         operation("pending_opening", READ, Input::OpeningListener, Shape::PendingCommandOpening),
         inherit("execute", Input::ExtensionExecute, Shape::ExtensionJobStatus),
         inherit("poll", Input::ExtensionInvocation, Shape::ExtensionJobEvents),
         inherit("respond", Input::ExtensionAnswer, Shape::ExtensionResponseAccepted),
         inherit("cancel", Input::ExtensionInvocation, Shape::ExtensionJobStatus),
-        inherit("release", Input::ExtensionInstance, Shape::Null),
     ]),
     json("ambient_hook_draft", Primary, BOUNDED, Input::HookDraft, Shape::HookDraft, |r| {
         Ok(ambient_hooks::draft(&r.body, r.service)?)

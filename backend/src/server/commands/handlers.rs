@@ -180,7 +180,7 @@ pub(super) fn session_ui(Request { body, .. }: Request<'_>) -> ApiResult<Value> 
     if body["operation"] == "home" {
         #[cfg(not(feature = "fixture"))]
         return value(crate::engine::home::display_read(
-            argument::<String>(&body, "instance")?.as_str(),
+            argument::<String>(&body, "workbenchSessionId")?.as_str(),
             std::path::Path::new(body["repository"].as_str().unwrap_or_default()),
             previous,
         )?);
@@ -193,31 +193,42 @@ pub(super) fn session_ui(Request { body, .. }: Request<'_>) -> ApiResult<Value> 
     ))
 }
 
+pub(super) fn workbench_session(Request { body, .. }: Request<'_>) -> ApiResult<Value> {
+    if matches!(body["operation"].as_str(), Some("open" | "select")) {
+        validate_command_repository(&body)?;
+    }
+    workbench(&body)
+}
+
+fn validate_command_repository(body: &Value) -> ApiResult<()> {
+    if let Some(repository) = body["repository"].as_str().filter(|r| !r.is_empty()) {
+        crate::workspace::validate_binding(std::path::Path::new(repository))?;
+    }
+    Ok(())
+}
+
+fn workbench(body: &Value) -> ApiResult<Value> {
+    #[cfg(not(feature = "fixture"))]
+    return crate::engine::home::dispatch(body);
+    #[cfg(feature = "fixture")]
+    {
+        let _ = body;
+        Err(ApiError::new(ErrorCode::SessionNotFound, "No workbench Pi host"))
+    }
+}
+
 pub(super) fn extension_command(Request { body, service, .. }: Request<'_>) -> ApiResult<Value> {
     #[cfg(feature = "fixture")]
     let _ = service;
-    let repository: Option<String> = argument(&body, "repository")?;
-    if body["operation"] == "pending_opening" {
-        let home = body["instance"].as_str().is_some_and(|id| id.starts_with("home:"));
-        let saved = body["sessionRunId"].is_string() && repository.is_some()
-            && (body["mode"] == "graph" || body["sessionId"].is_string());
-        if !(home && !body["sessionRunId"].is_string() && !body["sessionId"].is_string()
-            || saved && !body["instance"].is_string()) {
-            return Err(ApiError::invalid("Expected one idle Pi session"));
-        }
-    }
     if matches!(body["operation"].as_str(), Some("catalog" | "execute")) {
-        if let Some(repository) = repository.as_deref().filter(|value| !value.is_empty()) {
-            crate::workspace::validate_binding(std::path::Path::new(repository))?;
-        }
+        validate_command_repository(&body)?;
+    }
+    if body.get("sessionBinding").is_some() {
+        return workbench(&body);
     }
     #[cfg(not(feature = "fixture"))]
     if body.get("sessionRunId").is_some() && matches!(body["operation"].as_str(), Some("catalog" | "execute")) {
         return composer::idle_command(service, &body);
-    }
-    #[cfg(not(feature = "fixture"))]
-    if crate::engine::home::handles(&body) {
-        return crate::engine::home::dispatch(&body);
     }
     #[cfg(not(feature = "fixture"))]
     if let Some(reply) = crate::engine::idle::dispatch(&body)? {

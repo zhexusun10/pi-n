@@ -13,7 +13,7 @@ pub(in crate::server) fn idle_command(primary: &Arc<Service>, body: &Value) -> A
     let repository = Path::new(body["repository"].as_str().ok_or("Missing command repository")?);
     let serial = runtime.is_serial();
     if state.run_id != run || !crate::path_identity::same_path(Path::new(&config.repository), repository)
-        || (body["mode"] == "serial") != serial || body["home"] == true
+        || (body["mode"] == "serial") != serial
     {
         return Err(ApiError::conflict("Pi command target changed"));
     }

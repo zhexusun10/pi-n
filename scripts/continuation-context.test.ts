@@ -43,6 +43,14 @@ test('execution v1 refuses malformed controls and contradictory background facts
   const control = (body: string) => decodeMailboxFrame('\0pi-n-v1:' + body);
   assert.throws(() => control('{"kind":"refresh","alien":true}'));
   assert.throws(() => control('{"kind":"promote","binding":[]}'));
+  const reservationId = '11111111-1111-4111-8111-111111111111';
+  for (const invalid of [
+    { kind: 'reserveInput', reservationId, opening: 'false' },
+    { kind: 'reserveInput', reservationId: 'unknown', opening: false },
+    { kind: 'rollbackInput' },
+    { kind: 'rollbackInput', reservationId, opening: true },
+    { kind: 'promoteInput', reservationId, binding: [] },
+  ]) assert.throws(() => control(JSON.stringify(invalid)), /Invalid Pi mailbox frame/);
   assert.throws(() => control('{"kind":"refresh","k\\u0069nd":"refresh"}'));
   assert.throws(() => decodeMailboxFrame('\0pi-n-v2:{"kind":"refresh"}'));
   const manager = SessionManager.inMemory();

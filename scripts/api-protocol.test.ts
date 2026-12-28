@@ -60,6 +60,11 @@ export type ContractInvariants = [
   Assert<Equal<Extract<ApiRequest<'composer_command'>, { operation: 'send_queued' }>['queuedMessageId'], string>>,
   Assert<Equal<Extract<ApiRequest<'provider_auth'>, { operation: 'logout' }>['provider'], string>>,
   Assert<Equal<Extract<ApiRequest<'provider_auth'>, { operation: 'unknown' }>, never>>,
+  Assert<Equal<ApiResult<'workbench_session', { operation: 'open' }>, { workbenchSessionId: string; sessionBinding: string }>>,
+  Assert<Equal<ApiResult<'workbench_session', { operation: 'release' }>, null>>,
+  Assert<Equal<{ goal: string; config: never; openingTicket: string } extends ApiRequest<'plan_goal_stream'> ? true : false, false>>,
+  Assert<Equal<{ goal: string; config: never; mode: 'graph'; revisionRunId: string;
+    workbenchSessionId: string; sessionBinding: string } extends ApiRequest<'plan_goal_stream'> ? true : false, false>>,
   Assert<Equal<{ runId: string } extends ApiRequest<'clear_history'> ? true : false, false>>,
   Assert<Equal<{ runId: string; graph: never; config: never } extends ApiRequest<'save_graph'> ? true : false, false>>,
 ];
@@ -903,7 +908,12 @@ test('browser v1 identifies each generated command and operation without treatin
     }
   }
   // All inherited variants are callable; operation-only commands have no unnamed entry.
-  assert.deepEqual(counts, { read: 57, connectionToken: 55, businessRequestId: 3 });
+  assert.deepEqual(counts, { read: 57, connectionToken: 58, businessRequestId: 3 });
+  for (const operation of ['open', 'select', 'release', 'abandon'] as const) {
+    assert.equal(requestPolicy('workbench_session', { operation }).identity, 'connectionToken');
+    assert.equal(COMMAND_CONTRACTS.workbench_session[operation].retry, 'StatusOnly');
+  }
+  assert.throws(() => requestPolicy('extension_command', { operation: 'release' }), /Invalid operation/);
   assert.equal(requestPolicy('session_ui', { operation: 'editor' }).identity, 'connectionToken');
   assert.equal(requestPolicy('session_ui', { operation: 'tui' }).identity, 'connectionToken');
   assert.equal(requestPolicy('session_tui_stream', {}).identity, 'read');
@@ -913,6 +923,44 @@ test('browser v1 identifies each generated command and operation without treatin
   assert.throws(() => requestPolicy('provider_auth', { operation: 'extension_command' }), /Invalid operation/);
   assert.equal(requestPolicy('extension_command', { operation: 'catalog' }).identity, 'read');
   assert.equal(requestPolicy('extension_command', { operation: 'pending_opening' }).identity, 'read');
+});
+
+test('workbench selection uses a write receipt and cannot silently change logical sessions', async t => {
+  await identifyBackend();
+  const opened = { workbenchSessionId: 'home:' + crypto.randomUUID(), sessionBinding: crypto.randomUUID() };
+  const selected = { ...opened, sessionBinding: crypto.randomUUID() };
+  const calls: string[] = [];
+  let result: unknown = opened;
+  let operationId = '';
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const command = url.split('/').at(-1)!;
+    const body = JSON.parse(String(init.body));
+    calls.push(body.operation ?? command);
+    if (command === 'operation_status') {
+      assert.equal(body.operationId, operationId);
+      return response({ operationId, state: 'completed', response: { status: 200, body: { result } } });
+    }
+    assert.equal(command, 'workbench_session');
+    assert.equal(!!init.keepalive, body.operation === 'abandon');
+    operationId = new Headers(init.headers).get('X-Pi-N-Operation')!;
+    assert.ok(operationId);
+    if (result === selected) throw new TypeError('lost selection response');
+    return response(result);
+  });
+  const repository = '/repo';
+  const leaseId = crypto.randomUUID();
+  const ref = await conversationApi.workbenchSession({ operation: 'open', repository, leaseId });
+  assert.deepEqual(ref, opened);
+  const select = () => conversationApi.workbenchSession({ operation: 'select', repository, ...ref, mode: 'serial' });
+  result = selected;
+  assert.deepEqual(await select(), selected);
+  assert.deepEqual(calls, ['open', 'select', 'operation_status']);
+  for (result of [opened, { ...selected, workbenchSessionId: 'home:' + crypto.randomUUID() },
+    { ...selected, sessionBinding: null }, { workbenchSessionId: selected.workbenchSessionId }]) {
+    await assert.rejects(select(), CompletedWithoutResultError);
+  }
+  result = null;
+  assert.equal(await conversationApi.workbenchSession({ operation: 'abandon', leaseIds: [leaseId] }), null);
 });
 
 test('generated policies share read safety, timeouts and history invalidation without operation coercion', () => {

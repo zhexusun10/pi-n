@@ -28,6 +28,32 @@ fn rpc_host(script: &str) -> ParkedSerial {
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[test]
+fn eviction_requires_fresh_positive_evidence_and_does_not_unpark_output() {
+    let mut host = rpc_host(r#"
+        import { createInterface } from 'node:readline';
+        let missed;
+        let n = 0;
+        const ack = (id, disposition) => console.log(JSON.stringify({
+            type: 'response', command: 'prompt', id, success: true, data: {disposition}
+        }));
+        createInterface({input: process.stdin}).on('line', line => {
+            const { id } = JSON.parse(line);
+            if (++n === 1) { missed = id; return; }
+            if (n === 2) { ack(missed, 'handled'); ack(id, 'queued'); return; }
+            ack(id, 'handled');
+        });
+    "#);
+    host.channels.parked.store(true, Ordering::Release);
+    host.allow_lru = true;
+    assert!(!host.can_evict(), "a timeout must not authorize reclamation");
+    assert!(!host.can_evict(), "neither a late reply nor a queued input is permission");
+    assert!(host.can_evict());
+    assert!(host.channels.parked.load(Ordering::Acquire));
+    assert!(host.channels.receiver.try_recv().is_err());
+    host.retire();
+}
+
+#[test]
 fn parked_rpc_reports_the_engine_binding_failure_without_private_output() {
     let mut host = rpc_host(
         r#"

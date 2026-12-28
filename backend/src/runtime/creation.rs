@@ -183,7 +183,9 @@ impl Runtime {
             None,
             crate::store::CommitOptions {
                 receipt,
-                select_run: true,
+                // PlanningStarted already selected the Run. Finishing a slow
+                // plan (including a retry) must not steal a newer selection.
+                select_run: !completing_planning,
                 ..Default::default()
             },
         ).map_err(CreationError::Commit)

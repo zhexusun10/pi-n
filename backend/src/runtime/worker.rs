@@ -64,6 +64,24 @@ pub fn perform_with_merger(
     on_prepared: impl FnMut(String) -> Result<(), ExecutionFailure>,
     on_merger_event: impl FnMut(EventKind) -> Result<(), String>,
 ) -> NodeResult {
+    if job.requires_first_turn {
+        return Err("A workbench launch requires its Run owner".into());
+    }
+    perform_dispatched(job, root, parents, on_output, on_prepared, on_merger_event,
+        #[cfg(not(feature = "fixture"))] || unreachable!("non-workbench job"),
+    )
+}
+
+pub(crate) fn perform_dispatched(
+    job: &Job,
+    root: &Path,
+    parents: &[String],
+    on_output: impl FnMut(String),
+    on_prepared: impl FnMut(String) -> Result<(), ExecutionFailure>,
+    on_merger_event: impl FnMut(EventKind) -> Result<(), String>,
+    #[cfg(not(feature = "fixture"))]
+    take_first: impl FnOnce() -> Result<engine::home::FirstTurnBinding, ExecutionFailure>,
+) -> NodeResult {
     let resources = job
         .config
         .environment
@@ -76,7 +94,9 @@ pub fn perform_with_merger(
             .as_ref()
             .map(crate::environment_resources::acquire)
             .transpose()?;
-        perform_with_merger_inner(job, root, parents, on_output, on_prepared, on_merger_event)
+        perform_with_merger_inner(job, root, parents, on_output, on_prepared, on_merger_event,
+            #[cfg(not(feature = "fixture"))] take_first,
+        )
     })
 }
 
@@ -87,6 +107,8 @@ fn perform_with_merger_inner(
     on_output: impl FnMut(String),
     mut on_prepared: impl FnMut(String) -> Result<(), ExecutionFailure>,
     mut on_merger_event: impl FnMut(EventKind) -> Result<(), String>,
+    #[cfg(not(feature = "fixture"))]
+    take_first: impl FnOnce() -> Result<engine::home::FirstTurnBinding, ExecutionFailure>,
 ) -> NodeResult {
     let repository = resolve_repository(root, &job.config)?;
     let path = Path::new(&job.execution.worktree);
@@ -549,7 +571,7 @@ fn perform_with_merger_inner(
     execution_view.input = environment_input.clone();
     let mut on_output = on_output;
     let task = job.execution_input();
-    let output = engine::execute(
+    let output = engine::execute_with_first_turn(
         &job.run_id,
         &job.config,
         &execution_view,
@@ -561,6 +583,7 @@ fn perform_with_merger_inner(
         job.images.as_deref(),
         root,
         &mut on_output,
+        #[cfg(not(feature = "fixture"))] job.requires_first_turn.then(take_first).transpose()?,
     )?;
     // A malformed verdict is a protocol error, not a node failure: push a
     // bounded repair turn into this node's own session and let it restate the

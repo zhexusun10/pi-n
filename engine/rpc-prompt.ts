@@ -16,6 +16,11 @@ export type MailboxInput = Extract<MailboxFrame, { kind: 'text' | 'nodeTurn' | '
 };
 export type MailboxAction = Extract<MailboxFrame, { kind: 'send' | 'withdraw' }>;
 
+export function isHomeControl(frame: MailboxFrame | undefined) {
+  return frame?.kind === 'reserveInput' || frame?.kind === 'rollbackInput' ||
+    frame?.kind === 'promoteInput' || frame?.kind === 'refresh';
+}
+
 // JSON.parse has already checked the grammar, but silently overwrites duplicate
 // properties. Check keys (including escapes) without interpreting text values.
 function uniqueKeys(json: string) {

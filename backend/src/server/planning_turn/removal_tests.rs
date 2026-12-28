@@ -181,7 +181,7 @@ fn start(service: &Arc<Service>, config: &Config) -> (Lifecycle, Turn) {
         images: None,
         target: TurnTarget::New {
             mode: "graph",
-            draft: None,
+            workbench: None,
         },
     };
     let admitted = admission::admit(&lifecycle, request).unwrap();

@@ -291,7 +291,7 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                                     "workspace_prepare",
                                     &job.execution.node,
                                 );
-                                perform_with_merger(
+                                crate::runtime::perform_dispatched(
                                     &job,
                                     &root,
                                     &parents,
@@ -323,6 +323,9 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                                         Ok(())
                                     },
                                     |event| service.commit_worker(|runtime| runtime.emit(event)),
+                                    #[cfg(not(feature = "fixture"))]
+                                    || service.runtime.lock().map_err(|e| e.to_string())?
+                                        .take_direct_first_turn(&job),
                                 )
                             })
                         }))

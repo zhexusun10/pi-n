@@ -521,7 +521,8 @@ owner, request ID and selection.
   superseded ones. The cursor can be zero for a provisional opening.
   A click can cross the matching `Started`, not a pause, resume, requeue
   or replacement. Before approval, Stop preserves the opening and prevents
-  immediate dispatch.
+  immediate dispatch. Once Direct admission completes, an outstanding startup
+  Stop owns only that target, not the Planner stream or the next turn's composer.
 
 **Recovering stopped input.** Pause and Stop do not recall messages.
 `recover_stopped` returns uncached `pending` while the execution drains.
@@ -651,6 +652,29 @@ host adapts tools, manages jobs and projects results. Pi resolves tool
 definitions, validates arguments, runs hooks and executes scripts. The
 [execution contract](execution.md) defines the evidence exchanged between
 them. Paths in this section refer to the repository root or `engine/`.
+
+### Workbench handoff
+
+The [first-turn reservation](../../backend/src/engine/home/first_turn.rs) owns
+the selected Pi host before the initial planning transaction. On commit it
+removes the workbench entry and yields one non-cloneable binding. Compile
+passes it to the Planner attempt. Direct keeps it in the Run until a prepared
+worker takes it under the Run lock. The cloneable job only records that it
+requires this capability. A different worker, session directory or Run cannot
+consume it. A failed promotion cannot fall through to a cold launch.
+
+Before the first Direct dispatch, Stop and preparation failures can leave
+a runnable input without a running worker. The primary service keeps that
+Run alive independently of the two-entry cache. A retry gets a new worker
+ID but retains the original session directory. Handoff, deletion, replacement
+and terminal rejection release the pin.
+
+[Recovery](../../backend/src/runtime/first_turn.rs) uses the input kind in
+the planning summary and existing turn receipts, not a persisted host or
+ticket. An unconsumed workbench input cannot restart on another process.
+A prepared call cannot absorb an unrelated follow-up. Once delivery is
+proven, ordinary transcript recovery applies. Non-workbench Runs keep their
+usual initial-retry behavior.
 
 ### Launch and discovery
 

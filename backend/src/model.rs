@@ -97,9 +97,20 @@ pub struct Route {
     pub plan_type: String,
 }
 
+/// The initial input needs its original Pi host until delivery is proven.
+/// Only the kind survives restart, never a workbench handle or native call.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkbenchInput {
+    Prompt,
+    Prepared,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlanningSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workbench_input: Option<WorkbenchInput>,
     pub planning_id: String,
     pub roles: BTreeMap<String, PlanningRoleMetrics>,
     pub total_planning_duration: f64,

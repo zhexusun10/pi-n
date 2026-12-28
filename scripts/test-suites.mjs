@@ -178,7 +178,7 @@ export const suites = {
       // Rust `--test-threads=1`) so shared-engine preparation and process pools do
       // not starve each other's startup budgets on CI runners.
       ['--test', '--test-concurrency=1', ...files([
-        'prewarm-http.test.mjs', 'prepared-host.test.mjs', 'probe-prewarm.test.mjs',
+        'prewarm-http.test.mjs', 'first-turn-admission.test.mjs', 'prepared-host.test.mjs', 'probe-prewarm.test.mjs',
         'shared-native-runtime.test.mjs',
       ])],
     ],

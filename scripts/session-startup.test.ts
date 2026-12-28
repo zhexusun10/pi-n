@@ -5,6 +5,7 @@ import { fauxAssistantMessage } from '../pi/packages/ai/src/index.ts';
 import { createTestExtensionsResult } from '../pi/packages/coding-agent/test/utilities.ts';
 import type { ExtensionFactory } from '../engine/pi-compat.ts';
 import { executionRetryPolicy } from '../engine/retry-policy.ts';
+import { sessionOpening } from '../engine/command-opening.ts';
 import { stoppedBackgroundJobs } from '../engine/session-owner.ts';
 import { boundToolExecution } from '../engine/tool-execution.ts';
 import { createHarness, getAssistantTexts, getUserTexts, type Harness } from './fixtures/pi-session.ts';
@@ -315,6 +316,47 @@ test('a failed startup releases RPC preflight before its stalled input hook retu
   assert.deepEqual(beforeRelease, ['expired', 'current']);
   assert.deepEqual(outcomes.map(o => o.status), ['fulfilled', 'fulfilled']);
   assert.equal(h.eventsOfType('agent_start').length, 0);
+});
+
+test('Home cannot admit typed text while an extension input hook is still preparing the first turn', { timeout: 10_000 }, async t => {
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const inputs: string[] = [], receipts: string[] = [];
+  const h = await createHarness({ host: { transport: 'mailbox' }, tools: [], extensionFactories: [pi => {
+    pi.on('input', async ({ text }) => {
+      inputs.push(text);
+      entered.resolve();
+      await release.promise;
+      return { action: 'transform', text: 'prepared once' };
+    });
+  }] });
+  const opening = sessionOpening(h.session);
+  t.after(() => { release.resolve(); opening.cancel(); h.cleanup(); });
+  await h.session.bindExtensions({ mode: 'rpc' });
+  h.setResponses([fauxAssistantMessage('done')]);
+  const external = opening.input(() => h.session.sendUserMessage('from timer'));
+  await entered.promise;
+  // No opening event or visible ticket yet. Checking only pending would
+  // accept the other window's message and fail later, after COMMIT.
+  assert.equal(opening.pending, false);
+  assert.throws(() => opening.reserve(crypto.randomUUID(), false), /input changed/);
+  assert.throws(() => opening.reserve(crypto.randomUUID(), true), /input changed/);
+  release.resolve();
+  await t.waitFor(() => assert.equal(opening.pending, true));
+  assert.deepEqual(getUserTexts(h), []);
+  assert.equal(h.eventsOfType('agent_start').length, 0);
+  const rejected = crypto.randomUUID(), admitted = crypto.randomUUID();
+  opening.reserve(rejected, true);
+  opening.rollback(rejected);
+  opening.reserve(admitted, true);
+  opening.seal(admitted);
+  const rpc = { source: 'rpc' as const, preflightResult: (result: string) => receipts.push(result) };
+  const resume = () => opening.resume(rpc, { kind: 'prepared' });
+  await Promise.all([external, resume()]);
+  await assert.rejects(resume(), /admitted/);
+  assert.deepEqual(inputs, ['from timer']);
+  assert.deepEqual(getUserTexts(h), ['prepared once']);
+  assert.deepEqual(receipts, ['started']);
+  assert.equal(h.eventsOfType('agent_start').length, 1);
 });
 
 test('a cancelled opening in the middle of RPC preflight cannot reorder or reject a new opening', { timeout: 10000 }, async t => {

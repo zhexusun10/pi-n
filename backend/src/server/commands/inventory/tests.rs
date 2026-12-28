@@ -138,7 +138,8 @@ fn inherited_operations_share_the_policy_but_the_default_is_not_callable() {
     // Include actual dispatch branches even if none override the policy.
     for (name, count, inherited) in [
         ("composer_command", 8, "respond"),
-        ("extension_command", 7, "poll"),
+        ("extension_command", 6, "poll"),
+        ("workbench_session", 4, "select"),
         ("pi_extensions", 6, "configure_web_search"),
         ("provider_auth", 15, "configure_acp"),
         ("sync_workspace_branch", 2, "pull"),
@@ -158,6 +159,68 @@ fn inherited_operations_share_the_policy_but_the_default_is_not_callable() {
     assert_eq!(row(&inventory, "provider_auth", "poll")["retry"], "Read");
     assert_eq!(row(&inventory, "extension_command", "poll")["retry"], "StatusOnly");
     assert_eq!(row(&inventory, "extension_command", "pending_opening")["retry"], "Read");
+}
+
+#[test]
+fn workbench_operations_are_writes_and_never_catalog_side_effects() {
+    let inventory = command_inventory();
+    let session = lookup("workbench_session").unwrap();
+    let commands = lookup("extension_command").unwrap();
+    for op in ["open", "select", "release", "abandon"] {
+        let entry = row(&inventory, session.name, op);
+        assert_eq!(entry["httpIdentity"], "connectionToken");
+        assert_eq!(entry["httpRetention"], "MemoryOnly");
+        assert_eq!(entry["retry"], "StatusOnly");
+        assert_eq!(entry["view"], "None");
+    }
+    assert_eq!(row(&inventory, commands.name, "catalog")["result"], "CommandCatalog");
+    let id = format!("home:{}", Uuid::new_v4());
+    let binding = Uuid::new_v4();
+    let valid = |command: &Command, body: Value| command.validate_request(&body, |_| Ok(())).is_ok();
+    assert!(valid(session, json!({"operation":"open","leaseId":binding})));
+    assert!(valid(session, json!({"operation":"abandon","leaseIds":[binding]})));
+    assert!(valid(session, json!({"operation":"select", "workbenchSessionId":id,
+        "sessionBinding":binding, "mode":"graph", "refresh":true, "model":"provider/model"})));
+    assert!(valid(session, json!({"operation":"release","workbenchSessionId":id,"sessionBinding":binding})));
+    for invalid in [
+        json!({"operation":"open"}),
+        json!({"operation":"open","leaseId":binding,"workbenchSessionId":id}),
+        json!({"operation":"abandon","leaseIds":[]}),
+        json!({"operation":"abandon","leaseIds":[id]}),
+        json!({"operation":"abandon","leaseIds":vec![binding; 257]}),
+        json!({"operation":"select","mode":"graph","workbenchSessionId":id}),
+        json!({"operation":"select","mode":"serial","sessionBinding":binding}),
+        json!({"operation":"release","workbenchSessionId":id,"sessionBinding":null}),
+    ] {
+        assert!(!valid(session, invalid));
+    }
+    for op in ["catalog", "pending_opening"] {
+        let input = json!({"operation":op,"workbenchSessionId":id,"sessionBinding":binding,"mode":"serial"});
+        assert!(valid(commands, input.clone()));
+        for (field, value) in [("sessionId", json!("pi")), ("sessionRunId", json!("run")),
+            ("refresh", json!(true)), ("model", json!("provider/other")), ("nodeScope", json!(true))] {
+            let mut ambiguous = input.clone();
+            ambiguous[field] = value;
+            assert!(!valid(commands, ambiguous), "{op}.{field}");
+        }
+    }
+    for invalid in [
+        json!({"operation":"release","instance":id}),
+        json!({"operation":"catalog","home":true}),
+        json!({"operation":"catalog","workbenchSessionId":id,"mode":"serial"}),
+        json!({"operation":"catalog","sessionBinding":binding}),
+        json!({"operation":"pending_opening","mode":"serial"}),
+        json!({"operation":"poll","instance":id,"commandId":"cmd"}),
+        json!({"operation":"cancel","sessionBinding":binding,"instance":"resident:other","commandId":"cmd"}),
+        json!({"operation":"execute","instance":id,"sessionBinding":binding,"text":"/x","commandId":"cmd"}),
+    ] {
+        assert!(!valid(commands, invalid));
+    }
+    assert!(valid(commands, json!({"operation":"poll","instance":id,"sessionBinding":binding,"commandId":"cmd"})));
+    assert!(valid(commands, json!({"operation":"pending_opening","repository":"repo","mode":"graph","sessionRunId":"run"})));
+    let fast = lookup("pi_extensions").unwrap();
+    assert!(!valid(fast, json!({"version":1,"operation":"fast_status","runId":"run",
+        "workbenchSessionId":id,"sessionBinding":binding})));
 }
 
 #[test]

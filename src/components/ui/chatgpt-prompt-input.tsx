@@ -16,6 +16,9 @@ import { liveQueue } from "../../features/conversation/domain/composerTarget";
 import { ComposerDrafts } from "../../services/composerDrafts";
 import { useStreamingBehavior } from "../../services/displayPreferences";
 import { useComposerCommands } from "../../hooks/useComposerCommands";
+import { WorkbenchSessionContext } from "../../hooks/useWorkbenchSession";
+import { useSessionOpenings } from "../../hooks/useSessionOpenings";
+import type { CommandOpening, WorkbenchSessionRef } from "../../services/apiContract.generated";
 import { ComposerModels, parseSlashCommand } from "../../services/composerCommands";
 import { ExtensionCommandUI } from "./ExtensionCommandUI";
 import { ComposerNotice } from "./ComposerNotice";
@@ -102,6 +105,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     const captureView = React.useContext(SubmissionViewContext);
     const reportSubmissionError = React.useContext(SubmissionErrorContext);
     const compileError = React.useContext(ComposerModels)?.compileError;
+    const home = React.useContext(WorkbenchSessionContext);
     const localDrafts = useRef<ComposerDrafts>(null);
     localDrafts.current ??= new ComposerDrafts();
     const hasExternalDraftStoreRef = useRef(Boolean(draftStore));
@@ -234,7 +238,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
           sendGraceTimerRef.current = null;
         }
       };
-    }, [repository, runId, node, key, drafts, planMode, busyProp]);
+    }, [repository, runId, node, key, drafts, planMode, busyProp, home?.scope.owner]);
 
     // A recall may finish after its original composer unmounts. The Run-owned
     // draft (including images) updates whichever instance now owns this view.
@@ -295,7 +299,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
         el.setSelectionRange(caret, caret);
       });
     };
-    const extensionKey = JSON.stringify([key, planMode]);
+    const sessionScope = JSON.stringify([key, planMode]);
     const textRef = useRef(currentText);
     textRef.current = currentText;
     // Only typed slashes open suggestions. The catalog decides whether a
@@ -307,21 +311,28 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
       if (!draftText.startsWith("/")) setTypedSlashKey(null);
     }, [draftText]);
     const commands = useComposerCommands({ text: commandText, repository, runId, node, nodeSessionId, isMerger, planMode, liveOwner,
-      conversationModel, drafts, draftKey: key, setText: setCommandText, idle: !busyProp && !disabled,
-      receive: !isSubmitting && !isBusy && !isTogglingFast && liveOwner === undefined && onSubmit ? async opening => {
-        if (submittingRef.current || !mountedRef.current) return false;
-        const generation = attachmentGenerationRef.current;
-        const current = () => mountedRef.current && generation === attachmentGenerationRef.current;
-        submittingRef.current = true;
-        setIsSubmitting(true);
-        try {
-          return await beginSubmission("send", {}, current, captureView).dispatch(request =>
-            onSubmit(opening.goal, { ...commandSubmission(request, opening, runId), preserveComposer: true }));
-        } finally {
-          if (current()) { submittingRef.current = false; setIsSubmitting(false); }
-        }
-      } : undefined,
-    });
+      conversationModel, draftKey: key, setText: setCommandText });
+    const canReceive = !isSubmitting && !isBusy && !disabled && !isTogglingFast && liveOwner === undefined && !!onSubmit;
+    const receiveOpening = async (opening: CommandOpening, ref?: WorkbenchSessionRef) => {
+      if (!canReceive || !onSubmit || submittingRef.current || !mountedRef.current) return false;
+      const generation = attachmentGenerationRef.current;
+      const current = () => mountedRef.current && generation === attachmentGenerationRef.current;
+      submittingRef.current = true;
+      setIsSubmitting(true);
+      try {
+        return await beginSubmission("send", {}, current, captureView).dispatch(request =>
+          onSubmit(opening.goal, commandSubmission(request, opening, runId, ref)));
+      } catch (error) {
+        if (current()) reportSubmissionError(errorMessage(error));
+        return false;
+      } finally {
+        if (current()) { submittingRef.current = false; setIsSubmitting(false); }
+      }
+    };
+    const sessionRepository = home?.scope.repository ?? commands.commandRepository;
+    const sessionMode = home?.scope.mode ?? commands.commandMode;
+    useSessionOpenings(home, commands.idleOwner, sessionRepository, sessionMode,
+      canReceive, commands.openingReadKey, receiveOpening, message => commands.showNotice(message, undefined, "warning"));
 
     const {
       triggerMode,
@@ -477,6 +488,9 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     const handleSubmitAction = async (fromPointer = false, interrupt = false) => {
       const trimmed = currentText.trim();
       if (disabled || tuiFocused || isBusy || isPreparing || isVerifyingModel || submittingRef.current) return;
+      // A refused plugin call is still suspended. Enter must not rerun its
+      // slash handler or send an unrelated draft into the same slot.
+      if (home?.refused || home?.problem) return;
       submittedWithTextRef.current = !!trimmed;
       if (!trimmed && !hasAttachment) {
         if (interrupt) {
@@ -552,13 +566,18 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
         try {
           const isDraftCurrent = () => isCurrent() && textRef.current === currentText;
           const result = await commands.execute(trimmed, { hasAttachment, busy: isWorking, isDraftCurrent, pasted: !typedSlash,
-            async startTurn(opening) {
+            async startTurn(opening, ref) {
               if (!isDraftCurrent() || !onSubmit || destination === null ||
                   ((runId || node) && destination?.kind !== "intervene" && destination?.kind !== "revision")) return false;
               setIsAwaitingAcceptance(true);
               try {
-                return await submission.dispatch(request =>
-                  onSubmit(opening.goal, commandSubmission(request, opening, runId)));
+                return await submission.dispatch(request => {
+                  const options = commandSubmission(request, opening, runId, ref);
+                  // Pi already ran this slash handler. Retire only its still-current
+                  // invocation; a refusal retries the held call, never its arguments.
+                  if (ref) setCommandText("");
+                  return onSubmit(opening.goal, options);
+                });
               } finally {
                 if (isCurrent()) setIsAwaitingAcceptance(false);
               }
@@ -624,12 +643,9 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
         if (!isCurrent()) return;
         if (onSubmit) {
           setIsAwaitingAcceptance(true);
-          const extensionDraftId = await commands.sessionForSend();
-          if (!isCurrent()) return;
           if (wasExpandedBeforeSubmit) changeExpanded(false);
           const accepted = await submission.dispatch(request => onSubmit(combinedPrompt, {
             ...request,
-            extensionDraftId,
             files: externalFiles,
             images: combinedImages,
             rawText: trimmed,
@@ -856,7 +872,8 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     const withdrawing = isWithdrawing || recall.pendingAction === "withdraw";
     const showSpinner = withdrawing || isContinuing || (isVerifyingModel && !actionPending);
     const showContinue = !actionPending && !hasDraft && !isWorking && !!onContinue;
-    const canSubmit = (hasDraft || showContinue) && !inputLocked && !isVerifyingModel && !isTogglingFast;
+    const canSubmit = (hasDraft || showContinue) && !inputLocked && !isVerifyingModel && !isTogglingFast
+      && !home?.problem && !home?.refused;
     const workingEmpty = isWorking && !hasDraft;
     const showWorkingStop = workingEmpty && !sendGrace && !actionPending;
     // Clearing the visible draft must not turn the arrow while waiting for a
@@ -876,10 +893,21 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     }, [sendButtonVisualKey]);
 
     const prompt = (
-      <SessionDisplay instance={commands.displayHome} repository={commands.commandRepository} mode={commands.commandMode}
+      <SessionDisplay workbenchSessionId={home?.id} repository={sessionRepository} mode={sessionMode}
         onBinding={piEditor.onBinding} onCapture={setTuiFocused}
         editor={{ text: currentText, locked: inputLocked || isTogglingFast || composing, revision: piEditor.revision, write: setCommandText }}
         runId={runId} node={node} sessionId={nodeSessionId} busy={isSubmitting || isTogglingFast}>
+      {home?.problem && <div role="alert" className="landing-delivery-warning">
+        {home.problem}
+        {home.retryable && <button type="button" disabled={!canReceive} onClick={home.scope.retry}>{t("重试")}</button>}
+        <button type="button" disabled={!canReceive} onClick={home.scope.restart}>{t("新建会话")}</button>
+      </div>}
+      {home?.refused && home.ref && !home.problem && <div role="alert" className="landing-delivery-warning">
+        {t("扩展消息尚未接收。")}
+        <button type="button" disabled={!canReceive || home.refused.sessionBinding !== home.ref.sessionBinding}
+          onClick={() => void receiveOpening(home.refused!, home.ref)}>{t("重试")}</button>
+        <button type="button" disabled={!canReceive} onClick={home.scope.restart}>{t("新建会话")}</button>
+      </div>}
       <div
         ref={containerRef}
         className={`prompt-box-container ${compact ? "compact" : "landing"} ${isExpanded ? "expanded" : ""} ${disabled && !actionPending ? "disabled" : ""} ${isDraggingOver ? "dragging-over" : ""} ${className}`}
@@ -1053,8 +1081,9 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
               runId={runId}
               node={node}
               nodeSessionId={conversationModel ? undefined : nodeSessionId}
-              extensionDraftKey={extensionKey}
-              extensionDraftId={commands.homeId}
+              sessionScope={sessionScope}
+              workbench={home?.ref}
+              workbenchSessionId={home?.id}
               fastRevision={commands.fastRevision}
               onToggleFast={commands.fastAvailable ? handleToggleFast : undefined}
               isWorking={isWorking}

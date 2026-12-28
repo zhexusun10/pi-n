@@ -92,6 +92,7 @@ impl Runtime {
         if !has_message_content(request.instruction, request.images.as_deref()) {
             return Err("Enter a replacement message".into());
         }
+        self.check_opening_recovery(true)?;
         let intent = self.validate_node_turn(request.node, NodeUpdate::HistoryEdit)?;
         let saved = self.saved_cut(&request);
         // A version is a prior side of an edit, not a text-only lookup.

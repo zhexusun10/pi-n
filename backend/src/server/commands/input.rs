@@ -6,7 +6,7 @@ use serde_json::json;
 
 #[derive(Clone, Copy, Serialize)]
 enum Kind {
-    Text, Id, Node, Uuid, NullableText, Bool, Uint, Cursor, Object, Array, Strings,
+    Text, Id, Node, Uuid, WorkbenchId, LeaseIds, NullableText, Bool, Uint, Cursor, Object, Array, Strings,
     Version, Mode, Behavior, HistoryView, Projection, ReleaseScope, Settings,
 }
 
@@ -25,6 +25,14 @@ pub(super) fn settings_required() -> Value {
     json!(SETTINGS_REQUIRED.iter().copied().collect::<BTreeMap<_, _>>())
 }
 
+pub(in crate::server) fn canonical_uuid(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
+}
+
+pub(in crate::server) fn workbench_id(id: &str) -> bool {
+    id.strip_prefix("home:").is_some_and(canonical_uuid)
+}
+
 impl Kind {
     fn accepts(self, value: &Value) -> bool {
         use Kind::*;
@@ -33,7 +41,10 @@ impl Kind {
             Id => value.as_str().is_some_and(|s| !s.trim().is_empty()),
             // Node names are literal, including spaces.
             Node => value.as_str().is_some_and(|s| !s.is_empty()),
-            Uuid => value.as_str().is_some_and(composer::canonical_queue_id),
+            Uuid => value.as_str().is_some_and(canonical_uuid),
+            WorkbenchId => value.as_str().is_some_and(workbench_id),
+            LeaseIds => value.as_array().is_some_and(|ids| (1..=256).contains(&ids.len())
+                && ids.iter().all(|id| Uuid.accepts(id))),
             NullableText => value.is_null() || value.is_string(),
             Bool => value.is_boolean(),
             Uint | Cursor => value.as_u64().is_some_and(|n|
@@ -54,14 +65,14 @@ impl Kind {
     fn typescript(self) -> &'static str {
         use Kind::*;
         match self {
-            Text | Id | Node | Uuid => "string",
+            Text | Id | Node | Uuid | WorkbenchId => "string",
             NullableText => "string | null",
             Bool => "boolean",
             Uint | Cursor => "number",
             Object => "object",
             Settings => "Config",
             Array => "readonly unknown[]",
-            Strings => "string[]",
+            Strings | LeaseIds => "string[]",
             Version => "1",
             Mode => "'serial' | 'graph'",
             Behavior => "StreamingBehavior",
@@ -123,7 +134,8 @@ inputs! {
         versionIndex: Uint, images: Array, userTurnOffset: Uint }
     Fork { runId: Id; checkpoint: Object, mode: Mode }
     PlannerRequest { goal: Text, config: Object; mode: Mode, images: Array, literalSlash: Bool,
-        revisionRunId: Id, continuePlanningId: Id, editSequence: Cursor, extensionDraftId: Id,
+        revisionRunId: Id, continuePlanningId: Id, editSequence: Cursor,
+        workbenchSessionId: WorkbenchId, sessionBinding: Uuid, openingTicket: Uuid,
         commandInstance: Id, requestId: Uuid }
     PlanOpening { goal: Text, config: Object; mode: Mode, images: Array, literalSlash: Bool }
     PlanningId { planningId: Id; }
@@ -155,22 +167,26 @@ inputs! {
     Logout { version: Version, provider: Id; }
     ExtensionSelection { version: Version, id: Id, enabled: Bool; keenablePublic: Bool, fastScope: Text, codeMode: Text }
     McpCatalog { version: Version, repository: Text; }
-    FastStatus { version: Version; runId: Id, sessionId: Id, draftId: Id }
+    FastStatus { version: Version; runId: Id, sessionId: Id, workbenchSessionId: WorkbenchId, sessionBinding: Uuid }
     SearchSettings { version: Version, change: Object; }
-    ExtensionCatalog { ; repository: Text, model: Text, home: Bool, draftId: Id, nodeScope: Bool,
-        mode: Mode, thinkingLevel: Text, refresh: Bool, sessionRunId: Id, sessionId: Id, sessionNode: Node, openingId: Uuid }
-    ExtensionInvocation { instance: Id, commandId: Id; repository: Text, sessionRunId: Id, sessionId: Id }
-    ExtensionAnswer { instance: Id, commandId: Id, response: Object; repository: Text, sessionRunId: Id, sessionId: Id }
-    ExtensionExecute { instance: Id, commandId: Id, text: Text; repository: Text, model: Text, home: Bool, draftId: Id,
+    WorkbenchOpen { leaseId: Uuid; repository: Text }
+    WorkbenchAbandon { leaseIds: LeaseIds; }
+    WorkbenchSession { workbenchSessionId: WorkbenchId, sessionBinding: Uuid; repository: Text }
+    WorkbenchSelection { workbenchSessionId: WorkbenchId, sessionBinding: Uuid, mode: Mode;
+        repository: Text, model: Text, thinkingLevel: Text, refresh: Bool }
+    ExtensionCatalog { ; repository: Text, model: Text, nodeScope: Bool, mode: Mode,
+        sessionRunId: Id, sessionId: Id, sessionNode: Node, workbenchSessionId: WorkbenchId, sessionBinding: Uuid }
+    ExtensionInvocation { instance: Id, commandId: Id; repository: Text, sessionRunId: Id, sessionId: Id, sessionBinding: Uuid }
+    ExtensionAnswer { instance: Id, commandId: Id, response: Object; repository: Text, sessionRunId: Id, sessionId: Id, sessionBinding: Uuid }
+    ExtensionExecute { instance: Id, commandId: Id, text: Text; repository: Text, model: Text, sessionBinding: Uuid,
         nodeScope: Bool, mode: Mode, fastRunId: Id, timeoutRunId: Id, timeoutNodeSessionId: Id, sessionRunId: Id, sessionId: Id }
-    ExtensionInstance { instance: Id; repository: Text }
-    HomeDisplay { instance: Id; repository: Text, version: Id }
+    HomeDisplay { workbenchSessionId: WorkbenchId; repository: Text, version: Id }
     RunSession { runId: Id; sessionId: Id, version: Id }
     SessionResponse { key: Uuid, response: Object; }
     EditorInput { key: Uuid, request: Object; }
     TuiInput { key: Uuid; focus: Uuid, data: Text, cols: Uint, rows: Uint }
     TuiStream { keys: Strings; }
-    OpeningListener { mode: Mode; repository: Text, instance: Id, sessionRunId: Id, sessionId: Id }
+    OpeningListener { mode: Mode; repository: Text, workbenchSessionId: WorkbenchId, sessionBinding: Uuid, sessionRunId: Id, sessionId: Id }
     HookDraft { repository: Text; sourceRunId: Id, modelCatalog: Bool, language: Text }
     Hook { repository: Text, hookId: Id; }
     HookPause { repository: Text, hookId: Id, paused: Bool; }
@@ -200,6 +216,36 @@ inputs! {
 }
 
 impl Input {
+    // A malformed workbench or resident address must never fall through to
+    // a standalone command worker. Field kinds have already been validated.
+    fn validate_extension_owner(self, body: &Value) -> Result<(), String> {
+        let has = |name: &str| body.get(name).is_some();
+        let instance = body["instance"].as_str();
+        let home = has("workbenchSessionId") || instance.is_some_and(|id| id.starts_with("home:"));
+        if home || has("sessionBinding") {
+            // Catalog and listener address a selection. Subsequent calls
+            // echo the returned command instance and the same binding.
+            let bound = home && has("sessionBinding") && instance.is_none_or(workbench_id);
+            let needs_mode = matches!(self, Self::ExtensionCatalog | Self::ExtensionExecute);
+            let other = ["sessionRunId", "sessionId", "sessionNode", "model", "nodeScope",
+                "fastRunId", "timeoutRunId", "timeoutNodeSessionId"];
+            if !bound || (needs_mode && !has("mode")) || other.into_iter().any(has) {
+                return Err("Expected one bound workbench command owner".into());
+            }
+        } else if has("sessionRunId") {
+            if !has("repository") || instance.is_some_and(|id| !id.starts_with("resident:"))
+                || (self == Self::OpeningListener && body["mode"] == "serial" && !has("sessionId"))
+            {
+                return Err("Expected one saved Pi command owner".into());
+            }
+        } else if self == Self::OpeningListener || has("sessionId") || has("sessionNode")
+            || instance.is_some_and(|id| id.starts_with("resident:"))
+        {
+            return Err("Missing saved Pi command owner".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn validate(self, body: &Value) -> Result<(), String> {
         let fields = self.fields();
         let object = body.as_object().ok_or("Expected an object request")?;
@@ -223,6 +269,11 @@ impl Input {
         use Input::*;
         match self {
             ControlRequest => crate::api_contract::validate_control_fields(body)?,
+            FastStatus if has("workbenchSessionId") != has("sessionBinding")
+                || has("workbenchSessionId") && has("runId") || has("sessionId") && !has("runId") =>
+                return Err("Missing or ambiguous Fast Mode owner".into()),
+            ExtensionCatalog | ExtensionExecute | ExtensionInvocation | ExtensionAnswer | OpeningListener =>
+                self.validate_extension_owner(body)?,
             SaveGraph if has("runId") != has("draftSequence") => return Err("Incomplete graph draft owner".into()),
             History if body["view"] == "sidebar" && body["detail"] != "metadata" =>
                 return Err("Sidebar history requires metadata".into()),

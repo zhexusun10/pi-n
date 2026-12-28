@@ -27,8 +27,10 @@ pub(crate) struct CommandReceipt {
     pub(crate) token: String,
     pub(crate) run: Option<String>,
     pub(crate) payload: String,
-    // Synchronous handoff only. This bit is never serialized; on restart
-    // only the sealed row can speak for the transaction.
+    // A terminal projection is immutable. An admitted operation still
+    // needs to replace its evidence with its eventual terminal outcome.
+    pub(crate) sealed: bool,
+    // Synchronous handoff only. The durable row speaks for a restart.
     pub(crate) committed: std::cell::Cell<bool>,
     pub(crate) retention_ms: u64,
     pub(crate) capacity: usize,
@@ -47,7 +49,7 @@ impl CommandReceipt {
             &self.payload,
             now..now.saturating_add(self.retention_ms),
             self.capacity,
-            true,
+            self.sealed,
         )? {
             return Err("The command Run was deleted or its receipt already committed".into());
         }
@@ -136,6 +138,7 @@ mod tests {
             token: "key".into(),
             run: Some("run".into()),
             payload: "success".into(),
+            sealed: true,
             committed: Default::default(),
             retention_ms: 60_000,
             capacity: 16,

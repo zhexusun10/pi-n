@@ -1,7 +1,7 @@
 import { hash as sha256 } from 'fast-sha256';
 import { t } from '../i18n';
 import { BoundedLruCache } from '../lib/BoundedLruCache';
-import { createUuid } from '../lib/uuid';
+import { canonicalUuid, createUuid } from '../lib/uuid';
 import { fetchApi, getBackendInstance, isCurrentApiResponse, observeBackendInstance, responseStart, type BackendInstance } from './apiBase';
 import { findContract } from './apiPolicy';
 import type { ApiRequest, JsonCommand, JsonResult } from './apiTypes';
@@ -42,10 +42,6 @@ export interface ApiRequestOptions<T> {
 
 // Receipts are issued by the live registry, never by a URL. In particular,
 // resolving desktop IPC (even to the same port) does not supply an epoch.
-function canonicalUuid(value: unknown): value is string {
-  return typeof value === 'string' && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/.test(value);
-}
-
 function validToken(value: unknown): boolean {
   if (typeof value !== 'string') return false;
   const [epoch, timestamp, id, extra] = value.split(':');

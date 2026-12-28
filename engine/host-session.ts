@@ -25,6 +25,16 @@ export type HostBinding = {
 };
 const scopedSessions = new WeakSet<AgentSession>();
 
+// A settlement hint can veto eviction, never authorize it. Extensions
+// can start servers later, including from a parked command or timer.
+function canEvictAgent() {
+  if (process.env.PI_N_AGENT_KIND !== 'serial') return false;
+  try {
+    return !process.getActiveResourcesInfo().some(name =>
+      /^(?:TCPServerWrap|PipeServerWrap|UDPWrap|FSEventWrap|StatWatcher)$/.test(name));
+  } catch { return false; }
+}
+
 // Install before the CLI can subscribe or start extensions. A separate session
 // created by an extension never enters this factory, even in the same process.
 export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
@@ -36,6 +46,7 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
   const queue = bindSessionQueue(session, { bindPiQueue, contentText }, {
     admission: startup.admission,
     initiallyParked: host.initiallyParked,
+    canEvictAgent,
     opening: openingAdmission(process.env.PI_N_MODE, process.env.PI_N_NODE_EXECUTION_ID,
       process.env.PI_N_CONTINUE_INTERRUPTED === 'true'),
     transport: () => host.transport,
@@ -197,12 +208,7 @@ function projectEvents(session: AgentSession, host: HostBinding, listener: Liste
     // An extension can serve localhost from inside the agent itself. OS job
     // and process-group checks alone cannot distinguish that from an idle host.
     if (event.type === 'agent_settled' && process.env.PI_N_AGENT_KIND === 'serial') {
-      let piNAllowLru = false;
-      try {
-        piNAllowLru = !process.getActiveResourcesInfo().some(name =>
-          /^(?:TCPServerWrap|PipeServerWrap|UDPWrap|FSEventWrap|StatWatcher)$/.test(name));
-      } catch { /* no reliable inventory: keep this host */ }
-      return listener({ ...event, piNAllowLru } as typeof event);
+      return listener({ ...event, piNAllowLru: canEvictAgent() } as typeof event);
     }
     if (event.type === 'message_start' && event.message.role === 'assistant') streamingAssistant = true;
     if (event.type === 'message_end' && event.message?.role === 'assistant') {

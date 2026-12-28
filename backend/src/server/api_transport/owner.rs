@@ -37,13 +37,18 @@ enum Progress {
     Released,
 }
 
+enum CommitEvidence {
+    Finished(OperationOutcome),
+    Planning { run: String, planning: String },
+}
+
 // Runs under the publication gate on return, error or unwind. Do not
 // infer COMMIT from the projection callback returning successfully.
 struct CommitHandoff<'a> {
     owner: &'a ReceiptOwner,
     guard: &'a mut ReceiptGuard,
     receipt: crate::store::CommandReceipt,
-    outcome: OperationOutcome,
+    evidence: CommitEvidence,
 }
 
 impl Drop for CommitHandoff<'_> {
@@ -51,7 +56,15 @@ impl Drop for CommitHandoff<'_> {
         if !self.receipt.committed.get() {
             return;
         }
-        self.guard.progress = Progress::Committed(self.outcome.clone());
+        match &self.evidence {
+            CommitEvidence::Planning { run, planning } => {
+                self.guard.publish_planner(self.owner, run, planning);
+                return;
+            }
+            CommitEvidence::Finished(outcome) => {
+                self.guard.progress = Progress::Committed(outcome.clone());
+            }
+        }
         // Bind a newly created Run (or transfer a fork to its child) only
         // after COMMIT. Startup reclaims provisional cleanup owners and
         // must not erase a rolled-back creation's redacted failure.
@@ -298,16 +311,41 @@ impl ReceiptGuard {
         if self.projection != Some(projection) {
             return Err(ApiError::internal("Unexpected command receipt projection"));
         }
+        let (receipt, outcome) = journal::command_receipt(&self.token, destination, projection)?;
+        self.commit_evidence(root, source, receipt, CommitEvidence::Finished(outcome), commit)
+    }
+
+    pub(in crate::server) fn commit_planning(
+        &mut self,
+        root: &std::path::Path,
+        source: Option<&str>,
+        run: &str,
+        planning: &str,
+        commit: impl FnOnce(&crate::store::CommandReceipt) -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
+        if self.projection != Some(OperationProjection::Planner)
+            || source.is_some_and(|id| id != run)
+            || !matches!(self.progress, Progress::Reserved)
+        {
+            return Err(ApiError::conflict("Unexpected planning receipt target"));
+        }
+        let receipt = journal::planning_receipt(&self.token, run, planning)?;
+        let evidence = CommitEvidence::Planning { run: run.to_owned(), planning: planning.to_owned() };
+        self.commit_evidence(root, source, receipt, evidence, commit)
+    }
+
+    fn commit_evidence(
+        &mut self,
+        root: &std::path::Path,
+        source: Option<&str>,
+        receipt: crate::store::CommandReceipt,
+        evidence: CommitEvidence,
+        commit: impl FnOnce(&crate::store::CommandReceipt) -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
         let owner = self.bound_owner(root)?;
         let _publication = owner.publication.read().unwrap_or_else(|e| e.into_inner());
         self.check_pending(&owner, source)?;
-        let (receipt, outcome) = journal::command_receipt(&self.token, destination, projection)?;
-        let handoff = CommitHandoff {
-            owner: &owner,
-            guard: self,
-            receipt,
-            outcome,
-        };
+        let handoff = CommitHandoff { owner: &owner, guard: self, receipt, evidence };
         commit(&handoff.receipt)?;
         if !handoff.receipt.committed.get() {
             return Err(ApiError::internal("Command returned without committing its receipt"));
@@ -315,8 +353,8 @@ impl ReceiptGuard {
         Ok(())
     }
 
-    // Publish only an admitted identity (never a provisional request field).
-    // A connection lost before run_started can then follow the same live log.
+    // Existing graph turns without PlanningStarted keep their independent
+    // admission journal. Initial attempts always use commit_planning instead.
     pub(in crate::server) fn planner_started(&mut self, run_id: &str, planning_id: &str) {
         let Some(owner) = self.owner.upgrade() else {
             return;
@@ -338,6 +376,10 @@ impl ReceiptGuard {
             self.invalidate(&owner);
             return;
         }
+        self.publish_planner(&owner, run_id, planning_id);
+    }
+
+    fn publish_planner(&mut self, owner: &ReceiptOwner, run_id: &str, planning_id: &str) {
         self.progress = Progress::Dispatched;
         let mut receipts = owner.cache();
         if let Some(receipt) = receipts.entries.get_mut(&self.token) {
@@ -438,7 +480,12 @@ impl ReceiptGuard {
                         response: None,
                         outcome: Some(Box::new(outcome.clone())),
                     },
-                    _ => ReceiptState::Unknown,
+                    // The producer unwound after admission. Do not erase the
+                    // committed IDs or let clients poll a dead stream forever.
+                    _ => match &receipt.state {
+                        ReceiptState::Pending(Some(ids)) => ReceiptState::Interrupted(ids.clone()),
+                        _ => ReceiptState::Unknown,
+                    },
                 };
             }
         }
@@ -458,6 +505,61 @@ impl Drop for ReceiptGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn committed_planning_transfers_before_observers_even_on_unwind() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("events.sqlite");
+        let db = crate::store::Store::open(&path).unwrap();
+        let reader = crate::store::Store::open_reader(&path).unwrap();
+        let owner = ReceiptOwner::new(root.path().to_owned());
+        let run = Uuid::new_v4().to_string();
+        let planning = Uuid::new_v4().to_string();
+        let token = format!("{}:{}:{}", owner.epoch(), now_ms(), Uuid::new_v4());
+        let command = crate::server::commands::lookup("plan_goal_stream").unwrap();
+        let body = json!({"mode":"graph", "goal":"private"});
+        let Begin::New(mut guard) = owner.begin(&token, command, &body, 1, "first") else {
+            panic!("expected a new operation");
+        };
+        let mut state = crate::model::Snapshot { run_id: run.clone(), ..Default::default() };
+        let event = crate::model::EventKind::PlanningStarted {
+            goal: "private".into(),
+            config: serde_json::from_value(json!({"repository":"/repo","model":"mock/model"})).unwrap(),
+            plan_type: Some("graph".into()),
+            planning: crate::model::PlanningSummary {
+                run_id: Some(run.clone()), planning_id: planning.clone(), ..Default::default()
+            },
+        };
+        let transferred = std::cell::Cell::new(false);
+        let observed = std::cell::Cell::new(false);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            guard.commit_planning(root.path(), None, &run, &planning, |receipt| {
+                db.commit_command(&mut state, vec![event], |_| {
+                    observed.set(transferred.get());
+                    panic!("post-commit observer failed");
+                }, crate::store::CommitOptions {
+                    receipt: Some(receipt),
+                    select_run: true,
+                    after_commit: Some(Box::new(|| {
+                        assert_eq!(reader.selected_run().unwrap().as_deref(), Some(run.as_str()));
+                        assert!(reader.contains_run(&run).unwrap());
+                        let row = reader.read_receipt(&token, now_ms()).unwrap().unwrap();
+                        assert!(row.contains(&planning) && !row.contains("private"));
+                        transferred.set(true);
+                    })),
+                    ..Default::default()
+                })?;
+                Ok(())
+            })
+        }));
+        assert!(result.is_err() && observed.get());
+        let status = owner.status(&token);
+        assert_eq!(status["pendingRunId"], run);
+        assert_eq!(status["pendingPlanningId"], planning);
+        assert!(matches!(owner.begin(&token, command, &body, 1, "again"), Begin::Reply(409, _)));
+        drop(guard);
+        assert_eq!(owner.status(&token)["state"], "interrupted");
+    }
 
     #[test]
     fn eviction_recovers_a_sealed_result_but_never_authorizes_another_dispatch() {

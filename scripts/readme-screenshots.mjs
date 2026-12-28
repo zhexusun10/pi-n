@@ -1431,9 +1431,7 @@ try {
           break;
         case 'composer_command':
         case 'extension_command':
-          result = body.home
-            ? { instance: 'home:demo', draftId: 'home:demo', commands: slashCommands }
-            : { instance: 'demo-cmd', commands: slashCommands };
+          result = { instance: body.workbenchSessionId ?? 'demo-cmd', commands: slashCommands };
           break;
         default:
           errors.push(`Unexpected API: ${command}`);

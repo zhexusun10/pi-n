@@ -19,6 +19,13 @@ type Workspace = Wire.WorkspaceTarget;
 // selectors here. A refinement must preserve the exact keys and must satisfy
 // the generated field types (checked in apiTypes.ts).
 type Fields = Wire.InputFields;
+type NoWorkbench = Partial<Record<keyof Wire.WorkbenchSessionRef, never>>;
+type NoSavedSession = { sessionRunId?: never; sessionId?: never };
+type WorkbenchTarget = Wire.WorkbenchSessionRef & { mode: App.PlanMode };
+type PlannerTarget = (WorkbenchTarget & {
+  revisionRunId?: never; continuePlanningId?: never; editSequence?: never;
+  commandInstance?: never; requestId?: never;
+}) | (NoWorkbench & { openingTicket?: never });
 type Answer = { response: ExtensionAnswer & { type: "extension_ui_response"; id: string } };
 type BranchSource = App.PlannerTurnSource | { planningId?: never; userTurnOffset?: never };
 type Ranges = { ranges?: ReadonlyArray<readonly [number, number]> };
@@ -47,7 +54,7 @@ interface Refined {
   };
   NodeEdit: Wire.BranchEdit & { node: string; executionId: string; images?: App.ImageAttachment[]; userTurnOffset?: number };
   Fork: Run & { checkpoint?: App.ReplyCheckpoint; mode?: App.PlanMode };
-  PlannerRequest: Wire.PlannerRequest;
+  PlannerRequest: Wire.PlannerRequest & PlannerTarget;
   PlanOpening: Pick<Wire.PlannerRequest, "goal" | "config" | "mode" | "images" | "literalSlash">;
   PlanningLog: Fields["PlanningLog"] & Ranges & { role: "planner" };
   ExecutionLog: Fields["ExecutionLog"] & Ranges;
@@ -64,9 +71,13 @@ interface Refined {
   Visibility: Fields["Visibility"] & { changes: ModelVisibilityChange[]; cacheChanges?: CacheKeyChange[] };
   ExtensionSelection: Fields["ExtensionSelection"] & ExtensionOptions;
   SearchSettings: Fields["SearchSettings"] & { change: SearchChange };
-  ExtensionCatalog: Fields["ExtensionCatalog"] & { thinkingLevel?: App.ThinkingLevel };
-  OpeningListener: { instance: string; mode: App.PlanMode; repository?: string; sessionRunId?: never; sessionId?: never }
-    | { mode: App.PlanMode; repository: string; sessionRunId: string; sessionId?: string; instance?: never };
+  WorkbenchSelection: Fields["WorkbenchSelection"] & { thinkingLevel?: App.ThinkingLevel };
+  FastStatus: Fields["FastStatus"] & (NoWorkbench | (Wire.WorkbenchSessionRef & { runId?: never; sessionId?: never }));
+  ExtensionCatalog: Fields["ExtensionCatalog"] & (NoWorkbench | (WorkbenchTarget & NoSavedSession & {
+    model?: never; nodeScope?: never; sessionNode?: never;
+  }));
+  OpeningListener: (WorkbenchTarget & NoSavedSession & { repository?: string })
+    | (NoWorkbench & { mode: App.PlanMode; repository: string; sessionRunId: string; sessionId?: string });
   ExtensionAnswer: Fields["ExtensionAnswer"] & Answer;
   LocalFile: App.LocalFileRequest;
   FileDiff: App.FileDiffRequest;
@@ -124,7 +135,7 @@ export interface Results {
   McpCatalog: ProjectMcpCatalog;
   FastMode: { mode: FastMode | null };
   WebSearchSettings: WebSearchSettings;
-  CommandCatalogOrExpiredDraft: (PiCommandCatalog & { draftExpired?: false; draftId?: string }) | { draftExpired: true };
+  WorkbenchSessionRef: Wire.WorkbenchSessionRef;
   ExtensionJobStatus: Job;
   HomeDisplay: Wire.DisplayRead<Wire.HomeDisplay>;
   SessionDisplay: Wire.DisplayRead<Wire.SessionComponent[]>;

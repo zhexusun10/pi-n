@@ -263,9 +263,14 @@
 }
 
 .prompt-status-entry[data-state="hidden"] {
-  grid-template-columns: minmax(0, 0fr);
   opacity: 0;
   transform: translateY(6px);
+}
+
+/* Pack visible items together. When all are hidden, keep the strip's own
+   content-sized, width-limited footprint as the hover target. */
+.prompt-session-status-content:has(> .prompt-status-entry:not([data-state="hidden"])) > .prompt-status-entry[data-state="hidden"] {
+  grid-template-columns: minmax(0, 0fr);
 }
 
 /* Keep the action reachable even when the line extends off screen. */

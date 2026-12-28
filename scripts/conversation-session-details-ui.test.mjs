@@ -122,7 +122,7 @@ test("Planner details show the backend-selected cwd for every turn", { timeout: 
   } finally { await context.close(); }
 });
 
-test("Compile shows dependency layers and per-node workspaces during publication", { timeout: 30_000 }, async () => {
+test("Compile shows the current publication step and clears it when execution resumes", { timeout: 30_000 }, async () => {
   const { context, page, errors } = await newPage(route => route.fulfill({ json: { result: {} } }));
   const members = ["a", "b", "c", "d", "e"];
   const nodes = Object.fromEntries([...members, "child"].map(name => [name,
@@ -133,15 +133,8 @@ test("Compile shows dependency layers and per-node workspaces during publication
     plan: { executionBatches: [members, ["child"]], rootNodes: members, terminals: ["child"], warnings: [] },
   };
   try {
-    await context.addInitScript(() => localStorage.setItem("pi_n_execution_overview_v1", "1"));
     await page.goto(`${ui.origin}/__workspace-footer?mode=planner`, { waitUntil: "domcontentloaded" });
     await page.waitForFunction(() => !!window.audit?.setBatchSnapshot);
-    await page.evaluate(value => window.audit.setBatchSnapshot(value), snapshot);
-    const overview = page.locator(".plan-summary-card");
-    await overview.getByText("Private workspaces: 5", { exact: true }).waitFor();
-    assert.deepEqual(await overview.locator(".plan-batch-label").allTextContents(), ["Layer 1", "Layer 2"]);
-    assert.equal(await overview.locator(".plan-batch-row").first().locator(".node-chip").count(), 5);
-    assert.equal(await overview.getByTestId("publication-completed-details").count(), 0);
     const publishing = { ...snapshot, phase: "publishing", publication: { repository: "/mock", heads: members, status: "publishing", startedAt: 1 },
       nodes: { ...nodes, ...Object.fromEntries(members.map(name => [name, { ...nodes[name], status: "completed" }])) } };
     await page.evaluate(value => window.audit.setBatchSnapshot(value), publishing);
@@ -155,62 +148,9 @@ test("Compile shows dependency layers and per-node workspaces during publication
   } finally { await context.close(); }
 });
 
-test("Compile overview waits for follow-up delivery and times the last successful node", { timeout: 30_000 }, async () => {
+test("Compile shows publication progress and retry controls in the topology footer", { timeout: 30_000 }, async () => {
   const { context, page, errors } = await newPage(route => route.fulfill({ json: { result: {} } }));
-  const completedAt = Date.UTC(2025, 4, 6, 12, 34, 56);
-  const attempt = { node: "task", revision: 1, sessionId: "session", worktree: "/mock", status: "completed",
-    output: "", startedAt: completedAt - 10_000, before: "", after: "" };
-  const graph = { nodes: [{ id: "task", task: "Work", isolatedWorkspace: false }], edges: [] };
-  const snapshot = { originalGoal: "Question", graph, phase: "completed", approved: true,
-    nodes: { task: { status: "completed" }, removed: { status: "completed" } },
-    executions: [{ ...attempt, id: "old", attempt: 1, completedAt: completedAt - 5000 },
-      { ...attempt, id: "latest", attempt: 2, completedAt },
-      { ...attempt, id: "abandoned", attempt: 3, completedAt: completedAt + 5000 }],
-    supersededExecutionIds: ["abandoned"] };
   try {
-    await context.addInitScript(() => localStorage.setItem("pi_n_execution_overview_v1", "1"));
-    await page.goto(`${ui.origin}/__workspace-footer?mode=planner`, { waitUntil: "domcontentloaded" });
-    await page.waitForFunction(() => !!window.audit?.setBatchSnapshot);
-    await page.evaluate(value => window.audit.setBatchSnapshot(value), snapshot);
-    const details = page.getByTestId("publication-completed-details");
-    await details.waitFor();
-    assert.equal(await page.locator(".graph-bottom [role=progressbar]").getAttribute("aria-valuenow"), "1");
-    assert.equal(await details.locator(".pub-card-time").innerText(), await page.evaluate(stamp =>
-      new Date(stamp).toLocaleString("en-US"), completedAt));
-    await page.evaluate(value => window.audit.setBatchSnapshot({ ...value, phase: "followup",
-      publication: { status: "completed", repository: "/mock", heads: [], completedAt: 1 } }), snapshot);
-    await details.waitFor({ state: "detached" });
-    await page.evaluate(() => window.audit.setBatchSnapshot({ phase: "completed", approved: false, nodes: {},
-      originalGoal: "No tasks", graph: { nodes: [], edges: [] } }));
-    await page.locator(".plan-summary-card").waitFor({ state: "detached" });
-    assert.deepEqual(errors, []);
-  } finally { await context.close(); }
-});
-
-test("completed write-back details live inside the topology overview with copy and merger history", { timeout: 30_000 }, async () => {
-  const mergerReads = [];
-  const { context, page, errors } = await newPage(route => {
-    if (route.request().url().endsWith("/get_execution_output")) {
-      const body = route.request().postDataJSON();
-      mergerReads.push(body.executionId);
-      const content = assistant(`PUBLICATION_LOG_${body.executionId}`);
-      return route.fulfill({ json: { result: { runId: body.runId, executionId: body.executionId,
-        content, startOffset: 0, nextOffset: Buffer.byteLength(content), totalBytes: Buffer.byteLength(content),
-        complete: true, status: "completed" } } });
-    }
-    return route.fulfill({ json: { result: {} } });
-  });
-  const completedAt = Date.UTC(2025, 4, 6, 12, 34, 56);
-  const publication = { repository: "/published/source-workspace", heads: ["terminal-1"],
-    status: "completed", head: null, error: null, startedAt: completedAt - 18_000, completedAt };
-  const attempts = [1, 2].map(attempt => ({ id: `publication-${attempt}`, node: "merger", attempt,
-    revision: 1, sessionId: `merger-session-${attempt}`, worktree: `/worktrees/merger-${attempt}`,
-    before: "before", after: "", status: "completed", output: "",
-    outputBytes: Buffer.byteLength(assistant(`PUBLICATION_LOG_publication-${attempt}`)),
-    startedAt: completedAt - 1000, completedAt }));
-  try {
-    await context.addInitScript(() => localStorage.setItem("pi_n_execution_overview_v1", "1"));
-    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: ui.origin });
     await page.goto(`${ui.origin}/__workspace-footer?mode=planner`, { waitUntil: "domcontentloaded" });
     await page.waitForFunction(() => !!window.audit?.setPublicationResult);
     await page.evaluate(() => {
@@ -219,9 +159,7 @@ test("completed write-back details live inside the topology overview with copy a
       window.audit.setRunSummary("completed", null);
       window.audit.setPublicationResult({ status: "failed" });
     });
-    const overview = page.locator(".plan-summary-card");
-    const details = overview.getByTestId("publication-completed-details");
-    await overview.waitFor();
+    await page.locator(".graph-bottom .approval-row").waitFor();
     for (const [status, label] of [
       ["failed", "Publication failed. Action required"],
       ["publishing", "Writing to the workspace"],
@@ -231,7 +169,6 @@ test("completed write-back details live inside the topology overview with copy a
         window.audit.setPublicationResult({ status });
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       }, status);
-      assert.equal(await details.count(), 0, `${status} must not claim results were written back`);
       // Write-back progress and failure live in the topology footer, not a banner.
       const footer = page.locator(".graph-bottom .approval-row");
       assert.equal(await footer.locator(":scope > span").innerText(), label);
@@ -240,32 +177,6 @@ test("completed write-back details live inside the topology overview with copy a
       assert.equal(await page.locator(".publication-panel").count(), 0,
         "write-back must not render as a separate banner");
     }
-    await page.evaluate(({ publication, attempts }) => window.audit.setPublicationResult(publication, attempts), { publication, attempts });
-    await details.waitFor();
-    const duration = details.locator(".pub-card-row").filter({ hasText: "Publication time" });
-    assert.equal(await duration.locator(".pub-card-time").textContent(), "18s");
-    assert.equal(await overview.count(), 1);
-    assert.equal(await page.getByTestId("workspace-written-completed-card").count(), 0,
-      "there is no separate execution-completed card");
-    assert.match(await overview.locator(".plan-summary-header").innerText(), /Execution graph overview/);
-    assert.equal(await details.locator(".pub-card-path").innerText(), publication.repository);
-    // The write-back details show the target workspace and completion time; the
-    // former summary line was removed with its copy.
-    assert.doesNotMatch(await details.innerText(), /Completed all|terminal nodes|Results have been combined/);
-    const timestamp = details.locator(".pub-card-row").filter({ hasText: "Completed at" });
-    assert.equal(await timestamp.locator(".pub-card-time").innerText(), await page.evaluate(stamp =>
-      new Date(stamp).toLocaleString("en-US"), completedAt));
-    await details.getByRole("button", { name: "Copy workspace directory", exact: true }).click();
-    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), publication.repository);
-    await details.locator(".pub-card-mergers-summary").click();
-    await details.getByText("PUBLICATION_LOG_publication-2", { exact: true }).waitFor();
-    await details.getByLabel("Select execution:", { exact: true }).selectOption("publication-1");
-    await details.getByText("PUBLICATION_LOG_publication-1", { exact: true }).waitFor();
-    assert.match(await details.locator(".pub-card-merger-info").innerText(), /merger-session-1/);
-    assert.deepEqual([...new Set(mergerReads)].sort(), ["publication-1", "publication-2"]);
-    await page.evaluate(() => window.audit.setPublicationResult(null));
-    await details.locator(".pub-card-path").filter({ hasText: "/mock" }).waitFor();
-    assert.equal(await overview.count(), 1);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

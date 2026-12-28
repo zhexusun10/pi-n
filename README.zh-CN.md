@@ -91,7 +91,7 @@
 - **原生桌面端，开箱即用** — macOS / Windows 安装包内置 Rust 后端、Pi 和私有 Node.js `22.19.0`，并按需提供便携 Git。当前源码锁定 Pi `1.12.0`，已发布的安装包仍使用各自发布时的 Pi 版本。沿用 Pi 的 OAuth / API Key、`models.json`、MCP、Skills 与外部扩展。Linux 提供免编译浏览器发布包。
 - **[ACP](docs/t3-code.zh-CN.md) 和 [A2A](docs/a2a.zh-CN.md) 接入** — 通过 ACP v1 或 v2 预览版，你可以在 T3 Code 中远程使用 **Direct** 和 **Compile**，无需保持 Piⁿ 工作台打开。通过 A2A 1.0，Piⁿ 既能将任务交给其他 Agent，也能启动带身份验证的服务，接收其他 Agent 发来的任务。
 - **阅读时极度克制，审查时纤毫毕现** — 一键在“完整思维链 + 工具卡片 + 语法高亮内联 Diff”与“单行简约摘要”之间切换，配合停靠式原生终端、可翻阅图表堆叠与执行中随时打断引导。
-- **按需无摩擦扩展至 `n` 个 Pi（`Compile` 模式）** — 当任务能拆分为数据库、API、前端、Worker 与测试等独立工作流时，将其编译为 **确定性（Deterministic）Rust 执行图**——**No more lost in translation**，**No Supervisor in the Execution Loop**，以真实 Git 工作区交接状态。
+- **按需无摩擦扩展至 `n` 个 Pi（`Compile` 模式）** — 当任务能拆分为数据库、API、前端、Worker 与测试等独立工作流时，将其编译为 **确定性（Deterministic）Rust 执行图**——**No more lost in translation**，**No Supervisor in the Execution Loop**。
 - **[Ambient Hook（实验性）](#ambient-hook-experimental)** — 让 Pi 这个 Coding Agent 也能像 **Ambient Agent** 一样工作：**在后台监听，由事件驱动。** 通过监听脚本接入你日常使用的工具，Pi 就能根据发生的变化，判断该做什么、值不值得打扰你。
 
 ---
@@ -207,12 +207,12 @@ Pi 和 Codex CLI 都会向 GPT-6.3 Astra 发送一段描述脚本输入格式的
 <details>
 <summary><strong>自定义输入框</strong></summary>
 
-在 **Settings → UI** 中关闭「打开 Compile 模式」，新对话就只用 Direct，也不再预热 Compile。其子选项「显示执行拓扑概览」默认开启。在**输入框按钮**中，可以分别选择是否显示附件、终端和 Ambient Hook。即使隐藏 Ambient Hook 按钮，仍可用 `/ambienthook` 创建 Hook。
+在 **Settings → UI** 中关闭「打开 Compile 模式」，新对话就只用 Direct，也不再预热 Compile。在**输入框按钮**中，可以分别选择是否显示附件、终端和 Ambient Hook。即使隐藏 Ambient Hook 按钮，仍可用 `/ambienthook` 创建 Hook。
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-composer-zh-dark.webp">
-    <img src="assets/macos/readme-composer-zh.webp" width="650" alt="UI 设置中的 Compile 模式开关已关闭，执行拓扑概览不可用，输入框保留附件、终端和 Ambient Hook 按钮。">
+    <img src="assets/macos/readme-composer-zh.webp" width="650" alt="UI 设置中的 Compile 模式开关已关闭，输入框保留附件、终端和 Ambient Hook 按钮。">
   </picture>
 </p>
 </details>
@@ -311,8 +311,8 @@ Piⁿ 将 [Pi 原生终端界面（TUI）](docs/architecture/extension-commands.
         └── 全图完成并交付 → 可选的 Planner 复盘与后续迭代
 ```
 
-1. **节点任务可独立理解** — 依赖边传递工作区成果，不传递对话。[默认 Planner](backend/resources/prompts/planner.md) 会把关键决策、具体做法和检查方法写进任务。负责集成或验收的节点还会拿到预期的端到端行为，知道各部分实现不一致时该以什么为准。[查看示例](docs/user-guide.md#what-a-node-receives)。
-2. **No Supervisor in the Execution Loop（执行循环零主管）** — Planner 编译出执行图后即彻底退出调度循环，没有居中传话、反复总结或消耗 Token 的“主管 LLM”。
+1. **节点任务可独立理解** — 在共享工作区中，依赖边规定执行顺序，不传递对话。[默认 Planner](backend/resources/prompts/planner-shared.md) 会把关键决策和具体做法写进任务。负责集成或验收的节点还会拿到预期的端到端行为，知道各部分实现不一致时该以什么为准。[查看示例](docs/user-guide.md#what-a-node-receives)。
+2. **No Supervisor in the Execution Loop（执行循环零主管）** — 没有居中传话、反复总结或消耗 Token 的“主管 LLM”。
 3. **Deterministic（全链路确定性）** — 依赖解析、有界并发（2–40 并发）、按节点分配工作区（独立工作区使用 macOS Seatbelt / Linux `bubblewrap` 沙箱）、重试、失效重算与按需写回全部由确定性 Rust 状态机驱动。
 4. **自主闭环与有界反馈** — **Auto Approve** 与 **任务后 Planner 复盘** 默认开启。交付后，Planner 可以直接回复或提出后续任务；复盘失败不影响已交付的结果。**Feedback** 默认关闭，开启后支持在执行图中添加反馈回路，让节点根据下游反馈优化。
 5. **节点级恢复** — 独立工作区内，单个节点失败或暂停时，无依赖关系的分支继续执行。重试复用原会话和工作区。共享节点需要的上游成果按需写回，不必等待无关的独立分支。[恢复与重试 →](docs/user-guide.md#recover-without-starting-over)

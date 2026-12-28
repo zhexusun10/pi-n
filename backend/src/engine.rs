@@ -75,10 +75,8 @@ pub use request::{AgentKind, ExecutionBinding, PiModelConfig, PiRequest, PiRole,
 mod launch;
 pub use launch::run_pi;
 pub(crate) use launch::{run_pi_scoped, run_planner_turn};
-#[cfg(any(test, not(feature = "fixture")))]
-use launch::bind_session_environment;
 #[cfg(test)]
-use launch::{remove_stray_blank_sessions, run_pi_inner};
+use launch::{bind_session_environment, remove_stray_blank_sessions, run_pi_inner};
 #[cfg(all(test, feature = "fixture"))]
 use launch::run_pi_with_timeout;
 mod turn;

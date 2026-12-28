@@ -162,7 +162,6 @@ data: ${JSON.stringify({ runId: running.runId })}
   });
   try {
     await page.emulateMedia({ reducedMotion: "no-preference" });
-    await context.addInitScript(() => localStorage.setItem("pi_n_execution_overview_v1", "1"));
     await page.goto(ui.origin, { waitUntil: "networkidle" });
     await page.locator('[data-run-id="stalled-run"]').click();
     await page.locator(".pane-bottom-chat").first().waitFor();
@@ -187,7 +186,6 @@ data: ${JSON.stringify({ runId: running.runId })}
     for (let i = 0; !streamed && i < 100; i++) await page.waitForTimeout(20);
     assert.ok(streamed, "the stalled Planner turn started");
     assert.equal(await page.locator('.chat-bubble-user', { hasText: "APPEND_DURING_RUN" }).count(), 1);
-    await page.locator(".planner-result-cards.is-hidden").waitFor({ state: "attached" });
     const stop = page.getByRole("button", { name: "Click to interrupt execution", exact: true });
     await stop.click();
     // The snapshot still names old-plan. Wait for this request's exact start.
@@ -315,13 +313,11 @@ test("actual App re-attaches a running revision plan without locking", { timeout
     return route.fulfill({ json: { result } });
   });
   try {
-    await context.addInitScript(() => localStorage.setItem("pi_n_execution_overview_v1", "1"));
     await page.goto(ui.origin, { waitUntil: "networkidle" });
     await page.locator('[data-run-id="recovered-run"]').click();
     const input = page.locator(".pane-bottom-chat textarea");
     await input.waitFor();
     assert.equal(await input.isDisabled(), false, "recovering a plan must not lock the composer");
-    await page.locator(".planner-result-cards.is-hidden").waitFor({ state: "attached" });
     // No local SSE admission exists. The running summary, not the original
     // Created event or the latest displayed log, must own a new gesture.
     await input.fill("Only the recovered revision");

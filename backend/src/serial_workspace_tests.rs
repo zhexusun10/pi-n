@@ -117,7 +117,7 @@ fn run_agent(runtime: &mut Runtime, temp: &TempDir, fail: bool) -> Job {
     if let Ok((head, _)) = &result {
         assert!(head.is_empty());
     }
-    runtime.finish(&job.execution, result).unwrap();
+    runtime.finish_scripted_worker(&job, result);
     job
 }
 
@@ -316,11 +316,9 @@ fn serial_legacy_commit_heads_do_not_block_followup_after_restart() {
                 head: old_head.clone(),
             })
             .unwrap();
+        runtime.simulate_pi_turn(&legacy, "legacy result");
         runtime
-            .finish(
-                &legacy.execution,
-                Ok((old_head.clone(), "legacy result".into())),
-            )
+            .finish(&legacy.execution, Ok((old_head.clone(), "legacy result".into())))
             .unwrap();
         assert!(runtime.jobs().unwrap().is_empty());
         let root = runtime.root.clone();

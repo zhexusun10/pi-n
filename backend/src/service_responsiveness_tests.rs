@@ -317,12 +317,12 @@ fn cold_dag_followup_recovers_between_workers_without_replaying_finished_turns()
         rt.set_route("graph").unwrap();
         rt.approve().unwrap();
         let initial = rt.jobs().unwrap().remove(0);
-        rt.finish(&initial.execution, Ok((String::new(), "done".into()))).unwrap();
+        rt.finish_test_turn(&initial, "done");
         assert!(rt.jobs().unwrap().is_empty());
         rt.intervene("task", "question").unwrap();
         if finished {
             let followup = rt.jobs().unwrap().remove(0);
-            rt.finish(&followup.execution, Ok((String::new(), "answer".into()))).unwrap();
+            rt.finish_test_turn(&followup, "answer");
         }
         // Simulate a shutdown before Started or between Finished and Settled.
         assert!(!rt.active() && rt.state.phase == "followup");

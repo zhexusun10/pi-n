@@ -57,18 +57,38 @@ const MAX_BUFFERED_CHUNKS_BYTES = 256 * 1024;
 
 type OutputListener = (chunk: Uint8Array) => void | Promise<void>;
 
-interface PendingBuffer {
-  chunks: Uint8Array[];
-  bytes: number;
+// An early channel frame is not consumed just because it fits in memory.
+// Carry its completion through both handoffs: session registration and
+// renderer attachment. Native delivery waits here; HTTP has its own cursor
+// and can keep appending to the bounded buffer while the renderer loads.
+class PendingBuffer {
+  private chunks: Uint8Array[] = [];
+  private bytes = 0;
+  private finish!: (done: void | PromiseLike<void>) => void;
+  private readonly rendered = new Promise<void>(resolve => { this.finish = resolve; });
   exit?: number | null;
+
+  append(bytes: Uint8Array) {
+    this.chunks.push(bytes);
+    this.bytes += bytes.length;
+    while (this.bytes > MAX_BUFFERED_CHUNKS_BYTES && this.chunks.length > 1) {
+      this.bytes -= this.chunks.shift()!.length;
+    }
+    return this.rendered;
+  }
+
+  drain(listener: OutputListener) {
+    this.finish(Promise.all(this.chunks.map(async chunk => listener(chunk))).then(() => {}));
+  }
+
+  discard() {
+    this.finish();
+  }
 }
 
-function bufferChunk(buffer: PendingBuffer, bytes: Uint8Array) {
-  buffer.chunks.push(bytes);
-  buffer.bytes += bytes.length;
-  while (buffer.bytes > MAX_BUFFERED_CHUNKS_BYTES && buffer.chunks.length > 1) {
-    buffer.bytes -= buffer.chunks.shift()!.length;
-  }
+function discardBuffers(buffers: Map<string, PendingBuffer> | Map<number, PendingBuffer>) {
+  for (const buffer of buffers.values()) buffer.discard();
+  buffers.clear();
 }
 
 export function selectedTerminal(dock: WorkspaceTerminalDock) {
@@ -114,6 +134,7 @@ export function useWorkspaceTerminals(activeWorkspacePath: string) {
 
   const killSession = useCallback((sessionId: string) => {
     sessionsRef.current.delete(sessionId);
+    earlyEventsRef.current.get(sessionId)?.discard();
     earlyEventsRef.current.delete(sessionId);
     const closed = closedSessionIdsRef.current;
     if (closed.size >= 128) closed.delete(closed.values().next().value!);
@@ -129,10 +150,10 @@ export function useWorkspaceTerminals(activeWorkspacePath: string) {
     }
     let buffer = pendingBuffersRef.current.get(instanceId);
     if (!buffer) {
-      buffer = { chunks: [], bytes: 0 };
+      buffer = new PendingBuffer();
       pendingBuffersRef.current.set(instanceId, buffer);
     }
-    bufferChunk(buffer, bytes);
+    return buffer.append(bytes);
   }, []);
 
   const attachOutputListener = useCallback((instanceId: number, listener: OutputListener) => {
@@ -140,7 +161,7 @@ export function useWorkspaceTerminals(activeWorkspacePath: string) {
     const pending = pendingBuffersRef.current.get(instanceId);
     if (pending) {
       pendingBuffersRef.current.delete(instanceId);
-      for (const chunk of pending.chunks) listener(chunk);
+      pending.drain(listener);
     }
     return () => {
       if (listenersByInstanceRef.current.get(instanceId) === listener) listenersByInstanceRef.current.delete(instanceId);
@@ -157,8 +178,12 @@ export function useWorkspaceTerminals(activeWorkspacePath: string) {
     if (pendingCreatesRef.current <= 0 || closedSessionIdsRef.current.has(sessionId)) return;
     let pending = earlyEventsRef.current.get(sessionId);
     if (!pending) {
-      if (earlyEventsRef.current.size >= 32) earlyEventsRef.current.delete(earlyEventsRef.current.keys().next().value!);
-      pending = { chunks: [], bytes: 0 };
+      if (earlyEventsRef.current.size >= 32) {
+        const oldest = earlyEventsRef.current.keys().next().value!;
+        earlyEventsRef.current.get(oldest)?.discard();
+        earlyEventsRef.current.delete(oldest);
+      }
+      pending = new PendingBuffer();
       earlyEventsRef.current.set(sessionId, pending);
     }
     return pending;
@@ -171,8 +196,7 @@ export function useWorkspaceTerminals(activeWorkspacePath: string) {
       onOutput: (event) => {
         const entry = sessionsRef.current.get(event.sessionId);
         if (entry) return pushOutputForInstance(entry.instanceId, event.data);
-        const pending = earlyEvents(event.sessionId);
-        if (pending) bufferChunk(pending, event.data);
+        return earlyEvents(event.sessionId)?.append(event.data);
       },
       onExit: (event) => {
         if (sessionsRef.current.has(event.sessionId)) handleExit(event.sessionId, event.exitCode);
@@ -193,8 +217,8 @@ export function useWorkspaceTerminals(activeWorkspacePath: string) {
     mountedRef.current = true;
     const releaseSessions = () => {
       for (const sessionId of sessionsRef.current.keys()) killSession(sessionId);
-      earlyEventsRef.current.clear();
-      pendingBuffersRef.current.clear();
+      discardBuffers(earlyEventsRef.current);
+      discardBuffers(pendingBuffersRef.current);
       sizesRef.current.clear();
     };
     const handlePageHide = () => {
@@ -216,6 +240,7 @@ export function useWorkspaceTerminals(activeWorkspacePath: string) {
 
   const releaseEntry = useCallback((entry: WorkspaceTerminalEntry) => {
     if (entry.sessionId) killSession(entry.sessionId);
+    pendingBuffersRef.current.get(entry.instanceId)?.discard();
     pendingBuffersRef.current.delete(entry.instanceId);
     listenersByInstanceRef.current.delete(entry.instanceId);
     sizesRef.current.delete(entry.instanceId);
@@ -244,8 +269,8 @@ export function useWorkspaceTerminals(activeWorkspacePath: string) {
       const early = earlyEventsRef.current.get(info.sessionId);
       earlyEventsRef.current.delete(info.sessionId);
       if (early) {
-        for (const chunk of early.chunks) pushOutputForInstance(entry.instanceId, chunk);
-        if ("exit" in early) handleExit(info.sessionId, early.exit ?? null);
+        early.drain(chunk => pushOutputForInstance(entry.instanceId, chunk));
+        if (early.exit !== undefined) handleExit(info.sessionId, early.exit);
       }
     } catch (error) {
       const current = latestEntry(entry);
@@ -253,7 +278,7 @@ export function useWorkspaceTerminals(activeWorkspacePath: string) {
         patchEntry(entry, { status: "error", error: error instanceof Error ? error.message : String(error) });
       }
     } finally {
-      if (--pendingCreatesRef.current === 0) earlyEventsRef.current.clear();
+      if (--pendingCreatesRef.current === 0) discardBuffers(earlyEventsRef.current);
     }
   }, [ensureEventSubscription, latestEntry, killSession, patchEntry, pushOutputForInstance, handleExit]);
 

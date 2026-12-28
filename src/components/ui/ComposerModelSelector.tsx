@@ -5,8 +5,9 @@ import { Loader2, Zap } from "lucide-react";
 import { t } from "../../i18n";
 import { BoundedLruCache } from "../../lib/BoundedLruCache";
 import {
-  normalizeModelThinkingLevels,
+  defaultRoleThinkingLevel,
   providerIdForModel,
+  resolveModelThinkingLevel,
   roleModelConfig,
   updateRoleModelConfig,
 } from "../../modelConfig";
@@ -14,7 +15,7 @@ import { isTransientReadError } from "../../services/apiErrors";
 import { ComposerModels } from "../../services/composerCommands";
 import { piExtensions, type FastMode } from "../../services/piExtensions";
 import { providerAuth } from "../../services/providerAuth";
-import type { ModelRole, PlanMode, RoleModelConfig, ThinkingLevel } from "../../types";
+import type { ModelRole, PlanMode, RoleModelConfig } from "../../types";
 import type { ComposerModelMenuProps } from "./ComposerModelMenu";
 import { lazySurface } from "./lazySurface";
 import "./composer-model-selector.css";
@@ -171,7 +172,7 @@ export function ComposerModelSelector(props: ComposerModelSelectorProps) {
   );
   const menuId = useId();
 
-  const role: ModelRole = node || (planMode ?? context?.snapshot.planType) === "serial" ? "nodeAgent" : "planner";
+  const role: ModelRole = isMerger || node || (planMode ?? context?.snapshot.planType) === "serial" ? "nodeAgent" : "planner";
   const modelNode = conversationModel || isMerger ? undefined : node;
   const isProvisionalRun = Boolean(runId && runId.startsWith("pending-"));
   const effectiveDisabled = disabled || isProvisionalRun || isMerger;
@@ -184,33 +185,18 @@ export function ComposerModelSelector(props: ComposerModelSelectorProps) {
     return context.config;
   }, [context, modelNode, role]);
 
-  const normalizedConfig = useMemo(
-    () => (baseConfig ? normalizeModelThinkingLevels(baseConfig, catalog ?? undefined) : undefined),
-    [baseConfig, catalog],
-  );
-
   const envOverrides = context?.envOverrides ?? {};
-  const authoritativeSettings = useMemo(() => {
-    if (!normalizedConfig) return { model: "", thinkingLevel: "low" as ThinkingLevel };
-    const resolved = roleModelConfig(normalizedConfig, role, envOverrides);
-    if (isMerger) {
-      return {
-        model: envOverrides.merger?.trim() || resolved.model,
-        thinkingLevel: (envOverrides.mergerThinking?.trim() as ThinkingLevel | undefined) || resolved.thinkingLevel,
-      };
-    }
-    return resolved;
-  }, [normalizedConfig, role, envOverrides, isMerger]);
+  const savedSettings = baseConfig ? roleModelConfig(baseConfig, isMerger ? "merger" : role, envOverrides)
+    : { model: "", thinkingLevel: defaultRoleThinkingLevel(role) };
 
   const scopeKey = JSON.stringify([runId, modelNode, role, isMerger]);
   const scopeIdentityRef = useRef(scopeKey);
   scopeIdentityRef.current = scopeKey;
   // A background catalog can change capability normalization without changing
   // the user's saved settings. Don't cancel a pending pick on that update.
-  const savedSettings = baseConfig && roleModelConfig(baseConfig, role, envOverrides);
   const settingsKey = JSON.stringify([
-    savedSettings?.model,
-    savedSettings?.thinkingLevel,
+    savedSettings.model,
+    savedSettings.thinkingLevel,
     envOverrides[role],
     envOverrides[`${role}Thinking`],
   ]);
@@ -239,7 +225,7 @@ export function ComposerModelSelector(props: ComposerModelSelectorProps) {
   const saveGenerationRef = useRef(0);
 
   const preview = optimistic?.scope === scopeKey ? optimistic : null;
-  const settings = preview?.settings ?? authoritativeSettings;
+  const requested = preview?.settings ?? savedSettings;
   const pendingVerification = preview?.pendingVerification ?? false;
 
   useLayoutEffect(() => {
@@ -249,9 +235,14 @@ export function ComposerModelSelector(props: ComposerModelSelectorProps) {
   }, [pendingVerification, onPendingVerificationChange]);
 
   const currentCatalogModel = useMemo(
-    () => catalog?.models.find(item => `${item.provider}/${item.id}` === settings.model),
-    [catalog, settings.model],
+    () => catalog?.models.find(item => `${item.provider}/${item.id}` === requested.model),
+    [catalog, requested.model],
   );
+  // Clamp only after resolving the effective model, including environment overrides.
+  const settings = {
+    model: requested.model,
+    thinkingLevel: resolveModelThinkingLevel(role, requested.thinkingLevel, currentCatalogModel),
+  };
   const providerId = currentCatalogModel?.provider ?? providerIdForModel(settings.model, catalog?.providers ?? []);
   const fast = useFastMode(
     !!props.onToggleFast && !isMerger && !isProvisionalRun && (providerId === "openai" || providerId === "openai-codex"),
@@ -339,9 +330,12 @@ export function ComposerModelSelector(props: ComposerModelSelectorProps) {
       : Boolean(settings.thinkingLevel && settings.thinkingLevel !== "off"))
   );
 
-  const otherMode = !runId && !node && planMode && showThinkingBadge && normalizedConfig
-    ? roleModelConfig(normalizedConfig, role === "planner" ? "nodeAgent" : "planner", envOverrides)
+  const otherRole = role === "planner" ? "nodeAgent" : "planner";
+  const otherMode = !runId && !node && planMode && showThinkingBadge && baseConfig
+    ? roleModelConfig(baseConfig, otherRole, envOverrides)
     : undefined;
+  const otherLevel = otherMode?.model === settings.model
+    ? resolveModelThinkingLevel(otherRole, otherMode.thinkingLevel, currentCatalogModel) : undefined;
 
   const triggerAriaLabel = settings.model
     ? t(
@@ -423,7 +417,7 @@ export function ComposerModelSelector(props: ComposerModelSelectorProps) {
         {showThinkingBadge && (
           <span
             className="prompt-box-model-trigger-level"
-            data-other-level={otherMode?.model === settings.model ? otherMode.thinkingLevel : undefined}
+            data-other-level={otherLevel}
           >{settings.thinkingLevel}</span>
         )}
       </button>

@@ -31,9 +31,7 @@ mod updater;
 
 pub use backend::BackendState;
 pub use commands::validate_external_url;
-pub use image::{
-    detect_desktop_image_extension, sanitize_desktop_image_filename, unique_destination_path,
-};
+pub use image::{detect_desktop_image_extension, sanitize_desktop_image_filename};
 #[cfg(target_os = "macos")]
 pub(crate) use notifications::handle_desktop_notification_clicked;
 pub use notifications::{

@@ -8,6 +8,7 @@ import { projectionReadStart } from "../../services/observationOrder";
 import { deduceRouteType } from "../../services/executionRoute";
 import { getGitBootstrapStatus, retryGitBootstrap, type GitBootstrapStatus } from "../../services/gitBootstrap";
 import { providerAuth } from "../../services/providerAuth";
+import { useBackendLifetime } from "../../hooks/useBackendLifetime";
 import { connectionApi } from "../../services/backend/connection";
 import { repositoryApi } from "../../services/backend/repositories";
 import { settingsApi } from "../../services/backend/settings";
@@ -157,11 +158,33 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
     setError(t("应用与后端的接口版本不匹配，请重启后端并重新加载应用。"));
   }), [setError]);
 
+  const preflightCheck = useRef<AbortController | null>(null);
+  useEffect(() => () => preflightCheck.current?.abort(), []);
+  const recheckHostPreflight = useCallback(async () => {
+    preflightCheck.current?.abort();
+    const local = preflightCheck.current = new AbortController();
+    const signal = connectionApi.untilBackendChange(local.signal);
+    setRecheckingHostPreflight(true);
+    try {
+      const next = await settingsApi.hostPreflight(signal);
+      if (!signal.aborted) setHostPreflight(next);
+    } catch (err) {
+      if (!signal.aborted) setError(bootstrapError(err));
+    } finally {
+      if (preflightCheck.current === local) {
+        preflightCheck.current = null;
+        setRecheckingHostPreflight(false);
+      }
+      local.abort();
+    }
+  }, [setError]);
+
   const retryDesktopBackend = useCallback(async () => {
     setError("");
     // Start synchronously so the banner clears and initialize() and catalog()
     // join this same readiness attempt, outside their HTTP deadlines.
     const retry = connectionApi.retryDesktopBackend();
+    providerAuth.resetForBackend();
     if (!isBootstrapReady) {
       void retry.catch(() => {});
       await initialize();
@@ -169,42 +192,41 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
     }
     const signal = attempt.current?.signal;
     try {
-      // The transport owns reconnection. Readiness alone does not advertise SSE.
       await retry;
+      if (signal?.aborted) return;
+      // A replacement may expose different providers or Git. Refresh only
+      // host facts, never the user's workspace or draft.
+      void providerAuth.catalog().catch(() => {});
+      if (hostPreflight) await recheckHostPreflight();
     } catch (err) {
       if (!signal?.aborted) setError(bootstrapError(err));
     }
-  }, [initialize, isBootstrapReady]);
+  }, [initialize, isBootstrapReady, hostPreflight, recheckHostPreflight, setError]);
 
-  const recheckHostPreflight = useCallback(async () => {
-    setRecheckingHostPreflight(true);
-    try {
-      const next = await settingsApi.hostPreflight();
-      setHostPreflight(next);
-    } catch (err) {
-      setError(bootstrapError(err));
-    } finally {
-      setRecheckingHostPreflight(false);
-    }
-  }, []);
-
+  const backendLifetime = useBackendLifetime();
+  const [gitRetry, setGitRetry] = useState(0);
   const handleRetryGitBootstrap = useCallback(async () => {
+    const lifetime = connectionApi.lifetime;
     const next = await retryGitBootstrap();
-    if (next) {
+    if (next && !lifetime.aborted) {
       setGitBootstrap(next);
+      // A failed download had already stopped its poll timer.
+      setGitRetry(previous => previous + 1);
     }
   }, []);
 
   useEffect(() => {
-    if (!desktopBackend.isDesktop || !hostPreflight || hostPreflight.gitAvailable) {
+    if (desktopBackend.phase !== "ready" || !hostPreflight || hostPreflight.gitAvailable) {
       setGitBootstrap(null);
       return;
     }
+    const lifetime = backendLifetime;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const poll = async () => {
+      if (cancelled || lifetime.aborted) return;
       const status = await getGitBootstrapStatus();
-      if (cancelled || !status) return;
+      if (cancelled || lifetime.aborted || !status) return;
       setGitBootstrap(status);
       if (status.phase === "ready") {
         await recheckHostPreflight();
@@ -221,7 +243,7 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [desktopBackend.isDesktop, hostPreflight?.gitAvailable, recheckHostPreflight]);
+  }, [backendLifetime, desktopBackend.phase, hostPreflight?.gitAvailable, gitRetry, recheckHostPreflight]);
 
   return {
     isSidebarReady, supportsAmbientHooks, desktopBackend, retryDesktopBackend, hostPreflight, recheckingHostPreflight,

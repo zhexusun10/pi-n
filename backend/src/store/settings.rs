@@ -41,16 +41,21 @@ impl SavedSettings {
             preference!("piCommand", pi_command);
             preference!("piArgs", pi_args);
         }
-        for role in ["planner", "nodeAgent"] {
-            let saved = &value["roleModels"][role];
-            if saved.is_object() {
-                config.role_models.insert(
-                    role.into(),
-                    crate::model::RoleModelConfig {
-                        model: saved["model"].as_str().unwrap_or_default().to_owned(),
-                        thinking_level: saved["thinkingLevel"].as_str().map(str::to_owned),
-                    },
-                );
+        let has_shared_level = value["thinkingLevel"].as_str()
+            .is_some_and(|level| Config::THINKING_LEVELS.contains(&level));
+        for (role, profile) in &mut config.role_models {
+            let saved = &value["roleModels"][role.as_str()];
+            profile.model = saved["model"].as_str().unwrap_or_default().to_owned();
+            // Missing overrides inherit a valid shared level. Invalid preferences
+            // keep the factory default for that role, not another role's level.
+            match saved.get("thinkingLevel") {
+                None if has_shared_level => profile.thinking_level = None,
+                Some(level) => {
+                    if let Some(level) = level.as_str().filter(|s| Config::THINKING_LEVELS.contains(s)) {
+                        profile.thinking_level = Some(level.into());
+                    }
+                }
+                _ => {}
             }
         }
         config.reset_invalid_model_settings();
@@ -151,6 +156,18 @@ mod tests {
     use crate::runtime::Runtime;
 
     #[test]
+    fn saved_shared_thinking_stays_inherited_without_role_overrides() {
+        let config = SavedSettings::decode(br#"{"thinkingLevel":"low"}"#).config;
+        assert_eq!(config.thinking_level, "low");
+        assert!(config.role_models.is_empty());
+        assert_eq!(config.node_agent_settings().thinking_level.as_deref(), Some("low"));
+
+        let config = SavedSettings::decode(br#"{"thinkingLevel":"medium","roleModels":{"nodeAgent":{"thinkingLevel":false}}}"#).config;
+        assert_eq!(config.node_agent_settings().thinking_level.as_deref(), Some("high"));
+        assert!(!config.role_models.contains_key("planner"));
+    }
+
+    #[test]
     fn invalid_preferences_default_independently_without_rewriting_the_row() {
         let root = tempfile::tempdir().unwrap();
         let runtime = Runtime::open_lazy(root.path()).unwrap();
@@ -176,7 +193,7 @@ mod tests {
         );
         assert!(config.role_models["nodeAgent"].model.is_empty());
         assert_eq!(config.role_models["planner"].model, "valid/planner");
-        assert_eq!(config.role_models["planner"].thinking_level, None);
+        assert_eq!(config.role_models["planner"].thinking_level.as_deref(), Some("max"));
         assert_eq!(store.settings_payload().as_deref(), Some(raw));
         for invalid in ["broken", "null", "[]", "true"] {
             store.seed_settings(invalid);

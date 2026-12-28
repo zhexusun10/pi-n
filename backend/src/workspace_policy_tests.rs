@@ -97,17 +97,9 @@ fn adaptive(git: bool, plan: Graph, allow_private: bool, limit: usize) -> (TempD
 /// These workers skip Pi. Still provide the writer a later admission
 /// must measure, without overwriting an explicitly staged history.
 fn retain_test_writer(runtime: &Runtime, job: &Job, output: &str) {
-    if !runtime.node_session_missing(&job.execution) {
-        return;
+    if runtime.node_session_missing(&job.execution) {
+        runtime.simulate_pi_turn(job, output);
     }
-    if let Some(source) = &job.session_fork {
-        crate::session_branch::fork_session(
-            &runtime.root.join("sessions").join(&source.id), &source.session_id, Path::new(&source.worktree),
-            &runtime.node_session_directory(&job.execution).unwrap(), &job.execution.session_id, Path::new(&job.execution.worktree),
-        ).unwrap();
-    }
-    feedback_continuation::record_feedback_input(&runtime.root, job).unwrap();
-    append_pi_turn(runtime, job, output);
 }
 
 fn finish_shared(runtime: &mut Runtime, job: &Job, output: &str) {

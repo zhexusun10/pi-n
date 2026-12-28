@@ -41,7 +41,7 @@ export function PlannerSessionDetails({ state, failedPlanning, config, envOverri
     const configured = roleModelConfig(config, "planner", envOverrides);
     return {
       model: plannerRole?.model?.trim() || configured.model || t("未设置模型"),
-      thinkingLevel: configured.thinkingLevel || "low",
+      thinkingLevel: configured.thinkingLevel,
     };
   })();
   const displayedPlannerTurnId = state.planning?.planningId ?? failedPlanning?.planningId;

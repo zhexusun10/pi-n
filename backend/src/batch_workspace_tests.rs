@@ -64,7 +64,7 @@ fn setup(managed: bool, isolate: bool, fail: bool) -> (tempfile::TempDir, PathBu
     let script = temp.path().join("agent.mjs");
     let adapter = compiled_launch_adapter(temp.path());
     let adapter = serde_json::to_string(&crate::native::host_path(&adapter)).unwrap();
-    fs::write(&script, format!("import {{pathToFileURL as compiledAdapterUrl}} from 'node:url';\nconst {{applyLaunchBinding}} = await import(compiledAdapterUrl({adapter}));\n") + r#"
+    let args = crate::fixture::session_worker(&script, &(format!("import {{pathToFileURL as compiledAdapterUrl}} from 'node:url';\nconst {{applyLaunchBinding}} = await import(compiledAdapterUrl({adapter}));\n") + r#"
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -72,7 +72,8 @@ import { execFileSync } from 'node:child_process';
 const managed = !!process.env.PI_N_LAUNCH_BINDING;
 applyLaunchBinding();
 const control = path.dirname(fileURLToPath(import.meta.url));
-let task = ''; for await (const chunk of process.stdin) task += chunk;
+import { openTurn } from './session-worker.mjs';
+const { task, continuation, history, finish } = await openTurn();
 if (process.env.PI_N_MODE === 'merger') {
   fs.appendFileSync(path.join(control, 'merger-args.jsonl'), JSON.stringify(process.argv.slice(2))+'\n');
   fs.writeFileSync(path.join(control, 'active-merger'), 'ready');
@@ -84,33 +85,17 @@ if (process.env.PI_N_MODE === 'merger') {
   if (fs.existsSync(path.join(control, 'fail-merger'))) throw Error('deliberate publication failure');
   fs.writeFileSync('base.txt', 'merged siblings');
   execFileSync('git', ['add', '-f', '--', 'base.txt']);
-  console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'merged'}]}}));
+  finish('merged');
   process.exit(0);
 }
-const frame = task.startsWith('\0pi-n-v1:') ? JSON.parse(task.slice('\0pi-n-v1:'.length)) : null;
-const continuation = frame?.kind === 'continue';
-if (frame?.kind === 'feedback') task = frame.text;
 const followup = task.trim() === 'finish a';
 const resumedNode = fs.existsSync(path.join(control, 'recover-b')) ? 'b' : 'a';
 const name = continuation ? resumedNode : followup ? 'a' : task.trim();
-const arg = key => process.argv[process.argv.indexOf(key)+1];
-const sessionDir = arg('--session-dir'), id = arg('--session-id');
-fs.mkdirSync(sessionDir, {recursive:true});
-let session = fs.readdirSync(sessionDir).find(file => file.endsWith(`_${id}.jsonl`));
-if (!session) {
-  session = `fixture_${id}.jsonl`;
-  fs.writeFileSync(path.join(sessionDir, session), JSON.stringify({type:'session',version:3,piNFormat:1,piNRunId:process.env.PI_N_ACTIVE_RUN_ID,id,cwd:process.cwd(),timestamp:new Date().toISOString()})+'\n');
-}
-const sessionFile = path.join(sessionDir, session);
 if (continuation || followup) {
-  const history = fs.readFileSync(sessionFile, 'utf8');
-  if (!history.includes(`"text":"${name}"`)) throw Error('lost the failed node conversation');
-  if (JSON.parse(history.split('\n')[0]).cwd !== process.cwd()) throw Error('fork did not rebind cwd');
+  if (!history.some(row => row.message?.role === 'user' && row.message.content[0].text === name)) throw Error('lost the failed node conversation');
+  if (history[0].cwd !== process.cwd()) throw Error('fork did not rebind cwd');
   if (fs.readFileSync(`partial-${name}.txt`,'utf8') !== 'unfinished work') throw Error('partial work disappeared');
   fs.writeFileSync(`partial-${name}.txt`,'recovered');
-}
-if (!continuation) {
-  fs.appendFileSync(sessionFile, JSON.stringify({type:'message',id:crypto.randomUUID(),parentId:null,timestamp:new Date().toISOString(),message:{role:'user',piNFeedbackId:frame?.kind==='feedback'?frame.turnId:undefined,piNTurnId:frame?.kind==='nodeTurn'?frame.turnId:undefined,content:[{type:'text',text:task.trim()}],timestamp:Date.now()}})+'\n');
 }
 if (['root','join'].includes(name) && fs.existsSync(path.join(control, 'external-edits'))) {
   if (name === 'root' && fs.readFileSync('base.txt', 'utf8') !== 'before dispatch') throw Error('source edit before dispatch was lost');
@@ -162,8 +147,8 @@ if (['a','b','c','d'].includes(name) && fs.existsSync(path.join(control, 'chain'
 if (['b', 'c'].includes(name) && fs.existsSync(path.join(control, 'conflict-bc'))) fs.writeFileSync('base.txt', name);
 fs.writeFileSync(`${name}.txt`, name);
 fs.writeFileSync(path.join(control, `audit-${name}.json`), JSON.stringify({cwd:process.cwd(), managed, continuation, followup, externalFilePresent:fs.existsSync('external.txt')}));
-console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'done'}]}}));
-"#).unwrap();
+finish('done');
+"#));
     let names = if fail {
         vec!["a", "b", "c", "d"]
     } else {
@@ -189,7 +174,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         fs::write(temp.path().join("chain"), "chain").unwrap();
     }
     let mut config: Config = serde_json::from_value(serde_json::json!({
-        "repository": repo, "engine":"pi", "piCommand":"node", "piArgs":[script],
+        "repository": repo, "engine":"pi", "piCommand":"node", "piArgs":args,
         "model":"test/batches", "maxParallel":0, "postTaskReview":false,
         "isolatedWorkspacesEnabled":isolate,
     }))
@@ -938,7 +923,7 @@ fn driver_drains_unrelated_worker_before_reporting_missing_feedback_template() {
         .replace("const name = continuation ?", "const name = task.startsWith('Feedback:') ? 'root' : continuation ?")
         // Keep the durable private delivery envelope in history, not filenames.
         .replace(": task.trim();", ": task.trim().split('\\n')[0];")
-        .replace("text:'done'", "text:name==='a' ? (fs.existsSync(path.join(control,'allow-accept')) ? '<ACCEPT>' : 'fix root\\n<FEEDBACK>') : 'done'");
+        .replace("finish('done')", "finish(name==='a' ? (fs.existsSync(path.join(control,'allow-accept')) ? '<ACCEPT>' : 'fix root\\n<FEEDBACK>') : 'done')");
     fs::write(script, body).unwrap();
     {
         let mut runtime = service.runtime.lock().unwrap();

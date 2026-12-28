@@ -29,20 +29,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- New settings default to `max` thinking for the Planner and `high` for Node, Direct and Merger. Saved thinking levels are unchanged.
 - Refreshed the English and Chinese README galleries for macOS and Windows. Close-ups now follow the edges of each control and preserve its own border, removing the extra line along the left side of the composer.
 #### Compile
 
+- The default Planner prompt now explains that shared-workspace dependencies order execution without limiting file visibility or passing node IDs, tasks or conversations.
 - **Workspace selection is per node.** Ready nodes run as their dependencies allow, not in fixed batches. All nodes share the source project by default. Enable **Private workspaces** before creating a Run to let the Planner choose private snapshots for individual nodes. An omitted choice still means shared source.
 - The Planner always works in the source project and can edit files before approval. Shared writes are visible immediately and are not rolled back on failure. Piⁿ integrates private results into the source project without creating a commit.
-- **Auto Approve** and **Post-task Planner review** default on. **Feedback** and **Private workspaces** default off. The execution graph overview defaults on, shows workspace counts and marks private nodes with overlapping squares. Each dependency has its own arrow into the destination card.
+- **Auto Approve** and **Post-task Planner review** default on. **Feedback** and **Private workspaces** default off. **Enable Compile mode** is now first in **Settings → UI**. Removed the execution graph overview from the conversation and its toggle from Settings. The graph pane still marks private nodes with overlapping squares. Each dependency has its own arrow into the destination card.
 - **Delivery and review are separate.** The workbench can report completion while the Planner reviews delivered work. A stopped or failed review does not undo delivery, repeat the completion notification or require a retry. The Planner can reply normally or propose more work. New work follows the current Auto Approve setting.
 - **ACP and A2A Compile** wait for execution, write-back and review before returning. They use automatic approval and review independently of workbench settings. Set `PI_N_ISOLATED_WORKSPACES_ENABLED=true` on the host to allow private nodes. After fixing a write-back failure, send `/retry-publication` alone in the same thread or context to retry the saved delivery.
 
 #### Workbench
 
-- The Tauri window can open while Git discovery and the local backend start. **Retry** can now replace a failed or exited backend without repeating a submitted action. Windows titlebar queries are coalesced during resizing.
-- Desktop image save and preview use binary IPC and short-lived, content-checked references. The native terminal batches binary output with bounded backpressure, drains the last output before exit and skips obsolete resize requests.
+- The Tauri window can open while Git discovery and the local backend start. **Retry** can replace a failed or exited backend without repeating a submitted action. The workbench rechecks Git after reconnecting and tracks a retried download through completion. Windows titlebar queries are coalesced during resizing.
+- Desktop image save and preview use binary IPC and short-lived, content-checked references. Concurrent downloads of the same name get separate files. The native terminal preserves startup output while the renderer loads, accepts binary and WebView2 postMessage frames, closes the shell on channel failure and coalesces resizes.
 - Muted text and icons are slightly darker in both themes. Activity summary labels, Working… and Worked indicators, and the Session details row now share this gray. Summary labels and footer controls darken slightly on hover in light mode and brighten slightly in dark mode.
+- The composer’s Direct and Compile buttons now have equal widths, so the selection slides without stretching. The switch takes up less space on desktop.
 - The composer’s thinking-level submenu now shows native lowercase names such as `xhigh` and `max` in every language.
 - The Fast toggle now sits inside the composer’s model picker. Click the bolt to switch Fast on or off, or the model name to open the menu.
 - Clicking a file reference in a reply expands its diff in the current conversation or node, even beyond the first page. Other references still open the file preview.
@@ -83,6 +86,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ACP connections cannot write competing branches of the same session. Idle worker eviction no longer determines conversation ownership. A2A listeners can work in separate projects concurrently, and A2A uses provider model IDs rather than ACP aliases.
+- A2A validates recovery records before changing them, waits for durable terminal states at shutdown and releases waiting retries on storage failure.
+- ACP no longer leaves Compile progress running after cancellation. ACP v2 and A2A no longer count earlier Direct turns as new usage. ACP v1 Compile token totals and session costs survive reload.
+- A2A streaming retries honor the requested history limit. An interrupted Planner review no longer turns a delivered task into a failure after a tool call.
+- Settings, the model picker and `/thinking` show the same effective level after provider fallbacks and environment overrides. Changing only the thinking level keeps inherited models linked. Composer edits no longer save temporary environment overrides as defaults or conversation preferences.
+- Desktop Retry refreshes available models and sign-in status without waiting for the old backend's catalog or clearing the draft.
+- Session displays can render in static previews without a live backend subscription.
 - In projects without Git, you can follow up on a delivered private node while new work runs in the same graph. Piⁿ captures current source files instead of requiring a temporary snapshot it already cleaned up.
 - Compile checks late Pi receipts before requeuing messages when an upstream follow-up changes a result or editing a reviewer withdraws a repair. Delivered messages are not sent twice.
 - Large Compile graphs no longer allocate two full reachability matrices to check for redundant dependencies. Validation and automatic edge removal share the dependency order, and reviewers of the same target share one downstream scope.

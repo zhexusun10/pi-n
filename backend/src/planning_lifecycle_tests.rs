@@ -958,8 +958,8 @@ mod turn_lifecycle {
             let mut runtime = service.runtime.lock().unwrap();
             runtime.set_route("serial").unwrap();
             runtime.approve().unwrap();
-            let first = runtime.jobs().unwrap().remove(0).execution;
-            runtime.finish(&first, Ok((String::new(), "done".into()))).unwrap();
+            let first = runtime.jobs().unwrap().remove(0);
+            runtime.finish_test_turn(&first, "done");
             assert!(runtime.jobs().unwrap().is_empty());
             runtime.intervene("task", "next").unwrap();
             runtime.state.events.last().unwrap().sequence
@@ -1013,12 +1013,12 @@ mod turn_lifecycle {
             let mut runtime = service.runtime.lock().unwrap();
             runtime.set_route("serial").unwrap();
             runtime.approve().unwrap();
-            let first = runtime.jobs().unwrap().remove(0).execution;
-            runtime.finish(&first, Ok((String::new(), "done".into()))).unwrap();
+            let first = runtime.jobs().unwrap().remove(0);
+            runtime.finish_test_turn(&first, "done");
             assert!(runtime.jobs().unwrap().is_empty());
             runtime.intervene("task", "next").unwrap();
             let current = runtime.jobs().unwrap().remove(0).execution;
-            (first.id, current.id)
+            (first.execution.id, current.id)
         };
         let stop = |id: &str| control(
             "stop".into(), None, None, Some(run.clone()), Some(id.into()), None, &service,

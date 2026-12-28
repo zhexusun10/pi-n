@@ -903,7 +903,7 @@ pub(super) fn run(runtime: &mut Runtime, job: &Job) {
     if let Err(error) = &result {
         panic!("{}: {error}", job.execution.node);
     }
-    runtime.finish(&job.execution, result).unwrap();
+    runtime.finish_scripted_worker(job, result);
     assert_eq!(
         runtime
             .state

@@ -179,7 +179,7 @@
   - Upstream: `<file name="/project/config.json">`<br>`{"debug":true}`<br>`</file>`
   - Piⁿ: `@/project/config.json`
 
-### `backend/resources/prompts/planner.md`
+### `backend/resources/prompts/planner-shared.md` and `backend/resources/prompts/planner.md`
 
 - The Planner divides the work into tasks that each node can execute without seeing the original conversation.
   - Upstream: `You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.`
@@ -187,7 +187,10 @@
 
 ### `backend/src/server/planner_context.rs`
 
-- Only when private workspaces are enabled, explain what dependencies pass on and how to choose a workspace.
+- In the default shared workspace, distinguish execution order from file visibility and context transfer.
+  - Upstream: None.
+  - Piⁿ: `Dependency edges determine execution order, not file visibility, and do not pass node IDs, tasks, or conversations. You and all nodes share the source workspace: files you create or modify before execution begins become shared inputs for nodes.`
+- When private workspaces are enabled, explain workspace handoff and how to choose a workspace.
   - Upstream: None.
   - Piⁿ: `Dependency edges only pass workspaces, not node ids, tasks, or conversations. Nodes run either in the shared source workspace or in an isolated workspace that starts from a source snapshot and merges the workspaces of its completed upstream dependencies. The harness integrates completed isolated workspaces back into the source workspace and resolves conflicts across nodes.`<br>`- Choose shared or isolated workspaces per node based on the trade-off between live visibility and isolation from concurrent changes.`
 - When post-task review is enabled, tell the Planner in advance that the harness will resume the session.

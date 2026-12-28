@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { resolveAgentDir } from '../agent-dir.mjs';
@@ -11,7 +10,7 @@ import { acpDiscovery, getModelThinkingCapabilities } from '../pi-provider-compa
 const revision = extensionRevision();
 export const commandOwners = new Map(declarations.flatMap(item => item.commands.map(name => [name, item])));
 function preferences() {
-  if (revision !== extensionRevision()) throw new Error('Pi runtime changed; restart ACP');
+  if (revision !== extensionRevision()) throw new Error('Pi runtime changed; restart the listener or client');
   return readExtensionPreferences(resolveAgentDir());
 }
 
@@ -20,14 +19,8 @@ export function workerSelection() {
   return JSON.stringify([overrides, codeMode, webSearch]);
 }
 
-const ref = model => `${model.provider}/${model.id}`;
-export function key(model) {
-  if (!model) return undefined;
-  const value = ref(model);
-  // T3 discards ids longer than 128 characters. Aliases are wire-only.
-  if (value.length <= 128 && value === value.trim() && !model.provider.includes('/')) return value;
-  return `pi-n-${createHash('sha256').update(JSON.stringify([model.provider, model.id])).digest('base64url')}`;
-}
+export const ref = model => `${model.provider}/${model.id}`;
+export const sameModel = (a, b) => a?.provider === b?.provider && a?.id === b?.id;
 
 // Advertise safe, known commands before the first prompt. Dynamic commands are
 // refreshed from get_commands when the project's extensions actually run.
@@ -46,23 +39,19 @@ export async function discover(cwd, trusted) {
   const data = await acpDiscovery(cwd, trusted, global);
   const disabled = loadDisabledProviders();
   const hidden = new Set(readModelVisibility().hiddenModels);
-  const models = new Map();
-  const availableModels = [];
+  const models = [];
   for (const model of data.models) {
     if (disabled.has(model.provider) || hidden.has(ref(model))) continue;
-    const modelId = key(model);
     const { thinkingLevels: levels, thinkingLevelFallbacks: fallback } = getModelThinkingCapabilities(model);
     // Keep no auth, endpoint or provider header objects in a dormant session.
-    models.set(modelId, { modelId, provider: model.provider, id: model.id, input: model.input, levels, fallback,
+    models.push({ provider: model.provider, id: model.id, name: model.name, input: model.input, levels, fallback,
       preferred: data.modelThinkingLevels[ref(model)] });
-    const _meta = levels.length > 1 ? { reasoningEfforts: levels.map(value => ({ value })) } : { supportsReasoningEffort: false };
-    availableModels.push({ modelId, name: `${model.name || model.id} (${model.provider})`, _meta });
   }
-  if (!models.size) throw Object.assign(new Error('No visible model. Sign in or enable a model in Piⁿ Settings → Providers.'), { authRequired: true });
+  if (!models.length) throw Object.assign(new Error('No visible model. Sign in or enable a model in Piⁿ Settings → Providers.'), { authRequired: true });
   const resources = [
     ...data.templates.filter(item => !commandOwners.has(item.name)).map(({ name, description }) => ({ name, description, source: 'prompt' })),
     ...data.skills.map(skill => ({ source: 'skill', name: `skill:${skill.name}`, description: skill.description })),
   ];
-  return { models, availableModels, commands: previewCommands(resources),
-    initial: models.get(key(data.initial.model)) ?? models.values().next().value, thinking: data.initial.thinkingLevel };
+  return { models, commands: previewCommands(resources),
+    initial: models.find(model => sameModel(model, data.initial.model)) ?? models[0], thinking: data.initial.thinkingLevel };
 }

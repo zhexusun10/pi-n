@@ -8,6 +8,8 @@ import { z } from 'zod';
 import pkg from '../../package.json' with { type: 'json' };
 import { resolveAgentDir } from '../agent-dir.mjs';
 import { enabledSettings, trackConnection } from './runtime.mjs';
+import { runtimeDir } from './settings.mjs';
+import { claimWriter } from '../headless/lease.mjs';
 import { loadMode } from './mode.mjs';
 
 const args = process.argv.slice(3);
@@ -38,8 +40,14 @@ async function close(id) {
   const current = sessions.get(id);
   if (!current) return {};
   // Concurrent closes must all wait for the final updates before replying.
-  try { await current.close(); }
-  finally { if (sessions.get(id) === current) sessions.delete(id); }
+  try {
+    await current.close();
+  } finally {
+    if (sessions.get(id) === current) {
+      sessions.delete(id);
+      current.writer.release();
+    }
+  }
   return {};
 }
 
@@ -99,43 +107,52 @@ async function open({ params, client, method, signal }, v2 = false) {
   let transcript, file, plannerFile;
   let id = create ? randomUUID() : params.sessionId;
   let mode = 'direct';
-  if (!create) {
-    if (fork && v2 && (previous?.active || previous?.syncing || previous?.mode === 'compile')) throw invalid('Only idle Direct sessions can be forked');
-    if (fork && params.cursorId != null && (!v2 || params.cursorId !== previous?.cursorId)) throw invalid('Only the latest end cursor is supported');
-    const { findAcpTranscript, readAcpTranscript } = await import('../pi-transcript-compat.ts');
-    // Never interpret a client-supplied sessionId as a path or a prefix.
-    file = findAcpTranscript(cwd, params.sessionId, directory);
-    plannerFile = findAcpTranscript(cwd, params.sessionId, plannerDirectory);
-    if (!file && !plannerFile) throw RequestError.sessionNotFound(params.sessionId);
-    mode = previous?.mode ?? loadMode(cwd, id);
-    if (fork && (mode === 'compile' || !file)) throw RequestError.invalidParams(undefined, 'Compile sessions cannot be forked');
-    if (!fork && !probe && previous) {
-      if (previous.turn) throw invalid('Cannot reload a running session');
-      await close(params.sessionId);
-    }
-    if (fork) {
-      const { forkAcpTranscript } = await import('../pi-history-compat.ts');
-      const forked = await forkAcpTranscript(file, { cwd, id, directory });
-      file = forked.file;
-      id = forked.id;
-      plannerFile = undefined;
-    }
-    const selected = mode === 'compile' ? plannerFile : file;
-    transcript = selected ? readAcpTranscript(selected, id, cwd) : { messages: [], userMessageIds: [] };
+  if (fork) {
+    if (v2 && (previous?.active || previous?.syncing || previous?.mode === 'compile')) throw invalid('Only idle Direct sessions can be forked');
+    if (params.cursorId != null && (!v2 || params.cursorId !== previous?.cursorId)) throw invalid('Only the latest end cursor is supported');
+    // The source is a read-only snapshot. Only the new branch gets a writer.
+    const { findAcpTranscript } = await import('../pi-transcript-compat.ts');
+    const source = findAcpTranscript(cwd, id, directory);
+    if (!source && !findAcpTranscript(cwd, id, plannerDirectory)) throw RequestError.sessionNotFound(id);
+    if (!source || (previous?.mode ?? loadMode(cwd, id)) === 'compile') throw invalid('Compile sessions cannot be forked');
+    const { forkAcpTranscript } = await import('../pi-history-compat.ts');
+    const forked = await forkAcpTranscript(source, { cwd, id, directory });
+    file = forked.file;
+    id = forked.id;
+  } else if (!probe && previous) {
+    if (previous.turn) throw invalid('Cannot reload a running session');
+    await close(params.sessionId);
   }
   if (signal.aborted || loggedOut) throw RequestError.requestCancelled();
-  if (sessions.has(id)) throw RequestError.invalidParams(undefined, 'Session already opening');
-  const current = new Session({ id, directory, cwd, mode, file, plannerDirectory, plannerFile, probe, v2, notices: v2 || notices,
-    trusted, mcpServers: params.mcpServers }, client);
-  if (probe) return current.open(transcript, params);
-  sessions.set(id, current);
+  if (sessions.has(id)) throw invalid('Session already opening');
+  const writer = probe ? undefined : await claimWriter(runtimeDir(), id,
+    () => invalid('Session already open on another connection. Close it there before resuming.'));
+  let current;
   try {
+    if (signal.aborted || loggedOut) throw RequestError.requestCancelled();
+    if (!create) {
+      const { findAcpTranscript, readAcpTranscript } = await import('../pi-transcript-compat.ts');
+      if (!fork) {
+        file = findAcpTranscript(cwd, id, directory);
+        plannerFile = findAcpTranscript(cwd, id, plannerDirectory);
+        if (!file && !plannerFile) throw RequestError.sessionNotFound(id);
+        mode = loadMode(cwd, id);
+      }
+      const selected = mode === 'compile' ? plannerFile : file;
+      transcript = selected ? readAcpTranscript(selected, id, cwd) : { messages: [], userMessageIds: [] };
+    }
+    current = new Session({ id, directory, cwd, mode, file, plannerDirectory, plannerFile, probe, v2, notices: v2 || notices,
+      trusted, mcpServers: params.mcpServers }, client);
+    if (probe) return await current.open(transcript, params);
+    current.writer = writer;
+    sessions.set(id, current);
     const setup = await current.open(transcript, v2 ? params : method === 'session/load');
     if (signal.aborted || sessions.get(id) !== current) throw RequestError.requestCancelled();
     if (v2 && method === 'session/resume') return await current.resume(params, transcript);
     return create || fork ? { sessionId: id, ...setup } : setup;
   } catch (error) {
-    if (sessions.get(id) === current) await close(id);
+    if (current && sessions.get(id) === current) await close(id);
+    else writer?.release();
     throw error;
   }
 }

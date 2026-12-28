@@ -16,9 +16,9 @@ async function expectConversationCentered(page, layout) {
     const scroller = document.querySelector(".initial-query-scroll");
     if (getComputedStyle(scroller).display !== "block") return Number.POSITIVE_INFINITY;
     const axis = center(scroller);
-    return Math.max(...[".chat-messages-stream", ".plan-summary-card", ".pane-bottom-chat .prompt-box-container"]
+    return Math.max(...[".chat-messages-stream", ".pane-bottom-chat .prompt-box-container"]
       .map(selector => Math.abs(center(document.querySelector(selector)) - axis)));
-  }), { message: `${layout}: transcript, overview and composer share the pane's centerline` }).toBeLessThan(0.75);
+  }), { message: `${layout}: transcript and composer share the pane's centerline` }).toBeLessThan(0.75);
 }
 
 async function readGraphControls(page) {
@@ -72,7 +72,6 @@ test(`desktop workbench adapts to available width and short windows (${reducedMo
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US", reducedMotion });
     await context.addInitScript(({ projects }) => {
       localStorage.setItem("pi_n_language_v1", "en");
-      localStorage.setItem("pi_n_execution_overview_v1", "1");
       localStorage.setItem("pi_n_projects", JSON.stringify(projects));
       localStorage.setItem("pi_n_workbench_split_ratio", "0.15");
     }, { projects });
@@ -89,6 +88,7 @@ test(`desktop workbench adapts to available width and short windows (${reducedMo
         case "repository_status": result = { repository, valid: true, error: null }; break;
         case "detect_repository": result = repositoryInfo; break;
         case "list_plannings": case "list_files": case "list_skills": result = command === "list_plannings" ? [] : command === "list_files" ? { files: [] } : { skills: [] }; break;
+        case "extension_command": result = { instance: "standalone", commands: [] }; break;
         case "provider_auth": result = { providers: [], models: [], warning: null }; break;
         case "pi_extensions": result = { globalDirectory: "/mock", extensions: [] }; break;
         case "storage_usage": result = { dataBytes: 1024, workspaceBytes: 0, engineBytes: 0, partial: false }; break;
@@ -240,88 +240,7 @@ test(`desktop workbench adapts to available width and short windows (${reducedMo
       { direction: "column", buttonWidth: 30, buttonHeight: 30, insideCanvas: true },
       `spacious graph canvas keeps desktop-sized vertical controls: ${JSON.stringify(largeControls)}`,
     );
-    await page.locator(".plan-summary-stats").waitFor();
     await expectConversationCentered(page, "narrow desktop split");
-    const stats = await page.locator(".plan-summary-stats").evaluate(row => {
-      const bounds = row.getBoundingClientRect();
-      const cells = [...row.children].map(child => child.getBoundingClientRect());
-      return { withinRow: cells.every(cell => cell.left >= bounds.left && cell.right <= bounds.right + 1),
-        wraps: cells.at(-1).top > cells[0].top };
-    });
-    assert.equal(stats.withinRow && stats.wraps, true, "overview statistics wrap rather than overflow a narrow split");
-    const dividers = await page.locator(".plan-batches-list").evaluate(list => {
-      const bounds = list.getBoundingClientRect();
-      const rule = getComputedStyle(list, "::before");
-      const rows = [...list.children];
-      const nodeList = list.closest(".plan-nodes-list");
-      const publication = nodeList.nextElementSibling;
-      return {
-        continuous: rule.position === "absolute" && rule.top === "0px" && rule.bottom === "0px"
-          && rule.width === rule.borderLeftWidth && Math.abs(parseFloat(rule.height) - bounds.height) < 1,
-        aligned: rule.gridColumnStart === "2" && rule.left === "0px" && rows.every(row => {
-          const label = row.querySelector(".plan-batch-label").getBoundingClientRect();
-          const chips = row.querySelector(".nodes-chips").getBoundingClientRect();
-          return Math.abs(label.right - chips.left) < 1
-            && Math.abs(chips.left - rows[0].querySelector(".nodes-chips").getBoundingClientRect().left) < 1;
-        }),
-        joinedRows: rows.slice(1).every((row, index) => {
-          const rect = row.getBoundingClientRect();
-          return Math.abs(rect.top - rows[index].getBoundingClientRect().bottom) < 1
-            && rect.left === bounds.left && rect.right === bounds.right
-            && getComputedStyle(row).borderTopWidth === rule.borderLeftWidth;
-        }),
-        joinsHeader: Math.abs(bounds.top - nodeList.getBoundingClientRect().top
-          - parseFloat(getComputedStyle(nodeList).borderTopWidth)) < 1,
-        joinsPublication: Math.abs(publication.getBoundingClientRect().top - bounds.bottom) < 1,
-        nonInteractive: rule.pointerEvents === "none",
-        uniformStroke: parseFloat(rule.borderLeftWidth) > 0 && rule.borderLeftStyle === "solid"
-          && [nodeList, ...rows.slice(1), publication].every(element => {
-            const horizontal = getComputedStyle(element);
-            return horizontal.borderTopWidth === rule.borderLeftWidth
-              && horizontal.borderTopColor === rule.borderLeftColor;
-          }),
-      };
-    });
-    assert.deepEqual(dividers, { continuous: true, aligned: true, joinedRows: true,
-      joinsHeader: true, joinsPublication: true, nonInteractive: true, uniformStroke: true },
-    "overview dividers span the layer list and meet adjacent rules without gaps");
-    // Exercise label widths without changing the mocked run or its graph layout.
-    const labelLayouts = await page.locator(".plan-batches-list").evaluate(list => {
-      const rows = [...list.children];
-      const labels = rows.map(row => row.querySelector(".plan-batch-label"));
-      const original = labels.map(label => label.textContent);
-      try {
-        return [["第 1 层", "第 2 层"], ["第 9 层", "第 10 层"],
-          ["Layer 9", "Layer 10"], ["Layer 99", "Layer 100"]].map(texts => {
-          labels.forEach((label, index) => { label.textContent = texts[index]; });
-          const bounds = list.getBoundingClientRect();
-          const cells = rows.map((row, index) => {
-            const range = document.createRange();
-            range.selectNodeContents(labels[index]);
-            const chips = row.querySelector(".nodes-chips").getBoundingClientRect();
-            return { left: chips.left, gap: chips.left - range.getBoundingClientRect().right,
-              fits: [...row.querySelectorAll(".node-chip")].every(chip => chip.getBoundingClientRect().right <= bounds.right + 1) };
-          });
-          const vertical = getComputedStyle(list, "::before");
-          const horizontal = getComputedStyle(rows[1]);
-          return { texts, width: cells[0].left - bounds.left,
-            separated: cells.every(cell => cell.gap >= 11.5),
-            aligned: cells.every(cell => Math.abs(cell.left - cells[0].left) < 1),
-            fits: cells.every(cell => cell.fits),
-            uniformStroke: parseFloat(vertical.borderLeftWidth) > 0 && vertical.borderLeftStyle === "solid"
-              && vertical.borderLeftWidth === horizontal.borderTopWidth
-              && vertical.borderLeftColor === horizontal.borderTopColor };
-        });
-      } finally {
-        labels.forEach((label, index) => { label.textContent = original[index]; });
-      }
-    });
-    for (const layout of labelLayouts) {
-      assert.ok(layout.separated && layout.aligned && layout.fits && layout.uniformStroke,
-        `layer labels retain padding beside a continuous, uniformly thin divider: ${JSON.stringify(layout)}`);
-    }
-    assert.ok(labelLayouts[1].width > labelLayouts[0].width && labelLayouts[3].width > labelLayouts[2].width,
-      "the shared label column grows with two- and three-digit layer numbers");
     const storedRatio = await page.evaluate(() => localStorage.getItem("pi_n_workbench_split_ratio"));
 
     // The graph canvas has its own sizing container. Both the workbench and

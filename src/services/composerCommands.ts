@@ -1,8 +1,9 @@
 import { createContext } from "react";
 import type { CommandAction } from "../../engine/contracts/command-actions";
-import type { Config, ModelRole, PlanMode, RoleModelConfig, Snapshot } from "../types";
+import type { Config, ModelRole, PlanMode, RoleModelConfig, Snapshot, ThinkingLevel } from "../types";
 
 export interface ComposerScope { runId?: string; node?: string; role: ModelRole }
+export type ComposerModelPatch = RoleModelConfig | { model?: never; thinkingLevel: ThinkingLevel };
 export interface HookAuthorOptions { preserveLandingDraft: boolean; separateWriter: boolean }
 export interface HookConversationIndex {
   subscribe: (listener: () => void) => () => void;
@@ -20,7 +21,7 @@ export const ComposerModels = createContext<{
   ready?: boolean;
   navigationPending?: boolean;
   compileError?: string;
-  save: (scope: ComposerScope, settings: RoleModelConfig) => Promise<void>;
+  save: (scope: ComposerScope, settings: ComposerModelPatch) => Promise<void>;
   supportsAmbientHooks?: boolean;
   hookIndex?: HookConversationIndex;
   openHookRun?: (id: string) => void;

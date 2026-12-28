@@ -3874,6 +3874,66 @@ test("home extension state accompanies the first Direct or Compile message witho
   }
 });
 
+test("composer uses the environment model for capabilities but never persists it on a thinking edit", async () => {
+  const { context, page, calls, errors } = await app(async (route, command, body) => {
+    if (command === "save_config") {
+      await route.fulfill({ json: { result: { ...bootstrap, snapshot: empty, config: body.config } } });
+      return true;
+    }
+    if (command !== "bootstrap") return false;
+    await route.fulfill({ json: { result: { ...bootstrap, envOverrides: { nodeAgent: "test/new" } } } });
+    return true;
+  });
+  try {
+    // test/old supports the saved off level, but Pi maps off to low on test/new.
+    const selector = page.getByTestId("composer-model-selector");
+    await selector.getByText("new", { exact: true }).waitFor();
+    assert.equal(await selector.locator(".prompt-box-model-trigger-level").innerText(), "low");
+    await page.locator("textarea").first().fill("/thinking low");
+    assert.equal(await page.locator(".prompt-box-suggestion-item .suggestion-item-subtitle").innerText(), "Current");
+    assert.ok(!calls.some(call => call.command === "save_config"));
+    const input = page.locator("textarea").first();
+    await input.fill("/thinking high"); await input.press("Escape"); await input.press("Enter");
+    await until(() => calls.some(call => call.command === "save_config"));
+    const saved = calls.find(call => call.command === "save_config").body.config;
+    assert.equal(saved.model, config.model);
+    assert.equal(saved.roleModels.nodeAgent.model || saved.model, config.model);
+    assert.equal(saved.roleModels.nodeAgent.thinkingLevel, "high");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("composer preserves an inherited Planner model and leaves environment thinking out of model changes", async () => {
+  const saves = [];
+  const { context, page, errors } = await app(async (route, command, body) => {
+    if (command === "bootstrap") {
+      await route.fulfill({ json: { result: { ...bootstrap, envOverrides: { nodeAgentThinking: "high" } } } });
+    } else if (command === "save_config") {
+      saves.push(body.config);
+      await route.fulfill({ json: { result: { ...bootstrap, snapshot: empty, config: body.config } } });
+    } else return false;
+    return true;
+  });
+  try {
+    await page.getByRole("button", { name: "Compile", exact: true }).click();
+    const picker = page.getByTestId("composer-model-selector");
+    await picker.click();
+    await page.locator('[data-model-key="test/old"].composer-model-item').click();
+    await page.locator('[data-thinking-level="high"]').click();
+    await until(() => saves.length === 1);
+    assert.equal(saves[0].roleModels.planner.model, "", "level edits do not pin an inherited model");
+    await page.getByRole("button", { name: "Direct", exact: true }).click();
+    await picker.click();
+    await page.locator('[data-model-key="test/new"].composer-model-item').click();
+    await until(() => saves.length === 2);
+    assert.equal(saves[1].model, "test/new");
+    assert.equal(saves[1].roleModels.nodeAgent.thinkingLevel ?? saves[1].thinkingLevel, "off");
+    await page.getByRole("button", { name: "Compile", exact: true }).click();
+    await picker.getByText("new", { exact: true }).waitFor();
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("home slash model changes are reflected in Settings and persist as global defaults", { timeout: 30_000 }, async () => {
   let savedConfig = config;
   const { context, page, errors, calls } = await app(async (route, command, body) => {

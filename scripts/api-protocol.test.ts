@@ -220,7 +220,7 @@ test('bootstrap resets only incompatible settings, without defaulting Run histor
   t.mock.method(globalThis, 'fetch', async () => response({ config, conversations: [], snapshot }));
   assert.deepEqual((await settingsApi.bootstrap()).config, { ...defaultConfig, autoApprove: false,
     isolatedWorkspacesEnabled: true, postTaskReview: false, roleModels: {
-      planner: { model: 'test/p' }, nodeAgent: { model: '', thinkingLevel: 'high' },
+      planner: { model: 'test/p', thinkingLevel: 'max' }, nodeAgent: { model: '', thinkingLevel: 'high' },
     } });
   config = [];
   const result = await settingsApi.bootstrap();

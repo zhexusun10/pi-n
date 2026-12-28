@@ -485,8 +485,12 @@ fn cold_history_and_controls_never_borrow_the_selected_runs_cursor() {
         command.dispatch(&command.service(&service, &body)?, body)
     };
     assert_eq!(decide(other).unwrap_err().code, ErrorCode::Conflict);
-    let rejected = decide(seen).unwrap();
+    let mut rejected = decide(seen).unwrap();
     let owner = service_for_run(&service, "cold", false).unwrap();
+    // A write receipt also carries the live cursor, not part of the snapshot base.
+    let observation = rejected.as_object_mut().unwrap().remove("observation").unwrap();
+    assert_eq!(observation["version"], owner.runtime.lock().unwrap().snapshot_version());
+    assert_eq!(observation["activity"], json!(run_activity("cold")));
     let fresh = dispatch(&owner, "snapshot", json!({"runId":"cold","detail":"metadata"})).unwrap();
     assert_eq!(rejected, fresh);
     assert_eq!(fresh["capabilities"]["version"], fresh["eventCursor"]);

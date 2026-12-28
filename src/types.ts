@@ -196,7 +196,16 @@ export function normalizeMaxFeedback(value: unknown): number {
 }
 
 export const emptyGraph: Graph = { nodes: [], edges: [] };
-export const defaultConfig: Config = { repository: "", model: "", thinkingLevel: "low", maxParallel: DEFAULT_MAX_PARALLEL, maxFeedback: DEFAULT_MAX_FEEDBACK, feedbackEnabled: false, autoApprove: true, postTaskReview: true, isolatedWorkspacesEnabled: false };
+export const DEFAULT_THINKING = { planner: "max", nodeAgent: "high" } as const;
+export const DEFAULT_ROLE_MODELS = {
+  planner: { model: "", thinkingLevel: DEFAULT_THINKING.planner },
+  nodeAgent: { model: "", thinkingLevel: DEFAULT_THINKING.nodeAgent },
+};
+export const defaultConfig: Config = {
+  repository: "", model: "", thinkingLevel: DEFAULT_THINKING.planner, roleModels: DEFAULT_ROLE_MODELS,
+  maxParallel: DEFAULT_MAX_PARALLEL, maxFeedback: DEFAULT_MAX_FEEDBACK, feedbackEnabled: false,
+  autoApprove: true, postTaskReview: true, isolatedWorkspacesEnabled: false,
+};
 // Local loading/reset view. This is not the server's zero-cursor Home response.
 export const emptySnapshot: LocalSnapshot & { runId: "" } = {
   runId: "", originalGoal: "", graph: emptyGraph, config: null, plan: null,

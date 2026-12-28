@@ -115,6 +115,14 @@ async function validateInput({ method, params }, handler, context) {
   }
 }
 
+async function sendSnapshot(res, rpcId, handler, context, retry, stream) {
+  const task = await handler.getTask(retry, context);
+  const reply = { jsonrpc: '2.0', id: rpcId, result: { task: Task.toJSON(task) } };
+  if (!stream) return json(res, 200, reply);
+  res.writeHead(200, SSE_HEADERS);
+  res.end(formatSSEEvent(reply));
+}
+
 async function dispatch(req, res, url, card, handler, transport, enabled, store) {
   const chunks = [];
   let size = 0;
@@ -135,7 +143,7 @@ async function dispatch(req, res, url, card, handler, transport, enabled, store)
     user: { isAuthenticated: true, userName: 'operator' },
     requestedVersion: req.headers['a2a-version'] ?? url.searchParams.get('A2A-Version'),
   });
-  let reservation;
+  let reservation, retry;
   try {
     validateVersion(context.requestedVersion, card, 'JSONRPC');
     await validateInput(body, handler, context);
@@ -146,15 +154,12 @@ async function dispatch(req, res, url, card, handler, transport, enabled, store)
         if (!id) throw new RequestMalformedError('Original task was not admitted');
         const stream = body.method === 'SendStreamingMessage';
         const configuration = body.params.configuration;
+        retry = { id, historyLength: field(configuration, 'historyLength') };
         if (!stream && !field(configuration, 'returnImmediately')) await store.wait(id);
-        if (stream && store.completions.has(id)) {
+        if (stream && store.running(id)) {
           body = { ...body, method: 'SubscribeToTask', params: { id } };
         } else {
-          const task = await handler.getTask({ id, historyLength: field(configuration, 'historyLength') }, context);
-          const reply = { jsonrpc: '2.0', id: body.id, result: { task: Task.toJSON(task) } };
-          if (!stream) return json(res, 200, reply);
-          res.writeHead(200, SSE_HEADERS);
-          return res.end(formatSSEEvent(reply));
+          return await sendSnapshot(res, body.id, handler, context, retry, stream);
         }
       }
     }
@@ -164,6 +169,19 @@ async function dispatch(req, res, url, card, handler, transport, enabled, store)
     // task as events are consumed. Disconnect is not a CancelTask request.
     for await (const event of result) {
       if (res.destroyed) continue;
+      if (retry && !res.headersSent) {
+        // SubscribeToTask has no historyLength. A duplicate send is still
+        // subject to the original send contract, even when joining live.
+        if (event.error && !store.running(retry.id)) {
+          // Settlement won the race between finding and joining the bus.
+          return await sendSnapshot(res, body.id, handler, context, retry, true);
+        }
+        const task = event.result?.task;
+        if (task?.history && retry.historyLength != null) {
+          if (retry.historyLength === 0) delete task.history;
+          else task.history = task.history.slice(-retry.historyLength);
+        }
+      }
       if (!res.headersSent) res.writeHead(200, SSE_HEADERS);
       if (!res.write(formatSSEEvent(event)) && res.writableLength > 1024 * 1024) res.destroy();
     }
@@ -228,9 +246,9 @@ export async function serve({ token, port = defaultPort, publicUrl, mode = 'dire
     const closed = once(server, 'close');
     server.close();
     server.closeAllConnections();
-    await Promise.all([closed, executor.shutdown(), ...inflight]);
-    // The SDK drains returnImmediately tasks after their HTTP response.
-    await new Promise(resolve => setImmediate(resolve));
-    store.close();
+    try {
+      await Promise.all([closed, executor.shutdown(), ...inflight]);
+      await store.drain();
+    } finally { store.close(); }
   } };
 }

@@ -1,6 +1,6 @@
-import { THINKING_LEVEL_SCALE } from "../modelConfig";
+import { defaultRoleThinkingLevel, supportedThinkingLevel, THINKING_LEVEL_SCALE } from "../modelConfig";
 import type { ProviderCatalog } from "./providerAuth";
-import type { ThinkingLevel } from "../types";
+import type { ModelRole, ThinkingLevel } from "../types";
 
 export const MODEL_THINKING_MEMORY_KEY = "pi_n_model_thinking_levels_v1";
 
@@ -89,38 +89,19 @@ export function rememberModelThinkingLevel(
   }
 }
 
-export function defaultUnchosenThinkingLevel(
-  model: Pick<ModelThinkingCapabilities, "thinkingLevels" | "thinkingLevelFallbacks">,
-): ThinkingLevel {
-  const levels = model.thinkingLevels ?? [];
-  if (levels.length === 0) return "xhigh";
-  if (levels.includes("xhigh")) return "xhigh";
-  const fallback = model.thinkingLevelFallbacks?.xhigh;
-  if (fallback && levels.includes(fallback)) return fallback;
-  const xhighIndex = THINKING_LEVEL_SCALE.indexOf("xhigh");
-  for (let index = xhighIndex - 1; index >= 0; index--) {
-    const candidate = THINKING_LEVEL_SCALE[index];
-    if (levels.includes(candidate)) return candidate;
-  }
-  return levels[levels.length - 1];
-}
-
 export function resolveRememberedThinkingLevel(
   model: ModelThinkingCapabilities,
   storage?: ReadableStorage,
 ): ThinkingLevel | null {
   const remembered = readRememberedModelThinkingLevel(`${model.provider}/${model.id}`, storage);
-  if (!remembered) return null;
-  const levels = model.thinkingLevels ?? [];
-  if (levels.length === 0 || levels.includes(remembered)) return remembered;
-  const fallback = model.thinkingLevelFallbacks?.[remembered];
-  if (fallback && levels.includes(fallback)) return fallback;
-  return null;
+  return remembered ? supportedThinkingLevel(remembered, model.thinkingLevels, model.thinkingLevelFallbacks) : null;
 }
 
 export function resolveComposerModelThinkingLevel(
   model: ModelThinkingCapabilities,
+  role: ModelRole,
   storage?: ReadableStorage,
 ): ThinkingLevel {
-  return resolveRememberedThinkingLevel(model, storage) ?? defaultUnchosenThinkingLevel(model);
+  return resolveRememberedThinkingLevel(model, storage)
+    ?? defaultRoleThinkingLevel(role, model.thinkingLevels, model.thinkingLevelFallbacks);
 }

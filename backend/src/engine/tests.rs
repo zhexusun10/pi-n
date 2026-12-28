@@ -2612,6 +2612,12 @@ fn role_models_resolve_independently_and_environment_still_wins() {
         })
         .collect(),
     );
+    let defaults = Config::default();
+    assert_eq!(defaults.thinking_level, "max");
+    assert_eq!(defaults.node_agent_settings().thinking_level.as_deref(), Some("high"));
+    for (role, level) in [(PiRole::Planner, "max"), (PiRole::NodeAgent, "high"), (PiRole::Merger, "high")] {
+        assert_eq!(PiModelConfig::resolve(role, &defaults).thinking.as_deref(), Some(level));
+    }
     let config: Config = serde_json::from_value(serde_json::json!({
         "repository": "/tmp/fake", "model": "legacy/default", "thinkingLevel": "medium",
         "maxParallel": 2, "roleModels": {

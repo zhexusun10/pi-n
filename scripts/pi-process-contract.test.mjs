@@ -464,7 +464,7 @@ test('Direct and Compile expose web search up front while MCP uses Code Mode or 
       writeFileSync(join(directory, '.pi/mcp.json'), JSON.stringify(project ? { mcpServers } : {}));
       writeFileSync(join(agent, 'extensions.json'), JSON.stringify({ overrides: {}, codeMode }));
       const args = role === 'planner' ? ['--no-approve', '--exclude-tools', 'write,edit',
-        '--system-prompt', join(root, 'backend/resources/prompts/planner.md'),
+        '--system-prompt', join(root, 'backend/resources/prompts/planner-shared.md'),
         '--extension', join(root, 'backend/resources/planner.ts')] : ['--approve'];
       const events = await run(role, args, 'List the titles of documents 1 and 2.', kind);
       assert.deepEqual(serverErrors, []);
@@ -475,6 +475,11 @@ test('Direct and Compile expose web search up front while MCP uses Code Mode or 
       assert.ok(!first.includes(lookup), mode);
       // Search follows the same first-request policy as the built-in tools.
       const system = requests[0].messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
+      if (role === 'planner') {
+        assert.ok(system.includes('Dependency edges determine execution order, not file visibility, and do not pass node IDs, tasks, or conversations.'));
+        assert.ok(system.includes('You and all nodes share the source workspace:'));
+        assert.doesNotMatch(system, /Choose shared or isolated workspaces|isolatedWorkspace/);
+      }
       const roleTools = role === 'planner' ? ['read_graph', 'edit_graph'] : ['write', 'edit'];
       for (const name of ['read', 'bash', 'web_search', ...roleTools]) {
         assert.equal(first.includes(name), mode !== 'only', `${role} ${mode}: ${name}`);

@@ -6,8 +6,8 @@ import { compileResult } from './result.mjs';
 import { root } from '../../scripts/pi-baseline.mjs';
 import { resolveAgentDir } from '../agent-dir.mjs';
 import { cleanEnvironment } from './pi-rpc.mjs';
+import { ref } from './catalog.mjs';
 import { childClosed, scheduleTermination } from '../process-tree.mjs';
-import { claimWorker } from './lease.mjs';
 
 function executable() {
   const name = process.platform === 'win32' ? 'pi-n.exe' : 'pi-n';
@@ -30,12 +30,12 @@ export class Compiler {
       throw new Error('Missing Piⁿ Compile history; start a new thread instead of replaying a graph.');
     }
     mkdirSync(data, { recursive: true, mode: 0o700 });
-    const lease = await claimWorker(1, data);
-    try { return new Compiler(data, lease); }
-    catch (error) { lease.release(); throw error; }
+    // Runtime::open owns the data directory via its native OS lock. A
+    // second PID marker owned by the adapter cannot prove child liveness.
+    return new Compiler(data);
   }
 
-  constructor(data, lease) {
+  constructor(data) {
     const env = cleanEnvironment();
     for (const name of Object.keys(env)) {
       if (/^(?:(PLANNER|NODE_AGENT|MERGER)_(MODEL|THINKING)|PLANNER_SYSTEM_PROMPT)$/i.test(name)) delete env[name];
@@ -46,7 +46,6 @@ export class Compiler {
     });
     this.closed = childClosed(child).then(() => {
       this.error ??= new Error('Piⁿ Compile runtime exited');
-      lease.release();
     });
     child.once('error', error => { this.error = error; });
     child.stdin.on('error', error => { this.error = error; void this.close(); });
@@ -59,7 +58,7 @@ export class Compiler {
 
   async run(session, input, turn) {
     const { cwd, model, thinking, trusted: trustProject, options: { adapter, mcpServers } } = session;
-    const config = { repository: cwd, model: model.provider + '/' + model.id, thinkingLevel: thinking,
+    const config = { repository: cwd, model: ref(model), thinkingLevel: thinking,
       isolatedWorkspacesEnabled: process.env.PI_N_ISOLATED_WORKSPACES_ENABLED === 'true' };
     const signal = turn.cancellation.signal;
     const stop = () => { void this.close(); };
@@ -81,9 +80,10 @@ export class Compiler {
           return { stopReason, usage };
         }
         if (event.type === 'usage') {
+          if (!started) continue; // admission failed; no new session usage
           const { tokens, cost, context } = event;
-          usage = await session.reportUsage({ ...tokens, total: tokens.totalTokens ||
-            tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite }, context, cost);
+          usage = await session.reportUsage({ tokens: { ...tokens, total: tokens.totalTokens ||
+            tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite }, context, cost });
           continue;
         }
         if (event.type === 'started' && !started) started = true;

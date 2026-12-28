@@ -276,7 +276,6 @@ fn prepare_warm_node(
         "rpc",
         "--no-prompt-templates",
         "--no-themes",
-        "--approve",
         "--session-id",
         &key.session_id,
         "--session-dir",
@@ -291,7 +290,7 @@ fn prepare_warm_node(
         command.args(["--thinking", &key.thinking]);
     }
     // A warmed Direct session uses the saved header for its Run identity.
-    bind_session_environment(&mut command, &[]);
+    launch::bind_session(&mut command, PiRole::NodeAgent, Some(&key.cwd), &[]);
     command
         .env("PI_N_MODE", "node")
         .env("PI_N_AGENT_KIND", "serial")

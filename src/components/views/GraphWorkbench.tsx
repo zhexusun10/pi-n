@@ -11,7 +11,7 @@ import {
   SPLIT_RATIO_STORAGE_KEY, useWorkbenchResizer,
 } from "../../hooks/useWorkbenchResizer";
 import type {
-  Snapshot, PlanRouteType, WorkspaceDirectory, Config, ManualNodeRequest, PlanningSummary,
+  Snapshot, PlanRouteType, Config, ManualNodeRequest, PlanningSummary,
   ChatMessage, RuntimeActivity, OpenWorkspaceFileRequest, TranscriptItem,
 } from "../../types";
 import type { PlannerStreamState } from "../../services/plannerStream";
@@ -22,7 +22,7 @@ import { conversationCursor, executionDestination, plannerDestination } from "..
 import { executionWithdrawals, projectWithdrawnSteers } from "../../lib/pendingSteers";
 import { indexExecutionEvents } from "../../services/executionIndex";
 import { indexOriginalImagePathsFromEvents } from "../../services/originalImagePreview";
-import { useCollapseCards, useExecutionOverview, usePrefersReducedMotion } from "../../services/displayPreferences";
+import { useCollapseCards, usePrefersReducedMotion } from "../../services/displayPreferences";
 import { shouldDeferOlderExecutions } from "../../services/transcriptPaging";
 import type { GraphCanvas } from "../graph/GraphCanvas";
 import type { ConfirmModalState } from "../modals/ConfirmModal";
@@ -79,7 +79,6 @@ interface GraphWorkbenchProps extends Omit<MessageActions, "onEditMessage">, Ste
   onOpenEditor: () => void;
   onOpenFile: (request: OpenWorkspaceFileRequest) => void;
   localReview?: LocalReview | null;
-  repoInfo: WorkspaceDirectory | null;
   config: Config;
   envOverrides?: Record<string, string>;
   pendingRequest: boolean;
@@ -112,7 +111,6 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   const state = useMemo(() => events === sourceState.events ? sourceState : { ...sourceState, events }, [events, sourceState]);
   useMemo(() => { indexOriginalImagePathsFromEvents(state.events, state.runId); }, [state.events, state.runId]);
   const cardsCollapsed = useCollapseCards();
-  const showExecutionOverview = useExecutionOverview();
   const [compactingAttempts, setCompactingAttempts] = useState<Record<string, boolean>>({});
   const [plannerHistoryCompacting, setPlannerHistoryCompacting] = useState(false);
   const handleAttemptCompacting = useCallback((execId: string, compacting: boolean) => {
@@ -255,10 +253,10 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   const viewport = useConversationViewport({
     state, conversationViewKey, currentRunKey, selected, hasSelectedNode: !!selectedNode, isUnrunNode, isPlanning,
     failureNoticeKey: planningFailure ? `${failedPlanning?.planningId}:${planningFailure}` : "",
-    hidePlannerResultCards: planner.hidePlannerResultCards, plannerStream, effectiveMessages, execution: node.execution,
+    plannerStream, effectiveMessages, execution: node.execution,
     foregroundExecution: routeType === "serial" ? serial.serialExecution
       : selectedNode || savedPlannerIds.length ? attempts.at(-1) : planner.transferLog,
-    routeType, showExecutionRecords, showExecutionOverview, savedPlannerCount: savedPlannerIds.length,
+    routeType, showExecutionRecords, savedPlannerCount: savedPlannerIds.length,
     savedPlannerKey, useSavedPlanner: planner.useSavedPlanner,
     readySavedPlannerViewKey, extendsReadyPlannerHistory,
     cardsCollapsed, layout: { showRightPane, isResizing, reduceMotion },
@@ -294,7 +292,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     cancelTaskEdit: editor.task.cancelTaskEdit,
   });
   const controls = useWorkbenchControls({
-    state: sourceState, activity, routeType, selectedNode, selectedState: node.selectedState, selectedMerger,
+    state: sourceState, activity, selectedNode, selectedState: node.selectedState, selectedMerger,
     latestAttempt: node.execution?.id === node.attempts.at(-1)?.id,
     publicationMergerSelected: node.publicationMergerSelected, isNodeMergerSelected: node.isNodeMergerSelected,
     nodeMergerTarget, active: props.active, locked, isPlanning, publishing, publicationFailed,
@@ -371,7 +369,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   const conversation = {
     ...messages, ...steer.conversation, ...viewport.conversation, state, config, routeType, currentRunKey, conversationViewKey, activity,
     publicationWorkingLabel: controls.publicationWorkingLabel, footerSummaryActions, toggleDetailsPanel,
-    detailsPanelOpen: openDetailsView === conversationViewKey, handleAttemptCompacting, locked, setSelected, setSelectedMergerId,
+    detailsPanelOpen: openDetailsView === conversationViewKey, handleAttemptCompacting, locked,
     onInterrupt: props.onInterrupt, followUpQueue: props.followUpQueue, onCancelFollowUp: props.onCancelFollowUp,
   };
   return (
@@ -410,6 +408,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
               onRequestConfirmation={onRequestConfirmation} onSave={editor.save} />
           ) : nodeView ? (
             <NodeConversationView {...conversation} {...viewport.node} {...node} {...editor.task} selectedNode={selectedNode}
+              setSelected={setSelected} setSelectedMergerId={setSelectedMergerId}
               showExecutionRecords={showExecutionRecords} deferOlderNodeAttempts={deferOlderNodeAttempts}
               onUpdateUnstartedNodeTask={props.onUpdateUnstartedNodeTask} onRequestConfirmation={onRequestConfirmation}
               continueSelectedAgent={controls.continueSelectedAgent}
@@ -417,11 +416,11 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
                 (!!selectedMerger && !node.selectedMergerRunning && !selectedMergerContinuable)} />
           ) : (
             <MainConversationView {...conversation} {...viewport.main} {...serial} {...planner} {...controls.main}
-              repoInfo={props.repoInfo} envOverrides={envOverrides}
+              envOverrides={envOverrides}
               isPlanning={isPlanning} plannerStream={plannerStream} failedPlanning={failedPlanning} isUnrunNode={isUnrunNode}
               isMainViewCompacting={serial.isMainViewWorking && ((showLivePlanner && plannerStream.compacting) || plannerHistoryCompacting)}
               compactingAttempts={compactingAttempts} setPlannerHistoryCompacting={setPlannerHistoryCompacting}
-              onPlannerQueueAction={steer.onPlannerQueueAction} planningFailure={planningFailure} showExecutionOverview={showExecutionOverview}
+              onPlannerQueueAction={steer.onPlannerQueueAction} planningFailure={planningFailure}
               onContinuePlanner={props.onContinuePlanner} mainComposerDisabled={(revoked && !admittedInput && !waitingForPlanner) || !!props.editingMessage || (locked && !isPlanning)} />
           )}
         </div>

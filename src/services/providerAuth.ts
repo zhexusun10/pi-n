@@ -161,11 +161,12 @@ function acceptVisibility(value: ModelVisibility) {
 async function refreshModelVisibility() {
   if (visibilityRead) return visibilityRead;
   const revision = visibilityRevision;
-  visibilityRead = call({ version: 1, operation: "model_visibility" }).then(result => {
+  const task = call({ version: 1, operation: "model_visibility" }).then(result => {
     if (revision === visibilityRevision) return acceptVisibility(result);
     return { hiddenModels: knownHiddenModels ?? [] };
-  }).finally(() => { visibilityRead = null; });
-  return visibilityRead;
+  }).finally(() => { if (visibilityRead === task) visibilityRead = null; });
+  visibilityRead = task;
+  return task;
 }
 
 if (typeof window !== "undefined") window.addEventListener("storage", event => {
@@ -229,6 +230,15 @@ export const providerAuth = {
     return () => { catalogListeners.delete(listener); };
   },
   setCachedCatalog,
+  // Only an explicit desktop restart can replace the sidecar. A transient
+  // SSE probe must not reset an account's quota session and Retry-After.
+  resetForBackend() {
+    visibilityRevision++;
+    visibilityRead = null;
+    knownHiddenModels = undefined;
+    knownCacheKeys = undefined;
+    setCachedCatalog(null);
+  },
   catalog: async (refresh = false): Promise<ProviderCatalog> => {
     if (!refresh && cachedCatalog) {
       // Re-read the global visibility list rather than reloading provider/model

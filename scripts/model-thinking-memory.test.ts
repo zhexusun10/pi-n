@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   MODEL_THINKING_MEMORY_KEY,
-  defaultUnchosenThinkingLevel,
   readRememberedModelThinkingLevel,
   rememberModelThinkingLevel,
   resolveComposerModelThinkingLevel,
@@ -54,14 +53,14 @@ test("resolveComposerModelThinkingLevel prefers remembered level and falls back 
     thinkingLevelFallbacks: {},
   };
 
-  // Unchosen models default to xhigh (or closest supported below xhigh).
-  assert.equal(defaultUnchosenThinkingLevel({ ...fullModel, thinkingLevels: [...fullModel.thinkingLevels] }), "xhigh");
-  assert.equal(resolveComposerModelThinkingLevel({ ...fullModel, thinkingLevels: [...fullModel.thinkingLevels] }, store), "xhigh");
-  assert.equal(resolveComposerModelThinkingLevel({ ...cappedModel, thinkingLevels: [...cappedModel.thinkingLevels], thinkingLevelFallbacks: { ...cappedModel.thinkingLevelFallbacks } }, store), "high");
+  const full = { ...fullModel, thinkingLevels: [...fullModel.thinkingLevels] };
+  assert.equal(resolveComposerModelThinkingLevel(full, "planner", store), "max");
+  assert.equal(resolveComposerModelThinkingLevel(full, "nodeAgent", store), "high");
+  assert.equal(resolveComposerModelThinkingLevel({ ...cappedModel, thinkingLevels: [...cappedModel.thinkingLevels] }, "planner", store), "high");
 
   // Remembered level takes priority when supported.
   rememberModelThinkingLevel("test/full", "medium", store);
-  assert.equal(resolveComposerModelThinkingLevel({ ...fullModel, thinkingLevels: [...fullModel.thinkingLevels] }, store), "medium");
+  assert.equal(resolveComposerModelThinkingLevel(full, "planner", store), "medium");
 
   // Unsupported remembered level uses model fallback when available, else default.
   rememberModelThinkingLevel("test/capped", "max", store);
@@ -75,7 +74,7 @@ test("resolveComposerModelThinkingLevel prefers remembered level and falls back 
     null,
   );
   assert.equal(
-    resolveComposerModelThinkingLevel({ ...restrictedModel, thinkingLevels: [...restrictedModel.thinkingLevels] }, store),
+    resolveComposerModelThinkingLevel({ ...restrictedModel, thinkingLevels: [...restrictedModel.thinkingLevels] }, "nodeAgent", store),
     "medium",
   );
 });

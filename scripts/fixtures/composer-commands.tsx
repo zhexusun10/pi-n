@@ -2,12 +2,12 @@ import { runFixture } from "./run-snapshot.ts";
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { PromptBox } from "../../src/components/ui/chatgpt-prompt-input";
-import { ComposerModels, type ComposerScope } from "../../src/services/composerCommands";
+import { ComposerModels, type ComposerModelPatch, type ComposerScope } from "../../src/services/composerCommands";
 import type { ComposerDestination } from "../../src/features/conversation/domain/composerTarget";
 import { piExtensions } from "../../src/services/piExtensions";
 import { conversationApi } from "../../src/services/backend/conversation";
-import { defaultConfig, emptySnapshot, type RoleModelConfig, type Snapshot } from "../../src/types";
-import { updateRoleModelConfig } from "../../src/modelConfig";
+import { defaultConfig, emptySnapshot, type Snapshot } from "../../src/types";
+import { roleModelConfig, updateRoleModelConfig } from "../../src/modelConfig";
 import "../../src/styles.css";
 import "../../src/styles-workbench.css";
 import "../../src/tailwind.css";
@@ -34,10 +34,14 @@ function Fixture() {
     : { kind: "planner", target: { runId, planningId: `plan-${attempt}` } };
   const [calls, setCalls] = useState<unknown[]>([]);
   const [value, setValue] = useState("");
-  const save = async (scope: ComposerScope, settings: RoleModelConfig) => {
+  const save = async (scope: ComposerScope, settings: ComposerModelPatch) => {
     setCalls(calls => [...calls, { scope, settings }]);
-    if (scope.node) setSnapshot(snapshot => ({ ...snapshot, nodes: { ...snapshot.nodes,
-      [scope.node!]: { ...snapshot.nodes[scope.node!], modelConfig: settings, modelOverride: true } } }));
+    const node = scope.node;
+    if (node) setSnapshot(snapshot => {
+      const current = snapshot.nodes[node];
+      const modelConfig = { ...roleModelConfig(config, scope.role), ...current.modelConfig, ...settings };
+      return { ...snapshot, nodes: { ...snapshot.nodes, [node]: { ...current, modelConfig, modelOverride: true } } };
+    });
     else setConfig(config => updateRoleModelConfig(config, scope.role, settings));
   };
   const rename = async (runId: string, title: string) => {

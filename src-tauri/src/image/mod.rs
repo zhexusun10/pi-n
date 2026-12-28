@@ -1,4 +1,5 @@
 //! Image validation, safe destination names and OS preview/save commands.
+#[cfg(target_os = "macos")]
 use crate::commands::write_bytes_atomically;
 #[cfg(target_os = "windows")]
 use crate::platform::shell_execute_open;
@@ -336,30 +337,33 @@ pub fn sanitize_desktop_image_filename(raw: Option<&str>, ext: &str) -> String {
     format!("{safe_stem}.{ext}")
 }
 
-pub fn unique_destination_path(dir: &Path, filename: &str) -> PathBuf {
-    let first = dir.join(filename);
-    if !first.exists() {
-        return first;
-    }
-    let (stem, ext) = match filename.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s, Some(e)),
-        _ => (filename, None),
-    };
-    for index in 1..=10_000 {
-        let candidate_name = match ext {
-            Some(e) => format!("{stem} ({index}).{e}"),
-            None => format!("{stem} ({index})"),
+// Only an explicit Save As may replace an existing file. Stage once in
+// the same directory and let the filesystem arbitrate concurrent names.
+fn save_new_image(dir: &Path, filename: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::{ErrorKind, Write};
+    let mut file =
+        tempfile::NamedTempFile::new_in(dir).map_err(|e| format!("Cannot stage image: {e}"))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("Cannot write image: {e}"))?;
+    let mut staged = file.into_temp_path();
+    let (stem, ext) = filename.rsplit_once('.').ok_or("Missing image extension")?;
+    for index in 0..=10_001 {
+        let path = match index {
+            0 => dir.join(filename),
+            10_001 => dir.join(format!("{stem}-{}.{ext}", uuid::Uuid::new_v4())),
+            _ => dir.join(format!("{stem} ({index}).{ext}")),
         };
-        let candidate = dir.join(candidate_name);
-        if !candidate.exists() {
-            return candidate;
+        // Skip directories and dangling symlinks as well as existing files.
+        if path.symlink_metadata().is_ok() {
+            continue;
+        }
+        match staged.persist_noclobber(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => staged = error.path,
+            Err(error) => return Err(format!("Cannot finalize image: {}", error.error)),
         }
     }
-    let fallback_name = match ext {
-        Some(e) => format!("{stem}-{}.{e}", uuid::Uuid::new_v4()),
-        None => format!("{stem}-{}", uuid::Uuid::new_v4()),
-    };
-    dir.join(fallback_name)
+    Err("Cannot select an unused image name".into())
 }
 
 fn prune_stale_preview_images(dir: &Path) {
@@ -497,8 +501,7 @@ pub(crate) async fn save_desktop_image(
         let dir = download_dir.ok_or_else(|| "Downloads directory is unavailable".to_string())?;
         std::fs::create_dir_all(&dir)
             .map_err(|error| format!("Cannot create Downloads directory: {error}"))?;
-        let destination = unique_destination_path(&dir, &safe_name);
-        write_bytes_atomically(&destination, &bytes)?;
+        let destination = save_new_image(&dir, &safe_name, &bytes)?;
         Ok(grants.remember(&destination, &bytes))
     })
     .await
@@ -521,8 +524,11 @@ pub(crate) async fn open_desktop_image(
             .map_err(|error| format!("Cannot create image preview directory: {error}"))?;
         prune_stale_preview_images(&preview_dir);
         let unique_prefix = &uuid::Uuid::new_v4().to_string()[..8];
-        let preview_path = preview_dir.join(format!("{unique_prefix}-{safe_name}"));
-        write_bytes_atomically(&preview_path, &bytes)?;
+        let preview_path = save_new_image(
+            &preview_dir,
+            &format!("{unique_prefix}-{safe_name}"),
+            &bytes,
+        )?;
         launch_local_file_with_system_app(&preview_path)?;
         Ok(grants.remember(&preview_path, &bytes))
     })
@@ -622,10 +628,8 @@ mod tests {
         }
 
         let temp = tempfile::tempdir().unwrap();
-        let first = unique_destination_path(temp.path(), "shot.png");
+        let first = save_new_image(temp.path(), "shot.png", png).unwrap();
         assert_eq!(first, temp.path().join("shot.png"));
-        fs::write(&first, png).unwrap();
-        fs::write(&first, png).unwrap();
         let ImageResult::Done {
             reference: Some(id),
             ..
@@ -637,7 +641,46 @@ mod tests {
         fs::write(&first, b"changed").unwrap();
         assert!(grants.resolve(&id).is_none());
         assert!(grants.resolve("unknown").is_none());
-        let second = unique_destination_path(temp.path(), "shot.png");
+        let second = save_new_image(temp.path(), "shot.png", png).unwrap();
         assert_eq!(second, temp.path().join("shot (1).png"));
+        assert_eq!(fs::read(&first).unwrap(), b"changed");
+    }
+
+    #[test]
+    fn concurrent_downloads_never_overwrite_another_images_grant() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let grants = ImageReferences::default();
+        let start = std::sync::Barrier::new(8);
+        let results = std::thread::scope(|scope| {
+            let (start, grants) = (&start, &grants);
+            let writers: Vec<_> = (0..8u8)
+                .map(|n| {
+                    scope.spawn(move || {
+                        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+                        bytes.push(n);
+                        start.wait();
+                        let path = save_new_image(dir, "并发.png", &bytes).unwrap();
+                        let ImageResult::Done {
+                            reference: Some(token),
+                            ..
+                        } = grants.remember(&path, &bytes)
+                        else {
+                            panic!()
+                        };
+                        (path, token, bytes)
+                    })
+                })
+                .collect();
+            writers
+                .into_iter()
+                .map(|task| task.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for (path, token, bytes) in results {
+            assert_eq!(fs::read(path).unwrap(), bytes);
+            assert_eq!(grants.resolve(&token).unwrap(), bytes);
+        }
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 8);
     }
 }

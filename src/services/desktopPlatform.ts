@@ -34,6 +34,21 @@ export function getTauriInvoke(): TauriInvoke | null {
   return receiver?.invoke?.bind(receiver) ?? null;
 }
 
+// The same Tauri raw IPC response can arrive via the custom protocol
+// (ArrayBuffer) or postMessage (JSON bytes), including a Channel fetch.
+// Validate before converting; Uint8Array silently truncates invalid values.
+export function desktopBytes(payload: unknown, limit: number): ArrayBuffer | null {
+  if (payload instanceof ArrayBuffer) return payload.byteLength <= limit ? payload : null;
+  if (!Array.isArray(payload) || payload.length > limit) return null;
+  const bytes = new Uint8Array(payload.length);
+  for (let i = 0; i < bytes.length; i++) {
+    const value = payload[i];
+    if (!Number.isInteger(value) || value < 0 || value > 255) return null;
+    bytes[i] = value;
+  }
+  return bytes.buffer;
+}
+
 export function isTauriDesktop(target?: unknown): boolean {
   const host = getTauriGlobal(target);
   return host?.isTauri === true || invokeReceiver(host) !== null;

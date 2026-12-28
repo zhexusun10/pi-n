@@ -43,7 +43,7 @@ import { AutostartSettings } from "../AutostartSettings";
 import { UpdateSettings } from "../UpdateSettings";
 import { StorageSettings } from "../StorageSettings";
 import {
-  autoExpandCotEnabled, setAutoExpandCot, useCompileModeHidden, executionOverviewPreference, setExecutionOverview,
+  autoExpandCotEnabled, setAutoExpandCot, useCompileModeHidden,
   currentUsageVisibility, setUsageVisibility,
   currentComposerButtons, setComposerButtons, currentStreamingBehavior, setStreamingBehavior,
   currentLandingBackground, setLandingBackground,
@@ -276,7 +276,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
   const savedHideCompileMode = useCompileModeHidden();
   const [hideCompileDraft, setHideCompileDraft] = useState<boolean>();
   const hideCompileMode = hideCompileDraft ?? savedHideCompileMode;
-  const [executionOverview, setExecutionOverviewDraft] = useState(executionOverviewPreference);
   const [usageVisibility, setUsageDraft] = useState(currentUsageVisibility);
   const [composerButtons, setComposerButtonsDraft] = useState(currentComposerButtons);
   const [streamingBehavior, setStreamingBehaviorDraft] = useState(currentStreamingBehavior);
@@ -387,7 +386,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
       // The backend accepted the save, so the browser draft may commit too:
       // cancelling or failing the save leaves the stored preference untouched.
       setAutoExpandCot(autoExpandCot);
-      setExecutionOverview(executionOverview);
       setUsageVisibility(usageVisibility);
       setComposerButtons(composerButtons);
       setStreamingBehavior(streamingBehavior);
@@ -464,7 +462,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
       setFeedbackEnabled(config.feedbackEnabled ?? false);
       setAutoExpandCotDraft(autoExpandCotEnabled());
       setHideCompileDraft(undefined);
-      setExecutionOverviewDraft(executionOverviewPreference());
       setUsageDraft(currentUsageVisibility());
       setComposerButtonsDraft(currentComposerButtons());
       setStreamingBehaviorDraft(currentStreamingBehavior());
@@ -831,19 +828,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
               <div className="settings-group-surface">
               <label className="settings-toggle-row">
                 <span>
-                  <strong>{t("执行时自动展开思维链")}</strong>
-                  <small>{t("Agent 思考时自动展开推理过程，实时查看思路。")}</small>
-                </span>
-                <input
-                  type="checkbox"
-                  checked={autoExpandCot}
-                  disabled={saving}
-                  onChange={(event) => setAutoExpandCotDraft(event.target.checked)}
-                  aria-label={t("执行时自动展开思维链")}
-                />
-              </label>
-              <label className="settings-toggle-row">
-                <span>
                   <strong>{t("打开 Compile 模式")}</strong>
                   <small>{t("在新对话中显示 Direct / Compile 切换按钮，并启用 Compile 预热。")}</small>
                 </span>
@@ -855,17 +839,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
                   aria-label={t("打开 Compile 模式")}
                 />
               </label>
-              <label className={`settings-toggle-row is-suboption${hideCompileMode ? " is-disabled" : ""}`}>
+              <label className="settings-toggle-row">
                 <span>
-                  <strong>{t("显示执行拓扑概览")}</strong>
-                  <small>{t("在规划对话底部展示执行拓扑概览与结果写回状态。")}</small>
+                  <strong>{t("执行时自动展开思维链")}</strong>
+                  <small>{t("Agent 思考时自动展开推理过程，实时查看思路。")}</small>
                 </span>
                 <input
                   type="checkbox"
-                  checked={!hideCompileMode && executionOverview}
-                  disabled={saving || hideCompileMode}
-                  onChange={(event) => setExecutionOverviewDraft(event.target.checked)}
-                  aria-label={t("显示执行拓扑概览")}
+                  checked={autoExpandCot}
+                  disabled={saving}
+                  onChange={(event) => setAutoExpandCotDraft(event.target.checked)}
+                  aria-label={t("执行时自动展开思维链")}
                 />
               </label>
               <label className="settings-toggle-row">

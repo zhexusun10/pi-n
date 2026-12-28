@@ -5,11 +5,9 @@ import { Check, ChevronRight, Loader2 } from "lucide-react";
 import { t } from "../../i18n";
 import {
   availableCatalogModels,
-  normalizeModelThinkingLevels,
   roleModelConfig,
-  updateRoleModelConfig,
 } from "../../modelConfig";
-import { ComposerModels } from "../../services/composerCommands";
+import { ComposerModels, type ComposerModelPatch } from "../../services/composerCommands";
 import {
   readRememberedModelThinkingLevel,
   rememberModelThinkingLevel,
@@ -438,7 +436,7 @@ export default function ComposerModelMenu({
     const optimisticThinking: ThinkingLevel = explicitThinkingLevel
       ?? (switchingModel && !thinkingEnvOverride
         ? (previewModel
-          ? resolveComposerModelThinkingLevel(previewModel)
+          ? resolveComposerModelThinkingLevel(previewModel, role)
           : readRememberedModelThinkingLevel(modelKey) ?? currentThinkingLevel)
         : currentThinkingLevel);
 
@@ -455,9 +453,9 @@ export default function ComposerModelMenu({
         return;
       }
 
-      let patch: RoleModelConfig;
-      const savedModel = roleModelConfig(baseConfig ?? context.config, role, context.envOverrides).model;
-      if (!switchingModel && modelKey === savedModel) {
+      let patch: ComposerModelPatch;
+      const savedSettings = roleModelConfig(baseConfig ?? context.config, role, context.envOverrides);
+      if (!switchingModel && modelKey === savedSettings.model) {
         const current = fresh.models.find(item => `${item.provider}/${item.id}` === modelKey);
         const supported = current?.thinkingLevels;
         if (!supported?.length) {
@@ -466,7 +464,7 @@ export default function ComposerModelMenu({
         if (!explicitThinkingLevel || !supported.includes(explicitThinkingLevel)) {
           throw new Error(t("当前模型不支持此思考等级。"));
         }
-        patch = { model: currentModel, thinkingLevel: explicitThinkingLevel };
+        patch = { thinkingLevel: explicitThinkingLevel };
       } else {
         const selected = availableCatalogModels(fresh).find(item => `${item.provider}/${item.id}` === modelKey);
         if (!selected) {
@@ -477,20 +475,9 @@ export default function ComposerModelMenu({
             throw new Error(t("当前模型不支持此思考等级。"));
           }
           patch = { model: modelKey, thinkingLevel: explicitThinkingLevel };
-        } else if (thinkingEnvOverride) {
-          const next = normalizeModelThinkingLevels(
-            updateRoleModelConfig(baseConfig ?? context.config, role, {
-              model: modelKey,
-              thinkingLevel: currentThinkingLevel,
-            }),
-            fresh,
-          );
-          patch = roleModelConfig(next, role);
         } else {
-          patch = {
-            model: modelKey,
-            thinkingLevel: resolveComposerModelThinkingLevel(selected),
-          };
+          patch = thinkingEnvOverride ? { model: modelKey }
+            : { model: modelKey, thinkingLevel: resolveComposerModelThinkingLevel(selected, role) };
         }
       }
 

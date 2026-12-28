@@ -183,8 +183,7 @@ export class Session extends BaseSession {
       held = { prompt, input: this.prepare(prompt), receipt: Promise.withResolvers() };
       this.queue.set(messageId, held);
     }
-    // Cancelling any pending retry withdraws the one shared submission. Once
-    // inserted, only session/cancel can stop its work.
+    // Cancelling any pending retry withdraws the one shared submission.
     const withdraw = () => this.withdraw(messageId);
     if (signal.aborted) withdraw();
     else signal.addEventListener('abort', withdraw, { once: true });

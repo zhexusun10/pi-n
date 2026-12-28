@@ -1,6 +1,5 @@
-import type { PlanningSummary, Snapshot } from "../types";
+import type { PlanningSummary } from "../types";
 import type { ConversationExecution } from "./conversationBranch";
-import { runHasLiveWork } from "../lib/runPhase";
 import { calculateExecutionDurationMs } from "./sessionMetrics";
 
 function settledExecutionDurationMs(execution?: ConversationExecution) {
@@ -43,26 +42,4 @@ export function plannerTurnDurationMs(turn?: PlanningSummary | null, turns?: rea
     if (own != null && Number.isFinite(own) && own > 0) seconds += own;
   }
   return seconds > 0 ? seconds * 1000 : undefined;
-}
-
-/** Count the union of active intervals: parallel nodes share a wall clock,
- * and time waiting for a follow-up or approval is not execution time. */
-export function graphExecutionDurationMs(state: Pick<Snapshot, "phase" | "executions" | "mergers" | "events">) {
-  if ((state.phase !== "completed" && state.phase !== "followup") || runHasLiveWork(state.phase, state)) return;
-  let revision = 0;
-  for (let i = state.events.length - 1; i >= 0; i--) {
-    if (state.events[i].type === "graph_revised" || state.events[i].type === "manual_graph_revised") {
-      revision = state.events[i].timestamp;
-      break;
-    }
-  }
-  const attempts = [...state.executions, ...(state.mergers ?? [])].sort((a, b) => a.startedAt - b.startedAt);
-  let end = revision, elapsed = 0;
-  for (const { startedAt, completedAt } of attempts) {
-    if (!startedAt || startedAt < 0 || !completedAt || completedAt <= startedAt || completedAt <= end) continue;
-    // An unaffected node can remain running across a manual revision.
-    elapsed += completedAt - Math.max(startedAt, end);
-    end = completedAt;
-  }
-  if (elapsed >= 5_000) return elapsed;
 }

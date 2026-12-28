@@ -692,7 +692,7 @@ test("home always starts in Direct and Settings groups execution and UI cards cl
       "Private workspaces", "Enable Feedback",
     ], "planning, approval and graph options share one card");
     assert.deepEqual(await uiCard.getByRole("checkbox").evaluateAll(inputs => inputs.map(input => input.getAttribute("aria-label"))), [
-      "Auto-expand chain of thought while running", "Enable Compile mode", "Show execution graph overview",
+      "Enable Compile mode", "Auto-expand chain of thought while running",
       "Completion notifications", "Notification sound", "Show remaining Codex quota", "Show remaining Claude quota",
     ], "quota controls remain visible even without a matching login");
     const quotaRows = uiCard.locator(".settings-composer-row ~ .settings-toggle-row strong");
@@ -701,14 +701,11 @@ test("home always starts in Direct and Settings groups execution and UI cards cl
     assert.equal(await planningCard.locator(".role-model-settings").count(), 0, "execution settings remain separate from model settings");
     assert.equal(await page.locator(".role-model-group").count(), 2);
     const enableCompile = uiCard.getByRole("checkbox", { name: "Enable Compile mode" });
-    const overview = uiCard.getByRole("checkbox", { name: "Show execution graph overview" });
     const buttons = uiCard.locator(".settings-group-surface").getByRole("group", { name: "Composer buttons" }).getByRole("button");
     const actions = page.locator(".landing-screen .prompt-box-left-actions").getByRole("button");
     assert.deepEqual(await buttons.evaluateAll(items => items.map(item => item.ariaLabel)), ["Attachments", "Terminal", "Ambient Hook"]);
     assert.equal(await buttons.evaluateAll(items => items.every(item => item.ariaPressed === "true")), true);
     assert.equal(await enableCompile.isChecked(), true);
-    assert.equal(await overview.isChecked(), true);
-    assert.ok(await overview.evaluate(input => input.closest("label").classList.contains("is-suboption")));
     await enableCompile.uncheck();
     await buttons.first().click();
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
@@ -728,8 +725,6 @@ test("home always starts in Direct and Settings groups execution and UI cards cl
     await openSettings(page);
     assert.equal(await enableCompile.isChecked(), true);
     await enableCompile.uncheck();
-    assert.equal(await overview.isDisabled(), true);
-    assert.equal(await overview.isChecked(), false);
     await buttons.first().click();
     await buttons.last().click();
     await page.locator(".save-config-btn").click();
@@ -755,11 +750,8 @@ test("home always starts in Direct and Settings groups execution and UI cards cl
     await page.reload({ waitUntil: "domcontentloaded" });
     await openSettings(page);
     assert.equal(await enableCompile.isChecked(), false);
-    assert.equal(await overview.isDisabled(), true);
     assert.deepEqual(await buttons.evaluateAll(items => items.map(item => item.ariaPressed)), ["false", "true", "false"]);
     await enableCompile.check();
-    assert.equal(await overview.isEnabled(), true);
-    assert.equal(await overview.isChecked(), true, "disabling Compile must not erase the overview preference");
     for (const button of await buttons.all()) await button.click();
     await saveWithTitleTransition(page, false);
     await actions.first().click();
@@ -1093,7 +1085,6 @@ test("Graph status labels and sidebar logo keep their colors when display prefer
   let graphBootstrap = { ...bootstrap, conversations: fixtureSummaries([runningGraph]) };
   try {
     await context.addInitScript(path => {
-      localStorage.setItem("pi_n_execution_overview_v1", "1");
       localStorage.setItem("pi_n_language_v1", "en");
       localStorage.setItem("pi_n_projects", JSON.stringify([{ id: path, path, name: "Background", lastOpened: 1 }]));
     }, repository);
@@ -1129,7 +1120,6 @@ test("Graph status labels and sidebar logo keep their colors when display prefer
         add: secondary, settings: secondary, muted: '#9A9A9A' }, 'accent changes preserve neutral text and icons');
       assert.equal(await runningLabel.evaluate(element => getComputedStyle(element).color), "rgb(43, 102, 229)");
       assert.equal(await completedLabel.evaluate(element => getComputedStyle(element).color), "rgb(16, 185, 129)");
-      assert.equal(await page.locator(".chip-dot.completed").evaluate(element => getComputedStyle(element).backgroundColor), "rgb(16, 185, 129)");
     };
     const logoFills = () => page.locator(".sidebar .brand svg path")
       .evaluateAll(elements => elements.map(element => getComputedStyle(element).fill));
@@ -1174,116 +1164,6 @@ test("Graph status labels and sidebar logo keep their colors when display prefer
     assert.equal(zoomed.height, light.height, "zoom compensation leaves layout unchanged");
     await page.locator(".sidebar-theme-btn").click();
     assert.deepEqual(await nodeStyle(runningLabel), light);
-  } finally {
-    await context.close();
-  }
-});
-
-test("execution graph overview defaults on, sits under Compile, and commits only on save", { timeout: 90_000 }, async () => {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
-  const graphSnapshot = {
-    ...conversation,
-    ...settledFixture("graph-overview", 1),
-    planType: "graph",
-    originalGoal: "Graph overview test",
-    graph: {
-      nodes: [{ id: "step_one", task: "Do step one" }],
-      edges: [],
-    },
-    nodes: { step_one: { status: "completed", revision: 1, instruction: "", error: null } },
-    executions: [{ id: "overview-step", node: "step_one", revision: 1, attempt: 1, status: "completed",
-      startedAt: 1000, completedAt: 8000, outputBytes: 0 }],
-    plan: { executionBatches: [["step_one"]], rootNodes: ["step_one"], terminals: ["step_one"], warnings: [] },
-    publication: { repository, heads: ["step_one"], status: "completed", head: null, error: null, startedAt: 1, completedAt: 2 },
-  };
-  let failSave = true;
-  const errors = [], saves = [];
-  await context.addInitScript(({ repository, config }) => {
-    localStorage.setItem("pi_n_language_v1", "en");
-    localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Overview", lastOpened: 1 }]));
-    localStorage.setItem("pi_n_data_path", "/mock");
-    localStorage.setItem("pi-n-format-v1:/mock:pi_n_config", JSON.stringify(config));
-  }, { repository, config });
-  await routeFixtureApi(context, async route => {
-    const command = new URL(route.request().url()).pathname.slice(5);
-    const body = route.request().postDataJSON();
-    if (command === "save_config") {
-      saves.push(body.config);
-      if (failSave) return route.fulfill({ status: 500, json: { error: "Mock save failed" } });
-      return route.fulfill({ json: { result: { ...bootstrap, snapshot: body?.runId ? graphSnapshot : empty, config: body.config } } });
-    }
-    const defaults = {
-      bootstrap: { ...bootstrap, runs: [graphSnapshot.runId], conversations: fixtureSummaries([graphSnapshot]) },
-      history: body?.runId === graphSnapshot.runId ? graphSnapshot : empty,
-      snapshot: body?.runId === graphSnapshot.runId ? graphSnapshot : empty,
-      load_run: body?.runId === graphSnapshot.runId ? graphSnapshot : empty,
-      get_file_changes: fixtureFileChanges(body), extension_command: { instance: "standalone", commands: [] },
-      snapshot_if_changed: fixturePoll(body, graphSnapshot),
-      repository_status: { repository, valid: true, error: null },
-      list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] }, provider_auth: catalog,
-      pi_extensions: { globalDirectory: "mock", extensions: [] },
-    };
-    if (!(command in defaults)) errors.push(`Unexpected API: ${command}`);
-    return route.fulfill({ json: { result: defaults[command] ?? null } });
-  });
-  const page = await context.newPage();
-  page.setDefaultTimeout(10_000);
-  page.on("pageerror", error => errors.push(String(error)));
-  try {
-    await page.goto(origin, { waitUntil: "domcontentloaded" });
-    await page.locator(`[data-run-id="${graphSnapshot.runId}"]`).click();
-    await page.locator(".react-flow__node").first().waitFor();
-    await page.locator(".plan-summary-card").getByText("Execution time: 7s", { exact: true }).waitFor();
-
-    await openSettings(page);
-    const uiCard = page.getByRole("region", { name: "UI settings", exact: true });
-    const cotToggle = uiCard.getByRole("checkbox", { name: "Auto-expand chain of thought while running", exact: true });
-    const overviewToggle = uiCard.getByRole("checkbox", { name: "Show execution graph overview", exact: true });
-    const backgroundGroup = uiCard.getByRole("group", { name: "Home background", exact: true });
-    assert.equal(await overviewToggle.isChecked(), true, "the overview toggle defaults on");
-    const [cotBox, overviewBox, backgroundBox] = await Promise.all([
-      cotToggle.boundingBox(),
-      overviewToggle.boundingBox(),
-      backgroundGroup.boundingBox(),
-    ]);
-    assert.ok(cotBox && overviewBox && backgroundBox, "all UI settings sections render with bounds");
-    assert.ok(cotBox.y < overviewBox.y && overviewBox.y < backgroundBox.y,
-      "the overview toggle sits between reasoning auto-expand and home background");
-
-    await overviewToggle.uncheck();
-    assert.equal(await page.locator(".plan-summary-card").count(), 1, "staging the toggle does not hide the overview before save");
-    assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_execution_overview_v1")), null);
-    await page.getByRole("button", { name: "Cancel", exact: true }).click();
-    await page.locator(".settings-modal").waitFor({ state: "detached" });
-    await openSettings(page);
-    assert.equal(await overviewToggle.isChecked(), true, "Cancel discards the overview draft");
-
-    await overviewToggle.uncheck();
-    await page.locator(".save-config-btn").click();
-    await page.getByRole("alert").filter({ hasText: "Mock save failed" }).waitFor();
-    assert.equal(await overviewToggle.isChecked(), false, "a failed save keeps the draft for retry");
-    assert.equal(await page.locator(".plan-summary-card").count(), 1);
-    assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_execution_overview_v1")), null);
-
-    failSave = false;
-    await page.locator(".save-config-btn").click();
-    await page.locator(".settings-modal").waitFor({ state: "detached" });
-    await page.locator(".plan-summary-card").waitFor({ state: "detached" });
-    assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_execution_overview_v1")), "0");
-    assert.ok(saves.every(saved => !("executionOverview" in saved)), "display preferences stay out of backend configuration");
-
-    await page.reload({ waitUntil: "domcontentloaded" });
-    await page.locator(`[data-run-id="${graphSnapshot.runId}"]`).click();
-    await page.locator(".react-flow__node").first().waitFor();
-    assert.equal(await page.locator(".plan-summary-card").count(), 0);
-    await openSettings(page);
-    assert.equal(await overviewToggle.isChecked(), false, "the opt-out survives reload");
-    await overviewToggle.check();
-    await page.locator(".save-config-btn").click();
-    await page.locator(".settings-modal").waitFor({ state: "detached" });
-    await page.locator(".plan-summary-card").getByText("Execution time: 7s", { exact: true }).waitFor();
-    assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_execution_overview_v1")), "1");
-    assert.deepEqual(errors, []);
   } finally {
     await context.close();
   }

@@ -8,13 +8,9 @@ import {
   CUSTOM_ACCENT_SECONDARY_HEX_KEY,
   DEFAULT_CUSTOM_ACCENT_HEX,
   deriveSecondaryAccentHex,
-  EXECUTION_OVERVIEW_KEY,
   COLLAPSE_CARDS_KEY,
   COMPLETION_NOTIFICATIONS_KEY,
   COMPLETION_NOTIFICATION_SOUND_KEY,
-  executionOverviewEnabled,
-  readExecutionOverview,
-  setExecutionOverview,
   currentLandingBackground,
   currentCustomLandingBackground,
   readLandingBackground,
@@ -51,34 +47,6 @@ import {
   classifyCustomBackgroundFile,
   detectCustomCodeLanguage,
 } from "../src/services/customBackground.ts";
-
-test("Execution graph overview defaults on unless explicitly disabled", () => {
-  for (const value of ["0", "false"]) {
-    assert.equal(readExecutionOverview({ getItem: key => key === EXECUTION_OVERVIEW_KEY ? value : null }), false);
-  }
-  for (const value of [null, "1", "true", "unknown", ""]) {
-    assert.equal(readExecutionOverview({ getItem: key => key === EXECUTION_OVERVIEW_KEY ? value : null }), true);
-  }
-  assert.equal(readExecutionOverview(), true, "unavailable storage uses the default");
-  assert.equal(readExecutionOverview({ getItem: () => { throw new Error("blocked"); } }), true);
-});
-
-test("Execution graph overview persists locally and remains usable when storage writes fail", () => {
-  const original = executionOverviewEnabled();
-  const writes: string[][] = [];
-  const storage = { setItem: (key: string, value: string) => { writes.push([key, value]); }, removeItem: () => {} };
-  try {
-    setExecutionOverview(true, storage);
-    assert.equal(executionOverviewEnabled(), true);
-    setExecutionOverview(false, storage);
-    assert.equal(executionOverviewEnabled(), false);
-    assert.deepEqual(writes, [[EXECUTION_OVERVIEW_KEY, "1"], [EXECUTION_OVERVIEW_KEY, "0"]]);
-    setExecutionOverview(true, { setItem: () => { throw new Error("blocked"); }, removeItem: () => {} });
-    assert.equal(executionOverviewEnabled(), true);
-  } finally {
-    setExecutionOverview(original, storage);
-  }
-});
 
 test("home background defaults to the tri-color grid and handles unavailable or invalid storage", () => {
   const validCustomImage = JSON.stringify({ kind: "image", name: "bg.png", dataUrl: "data:image/png;base64,AAAA" });

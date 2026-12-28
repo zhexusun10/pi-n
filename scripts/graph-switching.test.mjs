@@ -131,7 +131,6 @@ for (const reducedMotion of ["no-preference"]) {
       context = await browser.newContext({ viewport: { width: 1280, height: 768 }, reducedMotion });
       await context.addInitScript(({ repository }) => {
         localStorage.setItem("pi_n_language_v1", "en");
-        localStorage.setItem("pi_n_execution_overview_v1", "1");
         localStorage.setItem("pi_n_workbench_split_ratio", "0.55");
         localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Project", lastOpened: 1 }]));
       }, { repository });
@@ -147,7 +146,6 @@ for (const reducedMotion of ["no-preference"]) {
           case "snapshot": await new Promise(resolve => setTimeout(resolve, 80)); result = snapshots[body.runId] || empty; break;
           case "snapshot_if_changed": result = { version: "1", snapshot: snapshots[body.runId] || null }; break;
           case "get_planning_output": {
-            // The overview must remain hidden through a slow cold-history read.
             await new Promise(resolve => setTimeout(resolve, 450));
             const id = body.planningId.slice(5);
             const content = transcript(id);
@@ -162,7 +160,7 @@ for (const reducedMotion of ["no-preference"]) {
           case "control":
             assert.equal(body.action, "intervene");
             if (rejectNodeMessage) {
-              await route.fulfill({ status: 500, json: { error: "Mock rejected draft" } });
+              await route.fulfill({ status: 400, json: { error: "Mock rejected draft" } });
               return;
             }
             result = snapshots[body.runId]; break;
@@ -171,6 +169,7 @@ for (const reducedMotion of ["no-preference"]) {
           case "list_plannings": result = []; break;
           case "list_files": result = { files: [] }; break;
           case "list_skills": result = { skills: [] }; break;
+          case "extension_command": result = { instance: "standalone", commands: [] }; break;
           case "provider_auth": result = { providers: [], models: [], warning: null }; break;
           case "pi_extensions":
             assert.equal(body.operation, "fast_status");
@@ -387,11 +386,10 @@ for (const reducedMotion of ["no-preference"]) {
         });
         // Sample painted target content from the first frame, not after Playwright
         // has waited for the layout/animation to become stable.
-        await page.evaluate(({ id, expectedNames }) => {
+        await page.evaluate(id => {
           window.switchFrames = [];
           window.surfaceFrames = [];
           window.sidebarCardFrames = [];
-          window.summaryFrames = [];
           window.progressFrames = [];
           window.composerFrames = [];
           window.workbenchChanges = 0;
@@ -460,12 +458,6 @@ for (const reducedMotion of ["no-preference"]) {
             const output = [...document.querySelectorAll(".planning-activity-output, [data-execution-id]")].find(el => el.textContent.includes(`TRANSCRIPT_${id}:`));
             const stream = output?.closest(".chat-messages-stream");
             const scroll = document.querySelector(".initial-query-scroll");
-            const summary = document.querySelector(".plan-summary-card");
-            const summaryNames = [...(summary?.querySelectorAll(".chip-name") ?? [])].map(el => el.textContent).sort();
-            if (summary && JSON.stringify(summaryNames) === JSON.stringify(expectedNames) && +getComputedStyle(scroll).opacity > 0) {
-              const rect = summary.getBoundingClientRect();
-              window.summaryFrames.push({ width: rect.width, height: rect.height, top: rect.top, historyReady: !!stream && +getComputedStyle(stream).opacity > 0 });
-            }
             if (stream && +getComputedStyle(stream).opacity > 0 && +getComputedStyle(scroll).opacity > 0) {
               const pane = stream.closest(".conversation-pane");
               const content = output.getBoundingClientRect();
@@ -490,12 +482,12 @@ for (const reducedMotion of ["no-preference"]) {
           };
           requestAnimationFrame(sample);
           document.querySelector(`[data-run-id="${id}"]`).click();
-        }, { id, expectedNames: Object.keys(snapshots[id].nodes).sort() });
+        }, id);
         await page.waitForFunction(() => window.switchSamplingCompleted);
-        const { frames, surfaces, sidebarCards, summaries, changes, composers, progress } = await page.evaluate(() => ({
+        const { frames, surfaces, sidebarCards, changes, composers, progress } = await page.evaluate(() => ({
           frames: window.switchFrames, surfaces: window.surfaceFrames,
           sidebarCards: window.sidebarCardFrames,
-          summaries: window.summaryFrames, changes: window.workbenchChanges,
+          changes: window.workbenchChanges,
           composers: window.composerFrames, progress: window.progressFrames,
         }));
         assert.ok(sidebarCards.length > 0 && sidebarCards.every(cardOpacity => cardOpacity > 0.99),
@@ -563,13 +555,6 @@ for (const reducedMotion of ["no-preference"]) {
         if (hasGraph(id)) {
           assert.ok(progress.length > 0 && progress.every(value => Math.abs(value - 1) < 0.005),
             `${id}: completed progress is full from the first frame instead of replaying a fill animation`);
-          assert.ok(summaries.length > 0, `${id}: overview must be painted`);
-          const finalSummary = summaries.at(-1);
-          for (const summary of summaries) {
-            assert.ok(summary.historyReady, `${id}: overview appeared before history was ready`);
-            assert.ok(Math.abs(summary.width - finalSummary.width) <= 1 && Math.abs(summary.height - finalSummary.height) <= 1 &&
-              Math.abs(summary.top - finalSummary.top) <= 2, `${id}: overview moved or rewrapped after reveal`);
-          }
           const graphFrames = frames.filter(frame => frame.centerX !== undefined);
           assert.ok(graphFrames.length > 0, `${id}: graph must be painted`);
           for (const frame of graphFrames) {

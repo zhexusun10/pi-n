@@ -70,20 +70,18 @@ impl Stream {
         self.wake.notify_all();
     }
 
-    fn pump(&self, output: Channel) {
+    fn pump(&self, output: Channel) -> tauri::Result<()> {
         loop {
             let mut pending = self.pending.lock().unwrap();
             loop {
                 if pending.closed {
-                    return;
+                    return Ok(());
                 }
                 if pending.data.is_empty() {
                     if let Some(exit) = pending.exit.take() {
                         drop(pending);
-                        let _ = output.send(InvokeResponseBody::Json(
-                            serde_json::to_string(&exit).unwrap(),
-                        ));
-                        return;
+                        return output
+                            .send(InvokeResponseBody::Json(serde_json::to_string(&exit)?));
                     }
                 } else if pending.sent - pending.acknowledged < WINDOW {
                     let remaining = pending
@@ -105,10 +103,7 @@ impl Stream {
             pending.sent += 1;
             self.wake.notify_all();
             drop(pending);
-            if output.send(InvokeResponseBody::Raw(data)).is_err() {
-                self.close();
-                return;
-            }
+            output.send(InvokeResponseBody::Raw(data))?;
         }
     }
 }
@@ -141,7 +136,7 @@ impl DesktopTerminals {
     }
 
     pub fn create(
-        &self,
+        self: &Arc<Self>,
         generation: u64,
         path: &str,
         cols: Option<u16>,
@@ -153,11 +148,6 @@ impl DesktopTerminals {
             return Err("Terminal view closed".into());
         }
         let stream = Arc::new(Stream::default());
-        let worker = stream.clone();
-        std::thread::Builder::new()
-            .name("pi-n-pty-output".into())
-            .spawn(move || worker.pump(output))
-            .map_err(|e| e.to_string())?;
         let info = match self
             .manager
             .create_session(stream.clone(), path, cols, rows)
@@ -179,6 +169,29 @@ impl DesktopTerminals {
         registry
             .streams
             .insert(info.session_id.clone(), Arc::downgrade(&stream));
+        drop(registry);
+
+        // Do not send startup bytes before checking page ownership. A broken
+        // channel has no other reader: close the stream AND reap this exact
+        // process tree instead of silently discarding all subsequent output.
+        let id = info.session_id.clone();
+        let owner = Arc::downgrade(self);
+        if let Err(error) = std::thread::Builder::new()
+            .name("pi-n-pty-output".into())
+            .spawn(move || {
+                if let Err(error) = stream.pump(output) {
+                    stream.close();
+                    if let Some(owner) = owner.upgrade() {
+                        owner.kill_session(&id);
+                    }
+                    eprintln!("[Pi^n-desktop] Terminal channel closed: {error}");
+                }
+            })
+        {
+            drop(alive);
+            self.kill_session(&info.session_id);
+            return Err(format!("Failed to start terminal output: {error}"));
+        }
         Ok(info)
     }
 
@@ -269,7 +282,7 @@ mod tests {
         });
         let stream = Arc::new(Stream::default());
         let worker = stream.clone();
-        let join = std::thread::spawn(move || worker.pump(channel));
+        let join = std::thread::spawn(move || worker.pump(channel).unwrap());
         let batch = vec![0x9f; MAX_BATCH];
         for _ in 0..=WINDOW {
             stream.emit_bytes("s", &batch);
@@ -292,6 +305,45 @@ mod tests {
             matches!(next(), InvokeResponseBody::Json(json) if json.contains("\"exitCode\":7"))
         );
         join.join().unwrap();
+    }
+
+    #[test]
+    fn broken_channel_retires_its_pty_without_a_page_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = Arc::new(DesktopTerminals::new());
+        let (tx, rx) = mpsc::channel();
+        let output = Channel::new(move |_| {
+            let _ = tx.send(());
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into())
+        });
+        let info = owner
+            .create(
+                owner.generation(),
+                dir.path().to_str().unwrap(),
+                None,
+                None,
+                output,
+            )
+            .unwrap();
+        // Some shells only produce bytes after input; others may already
+        // have written a prompt and been reaped.
+        let _ = owner.write_session(&info.session_id, "echo ready\r");
+        rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while owner.manager.active_count() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the failed output pipe left its shell alive"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!owner
+            .registry
+            .lock()
+            .unwrap()
+            .streams
+            .contains_key(&info.session_id));
+        owner.kill_all();
     }
 
     #[test]

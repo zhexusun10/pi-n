@@ -393,10 +393,6 @@
   margin-top: 16px;
 }
 
-.initial-query-scroll > .planner-result-cards.is-hidden {
-  margin-top: 0;
-}
-
 .create-node-form {
   display: flex;
   flex: 1;

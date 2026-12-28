@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { openAcpTranscriptWriter } from '../pi-history-compat.ts';
 
-// This JSONL is a display projection only. Runtime owns Planner context, graph
+// Runtime owns Planner context, graph
 // history, and all worker sessions in its own per-conversation store.
 async function transcript(session, { message, images }, piNAcpMessageId) {
   const { plannerDirectory, plannerFile, cwd, id } = session.options;
@@ -38,7 +38,7 @@ function appendResult(history, call, result) {
       piNAcpArguments: call.rawInput, argsTruncated: call.argsTruncated }) });
 }
 
-export function finishPlannerCalls(turn) {
+function finishPlannerCalls(turn) {
   for (const call of turn.calls.values()) {
     // A pending argument stream is not evidence of execution.
     if (call.started) appendResult(turn.history, call, {
@@ -48,22 +48,37 @@ export function finishPlannerCalls(turn) {
   }
 }
 
+function publishPlan(session, turn, { phase, nodes }) {
+  const interrupted = phase === 'failed' || phase === 'cancelled';
+  const unfinished = interrupted && session.options.v2 ? 'cancelled' : 'pending';
+  const entries = nodes.map(({ id, status }) => {
+    const running = status === 'running';
+    return { content: id + ' · ' + (running && interrupted ? 'interrupted' : status), priority: 'medium',
+      status: status === 'completed' ? 'completed' : running && !interrupted ? 'in_progress' : unfinished };
+  });
+  entries.push({ content: 'Compile · ' + phase, priority: 'high',
+    status: phase === 'completed' ? 'completed' : interrupted ? unfinished : 'in_progress' });
+  turn.activePlan = phase === 'completed' || interrupted ? undefined : nodes;
+  return session.update(session.options.v2
+    ? { sessionUpdate: 'plan_update', plan: { type: 'items', planId: 'compile', entries } }
+    : { sessionUpdate: 'plan', entries });
+}
+
+export async function finishPlannerTurn(session, turn) {
+  // Cancellation and unexpected EOF can both cut the native stream short.
+  if (turn.activePlan) {
+    const phase = turn.cancellation.signal.aborted ? 'cancelled' : 'failed';
+    await publishPlan(session, turn, { phase, nodes: turn.activePlan }).catch(() => {});
+  }
+  finishPlannerCalls(turn);
+}
+
 export async function plannerEvent(session, input, turn, event) {
   if (event.type === 'started') {
     turn.history = await transcript(session, input, turn.userMessageId);
     return;
   }
-  if (event.type === 'progress') {
-    const entries = event.nodes.map(({ id, status }) => ({
-      content: id + ' · ' + status, priority: 'medium',
-      status: status === 'completed' ? 'completed' : status === 'running' ? 'in_progress' : 'pending',
-    }));
-    entries.push({ content: 'Compile · ' + event.phase, priority: 'high',
-      status: event.phase === 'completed' ? 'completed' : ['failed', 'cancelled'].includes(event.phase) ? 'pending' : 'in_progress' });
-    return session.update(session.options.v2
-      ? { sessionUpdate: 'plan_update', plan: { type: 'items', planId: 'compile', entries } }
-      : { sessionUpdate: 'plan', entries });
-  }
+  if (event.type === 'progress') return publishPlan(session, turn, event);
   record(turn.history, event, turn, session.options.v2);
   for (const update of turn.updates(session.cwd, event)) await session.update(update);
 }

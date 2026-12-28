@@ -224,15 +224,20 @@ fn fast_sibling_releases_slot_for_downstream_before_slow_sibling() {
     let root = temp.path();
     let repository = crate::fixture::repository(root).unwrap();
     let release = root.join("release-slow");
-    let script = root.join("worker.sh");
-    fs::write(&script, format!(r#"cat >/dev/null
-case "$PWD" in
-  */a_slow|*/a_slow-*) while [ ! -f '{}' ]; do sleep 0.02; done; echo completed > slow.txt ;;
-  */z_fast|*/z_fast-*) echo completed > fast.txt ;;
-  *) echo completed > downstream.txt ;;
-esac
-printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Completed"}}]}}}}'
-"#, release.display())).unwrap();
+    let args = crate::fixture::session_worker(&root.join("worker.mjs"), r#"
+import fs from 'node:fs';
+import path from 'node:path';
+import { openTurn } from './session-worker.mjs';
+const { finish } = await openTurn();
+const slot = path.basename(process.cwd());
+if (/^a_slow(-|$)/.test(slot)) {
+  while (!fs.existsSync(new URL('./release-slow', import.meta.url))) await new Promise(resolve => setTimeout(resolve, 20));
+  fs.writeFileSync('slow.txt', 'completed\n');
+} else {
+  fs.writeFileSync(/^z_fast(-|$)/.test(slot) ? 'fast.txt' : 'downstream.txt', 'completed\n');
+}
+finish('Completed');
+"#);
     let mut runtime = Runtime::open(root).unwrap();
     create_private_run(
         &mut runtime,
@@ -255,8 +260,8 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
             environment: None,
             repository: repository.to_string_lossy().into(),
             engine: "pi".into(),
-            pi_command: "/bin/sh".into(),
-            pi_args: vec![script.to_string_lossy().into()],
+            pi_command: crate::native::trusted_node().unwrap().to_string_lossy().into_owned(),
+            pi_args: args,
             model: "test".into(),
             thinking_level: "medium".into(),
             max_parallel: 4,
@@ -441,19 +446,29 @@ fn feedback_drains_its_component_then_exhaustion_releases_consumers() {
         }
     }
 
-    let script = root.join("worker.sh");
-    fs::write(&script, crate::fixture::read_shell_task() + &format!(r#"
-case "$task" in
-  slow) echo started > '{slow_started}'; while [ ! -f '{release}' ]; do sleep 0.02; done; echo completed > slow.txt ;;
-  # Match the task label before any feedback instructions.
-  related*) echo started > '{related_started}'; while [ ! -f '{release_related}' ]; do sleep 0.02; done; echo completed > related.txt ;;
-  review*) while [ ! -f '{related_started}' ]; do sleep 0.02; done; printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Fix owner.\n<FEEDBACK>"}}]}}}}'; exit 0 ;;
-  consumer) printf '%s\n' "$task" > consumer-input.txt; echo completed > consumer.txt ;;
-  *) echo completed > owner.txt ;;
-esac
-printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Completed"}}]}}}}'
-"#, release = release.display(), release_related = release_related.display(),
-        slow_started = slow_started.display(), related_started = related_started.display())).unwrap();
+    let args = crate::fixture::session_worker(&root.join("worker.mjs"), r#"
+import fs from 'node:fs';
+import { openTurn } from './session-worker.mjs';
+const { task, finish } = await openTurn();
+async function waitFor(marker) {
+  const file = new URL(marker, import.meta.url);
+  while (!fs.existsSync(file)) await new Promise(resolve => setTimeout(resolve, 20));
+}
+// Match the task label before any feedback instructions.
+if (task.startsWith('review')) {
+  await waitFor('related-started');
+  finish('Fix owner.\n<FEEDBACK>');
+} else {
+  const name = task.startsWith('related') ? 'related' : ['slow', 'consumer'].includes(task) ? task : 'owner';
+  if (name === 'slow' || name === 'related') {
+    fs.writeFileSync(new URL(name + '-started', import.meta.url), 'started');
+    await waitFor('release-' + name);
+  }
+  if (name === 'consumer') fs.writeFileSync('consumer-input.txt', task + '\n');
+  fs.writeFileSync(name + '.txt', 'completed\n');
+  finish('Completed');
+}
+"#);
     let mut runtime = Runtime::open(root).unwrap();
     create_private_run(
         &mut runtime,
@@ -485,8 +500,8 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
             environment: None,
             repository: repository.to_string_lossy().into(),
             engine: "pi".into(),
-            pi_command: "/bin/sh".into(),
-            pi_args: vec![script.to_string_lossy().into()],
+            pi_command: crate::native::trusted_node().unwrap().to_string_lossy().into_owned(),
+            pi_args: args,
             model: "test".into(),
             role_models: Default::default(),
             thinking_level: "medium".into(),

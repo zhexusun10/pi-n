@@ -182,7 +182,7 @@ impl Default for RunModelConfig {
         Self {
             model: String::new(),
             thinking_level: default_thinking_level(),
-            role_models: BTreeMap::new(),
+            role_models: default_role_models(),
         }
     }
 }
@@ -252,7 +252,7 @@ impl Default for Config {
         Self {
             repository: String::new(),
             model: String::new(),
-            role_models: Default::default(),
+            role_models: default_role_models(),
             thinking_level: default_thinking_level(),
             max_parallel: default_max_parallel(),
             max_feedback: default_max_feedback(),
@@ -398,7 +398,18 @@ fn default_max_feedback() -> usize {
 }
 
 pub(crate) fn default_thinking_level() -> String {
-    "low".into()
+    "max".into()
+}
+
+// Keep the Planner's budget independent when Node changes the shared settings.
+fn default_role_models() -> BTreeMap<String, RoleModelConfig> {
+    [("planner", default_thinking_level()), ("nodeAgent", "high".into())]
+        .into_iter()
+        .map(|(role, level)| (role.into(), RoleModelConfig {
+            model: String::new(),
+            thinking_level: Some(level),
+        }))
+        .collect()
 }
 
 fn default_auto_approve() -> bool {

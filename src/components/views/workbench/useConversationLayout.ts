@@ -65,7 +65,7 @@ function observeRows(reader: ConversationReader, el: HTMLElement, scope: ScrollO
   scope.onEnd(() => children.disconnect());
 }
 
-export function useConversationLayout(reader: ConversationReader, failureNoticeKey: string, hidePlannerResultCards: boolean) {
+export function useConversationLayout(reader: ConversationReader, failureNoticeKey: string) {
   const failureNoticeRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const el = reader.scrollRef.current;
@@ -77,7 +77,7 @@ export function useConversationLayout(reader: ConversationReader, failureNoticeK
     return () => scope.end("dispose");
   }, [reader]);
 
-  // A failure notice and reinstated cards are outside the observed stream.
+  // A failure notice is outside the observed stream.
   // Wait for both layout passes but yield to any intervening reader gesture.
   useLayoutEffect(() => {
     if (!failureNoticeKey) return;
@@ -94,6 +94,6 @@ export function useConversationLayout(reader: ConversationReader, failureNoticeK
       reader.recordPosition(el);
     }));
     return () => scope.end("dispose");
-  }, [failureNoticeKey, hidePlannerResultCards, reader]);
+  }, [failureNoticeKey, reader]);
   return failureNoticeRef;
 }

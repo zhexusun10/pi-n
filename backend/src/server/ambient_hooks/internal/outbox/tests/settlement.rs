@@ -409,13 +409,11 @@ fn ambient_outbox_startup_retry_freezes_direct_state_before_accepting_followups(
         runtime.set_route("serial").unwrap();
         runtime.approve().unwrap();
         let first = runtime.jobs().unwrap().remove(0);
+        runtime.finish_test_turn(&first, "first");
         let dir = root.join("sessions").join(&first.execution.id);
-        fs::create_dir_all(&dir).unwrap();
-        let log = dir.join(format!("pi_{}.jsonl", first.execution.session_id));
-        fs::write(&log, "first\n").unwrap();
-        runtime
-            .finish(&first.execution, Ok((String::new(), "first".into())))
-            .unwrap();
+        let log = crate::session_branch::find_session_path(&dir, &first.execution.session_id)
+            .unwrap().unwrap();
+        let first_end = fs::metadata(&log).unwrap().len();
         runtime.jobs().unwrap();
         let (seq, _) = store.provisional(&run, TURN).unwrap().unwrap();
         assert_eq!(terminal(&runtime.state), Some((seq, "completed")));
@@ -425,7 +423,8 @@ fn ambient_outbox_startup_retry_freezes_direct_state_before_accepting_followups(
             let next = rt.jobs().unwrap().remove(0);
             assert_eq!(first.execution.session_id, next.execution.session_id);
             assert_eq!(store.provisional(&run, TURN).unwrap().unwrap().0, seq);
-            fs::write(&log, "first\nnext\n").unwrap();
+            rt.simulate_pi_turn(&next, "second");
+            assert!(fs::metadata(&log).unwrap().len() > first_end);
             next
         };
         let next = active_at_startup.then(|| follow_up(&mut runtime));
@@ -458,7 +457,7 @@ fn ambient_outbox_startup_retry_freezes_direct_state_before_accepting_followups(
                 .unwrap();
             assert_eq!(
                 Origin::from_queue(&path).unwrap().source_log,
-                Some((crate::native::host_path(&log), 6))
+                Some((crate::native::host_path(&log), first_end))
             );
         }
 

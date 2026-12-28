@@ -12,7 +12,8 @@ test('extension settings use local JSON POSTs and return the persisted remove/ad
   globalThis.fetch = fixtureBackend(async (url, init) => {
     assert.equal(url, '/api/pi_extensions');
     assert.equal(init?.method, 'POST');
-    assert.equal(init?.cache, 'no-store');
+    // The server forbids response storage; leave the browser's preflight cache enabled.
+    assert.equal(init?.cache ?? 'default', 'default');
     const headers = new Headers(init?.headers);
     assert.equal(headers.get('Content-Type'), BROWSER_API_MEDIA_TYPE);
     assert.match(headers.get('X-Pi-N-Request-Id')!, /^[0-9a-f-]{36}$/i);

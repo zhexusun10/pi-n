@@ -179,7 +179,7 @@
   - 原版：`<file name="/project/config.json">`<br>`{"debug":true}`<br>`</file>`
   - 改后：`@/project/config.json`
 
-### `backend/resources/prompts/planner.md`
+### `backend/resources/prompts/planner-shared.md` 和 `backend/resources/prompts/planner.md`
 
 - Planner 负责拆分任务；每个节点都要能在没有原对话的情况下执行。
   - 原版：`You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.`
@@ -187,7 +187,10 @@
 
 ### `backend/src/server/planner_context.rs`
 
-- 仅启用隔离工作区时，说明依赖边传递什么以及如何选择工作区。
+- 默认共享工作区：依赖边规定执行顺序，不限制文件可见性，也不传递节点 ID、任务或对话。
+  - 原版：无
+  - 改后：`Dependency edges determine execution order, not file visibility, and do not pass node IDs, tasks, or conversations. You and all nodes share the source workspace: files you create or modify before execution begins become shared inputs for nodes.`
+- 启用隔离工作区时，说明依赖边如何传递工作区以及如何选择工作区。
   - 原版：无
   - 改后：`Dependency edges only pass workspaces, not node ids, tasks, or conversations. Nodes run either in the shared source workspace or in an isolated workspace that starts from a source snapshot and merges the workspaces of its completed upstream dependencies. The harness integrates completed isolated workspaces back into the source workspace and resolves conflicts across nodes.`<br>`- Choose shared or isolated workspaces per node based on the trade-off between live visibility and isolation from concurrent changes.`
 - 启用交付复查时，提前告知 Planner 会自动恢复。

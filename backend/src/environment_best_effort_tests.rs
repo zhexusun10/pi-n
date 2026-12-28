@@ -135,7 +135,7 @@ fn run_created_at_with(
         },
     );
     assert!(result.is_ok(), "{:?}", result);
-    runtime.finish(&job.execution, result).unwrap();
+    runtime.finish_scripted_worker(job, result);
     assert_eq!(
         runtime.state.nodes[&job.execution.node].status, "completed",
         "{:?}",

@@ -50,20 +50,22 @@ fn create_private_run(runtime: &mut Runtime, mut graph: Graph, mut config: Confi
 }
 
 #[test]
-fn planner_system_prompt_only_removes_private_workspace_guidance_when_disabled() {
+fn planner_system_prompt_only_changes_workspace_guidance_between_modes() {
     let full = bundled_planner_prompt(true);
     assert_eq!(full, PLANNER_PROMPT.trim());
-    let shared = bundled_planner_prompt(false);
+    let defaults = Config::default();
+    let shared = bundled_planner_prompt(defaults.isolated_workspaces_enabled);
     let (intro, rest) = full.split_once(" Dependency edges only pass workspaces,").unwrap();
     let (_, rest) = rest.split_once(" You work in the source workspace:").unwrap();
     let (rules, end) = rest.split_once("- Choose shared or isolated workspaces").unwrap();
     let (_, end) = end.split_once('\n').unwrap();
-    assert_eq!(shared, format!("{intro} You work in the source workspace:{rules}{end}"));
+    let shared_workspace = "Dependency edges determine execution order, not file visibility, and do not pass node IDs, tasks, or conversations. You and all nodes share the source workspace:";
+    assert_eq!(shared, format!("{intro} {shared_workspace}{rules}{end}"));
     assert!(!shared.contains("isolated"));
     assert_eq!(SHARED_REWORK_NOTE, PLANNER_REWORK_NOTE
         .replace(" or awaiting_integration", "")
         .replace(" with the updated dependencies' workspace states", ""));
-    assert!(planner_system_prompt(&shared, true).unwrap().contains(PLANNER_REVIEW_RULE));
+    assert!(planner_system_prompt(&shared, defaults.post_task_review).unwrap().contains(PLANNER_REVIEW_RULE));
 }
 
 #[test]
@@ -122,8 +124,11 @@ fn planner_system_prompt_preserves_inline_and_file_overrides() {
 
 #[test]
 fn planning_prompts_separate_user_query_from_system() {
-    assert!(!PLANNER_PROMPT.contains("{{query}}"));
-    assert!(!PLANNER_PROMPT.contains("User query:"));
+    for isolated in [false, true] {
+        let prompt = bundled_planner_prompt(isolated);
+        assert!(!prompt.contains("{{query}}"));
+        assert!(!prompt.contains("User query:"));
+    }
 }
 
 #[test]

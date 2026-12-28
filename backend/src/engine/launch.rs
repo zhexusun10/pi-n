@@ -61,8 +61,8 @@ pub(crate) fn run_planner_turn(
 
 mod command;
 #[cfg(not(feature = "fixture"))]
-pub(super) use command::restored;
-#[cfg(any(test, not(feature = "fixture")))]
+pub(super) use command::{bind_session, restored};
+#[cfg(test)]
 pub(super) use command::bind_session_environment;
 
 pub(super) fn run_pi_with_timeout(

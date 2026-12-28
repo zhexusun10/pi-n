@@ -3,14 +3,23 @@ import { join } from 'node:path';
 import { resolveAgentDir } from '../agent-dir.mjs';
 import { ExecutionSession, compileControl } from '../headless/session.mjs';
 import { ExecutionTurn } from '../headless/turn.mjs';
+import { claimWriter } from '../headless/lease.mjs';
+import { ref } from '../headless/catalog.mjs';
+import { pathKey } from '../path-identity.mjs';
 import { turnError } from '../headless/result.mjs';
 import { DirectToolCatalog } from './catalog.mjs';
+
+class WorkspaceBusy extends Error {}
 
 // Local launch grants execution. The peer can neither authorize tools nor
 // receive the private worker stream (thoughts, arguments, tool bodies, IDs).
 class PeerSession extends ExecutionSession {
-  settings() {
-    return { maxWorkers: 1, idleMinutes: 0, trustProject: false, workerDirectory: this.options.workerDirectory };
+  settings() { return { idleMinutes: 0, trustProject: false }; }
+
+  // A listener's FIFO serializes its tasks.
+  claimCapacity() {
+    return claimWriter(this.options.workerDirectory, pathKey(this.cwd),
+      () => new WorkspaceBusy());
   }
 
   newTurn() { return new ExecutionTurn(); }
@@ -22,7 +31,7 @@ class PeerSession extends ExecutionSession {
     rpc.send({ type: 'extension_ui_response', id: event.id, ...(allowed ? { confirmed: true } : { cancelled: true }) });
   }
 
-  reportUsage(tokens, _context, cost) {
+  reportUsage({ tokens, cost }) {
     return { input: tokens.input, output: tokens.output, total: tokens.total, costUsd: cost };
   }
 
@@ -50,10 +59,18 @@ class PeerSession extends ExecutionSession {
     if (!text.trim()) return;
     // A stop can be followed by another Planner review or a background
     // wake. Only commit the last complete reply after native settlement.
-    if (this.answer) this.options.progress(this.answer);
-    this.answer = undefined;
-    if (message.stopReason === 'stop' && !message.content.some(part => part?.type === 'toolCall')) this.answer = text;
-    else this.options.progress(text);
+    if (this.answer && !this.reported) {
+      this.options.progress(this.answer);
+      this.reported = true;
+    }
+    if (message.stopReason === 'stop' && !message.content.some(part => part?.type === 'toolCall')) {
+      this.answer = text;
+      this.reported = false;
+    } else {
+      // Tool narration cannot supersede a delivered answer if the review
+      // is interrupted. Only the Runtime decides whether work was delivered.
+      this.options.progress(text);
+    }
   }
 }
 
@@ -78,9 +95,9 @@ export function createRunner({ cwd, mode, model }) {
     const close = () => { void session.close()?.catch(() => {}); };
     signal.addEventListener('abort', close, { once: true });
     try {
-      await session.setup();
+      const { models } = await session.setup();
       if (model) {
-        const selected = session.models.get(model);
+        const selected = models.find(item => ref(item) === model);
         if (!selected) throw new Error('Unknown model');
         session.select(selected, selected.preferred ?? session.thinking);
       }
@@ -89,6 +106,7 @@ export function createRunner({ cwd, mode, model }) {
       if (result.stopReason === 'end_turn' && session.answer) emit(session.answer);
       return result;
     } catch (error) {
+      if (error instanceof WorkspaceBusy) return { stopReason: 'busy' };
       return turnError(error);
     } finally {
       signal.removeEventListener('abort', close);

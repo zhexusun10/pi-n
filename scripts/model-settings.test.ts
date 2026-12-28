@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { defaultConfig, normalizeMaxFeedback, normalizeMaxParallel, type Config, type ThinkingLevel } from "../src/types.ts";
 import { applyModelConfig, availableCatalogModels, defaultRoleThinkingLevel, normalizeModelThinkingLevels, planningModelRoles, providerIdForModel, resolveExecutionModelAndThinking, resolveRetryModelAndThinking, roleModelConfig, updateRoleModelConfig } from "../src/modelConfig.ts";
 import { RoleModelSettings, roleModelFields } from "../src/components/RoleModelSettings.tsx";
+import { settingsDefaults } from "../src/services/configFields.ts";
 import { resetApiBaseForTest } from "../src/services/apiBase.ts";
 import { providerAuth, hasUnsupportedCredentialCharacters, loadStorageCatalog, type ProviderCatalog } from "../src/services/providerAuth.ts";
 import { t } from "../src/i18n/index.ts";
@@ -29,7 +30,7 @@ const catalog: ProviderCatalog = {
   warning: null,
 };
 
-const legacy: Config = { ...defaultConfig, model: "example/default", thinkingLevel: "high" };
+const legacy: Config = { ...defaultConfig, roleModels: undefined, model: "example/default", thinkingLevel: "high" };
 
 test("provider matching uses the longest known id for slash-containing providers", () => {
   const providers = [{ id: "http:" }, { id: "http://127.0.0.1:8080/v1" }];
@@ -48,8 +49,8 @@ test("conversation selections replace each other without changing non-model sett
   assert.equal(beta.maxParallel, 4);
   const unset = applyModelConfig(beta, null);
   assert.equal(unset.model, "");
-  assert.equal(unset.thinkingLevel, "low");
-  assert.equal(unset.roleModels, undefined, "an unconfigured conversation must not inherit another conversation's roles");
+  assert.equal(unset.thinkingLevel, "max");
+  assert.deepEqual(unset.roleModels, defaultConfig.roleModels, "an unconfigured conversation must not inherit another conversation's roles");
   assert.equal(base.model, "example/default", "projection never mutates the input");
 });
 
@@ -181,6 +182,19 @@ test("role settings omit the after-saving summary but retain missing-model and o
     .includes(`${t("环境变量覆盖：")}example/plain · off`));
 });
 
+test("Settings resolves each override against the model that will run, not the saved model's cap", () => {
+  const config = settingsDefaults({ model: "example/plain" });
+  const [node, planner] = renderRoles(config, catalog, {
+    nodeAgent: "example/default", merger: "example/restricted", mergerThinking: "xhigh",
+    planner: "example/restricted",
+  });
+  assert.deepEqual(node.values, ["off"]);
+  assert.deepEqual(planner.values, ["off"]);
+  assert.ok(node.card.includes(`${t("环境变量覆盖：")}example/default · high`));
+  assert.ok(node.card.includes(`${t("Merger 环境变量覆盖：")}example/restricted · max`));
+  assert.ok(planner.card.includes(`${t("环境变量覆盖：")}example/restricted · max`));
+});
+
 test("partial Merger overrides inherit the effective Node Agent model and thinking", () => {
   const render = (envOverrides: Record<string, string>) => renderToStaticMarkup(React.createElement(RoleModelSettings, {
     config: legacy, setConfig: () => {}, catalog, envOverrides, busy: false,
@@ -249,7 +263,8 @@ test("single-level models have a disabled selector and preserve the intent of se
   assert.equal(roleModelConfig(normalized, "planner").thinkingLevel, "high");
   assert.equal(normalized.roleModels?.planner?.model, "example/restricted");
   assert.equal(config.thinkingLevel, "high");
-  assert.equal(config.roleModels?.planner?.thinkingLevel, "high");
+  assert.equal(config.roleModels?.planner?.thinkingLevel, undefined, "choosing a model alone preserves inheritance");
+  assert.equal(roleModelConfig(config, "planner").thinkingLevel, "high");
   assert.equal(normalizeModelThinkingLevels(normalized, catalog), normalized, "normalization is idempotent");
   const [node, planner] = renderRoles(config, catalog);
   assert.deepEqual(node.values, ["off"]);
@@ -269,6 +284,17 @@ test("a fixed reasoning level stays enabled in Pi but is not adjustable; full-ca
   const all = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
   const extended: ProviderCatalog = { ...catalog, models: catalog.models.map(model => ({ ...model, thinkingLevels: [...all], thinkingLevelFallbacks: {} })) };
   for (const field of renderRoles(legacy, extended)) assert.deepEqual(field.values, all);
+});
+
+test("clamping an independent Node model does not replace the Planner's inherited model", () => {
+  const config = settingsDefaults({
+    model: "example/restricted",
+    roleModels: { nodeAgent: { model: "example/plain" } },
+  });
+  const normalized = normalizeModelThinkingLevels(config, catalog);
+  assert.deepEqual(roleModelConfig(normalized, "nodeAgent"), { model: "example/plain", thinkingLevel: "off" });
+  assert.deepEqual(roleModelConfig(normalized, "planner"), { model: "example/restricted", thinkingLevel: "max" });
+  assert.equal(normalizeModelThinkingLevels(normalized, catalog), normalized);
 });
 
 test("normalizing Node Agent preserves an unknown model's inherited thinking intent", () => {
@@ -301,10 +327,10 @@ test("unknown capabilities disable controls and never invent seven choices or ov
   assert.equal(normalizeModelThinkingLevels(unavailable, catalog), unavailable);
 });
 
-test("defaultRoleThinkingLevel defaults planner to highest and node agent to one tier below highest", () => {
+test("defaultRoleThinkingLevel targets max for Planner and high for Node", () => {
   // Model with ["off", "low", "high"]
   assert.equal(defaultRoleThinkingLevel("planner", ["off", "low", "high"]), "high");
-  assert.equal(defaultRoleThinkingLevel("nodeAgent", ["off", "low", "high"]), "low");
+  assert.equal(defaultRoleThinkingLevel("nodeAgent", ["off", "low", "high"]), "high");
 
   // Model with ["low", "high", "max"]
   assert.equal(defaultRoleThinkingLevel("planner", ["low", "high", "max"]), "max");
@@ -313,7 +339,7 @@ test("defaultRoleThinkingLevel defaults planner to highest and node agent to one
   // Model with full 7 levels
   const allLevels: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
   assert.equal(defaultRoleThinkingLevel("planner", allLevels), "max");
-  assert.equal(defaultRoleThinkingLevel("nodeAgent", allLevels), "xhigh");
+  assert.equal(defaultRoleThinkingLevel("nodeAgent", allLevels), "high");
 
   // Single-level model ["off"]
   assert.equal(defaultRoleThinkingLevel("planner", ["off"]), "off");
@@ -337,12 +363,34 @@ test("when no providers are available or no model is set, neither missing thinki
   assert.ok(markup.includes(t("暂无可用模型，请先在上方登录 Provider 或绑定 API Key，然后刷新状态。")));
 });
 
-test("normalizing without explicit role thinking levels applies role defaults based on model capabilities", () => {
-  // Model example/restricted has ["low", "high", "max"]
-  const config: Config = { ...defaultConfig, model: "example/restricted" };
+test("fresh profiles keep Planner at max and Node at high independently of shared model changes", () => {
+  assert.equal(defaultConfig.thinkingLevel, "max");
+  const config = settingsDefaults({ model: "example/restricted" });
   const normalized = normalizeModelThinkingLevels(config, catalog);
-  assert.equal(roleModelConfig(normalized, "planner").thinkingLevel, "max", "planner defaults to highest level");
-  assert.equal(roleModelConfig(normalized, "nodeAgent").thinkingLevel, "high", "nodeAgent defaults to one tier lower than highest");
+  assert.equal(roleModelConfig(normalized, "planner").thinkingLevel, "max");
+  assert.equal(roleModelConfig(normalized, "nodeAgent").thinkingLevel, "high");
+  const changed = updateRoleModelConfig(normalized, "nodeAgent", { thinkingLevel: "medium" });
+  assert.deepEqual(roleModelConfig(changed, "planner"), { model: config.model, thinkingLevel: "max" });
+  assert.equal(roleModelConfig(changed, "nodeAgent").thinkingLevel, "medium");
+});
+
+test("missing or invalid thinking settings use the role default without resetting the model", () => {
+  for (const saved of [
+    { roleModels: { nodeAgent: { model: "example/default" } } },
+    { thinkingLevel: "medium", roleModels: { nodeAgent: { model: "example/default", thinkingLevel: false } } },
+  ]) {
+    assert.deepEqual(roleModelConfig(settingsDefaults(saved), "nodeAgent"), { model: "example/default", thinkingLevel: "high" });
+  }
+});
+
+test("saved shared levels remain inherited even when low or max", () => {
+  for (const thinkingLevel of ["low", "max"] as const) {
+    const saved = settingsDefaults({ model: "example/restricted", thinkingLevel });
+    const normalized = normalizeModelThinkingLevels(saved, catalog);
+    for (const role of ["planner", "nodeAgent"] as const) {
+      assert.equal(roleModelConfig(normalized, role).thinkingLevel, thinkingLevel);
+    }
+  }
 });
 
 test("capability refreshes and model switches use backend fallbacks rather than a frontend level heuristic", () => {
@@ -563,27 +611,11 @@ test('Compile settings default to automatic approval and review with optional Fe
     const uiCard = markup.match(/<section\b[^>]*aria-labelledby="ui-settings-title"[^>]*>([\s\S]*?)<\/section>/)?.[1];
     assert.ok(uiCard, 'the UI settings card is present');
     assert.ok(!uiCard.includes(`aria-label="${t('隐藏 Auto 模式')}"`), 'Hide Auto mode has been removed from UI settings');
-    const overviewToggle = uiCard.match(/<input\b[^>]*>/g)
-      ?.find(input => input.includes(`aria-label="${t('显示执行拓扑概览')}"`));
-    assert.ok(overviewToggle, 'execution graph overview checkbox is inside UI settings');
-    assert.match(overviewToggle, /checked=""/, 'execution graph overview is on by default');
-    const uiOrder = [t('执行时自动展开思维链'), t('打开 Compile 模式'), t('显示执行拓扑概览'), t('首页背景')]
+    const uiOrder = [t('打开 Compile 模式'), t('执行时自动展开思维链'), t('首页背景')]
       .map(label => uiCard.indexOf(label));
     assert.ok(uiOrder.every(index => index >= 0), 'all UI settings items are present');
     assert.deepEqual([...uiOrder].sort((a, b) => a - b), uiOrder,
-      'execution graph overview sits between reasoning auto-expand and home background');
-    try {
-      prefs.setExecutionOverview(false);
-      const optedOut = renderToStaticMarkup(React.createElement(SettingsModal, {
-        isOpen: true, onClose() {}, config: defaultConfig, dataPath: '', onSaveConfig() {},
-      }));
-      const optedOutToggle = optedOut.match(/<input\b[^>]*>/g)
-        ?.find(input => input.includes(`aria-label="${t('显示执行拓扑概览')}"`));
-      assert.ok(optedOutToggle);
-      assert.doesNotMatch(optedOutToggle, /checked=""/, 'the overview toggle reflects the stored preference on open');
-    } finally {
-      prefs.setExecutionOverview(true);
-    }
+      'Compile precedes reasoning auto-expand and home background');
   } finally { await vite.close(); }
 });
 
@@ -1349,6 +1381,38 @@ test("a failed obsolete provider read adopts the catalog after authentication", 
   } finally {
     providerAuth.setCachedCatalog(originalCatalog);
     globalThis.fetch = originalFetch;
+  }
+});
+
+test("backend retry separates visibility reads and ignores obsolete hidden models", async t => {
+  const old = Promise.withResolvers<Response>();
+  const fresh = Promise.withResolvers<Response>();
+  let reads = 0;
+  t.mock.method(globalThis, "fetch", fixtureBackend(async (_url, init) => {
+    const body = JSON.parse(String(init?.body));
+    if (body.operation === "catalog") return Response.json({ result: { ...catalog, hiddenModels: [] } });
+    assert.equal(body.operation, "model_visibility");
+    return ++reads === 1 ? old.promise : fresh.promise;
+  }));
+  providerAuth.setCachedCatalog({ ...catalog, hiddenModels: [] });
+  try {
+    const stale = providerAuth.catalog();
+    providerAuth.resetForBackend();
+    await providerAuth.catalog();
+    const current = providerAuth.catalog();
+    old.resolve(Response.json({ result: { hiddenModels: ["example/default"] } }));
+    await stale;
+    assert.deepEqual(providerAuth.getCachedCatalog()?.hiddenModels, []);
+    const joined = providerAuth.catalog();
+    fresh.resolve(Response.json({ result: { hiddenModels: ["example/plain"] } }));
+    for (const result of await Promise.all([current, joined])) {
+      assert.deepEqual(result.hiddenModels, ["example/plain"]);
+    }
+    assert.equal(reads, 2, "retiring the old read cannot clear the replacement's pending read");
+  } finally {
+    old.resolve(Response.json({ result: { hiddenModels: [] } }));
+    fresh.resolve(Response.json({ result: { hiddenModels: [] } }));
+    providerAuth.resetForBackend();
   }
 });
 

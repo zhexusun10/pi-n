@@ -159,8 +159,8 @@ pub struct GitBootstrapManager {
 }
 
 impl GitBootstrapManager {
-    pub fn new(app_data_dir: PathBuf, initial_git: Option<PathBuf>) -> Self {
-        let initial = if initial_git.is_some() {
+    fn discovered(initial_git: Option<PathBuf>) -> GitBootstrapStatus {
+        if initial_git.is_some() {
             GitBootstrapStatus::not_needed(initial_git)
         } else if current_platform_spec().is_some() {
             GitBootstrapStatus::downloading()
@@ -168,13 +168,25 @@ impl GitBootstrapManager {
             GitBootstrapStatus::failed(
                 "Automatic Git download is not available on this platform; please install Git manually.",
             )
-        };
+        }
+    }
+
+    pub fn new(app_data_dir: PathBuf, initial_git: Option<PathBuf>) -> Self {
         Self {
             app_data_dir,
             state: Arc::new(Mutex::new(BootstrapState {
-                status: initial,
+                status: Self::discovered(initial_git),
                 in_flight: false,
             })),
+        }
+    }
+
+    // Preserve a running download and its failure policy across sidecar
+    // restarts. A previous success is not proof that Git still exists.
+    pub(crate) fn refresh_discovery(&self, git: Option<PathBuf>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.in_flight && (git.is_some() || state.status.phase != "failed") {
+            state.status = Self::discovered(git);
         }
     }
 
@@ -186,8 +198,6 @@ impl GitBootstrapManager {
             .clone()
     }
 
-    /// Start background provisioning if the manager was initialized in the
-    /// `"downloading"` phase (i.e. no host or cached managed Git was found).
     pub fn start_background_if_needed(&self) {
         let should_spawn = {
             let mut guard = self
@@ -236,51 +246,33 @@ impl GitBootstrapManager {
         if let Err(error) = thread::Builder::new()
             .name("pi-n-git-bootstrap".into())
             .spawn(move || {
-                struct InFlightReset(Arc<Mutex<BootstrapState>>);
-                impl Drop for InFlightReset {
-                    fn drop(&mut self) {
-                        let mut guard = self
-                            .0
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        guard.in_flight = false;
-                        if guard.status.phase == "downloading" {
-                            guard.status = GitBootstrapStatus::failed(
-                                "Managed Git bootstrap worker terminated unexpectedly.",
-                            );
+                // Publish one terminal result per attempt. A separate Drop
+                // reset could otherwise clear a newly started retry.
+                let status = std::panic::catch_unwind(|| {
+                    let Some(spec) = current_platform_spec() else {
+                        return GitBootstrapStatus::failed(
+                            "Automatic Git download is not available on this platform.",
+                        );
+                    };
+                    eprintln!(
+                        "[Pi^n-desktop] Host Git not found; provisioning managed Git ({}) into {}...",
+                        spec.id,
+                        install_dir_for_spec(&app_data_dir, spec).display()
+                    );
+                    match provision_managed_git(&app_data_dir, spec) {
+                        Ok(git_path) => {
+                            eprintln!("[Pi^n-desktop] Managed Git ready at {}", git_path.display());
+                            GitBootstrapStatus::ready(git_path)
+                        }
+                        Err(error) => {
+                            eprintln!("[Pi^n-desktop] Managed Git provisioning failed: {error}");
+                            GitBootstrapStatus::failed(error)
                         }
                     }
-                }
-                let _reset = InFlightReset(Arc::clone(&worker_state));
-                let Some(spec) = current_platform_spec() else {
-                    finish_worker(
-                        &worker_state,
-                        GitBootstrapStatus::failed(
-                            "Automatic Git download is not available on this platform.",
-                        ),
-                    );
-                    return;
-                };
-                eprintln!(
-                    "[Pi^n-desktop] Host Git not found; provisioning managed Git ({}) into {}...",
-                    spec.id,
-                    install_dir_for_spec(&app_data_dir, spec).display()
-                );
-                match provision_managed_git(&app_data_dir, spec) {
-                    Ok(git_path) => {
-                        eprintln!(
-                            "[Pi^n-desktop] Managed Git ready at {}",
-                            git_path.display()
-                        );
-                        finish_worker(&worker_state, GitBootstrapStatus::ready(git_path));
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "[Pi^n-desktop] Managed Git provisioning failed: {error}"
-                        );
-                        finish_worker(&worker_state, GitBootstrapStatus::failed(error));
-                    }
-                }
+                }).unwrap_or_else(|_| GitBootstrapStatus::failed(
+                    "Managed Git bootstrap worker terminated unexpectedly.",
+                ));
+                finish_worker(&worker_state, status);
             })
         {
             finish_worker(
@@ -623,6 +615,26 @@ mod tests {
             digest,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn backend_retry_refreshes_git_without_restarting_a_download() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = GitBootstrapManager::new(temp.path().to_owned(), Some("first".into()));
+        manager.refresh_discovery(None);
+        assert_eq!(manager.status(), GitBootstrapManager::discovered(None));
+        {
+            let mut state = manager.state.lock().unwrap();
+            state.in_flight = true;
+            state.status = GitBootstrapStatus::downloading();
+        }
+        manager.refresh_discovery(Some("new".into()));
+        assert_eq!(manager.status(), GitBootstrapStatus::downloading());
+        finish_worker(&manager.state, GitBootstrapStatus::failed("offline"));
+        manager.refresh_discovery(None);
+        assert_eq!(manager.status(), GitBootstrapStatus::failed("offline"));
+        manager.refresh_discovery(Some("new".into()));
+        assert_eq!(manager.status().git_path.as_deref(), Some("new"));
     }
 
     #[test]

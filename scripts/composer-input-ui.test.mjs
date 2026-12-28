@@ -210,7 +210,7 @@ test("pending sends keep the arrow still and expose a localized busy label", { t
   }
 });
 
-for (const fixtureName of ["landingPrompt"]) {
+for (const fixtureName of ["landingPrompt", "compactModePrompt"]) {
   for (const reducedMotion of ["no-preference"]) {
     test(`${fixtureName} mode switching keeps the selector fixed with inertia (${reducedMotion})`, { timeout: 30_000 }, async () => {
       const { context, page, errors } = await fixture(fixtureName, undefined, reducedMotion);
@@ -242,8 +242,8 @@ for (const fixtureName of ["landingPrompt"]) {
             const initialGeometry = [...first.track, ...first.buttons.flat()];
             assert.ok(geometry.every((value, index) => Math.abs(value - initialGeometry[index]) < 0.1),
               `changing the selected mode cannot shift or resize the selector or labels: ${JSON.stringify(frame)}`);
-            assert.ok(Math.abs(frame.pill[1] - first.pill[1]) < 0.25 && Math.abs(frame.pill[3] - first.pill[3]) < 0.25,
-              "the pill slides horizontally without vertical jitter");
+            assert.ok(frame.pill.slice(1).every((value, index) => Math.abs(value - first.pill[index + 1]) < 0.25),
+              "the pill slides horizontally without resizing or vertical jitter");
           }
           if (reducedMotion === "no-preference") assert.ok(frames.some(frame =>
             Math.abs(frame.pill[0] - first.pill[0]) > 1 && Math.abs(frame.pill[0] - last.target[0]) > 1),

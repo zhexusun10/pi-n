@@ -25,22 +25,6 @@ after(async () => {
   await server?.close();
 });
 
-async function assertOverviewVerticalSpacing(page) {
-  const spacing = await page.locator(".plan-summary-card").evaluate(card => {
-    const bounds = card.getBoundingClientRect();
-    const style = getComputedStyle(card);
-    const header = card.querySelector(".plan-summary-header").getBoundingClientRect();
-    const publication = card.querySelector(".pub-card-body");
-    const contentBottom = publication
-      ? publication.lastElementChild.getBoundingClientRect().bottom
-      : Math.max(...[...card.querySelectorAll(".node-chip")].map(chip => chip.getBoundingClientRect().bottom));
-    return { top: header.top - bounds.top - parseFloat(style.borderTopWidth),
-      bottom: bounds.bottom - parseFloat(style.borderBottomWidth) - contentBottom };
-  });
-  assert.ok(Math.abs(spacing.top - spacing.bottom) < 1,
-    `overview content has equal top and bottom spacing: ${JSON.stringify(spacing)}`);
-}
-
 for (const [language, reducedMotion] of [["en", "no-preference"], ["zh-CN", "reduce"]]) {
   test(`workbench keeps long names and actions usable (${language}, ${reducedMotion})`, { timeout: 60_000 }, async () => {
     const repository = "/mock/workbench-details";
@@ -77,7 +61,6 @@ for (const [language, reducedMotion] of [["en", "no-preference"], ["zh-CN", "red
       context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: language, reducedMotion });
       await context.addInitScript(({ repository, language }) => {
         localStorage.setItem("pi_n_language_v1", language);
-        localStorage.setItem("pi_n_execution_overview_v1", "1");
         localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Project", lastOpened: 1 }]));
         localStorage.setItem("pi_n_workbench_split_ratio", "0.15");
       }, { repository, language });
@@ -96,6 +79,7 @@ for (const [language, reducedMotion] of [["en", "no-preference"], ["zh-CN", "red
           case "list_plannings": result = []; break;
           case "list_files": result = { files: [] }; break;
           case "list_skills": result = { skills: [] }; break;
+          case "extension_command": result = { instance: "standalone", commands: [] }; break;
           case "provider_auth": result = { providers: [], models: [], warning: null }; break;
           default: errors.push(`Unexpected API: ${command}`); result = null;
         }
@@ -106,35 +90,13 @@ for (const [language, reducedMotion] of [["en", "no-preference"], ["zh-CN", "red
       page.on("pageerror", error => errors.push(String(error)));
       await page.goto(`http://127.0.0.1:${server.httpServer.address().port}`, { waitUntil: "networkidle" });
       await page.locator('[data-run-id="details-completed"]').click();
-      const chip = page.getByRole("button", { name: longName, exact: true });
-      await chip.waitFor();
-      assert.deepEqual(await page.locator(".plan-batch-label").allTextContents(),
-        language === "en" ? ["Layer 1", "Layer 2"] : ["第 1 层", "第 2 层"]);
-      assert.match(await page.locator(".plan-summary-stats").textContent(),
-        language === "en" ? /Layers: 2/ : /2 层/);
-      const workspaces = page.locator(".plan-summary-workspaces");
-      await expect(workspaces).toHaveText(language === "en" ? "Private workspaces: 1" : "独立工作区 1");
-      await expect(workspaces.locator("svg")).toHaveCount(0);
-      await expect(workspaces).toHaveAttribute("title", language === "en"
-        ? "Private workspaces: 1 · Shared: 1" : "独立工作区：1 · 共享工作区：1");
       const privateCard = page.locator(".task-node[data-isolated-workspace]");
       await expect(privateCard.locator(".node-heading strong")).toHaveText(longName);
       await expect(privateCard.getByRole("img", { name: language === "en" ? "Private workspaces" : "独立工作区" })).toBeVisible();
       assert.equal(await privateCard.evaluate(card => getComputedStyle(card, "::before").content), "none");
       await expect(page.locator('[data-node-id="verify"] .node-workspace-icon')).toHaveCount(0);
-      assert.equal(await page.locator(".plan-private-batch-status").count(), 0);
-      await assertOverviewVerticalSpacing(page);
-      await chip.hover();
-      assert.equal(await chip.getAttribute("title"), null, "overview nodes do not show native hover tags");
-      assert.equal(await chip.locator("[title], [role='tooltip']").count(), 0,
-        "overview node content stays tooltip-free while retaining its full accessible name");
-      const chipFits = await chip.evaluate(button => {
-        const bounds = button.getBoundingClientRect();
-        const list = button.closest(".nodes-chips").getBoundingClientRect();
-        return bounds.left >= list.left && bounds.right <= list.right + 1;
-      });
-      assert.equal(chipFits, true, "an unbroken node name cannot overflow the overview in a 280px conversation");
-      await chip.click();
+      await expect(page.locator(".conversation-pane").getByRole("button", { name: longName, exact: true })).toHaveCount(0);
+      await privateCard.click();
       const heading = page.getByRole("heading", { name: longName, exact: true });
       await heading.waitFor();
       assert.equal(await heading.getAttribute("title"), longName);
@@ -143,7 +105,7 @@ for (const [language, reducedMotion] of [["en", "no-preference"], ["zh-CN", "red
       assert.ok(headingBounds.x + headingBounds.width <= backBounds.x,
         "the long heading leaves the back button unobscured");
       await back.click();
-      await chip.waitFor();
+      await heading.waitFor({ state: "hidden" });
       const progress = page.getByRole("progressbar", { name: labels.progress });
       assert.equal(await progress.getAttribute("aria-valuemin"), "0");
       assert.equal(await progress.getAttribute("aria-valuemax"), "2");
@@ -166,10 +128,7 @@ for (const [language, reducedMotion] of [["en", "no-preference"], ["zh-CN", "red
 
       await page.locator('[data-run-id="details-approval"]').click();
       await page.getByRole("button", { name: labels.approve, exact: true }).waitFor();
-      await expect(page.locator(".plan-summary-stats")).toContainText(
-        language === "en" ? "All nodes share the workspace" : "全部共享工作区");
       await expect(privateCard).toHaveCount(0);
-      await assertOverviewVerticalSpacing(page);
       assert.equal(await page.getByRole("button", { name: labels.reject, exact: true }).isVisible(), true,
         "both approval actions use the selected language");
       await openMenu();
@@ -213,8 +172,7 @@ for (const [language, reducedMotion] of [["en", "no-preference"], ["zh-CN", "red
       await page.keyboard.press("Escape");
       await page.locator(".workbench-view-switcher button").first().click();
       await page.setViewportSize({ width: 500, height: 700 });
-      await chip.waitFor();
-      await assertOverviewVerticalSpacing(page);
+      await expect(page.locator(".conversation-pane")).toBeVisible();
       assert.deepEqual(errors, []);
     } finally {
       await context?.close();

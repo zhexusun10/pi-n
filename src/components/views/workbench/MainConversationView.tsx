@@ -6,7 +6,7 @@ import { motion } from "motion/react";
 import { t } from "../../../i18n";
 import type {
   ChatMessage, Config, Execution, PlanRouteType, PlanningSummary,
-  RuntimeActivity, SessionContext, Snapshot, TokenUsage, TranscriptItem, WorkspaceDirectory,
+  RuntimeActivity, SessionContext, Snapshot, TokenUsage, TranscriptItem,
 } from "../../../types";
 import type { PlanningTranscript } from "../../../services/planningTranscript";
 import { openingEdit } from "../../../services/conversationBranch";
@@ -33,13 +33,11 @@ import type { SerialTurn } from "../../../features/workbench/selectors/conversat
 import type { SteersForExecution } from "../../../features/workbench/selectors/transcriptSteers";
 import { WorkspaceDetailsPanel } from "./WorkspaceDetailsPanel";
 import { PlannerSessionDetails } from "./PlannerSessionDetails";
-import { ExecutionOverview } from "./ExecutionOverview";
 import { isWaitingForBackgroundJobs, nodeCompletionStatusText, plannerSteerLabel } from "./workbenchLabels";
 
 export interface MainConversationViewProps extends EditActions {
   state: Snapshot;
   config: Config;
-  repoInfo: WorkspaceDirectory | null;
   envOverrides: Record<string, string>;
   routeType: PlanRouteType;
   effectiveRouteType: PlanRouteType;
@@ -77,8 +75,6 @@ export interface MainConversationViewProps extends EditActions {
   compactingAttempts: Record<string, boolean>;
   activity: RuntimeActivity[];
   publicationWorkingLabel?: string;
-  hasCompletedPublication: boolean;
-  completed: number;
   footerSummaryActions: React.ReactNode;
   detailsPanelOpen: boolean;
   toggleDetailsPanel: () => void;
@@ -120,10 +116,6 @@ export interface MainConversationViewProps extends EditActions {
   transferLog?: React.ComponentProps<typeof ExecutionTranscript>["execution"];
   plannerTurnHistory: PlanningSummary[];
   planningFailure: string;
-  showExecutionOverview: boolean;
-  hidePlannerResultCards: boolean;
-  setSelected: (node: string) => void;
-  setSelectedMergerId: (id: string) => void;
   locked: boolean;
   followUpQueue?: Array<{ id: string; text: string; node?: string; timestamp: number }>;
   onCancelFollowUp?: (id: string) => void;
@@ -145,7 +137,6 @@ export interface MainConversationViewProps extends EditActions {
 export const MainConversationView: React.FC<MainConversationViewProps> = ({
   state,
   config,
-  repoInfo,
   envOverrides,
   routeType,
   effectiveRouteType,
@@ -183,8 +174,6 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   compactingAttempts,
   activity,
   publicationWorkingLabel,
-  hasCompletedPublication,
-  completed,
   footerSummaryActions,
   detailsPanelOpen,
   toggleDetailsPanel,
@@ -226,10 +215,6 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   transferLog,
   plannerTurnHistory,
   planningFailure,
-  showExecutionOverview,
-  hidePlannerResultCards,
-  setSelected,
-  setSelectedMergerId,
   editingMessage,
   editPrefillText,
   onEditPrefillTextChange,
@@ -563,18 +548,6 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
         <div ref={failureNoticeRef} className="planning-error-notice">
           <AlertCircle size={14} />
           <span>{planningFailure}</span>
-        </div>
-      )}
-
-      {showExecutionOverview && routeType === "graph" && (state.graph.nodes.length > 0 || hasCompletedPublication) && (
-        <div className={`planner-result-cards${hidePlannerResultCards ? " is-hidden" : ""}`}
-          aria-hidden={hidePlannerResultCards || undefined}
-          inert={hidePlannerResultCards ? true : undefined}>
-          <div className="planner-result-cards-inner">
-            <ExecutionOverview state={state} completed={completed}
-              hasCompletedPublication={hasCompletedPublication} repository={config?.repository || repoInfo?.path}
-              onSelectNode={id => { setSelected(id); setSelectedMergerId(""); }} />
-          </div>
         </div>
       )}
     </div>

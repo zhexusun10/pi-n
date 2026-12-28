@@ -91,6 +91,7 @@ async function setupContext({
   saveConfigError = null,
   probeBeforeSave = false,
   initialWindowShowFailures = 0,
+  gitRetryFixture = false,
   reducedMotion = "reduce",
   viewport = { width: 1440, height: 960 },
   deviceScaleFactor = 1,
@@ -102,7 +103,7 @@ async function setupContext({
     reducedMotion,
   });
 
-  await context.addInitScript(({ tauriMode, platformOverride, initialBackendResult, repository, autostartConfig, initialWindowShowFailures }) => {
+  await context.addInitScript(({ tauriMode, platformOverride, initialBackendResult, repository, autostartConfig, initialWindowShowFailures, gitRetryFixture }) => {
     if (platformOverride) {
       Object.defineProperty(navigator, "platform", { value: platformOverride.platform, configurable: true });
       Object.defineProperty(navigator, "userAgent", { value: platformOverride.userAgent, configurable: true });
@@ -153,6 +154,7 @@ async function setupContext({
     if (tauriMode) {
       const invokedCommands = [];
       let pendingResolvers = [];
+      let gitRetried = false;
       let nextMode = initialBackendResult;
       const autostartState = {
         enabled: Boolean(autostartConfig?.initialEnabled),
@@ -216,6 +218,12 @@ async function setupContext({
         },
         invoke(cmd, args) {
           invokedCommands.push(cmd);
+          if (gitRetryFixture && cmd === "git_bootstrap_status") return Promise.resolve(gitRetried
+            ? { phase: "ready", gitPath: "git.exe" } : { phase: "failed", error: "offline" });
+          if (gitRetryFixture && cmd === "retry_git_bootstrap") {
+            gitRetried = true;
+            return Promise.resolve({ phase: "downloading" });
+          }
           if (cmd === "plugin:app|version") return Promise.resolve("2.0.0");
           if (cmd === "plugin:updater|check") return window.__TEST_TAURI__.checkUpdate?.() ?? Promise.resolve(null);
           const keepAwake = window.__TEST_TAURI__.keepAwake;
@@ -322,7 +330,7 @@ async function setupContext({
         },
       };
     }
-  }, { tauriMode, platformOverride, initialBackendResult, repository, autostartConfig, initialWindowShowFailures });
+  }, { tauriMode, platformOverride, initialBackendResult, repository, autostartConfig, initialWindowShowFailures, gitRetryFixture });
 
   const startup = run === fast ? bootstrap : { ...bootstrap, snapshot: run, config: run.config,
     runs: [run.runId], conversations: fixtureSummaries([run]) };
@@ -1015,6 +1023,49 @@ test("desktop Retry alone does not advertise SSE on a polling-only backend", asy
   } finally { await context.close(); }
 });
 
+test("desktop Retry refreshes the model catalog even when the old response arrives last on the same port", async () => {
+  const { context, page, requests, pageErrors, epochFor } = await setupContext({
+    tauriMode: true, initialBackendResult: { kind: "ok", value: origin },
+    initialHostPreflight: { gitAvailable: true, platform: "windows" },
+  });
+  const held = Promise.withResolvers();
+  let reads = 0;
+  try {
+    await page.route("**/api/provider_auth", async route => {
+      const old = ++reads === 1;
+      if (old) await held.promise;
+      await route.fulfill({ headers: { "X-Pi-N-Instance": epochFor(origin) }, json: { result: {
+        ...catalog, models: [{ ...catalog.models[0], name: old ? "Retired Model" : "Current Model" }],
+      } } });
+    });
+    const first = page.waitForRequest("**/api/provider_auth");
+    await page.goto(origin, { waitUntil: "domcontentloaded" });
+    const pending = await first;
+    const composer = page.locator("textarea").first();
+    await composer.fill("unsent draft");
+    await page.waitForFunction(() => window.__TEST_EVENT_SOURCES__.at(-1)?.readyState === 1);
+    await page.evaluate(() => {
+      window.__TEST_TAURI__.setNextResult({ kind: "error", error: "backend already shut down" });
+      window.__TEST_EVENT_SOURCES__.at(-1).onerror({});
+    });
+    const retry = page.getByTestId("desktop-backend-status").getByRole("button", { name: "Retry" });
+    await retry.waitFor();
+    await page.evaluate(value => window.__TEST_TAURI__.setNextResult({ kind: "ok", value }), origin);
+    const recheck = page.waitForResponse("**/api/host_preflight");
+    await retry.click();
+    await recheck;
+    await page.getByTestId("composer-model-selector").getByText("Current Model", { exact: true }).waitFor();
+    held.resolve();
+    await (await pending.response())?.finished();
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    assert.equal(await page.locator(".prompt-box-model-trigger-name").innerText(), "Current Model");
+    assert.equal(await composer.inputValue(), "unsent draft");
+    assert.equal(reads, 2);
+    assert.equal(requests.filter(r => r.command === "bootstrap").length, 1);
+    assert.deepEqual(pageErrors, []);
+  } finally { held.resolve(); await context.close(); }
+});
+
 test("desktop Retry after bootstrap retires pending notification output and keeps fresh SSE callbacks", async () => {
   const { context, page, pageErrors, epochFor } = await setupContext({
     tauriMode: true, initialBackendResult: { kind: "ok", value: origin },
@@ -1079,6 +1130,24 @@ test("desktop Retry after bootstrap retires pending notification output and keep
     assert.equal(bootstraps, 1, "post-bootstrap Retry must not reinitialize the workspace");
     assert.deepEqual(pageErrors, []);
   } finally { blocked.resolve(); await context.close(); }
+});
+
+test("retrying Git provisioning resumes status reads and rechecks the current backend", async () => {
+  const { context, page, requests, pageErrors } = await setupContext({
+    tauriMode: true,
+    gitRetryFixture: true,
+    initialBackendResult: { kind: "ok", value: "http://127.0.0.1:45129" },
+    initialHostPreflight: { gitAvailable: false, platform: "windows" },
+    recheckHostPreflight: { gitAvailable: true, gitPath: "git.exe", platform: "windows" },
+  });
+  try {
+    await page.goto(origin);
+    const banner = page.getByTestId("host-preflight-status");
+    await banner.getByRole("button", { name: "Retry download" }).click();
+    await banner.waitFor({ state: "hidden" });
+    assert.equal(requests.filter(r => r.command === "host_preflight").length, 1);
+    assert.deepEqual(pageErrors, []);
+  } finally { await context.close(); }
 });
 
 test("first launch displays actionable Git / Xcode Command Line Tools diagnostic when host Git is absent and clears after Re-check", async () => {

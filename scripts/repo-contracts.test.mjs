@@ -843,7 +843,7 @@ test('generated TypeScript API contract exists and CI enforces npm run api:check
     '.github/workflows/planner-source.yml must run `npm run api:check` to keep Rust and TS wire contracts aligned');
 });
 
-test('UI contracts: Sidebar cards/controls and overview chips omit native title tooltips; modals use shared focus and motion', () => {
+test('UI contracts: Sidebar cards/controls omit native title tooltips; modals use shared focus and motion', () => {
   const sidebar = readFileSync(join(root, 'src/components/layout/Sidebar.tsx'), 'utf8');
   // Native HTML elements (<button>, <a>, <div>, <span>, <aside>, <li>) in Sidebar must not carry title= hover bubbles.
   const htmlElementTitleRegex = /<(?:button|a|div|span|aside|li)\b[^>]*\btitle\s*=/g;
@@ -851,11 +851,6 @@ test('UI contracts: Sidebar cards/controls and overview chips omit native title 
   assert.deepEqual(sidebarMatches, [],
     `Sidebar native elements must not add hover title= tooltips: ${sidebarMatches.join('; ')}`);
 
-  const overview = readFileSync(join(root, 'src/components/views/workbench/ExecutionOverview.tsx'), 'utf8');
-  const chipBlock = overview.match(/const renderSummaryNodeChip[\s\S]*?^\s*\};/m)?.[0] ?? '';
-  assert.ok(chipBlock.includes('className="node-chip"'), 'Expected renderSummaryNodeChip in ExecutionOverview.tsx');
-  assert.doesNotMatch(chipBlock, /\btitle\s*=/,
-    'ExecutionOverview node chips must not add hover title= tooltips');
 
   const componentsJson = JSON.parse(readFileSync(join(root, 'components.json'), 'utf8'));
   assert.equal(componentsJson.aliases?.ui, '@/components/ui');

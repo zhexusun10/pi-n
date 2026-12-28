@@ -4,7 +4,6 @@ import type { StreamingBehavior } from "./apiContract.generated";
 
 /** Browser-local UI preferences: never part of the Run snapshot or backend config. */
 export const AUTO_EXPAND_COT_KEY = "pi_n_auto_expand_cot_v1";
-export const EXECUTION_OVERVIEW_KEY = "pi_n_execution_overview_v1";
 const CODEX_USAGE_KEY = "pi_n_codex_usage_v1";
 const CLAUDE_USAGE_KEY = "pi_n_claude_usage_v1";
 const COMPOSER_BUTTONS_KEY = "pi_n_composer_buttons_v1";
@@ -330,45 +329,11 @@ export function useCompileModeHidden(): boolean {
   return useSyncExternalStore(subscribeToCompilePreferences, compileModeHidden, compileModeHidden);
 }
 
-/** Show the overview by default, but preserve an explicit opt-out. */
-export function readExecutionOverview(storage?: ReadableStorage): boolean {
-  try {
-    const value = readableStorage(storage)?.getItem(EXECUTION_OVERVIEW_KEY);
-    return value !== "0" && value !== "false";
-  } catch {
-    return true;
-  }
-}
-
-let executionOverview = readExecutionOverview();
 const compileListeners = new Set<() => void>();
-
-// Settings edits the saved choice, even when Compile temporarily masks it.
-export function executionOverviewPreference(): boolean {
-  return executionOverview;
-}
-
-export function executionOverviewEnabled(): boolean {
-  return !hideCompileMode && executionOverview;
-}
-
-export function setExecutionOverview(enabled: boolean, storage?: WritableStorage): void {
-  executionOverview = enabled;
-  try {
-    writableStorage(storage)?.setItem(EXECUTION_OVERVIEW_KEY, enabled ? "1" : "0");
-  } catch {
-    // Keep the choice for this session even if browser storage is blocked.
-  }
-  for (const listener of compileListeners) listener();
-}
 
 function subscribeToCompilePreferences(listener: () => void): () => void {
   compileListeners.add(listener);
   return () => { compileListeners.delete(listener); };
-}
-
-export function useExecutionOverview(): boolean {
-  return useSyncExternalStore(subscribeToCompilePreferences, executionOverviewEnabled, executionOverviewEnabled);
 }
 
 const CUSTOM_CODE_LANGUAGES = new Set<string>(["html", "css", "svg", "js", "glsl"]);

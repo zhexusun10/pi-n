@@ -811,7 +811,9 @@
 .landing-mode-measure {
   --prompt-mode-gap: 3px;
   transform-origin: right center;
-  display: inline-flex;
+  display: inline-grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
   align-items: stretch;
   background: var(--bg-surface);
   border: var(--border-width) solid var(--border-default, #E7E7E7);
@@ -839,12 +841,8 @@
 }
 
 .prompt-box-mode-option {
-  display: flex;
+  display: grid;
   min-width: 0;
-}
-
-.prompt-box-mode-option>.prompt-box-mode-btn {
-  flex-shrink: 0;
 }
 
 .prompt-box-mode-btn,
@@ -856,7 +854,7 @@
   font-family: inherit;
   font-weight: var(--font-weight-medium);
   color: var(--text-primary);
-  padding: 0 10px;
+  padding: 0 5px;
   border-radius: 9999px;
   cursor: pointer;
   line-height: 1;
@@ -874,8 +872,7 @@
   z-index: 1;
 }
 
-/* Reserve the selected label's width without changing inactive labels. Both
-   layers share one grid cell, so selection never changes the button geometry. */
+/* Size both columns from the widest semibold label, even when inactive. */
 .prompt-box-mode-btn::before,
 .landing-mode-measure > span::before {
   content: attr(data-label);
@@ -886,8 +883,7 @@
 }
 
 .prompt-box-container.compact .prompt-box-mode-btn {
-  font-size: 12px;
-  padding: 0 8px;
+  padding: 0 4px;
 }
 
 .prompt-box-mode-btn:not(.active):hover {
@@ -956,7 +952,7 @@
   .landing-mode-measure > span,
   .prompt-box-container.compact .prompt-box-mode-btn {
     font-size: 11px;
-    padding: 0 5px;
+    padding: 0 2px;
   }
 }
 

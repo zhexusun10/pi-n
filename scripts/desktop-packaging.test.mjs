@@ -447,6 +447,18 @@ test('desktop staging uses the current native Cargo output when a previous tripl
   assert.equal(backendReleaseBinary(target, { ...env, CARGO_BUILD_TARGET: target.rustTriple }), triple);
 });
 
+test('relocated public engine can open A2A storage with no checkout dependencies', t => {
+  const runtime = tempDir(t);
+  stageDesktopEngine(root, runtime);
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    await import('./engine/a2a/server.mjs');
+    const { TaskStore } = await import('./engine/a2a/store.mjs');
+    const store = new TaskStore(':memory:');
+    store.close();
+    await import('./engine/acp/settings.mjs');
+  `], { cwd: runtime, env: { ...process.env, NODE_PATH: '', NODE_OPTIONS: '' } });
+});
+
 test('desktop staging rejects Windows resources missing the ACP launcher or lazy transport dependencies', t => {
   const resourcesDir = tempDir(t);
   const runtime = join(resourcesDir, 'runtime');

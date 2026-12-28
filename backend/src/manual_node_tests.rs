@@ -289,19 +289,13 @@ fn manual_node_confirmation_cannot_authorize_a_later_shared_repair() {
     rt.set_route("graph").unwrap();
     rt.approve().unwrap();
     let owner = rt.jobs().unwrap().remove(0);
-    rt.finish(&owner.execution, Ok((String::new(), "first".into())))
-        .unwrap();
+    rt.finish_test_turn(&owner, "first");
     let review = rt.jobs().unwrap().remove(0);
     let mut add = request(None, Some("owner"), false);
     add.confirmed_completed = confirmed(&rt, &["owner"]);
-    rt.finish(
-        &review.execution,
-        Ok((String::new(), "fix this\n<FEEDBACK>".into())),
-    )
-    .unwrap();
+    rt.finish_test_turn(&review, "fix this\n<FEEDBACK>");
     let repair = rt.jobs().unwrap().remove(0);
-    rt.finish(&repair.execution, Ok((String::new(), "repaired".into())))
-        .unwrap();
+    rt.finish_test_turn(&repair, "repaired");
     rt.state = rt.store.load(&rt.state.run_id).unwrap();
     let before = rt.state.events.len();
     assert_eq!(

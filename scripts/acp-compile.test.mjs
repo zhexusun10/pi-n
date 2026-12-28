@@ -97,7 +97,7 @@ test('ACP Compile previews do not invent full files, inline images or a second t
 
 test('ACP cancellation records only dispatched tools and never leaves historical tools running', async () => {
   const { Turn, replay } = await import('../engine/acp/content.mjs');
-  const { finishPlannerCalls } = await import('../engine/acp/compile.mjs');
+  const { finishPlannerTurn, plannerEvent } = await import('../engine/acp/compile.mjs');
   const turn = new Turn();
   const call = { type: 'toolCall', id: 'run', name: 'bash', arguments: { command: 'long-running' } };
   const history = [{ message: { role: 'assistant', content: [call], stopReason: 'toolUse' } }];
@@ -107,9 +107,14 @@ test('ACP cancellation records only dispatched tools and never leaves historical
   Array.from(turn.updates('.', { type: 'message_update', assistantMessageEvent: {
     type: 'toolcall_start', id: 'pending', toolName: 'read',
   } }));
+  const plans = [];
+  const session = { options: { v2: true }, async update(update) { plans.push(update.plan.entries); } };
+  await plannerEvent(session, {}, turn, { type: 'progress', phase: 'execution',
+    nodes: [{ id: 'first', status: 'completed' }, { id: 'next', status: 'running' }] });
   turn.cancellation.abort();
   assert.deepEqual([...replay('.', history)].map(u => u.status), ['in_progress', 'failed']);
-  finishPlannerCalls(turn);
+  await finishPlannerTurn(session, turn);
+  assert.deepEqual(plans.at(-1).map(entry => entry.status), ['completed', 'cancelled', 'cancelled']);
   assert.equal(history.length, 2);
   assert.deepEqual([...replay('.', history, true)].map(u => u.status), ['in_progress', 'cancelled']);
   assert.deepEqual([...replay('.', history)].map(u => u.status), ['in_progress', 'failed']);
@@ -117,6 +122,13 @@ test('ACP cancellation records only dispatched tools and never leaves historical
 
 test('ACP v2 Compile gates the entire turn and resumes the same Planner messages without rerunning them', { timeout: 45000 }, async t => {
   const f = await fixture();
+  const config = join(f.agent, 'models.json');
+  const models = JSON.parse(readFileSync(config, 'utf8'));
+  for (const model of models.providers.fixture.models) {
+    model.cost = { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 };
+  }
+  writeFileSync(config, JSON.stringify(models));
+  f.usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 };
   const api = await connect(f, 2);
   t.after(async () => { try { await api.close(); } finally { await f.close(); } });
   const project = { cwd: f.project };
@@ -132,6 +144,9 @@ test('ACP v2 Compile gates the entire turn and resumes the same Planner messages
   const receipt = await api.call('session/prompt', prompt);
   await t.waitFor(() => assert.equal(api.updates.at(-1)?.stopReason, 'end_turn'), { timeout: 20000 });
   assert.equal(reply(api), 'Planner:continued');
+  const cost = () => api.updates.findLast(u => u.sessionUpdate === 'usage_update').cost.amount;
+  const firstCost = cost();
+  assert.ok(firstCost > 0);
   const answer = api.updates.find(u => u.sessionUpdate === 'agent_message_chunk').messageId;
   assert.ok(!api.updates.some(u => u.sessionUpdate === 'cursor_update'));
   await api.call('session/close', { sessionId });
@@ -146,6 +161,11 @@ test('ACP v2 Compile gates the entire turn and resumes the same Planner messages
   assert.equal(f.requests.length, 1);
   const bash = f.requests[0].tools.find(tool => tool.function.name === 'bash').function;
   assert.equal(Object.hasOwn(bash.parameters.properties, 'background'), true);
+  api.updates.length = 0;
+  await ask(api, sessionId, 'second question');
+  await t.waitFor(() => assert.equal(api.updates.at(-1)?.stopReason, 'end_turn'), { timeout: 20000 });
+  assert.equal(api.updates.at(-1).usage.totalTokens, 15);
+  assert.equal(cost(), firstCost * 2);
 });
 
 test('ACP v2 Compile replays nested Planner calls and their success and failure bodies once', { timeout: 45000 }, async t => {
@@ -269,7 +289,8 @@ test('ACP Compile auto-approves real graphs and only streams Planner, including 
     assert.doesNotMatch(JSON.stringify(f.requests.at(-1).messages), /compile-proof|Planner:reviewed/);
     await set('mode', 'compile');
     await set('model', 'fixture/small');
-    await ask(api, sessionId, 'follow-up');
+    const followReply = await ask(api, sessionId, 'follow-up');
+    assert.equal(followReply.usage.totalTokens, response.usage.totalTokens + 15, 'v1 reports the restored Compile total');
     const follow = f.requests.at(-1);
     assert.equal(follow.model, 'small');
     assert.match(JSON.stringify(follow.messages), /Planner:reviewed/);
@@ -346,11 +367,13 @@ test('ACP Compile limits client MCP to Planner and reuses the authorized runtime
   assert.equal(existsSync(marker), false);
   f.allow = true;
   await ask(api, sessionId, 'compile-proof');
-  const slot = join(f.agent, 'acp-compile', sessionId, 'slot-0');
-  const owner = readdirSync(slot);
-  assert.equal(owner.length, 1);
+  const slot = join(f.agent, 'acp-runtime', 'slot-0');
+  // The parked lease changes its timestamp but keeps the same worker ID.
+  const owner = () => readdirSync(slot).map(name => name.split('.idle.')[0]);
+  const first = owner();
+  assert.equal(first.length, 1);
   await ask(api, sessionId, 'follow-up');
-  assert.deepEqual(readdirSync(slot), owner);
+  assert.deepEqual(owner(), first);
   assert.equal(api.approvals.length, 3);
   assert.equal(readFileSync(marker, 'utf8'), 'not-in-history-${HOME}');
   assert.doesNotMatch(JSON.stringify([api.updates, api.approvals]), /not-in-history/);
@@ -477,8 +500,12 @@ test('ACP cancellation stops an executing graph, and a new Planner revision can 
   const pending = ask(api, sessionId, 'compile-proof hold-node');
   await Promise.race([f.waiting, pending.then(() => assert.fail('Must wait for the running node'))]);
   assert.equal(reply(api), 'Planner:startingPlanner:planned');
+  const latestPlan = () => api.updates.findLast(u => u.sessionUpdate === 'plan')?.entries;
+  await t.waitFor(() => assert.ok(latestPlan()?.some(e => e.status === 'in_progress')));
   await api.cancel(sessionId);
   assert.equal((await pending).stopReason, 'cancelled');
+  assert.ok(latestPlan().every(e => e.status !== 'in_progress'));
+  assert.match(latestPlan().at(-1).content, /cancelled/);
   assert.ok(!existsSync(join(f.project, 'compiled.txt')));
   assert.doesNotMatch(reply(api), /started|private|reviewed/);
   assert.equal((await ask(api, sessionId, 'clarify again')).stopReason, 'end_turn');

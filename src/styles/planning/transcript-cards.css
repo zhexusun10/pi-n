@@ -40,8 +40,7 @@
 }
 
 .conversation-pane .chat-messages-stream,
-.conversation-pane .initial-query-scroll>div:not(.chat-messages-stream),
-.conversation-pane .plan-summary-card {
+.conversation-pane .initial-query-scroll>div:not(.chat-messages-stream) {
   max-width: var(--conversation-content-max-width, 800px);
   margin-left: auto;
   margin-right: auto;
@@ -80,7 +79,6 @@
 .workbench.historical-settled:not(.was-live-planning) .serial-execution-panel,
 .workbench.historical-settled:not(.was-live-planning) .pane-bottom-chat,
 .workbench.historical-settled:not(.was-live-planning) .chat-message-row,
-.workbench.historical-settled:not(.was-live-planning) .plan-summary-card,
 .workbench.historical-settled:not(.was-live-planning) .thinking-card,
 .workbench.historical-settled:not(.was-live-planning) .compacted-card,
 .workbench.historical-settled:not(.was-live-planning) .transcript-notice-card,

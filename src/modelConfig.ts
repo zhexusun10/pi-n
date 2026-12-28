@@ -1,6 +1,6 @@
 import { THINKING_LEVELS } from "../engine/contracts/run-vocabulary.generated";
 import { t } from "./i18n";
-import type { Config, ConversationModelConfig, Execution, ModelRole, NodeState, RoleModelConfig, ThinkingLevel } from "./types";
+import { defaultConfig, DEFAULT_THINKING, type Config, type ConversationModelConfig, type Execution, type ModelRole, type NodeState, type RoleModelConfig, type ThinkingLevel } from "./types";
 import type { ProviderCatalog } from "./services/providerAuth";
 
 // Shared by Settings and /model: no result cap, and newer numeric versions
@@ -52,36 +52,45 @@ export function thinkingLevelLabel(level: ThinkingLevel): string {
   }
 }
 
+// Unknown capabilities preserve the requested level. Only Pi's catalog can
+// tell us whether a remembered choice has an equivalent on this model.
+export function supportedThinkingLevel(
+  requested: ThinkingLevel,
+  levels?: ThinkingLevel[],
+  fallbacks?: Partial<Record<ThinkingLevel, ThinkingLevel>>,
+): ThinkingLevel | null {
+  if (!levels?.length || levels.includes(requested)) return requested;
+  const fallback = fallbacks?.[requested];
+  return fallback && levels.includes(fallback) ? fallback : null;
+}
+
 export function defaultRoleThinkingLevel(
   role: ModelRole,
   levels?: ThinkingLevel[],
+  fallbacks?: Partial<Record<ThinkingLevel, ThinkingLevel>>,
 ): ThinkingLevel {
-  const supported = levels && levels.length > 0
-    ? THINKING_LEVEL_SCALE.filter(l => levels.includes(l))
-    : [];
+  const preferred = DEFAULT_THINKING[role];
+  const resolved = supportedThinkingLevel(preferred, levels, fallbacks);
+  if (resolved) return resolved;
+  const supported = THINKING_LEVEL_SCALE.filter(level => levels?.includes(level));
+  return supported.filter(level => THINKING_LEVEL_SCALE.indexOf(level) < THINKING_LEVEL_SCALE.indexOf(preferred)).at(-1)
+    ?? supported[0] ?? preferred;
+}
 
-  if (supported.length === 0) {
-    if (role === "planner") return "high";
-    return "low";
-  }
+type ThinkingCapabilities = Pick<ProviderCatalog["models"][number], "thinkingLevels" | "thinkingLevelFallbacks">;
 
-  const n = supported.length;
-  if (role === "planner") {
-    // Planner 默认为最高可用的等级
-    return supported[n - 1];
-  }
-
-  // Node Agent 默认最高可用等级的低一档（若只有一档则使用该档）
-  return n >= 2 ? supported[n - 2] : supported[0];
+export function resolveModelThinkingLevel(role: ModelRole, level: ThinkingLevel, model?: ThinkingCapabilities): ThinkingLevel {
+  return supportedThinkingLevel(level, model?.thinkingLevels, model?.thinkingLevelFallbacks)
+    ?? defaultRoleThinkingLevel(role, model?.thinkingLevels, model?.thinkingLevelFallbacks);
 }
 
 /** Project one conversation's saved selection onto the shared settings object. */
 export function applyModelConfig(config: Config, settings: ConversationModelConfig | null | undefined): Config {
   return {
     ...config,
-    model: settings?.model ?? "",
-    thinkingLevel: settings?.thinkingLevel ?? "low",
-    roleModels: settings?.roleModels,
+    model: settings?.model ?? defaultConfig.model,
+    thinkingLevel: settings?.thinkingLevel ?? defaultConfig.thinkingLevel,
+    roleModels: settings ? settings.roleModels : defaultConfig.roleModels,
   };
 }
 
@@ -96,41 +105,27 @@ export function providerIdForModel(model: string, providers: ReadonlyArray<{ id:
     ?? "";
 }
 
-export function roleModelConfig(config: Config, role: ModelRole, envOverrides: Record<string, string> = {}): Required<RoleModelConfig> {
-  const settings = config.roleModels?.[role];
-  const envLevel = envOverrides[`${role}Thinking`];
-  if (envLevel) {
-    return {
-      model: envOverrides[role]?.trim() || settings?.model?.trim() || config.model.trim(),
-      thinkingLevel: envLevel as ThinkingLevel,
-    };
-  }
-  if (settings?.thinkingLevel) {
-    return {
-      model: envOverrides[role]?.trim() || settings.model?.trim() || config.model.trim(),
-      thinkingLevel: settings.thinkingLevel,
-    };
-  }
-  const defaultLevel: ThinkingLevel =
-    role === "planner"
-      ? (config.thinkingLevel && config.thinkingLevel !== "low" ? config.thinkingLevel : "high")
-      : config.thinkingLevel || "low";
+export function roleModelConfig(config: Config, role: ModelRole | "merger", envOverrides: Record<string, string> = {}): Required<RoleModelConfig> {
+  // Merger inherits the effective Node profile field by field, before Pi
+  // applies the selected model's capabilities. It is never a saved role.
+  const base = role === "merger" ? "nodeAgent" : role;
+  const settings = config.roleModels?.[base];
+  const override = (suffix: "" | "Thinking") => envOverrides[role + suffix]?.trim()
+    || (role === "merger" ? envOverrides[base + suffix]?.trim() : undefined);
   return {
-    model: envOverrides[role]?.trim() || settings?.model?.trim() || config.model.trim(),
-    thinkingLevel: defaultLevel,
+    model: override("") || settings?.model?.trim() || config.model.trim(),
+    thinkingLevel: (override("Thinking") as ThinkingLevel | undefined)
+      || settings?.thinkingLevel || config.thinkingLevel || DEFAULT_THINKING[base],
   };
 }
 
 export function updateRoleModelConfig(config: Config, role: ModelRole, patch: Partial<RoleModelConfig>): Config {
-  const current = config.roleModels?.[role] ?? {
-    model: role === "nodeAgent" ? config.model : "",
-    thinkingLevel: roleModelConfig(config, role).thinkingLevel,
-  };
-  const settings = { ...current, ...patch };
+  // Keep omitted fields inherited. Process overrides and capability fallbacks
+  // describe execution, not a new model selection.
+  const settings = { model: "", ...config.roleModels?.[role], ...patch };
   return {
     ...config,
-    // Node Agent also supplies the shared defaults inherited by Merger.
-    ...(role === "nodeAgent" ? { model: settings.model, thinkingLevel: settings.thinkingLevel ?? config.thinkingLevel } : {}),
+    ...(role === "nodeAgent" ? { model: patch.model ?? config.model, thinkingLevel: patch.thinkingLevel ?? config.thinkingLevel } : {}),
     roleModels: { ...config.roleModels, [role]: settings },
   };
 }
@@ -138,40 +133,14 @@ export function updateRoleModelConfig(config: Config, role: ModelRole, patch: Pa
 // Project a settings draft using Pi's own clamping results. Unknown capabilities
 // leave saved values untouched, including unavailable or retired models.
 export function normalizeModelThinkingLevels(config: Config, catalog?: ProviderCatalog): Config {
-  const resolved = new Map<ModelRole, ThinkingLevel>();
-  for (const { id } of modelRoles) {
-    const roleConfig = config.roleModels?.[id];
-    const settings = roleModelConfig(config, id);
-    const model = catalog?.models.find(item => `${item.provider}/${item.id}` === settings.model);
-    const levels = model?.thinkingLevels;
-    let level: ThinkingLevel;
-    if (roleConfig?.thinkingLevel) {
-      level = roleConfig.thinkingLevel;
-      if (levels?.length && !levels.includes(level)) {
-        const fallback = model?.thinkingLevelFallbacks?.[level];
-        if (fallback && levels.includes(fallback)) level = fallback;
-        else level = defaultRoleThinkingLevel(id, levels);
-      }
-    } else if ((id === "nodeAgent" || config.thinkingLevel === "off") && config.thinkingLevel && config.thinkingLevel !== "low") {
-      level = config.thinkingLevel;
-      if (levels?.length && !levels.includes(level)) {
-        const fallback = model?.thinkingLevelFallbacks?.[level];
-        if (fallback && levels.includes(fallback)) level = fallback;
-        else level = defaultRoleThinkingLevel(id, levels);
-      }
-    } else {
-      level = levels?.length
-        ? defaultRoleThinkingLevel(id, levels)
-        : settings.thinkingLevel;
-    }
-    resolved.set(id, level);
-  }
   let normalized = config;
-  // Resolve every role against the original intent before updating the shared
-  // default; otherwise clamping Node Agent could change another model's intent.
+  // Read intent from the original config, not the shared level after Node
+  // was clamped. An inheriting Planner may support a different set of levels.
   for (const role of ["nodeAgent", "planner"] as const) {
-    const thinkingLevel = resolved.get(role);
-    if (thinkingLevel && thinkingLevel !== roleModelConfig(normalized, role).thinkingLevel) {
+    const settings = roleModelConfig(config, role);
+    const model = catalog?.models.find(item => `${item.provider}/${item.id}` === settings.model);
+    const thinkingLevel = resolveModelThinkingLevel(role, settings.thinkingLevel, model);
+    if (thinkingLevel !== roleModelConfig(normalized, role).thinkingLevel) {
       normalized = updateRoleModelConfig(normalized, role, { thinkingLevel });
     }
   }
@@ -209,20 +178,15 @@ export function resolveExecutionModelAndThinking(
   envOverrides: Record<string, string> = {},
   nodeModelConfig?: RoleModelConfig
 ): { model: string; thinkingLevel: string } {
-  const nodeSettings = (!isMerger && nodeModelConfig) || config.roleModels?.nodeAgent;
-  const configModel = isMerger
-    ? (envOverrides.merger?.trim() || envOverrides.nodeAgent?.trim() || nodeSettings?.model?.trim() || config.model?.trim() || "")
-    : (envOverrides.nodeAgent?.trim() || nodeSettings?.model?.trim() || config.model?.trim() || "");
-
-  const configThinking = isMerger
-    ? (envOverrides.mergerThinking?.trim() || envOverrides.nodeAgentThinking?.trim() || nodeSettings?.thinkingLevel || config.thinkingLevel || "low")
-    : (envOverrides.nodeAgentThinking?.trim() || nodeSettings?.thinkingLevel || config.thinkingLevel || "low");
-
   // Durable execution metrics record what actually ran after transcripts are
   // stripped; never substitute the settings newly saved for a future retry.
+  const running = execution.status === "running" ? roleModelConfig(
+    !isMerger && nodeModelConfig ? { ...config, roleModels: { ...config.roleModels, nodeAgent: nodeModelConfig } } : config,
+    isMerger ? "merger" : "nodeAgent", envOverrides,
+  ) : undefined;
   return {
-    model: execution.metrics?.model || (execution.status === "running" ? configModel : "") || t("未设置模型"),
-    thinkingLevel: execution.metrics?.thinkingLevel || (execution.status === "running" ? configThinking : ""),
+    model: execution.metrics?.model || running?.model || t("未设置模型"),
+    thinkingLevel: execution.metrics?.thinkingLevel || running?.thinkingLevel || "",
   };
 }
 

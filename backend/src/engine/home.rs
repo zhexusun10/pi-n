@@ -157,7 +157,6 @@ fn launch(
     }
     // Skip CLI history lookup. The home host gives the SDK this directory
     // for its first-message flush and checks it again at Run admission.
-    bind_session_environment(&mut command, &[]);
     command.args([
         "--pi-n-home",
         "--mode",
@@ -170,8 +169,8 @@ fn launch(
         "--offline",
         "--session-dir",
     ]).arg(crate::native::host_path(&directory));
+    launch::bind_session(&mut command, role, Some(&slot.repository), &[]);
     command.env("PI_N_MODE", if role == PiRole::Planner { "planner" } else { "node" });
-    role.bind_project(&mut command, Some(&slot.repository));
     if role == PiRole::Planner || slot.repository.as_os_str().is_empty() {
         command.arg("--no-context-files");
     }

@@ -152,7 +152,7 @@ fn assert_admitted_source(runtime: &Runtime, job: &Job) {
     }
 }
 
-fn prepare_edit_job(runtime: &mut Runtime, job: &mut Job) {
+fn prepare_edit_job(runtime: &mut Runtime, job: &Job) {
     assert_admitted_source(runtime, job);
     if !runtime.is_serial() && !job.source_direct {
         let root = runtime.root.clone();
@@ -208,6 +208,44 @@ fn record_pi_turn(runtime: &mut Runtime, job: &Job, answer: &str) {
     }
     let text = append_pi_turn(runtime, job, answer);
     runtime.emit(EventKind::Output { execution_id: e.id.clone(), text }).unwrap();
+}
+
+impl Runtime {
+    /// Simulate Pi for tests that dispatch jobs without running the worker.
+    /// A resumed turn appends to its original writer; a fork first inherits history.
+    pub(crate) fn simulate_pi_turn(&self, job: &Job, answer: &str) {
+        if let Some(source) = &job.session_fork {
+            crate::session_branch::fork_session(
+                &self.root.join("sessions").join(&source.id),
+                &source.session_id,
+                Path::new(&source.worktree),
+                &self.node_session_directory(&job.execution).unwrap(),
+                &job.execution.session_id,
+                Path::new(&job.execution.worktree),
+            ).unwrap();
+        }
+        feedback_continuation::record_feedback_input(&self.root, job).unwrap();
+        append_pi_turn(self, job, answer);
+    }
+
+    /// These process fixtures exercise workspace preparation (including forks
+    /// and feedback boundaries), but emit just the answer instead of running Pi.
+    #[cfg(feature = "fixture")]
+    pub(crate) fn finish_scripted_worker(&mut self, job: &Job, result: NodeResult) {
+        if let Ok((_, answer)) = &result {
+            append_pi_turn(self, job, answer);
+        }
+        self.finish(&job.execution, result).unwrap();
+    }
+
+    /// Model a successful worker, including the private checkout and sealed
+    /// environment evidence when the Run uses managed workspaces.
+    pub(crate) fn finish_test_turn(&mut self, job: &Job, answer: &str) {
+        prepare_edit_job(self, job);
+        self.simulate_pi_turn(job, answer);
+        let head = seal_test_result(self, job, &job.task);
+        self.finish(&job.execution, Ok((head, answer.into()))).unwrap();
+    }
 }
 
 /// Persist the real receipt even when the worker's Output never arrives.
@@ -273,11 +311,11 @@ fn finish_retained_turn(runtime: &mut Runtime, job: &Job) -> String {
 }
 
 /// Managed publication requires the same sealed result as a retained turn.
-fn finish_prepared_turn(runtime: &mut Runtime, job: &Job, value: &str) -> String {
+fn seal_test_result(runtime: &Runtime, job: &Job, value: &str) -> String {
     let execution = &job.execution;
     let path = Path::new(&execution.worktree);
     let source = Path::new(&job.config.repository);
-    let head = if job.source_direct {
+    if job.source_direct {
         String::new()
     } else {
         fs::write(path.join(format!("{}.txt", execution.node)), value).unwrap();
@@ -288,11 +326,15 @@ fn finish_prepared_turn(runtime: &mut Runtime, job: &Job, value: &str) -> String
             store.seal(path, &input, &head).unwrap();
         }
         head
-    };
+    }
+}
+
+fn finish_prepared_turn(runtime: &mut Runtime, job: &Job, value: &str) -> String {
+    let head = seal_test_result(runtime, job, value);
     runtime
-        .finish(execution, Ok((head.clone(), "completed".into())))
+        .finish(&job.execution, Ok((head.clone(), "completed".into())))
         .unwrap();
-    assert_eq!(runtime.state.nodes[&execution.node].status, "completed");
+    assert_eq!(runtime.state.nodes[&job.execution.node].status, "completed");
     head
 }
 

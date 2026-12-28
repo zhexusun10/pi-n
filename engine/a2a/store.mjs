@@ -6,10 +6,22 @@ import { Message, Task, TaskState } from '@a2a-js/sdk';
 import { InMemoryTaskStore } from '@a2a-js/sdk/server';
 import { RequestMalformedError } from '@a2a-js/sdk/errors';
 import { resolveAgentDir } from '../agent-dir.mjs';
-import { claimWorker } from '../headless/lease.mjs';
+import { claimWriter } from '../headless/lease.mjs';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const pending = state => state === TaskState.TASK_STATE_WORKING || state === TaskState.TASK_STATE_SUBMITTED;
+// The task status is authoritative. The SQLite flag is only its recovery
+// index and must agree on admission, checkpoint and load.
+function activity(state) {
+  switch (state) {
+    case TaskState.TASK_STATE_WORKING:
+    case TaskState.TASK_STATE_SUBMITTED: return 1;
+    case TaskState.TASK_STATE_COMPLETED:
+    case TaskState.TASK_STATE_CANCELED:
+    case TaskState.TASK_STATE_FAILED:
+    case TaskState.TASK_STATE_REJECTED: return 0;
+    default: throw new Error('Invalid stored A2A task status');
+  }
+}
 
 // Each CLI listener has one authenticated principal. A changed credential,
 // workspace or role must not grant access to another listener's history.
@@ -18,7 +30,8 @@ export class TaskStore {
     if (!cwd) return new TaskStore(':memory:');
     const dir = join(directory ?? resolveAgentDir(), 'a2a-state', digest([cwd, mode, token]));
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const lease = await claimWorker(1, dir);
+    const lease = await claimWriter(dir, 'tasks.sqlite',
+      () => new Error('Another A2A listener owns this task history'));
     try { return new TaskStore(join(dir, 'tasks.sqlite'), lease); }
     catch (error) { lease.release(); throw error; }
   }
@@ -40,8 +53,8 @@ export class TaskStore {
       if (db.prepare('PRAGMA user_version').get().user_version !== 1) throw new Error('Unsupported A2A history format');
       // An interrupted task may already have changed files. Preserve its
       // receipt and partial output; never redispatch it during recovery.
-      const interrupted = db.prepare('SELECT id,body FROM tasks WHERE active=1').all();
-      db.exec('BEGIN');
+      db.exec('BEGIN IMMEDIATE');
+      const interrupted = db.prepare('SELECT id,active,body FROM tasks WHERE active=1').all();
       for (const row of interrupted) {
         const task = this.decode(row);
         task.status = Task.fromJSON({ status: { state: 'TASK_STATE_FAILED', timestamp: new Date().toISOString(),
@@ -53,9 +66,37 @@ export class TaskStore {
     } catch (error) { db.close(); throw error; }
   }
 
+  // The SDK may still be committing terminal events after returnImmediately
+  // has sent its HTTP response. Drain by receipt, not by event-loop timing.
+  async drain() {
+    await Promise.all([...this.completions.values()].map(entry => entry.promise));
+  }
+
   close() {
-    this.db.close();
-    this.lease?.release();
+    if (this.completions.size) this.failWrites();
+    try { this.db.close(); }
+    finally { this.lease?.release(); }
+  }
+
+  assertWritable() {
+    if (this.writeFailure) throw this.writeFailure;
+  }
+
+  commit(operation) {
+    this.assertWritable();
+    try { return operation(); }
+    catch (cause) { throw this.failWrites(cause); }
+  }
+
+  failWrites(cause) {
+    // The durable receipt remains active for interrupted-task recovery.
+    // Reject new work and unblock retries without claiming a terminal state.
+    this.writeFailure ??= new Error('A2A history write failed. Check storage and restart the listener.', { cause });
+    for (const { ready } of this.reservations.values()) ready.resolve(null);
+    this.reservations.clear();
+    for (const completion of this.completions.values()) completion.resolve();
+    this.completions.clear();
+    return this.writeFailure;
   }
 
   session(contextId, control) {
@@ -63,19 +104,25 @@ export class TaskStore {
     if (!row) {
       if (control) throw new Error('Unknown Compile context');
       row = { session: randomUUID(), initialized: 0 };
-      this.db.prepare('INSERT INTO contexts VALUES(?,?,0)').run(contextId, row.session);
+      this.commit(() => this.db.prepare('INSERT INTO contexts VALUES(?,?,0)').run(contextId, row.session));
     }
-    if (!/^[a-f0-9-]{36}$/.test(row.session)) throw new Error('Unsupported A2A session binding');
+    if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(row.session) || ![0, 1].includes(row.initialized)) {
+      throw new Error('Unsupported A2A session binding');
+    }
     return { id: row.session, initialized: Boolean(row.initialized) };
   }
 
   initialized(contextId) {
-    this.db.prepare('UPDATE contexts SET initialized=1 WHERE id=?').run(contextId);
+    this.commit(() => {
+      const { changes } = this.db.prepare('UPDATE contexts SET initialized=1 WHERE id=?').run(contextId);
+      if (!changes) throw new Error('Missing A2A context binding');
+    });
   }
 
   // Reserve before the SDK allocates a task ID. Concurrent retries wait only
   // for admission; after that the durable receipt is the single authority.
   reserve(raw) {
+    this.assertWritable();
     const message = Message.fromJSON(raw);
     const key = message.messageId;
     const signature = digest([message.contextId, message.parts.map(p => p.content.value), message.referenceTaskIds]);
@@ -97,19 +144,32 @@ export class TaskStore {
   admit(task, messageId) {
     const reservation = this.reservations.get(messageId);
     if (!reservation) throw new Error('Missing A2A admission');
-    this.db.prepare('INSERT INTO tasks VALUES(?,?,?,1,?)')
-      .run(task.id, messageId, reservation.signature, JSON.stringify(Task.toJSON(task)));
+    if (!activity(task.status?.state)) throw new Error('Expected an active A2A task');
+    this.commit(() => this.db.prepare('INSERT INTO tasks VALUES(?,?,?,1,?)')
+      .run(task.id, messageId, reservation.signature, JSON.stringify(Task.toJSON(task))));
     this.completions.set(task.id, Promise.withResolvers());
     this.reservations.delete(messageId);
     reservation.ready.resolve(task.id);
   }
 
-  async wait(id) { await this.completions.get(id)?.promise; }
+  running(id) { return this.completions.has(id); }
+
+  async wait(id) {
+    await this.completions.get(id)?.promise;
+    this.assertWritable();
+  }
 
   /** @returns {import('@a2a-js/sdk').Task} */
   decode(row) {
-    const task = Task.fromJSON(JSON.parse(row.body));
-    if (!task.id || task.id !== row.id || !task.contextId || !task.status?.state) throw new Error('Invalid stored A2A task');
+    const body = JSON.parse(row.body);
+    // The SDK accepts unknown enum values and coerces identifiers. A
+    // recovery index is not evidence that a contradictory body may be
+    // overwritten. Reject the entire recovery transaction on disagreement.
+    const task = Task.fromJSON(body);
+    if (!task.id || body.id !== row.id || !task.contextId || body.contextId !== task.contextId ||
+        row.active !== activity(task.status?.state)) {
+      throw new Error('Invalid stored A2A task');
+    }
     return task;
   }
 
@@ -118,11 +178,12 @@ export class TaskStore {
 
   /** @returns {import('@a2a-js/sdk').Task | undefined} */
   read(id) {
-    const row = this.db.prepare('SELECT id,body FROM tasks WHERE id=?').get(id);
+    const row = this.db.prepare('SELECT id,active,body FROM tasks WHERE id=?').get(id);
+    if (row?.active) this.assertWritable(); // never report a stale running state after write loss
     return row && this.decode(row);
   }
 
-  async save(task) { this.write(task); }
+  async save(task) { this.commit(() => this.write(task)); }
 
   write(task) {
     const stored = Task.toJSON(task);
@@ -130,9 +191,10 @@ export class TaskStore {
     if (answer?.parts?.length > 1) {
       answer.parts = [{ ...answer.parts[0], text: answer.parts.map(p => p.text).join('') }];
     }
-    const active = pending(task.status.state);
-    this.db.prepare('UPDATE tasks SET active=?,body=? WHERE id=? AND active=1')
-      .run(Number(active), JSON.stringify(stored), task.id);
+    const active = activity(task.status?.state);
+    const { changes } = this.db.prepare('UPDATE tasks SET active=?,body=? WHERE id=? AND active=1')
+      .run(active, JSON.stringify(stored), task.id);
+    if (!changes && this.running(task.id)) throw new Error('Missing A2A admission receipt');
     if (!active) {
       this.completions.get(task.id)?.resolve();
       this.completions.delete(task.id);

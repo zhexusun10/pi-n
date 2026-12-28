@@ -205,12 +205,6 @@ export function usePlannerConversationState({
     planning: plannerActivityRunning, activePlanningId: livePlanningId, visibleIds: visiblePlannerSteerIds,
     branch, deliveries, settledPlanningId, revertedIds: revertedPlannerSteerIds,
   }), [branch, deliveries, state.events, plannerMessages, plannerActivityRunning, livePlanningId, settledPlanningId, visiblePlannerSteerIds, revertedPlannerSteerIds]);
-  // A new user turn or any live Planner token makes the committed result cards
-  // stale for the moment. Hide them until this turn settles, including while a
-  // detached stream is recovered from durable output.
-  const hidePlannerResultCards = isPlanning || !!recoveredPlanningId ||
-    plannerStream.stage === "planning" || plannerStream.plannerThinkingActive ||
-    Boolean(plannerStream.compacting);
 
   return {
     transferLog,
@@ -237,6 +231,5 @@ export function usePlannerConversationState({
     renderLivePlanner,
     savedPlannerShowsUserTurns,
     pendingPlannerSteers,
-    hidePlannerResultCards,
   };
 }

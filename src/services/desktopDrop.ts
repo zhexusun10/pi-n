@@ -1,4 +1,4 @@
-import { getTauriInvoke, isTauriDesktop, isWindowsPlatform } from "./desktopPlatform";
+import { desktopBytes, getTauriInvoke, isTauriDesktop, isWindowsPlatform } from "./desktopPlatform";
 import type { DragDropEvent } from "@tauri-apps/api/webview";
 
 type Listener = (target: Element | null, paths?: string[]) => void;
@@ -35,16 +35,7 @@ export async function readDesktopDrop(path: string, limit: number, referenceOnly
   if (!invoke) throw new Error("Desktop drop unavailable");
   const result = await invoke<ArrayBuffer | number[] | "file" | "directory">("read_desktop_drop", { path, referenceOnly, limit });
   if (result === "file" || result === "directory") return result;
-  // Tauri falls back to postMessage if WebView2 blocks the IPC protocol.
-  // Raw bytes then arrive as a JSON array. The single-use grant is already spent.
-  let bytes: ArrayBuffer;
-  if (result instanceof ArrayBuffer && result.byteLength <= limit) {
-    bytes = result;
-  } else if (Array.isArray(result) && result.length <= limit &&
-      result.every(value => Number.isInteger(value) && value >= 0 && value <= 255)) {
-    bytes = new Uint8Array(result).buffer;
-  } else {
-    throw new Error("Unexpected desktop drop response");
-  }
+  const bytes = desktopBytes(result, limit);
+  if (!bytes) throw new Error("Unexpected desktop drop response");
   return new File([bytes], desktopDropName(path), { type: mimeType ?? "" });
 }

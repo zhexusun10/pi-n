@@ -239,8 +239,12 @@ pub(crate) fn setup(
         if stopping.load(Ordering::Acquire) {
             return Err(CLOSED.into());
         }
-        git.get_or_init(|| GitBootstrapManager::new(data.clone(), config.trusted_git.clone()))
-            .start_background_if_needed();
+        let manager =
+            git.get_or_init(|| GitBootstrapManager::new(data.clone(), config.trusted_git.clone()));
+        if retry {
+            manager.refresh_discovery(config.trusted_git.clone());
+        }
+        manager.start_background_if_needed();
         if windows_autostart && !retry {
             config.startup_timeout = Duration::from_secs(90);
         }

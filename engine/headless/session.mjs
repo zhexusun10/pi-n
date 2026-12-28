@@ -1,8 +1,22 @@
 import { existsSync } from 'node:fs';
-import { discover, key, workerSelection } from './catalog.mjs';
+import { discover, sameModel, workerSelection } from './catalog.mjs';
 import { PiRpc } from './pi-rpc.mjs';
 import { directResult } from './result.mjs';
-import { claimWorker } from './lease.mjs';
+
+// Pi's session stats include inherited history and all earlier prompts.
+// Keep that snapshot for ACP session displays; never charge it to a new job.
+function directUsage(before, after) {
+  const current = after.tokens;
+  const previous = before?.tokens;
+  const context = { tokens: after.contextUsage?.tokens, window: after.contextUsage?.contextWindow };
+  const session = { tokens: current, cost: after.cost };
+  if (!previous || current.total < previous.total) return { ...session, context, session };
+  const tokens = {};
+  for (const key of ['input', 'output', 'cacheRead', 'cacheWrite', 'total']) {
+    tokens[key] = Math.max(0, current[key] - previous[key]);
+  }
+  return { tokens, cost: Math.max(0, after.cost - before.cost), context, session };
+}
 
 // Both adapters check the original message parts before flattening attachments.
 export function compileControl(text) {
@@ -23,9 +37,8 @@ export class ExecutionSession {
   async setup(transcript) {
     const trusted = this.options.trusted || this.settings().trustProject;
     const data = await discover(this.cwd, trusted);
-    this.models = data.models;
     const saved = transcript?.model;
-    const model = saved && data.models.get(key({ provider: saved.provider, id: saved.modelId }));
+    const model = saved && data.models.find(item => sameModel(item, { provider: saved.provider, id: saved.modelId }));
     this.select(model || data.initial, transcript?.thinkingLevel ?? data.initial.preferred ?? data.thinking);
     return data;
   }
@@ -56,8 +69,10 @@ export class ExecutionSession {
     signal.throwIfAborted();
     const starting = !this.lease;
     if (starting) {
-      if (this.options.file && !existsSync(this.options.file)) throw new Error('Missing Direct session');
-      this.lease = await claimWorker(settings.maxWorkers, settings.workerDirectory);
+      if (this.mode === 'direct' && this.options.file && !existsSync(this.options.file)) {
+        throw new Error('Missing Direct session');
+      }
+      this.lease = await this.claimCapacity(settings);
       this.trusted = trusted;
       this.workerSelection = selection;
       this.policyReady = false;
@@ -82,10 +97,11 @@ export class ExecutionSession {
     // Pi can keep running after a broken extension. Fail closed without the approval hook.
     if (!this.policyReady || state.sessionId !== this.id) throw new Error('Piⁿ Direct worker identity or policy mismatch');
     this.sessionFile = state.sessionFile;
-    if (key(state.model) !== this.model.modelId) {
+    const changed = !sameModel(state.model, this.model);
+    if (changed) {
       await this.rpc.request('set_model', { provider: this.model.provider, modelId: this.model.id });
     }
-    if (state.thinkingLevel !== this.thinking || key(state.model) !== this.model.modelId) {
+    if (changed || state.thinkingLevel !== this.thinking) {
       await this.rpc.request('set_thinking_level', { level: this.thinking });
     }
     return this.rpc;
@@ -107,6 +123,8 @@ export class ExecutionSession {
       }
       const rpc = await this.acquire(turn, command);
       turn.cancellation.signal.throwIfAborted();
+      const before = this.options.file && await rpc.request('get_session_stats');
+      turn.cancellation.signal.throwIfAborted();
       this.prepareDirect?.(input, command, skill);
       // RPC acknowledges preflight, NOT completion. Wait through tools, retries and /goal.
       const receipt = rpc.request('prompt', input).then(({ disposition }) => {
@@ -117,8 +135,7 @@ export class ExecutionSession {
       const [disposition, aborted] = await Promise.all([receipt, turn.settled.promise]);
       const stopReason = directResult(turn, disposition, aborted);
       if (stopReason === 'cancelled') return { stopReason };
-      const { contextUsage, cost, tokens } = await rpc.request('get_session_stats');
-      const usage = await this.reportUsage(tokens, { tokens: contextUsage?.tokens, window: contextUsage?.contextWindow }, cost);
+      const usage = await this.reportUsage(directUsage(before, await rpc.request('get_session_stats')));
       return turn.cancellation.signal.aborted ? { stopReason: 'cancelled' } : { stopReason, usage };
     } catch (error) {
       if (turn.cancellation.signal.aborted) return { stopReason: 'cancelled' };

@@ -1220,7 +1220,6 @@ try {
       localStorage.setItem('pi_n_accent_color_v1', 'blue');
       localStorage.setItem('pi_n_landing_background_v1', 'grid');
       localStorage.setItem('pi_n_collapse_cards_v1', '0');
-      localStorage.setItem('pi_n_execution_overview_v1', '0'); // Keep the full graph visible in the Compile shot.
       localStorage.setItem('pi_n_projects', JSON.stringify([
         {
           id: repository,
@@ -1658,7 +1657,6 @@ try {
     await controls.getByRole('checkbox', { name: zh ? '打开 Compile 模式' : 'Enable Compile mode' }).uncheck();
     assert.equal(await controls.getByRole('button', { name: 'Ambient Hook' }).getAttribute('aria-pressed'), 'true');
     await page.mouse.move(10, 10);
-    assert.ok(await controls.getByRole('checkbox', { name: zh ? '显示执行拓扑概览' : 'Show execution graph overview' }).isDisabled());
     const deliveryMode = controls.getByRole('combobox', { name: zh ? '运行时发送消息' : 'Messages while running' });
     assert.equal(await deliveryMode.evaluate(el => el.value), 'steer');
     // Stop at Composer buttons, before the separate subscription settings.
@@ -1804,7 +1802,6 @@ try {
     await page.locator('.tool-call-card').first().waitFor();
     await page.waitForTimeout(1000);
 
-    assert.equal(await page.locator('.plan-summary-card').count(), 0);
     if (!macos) await page.locator('.initial-query-scroll').evaluate(scroll => {
       scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: -1200, bubbles: true }));
       scroll.scrollTop = 0;

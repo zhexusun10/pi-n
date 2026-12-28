@@ -107,7 +107,7 @@ test("composer model scope, slash completion, blocking and extension dialogs", a
       let result = [];
       if (request.url().endsWith("/list_files")) result = { files: ["docs/app-notes.md", "src/App.tsx", "package.json", "README.md"] };
       if (request.url().endsWith("/list_skills")) result = { skills: [{ name: "demo", description: "Demo", path: "/demo", scope: "workspace" }] };
-      if (request.url().endsWith("/provider_auth")) result = { providers: [], warning: null, models: ["one", "two"].map(id => ({ provider: "test", id, name: id, api: "mock", contextWindow: 1000, available: true, thinkingLevels: ["off", "minimal", "low", "high"], thinkingLevelFallbacks: {} })) };
+      if (request.url().endsWith("/provider_auth")) result = { providers: [], warning: null, models: ["one", "two"].map(id => ({ provider: "test", id, name: id, api: "mock", contextWindow: 1000, available: true, thinkingLevels: ["off", "minimal", "low", "high"], thinkingLevelFallbacks: { max: "high" } })) };
       if (request.url().endsWith("/composer_rename")) {
         renames.push(body);
         result = {
@@ -218,6 +218,10 @@ test("composer model scope, slash completion, blocking and extension dialogs", a
     await page.locator(".prompt-box-suggestions-list").waitFor();
     const slashCoTitles = await page.locator(".prompt-box-suggestion-item .suggestion-item-title").allInnerTexts();
     assert.deepEqual(slashCoTitles, ["/copy", "/compact", "/scoped-models"], "/co puts /copy first, ahead of /compact and substring /scoped-models");
+    // The Planner requests max, but Pi caps this model at high.
+    await expect(page.locator(".prompt-box-model-trigger-level")).toHaveText("high");
+    await composer.fill("/thinking high");
+    await expect(page.locator(".prompt-box-suggestion-item .suggestion-item-subtitle")).toHaveText("当前");
     await composer.fill("/thinking l");
     const thinkingTitles = await page.locator(".prompt-box-suggestion-item .suggestion-item-title").allInnerTexts();
     assert.deepEqual(thinkingTitles, ["low", "minimal"], "/thinking l puts low before substring minimal");
@@ -580,10 +584,9 @@ test('missing timeout commands explain availability and never become prompts', a
       await composer.fill(command);
       await composer.press('Escape');
       await composer.press('Enter');
-      await expect(alert).toContainText(command);
-      await expect(alert).toContainText('pi-simple-timeout');
-      if (command === '/bg') await expect(alert).toContainText('Code Mode scripts');
-      else await expect(alert).not.toContainText('Code Mode');
+      await expect(alert).toHaveText(command === '/bg'
+        ? '/bg is unavailable in this session.'
+        : '/timeout is unavailable in this session. Enable pi-simple-timeout.');
     }
     fail = true;
     await composer.fill('/timeout 45s');
@@ -1825,7 +1828,7 @@ test('Fast bolt toggles independently inside the OpenAI/Codex model picker witho
     let pendingStatus;
     const models = ['openai', 'openai-codex', 'other'].map(provider => ({
       provider, id: 'gpt', name: 'GPT', api: 'mock', available: true, contextWindow: 1000,
-      thinkingLevels: ['low', 'high'], thinkingLevelFallbacks: {},
+      thinkingLevels: ['low', 'high', 'max'], thinkingLevelFallbacks: {},
     }));
     await routeFixtureApi(page, async route => {
       const url = route.request().url();
@@ -1879,7 +1882,7 @@ test('Fast bolt toggles independently inside the OpenAI/Codex model picker witho
     };
     await page.goto(base);
     const switchMode = page.getByRole('button', { name: 'Switch mode' });
-    await switchMode.click(); // Direct supplies the shared model, but defaults to low instead of high.
+    await switchMode.click(); // Direct supplies the shared model, not the Planner's thinking level.
     await submit('/model openai/gpt');
     // Measure both model choices with the inline confirmation dismissed.
     await page.locator('.prompt-session-panel .prompt-command-notice-close').click();
@@ -1895,10 +1898,10 @@ test('Fast bolt toggles independently inside the OpenAI/Codex model picker witho
     await expect(toggle).toHaveAttribute('aria-pressed', 'false');
     const name = trigger.locator('.prompt-box-model-trigger-name');
     const label = await name.boundingBox();
-    await expect(pill).toContainText('low');
+    await expect(pill).toContainText('high');
     holdStatus = true;
     await switchMode.click();
-    await expect(pill).toContainText('high');
+    await expect(pill).toContainText('max');
     await expect.poll(() => Boolean(pendingStatus)).toBe(true);
     assert.equal(await toggle.count(), 1, 'the default Fast preview stays in place during verification');
     await expect(toggle).toBeDisabled();
@@ -2313,7 +2316,7 @@ test("a delayed model command cannot overwrite newer settings in the same conver
       await input.press("Escape"); await input.press("Enter");
       await expect.poll(async () => (await read()).calls.length).toBe(1);
       assert.deepEqual((await read()).calls[0].settings, command === "/thinking low"
-        ? { model: "test/two", thinkingLevel: "high" } : { model: "test/one", thinkingLevel: "off" });
+        ? { thinkingLevel: "high" } : { model: "test/one", thinkingLevel: "off" });
       assert.deepEqual(errors, []);
     } finally {
       await page.close();
@@ -3148,10 +3151,10 @@ test("inline composer model selector uses white rounded cards with a thinking-le
     await page.waitForFunction(() => JSON.parse(document.querySelector("output").textContent).calls.length === 2);
     assert.deepEqual((await output()).calls[1], {
       scope: { role: "planner" },
-      settings: { model: "test/two", thinkingLevel: "medium" },
+      settings: { thinkingLevel: "medium" },
     });
 
-    // Switch to Direct (serial) mode: clicking an unchosen model defaults to xhigh,
+    // Switch to Direct (serial) mode: clicking an unchosen model defaults to high,
     // while clicking a model with a remembered thinking level restores its last choice.
     await page.getByText("Switch mode").click();
     await trigger.click();
@@ -3160,7 +3163,7 @@ test("inline composer model selector uses white rounded cards with a thinking-le
     await page.waitForFunction(() => JSON.parse(document.querySelector("output").textContent).calls.length === 3);
     assert.deepEqual((await output()).calls[2], {
       scope: { role: "nodeAgent" },
-      settings: { model: "test/three", thinkingLevel: "xhigh" },
+      settings: { model: "test/three", thinkingLevel: "high" },
     });
 
     await trigger.click();
@@ -3199,9 +3202,9 @@ test("inline composer model selector uses white rounded cards with a thinking-le
     const nodeOut = await output();
     assert.deepEqual(nodeOut.calls[0], {
       scope: { runId: "run-a", node: "a", role: "nodeAgent" },
-      settings: { model: "test/one", thinkingLevel: "minimal" },
+      settings: { thinkingLevel: "minimal" },
     });
-    assert.equal(nodeOut.nodes.a.modelConfig.thinkingLevel, "minimal");
+    assert.deepEqual(nodeOut.nodes.a.modelConfig, { model: "test/one", thinkingLevel: "minimal" });
     assert.equal(nodeOut.nodes.b.modelConfig, undefined);
 
     // The inactive model shows its remembered level after navigation, without switching models.
@@ -3227,7 +3230,7 @@ test("inline composer model selector uses white rounded cards with a thinking-le
     await page.waitForFunction(() => JSON.parse(document.querySelector("output").textContent).calls.length === 3);
     assert.deepEqual((await output()).calls[2], {
       scope: { runId: "run-a", node: "a", role: "nodeAgent" },
-      settings: { model: "test/two", thinkingLevel: "high" },
+      settings: { thinkingLevel: "high" },
     });
 
     await trigger.click();

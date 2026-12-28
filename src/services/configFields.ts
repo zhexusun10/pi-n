@@ -1,5 +1,5 @@
 import { MODEL_ROLES, THINKING_LEVELS } from "../../engine/contracts/run-vocabulary.generated";
-import { defaultConfig, type Config, type RoleModelConfig, type ThinkingLevel } from "../types";
+import { defaultConfig, DEFAULT_ROLE_MODELS, DEFAULT_THINKING, type Config, type RoleModelConfig, type ThinkingLevel } from "../types";
 
 const record = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
@@ -32,6 +32,7 @@ export function settingsFields(value: unknown): Partial<Config> | null {
       if (!record(model)) continue;
       const settings: RoleModelConfig = { model: validModel(model.model) ? model.model : "" };
       if (isThinkingLevel(model.thinkingLevel)) settings.thinkingLevel = model.thinkingLevel;
+      else if ("thinkingLevel" in model) settings.thinkingLevel = DEFAULT_THINKING[role];
       if (settings.model || settings.thinkingLevel) roles[role] = settings;
     }
     if (Object.keys(roles).length) result.roleModels = roles;
@@ -43,7 +44,13 @@ export function settingsFields(value: unknown): Partial<Config> | null {
 // must instead pass wire validation unchanged. The opaque execution environment
 // is owned by the backend, never restored from localStorage.
 export function settingsDefaults(value: unknown): Config {
-  return { ...defaultConfig, ...settingsFields(value),
+  const saved = settingsFields(value);
+  // A valid shared level without role overrides is an explicit inherited profile.
+  const roleModels = saved?.thinkingLevel ? saved.roleModels : {
+    planner: { ...DEFAULT_ROLE_MODELS.planner, ...saved?.roleModels?.planner },
+    nodeAgent: { ...DEFAULT_ROLE_MODELS.nodeAgent, ...saved?.roleModels?.nodeAgent },
+  };
+  return { ...defaultConfig, ...saved, roleModels,
     ...(record(value) && record(value.environment) && { environment: value.environment }) };
 }
 

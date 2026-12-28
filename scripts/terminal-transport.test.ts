@@ -58,14 +58,16 @@ for (const mode of ['desktop', 'browser'] as const) {
   });
 }
 
-test('desktop terminal grants credit only after rendering and orders exit after the tail', { timeout: 5000 }, async () => {
+for (const transport of ['binary', 'postMessage']) test(`desktop terminal grants credit only after rendering and orders exit after the tail (${transport})`, { timeout: 5000 }, async () => {
   const release = Promise.withResolvers<void>();
   const done = Promise.withResolvers<void>();
   const received: string[] = [];
   const restore = stubTransport('desktop', async (command, args) => {
     if (command === 'terminal_create') {
       const output = args.output as { onmessage(value: unknown): void };
-      for (const byte of [0, 128, 255, 1, 2]) output.onmessage(new Uint8Array([byte]).buffer);
+      for (const byte of [0, 128, 255, 1, 2]) {
+        output.onmessage(transport === 'binary' ? new Uint8Array([byte]).buffer : [byte]);
+      }
       output.onmessage({ sessionId: 'new', exitCode: 3 });
       return { sessionId: 'new', shell: 'sh', cwd: '/repo', ptyBackend: 'unix' };
     }

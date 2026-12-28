@@ -8,7 +8,7 @@ const noop = () => {};
 // callbacks local rather than reaching a real transport.
 export const workbenchDefaults = {
   selected: "", setSelected: noop, selectedMergerId: "", setSelectedMergerId: noop,
-  plannerStream: initialPlannerStream, repoInfo: null,
+  plannerStream: initialPlannerStream,
   onSendMessage: noop, onRequestConfirmation: noop, onControl: noop,
   onOpenEditor: noop, onOpenApproval: noop, onOpenFile: noop,
   onAddManualNode: async () => false, onUpdateUnstartedNodeTask: async () => false,

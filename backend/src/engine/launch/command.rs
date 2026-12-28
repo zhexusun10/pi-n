@@ -249,9 +249,8 @@ fn bind_worker(command: &mut Command, request: &PiRequest<'_>) -> Result<(), Exe
     let overrides = binding.test_environment.as_slice();
     #[cfg(not(any(test, feature = "fixture")))]
     let overrides = &[];
-    bind_session_environment(command, overrides);
     let trusted = ACP_COMPILE.get().is_none_or(|policy| policy.trust_project);
-    request.role.bind_project(command, trusted.then_some(request.cwd));
+    bind_session(command, request.role, trusted.then_some(request.cwd), overrides);
     if let Some(run) = &binding.run_id {
         command.env("PI_N_ACTIVE_RUN_ID", run);
     }
@@ -406,6 +405,24 @@ fn bind_managed_environment(
     Ok(true)
 }
 
+/// Apply project grants only after clearing the parent session. Home can have
+/// a fallback cwd without a selected project, so never infer trust from cwd.
+pub(in crate::engine) fn bind_session(
+    command: &mut Command,
+    role: PiRole,
+    trusted_project: Option<&Path>,
+    overrides: &[(&str, String)],
+) {
+    bind_session_environment(command, overrides);
+    let project = trusted_project.filter(|path| !path.as_os_str().is_empty());
+    let approve = role == PiRole::NodeAgent && project.is_some();
+    command.arg(if approve { "--approve" } else { "--no-approve" });
+    // Planner may load this project's MCP servers without approving extensions.
+    if let (PiRole::Planner, Some(root)) = (role, project) {
+        command.env("PI_N_PLANNER_MCP_ROOT", crate::native::host_path(root));
+    }
+}
+
 // The backend can itself be started by a Pi tool or an idle command worker.
 // Never let that parent's session, command target or Planner endpoint select
 // the new execution. Install this request's bindings after clearing the old ones.
@@ -442,15 +459,27 @@ mod tests {
     use crate::engine::{ExecutionBinding, PlannerBinding};
 
     #[test]
-    fn untrusted_and_unbound_planners_cannot_load_project_mcp() {
-        for project in [None, Some(Path::new(""))] {
-            let mut command = Command::new("unused");
-            command.env("PI_N_PLANNER_MCP_ROOT", "outer");
-            bind_session_environment(&mut command, &[]);
-            PiRole::Planner.bind_project(&mut command, project);
-            assert!(command.get_args().any(|arg| arg == "--no-approve"));
-            assert!(!command.get_envs().any(|(key, value)| key == "PI_N_PLANNER_MCP_ROOT" && value.is_some()));
+    fn untrusted_and_unbound_sessions_never_inherit_project_grants() {
+        for role in [PiRole::Planner, PiRole::NodeAgent, PiRole::Merger] {
+            for project in [None, Some(Path::new(""))] {
+                let mut command = Command::new("unused");
+                command.env("PI_N_PLANNER_MCP_ROOT", "outer");
+                bind_session(&mut command, role, project, &[]);
+                assert!(command.get_args().eq(["--no-approve"]));
+                assert!(!command.get_envs().any(|(key, value)| key == "PI_N_PLANNER_MCP_ROOT" && value.is_some()));
+            }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn planner_mcp_uses_the_child_process_spelling_of_the_selected_project() {
+        let mut command = Command::new("unused");
+        let project = Path::new(r"\\?\C:\project");
+        bind_session(&mut command, PiRole::Planner, Some(project), &[]);
+        assert!(command.get_args().eq(["--no-approve"]));
+        let root = command.get_envs().find(|(key, _)| *key == "PI_N_PLANNER_MCP_ROOT").unwrap().1;
+        assert_eq!(root, Some(std::ffi::OsStr::new(r"C:\project")));
     }
 
     #[test]

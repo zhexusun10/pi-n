@@ -18,11 +18,9 @@ interface ConversationViewportOptions extends RevealOptions {
   isUnrunNode: boolean;
   isPlanning: boolean;
   failureNoticeKey: string;
-  hidePlannerResultCards: boolean;
   plannerStream: Pick<PlannerStreamState, "plannerText" | "plannerThinking" | "items">;
   effectiveMessages: readonly ChatMessage[];
   execution?: Execution;
-  showExecutionOverview: boolean;
   cardsCollapsed: boolean;
   layout: Pick<Parameters<typeof useConversationPaneReflow>[0], "showRightPane" | "isResizing" | "reduceMotion">;
 }
@@ -90,7 +88,7 @@ function useConversationReader(key: string, node: boolean, unrun: boolean) {
 
 export function useConversationViewport(options: ConversationViewportOptions) {
   const { state, conversationViewKey, currentRunKey, selected, isUnrunNode, isPlanning, failureNoticeKey,
-    hidePlannerResultCards, plannerStream, effectiveMessages, execution, showExecutionOverview, cardsCollapsed, layout } = options;
+    plannerStream, effectiveMessages, execution, cardsCollapsed, layout } = options;
   const { reader, generation, saved, planner } = useConversationReader(conversationViewKey, !!selected, isUnrunNode);
   const live = useRef({ key: currentRunKey, active: isPlanning });
   if (live.current.key !== currentRunKey) live.current = { key: currentRunKey, active: isPlanning };
@@ -99,14 +97,14 @@ export function useConversationViewport(options: ConversationViewportOptions) {
   useConversationGestures(reader);
   const { collapsedAttemptIds, openedAttemptIds, handleExpandableContentChange, handleToggleAttempt, isAttemptExpanded } =
     useRecordExpansion({ selected, runId: state.runId, reader });
-  const failureNoticeRef = useConversationLayout(reader, failureNoticeKey, hidePlannerResultCards);
+  const failureNoticeRef = useConversationLayout(reader, failureNoticeKey);
   // A settled transcript, a new message or a streaming Planner can grow
   // outside the virtualized rows. Share the reader's pin with ResizeObserver.
   useLayoutEffect(() => {
     reader.pinBottom();
   }, [reader, effectiveMessages, plannerStream.plannerText, plannerStream.items, plannerStream.plannerThinking,
     isPlanning, isUnrunNode, execution?.id, execution?.status, execution?.outputBytes, execution?.output,
-    state.publication?.status, state.phase, showExecutionOverview]);
+    state.publication?.status, state.phase]);
   const { conversationPaneRef, captureInstantPaneAnchor } = useConversationPaneReflow({
     ...layout, conversationViewKey, scrollLifecycle: reader.lifecycle, chatScrollRef: reader.scrollRef,
     isFollowingLayout: reader.followsLayout, recordPosition: reader.recordPosition,

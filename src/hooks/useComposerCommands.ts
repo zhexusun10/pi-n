@@ -1,6 +1,6 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../i18n";
-import { availableCatalogModels, roleModelConfig, normalizeModelThinkingLevels, updateRoleModelConfig } from "../modelConfig";
+import { availableCatalogModels, defaultRoleThinkingLevel, resolveModelThinkingLevel, roleModelConfig, updateRoleModelConfig } from "../modelConfig";
 import type { PlanMode, ThinkingLevel } from "../types";
 import { providerAuth } from "../services/providerAuth";
 import { piExtensions } from "../services/piExtensions";
@@ -11,7 +11,7 @@ import { copyTextToClipboard } from "../services/externalLink";
 import { createUuid } from "../lib/uuid";
 import { commandSubtitle, defaultAction, isSpeedAction, registration, taskCandidate, unavailableCommand } from "../services/extensionActions";
 import { blockedCommands, canExpandWithoutCatalog, ComposerModels, extensionNotice, interactionKind, localAlias, mergeCommands, parseSlashCommand, slashQuery,
-  type CommandInvocation, type ExtensionAnswer, type ExtensionUIRequest, type PiCommandCatalog, type PluginTextSource } from "../services/composerCommands";
+  type CommandInvocation, type ComposerModelPatch, type ExtensionAnswer, type ExtensionUIRequest, type PiCommandCatalog, type PluginTextSource } from "../services/composerCommands";
 import type { ComposerDrafts, QueueOwner } from "../services/composerDrafts";
 import type { CommandOpening } from "../services/apiContract.generated";
 import { startVisibilityPolling } from "../services/visibilityPolling";
@@ -95,7 +95,7 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
 }) {
   const context = useContext(ComposerModels);
   const commandMode = planMode ?? context?.snapshot.planType;
-  const role = node || commandMode === "serial" ? "nodeAgent" : "planner";
+  const role = isMerger || node || commandMode === "serial" ? "nodeAgent" : "planner";
   const modelNode = conversationModel ? undefined : node;
   const commandRepository = repository || context?.config.repository;
   // A retry can keep both the Run and the Pi session. Key the viewed attempt by
@@ -110,8 +110,8 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
   const selectionRevision = useSyncExternalStore(piExtensions.subscribeSelection, piExtensions.getSelectionRevision, () => 0);
   const effectiveConfig = context && !isMerger && modelNode && context.snapshot.nodes[modelNode]?.modelOverride && context.snapshot.nodes[modelNode]?.modelConfig
     ? updateRoleModelConfig(context.config, role, context.snapshot.nodes[modelNode].modelConfig!) : context?.config;
-  const settings = effectiveConfig ? roleModelConfig(effectiveConfig, role, context?.envOverrides)
-    : { model: "", thinkingLevel: "low" as ThinkingLevel };
+  const settings = effectiveConfig ? roleModelConfig(effectiveConfig, isMerger ? "merger" : role, context?.envOverrides)
+    : { model: "", thinkingLevel: defaultRoleThinkingLevel(role) };
   const home = liveOwner === undefined && !runId && !node ? drafts.home(draftKey) : undefined;
   const direct = useMemo(() => liveOwner === undefined && runId && !runId.startsWith("pending-") &&
     commandMode === "serial" && nodeSessionId && !modelNode && !isMerger
@@ -163,8 +163,6 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
     && !commands?.commands.some(c => c.name === "ambient");
   const completeWebSearchLogin = Boolean(search && argumentInput?.[1] === search.name && loginQuery !== undefined
     && loginQuery !== "login" && "login".startsWith(loginQuery.toLowerCase()));
-  const model = catalog?.models.find(item => `${item.provider}/${item.id}` === settings.model);
-  const levels = model?.thinkingLevels ?? [];
 
   useEffect(() => {
     if (!noticeState.text || !noticeState.autoDismissMs) return;
@@ -373,12 +371,14 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
     if (argument) {
       const query = argument[2].trim().toLowerCase();
       if (argument[1] === "thinking") {
-        const ranked = levels
+        const model = catalog?.models.find(item => `${item.provider}/${item.id}` === settings.model);
+        const current = resolveModelThinkingLevel(role, settings.thinkingLevel, model);
+        const ranked = (model?.thinkingLevels ?? [])
           .map(level => ({ level, score: scoreMatch(level, query) }))
           .filter(item => item.score > 0);
         if (query) ranked.sort((a, b) => b.score - a.score || a.level.length - b.level.length);
         return ranked.map(({ level, score }) => ({
-          title: level, subtitle: settings.thinkingLevel === level ? t("当前") : settings.model,
+          title: level, subtitle: current === level ? t("当前") : settings.model,
           value: `/thinking ${level}`, score,
         }));
       }
@@ -419,7 +419,7 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
     if (search) matched.push(loginSuggestion(scoreMatch(loginName, query)));
     if (query) matched.sort((a, b) => b.score - a.score || a.title.length - b.title.length);
     return matched.filter(item => item.score > 0);
-  }, [text, query, catalog, commands, settings.model, settings.thinkingLevel, modelNode, isMerger, search, completeWebSearchLogin, completeAmbientHook, canAuthorHook]);
+  }, [text, query, catalog, commands, role, settings.model, settings.thinkingLevel, modelNode, isMerger, search, completeWebSearchLogin, completeAmbientHook, canAuthorHook]);
 
   const respond = async (id: string, response: ExtensionAnswer) => {
     const session = active.current;
@@ -534,26 +534,22 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
       // the conversation scope. Never save a patch built from the old selection
       // over that newer edit; leave the command as a draft for an explicit retry.
       if (!isDraftCurrent() || settingsIdentity.current !== settingsKey) return "menu";
-      let patch;
+      let patch: ComposerModelPatch;
       if (command.name === "model") {
         const matches = availableCatalogModels(fresh).filter(model => `${model.provider}/${model.id}` === command.args || model.id === command.args);
         if (matches.length !== 1) throw new Error(t("请选择唯一且可用的 provider/model。"));
         const selected = matches[0];
         const modelKey = `${selected.provider}/${selected.id}`;
-        const remembered = !context.envOverrides[`${role}Thinking`]
-          ? resolveRememberedThinkingLevel(selected)
-          : null;
-        const next = normalizeModelThinkingLevels(updateRoleModelConfig(context.config, role, {
-          ...settings,
+        patch = context.envOverrides[`${role}Thinking`] ? { model: modelKey } : {
           model: modelKey,
-          ...(remembered ? { thinkingLevel: remembered } : {}),
-        }), fresh);
-        patch = roleModelConfig(next, role);
+          thinkingLevel: resolveRememberedThinkingLevel(selected)
+            ?? resolveModelThinkingLevel(role, settings.thinkingLevel, selected),
+        };
       } else {
         const supported = fresh.models.find(model => `${model.provider}/${model.id}` === settings.model)?.thinkingLevels;
         if (!supported?.length) throw new Error(t("无法读取当前模型的思考等级，请刷新 Provider 配置。"));
         if (!supported.includes(command.args as ThinkingLevel)) throw new Error(t("当前模型不支持此思考等级。"));
-        patch = { ...settings, thinkingLevel: command.args as ThinkingLevel };
+        patch = { thinkingLevel: command.args as ThinkingLevel };
       }
       await context.save({ runId, node: modelNode, role }, patch);
       if (command.name === "thinking" && settings.model && patch.thinkingLevel) {

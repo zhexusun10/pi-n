@@ -14,6 +14,16 @@ use std::{
 pub const ENGINE: &str = "fixture";
 pub const REPOSITORY: &str = "fixture-repository";
 
+/// Session-sensitive process tests use the host's actual RPC prompt, not
+/// the plain stdin of one-shot scripts which cannot carry a node turn ID.
+#[cfg(test)]
+pub(crate) fn session_worker(script: &Path, body: &str) -> Vec<String> {
+    fs::write(script.with_file_name("session-worker.mjs"),
+        include_str!("fixture/session-worker.mjs")).unwrap();
+    fs::write(script, body).unwrap();
+    vec![script.to_string_lossy().into_owned(), "--pi-n-test-rpc".into()]
+}
+
 /// Read the non-RPC launcher input before the shell drops its NUL prefix.
 /// Feedback is a control frame; ordinary tasks are plain text.
 #[cfg(test)]

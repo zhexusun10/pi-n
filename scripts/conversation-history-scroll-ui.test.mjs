@@ -26,7 +26,7 @@ async function assertHistoryWheelProgress(page, scroller) {
     await page.mouse.wheel(0, -80);
     await page.waitForTimeout(300);
     const after = await scroller.locator(`[data-transcript-id="${before.id}"]`).evaluate(row => ({
-      top: row.getBoundingClientRect().top, scroll: row.closest(".pub-card-merger-transcript, .initial-query-scroll").scrollTop }));
+      top: row.getBoundingClientRect().top, scroll: row.closest(".initial-query-scroll").scrollTop }));
     assert.ok(Math.abs(after.top - before.top - 80) <= 4,
       `scrollback must preserve the wheel motion: ${JSON.stringify({ index, before, after })}`);
   }
@@ -216,37 +216,6 @@ test("live Planner history preserves upward wheel progress", { timeout: 60_000 }
     await page.locator(".planner-transcript [data-transcript-id]").first().waitFor({ state: "attached" });
     await page.locator(".initial-query-scroll.conversation-ready").waitFor();
     await assertHistoryWheelProgress(page, page.locator(".initial-query-scroll"));
-    assert.deepEqual(errors, []);
-  } finally { await context.close(); }
-});
-
-test("write-back merger history preserves wheel progress in its nested viewport", { timeout: 60_000 }, async () => {
-  const content = Array.from({ length: 100 }, (_, index) =>
-    assistant(`PUBLICATION_HISTORY_${index} ` + (index % 2 ? "wrapped content ".repeat(40) : "short"))).join("");
-  const { context, page, errors } = await newPage(route => {
-    if (!route.request().url().endsWith("/get_execution_output")) return route.fulfill({ json: { result: {} } });
-    const body = route.request().postDataJSON(), bytes = Buffer.from(content);
-    const start = body.offset ?? 0, end = bytes.length;
-    return route.fulfill({ json: { result: { runId: body.runId, executionId: body.executionId,
-      content: bytes.subarray(start).toString(), startOffset: start, nextOffset: end, totalBytes: end,
-      complete: true, status: "completed" } } });
-  });
-  try {
-    page.setDefaultTimeout(30_000);
-    await context.addInitScript(() => localStorage.setItem("pi_n_execution_overview_v1", "1"));
-    await page.goto(`${ui.origin}/__workspace-footer?mode=planner`, { waitUntil: "domcontentloaded" });
-    await page.waitForFunction(() => !!window.audit?.setPublicationResult);
-    await page.evaluate(bytes => {
-      window.audit.startExecution(); window.audit.finish(); window.audit.setRunSummary("completed", null);
-      window.audit.setPublicationResult({ status: "completed", repository: "/mock", completedAt: 2 }, [{
-        id: "publication-scroll", node: "merger", status: "completed", output: "", outputBytes: bytes,
-        revision: 1, attempt: 1, startedAt: 1, completedAt: 2, sessionId: "s", worktree: "/mock", before: "", after: "",
-      }]);
-    }, Buffer.byteLength(content));
-    await page.locator(".pub-card-mergers-summary").click();
-    const scroller = page.locator(".pub-card-merger-transcript");
-    await scroller.locator("[data-transcript-id]").first().waitFor({ state: "attached" });
-    await assertHistoryWheelProgress(page, scroller);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
@@ -732,7 +701,7 @@ test("Planner restores the visible row after visiting a node in a virtualized hi
 });
 
 for (const role of ["node", "planner"]) {
-  test(`${role}: initial history fills two viewports despite a tall task and graph summary`, { timeout: 30_000 }, async () => {
+  test(`${role}: initial history fills two viewports despite a tall task`, { timeout: 30_000 }, async () => {
     const records = Array.from({ length: 80 }, (_, index) => assistant(`PREFILL_ROW_${index} 中文🚀`));
     const offsets = [0];
     for (const record of records) offsets.push(offsets.at(-1) + Buffer.byteLength(record));

@@ -177,6 +177,11 @@ export async function fixture() {
       const code = 'await tools.read({path:"activity.txt"}); try { await tools.read({path:"missing.txt"}) } catch {}';
       emit({ tool_calls: [{ id: 'script', index: 0, type: 'function', function: script(code) }] });
       emit({}, 'tool_calls');
+    } else if (reviewing && state.interruptReview === 'after-tool' && result.role !== 'tool') {
+      emit({ content: 'Planner:checking' });
+      emit({ tool_calls: [{ id: 'review-check', index: 0, type: 'function',
+        function: { name: 'read_graph', arguments: '{}' } }] });
+      emit({}, 'tool_calls');
     } else if (reviewing && state.interruptReview) {
       emit({}, 'content_filter');
     } else if (scripted && planner && result.role !== 'tool' && (reviewing || user.includes('background-probe'))) {

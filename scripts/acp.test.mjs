@@ -110,6 +110,7 @@ test('ACP v2 discovers options, approves a tool, replays stable IDs and deduplic
   await api.call('session/set_config_option', { sessionId, configId: 'thinking', type: 'id', value: 'low' });
   assert.deepEqual(api.updates, []);
   assert.deepEqual(readdirSync(join(f.agent, 'acp-sessions')), []);
+  f.usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 };
   const params = { sessionId, idempotencyKey: 'opaque secret', prompt: [{ type: 'text', text: 'write-proof' }] };
   await assert.rejects(api.call('session/prompt', { ...params, idempotencyKey: '' }), { code: -32602 });
   await assert.rejects(api.call('session/prompt', { ...params, prompt: [{ type: '_unsupported' }] }), { code: -32602 });
@@ -149,6 +150,8 @@ test('ACP v2 discovers options, approves a tool, replays stable IDs and deduplic
   const next = await api.call('session/prompt', { ...params, sessionId: fork.sessionId, prompt: [{ type: 'text', text: 'remember-proof' }] });
   assert.notEqual(next.messageId, receipt.messageId);
   await t.waitFor(() => assert.equal(reply(api), 'Piⁿ:remembered'), { timeout: 10000 });
+  await t.waitFor(() => assert.equal(api.updates.at(-1)?.stopReason, 'end_turn'));
+  assert.equal(api.updates.at(-1).usage.totalTokens, 15, 'forked history is not foreground usage');
 });
 
 test('ACP v2 acknowledges before completion, queues in order and cancels held prompts and approvals', { timeout: 30000 }, async t => {
@@ -225,6 +228,59 @@ test('ACP v2 cancels a held request and its retries without stopping unrelated w
   assert.deepEqual(api.updates.filter(u => u.sessionUpdate === 'user_message').map(u => u.content[0].text),
     ['write-proof', 'unrelated', 'withdraw']);
   assert.ok(api.updates.filter(u => u.state === 'idle').every(u => u.stopReason === 'end_turn'));
+});
+
+test('a crashed writer is reclaimed exactly once and never counts against worker capacity', async t => {
+  const { claimWriter, claimWorker } = await import('../engine/headless/lease.mjs');
+  const f = await fixture();
+  t.after(() => f.close());
+  const directory = join(f.home, 'owners');
+  mkdirSync(directory);
+  const moduleUrl = new URL('../engine/headless/lease.mjs', import.meta.url).href;
+  const crashed = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { claimWriter } from ${JSON.stringify(moduleUrl)};
+    await claimWriter(${JSON.stringify(directory)}, 'same', () => new Error('busy'));
+    // Simulate adapter death before session/close without leaving a child.
+    process.exit(0);
+  `], { encoding: 'utf8', timeout: 10000 });
+  assert.equal(crashed.status, 0, crashed.stderr);
+  const claim = () => claimWriter(directory, 'same', () => new Error('already owned'));
+  const contenders = await Promise.allSettled([claim(), claim()]);
+  assert.equal(contenders.filter(item => item.status === 'fulfilled').length, 1);
+  assert.match(contenders.find(item => item.status === 'rejected').reason.message, /already owned/);
+  const writer = contenders.find(item => item.status === 'fulfilled').value;
+  assert.equal(writer.park, undefined);
+  const capacity = await claimWorker(1, directory);
+  capacity.release();
+  await assert.rejects(claim(), /already owned/);
+  writer.release();
+  assert.deepEqual(readdirSync(directory), []);
+});
+
+test('ACP connections cannot fork the active branch by reusing the same session writer', { timeout: 60000 }, async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const a = await connect(f), b = await connect(f, 2);
+  const project = { cwd: f.project, mcpServers: [] };
+  const { sessionId } = await a.call('session/new', project);
+  const resume = { sessionId, cwd: f.project, replayFrom: { type: 'start' } };
+  await ask(a, sessionId, 'one');
+  // An idle worker can be evicted for capacity, but active branch ownership
+  // cannot change until the connection closes its session.
+  await b.call('session/options', { sessionId, cwd: f.project });
+  await assert.rejects(b.call('session/resume', resume), { code: -32602, message: /another connection/ });
+  assert.equal(f.requests.length, 1);
+  await a.call('session/close', { sessionId });
+  await b.call('session/resume', resume);
+  await ask(b, sessionId, 'two');
+  await t.waitFor(() => assert.equal(b.updates.at(-1)?.stopReason, 'end_turn'), { timeout: 20000 });
+  const load = () => a.call('session/load', { sessionId, ...project });
+  await assert.rejects(load(), { code: -32602 });
+  await b.close();
+  await load();
+  await ask(a, sessionId, 'three');
+  assert.deepEqual(f.requests.at(-1).messages.filter(m => m.role === 'user').map(m => m.content[0].text),
+    ['one', 'two', 'three']);
 });
 
 test('ACP v2 reports execution errors after insertion and can continue v1 history in both directions', { timeout: 30000 }, async t => {

@@ -104,7 +104,7 @@ If Pi^n also has its own `models.json`, local Pi definitions win for the same pr
 
 In **Settings → UI**, choose **Tri-color grid** (the default), **Animated paths** or **+** to upload a custom background. You can import an image or use self-contained HTML, CSS, SVG or GLSL. Only the browser version runs background scripts, including JavaScript Canvas. Use code you trust.
 
-Under **Accent color**, choose **Blue** (the default), **Neutral** or **Custom**. Neutral uses dark controls in light mode and light controls in dark mode. For Custom, enter a hex color and either use the suggested message bubble tint or choose a second color, then save. Dark mode lightens dim accents for readability and keeps your saved hex values. Sidebar selection and hover backgrounds stay neutral gray with every accent. In the same card you can also configure **Auto-expand chain of thought while running**, **Enable Compile mode → Show execution graph overview** (on by default), **Completion notifications** (on by default, with a desktop OS permission button when needed), and **Notification sound** (off by default). Appearance, graph overview and notification preferences are local to this browser or desktop app. **Enable Compile mode** is saved in the active Run database. Turning it off hides Compile for new conversations and skips Compile prewarming; existing Runs are not converted.
+Under **Accent color**, choose **Blue** (the default), **Neutral** or **Custom**. Neutral uses dark controls in light mode and light controls in dark mode. For Custom, enter a hex color and either use the suggested message bubble tint or choose a second color, then save. Dark mode lightens dim accents for readability and keeps your saved hex values. Sidebar selection and hover backgrounds stay neutral gray with every accent. In the same card you can also configure **Enable Compile mode**, **Auto-expand chain of thought while running**, **Completion notifications** (on by default, with a desktop OS permission button when needed), and **Notification sound** (off by default). Appearance and notification preferences are local to this browser or desktop app. **Enable Compile mode** is saved in the active Run database. Turning it off hides Compile for new conversations and skips Compile prewarming; existing Runs are not converted.
 
 ## Choose node workspace isolation
 
@@ -135,8 +135,7 @@ A follow-up on a node
 that still has undelivered private work continues privately until that work is
 written back.
 
-Compile shows dependency layers by default. To hide them, turn off **Show execution graph overview**
-under **Settings → UI → Enable Compile mode**. Nodes do not wait for an entire layer to finish.
+The Compile graph groups nodes by dependency. Nodes do not wait for an entire layer to finish.
 
 If A and B both use private workspaces, B depends only on A and A has no other
 consumer, B can take over A's workspace without writing to the source directory first.
@@ -205,13 +204,13 @@ Start with a disposable project and keep an independent backup of important work
 
 ### What a node receives
 
-Each Compile node gets its own task and works with project files. Ordinary dependencies make upstream workspace results available, not the upstream agents’ instructions or conversations. This applies even when nodes share your source directory.
+Each Compile node gets its own task and works with project files.
 
 Large project files, including model weights, stay visible in private workspaces. For files of at least 8 MiB, Pi^n tries to share storage blocks through copy-on-write when the file system supports it. Editing a private copy does not change the source or another node’s copy. Without cloning, Pi^n can still preserve holes in highly sparse files and keep unchanged files in recycled workspaces. Dense files on ordinary NTFS need their own storage on first checkout. To use native cloning, keep the project, Pi^n's data directory and the private workspace parent on the same clone-capable volume, such as an appropriate ReFS Dev Drive on Windows. If the cache is unavailable or damaged, Git restores the snapshot bytes.
 
 The scheduler starts with a full-copy estimate. When space is tight, it compares the cost of updating eligible idle workspaces with the cost of creating a new workspace, including tested clone or sparse-file savings. A discount belongs only to the selected slot. Just before checkout, Pi^n checks the space needed for the files Git still has to write. If a cached copy is missing or unusable, the worker requests the difference from the shared budget. If it cannot reserve that space, the graph pauses before Git overwrites the checkout. Click **Resume** after freeing space.
 
-The [default Planner](../backend/resources/prompts/planner.md) keeps routine tasks brief. For harder work it spells out key decisions, suggests a concrete approach and explains how to check the result. For integration or verification, look for how the parts should work together from start to finish and which behavior takes precedence if they conflict.
+The [default Planner](../backend/resources/prompts/planner-shared.md) spells out key decisions and suggests a concrete approach. For integration or verification, look for how the parts should work together from start to finish and which behavior takes precedence if they conflict.
 
 For example, “check sidebar order” leaves the agent guessing whether recency or pinning wins. “Pin a conversation, create another in the same project, then reopen the app. The pinned conversation must stay above the new one” gives the agent a test and the expected result. If a key decision is missing, ask the Planner to revise the task before approval. [How we compared Planner prompts](../benchmark/README.md#compile-planner).
 
@@ -357,7 +356,7 @@ The main Compile input changes the Planner and every node in the graph, includin
 
 Use the `/` menu’s refresh button after changing extensions outside Piⁿ. On Home, refreshing reloads changed extension or skill files, which can reset in-memory plugin state. An unchanged catalog preserves that state. If the process exits or the app restarts, run any needed setup commands again.
 
-If the `/` menu fails to load, use the refresh button in its header to try again. Changing extension selections in Settings refreshes the menu. Only one command can run at a time in a Pi process. Terminal-only custom screens are not supported. When the web search extension is loaded, select `/pi-better-web-search login` from the menu to configure a search API key. Press Esc to dismiss suggestions for the current `/` and continue typing. Selection dialogs support keyboard navigation and filter long lists. Escape cancels; Enter submits a text input, Shift+Enter inserts a newline, and Ctrl/Cmd+Enter submits an editor. IME composition keeps its normal confirmation behavior.
+If the `/` menu fails to load, use the refresh button in its header to try again. Changing extension selections in Settings refreshes the menu. Only one command can run at a time in a Pi process. When the web search extension is loaded, select `/pi-better-web-search login` from the menu to configure a search API key. Press Esc to dismiss suggestions for the current `/` and continue typing. Selection dialogs support keyboard navigation and filter long lists. Escape cancels; Enter submits a text input, Shift+Enter inserts a newline, and Ctrl/Cmd+Enter submits an editor. IME composition keeps its normal confirmation behavior.
 
 ### Continuing and editing work
 

@@ -1,4 +1,4 @@
-import { getTauriInvoke, isMacosTauriDesktop, isTauriDesktop, isWindowsTauriDesktop } from "./desktopPlatform";
+import { desktopBytes, getTauriInvoke, isMacosTauriDesktop, isTauriDesktop, isWindowsTauriDesktop } from "./desktopPlatform";
 import { createWebTerminal, killWebTerminal, resizeWebTerminal, subscribeWebTerminalEvents, writeWebTerminal } from "./webTerminal";
 import { acceptTerminalSession, type TerminalExitEvent, type TerminalSessionInfo } from "./terminalSession";
 
@@ -6,7 +6,7 @@ interface Handlers {
   onOutput: (event: { sessionId: string; data: Uint8Array }) => void | Promise<void>;
   onExit: (event: TerminalExitEvent) => void;
 }
-type Frame = ArrayBuffer | TerminalExitEvent;
+type Frame = ArrayBuffer | number[] | TerminalExitEvent;
 const handlers = new Set<Handlers>();
 const active = new Map<string, object>();
 
@@ -52,8 +52,10 @@ export async function createDesktopTerminal(
     if (!id) { early.push(frame); return; }
     tail = tail.then(async () => {
       if (active.get(id) !== owner) return;
-      if (frame instanceof ArrayBuffer) {
-        const data = new Uint8Array(frame);
+      if (frame instanceof ArrayBuffer || Array.isArray(frame)) {
+        const bytes = desktopBytes(frame, 64 * 1024);
+        if (!bytes) throw new Error("Invalid terminal bytes");
+        const data = new Uint8Array(bytes);
         await Promise.all([...handlers].map(h => h.onOutput({ sessionId: id, data })));
         // Half of the native eight-batch window, cumulative and idempotent.
         if (++consumed % 4 === 0 && active.get(id) === owner) {
@@ -144,7 +146,12 @@ export async function killDesktopTerminal(sessionId: string): Promise<void> {
 
 export async function subscribeDesktopTerminalEvents(listener: Handlers): Promise<() => void> {
   if (!isTauriDesktop()) return subscribeWebTerminalEvents({
-    onOutput: ({ sessionId, data }) => listener.onOutput({ sessionId, data: decodeBase64ToBytes(data) }),
+    onOutput: ({ sessionId, data }) => {
+      // HTTP cursors acknowledge frame receipt, independently of rendering.
+      // Do not let a late renderer rejection become unhandled.
+      const rendered = listener.onOutput({ sessionId, data: decodeBase64ToBytes(data) });
+      if (rendered) void rendered.catch(error => console.error("Terminal output failed", error));
+    },
     onExit: listener.onExit,
   });
   handlers.add(listener);

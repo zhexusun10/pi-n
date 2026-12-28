@@ -91,7 +91,7 @@ We deeply respect Pi's discipline in keeping its core minimal—**and that is ex
 - **Native workbench out of the box** — macOS and Windows installers include the Rust backend, Pi, private Node.js `22.19.0`, and on-demand portable Git. Builds from the current source pin Pi `1.12.0`; published installers use the Pi version pinned for their release. Keep using Pi's OAuth/API keys, `models.json`, MCP, Skills, and extensions. Linux has a prebuilt browser bundle.
 - **[ACP](docs/t3-code.md) and [A2A](docs/a2a.md) integration** — Use **Direct** and **Compile** remotely in T3 Code via ACP v1 or v2 Preview, even with the Piⁿ workbench closed. With A2A 1.0, Piⁿ can delegate tasks to other agents and accept tasks from them through an authenticated service.
 - **Calm when reading, surgical when inspecting** — Toggle between full tool/reasoning/diff inspection and a quiet one-line minimalist summary in one click, paired with a docked native terminal, swipeable chart decks, and mid-flight steering.
-- **Scale cleanly to `n` Pis (`Compile` mode)** — When work splits into independent tracks (schema, API, UI, workers, tests), compile your goal into a **deterministic** Rust execution graph—**no more lost in translation**, **no Supervisor in the execution loop**, just real Git workspace handoffs.
+- **Scale cleanly to `n` Pis (`Compile` mode)** — When work splits into independent tracks (schema, API, UI, workers, tests), compile your goal into a **deterministic** Rust execution graph—**no more lost in translation**, **no Supervisor in the execution loop**.
 - **[Ambient Hook (experimental)](#ambient-hook-experimental)** — Pi can work as an **ambient agent**, not just a coding agent. **It listens in the background and responds to events.** Connect your everyday tools through listener scripts, and Pi can decide what to do when something changes and whether it’s worth interrupting you.
 
 ---
@@ -207,12 +207,12 @@ The sidebar shows your remaining quota in real time. The Codex ring surrounds a 
 <details>
 <summary><strong>Customize the composer</strong></summary>
 
-In **Settings → UI**, turn off **Enable Compile mode** to use Direct only for new conversations without prewarming Compile. Its **Show execution graph overview** suboption is on by default. Under **Composer buttons**, choose whether to show Attachments, Terminal, and Ambient Hook. You can still use `/ambienthook` if you hide the button.
+In **Settings → UI**, turn off **Enable Compile mode** to use Direct only for new conversations without prewarming Compile. Under **Composer buttons**, choose whether to show Attachments, Terminal, and Ambient Hook. You can still use `/ambienthook` if you hide the button.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-composer-dark.webp">
-    <img src="assets/macos/readme-composer.webp" width="650" alt="UI settings with Compile mode turned off, the graph overview disabled, and the attachment, terminal, and Ambient Hook buttons selected.">
+    <img src="assets/macos/readme-composer.webp" width="650" alt="UI settings with Compile mode turned off and the attachment, terminal, and Ambient Hook buttons selected.">
   </picture>
 </p>
 </details>
@@ -310,8 +310,8 @@ Coding goal
         └── After full delivery → optional Planner review and further work
 ```
 
-1. **Self-contained tasks** — Dependencies carry workspace results, not conversations. The [default Planner](backend/resources/prompts/planner.md) spells out key decisions, a concrete approach and how to check the result. For integration and verification, it also describes what users should see and how to resolve disagreements between components. [See an example](docs/user-guide.md#what-a-node-receives).
-2. **No Supervisor in the Execution Loop** — The Planner compiles the execution graph once, then steps out completely. No middle-manager LLM summarizing instructions, babysitting workers, or burning tokens between hops.
+1. **Self-contained tasks** — In the shared workspace, dependencies order execution without passing conversations. The [default Planner](backend/resources/prompts/planner-shared.md) spells out key decisions and a concrete approach. For integration and verification, it also describes what users should see and how to resolve disagreements between components. [See an example](docs/user-guide.md#what-a-node-receives).
+2. **No Supervisor in the Execution Loop** — No middle-manager LLM summarizing instructions, babysitting workers, or burning tokens between hops.
 3. **Deterministic** — Dependency resolution, bounded concurrency (2–40 workers), per-node workspace selection (macOS Seatbelt / Linux `bubblewrap` for private workspaces), retries, invalidation, and on-demand write-back are all deterministic Rust state transitions.
 4. **Autonomous Loops & Bounded Feedback** — **Auto Approve** and **Post-task Planner review** are on by default. After delivery, the Planner can reply or propose more work. Review failures do not undo delivery. **Feedback** is off by default. Turn it on to let nodes refine their work based on downstream feedback.
 5. **Node-level recovery** — A failed or paused private node leaves independent branches running. Retries reuse its session and workspace. Shared consumers get their upstream results without waiting for unrelated private branches. [Recovery and retries →](docs/user-guide.md#recover-without-starting-over)

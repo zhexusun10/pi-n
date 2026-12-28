@@ -145,6 +145,76 @@ test('A2A restart marks admitted work interrupted without losing its receipt or 
   assert.equal(readFileSync(unknown, 'utf8'), 'unknown-history-format');
 });
 
+test('A2A storage failure releases retries, stops admission and preserves the receipt for recovery', { timeout: 5000 }, async t => {
+  const { TaskStore } = await import('../engine/a2a/store.mjs');
+  const { Task } = await import('@a2a-js/sdk');
+  const f = await fixture();
+  t.after(() => f.close());
+  const path = join(f.agent, 'write-failure.sqlite');
+  const store = new TaskStore(path);
+  try {
+    const task = Task.fromJSON({ id: 'original', contextId: 'thread', status: { state: 'TASK_STATE_WORKING' } });
+    store.reserve(message);
+    store.admit(task, message.messageId);
+    const waiting = assert.rejects(store.wait(task.id), /history write failed/);
+    const other = { ...message, messageId: 'not-admitted-yet' };
+    store.reserve(other);
+    const pending = store.reserve(other).duplicate;
+    store.db.exec('PRAGMA query_only=ON');
+    await assert.rejects(store.save(Task.fromJSON({ id: task.id, contextId: task.contextId,
+      status: { state: 'TASK_STATE_COMPLETED' } })), /history write failed/);
+    await waiting;
+    assert.equal(await pending, null);
+    await assert.rejects(store.load(task.id), /history write failed/);
+    assert.throws(() => store.reserve({ ...message, messageId: 'different' }), /history write failed/);
+    await store.drain();
+  } finally { store.close(); }
+  const recovered = new TaskStore(path);
+  try {
+    assert.equal(recovered.reserve(message).duplicate, 'original');
+    assert.equal(Task.toJSON(await recovered.load('original')).status.state, 'TASK_STATE_FAILED');
+  } finally { recovered.close(); }
+});
+
+test('A2A graceful shutdown drains the cancellation of an asynchronous turn before releasing the store', { timeout: 10000 }, async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const options = { cwd: f.project, directory: f.agent, token, port: 0 };
+  const server = await serve(options, async ({ signal }) => {
+    await once(signal, 'abort');
+    return { stopReason: 'cancelled' };
+  });
+  const { result: { task } } = await rpc(server.origin, 'SendMessage', { message, configuration: { returnImmediately: true } });
+  await server.close();
+  const reopened = await serve(options, async () => assert.fail('must not restart the task'));
+  try {
+    const { result } = await rpc(reopened.origin, 'GetTask', { id: task.id });
+    assert.equal(result.status.state, 'TASK_STATE_CANCELED');
+  } finally { await reopened.close(); }
+});
+
+test('A2A recovery refuses contradictory task rows and rolls back earlier recovery changes', async t => {
+  const { TaskStore } = await import('../engine/a2a/store.mjs');
+  const { Task } = await import('@a2a-js/sdk');
+  const f = await fixture();
+  t.after(() => f.close());
+  const path = join(f.agent, 'inconsistent.sqlite');
+  const original = new TaskStore(path);
+  for (const id of ['running', 'delivered']) {
+    const messageId = 'msg-' + id;
+    original.reserve({ ...message, messageId });
+    original.admit(Task.fromJSON({ id, contextId: 'ctx', status: { state: 'TASK_STATE_WORKING' } }), messageId);
+  }
+  original.db.exec("UPDATE tasks SET body=json_set(body,'$.status.state','TASK_STATE_COMPLETED') WHERE id='delivered'");
+  const rows = db => db.prepare('SELECT * FROM tasks ORDER BY id').all();
+  const before = rows(original.db);
+  original.close();
+  assert.throws(() => { new TaskStore(path).close(); }, /Invalid stored A2A task/);
+  const { DatabaseSync } = await import('node:sqlite');
+  const reader = new DatabaseSync(path, { readOnly: true });
+  try { assert.deepEqual(rows(reader), before); } finally { reader.close(); }
+});
+
 test('A2A subscriptions deliver live status and the final snapshot without redispatch', async t => {
   const f = await fixture();
   const gate = Promise.withResolvers();
@@ -160,11 +230,17 @@ test('A2A subscriptions deliver live status and the final snapshot without redis
   const call = configure(t, f, server.origin);
   const input = { messageId: 'client-retry-id', text: 'test' };
   const { task } = await call('send', { ...input, returnImmediately: true });
+  const started = Promise.withResolvers();
+  const retry = call('send', input, { onEvent: event => { if (event.task) started.resolve(event.task); } });
+  const initial = await Promise.race([started.promise, retry]);
+  assert.equal(initial.id, task.id);
   const events = [];
   const result = await call('subscribe', { taskId: task.id }, { snapshot: true, onEvent: event => {
     events.push(event);
     if (event.task) gate.resolve();
   } });
+  await retry;
+  assert.equal(initial.history, undefined, 'an active retry must respect historyLength: 0');
   assert.equal(events.at(-1).statusUpdate.status.state, 'TASK_STATE_COMPLETED');
   assert.equal(answer(result), 'finished');
   assert.ok(result.history.some(m => m.parts[0].text === 'work in progress'));
@@ -666,7 +742,7 @@ async function launch(t, f, ...args) {
   t.after(() => f.close());
   for await (const line of createInterface({ input: child.stdout })) {
     const origin = line.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
-    if (origin) return Object.assign(configure(t, f, origin), { stop });
+    if (origin) return Object.assign(configure(t, f, origin), { stop, origin });
   }
   assert.fail(stderr);
 }
@@ -787,8 +863,43 @@ test('A2A Direct passes commands, templates and skills literally while ACP still
   }
 });
 
+test('A2A selects long provider IDs without an ACP wire alias', { timeout: 45000 }, async t => {
+  const f = await fixture();
+  const model = 'provider/' + 'long-model-'.repeat(14) + 'v1';
+  const file = join(f.agent, 'models.json');
+  const config = JSON.parse(readFileSync(file, 'utf8'));
+  config.providers.fixture.models.push({ id: model, name: 'Long model' });
+  writeFileSync(file, JSON.stringify(config));
+  const call = await launch(t, f, '--model', 'fixture/' + model);
+  const { task } = await call('send', { text: 'real model identity' });
+  assert.equal(task.status.state, 'TASK_STATE_COMPLETED');
+  assert.equal(f.requests[0].model, model);
+});
+
+test('A2A listeners in independent workspaces can run concurrently', { timeout: 75000 }, async t => {
+  const f = await fixture();
+  const first = await launch(t, f);
+  const pending = await first('send', { text: 'hold-open', returnImmediately: true });
+  assert.equal(pending.task.status.state, 'TASK_STATE_SUBMITTED');
+  await f.waiting;
+  // A different mode has its own task history, not a second right to write.
+  const same = await launch(t, f, '--mode', 'compile');
+  const conflict = await same('send', { text: 'same workspace' });
+  assert.equal(conflict.task.status.state, 'TASK_STATE_REJECTED');
+  assert.equal(f.requests.length, 1);
+  const project = join(f.home, 'other');
+  mkdirSync(project);
+  const second = await launch(t, { ...f, project });
+  const result = await second('send', { text: 'independent conversation' });
+  assert.equal(result.task.status.state, 'TASK_STATE_COMPLETED');
+  assert.equal(answer(result.task), 'Piⁿ:hello');
+  const canceled = await rpc(first.origin, 'CancelTask', { id: pending.task.id });
+  assert.equal(canceled.result.status.state, 'TASK_STATE_CANCELED');
+});
+
 test('A2A Direct restores the Pi session and the original task receipt across listener restarts', { timeout: 60000 }, async t => {
   const f = await fixture();
+  f.usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 };
   const first = await launch(t, f);
   const input = { text: 'first question', messageId: 'persisted-key' };
   const { task } = await first('send', input);
@@ -800,6 +911,7 @@ test('A2A Direct restores the Pi session and the original task receipt across li
   const continued = await second('send', { text: 'follow-up', contextId: task.contextId });
   assert.equal(continued.task.contextId, task.contextId);
   assert.equal(answer(continued.task), 'Piⁿ:hello');
+  assert.equal(continued.task.metadata.usage.total, 15, 'only the current task is chargeable');
   assert.deepEqual(f.requests[1].messages.filter(m => m.role === 'user').map(m => m.content[0].text),
     ['first question', 'follow-up']);
 });
@@ -893,10 +1005,13 @@ test('A2A Compile keeps a delivered result and subsequent answers after an inter
   const send = async (text, contextId) => (await call('send', { text, contextId })).task;
   let starts = 0;
   f.onNodeStart = () => { starts++; };
-  f.interruptReview = true;
+  f.interruptReview = 'after-tool';
   const delivered = await send('compile-proof');
   assert.equal(delivered.status.state, 'TASK_STATE_COMPLETED', JSON.stringify(delivered));
-  assert.match(answer(delivered), /Planner:planned/);
+  assert.equal(answer(delivered), 'Planner:planned');
+  const { history } = await call('get', { taskId: delivered.id });
+  assert.deepEqual(history.map(m => m.parts[0].text).filter(text => text.startsWith('Planner:')),
+    ['Planner:starting', 'Planner:planned', 'Planner:checking']);
   assert.doesNotMatch(JSON.stringify(delivered), /content_filter|NODE_ACTION|private node|retry-review/);
   f.interruptReview = false;
   for (const text of ['follow-up', '/retry-review']) {

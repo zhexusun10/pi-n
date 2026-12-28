@@ -96,7 +96,7 @@ export default function App() {
   const updater = useAppUpdater({ scheduleStartupCheck: true });
   const [workspaceStore] = useState(() => new WorkspaceStore());
   const settings = useSettings(workspaceStore, state.runId);
-  const { config, repoInfo, dataPath, envOverrides, isBootstrapReady } = settings;
+  const { config, dataPath, envOverrides, isBootstrapReady } = settings;
   const index = useWorkspaceRunIndex(snapshots, state);
   const runs = { config, snapshots, index };
   const foreground = useRunForeground(snapshots, runQueries.navigationSnapshot);
@@ -485,7 +485,6 @@ export default function App() {
                     onOpenApproval={openApproval}
                     onOpenFile={openFile}
                     localReview={localReview}
-                    repoInfo={repoInfo}
                     config={config}
                     active={planner.active}
                     locked={locked}

@@ -28,9 +28,8 @@ function visuallyEqual(left, right) {
 
 let server, defaultBrowser, rasterBrowser, origin;
 
-// Including the graph overview and composer, the fixture needs about 586px
-// as summaries and 754px as cards. Exercise the crossing, not two pinned views.
-const OVERFLOW_TOGGLE_HEIGHT = 671;
+// Fit collapsed summaries but force expanded cards to scroll.
+const OVERFLOW_TOGGLE_HEIGHT = 540;
 
 before(async () => {
   server = await createServer({
@@ -2007,6 +2006,9 @@ test("footer expand and collapse keep multi-summary cards free of reversals, fin
 
     // 2. On 120Hz displays (8ms rAF cadence), the first animated frame must not
     // leap ahead by a hardcoded 16ms and then slow sharply on frame 2.
+    // Give the footer room to move without hitting the scroll boundary.
+    await page.setViewportSize({ ...page.viewportSize(), height: 760 });
+    await page.clock.runFor(200);
     await page.evaluate(() => {
       const origRaf = window.requestAnimationFrame;
       window.__origRaf = origRaf;

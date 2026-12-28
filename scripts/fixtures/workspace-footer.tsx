@@ -53,16 +53,12 @@ function WorkspaceFooterFixture() {
   const [runMetrics, setRunMetrics] = useState<Snapshot["runMetrics"]>();
   const [mergerId, setMergerId] = useState("");
   const [publication, setPublication] = useState<Snapshot["publication"]>();
-  const [publicationMergers, setPublicationMergers] = useState<Execution[]>([]);
   const [batchSnapshot, setBatchSnapshot] = useState<Partial<LocalSnapshot>>({});
   const [activity, setActivity] = useState<RuntimeActivity[]>([]);
   audit.setBatchSnapshot = setBatchSnapshot;
   audit.setPending = setPending;
   audit.setActivity = setActivity;
-  audit.setPublicationResult = (result: Snapshot["publication"], attempts: Execution[] = []) => {
-    setPublication(result);
-    setPublicationMergers(attempts);
-  };
+  audit.setPublicationResult = setPublication;
   // Mirror the backend's per-session totals so a resumed session keeps the
   // usage of its earlier Executions instead of restarting on each attempt.
   const sessionUsage: Record<string, TokenUsage> = {};
@@ -113,7 +109,7 @@ function WorkspaceFooterFixture() {
     originalGoal: "Initial task", graph: { nodes: hasNode ? [{ id: "task", task: "Initial task" }] : [], edges: [] },
     nodes: hasNode ? { task: { status, revision: 1, head: null, instruction: "", error: null } } : {},
     executions: merger ? [] : executions,
-    mergers: [...mergers, ...publicationMergers],
+    mergers,
     publication,
     planning: plannerTurns.at(-1),
     events: plannerTurns.map((planning, index) => ({ type: "planner_workspace_selected", sequence: index + 1, timestamp: index + 1, planning })),

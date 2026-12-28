@@ -5,6 +5,7 @@ import { t } from "../../i18n";
 import type { PlanMode } from "../../types";
 import type { SessionComponent } from "../../services/apiContract.generated";
 import { conversationApi } from "../../services/backend/conversation";
+import { useBackendLifetime } from "../../hooks/useBackendLifetime";
 import { connectionApi } from "../../services/backend/connection";
 import { isProtocolMismatch } from "../../services/apiErrors";
 import { isRuntimeEventsConnected, RUNTIME_EVENTS_WATCHDOG_MS, subscribeRuntimeEventsStatus, subscribeSessionUi } from "../../services/runtimeEvents";
@@ -258,7 +259,7 @@ export function SessionPanel({ suggestions, notice, dialog }: {
 // including while the selected Home role or the displayed items change.
 export function SessionDisplay({ instance, repository, mode, runId, node, sessionId, busy, children, editor, onBinding, onCapture }: Props) {
   // A display's scopes, version and input handles expire with its backend.
-  const backend = useSyncExternalStore(connectionApi.subscribeLifetime, () => connectionApi.lifetime);
+  const backend = useBackendLifetime();
   const target = useMemo(() => {
     if (instance && !runId) return { operation: "home", instance, repository } as const;
     if (!runId || runId.startsWith("pending-") || (node && !sessionId)) return;

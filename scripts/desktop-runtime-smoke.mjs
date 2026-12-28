@@ -66,6 +66,14 @@ export function smokeDesktopRuntime(target, resources, files, metadata, base) {
         import { verifyRuntimeBaseline } from './scripts/pi-baseline.mjs';
         const { cached } = verifyRuntimeBaseline();
         await import('./engine/a2a/client.mjs');
+        if (process.argv[1]) {
+          // Client discovery never loads the server's SDK exports or native
+          // SQLite. Probe both with the bundled Node, without opening a port.
+          await import('./engine/a2a/server.mjs');
+          const { TaskStore } = await import('./engine/a2a/store.mjs');
+          const store = new TaskStore(':memory:');
+          store.close();
+        }
         const commands = process.argv[1]
           ? (await (await import('./engine/headless/catalog.mjs')).discover(process.argv[1], false)).commands
           : [];

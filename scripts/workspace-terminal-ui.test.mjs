@@ -620,6 +620,44 @@ test("desktop terminal recovers when opening the native channel fails", { timeou
   } finally { await context.close(); }
 });
 
+test("native credit waits for lazy xterm and preserves a startup burst larger than the browser buffer", { timeout: 20000 }, async () => {
+  const { page, context, pageErrors } = await setupDesktopPage();
+  const gate = Promise.withResolvers();
+  try {
+    await page.route("**/WorkspaceTerminalHost.tsx*", async route => {
+      await gate.promise;
+      await route.continue();
+    });
+    await page.evaluate(() => {
+      const host = window.__TAURI_INTERNALS__;
+      const invoke = host.invoke.bind(host);
+      window.credits = [];
+      host.invoke = async (cmd, args) => {
+        if (cmd === "terminal_ack") { window.credits.push(args.through); return; }
+        if (cmd !== "terminal_create") return invoke(cmd, args);
+        const sessionId = "burst";
+        const send = data => args.output.onmessage(data);
+        send(new TextEncoder().encode("FIRST_MARKER\r\n").buffer);
+        // NUL padding exercises the byte cap without scrolling the marker away.
+        for (let i = 0; i < 5; i++) send(new ArrayBuffer(64 * 1024));
+        send(new TextEncoder().encode("END_MARKER").buffer);
+        send({ sessionId, exitCode: 0 });
+        window.sentBurst = true;
+        return { sessionId, ptyBackend: "unix", shell: "zsh", cwd: args.workspacePath };
+      };
+    });
+    await openComposerTerminal(page);
+    await page.waitForFunction(() => window.sentBurst);
+    assert.deepEqual(await page.evaluate(() => window.credits), []);
+    gate.resolve();
+    await waitForTerminalText(page, "END_MARKER", { timeout: 6000 });
+    await waitForTerminalText(page, "FIRST_MARKER", { timeout: 2000 });
+    await page.locator(".workspace-terminal-status-pill.is-exited").waitFor();
+    assert.deepEqual(await page.evaluate(() => window.credits), [4]);
+    assert.deepEqual(pageErrors, []);
+  } finally { gate.resolve(); await context.close(); }
+});
+
 test("startup output and exit arriving before create reply remain visible", async () => {
   const { context, page, pageErrors } = await setupDesktopPage({ earlyExit: true });
   try {

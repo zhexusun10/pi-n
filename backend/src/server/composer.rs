@@ -45,31 +45,22 @@ fn model_event(
             config.node_agent_settings()
         }
     } else {
-        let selection = PiModelConfig::resolve(
-            match role.as_str() {
-                "planner" => PiRole::Planner,
-                _ => PiRole::NodeAgent,
-            },
-            &config,
-        );
-        RoleModelConfig {
-            model: selection.model,
-            thinking_level: selection.thinking,
-        }
+        // Patch stored intent, not the launch selection: resolving here would
+        // freeze inherited fields and copy process overrides into Run history.
+        config.role_models.get(&role).cloned().unwrap_or_default()
     };
+    let shared = node.is_none() && role == "nodeAgent";
     if !patch.model.trim().is_empty() {
         settings.model = patch.model.trim().into();
-    }
-    if patch.thinking_level.is_some() {
-        settings.thinking_level = patch.thinking_level;
-    }
-    // Match Settings' default inheritance, but never promote a per-node
-    // override into the conversation's fallback for Planner.
-    if node.is_none() && role == "nodeAgent" {
-        config.model = settings.model.clone();
-        if let Some(level) = &settings.thinking_level {
-            config.thinking_level = level.clone();
+        if shared {
+            config.model.clone_from(&settings.model);
         }
+    }
+    if let Some(level) = patch.thinking_level {
+        if shared {
+            config.thinking_level.clone_from(&level);
+        }
+        settings.thinking_level = Some(level);
     }
     config.role_models.insert(role, settings.clone());
     if let Some(node) = node {
@@ -1535,6 +1526,10 @@ pub(super) mod tests {
         )
         .is_err());
         let read = json!({"runId":run_id, "detail":"metadata"});
+        let inherited = models(&json!({
+            "runId":run_id, "role":"planner", "settings":{"model":"", "thinkingLevel":"high"}
+        }), &service).unwrap();
+        assert_eq!(inherited["modelConfig"]["roleModels"]["planner"]["model"], "");
         let before = dispatch(&service, "snapshot", read.clone()).unwrap();
         let changed = dispatch(
             &service,
@@ -1573,7 +1568,8 @@ pub(super) mod tests {
         let mut runtime = Runtime::open(temp.path()).unwrap();
         let config: Config = serde_json::from_value(json!({
             "repository":temp.path(), "model":"old/model", "thinkingLevel":"low",
-            "roleModels":{"planner":{"model":"explicit/planner","thinkingLevel":"minimal"}}
+            "roleModels":{"planner":{"model":"explicit/planner","thinkingLevel":"minimal"},
+                "nodeAgent":{"model":"separate/node","thinkingLevel":"high"}}
         }))
         .unwrap();
         runtime.save_default_config(&config).unwrap();
@@ -1603,6 +1599,11 @@ pub(super) mod tests {
             planning: AtomicBool::new(false),
             extension: temp.path().join("extension.ts"),
         });
+        let level = models(&json!({"runId":run,"role":"nodeAgent","settings":{"model":"","thinkingLevel":"medium"}}), &service).unwrap();
+        assert_eq!(level["modelConfig"]["model"], "old/model");
+        assert_eq!(level["modelConfig"]["roleModels"]["nodeAgent"]["model"], "separate/node");
+        let model = models(&json!({"runId":run,"role":"nodeAgent","settings":{"model":"new/model"}}), &service).unwrap();
+        assert_eq!(model["modelConfig"]["roleModels"]["nodeAgent"]["thinkingLevel"], "medium");
         models(&json!({"runId":run,"role":"nodeAgent","settings":{"model":"new/model","thinkingLevel":"high"}}), &service).unwrap();
         {
             let runtime = service.runtime.lock().unwrap();

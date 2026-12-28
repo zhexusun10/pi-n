@@ -2,7 +2,7 @@ import { useCallback, useRef } from "react";
 import { t } from "../i18n";
 import { applyModelConfig, updateRoleModelConfig } from "../modelConfig";
 import type { PublishRunReceipt } from "../features/conversation/application/runPublication";
-import { type ComposerScope } from "../services/composerCommands";
+import type { ComposerModelPatch, ComposerScope } from "../services/composerCommands";
 import { conversationApi } from "../services/backend/conversation";
 import { runQueries } from "../services/backend/runs";
 import { settingsApi } from "../services/backend/settings";
@@ -12,7 +12,6 @@ import { normalizeWorkspacePath, snapshotBelongsToWorkspace } from "../services/
 import {
   type Config,
   type ConversationModelConfig,
-  type RoleModelConfig,
   type Snapshot,
   normalizeMaxFeedback,
   normalizeMaxParallel,
@@ -194,7 +193,7 @@ export function useConfigPersistence({
     stateRunId,
   ]);
 
-  const saveComposerModels = useCallback(async (scope: ComposerScope, settings: RoleModelConfig) => {
+  const saveComposerModels = useCallback(async (scope: ComposerScope, settings: ComposerModelPatch) => {
     if (!isBootstrapReady) throw new Error(t("正在加载后端设置，请稍后重试；若加载失败，请在侧边栏重试。"));
     const generation = foregroundGeneration.current;
     if (scope.runId !== (stateRunId || undefined) || displayedRunIdRef.current !== stateRunId) {
@@ -248,7 +247,10 @@ export function useConfigPersistence({
       }
       return;
     }
-    const snapshot = await conversationApi.composerModels({ ...scope, runId: scope.runId, settings });
+    // composer_models uses an empty model to leave the saved binding alone.
+    const snapshot = await conversationApi.composerModels({
+      ...scope, runId: scope.runId, settings: { ...settings, model: settings.model ?? "" },
+    });
     const latest = publishRunReceipt(snapshot, { runId: scope.runId, generation }, { mode: "metadata" }).current();
     if (!scope.node && latest && displayedRunIdRef.current === scope.runId) {
       setConfig((previous) => applyModelConfig(previous, snapshotModelConfig(latest, config.repository)));

@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, rmdirSync, statSync, watch, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, rmSync, rmdirSync, statSync, watch, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { alive, currentProcessStart } from './process-liveness.mjs';
 import { renameWithRetry } from '../atomic-file.mjs';
@@ -18,28 +18,30 @@ function move(from, to) {
   }
 }
 
-function markerStart(path) {
-  try {
-    const value = JSON.parse(readFileSync(path, 'utf8'));
-    return Number.isFinite(value?.start) ? value.start : undefined;
-  } catch {
-    return undefined;
-  }
+// Exclusive state has a different lifetime from idle worker capacity. Never
+// expose park/eviction for a writer or use an external identifier as a path.
+export async function claimWriter(directory, id, busy) {
+  const key = createHash('sha256').update(id).digest('hex');
+  const lease = await claimSlot(1, directory, 'writer-' + key + '-', busy);
+  return { release: () => lease.release() };
 }
 
-function writeLeaseIdentity(marker) {
-  writeFileSync(marker, JSON.stringify({ start: currentProcessStart() }));
+export function claimWorker(limit, directory) {
+  return claimSlot(limit, directory, 'slot-', () => new Error(
+    'Piⁿ worker limit reached. Wait for a turn to finish or raise the limit in Settings → Integrations.'));
 }
 
-export async function claimWorker(limit, directory) {
-  const owner = `${process.pid}-${randomUUID()}`;
+async function claimSlot(limit, directory, prefix, busy) {
+  // Publish PID and start time in the same rename. Reading the previous
+  // PID's timestamp under a new name could falsely evict the new owner.
+  const owner = `${process.pid}-${currentProcessStart()}-${randomUUID()}`;
   const candidates = [];
   for (let index = 0; index < limit; index++) {
-    const dir = join(directory, `slot-${index}`);
+    const dir = join(directory, prefix + index);
     const marker = join(dir, owner);
     try {
       mkdirSync(dir, { mode: 0o700 });
-      writeFileSync(marker, JSON.stringify({ start: currentProcessStart() }), { flag: 'wx', mode: 0o600 });
+      writeFileSync(marker, '', { flag: 'wx', mode: 0o600 });
       return new Lease(index, dir, marker);
     } catch (error) { if (error.code !== 'EEXIST') throw error; }
     try {
@@ -51,23 +53,19 @@ export async function claimWorker(limit, directory) {
         }
         continue;
       }
-      const match = /^(\d+)-[a-f0-9-]+(?:\.idle\.(\d+))?$/.exec(entry);
+      const match = /^(\d+)-(\d+)-[a-f0-9-]{36}(?:\.idle\.(\d+))?$/.exec(entry);
       if (!match) continue;
-      const idle = Number(match[2]);
-      const start = markerStart(join(dir, entry));
-      if (idle || !await alive(Number(match[1]), start)) candidates.push({ index, dir, entry, idle: idle || 0 });
+      const idle = Number(match[3] ?? 0);
+      if (idle || !await alive(Number(match[1]), Number(match[2]))) candidates.push({ index, dir, entry, idle });
     } catch (error) {
       if (error.code !== 'ENOENT' && error.code !== 'ENOTEMPTY') throw error;
     }
   }
   for (const { index, dir, entry } of candidates.sort((a, b) => a.idle - b.idle)) {
     const marker = join(dir, owner);
-    if (move(join(dir, entry), marker)) {
-      writeLeaseIdentity(marker);
-      return new Lease(index, dir, marker);
-    }
+    if (move(join(dir, entry), marker)) return new Lease(index, dir, marker);
   }
-  throw new Error('Piⁿ worker limit reached. Wait for a turn to finish or raise the limit in Settings → Integrations.');
+  throw busy();
 }
 
 class Lease {

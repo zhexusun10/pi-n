@@ -323,8 +323,7 @@ export async function executionResources(input: string[], defaultDirectory: stri
   prepared?: PreparedExtensions, context?: CliResourceContext) {
   const { args, agentDir } = resolvePiCliInput(input);
   const directory = agentDir ?? defaultDirectory;
-  // Standalone main-composer commands share Direct's settings surface, not
-  // the foreground-only policy of a Compile node or Merger.
+  // Standalone main-composer commands share Direct's settings surface.
   const mainCommands = !process.env.PI_N_AGENT_KIND && process.env.PI_N_COMMAND_PROJECT !== undefined;
   const boundRole = role === 'node' && (process.env.PI_N_AGENT_KIND === 'serial' || mainCommands) ? 'direct' : role;
   // An idle command worker runs a single command with no execution to keep

@@ -1,12 +1,20 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { RequestError } from '@agentclientprotocol/sdk/unstable';
 import { ExecutionSession, compileControl } from '../headless/session.mjs';
-import { commandOwners, previewCommands } from '../headless/catalog.mjs';
+import { commandOwners, previewCommands, ref } from '../headless/catalog.mjs';
 import { requestError } from './result.mjs';
 import { promptContent, replay, toolCall, Turn } from './content.mjs';
 import { enabledSettings } from './runtime.mjs';
 import { runtimeDir } from './settings.mjs';
+import { claimWorker } from '../headless/lease.mjs';
 import { saveMode } from './mode.mjs';
+
+function wireId(model) {
+  const value = ref(model);
+  // T3 discards ids longer than 128 characters. Aliases are wire-only.
+  if (value.length <= 128 && value === value.trim() && !model.provider.includes('/')) return value;
+  return `pi-n-${createHash('sha256').update(JSON.stringify([model.provider, model.id])).digest('base64url')}`;
+}
 
 const invalid = message => RequestError.invalidParams(undefined, message);
 const modes = [
@@ -26,9 +34,9 @@ export class Session extends ExecutionSession {
     this.client = client;
   }
 
-  settings() {
-    return { ...enabledSettings(), workerDirectory: runtimeDir() };
-  }
+  settings() { return enabledSettings(); }
+
+  claimCapacity(settings) { return claimWorker(settings.maxWorkers, runtimeDir()); }
 
   newTurn() { return new Turn(); }
 
@@ -109,7 +117,13 @@ export class Session extends ExecutionSession {
       if (error.authRequired) throw RequestError.authRequired(undefined, error.message);
       throw error;
     }
-    const { availableModels, commands } = data;
+    const { models, commands } = data;
+    this.models = new Map(models.map(model => [wireId(model), model]));
+    const availableModels = Array.from(this.models, ([modelId, model]) => {
+      const _meta = model.levels.length > 1 ? { reasoningEfforts: model.levels.map(value => ({ value })) }
+        : { supportsReasoningEffort: false };
+      return { modelId, name: `${model.name || model.id} (${model.provider})`, _meta };
+    });
     this.modelOptions = availableModels.map(({ modelId, name }) => ({ value: modelId, name }));
     this.hasThinking = availableModels.some(model => model._meta.reasoningEfforts);
     this.directCommands = commands;
@@ -123,11 +137,11 @@ export class Session extends ExecutionSession {
     }
     await this.publishCommands(this.mode === 'compile' ? [] : this.directCommands);
     return { configOptions: this.config(), modes: { currentModeId: this.mode, availableModes: modes },
-      models: { currentModelId: this.model.modelId, availableModels } };
+      models: { currentModelId: wireId(this.model), availableModels } };
   }
 
   config() {
-    const options = [{ type: 'select', id: 'model', category: 'model', name: 'Model', currentValue: this.model.modelId,
+    const options = [{ type: 'select', id: 'model', category: 'model', name: 'Model', currentValue: wireId(this.model),
       options: this.modelOptions }];
     if (this.hasThinking) options.push({ type: 'select', id: 'thinking', category: 'thought_level', name: 'Thinking',
       currentValue: this.thinking, options: this.model.levels.map(value => ({ value, name: value })) });
@@ -137,7 +151,7 @@ export class Session extends ExecutionSession {
   }
 
   configure({ configId, value }, initial = false) {
-    if (this.turn || !this.model) throw invalid('Cannot configure a busy session');
+    if (this.closed || this.turn || !this.model) throw invalid('Cannot configure a busy or closed session');
     if (configId === 'model') {
       const model = this.models.get(value);
       if (!model) throw invalid('Unknown or disabled Piⁿ model');
@@ -162,10 +176,16 @@ export class Session extends ExecutionSession {
     }
   }
 
-  async reportUsage(tokens, context, cost) {
-    if (context?.tokens != null && context.window) {
-      await this.update({ sessionUpdate: 'usage_update', used: context.tokens, size: context.window,
-        ...(cost > 0 ? { cost: { currency: 'USD', amount: cost } } : {}) });
+  async reportUsage(usage) {
+    // V1 reports session totals, V2 reports foreground tokens. The cost in
+    // usage_update is cumulative in both protocols. Context is never summed.
+    const { context } = usage;
+    const session = usage.session ?? this.turn.history.recordUsage(usage.tokens, usage.cost);
+    const tokens = this.options.v2 ? usage.tokens : session.tokens;
+    const measured = context?.tokens != null && context.window;
+    if (measured || this.options.v2) {
+      await this.update({ sessionUpdate: 'usage_update', used: measured ? context.tokens : null,
+        size: context?.window ?? null, cost: { currency: 'USD', amount: session.cost } });
     }
     return { totalTokens: tokens.total, inputTokens: tokens.input, outputTokens: tokens.output,
       cachedReadTokens: tokens.cacheRead, cachedWriteTokens: tokens.cacheWrite,
@@ -215,16 +235,24 @@ export class Session extends ExecutionSession {
   }
 
   async run(input, options) {
-    try { return await super.run(input, options); }
+    const running = this.running = super.run(input, options);
+    try { return await running; }
     catch (error) { throw requestError(error); }
+    finally { if (this.running === running) this.running = undefined; }
+  }
+
+  async close() {
+    // Worker exit can precede writing the final cancellation or tool outcome.
+    // Keep the conversation owned until both sides have finished.
+    await Promise.all([super.close(), this.running?.catch(() => {})]);
   }
 
   async finishTurn(turn) {
     clearTimeout(turn.waitNotice);
     try {
-      if (turn.history && turn.calls.size) {
-        const { finishPlannerCalls } = await import('./compile.mjs');
-        finishPlannerCalls(turn);
+      if (turn.history && (turn.calls.size || turn.activePlan)) {
+        const { finishPlannerTurn } = await import('./compile.mjs');
+        await finishPlannerTurn(this, turn);
       }
     } finally {
       for (const update of turn.finishCalls()) await this.update(update).catch(() => {});

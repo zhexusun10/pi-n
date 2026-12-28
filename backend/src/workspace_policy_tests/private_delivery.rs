@@ -595,6 +595,8 @@ fn resolved_rejects_missing_or_rewritten_preparation_evidence() {
                 // A valid recorded base is not proof that this is still a's directory.
                 let occupant = Execution {
                     id: Uuid::new_v4().to_string(),
+                    // Reassign the worktree, not the previous node's Pi writer.
+                    session_id: Uuid::new_v4().to_string(),
                     node: "b".into(),
                     ..target.clone()
                 };

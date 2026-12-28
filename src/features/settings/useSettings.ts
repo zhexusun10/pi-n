@@ -2,10 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import { useConfigPersistence, type UseConfigPersistenceOptions } from "../../hooks/useConfigPersistence";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { applyModelConfig } from "../../modelConfig";
+import { settingsDefaults } from "../../services/configFields";
 import { setCompileModeHidden } from "../../services/displayPreferences";
 import { readStorageJson, readStorageString, runStorageKey, STORAGE_KEYS, writeStorageJson, writeStorageString } from "../../services/appStorage";
 import { normalizeWorkspacePath, snapshotBelongsToWorkspace } from "../../services/workspaceConversations";
-import { defaultConfig, normalizeMaxFeedback, normalizeMaxParallel, type Bootstrap, type Config, type ConversationModelConfig, type Snapshot, type WorkspaceDirectory } from "../../types";
+import { normalizeMaxFeedback, normalizeMaxParallel, type Bootstrap, type Config, type ConversationModelConfig, type Snapshot, type WorkspaceDirectory } from "../../types";
 import type { WorkspaceStore } from "../workspace/workspaceStore";
 
 const dataNoticeKey = (path: string) => runStorageKey("pi_n_previous_store_seen", path);
@@ -33,7 +34,7 @@ function snapshotModelConfig(snapshot: Snapshot | null | undefined, repository: 
 export function useSettings(workspace: WorkspaceStore, stateRunId: string) {
   const [config, setConfig] = useState<Config>(() => {
     const saved = readStorageJson(STORAGE_KEYS.config);
-    const initial = saved ? { ...defaultConfig, ...saved, model: "" } : { ...defaultConfig };
+    const initial = { ...settingsDefaults(saved), model: "" };
     if (workspace.getSnapshot().length) initial.repository = workspace.preferredProject()?.path ?? "";
     return normalized(initial);
   });

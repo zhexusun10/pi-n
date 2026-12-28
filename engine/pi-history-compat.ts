@@ -76,14 +76,40 @@ export async function forkAcpTranscript(source: string, { cwd, id, directory }: 
   return writeFork(await getHostSessionManager(), source, { cwd, directory, acpId: id });
 }
 
+// A Planner message is not a complete accounting record: graph workers
+// and the Merger are absent from the replayable chat. Keep one checkpoint
+// per native turn in the same append-only display branch, never as a message.
+const compileUsage = 'pi-n:compile-usage';
+const counters = ['input', 'output', 'cacheRead', 'cacheWrite', 'reasoning', 'total'] as const;
+type Counters = Record<typeof counters[number], number>;
+
+function usageCheckpoint(writer: SdkSessionManager) {
+  const previous = writer.getEntries().findLast(entry => entry.type === 'custom' && entry.customType === compileUsage);
+  if (!previous) return;
+  const data = previous.type === 'custom' ? previous.data as { tokens: Counters; cost: number } : undefined;
+  if (!data || !Number.isFinite(data.cost) || data.cost < 0 ||
+      !counters.every(key => Number.isSafeInteger(data.tokens?.[key]) && data.tokens[key] >= 0)) {
+    throw new Error('Unsupported ACP Compile usage checkpoint');
+  }
+  return data;
+}
+
 export async function openAcpTranscriptWriter(file: string | undefined, { cwd, id, directory }: AcpSession) {
   const SessionManager = await getHostSessionManager();
   const owner = { kind: 'acp' as const, id, cwd };
   if (file) checkPiSessionFile(file, owner);
   const writer = file ? SessionManager.open(file, directory) : SessionManager.create(cwd, directory, { id });
   assertCurrentSessionHeader(writer.getHeader(), owner);
+  const previous = usageCheckpoint(writer);
   return {
     file: writer.getSessionFile()!,
+    recordUsage(turn: Counters, cost: number) {
+      const tokens = {} as Counters;
+      for (const key of counters) tokens[key] = (previous?.tokens[key] ?? 0) + turn[key];
+      const totals = { tokens, cost: (previous?.cost ?? 0) + cost };
+      writer.appendCustomEntry(compileUsage, totals);
+      return totals;
+    },
     appendModelChange: writer.appendModelChange.bind(writer),
     appendThinkingLevelChange: writer.appendThinkingLevelChange.bind(writer),
     appendMessage: writer.appendMessage.bind(writer),

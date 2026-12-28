@@ -5,7 +5,7 @@ import { calculateExecutionDurationMs, executionSessionTiming } from "../src/ser
 import { formatToolDuration } from "../src/utils/toolTiming.ts";
 import { executionFixture } from "./fixtures/execution.ts";
 import type { Execution } from "../src/types.ts";
-import { executionTurnDurationMs, graphExecutionDurationMs, plannerTurnDurationMs } from "../src/services/transcriptDurations.ts";
+import { executionTurnDurationMs, plannerTurnDurationMs } from "../src/services/transcriptDurations.ts";
 
 const createMockExecution = (overrides: Partial<Execution> = {}) =>
   executionFixture({ node: "agent-a", startedAt: 1000, completedAt: 5000, ...overrides });
@@ -51,30 +51,6 @@ test("Planner turn duration adds its interrupted continuation segments", () => {
   assert.equal(plannerTurnDurationMs(followUp, [interrupted, continued, followUp]), 3000);
   // A missing predecessor falls back to the settled turn itself.
   assert.equal(plannerTurnDurationMs(continued, [continued]), 2000);
-});
-
-test("turn duration counts parallel Graph executions once and ignores earlier revisions", () => {
-  const state = { phase: "completed" as const, events: [{ type: "graph_revised", sequence: 1, timestamp: 10000 }], executions: [
-    createMockExecution(), createMockExecution({ startedAt: 11000, completedAt: 20000 }),
-    createMockExecution({ startedAt: 13000, completedAt: 23000 }),
-  ] };
-  assert.equal(graphExecutionDurationMs(state), 12000);
-  assert.equal(graphExecutionDurationMs({ ...state, phase: "running" }), undefined);
-});
-
-test("Graph time excludes prior manual revisions and idle gaps before a follow-up", () => {
-  const state = { phase: "followup" as const, events: [{ type: "manual_graph_revised", sequence: 1, timestamp: 10000 }],
-    executions: [createMockExecution(), createMockExecution({ startedAt: 11000, completedAt: 18000 }),
-      createMockExecution({ startedAt: 90000, completedAt: 96000 })],
-    mergers: [createMockExecution({ startedAt: 15000, completedAt: 20000 })] };
-  assert.equal(graphExecutionDurationMs(state), 15000);
-});
-
-test("Graph time stays hidden while a follow-up or standalone merger is running", () => {
-  const done = createMockExecution({ completedAt: 9000 });
-  const live = createMockExecution({ startedAt: 10000, completedAt: null, status: "running" });
-  assert.equal(graphExecutionDurationMs({ phase: "followup", executions: [done, live], events: [] }), undefined);
-  assert.equal(graphExecutionDurationMs({ phase: "completed", executions: [done], mergers: [live], events: [] }), undefined);
 });
 
 test("formatSessionStartTime renders a stable English timestamp for session details", () => {

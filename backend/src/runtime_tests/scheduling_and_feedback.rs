@@ -451,24 +451,14 @@ fn rerun_verdict_waits_for_affected_worker_without_blocking_the_reviewer() {
     let (_temp, _source, mut runtime) = setup(true, graph);
     runtime.approve().unwrap();
     let owner = dispatch_with_source(&mut runtime).remove(0);
-    runtime
-        .finish(
-            &owner.execution,
-            Ok((runtime.state.base.clone(), "completed".into())),
-        )
-        .unwrap();
+    runtime.finish_test_turn(&owner, "completed");
     for job in runtime.jobs().unwrap() {
         let output = if job.feedback_source {
             "<ACCEPT>"
         } else {
             "completed"
         };
-        runtime
-            .finish(
-                &job.execution,
-                Ok((runtime.state.base.clone(), output.into())),
-            )
-            .unwrap();
+        runtime.finish_test_turn(&job, output);
     }
     let related = runtime.jobs().unwrap().remove(0);
     assert_eq!(related.execution.node, "after_related");
@@ -480,7 +470,7 @@ fn rerun_verdict_waits_for_affected_worker_without_blocking_the_reviewer() {
     let review = runtime.jobs().unwrap().remove(0);
     assert_eq!(review.execution.node, "review");
     assert!(review.feedback_source);
-    runtime.finish(&review.execution, Ok((runtime.state.base.clone(), "fix\n<FEEDBACK>".into()))).unwrap();
+    runtime.finish_test_turn(&review, "fix\n<FEEDBACK>");
     assert_eq!(runtime.state.pending_feedback.len(), 1);
     assert!(runtime.jobs().unwrap().is_empty());
     runtime

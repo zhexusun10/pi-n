@@ -1975,7 +1975,10 @@ if (input.trim() === "Resolve merge conflicts") {
     fs::create_dir_all(&exec1_session_dir).unwrap();
     fs::write(
         exec1_session_dir.join(format!("2026-01-01_{exec1_session}.jsonl")),
-        format!("{{\"type\":\"session\",\"cwd\":{}}}\n", serde_json::to_string(&slot_dir).unwrap()),
+        format!("{}\n", serde_json::json!({
+            "type":"session", "version":3, "piNFormat":1, "piNRunId":rt.state.run_id,
+            "id":exec1_session, "cwd":slot_dir,
+        })),
     ).unwrap();
     let exec1 = Execution {
         id: exec1_id.clone(), node: "join".into(), revision: 1, attempt: 1,

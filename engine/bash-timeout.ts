@@ -58,8 +58,7 @@ export function createBashTimeoutBridge(role = 'node'): BashTimeoutBridge {
   };
 }
 
-// The plugin offers its Bash background switch in both /bg and the /timeout
-// menu. Keep the latter foreground-only for idle/ACP workers and during Code Mode.
+// The plugin offers its Bash background switch in both /bg and the /timeout menu.
 function timeoutCommands(pi: ExtensionAPI, allowBackground: boolean, inCodeMode: () => boolean,
   config: TimeoutModules['config']): ExtensionAPI['registerCommand'] {
   return (name, command) => {

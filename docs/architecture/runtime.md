@@ -174,14 +174,23 @@ has its own outcome. ACP and A2A Compile wait for execution, write-back
 and review before returning, even when the workbench can already report
 delivery.
 
-`engine/headless` owns worker leases, turn settlement and the native stdio
-session. A Compile process binds one workspace, conversation, trust policy
-and set of client MCP servers. Only a fresh Planner receives the private
-MCP bootstrap on stdin. ACP projects assistant and tool events for replay;
-A2A consumes the underlying events directly, emitting progress separately
-from the final answer. The listener commits an A2A message receipt before
-allowing the corresponding worker to execute. Restart fails unfinished
-tasks rather than resubmitting side effects.
+`engine/headless` handles worker lifetime, settlement, provider identities
+and native stdio. Only ACP translates provider IDs into short client aliases.
+Capacity and write ownership are different resources: idle ACP workers may
+be evicted, but an open ACP conversation keeps its writer through the last
+transcript update on close. A2A listeners sharing an agent directory exclude
+overlapping tasks by real workspace, not by model, token or listener. A
+Compile process binds one workspace, conversation, trust policy and set of
+client MCP servers. Only a fresh Planner receives the private MCP bootstrap
+on stdin. The native Runtime owns the OS lock on its data directory.
+
+ACP projects assistant and tool events for replay. A2A consumes the
+underlying events directly, emitting progress separately from the final
+answer. The listener commits a receipt before executing work and waits for
+the terminal database write before closing the store.
+Storage failure stops admission and wakes waiters with an error. Restart
+checks the recovery index against each interrupted task before marking it
+failed, rolling back the recovery transaction on disagreement.
 
 ## Desktop shell
 
@@ -192,6 +201,9 @@ explicit Retry sends `restart: true`; it joins an active attempt, returns a
 healthy child's URL, or replaces a failed launch or a confirmed exited child.
 A failed liveness query is not proof of exit. Shutdown closes admission and
 waits for any in-flight child to be released. A restart never retries a write.
+The Git manager keeps an in-flight download across replacement, revalidates
+previously discovered executables and leaves a failed download to explicit
+user retry. The workbench scopes status checks to the current connection.
 
 The main WebView sends images to the shell as a binary packet: one dialog
 flag byte, a little-endian u16 UTF-8 filename length, name, then up to 32 MiB
@@ -199,12 +211,17 @@ of image bytes. The shell validates the type and destination. For the same
 immutable Blob it can also accept an opaque reference to its own previous
 write. The last 16 grants expire after ten minutes; no arbitrary source path
 is accepted. Only an explicit miss before a save/open permits a byte upload.
+Automatic downloads and previews stage in the target directory and publish
+without replacing a competing file. Only explicit Save As may overwrite.
 
 Each desktop PTY has a private ordered Tauri Channel. A native writer batches
 up to 64 KiB or 3 ms of bytes; at eight unacknowledged batches it stalls that
 reader, not other terminals. The WebView acknowledges every four processed
-batches. Exit travels on the same channel after the final bytes. Page reload
-retires the old generation before scheduling process-tree cleanup. The HTTP
+batches, including waiting for session registration and xterm attachment on
+startup. Custom-protocol and postMessage deliveries use the same byte checks.
+Exit travels on the same channel after the final bytes. A failed channel
+send retires its PTY. Page reload retires the old generation before
+scheduling process-tree cleanup. The HTTP
 terminal uses its own base64 cursor stream, not the desktop channel.
 
 See [Windows native acceptance](../../scripts/native-acceptance/README.en.md)

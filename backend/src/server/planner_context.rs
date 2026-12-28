@@ -5,22 +5,18 @@ use crate::session_branch;
 use std::path::Path;
 
 pub(super) const PLANNER_PROMPT: &str = include_str!("../../resources/prompts/planner.md");
+const SHARED_PLANNER_PROMPT: &str = include_str!("../../resources/prompts/planner-shared.md");
 pub(super) const PLANNER_REVIEW_RULE: &str =
     "Once all nodes you assigned have completed, the harness will resume your session.";
 pub(super) const POST_TASK_REVIEW_PROMPT: &str = "All nodes are completed. Consider your next move.";
 
 pub(super) fn bundled_planner_prompt(isolated_workspaces_enabled: bool) -> String {
-    let prompt = PLANNER_PROMPT.trim();
-    if isolated_workspaces_enabled {
-        return prompt.to_owned();
-    }
-    // Delete only the workspace handoff sentences and placement rule. Keep
-    // punctuation, whitespace, and the remaining instructions verbatim.
-    prompt.split_inclusive('\n')
-        .flat_map(|line| line.split_inclusive(". "))
-        .filter(|part| !part.starts_with("Dependency edges only pass workspaces,")
-            && !part.contains("isolated workspace"))
-        .collect()
+    let prompt = if isolated_workspaces_enabled {
+        PLANNER_PROMPT
+    } else {
+        SHARED_PLANNER_PROMPT
+    };
+    prompt.trim().to_owned()
 }
 
 pub(super) fn planner_system_prompt(prompt: &str, post_task_review: bool) -> Result<String, String> {

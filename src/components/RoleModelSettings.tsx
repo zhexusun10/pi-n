@@ -1,9 +1,9 @@
 import { t } from "../i18n";
 import React, { useState } from "react";
 import { AnimatePresence } from "motion/react";
-import type { Config } from "../types";
+import type { Config, ModelRole } from "../types";
 import type { ProviderCatalog } from "../services/providerAuth";
-import { availableCatalogModels, modelRoles, normalizeModelThinkingLevels, roleModelConfig, thinkingLevelLabel, updateRoleModelConfig } from "../modelConfig";
+import { availableCatalogModels, modelRoles, normalizeModelThinkingLevels, resolveModelThinkingLevel, roleModelConfig, thinkingLevelLabel, updateRoleModelConfig } from "../modelConfig";
 import { LazyScopedModelsModal } from "./modals/lazyDialogs";
 import { SettingsSelect } from "./ui/SettingsSelect";
 
@@ -16,7 +16,7 @@ export function roleModelFields(config: Config, catalog?: ProviderCatalog) {
   });
   const nodeDefault = available.find(item => item.value === draft.model);
   const fields = modelRoles.map(role => {
-    const model = draft.roleModels?.[role.id]?.model ?? (role.id === "nodeAgent" ? draft.model : "");
+    const model = draft.roleModels?.[role.id]?.model || (role.id === "nodeAgent" ? draft.model : "");
     const missing = model && !available.some(item => item.value === model);
     // Capabilities follow the saved/inherited model, not an environment override.
     const settings = roleModelConfig(draft, role.id);
@@ -57,8 +57,12 @@ export function RoleModelSettings({ config, setConfig, catalog, envOverrides = {
   busy: boolean;
 }) {
   const [scopedModelsOpen, setScopedModelsOpen] = useState(false);
-  const { draft, available, fields, isHidden } = React.useMemo(() => roleModelFields(config, catalog), [config, catalog]);
-  const displayModel = (key: string) => isHidden(key) ? t("当前已选模型已隐藏") : key;
+  const { available, fields, isHidden } = React.useMemo(() => roleModelFields(config, catalog), [config, catalog]);
+  const displayOverride = (role: ModelRole, { model, thinkingLevel }: ReturnType<typeof roleModelConfig>) => {
+    if (!model) return t("未设置模型");
+    const selected = catalog?.models.find(item => `${item.provider}/${item.id}` === model);
+    return `${isHidden(model) ? t("当前已选模型已隐藏") : model} · ${resolveModelThinkingLevel(role, thinkingLevel, selected)}`;
+  };
 
   return (
     <div className="role-model-settings settings-group-surface" aria-busy={!catalog && busy}>
@@ -70,7 +74,7 @@ export function RoleModelSettings({ config, setConfig, catalog, envOverrides = {
         ? t("所有可用模型均已隐藏，可在管理可见模型中恢复显示。")
         : t("暂无可用模型，请先在上方登录 Provider 或绑定 API Key，然后刷新状态。")}</p>}
       {fields.map(({ role, model, thinking }) => {
-        const effective = roleModelConfig(draft, role.id, envOverrides);
+        const effective = roleModelConfig(config, role.id, envOverrides);
         const override = envOverrides[role.id] || envOverrides[`${role.id}Thinking`];
         const hidden = isHidden(effective.model);
         const unavailable = !!catalog && !!effective.model && !hidden && !available.some(item => item.value === effective.model);
@@ -97,7 +101,7 @@ export function RoleModelSettings({ config, setConfig, catalog, envOverrides = {
             {(override || !effective.model) && (
               <small className="role-model-warning">
                 {override
-                  ? `${t("环境变量覆盖：")}${effective.model ? `${displayModel(effective.model)} · ${effective.thinkingLevel}` : t("未设置模型")}`
+                  ? `${t("环境变量覆盖：")}${displayOverride(role.id, effective)}`
                   : t("未设置模型")}
               </small>
             )}
@@ -105,7 +109,7 @@ export function RoleModelSettings({ config, setConfig, catalog, envOverrides = {
             {unavailable && <small className="role-model-warning">{t("当前使用的模型不可用，请先认证对应 Provider 或重新选择可用模型。")}</small>}
             {role.id === "nodeAgent" && (envOverrides.merger || envOverrides.mergerThinking) && (
               <small className="role-model-warning">
-                {t("Merger 环境变量覆盖：")}{envOverrides.merger?.trim() || effective.model ? `${displayModel(envOverrides.merger?.trim() || effective.model)} · ${envOverrides.mergerThinking?.trim() || effective.thinkingLevel}` : t("未设置模型")}
+                {t("Merger 环境变量覆盖：")}{displayOverride("nodeAgent", roleModelConfig(config, "merger", envOverrides))}
               </small>
             )}
           </section>

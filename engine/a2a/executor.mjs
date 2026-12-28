@@ -51,6 +51,7 @@ export class Executor {
         ...ids, status: { state, timestamp: timestamp(), message }, metadata,
       })));
     };
+    const rejectBusy = () => status('TASK_STATE_REJECTED', 'Piⁿ workspace is busy. Retry later with a new messageId.');
     const submitted = {
       ...Task.fromJSON({ id: taskId, contextId, status: { state: 'TASK_STATE_SUBMITTED', timestamp: timestamp() } }),
       history: [userMessage],
@@ -61,8 +62,7 @@ export class Executor {
     // receipt but cannot claim a session, run hooks or change files yet.
     const entry = { id: taskId, controller: new AbortController(), done: Promise.withResolvers() };
     if (this.stopping || (this.active && this.queue.size >= this.capacity)) {
-      status('TASK_STATE_REJECTED', 'Piⁿ workspace is busy. Retry later with a new messageId.');
-      return;
+      return rejectBusy();
     }
     if (this.active) {
       entry.ready = Promise.withResolvers();
@@ -106,9 +106,11 @@ export class Executor {
       status('TASK_STATE_WORKING');
       const text = userMessage.parts.map(part => part.content.value).join('\n');
       signal.throwIfAborted();
+      this.store.assertWritable();
       const result = await this.run({ contextId, text, singlePart: userMessage.parts.length === 1,
         signal, emit, progress, store: this.store });
       signal.throwIfAborted();
+      if (result?.stopReason === 'busy') return rejectBusy();
       if (result?.stopReason === 'cancelled') return status('TASK_STATE_CANCELED');
       if (result?.stopReason === 'error') return status('TASK_STATE_FAILED', failureMessage(result.error));
       // Neither a resolved runner promise nor a streamed chunk alone

@@ -10,7 +10,7 @@ use std::{
 };
 
 enum RuntimeSignal {
-    SessionUiChanged,
+    SessionUiChanged(Option<uuid::Uuid>),
     #[cfg(any(test, not(feature = "fixture")))]
     CommandOpening,
     SnapshotChanged {
@@ -39,7 +39,7 @@ static SSE_SUBSCRIBERS: OnceLock<Mutex<Vec<SseSubscriber>>> = OnceLock::new();
 const MAX_PENDING_KEYS: usize = 1024;
 #[derive(Default)]
 struct Pending {
-    session_ui_changed: bool,
+    display_scopes: BTreeSet<Option<uuid::Uuid>>,
     command_opening: bool,
     snapshots: BTreeMap<String, String>,
     outputs: BTreeMap<(String, String), (usize, bool)>,
@@ -51,13 +51,16 @@ struct Pending {
 impl Pending {
     fn len(&self) -> usize {
         self.snapshots.len() + self.outputs.len() + self.planning_outputs.len()
-            + usize::from(self.session_ui_changed) + usize::from(self.command_opening)
+            + self.display_scopes.len() + usize::from(self.command_opening)
     }
 
     fn merge(&mut self, signal: RuntimeSignal) {
         if self.overflow { return; }
         match signal {
-            RuntimeSignal::SessionUiChanged => self.session_ui_changed = true,
+            RuntimeSignal::SessionUiChanged(scope) => {
+                if scope.is_none() { self.display_scopes.clear(); }
+                if !self.display_scopes.contains(&None) { self.display_scopes.insert(scope); }
+            }
             #[cfg(any(test, not(feature = "fixture")))]
             RuntimeSignal::CommandOpening => self.command_opening = true,
             RuntimeSignal::SnapshotChanged { run_id, version } => {
@@ -139,7 +142,7 @@ fn enqueue(signal: RuntimeSignal) {
 fn run_sse_coalescer(inbox: Arc<SignalInbox>) {
     let mut last_dispatch = None;
     loop {
-        let Pending { snapshots, outputs, planning_outputs, session_ui_changed, command_opening, overflow, .. } = inbox.take(last_dispatch);
+        let Pending { snapshots, outputs, planning_outputs, display_scopes, command_opening, overflow, .. } = inbox.take(last_dispatch);
         last_dispatch = Some(Instant::now());
         if overflow {
             // Never acknowledge a partial batch. Reconnecting forces the same
@@ -148,10 +151,11 @@ fn run_sse_coalescer(inbox: Arc<SignalInbox>) {
             continue;
         }
         let mut payload = Vec::new();
-        // No handles or extension text on the shared stream. Each visible
-        // consumer reconciles its own scoped snapshot, including removals.
-        if session_ui_changed {
-            payload.extend_from_slice(b"event: session_ui_changed\ndata: {}\n\n");
+        // Random observation scopes, never handles or extension text.
+        if !display_scopes.is_empty() {
+            let data = if display_scopes.contains(&None) { serde_json::json!({}) }
+                else { serde_json::json!({ "scopes": display_scopes }) };
+            payload.extend_from_slice(format!("event: session_ui_changed\ndata: {data}\n\n").as_bytes());
         }
         if command_opening {
             payload.extend_from_slice(b"event: command_opening\ndata: {}\n\n");
@@ -202,17 +206,22 @@ fn sse_inbox_preserves_background_bash_activity_even_when_a_snapshot_version_is_
 #[test]
 fn session_ui_wakes_coalesce_without_broadcasting_session_data() {
     let inbox = SignalInbox::default();
+    let id = uuid::Uuid::new_v4();
     for _ in 0..500 {
-        inbox.push(RuntimeSignal::SessionUiChanged);
+        inbox.push(RuntimeSignal::SessionUiChanged(Some(id)));
     }
     let batch = inbox.take(None);
     assert_eq!(batch.len(), 1);
-    assert!(batch.session_ui_changed);
+    assert_eq!(batch.display_scopes, BTreeSet::from([Some(id)]));
+    inbox.push(RuntimeSignal::SessionUiChanged(Some(id)));
+    inbox.push(RuntimeSignal::SessionUiChanged(None));
+    inbox.push(RuntimeSignal::SessionUiChanged(Some(id)));
+    assert_eq!(inbox.take(None).display_scopes, BTreeSet::from([None]));
     assert!(!batch.overflow);
     inbox.push(RuntimeSignal::CommandOpening);
     let opening = inbox.take(None);
     assert!(opening.command_opening);
-    assert!(!opening.session_ui_changed);
+    assert!(opening.display_scopes.is_empty());
 }
 
 #[cfg(test)]
@@ -368,9 +377,9 @@ pub(super) fn subscribe_runtime_events() -> SseStreamReceiver {
                 enqueue(RuntimeSignal::CommandOpening);
             }
         }
-        RuntimeNotice::SessionUiChanged => {
+        RuntimeNotice::SessionUiChanged(scope) => {
             if ACTIVE_SSE_CLIENTS.load(Ordering::Acquire) != 0 {
-                enqueue(RuntimeSignal::SessionUiChanged);
+                enqueue(RuntimeSignal::SessionUiChanged(scope));
             }
         }
         RuntimeNotice::Snapshot(run, version) => notify_snapshot_changed(run, version),

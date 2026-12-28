@@ -109,13 +109,20 @@ async function setupDesktopPage({ platform = "macos", tauriMode = true, reducedM
     const callbacks = new Map();
     const eventListeners = new Map();
     const terminalCalls = [];
+    const channels = new Map();
 
     window.__terminalTest = {
       calls: terminalCalls,
       pendingStarts: new Map(),
       holdStarts: false,
-      listenerCount: eventName => eventListeners.get(eventName)?.length ?? 0,
+      channelCount: () => channels.size,
       emit(eventName, payload) {
+        const channel = channels.get(payload.sessionId);
+        if (channel) {
+          channel.onmessage(eventName === "pi-n://terminal-output"
+            ? Uint8Array.from(atob(payload.data), c => c.charCodeAt(0)).buffer : payload);
+          return;
+        }
         const ids = eventListeners.get(eventName) || [];
         for (const id of ids) {
           const fn = callbacks.get(id);
@@ -151,10 +158,6 @@ async function setupDesktopPage({ platform = "macos", tauriMode = true, reducedM
         if (cmd === "plugin:window|is_maximized") return false;
         if (cmd === "plugin:window|show" || cmd === "plugin:window|set_theme") return null;
         if (cmd === "plugin:event|listen") {
-          if (failExitListener && args.event === "pi-n://terminal-exit") {
-            failExitListener = false;
-            throw new Error("Terminal exit listener unavailable");
-          }
           const list = eventListeners.get(args.event) || [];
           list.push(args.handler);
           eventListeners.set(args.event, list);
@@ -167,8 +170,14 @@ async function setupDesktopPage({ platform = "macos", tauriMode = true, reducedM
           return null;
         }
         if (cmd === "terminal_create") {
+          if (failExitListener) {
+            failExitListener = false;
+            throw new Error("Terminal channel unavailable");
+          }
           const sessionId = `pty-${nextSessionNum++}`;
-          terminalCalls.push({ cmd, args, sessionId });
+          channels.set(sessionId, args.output);
+          const { output, ...options } = args;
+          terminalCalls.push({ cmd, args: options, sessionId });
           if (earlyCursorQuery) {
             window.__terminalTest.emit("pi-n://terminal-output", { sessionId, data: btoa("\x1b[6n") });
             await new Promise(resolve => setTimeout(resolve, 50));
@@ -198,6 +207,7 @@ async function setupDesktopPage({ platform = "macos", tauriMode = true, reducedM
             ptyBackend,
           };
         }
+        if (cmd === "terminal_kill") channels.delete(args.sessionId);
         if (cmd === "terminal_write" || cmd === "terminal_resize" || cmd === "terminal_kill" || cmd === "open_external_url") {
           terminalCalls.push({ cmd, args });
           return null;
@@ -596,16 +606,16 @@ for (const { mode, platform, tauriMode, modifier } of [
   });
 }
 
-test("desktop terminal recovers when registering an exit listener fails", { timeout: 15_000 }, async () => {
+test("desktop terminal recovers when opening the native channel fails", { timeout: 15_000 }, async () => {
   const { context, page, pageErrors } = await setupDesktopPage({ platform: "windows", failExitListener: true });
   try {
     await openComposerTerminal(page);
     await visiblePanes(page).getByRole("alert").waitFor({ timeout: 3_000 });
-    await page.waitForFunction(() => window.__terminalTest.listenerCount("pi-n://terminal-output") === 0);
+    await page.waitForFunction(() => window.__terminalTest.channelCount() === 0);
     assert.equal(await page.evaluate(() => window.__terminalTest.calls.length), 0);
     await page.getByRole("button", { name: "Restart terminal", exact: true }).click();
     await waitForTerminalText(page, "welcome:");
-    assert.equal(await page.evaluate(() => window.__terminalTest.listenerCount("pi-n://terminal-output")), 1);
+    assert.equal(await page.evaluate(() => window.__terminalTest.channelCount()), 1);
     assert.deepEqual(pageErrors, []);
   } finally { await context.close(); }
 });

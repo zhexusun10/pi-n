@@ -255,7 +255,7 @@ export const en: Record<string, string> = {
   "刷新 ACP 状态": "Refresh ACP status",
   "启用 ACP 接入": "Enable ACP access",
   "空闲后释放进程": "Release idle workers",
-  "Direct 越早释放进程越省内存，但下次发消息时可能稍慢。对话记录会保留。Compile 固定在每轮结束后释放。": "In Direct, releasing workers sooner saves memory but the next message may start more slowly. History is kept. Compile always releases workers after each turn.",
+  "适用于 Direct 和 Compile。越早释放进程越省内存，但下次发消息时可能稍慢。对话记录会保留。": "Applies to Direct and Compile. Releasing workers sooner saves memory but the next message may start more slowly. History is kept.",
   "{0} 分钟": "{0} min",
   "每轮结束后": "After each turn",
   "最大并发会话数": "Concurrent sessions",

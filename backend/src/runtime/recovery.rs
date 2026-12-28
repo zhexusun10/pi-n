@@ -4,6 +4,10 @@ use crate::model::RunPhase;
 
 impl Runtime {
     pub fn load_run(&mut self, run_id: &str) -> Result<Snapshot, String> {
+        self.load_captured_run(run_id).map(CapturedSnapshot::into_state)
+    }
+
+    pub(crate) fn load_captured_run(&mut self, run_id: &str) -> Result<CapturedSnapshot, String> {
         if self.active() {
             return Err("Pause and wait for the current executions to finish first".into());
         }
@@ -24,7 +28,7 @@ impl Runtime {
         self.projection.state = state;
         self.touch();
         self.recover_interrupted_run()?;
-        Ok(self.state.clone())
+        Ok(self.capture_snapshot())
     }
 
     /// Only live ownership transitions recover writers. Read-only history loads

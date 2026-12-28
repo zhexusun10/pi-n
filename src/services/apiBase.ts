@@ -97,20 +97,30 @@ export interface BackendInstance {
 interface BackendConnection {
   readonly instance: BackendInstance;
   readonly lifetime: AbortController;
+  restartRequested: boolean;
   state: DesktopBackendState;
   resolution: null | Promise<void> | string | DesktopBackendError;
 }
 
-function newConnection(desktop: boolean): BackendConnection {
+function newConnection(desktop: boolean, restartRequested = false): BackendConnection {
   const lifetime = new AbortController();
   const instance = { lifetime: lifetime.signal, started: nextObservation(), observed: 0 };
-  return { lifetime, instance, state: desktop ? CONNECTING : BROWSER_STATE, resolution: desktop ? null : "" };
+  return { lifetime, instance, restartRequested, state: desktop ? CONNECTING : BROWSER_STATE, resolution: desktop ? null : "" };
 }
 
 let connection = newConnection(false);
 let hasResolvedBackendUrl = false;
 const responseOwners = new WeakMap<Response, { lifetime: AbortSignal; order: number }>();
 const stateListeners = new Set<() => void>();
+const mismatchListeners = new Set<() => void>();
+let reportedMismatch: AbortSignal | undefined;
+
+/** Background readers may be the first to see a replaced, incompatible
+ * sidecar. Report it once per connection without adopting any headers. */
+export function subscribeProtocolMismatch(listener: () => void) {
+  mismatchListeners.add(listener);
+  return () => { mismatchListeners.delete(listener); };
+}
 
 export function getDesktopBackendState(): DesktopBackendState {
   if (!isTauriDesktop()) return BROWSER_STATE;
@@ -145,7 +155,8 @@ function replaceConnection(next: BackendConnection, reason?: DesktopBackendError
 // and stream cannot identify the now-active desktop backend.
 function currentConnection(forceRefresh = false): BackendConnection {
   const desktop = isTauriDesktop();
-  if (connection.state.isDesktop !== desktop || (desktop && forceRefresh)) invalidateBackendBaseUrl();
+  if (desktop && forceRefresh && !connection.restartRequested) replaceConnection(newConnection(true, true));
+  else if (connection.state.isDesktop !== desktop) invalidateBackendBaseUrl();
   return connection;
 }
 
@@ -153,7 +164,7 @@ export function getBackendInstance(): Readonly<BackendInstance> { return current
 
 export function getApiTransportSignal(): AbortSignal { return currentConnection().lifetime.signal; }
 
-async function invokeBackendUrl(): Promise<string> {
+async function invokeBackendUrl(restart: boolean): Promise<string> {
   const invoke = getTauriInvoke();
   if (!invoke) {
     throw new DesktopBackendError(
@@ -161,7 +172,7 @@ async function invokeBackendUrl(): Promise<string> {
       t("桌面通信通道不可用，请重启应用。"),
     );
   }
-  return normalizeBackendBaseUrl(await invoke<string>(BACKEND_URL_COMMAND));
+  return normalizeBackendBaseUrl(await invoke<string>(BACKEND_URL_COMMAND, { restart }));
 }
 
 async function connect(owner: BackendConnection): Promise<void> {
@@ -171,10 +182,15 @@ async function connect(owner: BackendConnection): Promise<void> {
   try {
     // Windows login can spend 90s on the handshake alone, plus native preparation.
     const coldLogin = !hasResolvedBackendUrl && isWindowsAutostart();
-    baseUrl = await withRequestTimeout(invokeBackendUrl, coldLogin ? 120_000 : 45_000,
+    // Only an explicit Retry can start a replacement. Passive probes and
+    // repeated reads on a failed generation must never launch a process.
+    const restart = owner.restartRequested;
+    baseUrl = await withRequestTimeout(() => invokeBackendUrl(restart), coldLogin ? 120_000 : 45_000,
       t("桌面后端尚未就绪，请稍后重试。"), owner.lifetime.signal);
+    owner.restartRequested = false;
   } catch (error) {
     if (owner !== connection) return;
+    owner.restartRequested = false;
     const classified = classifyBackendUrlError(error);
     owner.state = Object.freeze({
       isDesktop: true, phase: "error", error: classified.message, closed: classified.kind === "closed",
@@ -270,7 +286,18 @@ export function fetchApi(path: string, init?: RequestInit, options: { retrySafe?
   const send = async (baseUrl: string, owner: BackendConnection) => {
     const order = nextObservation();
     const response = await fetch(joinApiUrl(baseUrl, path), init);
-    responseOwners.set(response, { lifetime: owner.lifetime.signal, order });
+    const lifetime = owner.lifetime.signal;
+    responseOwners.set(response, { lifetime, order });
+    if (response.status === 415 && !signal?.aborted && owner === connection &&
+        order >= owner.instance.observed && reportedMismatch !== lifetime) {
+      reportedMismatch = lifetime;
+      // A UI observer must not turn a definitive HTTP refusal into a
+      // network failure (which can trigger port rotation or a receipt read).
+      for (const listener of mismatchListeners) {
+        if (lifetime.aborted) break;
+        try { listener(); } catch (error) { console.error("Protocol mismatch listener failed", error); }
+      }
+    }
     return response;
   };
   return withBackend(async (baseUrl, owner) => {

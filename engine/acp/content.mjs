@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { ExecutionTurn } from '../headless/turn.mjs';
 import { RequestError } from '@agentclientprotocol/sdk/unstable';
 import { resolveToCwd } from '../pi-storage-compat.ts';
 import { bindDescendant } from '../tool-call-identity.ts';
@@ -46,18 +47,29 @@ function toolResult(toolCallId, result, status, call) {
   const content = [];
   for (const block of result?.content ?? []) {
     if (block.type === 'text') content.push({ type: 'content', content: text(block.text) });
-    if (block.type === 'image') content.push({ type: 'content', content: image(block) });
+    if (block.type === 'image') {
+      // Native Compile previews omit the bytes. A snapshot ID is neither
+      // displayable image data nor a client-accessible resource.
+      content.push({ type: 'content', content: block.omitted ? text('[Image omitted]') : image(block) });
+    }
   }
   const details = result?.details;
   // Only the tracked write tool's exclusive create proves the file had no
   // previous contents. Never manufacture a full-file diff for an overwrite.
   if (status === 'completed' && details?.piNCreatedFile && call?.name === 'write' &&
-      call.locations?.length && typeof call.rawInput?.content === 'string') {
+      !call.argsTruncated && call.locations?.length && typeof call.rawInput?.content === 'string') {
     content.push({ type: 'diff', path: call.locations[0].path, oldText: null, newText: call.rawInput.content });
   } else if (typeof details?.diff === 'string') content.push({ type: 'content', content: text(details.diff) });
   // Extension details may include internal state. Only publish displayable tool output.
   return { sessionUpdate: 'tool_call_update', toolCallId, status, content,
     ...(Number.isInteger(details?.exitCode) ? { rawOutput: { exitCode: details.exitCode } } : {}) };
+}
+
+// An extension can replace the displayed body after the execution verdict.
+// Do not report another terminal transition, live or on replay.
+function replacementBody(message) {
+  const { content } = toolResult(message.toolCallId, message);
+  return { sessionUpdate: 'tool_call_update', toolCallId: message.toolCallId, content };
 }
 
 function messageChunk(type, messageId, content) {
@@ -86,15 +98,26 @@ function* replayNested(cwd, message, parentId) {
 
 // Replay only the active branch, including entries before the last compaction.
 // Do not re-run commands, approvals or tools while importing a thread.
-export function* replay(cwd, messages) {
+export function* replay(cwd, messages, v2 = false) {
   const calls = new Map();
   for (const { id: entryId, message } of messages) {
     const id = message.piNAcpMessageId ?? entryId;
     if (message.role === 'toolResult') {
-      const call = calls.get(message.toolCallId);
+      if (message.piNResultBody) {
+        yield replacementBody(message);
+        continue;
+      }
+      let call = calls.get(message.toolCallId);
+      if (!call && message.parentToolCallId) {
+        // Compile records child executions with their own result bodies.
+        call = toolCall(cwd, message.toolCallId, message.toolName, message.piNAcpArguments);
+        yield { sessionUpdate: 'tool_call', status: 'in_progress', ...call };
+        if (message.argsTruncated) call.argsTruncated = true;
+      }
       const parentId = call?.toolCallId ?? message.toolCallId;
       yield* replayNested(cwd, message, parentId);
-      yield toolResult(parentId, message, message.isError ? 'failed' : 'completed', call);
+      const status = v2 && message.piNAcpCancelled ? 'cancelled' : message.isError ? 'failed' : 'completed';
+      yield toolResult(parentId, message, status, call);
       calls.delete(message.toolCallId);
       continue;
     }
@@ -108,35 +131,19 @@ export function* replay(cwd, messages) {
       if (block.type === 'thinking' && block.thinking) yield messageChunk('agent_thought', id, text(block.thinking));
       if (block.type === 'toolCall' && !['error', 'aborted'].includes(message.stopReason)) {
         const call = toolCall(cwd, aliases.get(block.id) ?? block.id, block.name, block.arguments);
-        calls.set(block.id, call);
+        calls.set(block.id, block.argsTruncated ? { ...call, argsTruncated: true } : call);
         yield { sessionUpdate: 'tool_call', status: 'in_progress', ...call };
       }
     }
   }
+  // No tool can still be running when the idle transcript is replayed.
+  // A lost worker may never have persisted a terminal message.
+  for (const call of calls.values()) yield toolResult(call.toolCallId, undefined, 'failed');
 }
 
-export class Turn {
-  cancellation = new AbortController();
-  settled = Promise.withResolvers();
+export class Turn extends ExecutionTurn {
   streamed = new Set();
   calls = new Map();
-  // Mirror the native run_turn background hold: the turn stays open while jobs
-  // are pending or a wake is in flight, across agent_settled and wake turns.
-  bgPending = false;
-  bgWaking = false;
-  agentSettled = false;
-  settledAborted = false;
-  toolFailed = false;
-  providerFailed = false;
-
-  holdsBackground() {
-    const failed = this.settledAborted || this.providerFailed || this.last?.stopReason === 'error';
-    return this.bgWaking || (this.bgPending && !failed);
-  }
-
-  maybeSettle() {
-    if (this.agentSettled && !this.holdsBackground()) this.settled.resolve(this.settledAborted);
-  }
 
   *finishCalls() {
     for (const id of this.calls.keys()) yield toolResult(id, undefined, 'failed');
@@ -145,23 +152,7 @@ export class Turn {
 
   *updates(cwd, event) {
     const { type, message, assistantMessageEvent: delta, toolCallId } = event;
-    if (type === 'pi_n_bash_jobs') {
-      this.bgPending = event.pending != 0;
-      this.bgWaking = event.waking === true;
-      this.maybeSettle();
-      return;
-    }
-    if (type === 'agent_start') {
-      this.agentSettled = false;
-      this.last = undefined;
-    }
-    if (type === 'error') this.providerFailed = true;
-    // A failed provider can end a turn without closing the streamed
-    // assistant message. Never reuse an earlier answer in that case.
-    if (type === 'turn_end' || type === 'agent_end') {
-      const final = type === 'turn_end' ? message : event.messages?.findLast(m => m.role === 'assistant');
-      if (final?.stopReason === 'error' || final?.stopReason === 'aborted') this.last = final;
-    }
+    this.observe(event);
     if (type === 'message_start' && message.role === 'assistant') {
       this.messageId = randomUUID();
       this.streamed.clear();
@@ -178,8 +169,6 @@ export class Turn {
       const role = delta.type === 'text_delta' ? 'agent_message' : 'agent_thought';
       yield messageChunk(role, this.messageId, text(delta.delta));
     } else if (type === 'message_end' && message.role === 'assistant') {
-      this.last = message;
-      this.providerFailed = false;
       for (const [index, block] of message.content.entries()) {
         if (!block || this.streamed.has(index)) continue;
         if (block.type === 'text') yield messageChunk('agent_message', this.messageId, text(block.text));
@@ -187,22 +176,17 @@ export class Turn {
         if (block.type === 'image') yield messageChunk('agent_message', this.messageId, image(block));
       }
     } else if (type === 'message_end' && message.role === 'toolResult' && message.piNResultBody) {
-      // An ACP update may change content without a second terminal transition.
-      const { content } = toolResult(message.toolCallId, message);
-      yield { sessionUpdate: 'tool_call_update', toolCallId: message.toolCallId, content };
+      yield replacementBody(message);
     } else if (type === 'tool_execution_start') {
       // Nested tools and providers without streamed IDs can start here.
       const sessionUpdate = this.calls.has(toolCallId) ? 'tool_call_update' : 'tool_call';
       const call = toolCall(cwd, toolCallId, event.toolName, event.args);
-      this.calls.set(toolCallId, call);
+      this.calls.set(toolCallId, { ...call, started: true,
+        parentToolCallId: event.parentToolCallId, argsTruncated: event.argsTruncated });
       yield { sessionUpdate, status: 'in_progress', ...call };
     } else if (type === 'tool_execution_update') {
       yield toolResult(toolCallId, event.partialResult, 'in_progress');
     } else if (type === 'tool_execution_end') {
-      // An assistant block before the call (even with stopReason=stop)
-      // is not the answer to its result. Keep explicit truncation intact.
-      if (this.last?.stopReason === 'stop') this.last = undefined;
-      this.toolFailed ||= event.isError === true;
       yield toolResult(toolCallId, event.result, event.isError ? 'failed' : 'completed', this.calls.get(toolCallId));
       this.calls.delete(toolCallId);
     } else if (type === 'extension_ui_request' && event.method === 'notify') {
@@ -210,11 +194,6 @@ export class Turn {
     } else if (type === 'turn_end' || type === 'agent_settled') {
       // Aborted or retried streams need not reach tool_execution_start/end.
       yield* this.finishCalls();
-      if (type === 'agent_settled') {
-        this.agentSettled = true;
-        this.settledAborted = event.aborted;
-        this.maybeSettle();
-      }
     }
   }
 }

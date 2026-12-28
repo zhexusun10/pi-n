@@ -1,7 +1,49 @@
 //! Per-node workspace placement, recovery and physical slot ownership.
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NodeUpdate {
+    Followup,
+    HistoryEdit,
+}
+
 impl Runtime {
+    /// A delivered commit is already in source. Only a private history cut
+    /// can explicitly pin an older input in place of that delivered result.
+    pub(super) fn private_input_head<'a>(&self, node: &'a NodeState) -> Option<&'a str> {
+        node.head.as_deref().filter(|head| {
+            self.state.needs_writeback(head)
+                || (node.edit_execution_id.is_some() && !head.is_empty())
+        })
+    }
+
+    pub(super) fn validate_graph_turn_workspace(
+        &self,
+        id: &str,
+        update: NodeUpdate,
+    ) -> Result<(), String> {
+        let repository = resolve_repository(
+            &self.root,
+            self.state.config.as_ref().ok_or("Missing config")?,
+        )?;
+        let node = &self.state.nodes[id];
+        // A reopened graph can have new work but no longer own the previous
+        // publication's shadow. Dispatch will capture source for this turn.
+        if update == NodeUpdate::Followup
+            && node.status == "completed"
+            && node.head.is_some()
+            && self.private_input_head(node).is_none()
+        {
+            return Ok(());
+        }
+        let private = self.batch_workspaces() && self.state.graph.nodes.iter()
+            .find(|n| n.id == id).is_some_and(|n| self.dag_private_workspace(n));
+        if private && !workspace::is_standard_git(&repository) {
+            workspace::check_shadow_base(&repository, self.latest_source_head())?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn batch_workspaces(&self) -> bool {
         self.state.planner_workspaces()
     }

@@ -2,7 +2,7 @@
 //!
 //! Owns the Rust `pi-n` backend as a child process using the desktop
 //! `app_data_dir()/data` store, exposes the
-//! narrow `backend_url` IPC command, wires the Tauri v2 autostart + updater +
+//! narrow `backend_url` readiness/retry IPC command, wires the Tauri v2 autostart + updater +
 //! process relaunch plugins, and shuts down the backend cleanly on exit.
 #[cfg(target_os = "macos")]
 pub mod macos_notifications;
@@ -73,13 +73,14 @@ pub fn run() {
                 #[cfg(desktop)]
                 if let Some(terminals) = webview
                     .app_handle()
-                    .try_state::<Arc<terminal::TerminalManager>>()
+                    .try_state::<Arc<terminal::DesktopTerminals>>()
                 {
-                    terminals.kill_all();
+                    terminals.retire_page();
                 }
             }
         })
         .manage(file_drop::FileDrops::default())
+        .manage(image::ImageReferences::default())
         .on_window_event(|_window, _event| {
             if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = _event {
                 if _window.label() == "main" {
@@ -141,6 +142,7 @@ pub fn run() {
             notifications::open_desktop_notification_settings,
             notifications::take_pending_notification_click,
             commands::terminal_create,
+            commands::terminal_ack,
             commands::terminal_write,
             commands::terminal_resize,
             commands::terminal_kill
@@ -162,7 +164,7 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             windows_dialog::uninstall_webview_dialog_centering();
             #[cfg(desktop)]
-            if let Some(terminals) = app_handle.try_state::<Arc<terminal::TerminalManager>>() {
+            if let Some(terminals) = app_handle.try_state::<Arc<terminal::DesktopTerminals>>() {
                 terminals.kill_all();
             }
             if let Some(state) = app_handle.try_state::<BackendState>() {

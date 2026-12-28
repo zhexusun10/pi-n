@@ -106,7 +106,13 @@ impl NodeTurns {
                         }
                     }
                 }
-                Started { execution, .. } => {
+                Started {
+                    execution,
+                    message_sequences,
+                    ..
+                } => {
+                    let prior = i.checked_sub(1).and_then(|index| events.get(index));
+                    self.validate_start(execution, message_sequences.as_deref(), prior)?;
                     if self.positions.contains_key(&execution.id)
                         || !starts.insert(&execution.id)
                         || !sessions.insert(&execution.session_id)
@@ -126,6 +132,32 @@ impl NodeTurns {
             })
         {
             return Err("Cannot acknowledge and replay the same input".into());
+        }
+        Ok(())
+    }
+
+    /// Only a new payload can own new queue entries. A continuation
+    /// carries no payload; a retry references exactly the old payload.
+    fn validate_start(
+        &self,
+        execution: &Execution,
+        claims: Option<&[i64]>,
+        prior: Option<&EventKind>,
+    ) -> Result<(), &'static str> {
+        let claims_input = claims.is_some_and(|ids| !ids.is_empty());
+        match prior {
+            Some(EventKind::NodeInputBound {
+                replay_of: Some(_), ..
+            }) if !claims_input => return Err("An expanded node turn requires new queue entries"),
+            Some(EventKind::NodeInputBound { .. }) => {}
+            _ if claims_input => return Err("A node queue claim requires a new bound turn"),
+            _ => {}
+        }
+        if let Some(owner) = self.active.get(&execution.session_id) {
+            let attempt = &self.attempts[owner];
+            if self.turns[&attempt.turn_id].node != execution.node {
+                return Err("Cannot transfer an active Pi writer to another node");
+            }
         }
         Ok(())
     }
@@ -218,8 +250,18 @@ impl NodeTurns {
             Started {
                 execution,
                 fresh_restart,
-                ..
+                message_sequences,
             } => {
+                let prior = self
+                    .pending_binding
+                    .and_then(|index| history.get(index))
+                    .map(|e| &e.kind);
+                if let Err(error) =
+                    self.validate_start(execution, message_sequences.as_deref(), prior)
+                {
+                    self.error = Some(error);
+                    return;
+                }
                 let slot = self.positions.len();
                 if executions.get(slot).is_none_or(|e| e.id != execution.id)
                     || self.positions.contains_key(&execution.id)

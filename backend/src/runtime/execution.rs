@@ -520,16 +520,7 @@ impl Runtime {
         };
         let mut before = match input {
             WorkspaceInput::CurrentSource => source_head.clone(),
-            _ => state
-                .head
-                .as_ref()
-                .filter(|head| {
-                    !head.is_empty()
-                        && (state.edit_execution_id.is_some()
-                            || !self.state.published_heads.contains(*head))
-                })
-                .unwrap_or(&source_head)
-                .clone(),
+            _ => self.private_input_head(state).unwrap_or(&source_head).to_owned(),
         };
         let preserved_workspace = self.retained_input(request, recovery);
         if let Some(previous) = &preserved_workspace {
@@ -1235,6 +1226,19 @@ impl Runtime {
                         return Ok((None, None));
                     }
                 }
+                let mut terminal = if stale {
+                    Vec::new()
+                } else {
+                    match self.followup_receipts(&execution.node, &head) {
+                        Ok(receipts) => receipts,
+                        Err(error) => {
+                            return self.finish_deferring_slot_reclaim(
+                                execution,
+                                Err(ExecutionFailure::new(FailureKind::Protocol, error)),
+                            );
+                        }
+                    }
+                };
                 // The driver has already awaited the writer's Flush. Commit
                 // the tail with completion and feedback under this runtime lock,
                 // without another writer ACK or a separate output transaction.
@@ -1255,10 +1259,10 @@ impl Runtime {
                     previous_bytes,
                     &tail,
                 )?);
-                let mut terminal = vec![EventKind::Output {
+                terminal.push(EventKind::Output {
                     execution_id: execution.id.clone(),
                     text: tail,
-                }];
+                });
                 if let Some((input, result)) = composite {
                     if live.input.is_none() {
                         terminal.push(EventKind::ExecutionInputRecorded {

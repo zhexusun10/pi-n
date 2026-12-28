@@ -7,7 +7,7 @@ pub(super) fn commit(
     lifecycle: &mut Lifecycle,
     turn: &Turn,
     candidate: Candidate,
-) -> ApiResult<Snapshot> {
+) -> ApiResult<CapturedSnapshot> {
     let Candidate { mut graph, metrics } = candidate;
     // Resolve placement before revision analysis, including plans in which
     // every node omitted the optional workspace field.
@@ -58,7 +58,7 @@ pub(super) fn commit(
             None
         };
         (
-            runtime.state.clone(),
+            runtime.capture_snapshot(),
             runtime.plan_stale_environment_snapshot_prune(),
             repository,
         )

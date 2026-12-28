@@ -185,7 +185,7 @@ impl MergerTarget {
         service: &Arc<Service>,
         input: &Input,
         execution: &mut Execution,
-    ) -> ApiResult<(String, crate::process_control::OperationControl, Snapshot)> {
+    ) -> ApiResult<(String, crate::process_control::OperationControl, CapturedSnapshot)> {
         let Self {
             previous,
             source_direct,
@@ -263,7 +263,7 @@ impl MergerTarget {
                 images: input.images.clone(),
             },
         ])?;
-        Ok((owner, reservation, runtime.state.clone()))
+        Ok((owner, reservation, runtime.capture_snapshot()))
     }
 }
 
@@ -273,7 +273,7 @@ impl Input {
         service: &Arc<Service>,
         node: String,
         previous_id: String,
-    ) -> ApiResult<Snapshot> {
+    ) -> ApiResult<CapturedSnapshot> {
         let target = {
             let runtime = self.runtime(service)?;
             let previous = runtime.state.mergers.iter()
@@ -281,7 +281,7 @@ impl Input {
                 .ok_or_else(|| ApiError::missing("Merger execution not found in this Run"))?;
             // A retry remains valid after the new writer has already settled.
             if self.node_recorded(&runtime.state, &node, Some(&previous_id))? {
-                return Ok(runtime.state.clone());
+                return Ok(runtime.capture_snapshot());
             }
             MergerTarget::select(service, &runtime, previous)?
         };

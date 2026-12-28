@@ -73,35 +73,34 @@ test('no instance means zero writes', async () => {
   assert.deepEqual(calls, ['operation_epoch']);
 });
 
-test('synthetic Tauri events: require a computed PTY marker and a single matching exit', async () => {
+test('synthetic Tauri channel: require a computed PTY marker and a single matching exit', async () => {
   for (const mode of ['ok', 'echo', 'foreign', 'double']) {
-    const listeners = new Map();
     const commands = [];
     const sessionId = 'ours';
+    let output;
     const ipc = {
-      transformCallback: callback => callback,
+      transformCallback: () => 1,
       async invoke(command, args) {
-        if (command === 'plugin:event|listen') return listeners.set(args.event, args.handler).size;
-        if (command === 'plugin:event|unlisten') return;
         commands.push(command);
-        if (command === 'terminal_create') return { sessionId, cwd: project, shell: 'pwsh', ptyBackend: 'conpty' };
+        if (command === 'terminal_create') {
+          output = args.output;
+          return { sessionId, cwd: project, shell: 'pwsh', ptyBackend: 'conpty' };
+        }
         assert.equal(args.sessionId, sessionId);
         if (command === 'terminal_write') {
           assert.ok(!args.data.includes('PIN-3151') && args.data.endsWith('\\r'));
-          const data = btoa(args.data + (mode === 'echo' ? '' : 'PIN-3151'));
-          listeners.get('pi-n://terminal-output')({ payload: { sessionId: mode === 'foreign' ? 'other' : sessionId, data } });
+          output.onmessage(new TextEncoder().encode(args.data + (mode === 'echo' ? '' : 'PIN-3151')).buffer);
           for (let i = 0; i < (mode === 'double' ? 2 : 1); i++) {
-            listeners.get('pi-n://terminal-exit')({ payload: { sessionId, exitCode: 0 } });
+            output.onmessage({ sessionId: mode === 'foreign' ? 'other' : sessionId, exitCode: 0 });
           }
         }
       },
     };
-    const world = { __TAURI_INTERNALS__: ipc, navigator: { platform: 'Win32' }, atob, setTimeout, AbortController,
-      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: event => listeners.delete(event) } };
+    const world = { __TAURI_INTERNALS__: ipc, navigator: { platform: 'Win32' }, ArrayBuffer, TextDecoder, setTimeout, AbortController };
     const probe = await runInNewContext(await expression, { ...world, window: world });
-    if (mode === 'ok') assert.equal((await probe.terminal(project)).markers, 1);
+    if (mode === 'ok' || mode === 'double') assert.equal((await probe.terminal(project)).exits, 1);
     else await assert.rejects(probe.terminal(project), /ConPTY evidence/);
-    assert.deepEqual(commands, ['terminal_create', 'terminal_resize', 'terminal_write']);
+    assert.deepEqual(commands, ['terminal_create', 'terminal_resize', 'terminal_write', ...(mode === 'foreign' ? ['terminal_kill'] : [])]);
   }
 });
 

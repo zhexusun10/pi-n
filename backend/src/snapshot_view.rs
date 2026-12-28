@@ -609,6 +609,9 @@ impl<'a> Decisions<'a> {
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "Snapshot")]
 pub(crate) struct SnapshotProjection<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "Pick<SnapshotPollResponse, 'version' | 'activity'>")]
+    observation: Option<Value>,
     run_id: &'a str,
     original_goal: &'a str,
     #[serde(flatten)]
@@ -873,6 +876,7 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
     };
     let planning = state.current_planning().map(planner_summary);
     serde_json::to_value(SnapshotProjection {
+        observation: None,
         run_id: &state.run_id,
         original_goal: &state.original_goal,
         decisions: Decisions::capture(state, view),

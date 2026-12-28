@@ -53,6 +53,14 @@ fn browser_protocol_checks_each_request_before_dispatch() {
     };
     let browser = format!("Origin: http://{address}\r\n");
     let desktop = "Origin: tauri://localhost\r\n";
+    let mut socket = TcpStream::connect(address).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(socket, "OPTIONS /api/snapshot HTTP/1.1\r\nHost: {address}\r\n{desktop}Access-Control-Request-Method: POST\r\nConnection: close\r\n\r\n").unwrap();
+    let mut preflight = String::new();
+    socket.read_to_string(&mut preflight).unwrap();
+    assert!(preflight.starts_with("HTTP/1.1 204"));
+    assert!(preflight.contains("Access-Control-Max-Age: 300\r\n"));
+    assert!(!preflight.contains("X-Pi-N-Instance:"));
     let proxy = format!("X-Pi-N-Request-Id: {}\r\n", Uuid::new_v4());
     let count = || service.runtime.lock().unwrap().state.events.len();
     let before = count();
@@ -488,6 +496,43 @@ fn cold_history_and_controls_never_borrow_the_selected_runs_cursor() {
 }
 
 #[test]
+fn browser_poll_command_cursor_is_only_for_exact_metadata_and_seeds_conditional_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = service(temp.path());
+    let run = Uuid::new_v4().to_string();
+    {
+        let mut rt = service.runtime.lock().unwrap();
+        rt.state.run_id = run.clone();
+        rt.state.original_goal = "large graph".repeat(1000);
+    }
+    let capture = service.runtime.lock().unwrap().capture_snapshot();
+    let reply = run_queries::captured_metadata(&capture).unwrap();
+    let (_, projected) = capture.metadata().unwrap();
+    let shared = service.runtime.lock().unwrap().browser_metadata().unwrap();
+    assert!(Arc::ptr_eq(&shared, &projected), "the writer and poll must project once");
+    let version = reply["observation"]["version"].as_str().unwrap();
+    assert!(reply["observation"]["activity"].is_array());
+    let unchanged = dispatch(&service, "snapshot_if_changed", json!({
+        "runId":run, "detail":"metadata", "version":version, "delta":true,
+    })).unwrap();
+    assert!(unchanged["snapshot"].is_null() && unchanged["delta"].is_null());
+    {
+        let mut rt = service.runtime.lock().unwrap();
+        rt.state.executions.push(poll_execution("e", "n", "running"));
+        rt.touch();
+    }
+    // Same eventCursor, different live facts. The old reply cannot be redated.
+    let late = run_queries::captured_metadata(&capture).unwrap();
+    assert_eq!(late, reply);
+    assert_ne!(service.runtime.lock().unwrap().snapshot_version(), version);
+    let next = dispatch(&service, "snapshot_if_changed", json!({
+        "runId":run, "detail":"metadata", "version":version, "delta":true,
+    })).unwrap();
+    assert_eq!(next["delta"]["baseVersion"], version);
+    assert!(next["delta"]["set"].get("observation").is_none());
+}
+
+#[test]
 fn browser_poll_uses_deltas_for_matching_versions_and_full_projection_after_a_missed_base() {
     let temp = tempfile::tempdir().unwrap();
     let service = service(temp.path());
@@ -622,15 +667,25 @@ fn browser_poll_sparse_output_coalesces_rows_and_keeps_general_base_exact() {
     {
         let mut runtime = service.runtime.lock().unwrap();
         runtime.state.run_id = Uuid::new_v4().to_string();
-        for i in 0..100 {
-            runtime.state.executions.push(poll_execution(&format!("old-{i}"), "task", "completed"));
-        }
         runtime.state.nodes.insert("task".into(), Default::default());
+        // Use the reducer so the execution positions and the turn index agree.
+        runtime.emit_outputs((0..100).map(|i| {
+            let mut execution = poll_execution(&format!("old-{i}"), "task", "completed");
+            execution.session_id = format!("session-{i}");
+            EventKind::Started { execution, message_sequences: None, fresh_restart: false }
+        }).collect()).unwrap();
         runtime.emit(EventKind::Started {
             execution: poll_execution("live", "task", "running"),
             message_sequences: None, fresh_restart: false,
         }).unwrap();
         runtime.emit(EventKind::MergerStarted { execution: poll_execution("merge", "merger", "running") }).unwrap();
+        // The first Pi progress commits NodeInputObserved. Establish the
+        // sparse-output base after that business event, not before it.
+        runtime.emit(EventKind::Output {
+            execution_id: "live".into(),
+            text: "{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}\n".into(),
+        }).unwrap();
+        assert!(!runtime.state.node_turns.awaiting_progress("live"));
     }
     let poll = |version: &serde_json::Value| dispatch(&service, "snapshot_if_changed",
         json!({"detail":"metadata", "delta":true, "version":version})).unwrap();
@@ -638,7 +693,7 @@ fn browser_poll_sparse_output_coalesces_rows_and_keeps_general_base_exact() {
     let emit = |id: &str, text: &str| service.runtime.lock().unwrap().emit(EventKind::Output {
         execution_id: id.into(), text: text.into(),
     }).unwrap();
-    emit("live", "{\"type\":\"tool_execution_start\"}\n");
+    emit("live", "{\"type\":\"tool_execution_start\",\"toolName\":\"read\",\"toolCallId\":\"call\"}\n");
     emit("merge", "merge text");
     emit("live", "second");
     let sparse = poll(&first["version"]);
@@ -646,7 +701,7 @@ fn browser_poll_sparse_output_coalesces_rows_and_keeps_general_base_exact() {
     assert_eq!(patches.len(), 2);
     assert_eq!(patches[0]["index"], 100);
     assert_eq!(patches[0]["id"], "live");
-    assert!(patches[0]["metrics"].is_object());
+    assert_eq!(patches[0]["metrics"]["tools"], 1);
     assert_eq!(patches[1]["merger"], true);
     assert_eq!(patches[1]["outputBytes"], 10);
     assert!(sparse["delta"]["set"]["executions"].is_null());
@@ -674,7 +729,10 @@ fn hidden_receipt_advances_decisions_not_the_visible_output_prefix() {
         let mut rt = service.runtime.lock().unwrap();
         rt.state.run_id = run.clone();
         rt.state.nodes.insert("task".into(), Default::default());
-        rt.state.executions.push(poll_execution("old", "task", "failed"));
+        rt.emit(EventKind::Started {
+            execution: poll_execution("old", "task", "failed"),
+            message_sequences: None, fresh_restart: false,
+        }).unwrap();
         rt.emit(EventKind::Started {
             execution: poll_execution("live", "task", "running"),
             message_sequences: None, fresh_restart: false,

@@ -153,6 +153,10 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
     return () => attempt.current?.abort();
   }, [initialize]);
 
+  useEffect(() => connectionApi.subscribeProtocolMismatch(() => {
+    setError(t("应用与后端的接口版本不匹配，请重启后端并重新加载应用。"));
+  }), [setError]);
+
   const retryDesktopBackend = useCallback(async () => {
     setError("");
     // Start synchronously so the banner clears and initialize() and catalog()

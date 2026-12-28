@@ -294,6 +294,7 @@ fn node_message_delivery_followup_retries_keep_identity_before_and_after_dispatc
                 .finish(&first, Err("provider failed".into()))
                 .unwrap();
         } else {
+            crate::runtime::record_session(&runtime, &first);
             runtime
                 .emit(EventKind::Finished {
                     execution_id: first.id,

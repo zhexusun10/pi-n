@@ -34,7 +34,6 @@ export interface UseConfigPersistenceOptions {
   publishRunReceipt: PublishRunReceipt;
   snapshotModelConfig: (snapshot: Snapshot | null | undefined, repository: string) => ConversationModelConfig | null;
   setDataPath: React.Dispatch<React.SetStateAction<string>>;
-  setEnvOverrides: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   setModal: (modal: "settings" | "editor" | "approval" | null) => void;
   setError: React.Dispatch<React.SetStateAction<string>>;
 }
@@ -60,7 +59,6 @@ export function useConfigPersistence({
   publishRunReceipt,
   snapshotModelConfig,
   setDataPath,
-  setEnvOverrides,
   setModal,
   setError,
 }: UseConfigPersistenceOptions) {
@@ -163,7 +161,6 @@ export function useConfigPersistence({
         setDataPath(cleanDataPath);
         writeStorageString(STORAGE_KEYS.dataPath, cleanDataPath);
       }
-      if (boot.envOverrides) setEnvOverrides(boot.envOverrides);
       persistedDefaults = {
         ...boot.config,
         maxFeedback: normalizeMaxFeedback(boot.config.maxFeedback),
@@ -190,7 +187,6 @@ export function useConfigPersistence({
     setConfig,
     setDataPath,
     setDefaultSettings,
-    setEnvOverrides,
     setError,
     setIsBootstrapReady,
     setModal,

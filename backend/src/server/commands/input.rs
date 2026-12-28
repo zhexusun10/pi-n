@@ -164,7 +164,8 @@ inputs! {
     ExtensionExecute { instance: Id, commandId: Id, text: Text; repository: Text, model: Text, home: Bool, draftId: Id,
         nodeScope: Bool, mode: Mode, fastRunId: Id, timeoutRunId: Id, timeoutNodeSessionId: Id, sessionRunId: Id, sessionId: Id }
     ExtensionInstance { instance: Id; repository: Text }
-    RunSession { runId: Id; sessionId: Id }
+    HomeDisplay { instance: Id; repository: Text, version: Id }
+    RunSession { runId: Id; sessionId: Id, version: Id }
     SessionResponse { key: Uuid, response: Object; }
     EditorInput { key: Uuid, request: Object; }
     TuiInput { key: Uuid; focus: Uuid, data: Text, cols: Uint, rows: Uint }

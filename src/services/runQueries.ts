@@ -2,7 +2,7 @@ import { t } from '../i18n';
 import type { Snapshot, WireSnapshot } from '../types';
 import type { SnapshotPollRequest, SnapshotPollResponse } from './apiContract.generated';
 import type { ApiRequest, ApiSend } from './apiTypes';
-import { applySnapshotDelta, checkSnapshotOrder, validatePlanningSummary, validateRunSnapshot, validateSnapshot } from './snapshotDelta';
+import { applySnapshotDelta, checkSnapshotOrder, validObservation, validatePlanningSummary, validateRunSnapshot, validateSnapshot } from './snapshotDelta';
 
 export type NavigationRead = SnapshotPollResponse & { snapshot: WireSnapshot };
 
@@ -13,12 +13,9 @@ type Read = ApiSend<'conversation_revisions' | 'snapshot' | 'snapshot_if_changed
   'get_planning_snapshot' | 'get_planning' | 'list_plannings'>;
 
 function validPoll(result: SnapshotPollResponse, runId?: string) {
-  return !!result && typeof result === 'object' && typeof result.version === 'string' &&
+  return validObservation(result) && result.snapshot?.observation === undefined &&
     (result.busy === undefined || typeof result.busy === 'boolean') &&
-    (!('runId' in result) || result.runId === (runId ?? result.snapshot?.runId)) &&
-    Array.isArray(result.activity) && result.activity.every(item => item && typeof item.kind === 'string' &&
-      Array.isArray(item.nodes) && item.nodes.every((node: unknown) => typeof node === 'string') &&
-      (item.phase === undefined || typeof item.phase === 'string'));
+    (!('runId' in result) || result.runId === (runId ?? result.snapshot?.runId));
 }
 
 /** Read-side protocol. Scheduling, cancellation and publication belong to the caller. */

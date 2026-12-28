@@ -1,48 +1,165 @@
 //! Image validation, safe destination names and OS preview/save commands.
+use crate::commands::write_bytes_atomically;
 #[cfg(target_os = "windows")]
 use crate::platform::shell_execute_open;
-use crate::{codec, commands::write_bytes_atomically};
 #[cfg(target_os = "macos")]
 use crate::{commands::AtomicFlagReset, macos_window};
-use std::path::{Path, PathBuf};
+use sha2::{Digest, Sha256};
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 use tauri::Manager;
 
 const MAX_DESKTOP_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const PREVIEW_IMAGE_DIR_NAME: &str = "pi-n-image-preview";
 
-fn decode_base64_image(input: &str) -> Result<Vec<u8>, String> {
-    let trimmed = input.trim();
-    let payload = if trimmed
-        .get(..5)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
-    {
-        let (header, rest) = trimmed
-            .split_once(',')
-            .ok_or_else(|| "Invalid base64 image payload".to_string())?;
-        if !header
-            .rsplit_once(';')
-            .is_some_and(|(_, enc)| enc.eq_ignore_ascii_case("base64"))
-        {
-            return Err("Invalid base64 image payload".to_string());
-        }
-        rest
-    } else {
-        trimmed
-    };
+#[derive(Clone)]
+struct Grant {
+    path: PathBuf,
+    digest: [u8; 32],
+    created: Instant,
+}
 
-    let bytes =
-        codec::decode_base64(payload, true, MAX_DESKTOP_IMAGE_BYTES).map_err(
-            |error| match error {
-                codec::DecodeError::TooLarge => "Image exceeds maximum supported size (32 MiB)",
-                codec::DecodeError::Invalid => "Invalid base64 image payload",
-            },
-        )?;
-    if bytes.is_empty() {
-        return Err("Invalid or empty base64 image payload".into());
+#[derive(Default, Clone)]
+pub(crate) struct ImageReferences(Arc<Mutex<VecDeque<(String, Grant)>>>);
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum ImageResult {
+    Missing {
+        missing: bool,
+    },
+    Done {
+        path: Option<String>,
+        reference: Option<String>,
+    },
+}
+
+impl ImageReferences {
+    // Only destinations written by this process can be referenced. A moved,
+    // replaced or edited file must never substitute for the original Blob.
+    fn remember(&self, path: &Path, bytes: &[u8]) -> ImageResult {
+        let token = uuid::Uuid::new_v4().to_string();
+        let grant = Grant {
+            path: path.to_owned(),
+            digest: Sha256::digest(bytes).into(),
+            created: Instant::now(),
+        };
+        let mut grants = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if grants.len() >= 16 {
+            grants.pop_front();
+        }
+        grants.push_back((token.clone(), grant));
+        ImageResult::Done {
+            path: Some(path.to_string_lossy().into_owned()),
+            reference: Some(token),
+        }
     }
-    Ok(bytes)
+
+    fn resolve(&self, id: &str) -> Option<Vec<u8>> {
+        use std::io::Read;
+        let grant = self
+            .0
+            .lock()
+            .ok()?
+            .iter()
+            .find(|(key, _)| key == id)?
+            .1
+            .clone();
+        if grant.created.elapsed().as_secs() >= 600 {
+            return None;
+        }
+        let (file, meta) = pi_n_host::paths::open_regular_no_follow(&grant.path).ok()?;
+        if meta.len() > MAX_DESKTOP_IMAGE_BYTES as u64 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_DESKTOP_IMAGE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() <= MAX_DESKTOP_IMAGE_BYTES
+            && <[u8; 32]>::from(Sha256::digest(&bytes)) == grant.digest)
+            .then_some(bytes)
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reference {
+    reference: String,
+    filename: String,
+    prompt: bool,
+}
+
+enum ImageInput {
+    Bytes(Vec<u8>),
+    Reference(Reference),
+}
+
+impl ImageInput {
+    fn from_body(body: &tauri::ipc::InvokeBody) -> Result<Self, String> {
+        use tauri::ipc::InvokeBody;
+        const LIMIT: usize = MAX_DESKTOP_IMAGE_BYTES + 515;
+        match body {
+            InvokeBody::Raw(bytes) if bytes.len() <= LIMIT => Ok(Self::Bytes(bytes.clone())),
+            // Tauri's postMessage transport represents the same packet as bytes.
+            InvokeBody::Json(serde_json::Value::Array(bytes)) if bytes.len() <= LIMIT => {
+                let bytes = bytes
+                    .iter()
+                    .map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("Invalid image byte")?;
+                Ok(Self::Bytes(bytes))
+            }
+            InvokeBody::Json(value) if value.is_object() => serde_json::from_value(value.clone())
+                .map(Self::Reference)
+                .map_err(|e| e.to_string()),
+            _ => Err("Invalid desktop image packet".into()),
+        }
+    }
+
+    fn resolve(self, grants: &ImageReferences) -> Result<Option<(Vec<u8>, String, bool)>, String> {
+        let (bytes, filename, prompt) = match self {
+            Self::Reference(r) => {
+                if r.filename.len() > 512 {
+                    return Err("Invalid image filename".into());
+                }
+                let Some(bytes) = grants.resolve(&r.reference) else {
+                    return Ok(None);
+                };
+                (bytes, r.filename, r.prompt)
+            }
+            Self::Bytes(mut packet) => {
+                let [flag @ 0..=1, lo, hi, ..] = packet.as_slice() else {
+                    return Err("Invalid image header".into());
+                };
+                let len = u16::from_le_bytes([*lo, *hi]) as usize;
+                let prompt = *flag == 1;
+                if len > 512
+                    || packet.len() <= len + 3
+                    || packet.len() - len - 3 > MAX_DESKTOP_IMAGE_BYTES
+                {
+                    return Err("Invalid image size (maximum 32 MiB)".into());
+                }
+                let name = std::str::from_utf8(&packet[3..3 + len])
+                    .map_err(|e| e.to_string())?
+                    .to_owned();
+                packet.drain(..3 + len);
+                (packet, name, prompt)
+            }
+        };
+        let ext = detect_desktop_image_extension(&bytes)?;
+        Ok(Some((
+            bytes,
+            sanitize_desktop_image_filename(Some(&filename), ext),
+            prompt,
+        )))
+    }
 }
 
 fn is_avif_bytes(bytes: &[u8]) -> bool {
@@ -338,10 +455,11 @@ fn launch_local_file_with_system_app(path: &Path) -> Result<(), String> {
 pub(crate) async fn save_desktop_image(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
-    data_base64: String,
-    filename: Option<String>,
-    prompt: Option<bool>,
-) -> Result<Option<String>, String> {
+    request: tauri::ipc::Request<'_>,
+    grants: tauri::State<'_, ImageReferences>,
+) -> Result<ImageResult, String> {
+    let input = ImageInput::from_body(request.body())?;
+    let grants = grants.inner().clone();
     let download_dir = app.path().download_dir().ok().or_else(|| {
         app.path()
             .home_dir()
@@ -349,24 +467,30 @@ pub(crate) async fn save_desktop_image(
             .map(|home| home.join("Downloads"))
     });
     tauri::async_runtime::spawn_blocking(move || {
-        let bytes = decode_base64_image(&data_base64)?;
-        let ext = detect_desktop_image_extension(&bytes)?;
-        let safe_name = sanitize_desktop_image_filename(filename.as_deref(), ext);
+        let Some((bytes, safe_name, prompt)) = input.resolve(&grants)? else {
+            return Ok(ImageResult::Missing { missing: true });
+        };
 
         #[cfg(target_os = "macos")]
-        if prompt == Some(true) {
+        if prompt {
             static SAVE_IMAGE_PANEL_ACTIVE: AtomicBool = AtomicBool::new(false);
             if SAVE_IMAGE_PANEL_ACTIVE.swap(true, Ordering::AcqRel) {
-                return Ok(None);
+                return Ok(ImageResult::Done {
+                    path: None,
+                    reference: None,
+                });
             }
             let _reset = AtomicFlagReset(&SAVE_IMAGE_PANEL_ACTIVE);
             let Some(chosen) =
                 macos_window::choose_save_image_path(&window, &safe_name, download_dir.as_deref())
             else {
-                return Ok(None);
+                return Ok(ImageResult::Done {
+                    path: None,
+                    reference: None,
+                });
             };
             write_bytes_atomically(&chosen, &bytes)?;
-            return Ok(Some(chosen.to_string_lossy().into_owned()));
+            return Ok(grants.remember(&chosen, &bytes));
         }
 
         let _ = (&window, prompt);
@@ -375,7 +499,7 @@ pub(crate) async fn save_desktop_image(
             .map_err(|error| format!("Cannot create Downloads directory: {error}"))?;
         let destination = unique_destination_path(&dir, &safe_name);
         write_bytes_atomically(&destination, &bytes)?;
-        Ok(Some(destination.to_string_lossy().into_owned()))
+        Ok(grants.remember(&destination, &bytes))
     })
     .await
     .map_err(|error| format!("Image save task failed: {error}"))?
@@ -383,13 +507,15 @@ pub(crate) async fn save_desktop_image(
 
 #[tauri::command]
 pub(crate) async fn open_desktop_image(
-    data_base64: String,
-    filename: Option<String>,
-) -> Result<(), String> {
+    request: tauri::ipc::Request<'_>,
+    grants: tauri::State<'_, ImageReferences>,
+) -> Result<ImageResult, String> {
+    let input = ImageInput::from_body(request.body())?;
+    let grants = grants.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let bytes = decode_base64_image(&data_base64)?;
-        let ext = detect_desktop_image_extension(&bytes)?;
-        let safe_name = sanitize_desktop_image_filename(filename.as_deref(), ext);
+        let Some((bytes, safe_name, _)) = input.resolve(&grants)? else {
+            return Ok(ImageResult::Missing { missing: true });
+        };
         let preview_dir = std::env::temp_dir().join(PREVIEW_IMAGE_DIR_NAME);
         std::fs::create_dir_all(&preview_dir)
             .map_err(|error| format!("Cannot create image preview directory: {error}"))?;
@@ -397,7 +523,8 @@ pub(crate) async fn open_desktop_image(
         let unique_prefix = &uuid::Uuid::new_v4().to_string()[..8];
         let preview_path = preview_dir.join(format!("{unique_prefix}-{safe_name}"));
         write_bytes_atomically(&preview_path, &bytes)?;
-        launch_local_file_with_system_app(&preview_path)
+        launch_local_file_with_system_app(&preview_path)?;
+        Ok(grants.remember(&preview_path, &bytes))
     })
     .await
     .map_err(|error| format!("Image viewer task failed: {error}"))?
@@ -411,8 +538,36 @@ mod tests {
     #[test]
     fn desktop_image_helpers_validate_decode_and_sanitize() {
         let png = b"\x89PNG\r\n\x1a\n\nhello";
-        let decoded = decode_base64_image("data:image/png;base64,iVBORw0KGgoKaGVsbG8=").unwrap();
+        let grants = ImageReferences::default();
+        let packet = [b"\x01\x04\x00test".as_slice(), png].concat();
+        let raw = tauri::ipc::InvokeBody::Raw(packet.clone());
+        let post_message = tauri::ipc::InvokeBody::Json(serde_json::json!(packet));
+        let (decoded, name, prompt) = ImageInput::from_body(&raw)
+            .unwrap()
+            .resolve(&grants)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ImageInput::from_body(&post_message)
+                .unwrap()
+                .resolve(&grants)
+                .unwrap()
+                .unwrap()
+                .0,
+            png
+        );
+        assert!(
+            ImageInput::from_body(&tauri::ipc::InvokeBody::Json(serde_json::json!([256]))).is_err()
+        );
+        assert!(
+            ImageInput::from_body(&tauri::ipc::InvokeBody::Json(serde_json::json!({
+                "filename":"a.png", "path":"C:/untrusted", "prompt":false, "reference":"x"
+            })))
+            .is_err()
+        );
         assert_eq!(decoded, png);
+        assert_eq!(name, "test.png");
+        assert!(prompt);
         assert_eq!(detect_desktop_image_extension(&decoded).unwrap(), "png");
         assert!(detect_desktop_image_extension(b"plain text not image").is_err());
         // Multi-byte UTF-8 straddling byte indices 4 and 9 must not panic in SVG detection.
@@ -457,13 +612,31 @@ mod tests {
         let sanitized_long = sanitize_desktop_image_filename(Some(&long_name), "png");
         assert!(sanitized_long.ends_with(".png"));
         assert!(sanitized_long.chars().count() <= 114);
-        assert!(decode_base64_image("AA==AAAA").is_err());
-        assert!(decode_base64_image("Zg").is_err());
+        for packet in [
+            vec![],
+            vec![0, 1, 0],
+            vec![2, 0, 0, 1],
+            vec![0, 1, 0, 255, 1],
+        ] {
+            assert!(ImageInput::Bytes(packet).resolve(&grants).is_err());
+        }
 
         let temp = tempfile::tempdir().unwrap();
         let first = unique_destination_path(temp.path(), "shot.png");
         assert_eq!(first, temp.path().join("shot.png"));
         fs::write(&first, png).unwrap();
+        fs::write(&first, png).unwrap();
+        let ImageResult::Done {
+            reference: Some(id),
+            ..
+        } = grants.remember(&first, png)
+        else {
+            panic!()
+        };
+        assert_eq!(grants.resolve(&id).unwrap(), png);
+        fs::write(&first, b"changed").unwrap();
+        assert!(grants.resolve(&id).is_none());
+        assert!(grants.resolve("unknown").is_none());
         let second = unique_destination_path(temp.path(), "shot.png");
         assert_eq!(second, temp.path().join("shot (1).png"));
     }

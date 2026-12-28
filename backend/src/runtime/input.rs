@@ -120,7 +120,14 @@ impl Runtime {
     }
 
     fn session_body_bytes(&self, execution: &Execution) -> Result<Option<u64>, String> {
-        let Some((_, mut reader, _)) = self.input_session(execution)? else { return Ok(None) };
+        let Some((_, mut reader, _)) = self.input_session(execution)? else {
+            // The in-process fixture actuator has no Pi writer at all.
+            #[cfg(feature = "fixture")]
+            if self.state.config.as_ref().is_some_and(|c| c.engine == crate::fixture::ENGINE) {
+                return Ok(None);
+            }
+            return Err("Cannot admit a node turn without its retained Pi writer".into());
+        };
         let size = reader.get_ref().metadata().map_err(|e| e.to_string())?.len();
         let header = reader.stream_position().map_err(|e| e.to_string())?;
         let bytes = size.checked_sub(header).ok_or("Truncated Pi session header")?;
@@ -191,12 +198,10 @@ impl Runtime {
                     // A late Pi append must win before an invalidation can
                     // restore the same user message into a different batch.
                     for writer in self.state.restoring_claims(event) {
-                        if self.input_deferred(writer) && checked.insert(&writer.id)
-                            && !self.turn_pending_at_writer(writer)?
-                        {
-                            decisions.push((index, EventKind::NodeInputDelivered {
-                                execution_id: writer.id.clone(),
-                            }));
+                        if checked.insert(&writer.id) {
+                            if let Some(receipt) = self.late_claim_receipt(writer)? {
+                                decisions.push((index, receipt));
+                            }
                         }
                     }
                 }
@@ -206,6 +211,29 @@ impl Runtime {
             events.insert(index, decision);
         }
         Ok(events)
+    }
+
+    fn late_claim_receipt(&self, writer: &Execution) -> Result<Option<EventKind>, String> {
+        if self.input_deferred(writer) && !self.turn_pending_at_writer(writer)? {
+            return Ok(Some(EventKind::NodeInputDelivered { execution_id: writer.id.clone() }));
+        }
+        Ok(None)
+    }
+
+    /// A successful parent follow-up can itself restore child claims. Check
+    /// them before choosing the worker terminal so an unreadable receipt
+    /// cannot leave a finished worker recorded as running.
+    pub(super) fn followup_receipts(&self, node: &str, head: &str) -> Result<Vec<EventKind>, String> {
+        let mut receipts = Vec::new();
+        for writer in self.state.followup_claims(node, head) {
+            let receipt = self.late_claim_receipt(writer).map_err(|error| {
+                format!("Cannot invalidate downstream node '{}': {error}", writer.node)
+            })?;
+            if let Some(receipt) = receipt {
+                receipts.push(receipt);
+            }
+        }
+        Ok(receipts)
     }
 
     /// Bindings are pending until Pi consumes the opening. The workspace
@@ -438,14 +466,18 @@ impl BoundInput {
     ) -> Result<(Vec<EventKind>, Dispatch), String> {
         let state = &runtime.state.nodes[&execution.node];
         let mut events = Vec::new();
+        // A continuation claims no payload, but still needs a real writer.
+        // In particular, losing an uncreated fork's anchor cannot turn its
+        // pending prompt into an empty Continue.
+        let session_bytes = match (session, self.mode) {
+            (SessionPlan::New, InputPlan::Continue) =>
+                return Err("Cannot continue without a retained Pi writer".into()),
+            (SessionPlan::New, _) | (SessionPlan::Existing(_), InputPlan::RecoverInitial) => Some(0),
+            (SessionPlan::Existing(_), _) => runtime.session_body_bytes(execution)?,
+            (SessionPlan::Fork(writer), _) => runtime.session_body_bytes(writer)?,
+        };
         let mut dispatch = Dispatch::Continue;
         if self.mode != InputPlan::Continue {
-            let session_bytes = match session {
-                SessionPlan::New => Some(0),
-                SessionPlan::Existing(_) if self.mode == InputPlan::RecoverInitial => Some(0),
-                SessionPlan::Existing(_) => runtime.session_body_bytes(execution)?,
-                SessionPlan::Fork(writer) => runtime.session_body_bytes(writer)?,
-            };
             let previous = self.replay_of.as_ref().map(|id| {
                 runtime.node_input_binding(id).ok_or("Missing durable node input binding")
             }).transpose()?;

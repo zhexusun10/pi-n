@@ -67,6 +67,59 @@ fn reopen(rt: Runtime) -> Runtime {
 }
 
 #[test]
+fn dag_delivered_private_followup_after_reopening_graph_uses_fresh_source() {
+    let plan = planned(&["owner"], &["owner"], &[]);
+    let (_tmp, source, mut rt) = adaptive(false, plan, true, 2);
+    complete_owner(&mut rt);
+    complete_initial_delivery(&mut rt);
+    rt.cleanup_worktrees().unwrap();
+    rt.reclaim_shadow(&source).unwrap();
+    assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_none());
+
+    let mut rt = reopen(rt);
+    let original = rt.state.latest_attempt("owner").unwrap().id.clone();
+    // This is a graph turn, not a standalone question: another branch is active.
+    let revised = planned(&["owner", "peer"], &["owner"], &[]);
+    rt.revise_graph(revised, PlanningSummary::default()).unwrap();
+    let peer = rt.jobs().unwrap().remove(0);
+    assert_eq!(peer.execution.node, "peer");
+    // An in-graph history cut still needs its original input.
+    let missing = workspace::check_shadow_base(&source, rt.latest_source_head()).unwrap_err();
+    assert_eq!(
+        rt.edit_node_message("owner", &original, "owner", "rewind", None).unwrap_err(),
+        missing
+    );
+    rt.intervene("owner", "continue the delivered work").unwrap();
+    assert!(rt.jobs().unwrap().is_empty(), "wait for the shared writer");
+    fs::write(source.join("peer.txt"), "new source").unwrap();
+    finish_shared(&mut rt, &peer, "");
+
+    let next = prepare_next(&mut rt, "owner");
+    assert!(!rt.state.is_standalone(&next.execution));
+    assert_eq!(next.task, "continue the delivered work");
+    assert_eq!(next.session_fork.as_ref().unwrap().id, original);
+    let path = Path::new(&next.execution.worktree);
+    assert!(path.join("owner.txt").exists());
+    assert_eq!(fs::read_to_string(path.join("peer.txt")).unwrap(), "new source");
+    finish_private(&mut rt, &next, "followup.txt", "");
+    complete_initial_delivery(&mut rt);
+    assert!(source.join("followup.txt").exists());
+}
+
+#[test]
+fn dag_private_followup_cannot_rebaseline_an_undelivered_result() {
+    let plan = planned(&["owner"], &["owner"], &[]);
+    let (_tmp, source, mut rt) = adaptive(false, plan, true, 1);
+    complete_owner(&mut rt);
+    let cursor = rt.state.event_cursor();
+    workspace::remove_shadow_repo(&source).unwrap();
+    assert!(rt.intervene("owner", "keep the private work").is_err());
+    assert_eq!(rt.state.event_cursor(), cursor);
+    assert_eq!(rt.state.nodes["owner"].status, "completed");
+    assert!(!source.join("owner.txt").exists());
+}
+
+#[test]
 fn dag_keeps_unpublished_result_on_followup_after_peer_edits() {
     check_private_followup(|_| {});
     check_private_followup(|plan| { plan.nodes.remove(1); });

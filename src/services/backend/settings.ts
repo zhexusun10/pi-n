@@ -1,7 +1,7 @@
 import type { Config } from "../../types";
 import { resolveBackendBaseUrl } from "../apiBase";
 import { waitForRetry } from "../apiClient";
-import { ApiRequestError, DesktopBackendError } from "../apiErrors";
+import { DesktopBackendError, isProtocolMismatch } from "../apiErrors";
 import { isTauriDesktop } from "../desktopPlatform";
 import { RequestTimeoutError } from "../requestTimeout";
 import { request } from "./request";
@@ -20,7 +20,7 @@ export const settingsApi = {
       } catch (err) {
         // Three stalled bootstrap attempts must not multiply the wait budget.
         if (signal?.aborted || attempt === 3 || err instanceof RequestTimeoutError) throw err;
-        if (err instanceof ApiRequestError && err.code === "PROTOCOL_MISMATCH") throw err;
+        if (isProtocolMismatch(err)) throw err;
         if (
           err instanceof DesktopBackendError &&
           (err.kind === "readiness_timeout" || err.kind === "closed" || err.kind === "ipc_unavailable" || err.kind === "invalid_url")

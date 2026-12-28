@@ -21,6 +21,12 @@ test('private Pi members stay inside the reviewed compatibility operations', () 
   assert.ok(members.length <= 12, 'Keep display notifications on public snapshots and draft storage on Pi factories');
 });
 
+test('Pi inheritance is limited to the reviewed renderer overrides and protected calls', () => {
+  const { inheritanceViolations, unusedInheritance } = engine();
+  assert.deepEqual(inheritanceViolations, []);
+  assert.deepEqual(unusedInheritance, [], 'Remove obsolete renderer grants');
+});
+
 test('public Pi methods and callbacks are replaced only by reviewed operations', () => {
   const { overrideViolations, unusedOverrides } = engine();
   assert.deepEqual(overrideViolations, []);
@@ -202,6 +208,51 @@ test('historical engine and browser resolution cannot borrow new working modules
     ['engine/archive.ts', new Set(['src/old/index.ts'])],
     ['src/old/index.ts', new Set()],
   ]));
+});
+
+test('renderer grants allow direct super calls, not state, method references or other operations', () => {
+  const files = new Map([
+    ['pi/packages/tui.d.ts', `
+      declare class TuiBase { start(): void; }
+      declare class TuiMainScreen extends TuiBase {
+        protected stopped: boolean;
+        protected doRender(): void;
+        protected resetRenderState(): void;
+      }
+    `],
+    ['engine/virtual-terminal.ts', `
+      function createSessionScreen() {
+        class Screen extends TuiMainScreen {
+          start() { super.start(); }
+          protected doRender() {
+            super.resetRenderState();
+            super.doRender();
+            this.stopped;
+            this.resetRenderState();
+            const method = super.doRender;
+          }
+        }
+      }
+      function other() {
+        class Screen extends TuiMainScreen {
+          start() {}
+          protected doRender() { super.doRender(); }
+        }
+      }
+    `],
+  ]);
+  const options = { noLib: true, types: [], strict: true };
+  const host = ts.createCompilerHost(options);
+  host.readFile = path => files.get(path);
+  const { violations, inheritanceViolations, unusedInheritance } =
+    inspectEngine(ts.createProgram([...files.keys()], options, host));
+  assert.deepEqual(unusedInheritance, []);
+  assert.deepEqual(violations.map(site => site.split(' ')[1]), [
+    'TuiMainScreen.stopped', 'TuiMainScreen.resetRenderState', 'TuiMainScreen.doRender',
+  ]);
+  assert.deepEqual(inheritanceViolations.map(site => site.split(' ')[1]), [
+    'override:TuiBase.start', 'override:TuiMainScreen.doRender', 'super:TuiMainScreen.doRender',
+  ]);
 });
 
 test('engine metrics resolve private keys, session returns and aliased or chained writes', () => {

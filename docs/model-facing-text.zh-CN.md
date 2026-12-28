@@ -273,9 +273,9 @@
 
 - 工具描述只说明操作和续聊参数。Direct 和 Compile 都不在用户消息前添加来源标签。
   - 原版：无
-  - 改后：`List agents, inspect cards, and send or manage text tasks. On send, contextId continues a conversation; taskId resumes a paused task.`
+  - 改后：`List agents, inspect cards, and send or manage text tasks. Use subscribe for progress on a running task. On send, contextId continues a conversation; taskId resumes a paused task.`
 
-### `engine/acp/content.mjs`、`engine/acp/session.mjs`、`engine/acp/worker.ts`
+### `engine/acp/content.mjs`、`engine/acp/session.mjs`、`engine/headless/worker.ts`
 
 - 保留 ACP 资源来源。以下为附带文本的文件。
   - 原版：无

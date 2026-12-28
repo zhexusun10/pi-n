@@ -27,7 +27,7 @@ export function useDesktopTitlebar(): DesktopTitlebarState {
 
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isMaximized, setIsMaximized] = useState(false);
-  const syncSeqRef = useRef(0);
+  const refreshWindow = useRef<() => void>(() => {});
   const theme = useThemePreference();
   const dark = useDarkMode();
   const nativeThemeReady = useRef<Promise<void> | null>(null);
@@ -126,60 +126,62 @@ export function useDesktopTitlebar(): DesktopTitlebarState {
     };
   }, [platform]);
 
-  const syncWindowState = useCallback(async () => {
-    if (!platform) return;
-    const seq = ++syncSeqRef.current;
-    try {
-      const { getCurrentWindow } = await import("@tauri-apps/api/window");
-      const current = getCurrentWindow();
-      const fullscreen = await current.isFullscreen().catch(() => false);
-      if (seq !== syncSeqRef.current) return;
-      setIsFullscreen(Boolean(fullscreen));
-      if (platform === "windows") {
-        const maximized = await current.isMaximized().catch(() => false);
-        if (seq !== syncSeqRef.current) return;
-        setIsMaximized(Boolean(maximized));
-      }
-    } catch {
-      // Ignore in non-Tauri or partially mocked environments.
-    }
-  }, [platform]);
-
   useEffect(() => {
     if (!platform) return;
     let active = true;
     let unlistenResize: (() => void) | null = null;
-    const followUpTimers = new Set<ReturnType<typeof setTimeout>>();
-
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let busy = false, dirty = false;
+    const followUps: ReturnType<typeof setTimeout>[] = [];
     const clearFollowUps = () => {
-      for (const timer of followUpTimers) clearTimeout(timer);
-      followUpTimers.clear();
+      for (const check of followUps) clearTimeout(check);
+      followUps.length = 0;
     };
 
-    const runSync = () => {
-      if (!active) return;
-      void syncWindowState();
+    // DOM and native resize often describe the same change. Allow one
+    // outstanding read and one trailing refresh, even with slow native IPC.
+    const scheduleRead = () => {
+      if (!active || document.hidden) return;
+      dirty = true;
+      if (!busy && timer === undefined) timer = setTimeout(read, 50);
     };
+    async function read() {
+      timer = undefined;
+      if (!active || document.hidden) return;
+      busy = true;
+      dirty = false;
+      try {
+        const { getCurrentWindow } = await import("@tauri-apps/api/window");
+        if (!active) return;
+        const current = getCurrentWindow();
+        const [fullscreen, maximized] = await Promise.all([
+          current.isFullscreen().catch(() => undefined),
+          platform === "windows" ? current.isMaximized().catch(() => undefined) : undefined,
+        ]);
+        if (active && !dirty) {
+          if (fullscreen !== undefined) setIsFullscreen(fullscreen);
+          if (maximized !== undefined) setIsMaximized(maximized);
+        }
+      } catch {
+        // Native window controls may not be available.
+      } finally {
+        busy = false;
+        if (dirty) scheduleRead();
+      }
+    }
 
-    // On macOS, `window.resize` fires during the native Space transition while
-    // `NSWindowStyleMaskFullScreen` is still set; AppKit clears the flag only
-    // after `windowDidExitFullScreen:` completes without always emitting
-    // another resize. Re-check after the animation settles so the titlebar
-    // never stays stuck hidden when leaving fullscreen.
     const scheduleSync = () => {
-      if (!active) return;
-      runSync();
+      scheduleRead();
+      if (platform !== "macos" || !active) return;
+      // AppKit sometimes clears the fullscreen flag after the last resize.
       clearFollowUps();
-      for (const delay of [150, 450, 950]) {
-        const timer = setTimeout(() => {
-          followUpTimers.delete(timer);
-          runSync();
-        }, delay);
-        followUpTimers.add(timer);
+      if (!document.hidden) {
+        for (const delay of [150, 450, 950]) followUps.push(setTimeout(scheduleRead, delay));
       }
     };
 
-    runSync();
+    refreshWindow.current = scheduleRead;
+    void read();
     window.addEventListener("resize", scheduleSync);
     window.addEventListener("focus", scheduleSync);
     document.addEventListener("fullscreenchange", scheduleSync);
@@ -198,6 +200,8 @@ export function useDesktopTitlebar(): DesktopTitlebarState {
 
     return () => {
       active = false;
+      refreshWindow.current = () => {};
+      clearTimeout(timer);
       clearFollowUps();
       unlistenResize?.();
       window.removeEventListener("resize", scheduleSync);
@@ -205,7 +209,7 @@ export function useDesktopTitlebar(): DesktopTitlebarState {
       document.removeEventListener("fullscreenchange", scheduleSync);
       document.removeEventListener("visibilitychange", scheduleSync);
     };
-  }, [platform, syncWindowState]);
+  }, [platform]);
 
   const onMinimize = useCallback(() => {
     if (platform !== "windows") return;
@@ -226,13 +230,12 @@ export function useDesktopTitlebar(): DesktopTitlebarState {
         const { getCurrentWindow } = await import("@tauri-apps/api/window");
         const current = getCurrentWindow();
         await current.toggleMaximize();
-        const maximized = await current.isMaximized().catch(() => !isMaximized);
-        setIsMaximized(Boolean(maximized));
+        refreshWindow.current();
       } catch {
         // Ignore if window IPC is unavailable.
       }
     })();
-  }, [platform, isMaximized]);
+  }, [platform]);
 
   const onClose = useCallback(() => {
     if (platform !== "windows") return;

@@ -3,7 +3,7 @@ use crate::{
     compiler,
     engine::{PiModelConfig, PiRequest, PiRole},
     model::*,
-    runtime::{perform_with_merger, Runtime},
+    runtime::{perform_with_merger, CapturedSnapshot, Runtime},
     snapshot_view::{snapshot_metadata, snapshot_wire},
     source_capture::source_lock,
     source_error::SourceError,
@@ -306,7 +306,11 @@ fn bootstrap_projection(
         } else {
             None
         };
-        let snapshot = snapshot_wire(&runtime.state, metadata)?;
+        let snapshot = if metadata {
+            run_queries::versioned_metadata(&runtime)?
+        } else {
+            snapshot_wire(&runtime.state, false)?
+        };
         (
             runtime.root.clone(),
             runtime.app.previous_data_dir.as_deref()
@@ -474,7 +478,7 @@ fn history(run_id: String, service: &Arc<Service>) -> ApiResult<Snapshot> {
     run_queries::load(&store, &run_id)
 }
 
-fn load_run(run_id: String, service: &Arc<Service>) -> ApiResult<Snapshot> {
+fn load_run(run_id: String, service: &Arc<Service>) -> ApiResult<CapturedSnapshot> {
     let busy = || ApiError::conflict("Wait for the current operation to finish before switching runs");
     if service.driving.load(Ordering::SeqCst) || service.planning.load(Ordering::SeqCst) {
         return Err(busy());
@@ -486,7 +490,7 @@ fn load_run(run_id: String, service: &Arc<Service>) -> ApiResult<Snapshot> {
         }
         #[cfg(not(feature = "fixture"))]
         crate::engine::invalidate_warm_node();
-        let snapshot = runtime.load_run(&run_id).map_err(ApiError::internal)?;
+        let snapshot = runtime.load_captured_run(&run_id).map_err(ApiError::internal)?;
         #[cfg(not(feature = "fixture"))]
         runtime.warm_completed_serial_node();
         let fence = crate::file_changes::capture_warm_fence(&snapshot, None).ok();
@@ -508,7 +512,7 @@ pub(crate) fn decode_base64(input: &str) -> Option<Vec<u8>> {
     crate::codec::decode_base64(input, false, usize::MAX).ok()
 }
 
-pub(crate) type PlanningResult = Result<Snapshot, (ApiError, Option<Box<PlanningSummary>>)>;
+pub(crate) type PlanningResult<T = Snapshot> = Result<T, (ApiError, Option<Box<PlanningSummary>>)>;
 
 /// Reclaim a Run's temporary source snapshot once nothing needs it. Takes the
 /// per-source lock and re-checks under it: a concurrent dispatch may have

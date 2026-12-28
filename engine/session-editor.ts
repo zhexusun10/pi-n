@@ -4,12 +4,11 @@ import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { EXECUTION } from './contracts/execution.generated.ts';
 import type { Draft, EditorRequest, EditorResult } from './contracts/editor.ts';
-import { overrideMethods } from './contracts/instance-methods.ts';
 import { createSessionTui } from './session-tui.ts';
 import { PiKeybindings, setKeybindings, matchesKey, CombinedAutocompleteProvider, writeRawStdout,
-  type AgentSession, type AutocompleteItem, type AutocompleteProvider, type AutocompleteSuggestions } from './pi-compat.ts';
+  type AgentSession, type ExtensionUIContext as UI, type AutocompleteItem, type AutocompleteProvider,
+  type AutocompleteSuggestions } from './pi-compat.ts';
 
-type UI = NonNullable<Parameters<AgentSession['bindExtensions']>[0]['uiContext']>;
 type Factory = Parameters<UI['addAutocompleteProvider']>[0];
 type Listener = Parameters<UI['onTerminalInput']>[0];
 type Bound = ReturnType<typeof createEditor>;
@@ -41,7 +40,9 @@ function createEditor(session: AgentSession, ui: UI, embedded: boolean) {
   const bindings = PiKeybindings.create();
   setKeybindings(bindings);
   let text = '', start = 0, end = 0, revision = '', client = '', sequence = -1;
-  let closed = false, ready = false;
+  const lifetime = new AbortController();
+  const { signal: retired } = lifetime;
+  let ready = false;
   const inputRevision = new AsyncLocalStorage<string>();
   const listeners = new Set<Listener>();
   const wrappers: Factory[] = [];
@@ -53,7 +54,7 @@ function createEditor(session: AgentSession, ui: UI, embedded: boolean) {
   let base: AutocompleteSuggestions | undefined;
 
   function announce() {
-    if (!ready || closed) return;
+    if (!ready || retired.aborted) return;
     emit({ generation, shortcuts: [...shortcuts.keys()], terminal: !!listeners.size,
       providers: !!wrappers.length, triggers, arguments: args });
   }
@@ -99,20 +100,25 @@ function createEditor(session: AgentSession, ui: UI, embedded: boolean) {
 
   let queued: { text: string; caret: number; editorRevision: string } | undefined;
   function write(value: string, caret: number, paste = false) {
-    if (closed) return;
+    if (retired.aborted) return;
     text = value;
     start = end = caret;
     // A shortcut may await a dialog. Never stamp a delayed replacement with
     // the revision of a newer user draft. A paste splices into the latest text.
     if (!queued) queueMicrotask(() => {
-      if (!closed && queued) writeRawStdout(JSON.stringify({ type: 'extension_ui_request', method: 'set_editor_text',
+      if (!retired.aborted && queued) writeRawStdout(JSON.stringify({ type: 'extension_ui_request', method: 'set_editor_text',
         id: randomUUID(), ...queued }) + '\n');
       queued = undefined;
     });
     queued = { text, caret, editorRevision: paste ? revision : (inputRevision.getStore() ?? '') };
   }
 
-  const restore = overrideMethods(ui, {
+  // Compose one context per runner. Pi retains it to dispatch prompts even
+  // after bindExtensions returns; the RPC source can be reused on reload.
+  const tui = embedded ? createSessionTui(session, ui, bindings, filter) : undefined;
+  const context: UI = {
+    ...ui,
+    ...tui?.methods,
     getEditorText: () => text,
     setEditorText: value => write(value, value.length),
     pasteToEditor(value) {
@@ -120,15 +126,17 @@ function createEditor(session: AgentSession, ui: UI, embedded: boolean) {
       write(text.slice(0, start) + paste + text.slice(end), start + paste.length, true);
     },
     onTerminalInput(listener) {
+      if (retired.aborted) return () => {};
       listeners.add(listener);
       announce();
       return () => { if (listeners.delete(listener)) announce(); };
     },
     addAutocompleteProvider(factory) {
+      if (retired.aborted) return;
       wrappers.push(factory);
       if (ready) { compose(); announce(); }
     },
-  });
+  };
 
   function filter(data: string) {
     for (const listener of listeners) {
@@ -139,8 +147,6 @@ function createEditor(session: AgentSession, ui: UI, embedded: boolean) {
     return { data };
   }
 
-  const tui = embedded ? createSessionTui(session, ui, bindings, filter) : undefined;
-
   function input(raw: string): EditorResult {
     const { data } = filter(raw);
     if (!data) return { consumed: true };
@@ -148,7 +154,7 @@ function createEditor(session: AgentSession, ui: UI, embedded: boolean) {
       if (!matchesKey(data, key)) continue;
       // Do not await the handler. It may itself need a dialog or another key.
       Promise.resolve(shortcut.handler(session.extensionRunner.createContext())).catch(error => {
-        if (!closed) ui.notify(error instanceof Error ? error.message : String(error), 'error');
+        if (!retired.aborted) ui.notify(error instanceof Error ? error.message : String(error), 'error');
       });
       return { consumed: true };
     }
@@ -156,7 +162,7 @@ function createEditor(session: AgentSession, ui: UI, embedded: boolean) {
   }
 
   async function request(id: string, req: EditorRequest & { generation: string }): Promise<EditorResult> {
-    if (closed || !ready || req.generation !== generation || typeof req.client !== 'string' ||
+    if (retired.aborted || !ready || req.generation !== generation || typeof req.client !== 'string' ||
         !Number.isSafeInteger(req.sequence) || !Number.isInteger(req.start) || !Number.isInteger(req.end) ||
         req.start < 0 || req.start > req.end || req.end > req.text.length) return { cancelled: true };
     if (client === req.client && sequence >= req.sequence) return { cancelled: true };
@@ -198,7 +204,7 @@ function createEditor(session: AgentSession, ui: UI, embedded: boolean) {
     const timer = setTimeout(() => controller.abort(), 4000);
     try {
       const result = await provider.getSuggestions(lines, line, col, { signal, force: req.force });
-      if (signal.aborted || closed) return { cancelled: true };
+      if (signal.aborted || retired.aborted) return { cancelled: true };
       if (!result?.items?.length || typeof result.prefix !== 'string') return {};
       const items = result.items.filter((item: AutocompleteItem) =>
         typeof item?.value === 'string' && typeof item.label === 'string').slice(0, 100);
@@ -212,9 +218,9 @@ function createEditor(session: AgentSession, ui: UI, embedded: boolean) {
   }
 
   return {
-    request, tui,
+    context, request, tui, retired,
     ready() {
-      if (ready || closed) return;
+      if (ready || retired.aborted) return;
       shortcuts = session.extensionRunner.getShortcuts(bindings.getEffectiveConfig());
       compose();
       ready = true;
@@ -222,7 +228,7 @@ function createEditor(session: AgentSession, ui: UI, embedded: boolean) {
     },
     submitted() { text = ''; start = end = 0; revision = ''; },
     close() {
-      closed = true;
+      lifetime.abort();
       tui?.dispose();
       search?.abort();
       inputRevision.disable();
@@ -230,27 +236,32 @@ function createEditor(session: AgentSession, ui: UI, embedded: boolean) {
       completion = base = undefined;
       wrappers.length = 0;
       listeners.clear();
-      restore();
     },
   };
 }
 
 export function bindEditor(session: AgentSession, ui: UI, embedded: boolean) {
   closeEditor(session);
-  // Give each runner its own UI object before Pi wraps the prompt methods.
-  // An old extension retaining a method cannot reach a successor's editor.
-  const context = { ...ui };
-  editors.set(session, createEditor(session, context, embedded));
-  return context;
+  const editor = createEditor(session, ui, embedded);
+  editors.set(session, editor);
+  // A startup may settle after another bind. Only live mailbox requests
+  // look up the current editor; startup and rollback own this instance.
+  return {
+    context: editor.context, ready: editor.ready, terminal: editor.tui?.request, retired: editor.retired,
+    release() { if (editors.get(session) === editor) closeEditor(session); },
+  };
 }
 
 export function tuiRequest(session: AgentSession, request?: Record<string, unknown>) {
   editors.get(session)?.tui?.request(request);
 }
 
-export function editorReady(session: AgentSession) { editors.get(session)?.ready(); }
 export function editorSubmitted(session: AgentSession) { editors.get(session)?.submitted(); }
-export function closeEditor(session: AgentSession) { editors.get(session)?.close(); editors.delete(session); }
+export function closeEditor(session: AgentSession) {
+  const editor = editors.get(session);
+  editors.delete(session);
+  editor?.close();
+}
 
 export function editorRequest(session: AgentSession, id: string, request: Record<string, unknown>) {
   const reply = (result: EditorResult) => emit({ id, result });

@@ -43,7 +43,7 @@ impl Output {
 #[derive(Default)]
 struct BufferedSink(Mutex<Output>);
 
-impl TerminalEventSink for BufferedSink {
+impl BufferedSink {
     fn emit_output(&self, event: TerminalOutputEvent) {
         if let Ok(mut output) = self.0.lock() {
             output.cursor += 1;
@@ -59,6 +59,16 @@ impl TerminalEventSink for BufferedSink {
             }
             output.notify();
         }
+    }
+
+}
+
+impl TerminalEventSink for BufferedSink {
+    fn emit_bytes(&self, session_id: &str, bytes: &[u8]) {
+        self.emit_output(TerminalOutputEvent {
+            session_id: session_id.to_owned(),
+            data: crate::terminal::encode_base64_std(bytes),
+        });
     }
 
     fn emit_exit(&self, event: TerminalExitEvent) {

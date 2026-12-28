@@ -1,5 +1,5 @@
-//! One stdio request owns one complete Compile turn. The adapter gives each
-//! ACP conversation its own data lease, never the workbench's selected Run.
+//! A private stdio process serves sequential turns of one headless conversation.
+//! It never selects a workbench Run. Closing the pipe cancels active work.
 use super::*;
 use crate::api_contract::{ControlAction, ControlRequest};
 use serde_json::{json, Value};
@@ -12,6 +12,8 @@ struct Request {
     config: Config,
     images: Option<Vec<ImageAttachment>>,
     trust_project: bool,
+    adapter: String,
+    mcp_servers: Vec<Value>,
     control: Option<String>,
 }
 
@@ -22,52 +24,92 @@ fn send(frame: Value) {
 }
 
 fn planner_output(chunk: &str) {
-    // Pi can coalesce several JSONL lines. Never send graph mutations, tool
-    // results, the synthetic review prompt, or another role's output to ACP.
+    use crate::transcript::{kind, Kind};
+
+    // Only planning and review own this callback. Forward their projected
+    // conversation, never prompt injections, Run events or file evidence.
     for line in chunk.lines() {
         let Ok(mut event) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        match event["type"].as_str() {
-            Some("message_start" | "message_end") if event["message"]["role"] == "assistant" => {
+        match kind(&event) {
+            Kind::MessageStart | Kind::MessageEnd if event["message"]["role"] == "assistant" => {
                 if let Some(parts) = event["message"]["content"].as_array_mut() {
                     // Delta contentIndex refers to the unfiltered array. Keep
                     // its slots until the adapter has reconciled message_end.
                     for part in parts {
-                        if !matches!(part["type"].as_str(), Some("text" | "thinking" | "image")) {
+                        if !matches!(
+                            part["type"].as_str(),
+                            Some("text" | "thinking" | "image" | "toolCall")
+                        ) {
                             *part = Value::Null;
                         }
                     }
                 }
             }
-            Some("message_update")
+            Kind::MessageDelta
                 if matches!(
                     event["assistantMessageEvent"]["type"].as_str(),
-                    Some("text_delta" | "thinking_delta")
+                    Some("text_delta" | "thinking_delta" | "toolcall_start")
                 ) => {}
+            Kind::ToolStarted | Kind::ToolOutcome => {
+                event.as_object_mut().unwrap().retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "type"
+                            | "toolCallId"
+                            | "parentToolCallId"
+                            | "toolName"
+                            | "args"
+                            | "argsTruncated"
+                            | "isError"
+                            | "result"
+                            | "durationMs"
+                    )
+                });
+                // A detached script's launch receipt is progress. Its eventual
+                // outcome owns the single terminal update for this call.
+                if event["result"]["details"]["backgroundStatus"] == "launched" {
+                    event["type"] = "tool_execution_update".into();
+                    event["partialResult"] = event["result"].take();
+                }
+            }
+            // The normal toolResult message omits the already emitted body.
+            // Only an extension's replacement changes what the client sees.
+            Kind::MessageEnd
+                if event["message"]["role"] == "toolResult"
+                    && event["message"]["piNResultBody"] == true => {}
             _ => continue,
         }
         send(event);
     }
 }
 
-fn open_service(trust_project: bool) -> Result<Arc<Service>, String> {
+fn open_service(request: &Request) -> Result<Arc<Service>, String> {
+    let namespace = match request.adapter.as_str() {
+        "acp" => "acp-compile",
+        "a2a" if request.mcp_servers.is_empty() && !request.trust_project => "a2a-compile",
+        _ => return Err("Invalid headless session policy".into()),
+    };
     // Never use a workbench data directory, load project .env, open an HTTP
-    // listener or prepare speculative agents in this one-shot process.
+    // listener or prepare speculative agents in this process.
     let root =
         PathBuf::from(std::env::var_os("PI_N_DATA_DIR").ok_or("Missing ACP data directory")?);
     let agent = PathBuf::from(std::env::var_os("PI_CODING_AGENT_DIR").ok_or("Missing agent dir")?);
     if !root.is_absolute()
-        || root.parent().is_none_or(|parent| {
-            !crate::path_identity::same_path(parent, &agent.join("acp-compile"))
-        })
+        || root
+            .parent()
+            .is_none_or(|parent| !crate::path_identity::same_path(parent, &agent.join(namespace)))
     {
         return Err("Expected a private ACP Compile directory".into());
     }
     crate::engine::set_compile_prewarm_enabled(false);
     crate::engine::ACP_COMPILE
         .set(crate::engine::AcpCompilePolicy {
-            trust_node_project: trust_project,
+            trust_project: request.trust_project,
+            planner_mcp: (!request.mcp_servers.is_empty())
+                .then(|| json!(request.mcp_servers).to_string()),
+            charges: Mutex::default(),
         })
         .map_err(|_| "ACP Compile is already initialized")?;
     let mut runtime = Runtime::open(&root)?;
@@ -86,15 +128,29 @@ fn open_service(trust_project: bool) -> Result<Arc<Service>, String> {
     Ok(service)
 }
 
-fn watch_cancellation(service: &Arc<Service>) -> Arc<AtomicBool> {
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let stop = cancelled.clone();
+fn watch_input(
+    service: &Arc<Service>,
+    stop: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+) -> std::sync::mpsc::Receiver<Request> {
+    let (tx, rx) = std::sync::mpsc::channel();
     let target = Arc::downgrade(service);
-    // EOF is cancellation too: a disconnected client cannot orphan a driver.
-    // The second line is never another prompt, even if sent before admission.
+    // One reader across turns. EOF is cancellation even during admission.
     thread::spawn(move || {
-        let _ = std::io::stdin().read_line(&mut String::new());
+        while let Ok(request) = read_request() {
+            // Never queue another turn while this one owns the workspace.
+            // A blocked sender would also miss EOF during a long execution.
+            if !ready.swap(false, Ordering::AcqRel) {
+                break;
+            }
+            if tx.send(request).is_err() {
+                return;
+            }
+        }
         stop.store(true, Ordering::SeqCst);
+        if ready.load(Ordering::Acquire) {
+            return;
+        }
         let Some(target) = target.upgrade() else {
             return;
         };
@@ -117,7 +173,7 @@ fn watch_cancellation(service: &Arc<Service>) -> Arc<AtomicBool> {
             &target,
         );
     });
-    cancelled
+    rx
 }
 
 const RETRY_PUBLICATION: &str = "/retry-publication";
@@ -239,20 +295,29 @@ fn planner_failure(
     }
 }
 
-fn execute() -> Result<(), CompileError> {
+fn read_request() -> Result<Request, String> {
     let mut line = String::new();
     std::io::stdin()
         .read_line(&mut line)
         .map_err(|e| e.to_string())?;
+    serde_json::from_str(&line).map_err(|_| "Invalid headless Compile request".into())
+}
+
+fn execute(
+    service: &Arc<Service>,
+    cancelled: &AtomicBool,
+    request: Request,
+) -> Result<(), CompileError> {
     let Request {
         goal,
         mut config,
         images,
-        trust_project,
         control,
-    } = serde_json::from_str(&line).map_err(|e| format!("Invalid ACP Compile request: {e}"))?;
-    drop(line);
-    let service = open_service(trust_project)?;
+        ..
+    } = request;
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(CompileError::Stopped);
+    }
     // Only the normal commit path may approve a validated, nonempty graph.
     config.auto_approve = true;
     config.post_task_review = true;
@@ -271,7 +336,6 @@ fn execute() -> Result<(), CompileError> {
         let mut runtime = service.runtime.lock().map_err(|e| e.to_string())?;
         bind_turn(&mut runtime, &mut config, control.as_deref())?
     };
-    let cancelled = watch_cancellation(&service);
     if selected_turn == CompileTurn::RetryPublication {
         let owner = revision.ok_or("No Compile conversation to retry")?;
         let mut runtime = service.runtime.lock().map_err(|e| e.to_string())?;
@@ -281,10 +345,10 @@ fn execute() -> Result<(), CompileError> {
         if select_turn(&runtime.state, control.as_deref())? != selected_turn {
             return Err("Compile retry target changed".into());
         }
-        RecoveryAction::Publication.apply(&mut runtime, &service, &owner, seen)?;
+        RecoveryAction::Publication.apply(&mut runtime, service, &owner, seen)?;
         send(json!({"type":"started"}));
-        drive_locked(&service, runtime);
-        return finish_run(&service, &owner, &cancelled);
+        drive_locked(service, runtime);
+        return finish_run(service, &owner, cancelled);
     }
     let turn = TurnRequest::try_from(crate::api_contract::PlannerRequest {
         goal,
@@ -301,11 +365,11 @@ fn execute() -> Result<(), CompileError> {
     })?;
     let state = turn
         .submit(
-            &service,
+            service,
             PlannerCallbacks {
                 started: &mut |id, _| {
                     if cancelled.load(Ordering::SeqCst) {
-                        let _ = cancel_planning(&service, id, StopScope::Run);
+                        let _ = cancel_planning(service, id, StopScope::Run);
                     } else {
                         send(json!({"type":"started"}));
                     }
@@ -316,7 +380,7 @@ fn execute() -> Result<(), CompileError> {
             },
         )
         .map_err(|(error, admitted)| {
-            planner_failure(&service, admitted.as_deref(), error.to_string())
+            planner_failure(service, admitted.as_deref(), error.to_string())
         })?;
     // A stopped Run has no separate Resume button in ACP. A newly authorized,
     // validated change can schedule work again; a question alone cannot.
@@ -332,13 +396,13 @@ fn execute() -> Result<(), CompileError> {
         }
         let mut runtime = service.runtime.lock().map_err(|e| e.to_string())?;
         if !cancelled.load(Ordering::SeqCst) {
-            RecoveryAction::AfterIntervention.apply(&mut runtime, &service, &state.run_id, seen)?;
-            drive_locked(&service, runtime);
+            RecoveryAction::AfterIntervention.apply(&mut runtime, service, &state.run_id, seen)?;
+            drive_locked(service, runtime);
         }
     }
     let owner = state.run_id.clone();
     drop(state);
-    finish_run(&service, &owner, &cancelled)
+    finish_run(service, &owner, cancelled)
 }
 
 // Both entry points wait for execution, delivery and review on this Run.
@@ -361,21 +425,62 @@ fn wait_for_run(
     owner: &str,
     cancelled: &AtomicBool,
 ) -> Result<(), CompileError> {
+    let mut previous = None;
+    let mut cursor = None;
     loop {
         let runtime = service.runtime.lock().map_err(|e| e.to_string())?;
-        if !service.driving.load(Ordering::Acquire) && !service.planning.load(Ordering::Acquire) {
-            let final_state = &runtime.state;
-            if final_state.run_id != owner {
-                return Err("Compile Run changed".into());
-            }
-            if cancelled.load(Ordering::SeqCst) {
-                return Err(CompileError::Stopped);
-            }
-            return settled_result(final_state);
+        let state = &runtime.state;
+        if state.run_id != owner {
+            return Err("Compile Run changed".into());
         }
+        let done =
+            !service.driving.load(Ordering::Acquire) && !service.planning.load(Ordering::Acquire);
+        let outcome = done.then(|| {
+            if cancelled.load(Ordering::SeqCst) {
+                Err(CompileError::Stopped)
+            } else {
+                settled_result(state)
+            }
+        });
+        let changed = cursor != Some(state.event_cursor()) || done;
+        cursor = Some(state.event_cursor());
+        let progress = changed
+            .then(|| graph_progress(state, outcome.as_ref()))
+            .flatten();
         drop(runtime);
-        thread::sleep(Duration::from_millis(50));
+        // A slow adapter must not block the Run mutex or the stop path.
+        if changed && previous != progress {
+            if let Some(frame) = progress.as_ref() {
+                send(frame.clone());
+            }
+            previous = progress;
+        }
+        if let Some(result) = outcome {
+            return result;
+        }
+        thread::sleep(Duration::from_millis(100));
     }
+}
+
+fn graph_progress(state: &Snapshot, outcome: Option<&Result<(), CompileError>>) -> Option<Value> {
+    if state.nodes.is_empty() {
+        return None;
+    }
+    let activity = state.activity_facts();
+    let phase = match outcome {
+        Some(Ok(())) => "completed",
+        Some(Err(CompileError::Stopped)) => "cancelled",
+        Some(Err(_)) => "failed",
+        None if state.review_graph.is_some() => "review",
+        None if activity.publishing || activity.merger_running => "delivery",
+        None => "execution",
+    };
+    let nodes: Vec<_> = state
+        .nodes
+        .iter()
+        .map(|(id, node)| json!({"id": id, "status": node.status}))
+        .collect();
+    Some(json!({"type":"progress","phase":phase,"nodes":nodes}))
 }
 
 fn settled_result(state: &Snapshot) -> Result<(), CompileError> {
@@ -396,8 +501,49 @@ fn settled_result(state: &Snapshot) -> Result<(), CompileError> {
 #[cfg(test)]
 mod tests;
 
+fn serve_conversation() -> Result<(), CompileError> {
+    let mut request = read_request()?;
+    let service = open_service(&request)?;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(AtomicBool::new(false));
+    let input = watch_input(&service, cancelled.clone(), ready.clone());
+    let adapter = request.adapter.clone();
+    let servers = request.mcp_servers.clone();
+    let policy = crate::engine::ACP_COMPILE.get().unwrap();
+    loop {
+        if request.adapter != adapter
+            || request.trust_project != policy.trust_project
+            || request.mcp_servers != servers
+        {
+            return Err("Headless session policy changed".into());
+        }
+        let result = execute(&service, &cancelled, request);
+        let (usage, cost) = std::mem::take(&mut *policy.charges.lock().map_err(|e| e.to_string())?);
+        let context = service
+            .runtime
+            .lock()
+            .map_err(|e| e.to_string())?
+            .state
+            .current_planning()
+            .and_then(|turn| turn.roles.get("planner"))
+            .and_then(|role| role.context_usage.clone());
+        send(json!({"type":"usage", "tokens":usage, "cost":cost, "context":context}));
+        let reusable = result.is_ok() && !cancelled.load(Ordering::Acquire);
+        ready.store(true, Ordering::Release);
+        send(result_frame(result));
+        if !reusable {
+            break;
+        }
+        let Ok(next) = input.recv() else { break };
+        request = next;
+    }
+    Ok(())
+}
+
 pub fn run_acp_compile() {
-    let result = execute();
+    if let Err(error) = serve_conversation() {
+        send(result_frame(Err(error)));
+    }
     crate::provider_auth::begin_shutdown();
     crate::native::begin_shutdown();
     crate::engine::stop_prewarm();
@@ -405,7 +551,6 @@ pub fn run_acp_compile() {
     crate::engine::terminate_all();
     crate::native::shutdown_runtime();
     crate::provider_auth::shutdown();
-    send(result_frame(result));
 }
 
 fn result_frame(result: Result<(), CompileError>) -> Value {

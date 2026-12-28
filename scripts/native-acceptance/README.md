@@ -11,6 +11,8 @@ node --test scripts/native-acceptance.test.mjs
 
 第一条省略参数也只输出计划和当前生成的 media type，不探测系统、不连端口。第二条用合成 HTTP、Tauri 事件、内存 SQLite 和临时文件验证探针，不启动桌面、浏览器、模型或 shell 会话。**两者都不是实机通过。**
 
+在隔离 VM 的 `smoke` 步骤中，`native.performance` 记录进程启动到 WebView2 首次内容绘制的毫秒数（没有 Paint Timing 时为 null）、20 次只读 `backend_url` IPC 的 P50/P95，以及可见、隐藏后和后台空闲期末的进程工作集与累计 CPU 毫秒。用相同 PID 和 born 的两个后台样本之差计算空闲 CPU，采样间隔以 sampledAtMs 为准。工作集包含共享页，不等于独占内存。整个采样期间请等提示再恢复窗口。
+
 ## 为什么不能在开发机启动
 
 - `src-tauri/tauri.conf.json` 固定 `io.github.zhexusun10.pi-n`；`src-tauri/src/lib.rs` 先注册 Windows single-instance，第二实例会显示旧窗口。改 exe 名、HOME、工作目录、端口或 WebView2 profile 不能隔离单实例和系统集成。

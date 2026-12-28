@@ -232,7 +232,7 @@ test('Tauri v2 capability grants least-privilege backend_url, autostart, updater
   assert.match(terminalPermission, /identifier\s*=\s*"allow-desktop-terminal"/);
   assert.match(
     terminalPermission,
-    /commands\.allow\s*=\s*\[\s*"terminal_create",\s*"terminal_write",\s*"terminal_resize",\s*"terminal_kill",?\s*\]/,
+    /commands\.allow\s*=\s*\[\s*"terminal_create",\s*"terminal_ack",\s*"terminal_write",\s*"terminal_resize",\s*"terminal_kill",?\s*\]/,
   );
 
   const notificationPermission = readFileSync(

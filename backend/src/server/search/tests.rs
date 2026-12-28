@@ -1270,8 +1270,14 @@ fn search_orders_retries_by_start_event_and_keeps_the_fresh_workers_queued_claim
     }).unwrap();
     store.append(&mut state, message("old-claim")).unwrap();
     let old = state.events.last().unwrap().sequence;
+    let bind = |id: &str, text: &str| EventKind::NodeInputBound {
+        node: "task".into(), turn_id: uuid::Uuid::new_v4(), channel: crate::model::NodeChannel::User,
+        execution_id: id.into(), replay_of: None, session_bytes: Some(0),
+        literal_slash: false, instruction: text.into(), images: None,
+    };
     for (id, time, messages) in [("first", 500, vec![old]), ("retry", 10, vec![])] {
         store.append_batch(&mut state, vec![
+            bind(id, "old-claim"),
             EventKind::Started {
                 execution: test_execution(id, "task", time, None),
                 message_sequences: Some(messages), fresh_restart: false,
@@ -1294,10 +1300,10 @@ fn search_orders_retries_by_start_event_and_keeps_the_fresh_workers_queued_claim
     }).unwrap();
     assert!(search("old-claim").is_empty());
     assert_eq!(search("new-claim").len(), 1, "pending through invalidation");
-    store.append(&mut state, EventKind::Started {
+    store.append_batch(&mut state, vec![bind("fresh", "new-claim"), EventKind::Started {
         execution: test_execution("fresh", "task", 1, None),
         message_sequences: Some(vec![new]), fresh_restart: true,
-    }).unwrap();
+    }]).unwrap();
     assert!(search("both-replies").is_empty() && search("old-claim").is_empty());
     assert_eq!(search("new-claim").len(), 1);
     forget_search_index(&db);

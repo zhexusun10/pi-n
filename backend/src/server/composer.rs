@@ -230,15 +230,15 @@ pub(super) fn command(body: &Value, service: &Arc<Service>) -> ApiResult<Value> 
 
 fn withdrawal_reply(
     body: &Value,
-    state: &Snapshot,
+    runtime: &Runtime,
     messages: &[RecalledMessage],
     owner: CommandOwner<'_>,
     action: QueueAction,
 ) -> ApiResult<Value> {
     let snapshot = if body["detail"] == "metadata" {
-        crate::snapshot_view::snapshot_metadata(state)?
+        run_queries::versioned_metadata(runtime)?
     } else {
-        serde_json::to_value(state).map_err(|e| e.to_string())?
+        serde_json::to_value(&runtime.state).map_err(|e| e.to_string())?
     };
     let mut reply = json!({"messages":messages});
     reply["snapshot"] = snapshot;
@@ -348,7 +348,7 @@ fn queue_action(
                 runtime.state.stop_boundary(name, id).map_err(ApiError::conflict)?
                     .ok_or_else(|| ApiError::conflict("Stopped execution has not settled"))?;
             }
-            return withdrawal_reply(body, &runtime.state, messages, request.owner, action);
+            return withdrawal_reply(body, &runtime, messages, request.owner, action);
         }
         // A failed event transaction may have left a confirmed removal.
         // Recover only that response, even if this Pi process has exited.
@@ -409,7 +409,7 @@ fn queue_action(
         if result["disposition"] != "started" {
             return Err("Pi did not start the queued message".into());
         }
-        return withdrawal_reply(body, &runtime.state, &[], request.owner, action);
+        return withdrawal_reply(body, &runtime, &[], request.owner, action);
     };
     let result = pending.wait().map_err(unconfirmed_withdrawal)?;
     let cleared = if let Some(id) = &selected {
@@ -461,7 +461,7 @@ fn finish_withdrawal(
     ).map_err(|error| {
         if seal.proof_lost() { unconfirmed_withdrawal(error) } else { ApiError::internal(error) }
     })?;
-    withdrawal_reply(body, &runtime.state, &messages, owner, QueueAction::Withdraw)
+    withdrawal_reply(body, runtime, &messages, owner, QueueAction::Withdraw)
 }
 
 // The Run's queue-action guard serializes this claim with live recalls, but
@@ -504,7 +504,7 @@ fn recover_stopped(
     // Unlike a live clear, this sealed queue cannot grow. A competing
     // request or a fully consumed queue has no new draft to acknowledge.
     if queued.is_empty() {
-        return withdrawal_reply(body, &runtime.state, &[], request.owner, QueueAction::RecoverStopped);
+        return withdrawal_reply(body, &runtime, &[], request.owner, QueueAction::RecoverStopped);
     }
     let scope = WithdrawalScope::RecoverStopped { execution_id: id.to_owned() };
     let messages = record_withdrawal(
@@ -514,7 +514,7 @@ fn recover_stopped(
         queued.into_iter().map(RemovedInput::Request).collect(),
         Some(WithdrawalReceipt { request_id, node: Some(node.to_owned()), scope, seal: None }),
     )?;
-    withdrawal_reply(body, &runtime.state, &messages, request.owner, QueueAction::RecoverStopped)
+    withdrawal_reply(body, &runtime, &messages, request.owner, QueueAction::RecoverStopped)
 }
 
 pub(super) fn canonical_queue_id(id: &str) -> bool {
@@ -1227,7 +1227,7 @@ pub(super) mod tests {
             assert_eq!(item["images"][0]["data"], image);
         }
         let mut rt = service.runtime.lock().unwrap();
-        assert_eq!(result["snapshot"], snapshot_metadata(&rt.state).unwrap());
+        assert_eq!(result["snapshot"], run_queries::versioned_metadata(&rt).unwrap());
         let replay = rt.store.load(&run).unwrap();
         rt.replace_state(replay).unwrap();
         assert_eq!(rt.state.withdrawn_steer_sequences(), BTreeSet::from([first_seq, last_seq]));
@@ -1547,7 +1547,11 @@ pub(super) mod tests {
             changed["graph"], before["graph"],
             "saving a model must keep the visible Planner draft"
         );
-        assert_eq!(changed, dispatch(&service, "snapshot", read).unwrap());
+        let expected = dispatch(&service, "snapshot", read).unwrap();
+        let mut observed = changed.clone();
+        let cursor = observed.as_object_mut().unwrap().remove("observation").unwrap();
+        assert_eq!(cursor["version"], service.runtime.lock().unwrap().snapshot_version());
+        assert_eq!(observed, expected);
         assert_eq!(
             changed["modelConfig"]["roleModels"]["planner"]["model"],
             "planner/new"

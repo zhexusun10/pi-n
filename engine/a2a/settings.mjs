@@ -39,10 +39,13 @@ export async function configuredAgents(directory) {
       Object.keys(agents).some(name => !/^[a-zA-Z0-9_-]{1,64}$/.test(name))) {
     throw new Error('Invalid agents in Piⁿ a2a.json');
   }
+  const timeouts = ['connectTimeoutMs', 'idleTimeoutMs', 'taskTimeoutMs'];
   for (const config of Object.values(agents)) {
-    if (typeof config?.url !== 'string' || Object.keys(config).some(key => !['url', 'tokenEnv'].includes(key)) ||
+    if (typeof config?.url !== 'string' || Object.keys(config).some(key => !['url', 'tokenEnv', ...timeouts].includes(key)) ||
+        timeouts.some(key => config[key] !== undefined &&
+          (!Number.isSafeInteger(config[key]) || config[key] < 1 || config[key] > 2147483647)) ||
         (config.tokenEnv !== undefined && (typeof config.tokenEnv !== 'string' || !/^[A-Za-z_][A-Za-z_0-9]*$/.test(config.tokenEnv)))) {
-      throw new Error('Expected url and optional tokenEnv in Piⁿ a2a.json');
+      throw new Error('Expected url, optional tokenEnv and positive millisecond timeouts in Piⁿ a2a.json');
     }
     endpoint(config.url);
   }

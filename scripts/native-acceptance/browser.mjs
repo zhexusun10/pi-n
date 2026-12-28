@@ -71,7 +71,7 @@ export async function terminal(workspace) {
   let output = '', exits = 0, code;
   const sessions = new Set();
   const unsubscribe = await subscribeDesktopTerminalEvents({
-    onOutput(event) { sessions.add(event.sessionId); output += atob(event.data); },
+    onOutput(event) { sessions.add(event.sessionId); output += new TextDecoder().decode(event.data); },
     onExit(event) { sessions.add(event.sessionId); exits++; code = event.exitCode; },
   });
   try {

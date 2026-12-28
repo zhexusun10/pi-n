@@ -535,8 +535,9 @@ try {
   const homeReceipt = admission(draft.runId, homeSettings['X-Pi-N-Operation']);
   assert.equal(homeReceipt.run, null);
   assert.equal(homeReceipt.sealed, 1);
-  assert.equal(detached.snapshot.runId, '');
-  assert.equal(detached.snapshot.eventCursor, 0);
+  assert.equal(detached.snapshot, null);
+  assert.equal('runs' in detached, false);
+  assert.deepEqual(await api('get_settings'), detached);
   const beforeSettings = evidence();
   await assert.rejects(api('save_config', { runId: draft.runId, config }), { code: 'INVALID_REQUEST' });
   const wrapped = await post('provider_auth', { version: 1, operation: 'extension_command',

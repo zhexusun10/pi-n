@@ -664,14 +664,19 @@ test('imageActions suggests clean filenames and delegates download/save-as/open 
   const prevTauri = host.__TAURI_INTERNALS__;
   const prevFetch = host.fetch;
   const prevNavigator = Object.getOwnPropertyDescriptor(host, 'navigator');
-  const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+  const calls: Array<{ cmd: string; args: ArrayBuffer | Record<string, unknown> }> = [];
   const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
   try {
     host.__TAURI_INTERNALS__ = {
-      invoke: async (cmd: string, args?: Record<string, unknown>) => {
+      invoke: async (cmd: string, args: ArrayBuffer | Record<string, unknown>) => {
         calls.push({ cmd, args });
-        return cmd === 'save_desktop_image' ? '/Users/test/Downloads/shot.png' : undefined;
+        if (!(args instanceof ArrayBuffer)) {
+          if (args.filename === 'reuse.png') return { path: 'saved', reference: 'renewed' };
+          if (args.filename === 'lost.png') throw new Error('reply lost');
+          return { missing: true };
+        }
+        return { path: '/Users/test/Downloads/shot.png', reference: 'opaque' };
       },
     };
     host.fetch = async () => new Response(pngBytes, { headers: { 'Content-Type': 'image/png' } });
@@ -685,18 +690,18 @@ test('imageActions suggests clean filenames and delegates download/save-as/open 
     await openImageInNewWindow({ src: 'blob:http://127.0.0.1/shot', workspacePath: 'artifacts/shot.png' });
 
     assert.equal(calls.length, 3);
-    assert.deepEqual(calls[0], {
-      cmd: 'save_desktop_image',
-      args: { dataBase64: 'iVBORw0KGgo=', filename: 'shot.png', prompt: false },
-    });
-    assert.deepEqual(calls[1], {
-      cmd: 'save_desktop_image',
-      args: { dataBase64: 'iVBORw0KGgo=', filename: 'shot.png', prompt: true },
-    });
-    assert.deepEqual(calls[2], {
-      cmd: 'open_desktop_image',
-      args: { dataBase64: 'iVBORw0KGgo=', filename: 'shot.png' },
-    });
+    const checkPacket = (index: number, cmd: string, name: string, prompt: boolean) => {
+      const call = calls[index];
+      assert.equal(call.cmd, cmd);
+      assert.ok(call.args instanceof ArrayBuffer);
+      const size = new DataView(call.args).getUint16(1, true);
+      assert.equal(new Uint8Array(call.args)[0], Number(prompt));
+      assert.equal(new TextDecoder().decode(call.args.slice(3, 3 + size)), name);
+      assert.deepEqual(new Uint8Array(call.args.slice(3 + size)), pngBytes);
+    };
+    checkPacket(0, 'save_desktop_image', 'shot.png', false);
+    checkPacket(1, 'save_desktop_image', 'shot.png', true);
+    checkPacket(2, 'open_desktop_image', 'shot.png', false);
 
     // Data URLs and registered blob URLs must succeed even when fetch() is blocked by CSP or WebKit quirks.
     host.fetch = async () => {
@@ -707,19 +712,20 @@ test('imageActions suggests clean filenames and delegates download/save-as/open 
     try {
       await downloadImage({ src: 'data:image/png;base64,iVBORw0KGgo=', name: 'inline.png' });
       await openImageInNewWindow({ src: registeredUrl, workspacePath: 'plots/chart.png' });
+      await downloadImage({ src: registeredUrl, name: '图.png' });
+      assert.equal(await downloadImage({ src: registeredUrl, name: 'reuse.png' }), 'saved');
+      await assert.rejects(downloadImage({ src: registeredUrl, name: 'lost.png' }), /reply lost/);
     } finally {
       unregisterImageBlobUrl(registeredUrl);
     }
 
-    assert.equal(calls.length, 5);
-    assert.deepEqual(calls[3], {
-      cmd: 'save_desktop_image',
-      args: { dataBase64: 'iVBORw0KGgo=', filename: 'inline.png', prompt: false },
-    });
-    assert.deepEqual(calls[4], {
-      cmd: 'open_desktop_image',
-      args: { dataBase64: 'iVBORw0KGgo=', filename: 'chart.png' },
-    });
+    assert.equal(calls.length, 9, 'do not re-upload after a lost save reply');
+    assert.deepEqual(calls[7].args, { reference: 'opaque', filename: 'reuse.png', prompt: false });
+    assert.deepEqual(calls[8].args, { reference: 'renewed', filename: 'lost.png', prompt: false });
+    checkPacket(3, 'save_desktop_image', 'inline.png', false);
+    checkPacket(4, 'open_desktop_image', 'chart.png', false);
+    assert.deepEqual(calls[5].args, { reference: 'opaque', filename: '图.png', prompt: false });
+    checkPacket(6, 'save_desktop_image', '图.png', false);
   } finally {
     if (prevTauri === undefined) delete host.__TAURI_INTERNALS__;
     else host.__TAURI_INTERNALS__ = prevTauri;

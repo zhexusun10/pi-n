@@ -176,18 +176,20 @@ pub(super) fn session_ui(Request { body, .. }: Request<'_>) -> ApiResult<Value> 
             .map_err(ApiError::conflict)?;
         return Ok(Value::Null);
     }
+    let previous = body["version"].as_str();
     if body["operation"] == "home" {
         #[cfg(not(feature = "fixture"))]
-        return value(crate::engine::home::display(
+        return value(crate::engine::home::display_read(
             argument::<String>(&body, "instance")?.as_str(),
             std::path::Path::new(body["repository"].as_str().unwrap_or_default()),
+            previous,
         )?);
         #[cfg(feature = "fixture")]
-        return value(crate::api_contract::HomeDisplay::default());
+        return value(crate::engine::session_ui::empty_home(previous));
     }
-    value(crate::engine::session_ui::for_run(
+    value(crate::engine::session_ui::run_display(
         &argument::<String>(&body, "runId")?,
-        body["sessionId"].as_str(),
+        body["sessionId"].as_str(), previous,
     ))
 }
 

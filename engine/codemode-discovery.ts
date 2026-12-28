@@ -1,4 +1,5 @@
 // Keep the session's tool policy separate from Pi's native discovery and execution.
+import { samePath } from './path-identity.mjs';
 import { markScriptOnly } from './codemode-request.ts';
 import { syncScriptJobCommand, withBackgroundCodemode } from './codemode-background.ts';
 import { applyMcpExposure, loadPiNMcpConfig } from './mcp-config.ts';
@@ -47,7 +48,7 @@ function discoverySection(name: string) {
 }
 
 export function discoveryExtensions(preference: CodeMode, directory: string, globalAgentDir: () => string,
-  bridge: SessionJobBridge, shared: boolean, openaiCodeModeOnly = true) {
+  bridge: SessionJobBridge, shared: boolean, openaiCodeModeOnly = true, plannerMcpRoot?: string) {
   // Either inline factory may be replaced. Bind once, from a live extension,
   // and retain the request, listing ownership and MCP client on UI rebind.
   let selection: ReturnType<typeof bindDiscoveryLoadout> | undefined;
@@ -211,7 +212,7 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
         configMode = draft ? 'auto' : mode ?? preference;
         const config = loadPiNMcpConfig({
           codeMode: configMode, globalDir: globalAgentDir(), agentDir: directory,
-          cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted(),
+          cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() || (!!plannerMcpRoot && samePath(plannerMcpRoot, ctx.cwd)),
         });
         autoEnableCodemode = config.autoEnableCodemode;
         files = config.servers;

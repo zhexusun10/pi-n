@@ -49,11 +49,7 @@ export async function createDesktopContext(browser, lang, platform, {
           case 'terminal_create': {
             const sessionId = 'demo-pty-1';
             setTimeout(() => {
-              for (const [id, { event, handler }] of listeners) {
-                if (event === 'pi-n://terminal-output') {
-                  callbacks.get(handler)?.({ event, id, payload: { sessionId, data: output } });
-                }
-              }
+              args.output.onmessage(Uint8Array.from(atob(output), c => c.charCodeAt(0)).buffer);
             }, 120);
             return { sessionId, shell: macos ? 'zsh' : 'pwsh', cwd: args.workspacePath, ptyBackend: macos ? 'unix' : 'conpty' };
           }

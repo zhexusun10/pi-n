@@ -4,6 +4,25 @@ use crate::api_contract::{SnapshotPollRequest, SnapshotPollResponse};
 use crate::store::{HistoryRevision, Reader, Store};
 use serde_json::Value;
 
+fn stamp(snapshot: &mut Value, version: String) {
+    let Some(id) = snapshot["runId"].as_str().filter(|id| !id.is_empty()) else { return };
+    let activity = run_activity(id);
+    snapshot["observation"] = serde_json::json!({ "version": version, "activity": activity });
+}
+
+pub(super) fn versioned_metadata(runtime: &Runtime) -> Result<Value, String> {
+    let mut snapshot = Arc::unwrap_or_clone(runtime.browser_metadata()?);
+    stamp(&mut snapshot, runtime.snapshot_version());
+    Ok(snapshot)
+}
+
+pub(super) fn captured_metadata(capture: &CapturedSnapshot) -> Result<Value, String> {
+    let (version, projected) = capture.metadata()?;
+    let mut snapshot = Arc::unwrap_or_clone(projected);
+    stamp(&mut snapshot, version);
+    Ok(snapshot)
+}
+
 #[derive(Clone)]
 struct Projection {
     generation: Uuid,

@@ -20,7 +20,7 @@ export {
 export type {
   AgentSession, ExtensionFactory, SessionManager,
   AgentSessionEvent, AgentSessionServices, AgentToolResult, BashToolDetails, BashToolInput, BashToolOptions, CodemodeToolDetails,
-  CreateAgentSessionFromServicesOptions, CreateAgentSessionServicesOptions, ExtensionAPI, ExtensionContext,
+  CreateAgentSessionFromServicesOptions, CreateAgentSessionServicesOptions, ExtensionAPI, ExtensionContext, ExtensionUIContext,
   ExtensionToolContext, InlineExtension, LoadedMcpConfig, LoadExtensionsResult, MainOptions, McpServerEntry, ToolDefinition,
 } from '../pi/packages/coding-agent/src/index.ts';
 

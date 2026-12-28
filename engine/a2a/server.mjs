@@ -1,14 +1,15 @@
 import { timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { A2A_CONTENT_TYPE, A2A_PROTOCOL_VERSION, AGENT_CARD_PATH, AgentCard, formatSSEEvent, SSE_HEADERS } from '@a2a-js/sdk';
+import { A2A_CONTENT_TYPE, A2A_PROTOCOL_VERSION, AGENT_CARD_PATH, AgentCard, Task, formatSSEEvent, SSE_HEADERS } from '@a2a-js/sdk';
 import {
   ContentTypeNotSupportedError, PushNotificationNotSupportedError, RequestMalformedError,
   UnsupportedOperationError, toJsonRpcError,
 } from '@a2a-js/sdk/errors';
 import { DefaultRequestHandler, JsonRpcTransportHandler, ServerCallContext, validateVersion } from '@a2a-js/sdk/server';
 import pkg from '../../package.json' with { type: 'json' };
-import { Executor, TaskWindow } from './executor.mjs';
+import { Executor } from './executor.mjs';
+import { TaskStore } from './store.mjs';
 import { defaultPort } from './settings.mjs';
 
 function agentCard(origin, mode, names = []) {
@@ -114,7 +115,7 @@ async function validateInput({ method, params }, handler, context) {
   }
 }
 
-async function dispatch(req, res, url, card, handler, transport, enabled) {
+async function dispatch(req, res, url, card, handler, transport, enabled, store) {
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
@@ -134,9 +135,29 @@ async function dispatch(req, res, url, card, handler, transport, enabled) {
     user: { isAuthenticated: true, userName: 'operator' },
     requestedVersion: req.headers['a2a-version'] ?? url.searchParams.get('A2A-Version'),
   });
+  let reservation;
   try {
     validateVersion(context.requestedVersion, card, 'JSONRPC');
     await validateInput(body, handler, context);
+    if (body.method === 'SendMessage' || body.method === 'SendStreamingMessage') {
+      reservation = store.reserve(body.params.message);
+      if (reservation.duplicate) {
+        const id = await reservation.duplicate;
+        if (!id) throw new RequestMalformedError('Original task was not admitted');
+        const stream = body.method === 'SendStreamingMessage';
+        const configuration = body.params.configuration;
+        if (!stream && !field(configuration, 'returnImmediately')) await store.wait(id);
+        if (stream && store.completions.has(id)) {
+          body = { ...body, method: 'SubscribeToTask', params: { id } };
+        } else {
+          const task = await handler.getTask({ id, historyLength: field(configuration, 'historyLength') }, context);
+          const reply = { jsonrpc: '2.0', id: body.id, result: { task: Task.toJSON(task) } };
+          if (!stream) return json(res, 200, reply);
+          res.writeHead(200, SSE_HEADERS);
+          return res.end(formatSSEEvent(reply));
+        }
+      }
+    }
     const result = await transport.handle(body, context);
     if (!result[Symbol.asyncIterator]) return json(res, 200, result);
     // Keep draining an abandoned SendStreamingMessage: the SDK persists the
@@ -151,10 +172,13 @@ async function dispatch(req, res, url, card, handler, transport, enabled) {
     const failure = rpcError(body.id, toJsonRpcError(error));
     if (res.headersSent) res.end(formatSSEEvent(failure));
     else json(res, 200, failure);
+  } finally {
+    reservation?.release?.();
   }
 }
 
-export async function serve({ token, port = defaultPort, publicUrl, mode = 'direct', catalog, enabled }, run) {
+export async function serve({ token, port = defaultPort, publicUrl, mode = 'direct', catalog, enabled, cwd, directory, queue = 0 }, run) {
+  if (!Number.isSafeInteger(queue) || queue < 0 || queue > 128) throw new Error('Expected --queue 0..128');
   if (typeof token !== 'string' || !/^[A-Za-z0-9._~+/-]{32,}={0,2}$/.test(token)) {
     throw new Error('Set PI_N_A2A_TOKEN to a random bearer token of at least 32 characters');
   }
@@ -168,7 +192,9 @@ export async function serve({ token, port = defaultPort, publicUrl, mode = 'dire
   // Discovery runs only on a local launch, never on an unauthenticated GET.
   if (mode === 'direct') await catalog?.load();
   const secret = Buffer.from(token);
-  const executor = new Executor(run);
+  const store = await TaskStore.open({ cwd, mode, token, directory });
+  const executor = new Executor(run, store, queue);
+  const inflight = new Set();
   const currentCard = () => agentCard(publicUrl ?? origin, mode, catalog?.names);
   let card, handler, transport;
   const server = createServer((req, res) => {
@@ -186,18 +212,25 @@ export async function serve({ token, port = defaultPort, publicUrl, mode = 'dire
     if (!['application/json', A2A_CONTENT_TYPE].includes(req.headers['content-type']?.split(';')[0].trim().toLowerCase())) {
       return json(res, 415, { error: 'JSON required' });
     }
-    dispatch(req, res, url, card, handler, transport, enabled).catch(() => res.destroy());
+    const work = dispatch(req, res, url, card, handler, transport, enabled, store).catch(() => res.destroy());
+    inflight.add(work);
+    work.finally(() => inflight.delete(work));
   });
-  server.listen(port, '127.0.0.1');
-  await once(server, 'listening');
+  try {
+    server.listen(port, '127.0.0.1');
+    await once(server, 'listening');
+  } catch (error) { store.close(); throw error; }
   const origin = `http://127.0.0.1:${server.address().port}`;
   card = currentCard();
-  handler = new DefaultRequestHandler(card, new TaskWindow(), executor);
+  handler = new DefaultRequestHandler(card, store, executor);
   transport = new JsonRpcTransportHandler(handler);
   return { origin, async close() {
     const closed = once(server, 'close');
     server.close();
     server.closeAllConnections();
-    await Promise.all([closed, executor.shutdown()]);
+    await Promise.all([closed, executor.shutdown(), ...inflight]);
+    // The SDK drains returnImmediately tasks after their HTTP response.
+    await new Promise(resolve => setImmediate(resolve));
+    store.close();
   } };
 }

@@ -26,6 +26,7 @@ mod recovery;
 mod deletion;
 mod source_binding;
 mod snapshot_cache;
+pub(crate) use snapshot_cache::CapturedSnapshot;
 mod disk;
 pub(crate) use context::{startup_settings, AppContext};
 mod retention;
@@ -854,6 +855,8 @@ impl Runtime {
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
+#[cfg(all(test, feature = "fixture"))]
+pub(crate) use tests::record_session;
 
 #[cfg(all(test, feature = "fixture"))]
 #[path = "feedback_settings_tests.rs"]

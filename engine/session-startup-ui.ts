@@ -4,22 +4,19 @@
 import { randomUUID } from 'node:crypto';
 import { EXECUTION } from './contracts/execution.generated.ts';
 import { decodeMailboxFrame } from './rpc-prompt.ts';
-import { writeRawStdout, type AgentSession } from './pi-compat.ts';
-import { overrideMethods } from './contracts/instance-methods.ts';
+import { writeRawStdout, type ExtensionUIContext as Ui } from './pi-compat.ts';
 
-type Ui = NonNullable<Parameters<AgentSession['bindExtensions']>[0]['uiContext']>;
+type TerminalRequest = (request?: Record<string, unknown>) => void;
 type Options = Parameters<Ui['confirm']>[2];
 type Reply = { type: string; id: string; value?: string; confirmed?: boolean; cancelled?: boolean };
 
-export async function bindStartupUi(ui: Ui, bind: () => Promise<void>,
-  terminal?: (request?: Record<string, unknown>) => void) {
+function startupReader(terminal?: TerminalRequest) {
   const input = process.stdin;
   const pending = new Map<string, (answer?: Reply) => void>();
   const saved: Buffer[] = [];
   let tail: Buffer = Buffer.alloc(0);
   let listening = false;
   let finish: (() => void) | undefined;
-  let bound = false;
   function read() {
     let chunk: Buffer | null;
     while ((chunk = input.read()) !== null) {
@@ -53,9 +50,12 @@ export async function bindStartupUi(ui: Ui, bind: () => Promise<void>,
       tail = bytes.subarray(offset);
     }
   }
-  function cancel() {
-    if (!bound) terminal?.();
+  function dismissQuestions() {
     for (const answer of pending.values()) answer();
+  }
+  function cancel() {
+    terminal?.();
+    dismissQuestions();
   }
   function listen() {
     if (!listening) {
@@ -88,46 +88,70 @@ export async function bindStartupUi(ui: Ui, bind: () => Promise<void>,
       writeRawStdout(JSON.stringify({ type: 'extension_ui_request', id, ...fields, timeout: options?.timeout }) + '\n');
     });
   }
-  const original = { select: ui.select, input: ui.input, confirm: ui.confirm, editor: ui.editor, custom: ui.custom };
-  const restore = overrideMethods(ui, {
-    custom(factory, options) {
-      if (!bound && terminal) {
-        if (input.readableEnded) return Promise.resolve(undefined as never);
-        listen();
-      }
-      return original.custom(factory, options);
+  return {
+    ask,
+    openTerminal() {
+      if (!terminal) return true;
+      if (input.readableEnded) return false;
+      listen();
+      return true;
     },
-    async select(title, options, opts) {
-      if (bound) return original.select.call(ui, title, options, opts);
-      return (await ask({ method: 'select', title, options }, opts))?.value;
+    drain() {
+      if (pending.size) return new Promise<void>(resolve => { finish = resolve; });
     },
-    async confirm(title, message, opts) {
-      if (bound) return original.confirm.call(ui, title, message, opts);
-      return (await ask({ method: 'confirm', title, message }, opts))?.confirmed ?? false;
-    },
-    async input(title, placeholder, opts) {
-      if (bound) return original.input.call(ui, title, placeholder, opts);
-      return (await ask({ method: 'input', title, placeholder }, opts))?.value;
-    },
-    async editor(title, prefill) {
-      if (bound) return original.editor.call(ui, title, prefill);
-      return (await ask({ method: 'editor', title, prefill }))?.value;
-    },
-  });
-  try {
-    await bind();
-    if (pending.size) await new Promise<void>(resolve => { finish = resolve; });
-  } finally {
-    bound = true;
-    restore();
-    cancel();
-    if (listening) {
+    close() {
+      // Hand off live terminal components to Pi; only input loss cancels them.
+      dismissQuestions();
+      if (!listening) return;
       input.off('readable', read);
       input.off('end', cancel);
       input.off('error', cancel);
       // The initial prompt and catalog RPC may already be buffered. Restore
       // them in order, including an incomplete UTF-8 or JSON fragment.
       if (!input.readableEnded && (saved.length || tail.length)) input.unshift(Buffer.concat([...saved, tail]));
-    }
+    },
+  };
+}
+
+export async function bindStartupUi(ui: Ui, bind: (context: Ui) => Promise<void>,
+  terminal?: TerminalRequest, retired?: AbortSignal) {
+  // Pi retains the prompt callbacks. Release the reader and its buffered
+  // input on handoff, without ever patching the supplied RPC context.
+  let reader: ReturnType<typeof startupReader> | undefined = startupReader(terminal);
+  function release() {
+    const active = reader;
+    reader = undefined;
+    active?.close();
+  }
+  retired?.addEventListener('abort', release, { once: true });
+  try {
+    await bind({
+      ...ui,
+      custom(factory, options) {
+        if (reader && !reader.openTerminal()) return Promise.resolve(undefined as never);
+        return ui.custom(factory, options);
+      },
+      async select(title, options, opts) {
+        if (!reader) return ui.select(title, options, opts);
+        return (await reader.ask({ method: 'select', title, options }, opts))?.value;
+      },
+      async confirm(title, message, opts) {
+        if (!reader) return ui.confirm(title, message, opts);
+        return (await reader.ask({ method: 'confirm', title, message }, opts))?.confirmed ?? false;
+      },
+      async input(title, placeholder, opts) {
+        if (!reader) return ui.input(title, placeholder, opts);
+        return (await reader.ask({ method: 'input', title, placeholder }, opts))?.value;
+      },
+      async editor(title, prefill) {
+        if (!reader) return ui.editor(title, prefill);
+        return (await reader.ask({ method: 'editor', title, prefill }))?.value;
+      },
+    });
+    const pending = reader?.drain();
+    if (pending) await pending;
+  } finally {
+    retired?.removeEventListener('abort', release);
+    release();
   }
 }

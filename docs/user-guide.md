@@ -341,7 +341,7 @@ Use `/mcp` for MCP status. With MCP enabled, `/mcp login`, `/mcp logout` and `/m
 
 #### Where extension commands run
 
-- **Home:** Pi opens a session when the workbench is ready, before a Run exists. Without a project you can use global commands. Each project has its own Home. Direct can load project extensions and `.pi/mcp.json`; the Planner does not. Both modes share a Home session ID but keep separate plugin state. Switching projects or leaving Home idle does not expire the session. The first turn adopts the selected mode’s session.
+- **Home:** Pi opens a session when the workbench is ready, before a Run exists. Without a project you can use global commands. Each project has its own Home. Only Direct loads project extensions on Home. Both modes share a Home session ID but keep separate plugin state. Switching projects or leaving Home idle does not expire the session. The first turn adopts the selected mode’s session.
 - **Saved conversations:** A live turn handles its own commands. Between turns, Direct, Planner and node commands reuse the matching Pi process or reopen the saved transcript. A new process restores saved entries, not in-memory plugin state. Opening the menu does not itself request inference. If the session changes or the menu cannot load, check the draft and refresh before retrying.
 - **Extension activity:** An extension can ask questions during startup and keep displaying widgets or notices after a command returns. In project Home or idle Direct it can also start a turn, even without a slash command. A delayed request waits for the matching composer to be visible, idle and empty. If an extension sends editor text while you have a draft, you can append or dismiss it.
 

@@ -199,7 +199,7 @@ impl Lifecycle {
         stop
     }
 
-    pub fn finish(mut self, mut result: PlanningResult) -> PlanningResult {
+    pub fn finish(mut self, mut result: PlanningResult<CapturedSnapshot>) -> PlanningResult<CapturedSnapshot> {
         let service = self.service.clone();
         let (stop, scheduled) = {
             let mut runtime = service
@@ -224,7 +224,7 @@ impl Lifecycle {
             if same_run && stop != Some(StopScope::Run) {
                 self.resume_if_owned(&mut runtime);
                 if self.pause_sequence.is_some() && result.is_ok() {
-                    result = Ok(runtime.state.clone());
+                    result = Ok(runtime.capture_snapshot());
                 }
             }
             let schedule = same_run
@@ -328,7 +328,7 @@ impl PendingDraft {
         self,
         service: &Arc<Service>,
         commit: impl FnOnce(&mut Runtime) -> ApiResult<()>,
-    ) -> ApiResult<Snapshot> {
+    ) -> ApiResult<CapturedSnapshot> {
         self.approve(service, Approval::Manual, commit)?.ok_or_else(|| {
             ApiError::conflict("Run changed; reload this conversation before controlling it")
         })
@@ -337,14 +337,14 @@ impl PendingDraft {
     pub(in crate::server) fn approve_if_enabled(
         self,
         service: &Arc<Service>,
-    ) -> ApiResult<Option<Snapshot>> {
+    ) -> ApiResult<Option<CapturedSnapshot>> {
         self.approve(service, Approval::Saved, |runtime| Ok(runtime.approve()?))
     }
 
     fn approve(
         self, service: &Arc<Service>, approval: Approval,
         commit: impl FnOnce(&mut Runtime) -> ApiResult<()>,
-    ) -> ApiResult<Option<Snapshot>> {
+    ) -> ApiResult<Option<CapturedSnapshot>> {
         let source = source_lock(&self.repository)?;
         let _source = source.lock()?;
         let mut runtime = service.runtime.lock()?;
@@ -378,13 +378,13 @@ impl PendingDraft {
         };
         crate::workspace::validate_binding(&self.repository)?;
         commit(&mut runtime)?;
-        let snapshot = runtime.state.clone();
+        let snapshot = runtime.capture_snapshot();
         drive_locked(service, runtime);
         Ok(Some(snapshot))
     }
 }
 
-fn reconcile_approval(service: &Arc<Service>, state: &Snapshot) -> ApiResult<Option<Snapshot>> {
+fn reconcile_approval(service: &Arc<Service>, state: &Snapshot) -> ApiResult<Option<CapturedSnapshot>> {
     match PendingDraft::capture(state) {
         Some(draft) if draft.planning_id.is_some() => draft.approve_if_enabled(service),
         _ => Ok(None),

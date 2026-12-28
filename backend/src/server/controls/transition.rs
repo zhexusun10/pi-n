@@ -148,7 +148,7 @@ impl RecoveryAction<'_> {
 }
 
 impl RunCommand<'_> {
-    pub(super) fn transition(mut self, request: &ControlRequest) -> ApiResult<Snapshot> {
+    pub(super) fn transition(mut self, request: &ControlRequest) -> ApiResult<CapturedSnapshot> {
         let (owner, action) = Transition::decode(request)?;
         let runtime = self.acquire(Some(owner), |service| action.check_busy(service))?;
         match action {
@@ -219,7 +219,7 @@ mod tests {
             let request = serde_json::from_value(json!({
                 "action":action, "runId":run, "draftSequence":draft
             })).unwrap();
-            RunCommand::new(&service, None).transition(&request)
+            RunCommand::new(&service, None).transition(&request).map(CapturedSnapshot::into_state)
         };
         assert_eq!(decide("other", "reject").unwrap_err().code, ErrorCode::Conflict);
         let rejected = decide(&owner, "reject").unwrap();

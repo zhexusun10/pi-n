@@ -25,9 +25,6 @@ use std::{
     },
 };
 
-pub const DESKTOP_TERMINAL_OUTPUT_EVENT: &str = "pi-n://terminal-output";
-pub const DESKTOP_TERMINAL_EXIT_EVENT: &str = "pi-n://terminal-exit";
-
 const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
 const MIN_COLS: u16 = 20;
@@ -80,7 +77,7 @@ pub struct TerminalExitEvent {
 }
 
 pub trait TerminalEventSink: Send + Sync + 'static {
-    fn emit_output(&self, event: TerminalOutputEvent);
+    fn emit_bytes(&self, session_id: &str, bytes: &[u8]);
     fn emit_exit(&self, event: TerminalExitEvent);
 }
 
@@ -404,10 +401,7 @@ impl TerminalManager {
                             if session_ref.killed.load(Ordering::Acquire) {
                                 break;
                             }
-                            output_sink.emit_output(TerminalOutputEvent {
-                                session_id: output_session_id.clone(),
-                                data: encode_base64_std(&buf[..n]),
-                            });
+                            output_sink.emit_bytes(&output_session_id, &buf[..n]);
                             #[cfg(unix)]
                             if session_ref.child_exited.load(Ordering::Acquire) {
                                 // Drain the shell's buffered tail, but do not
@@ -684,9 +678,11 @@ mod tests {
     }
 
     impl TerminalEventSink for TestSink {
-        fn emit_output(&self, event: TerminalOutputEvent) {
+        fn emit_bytes(&self, session_id: &str, bytes: &[u8]) {
             if let Ok(mut guard) = self.outputs.lock() {
-                guard.push(event);
+                guard.push(TerminalOutputEvent {
+                    session_id: session_id.to_owned(), data: encode_base64_std(bytes),
+                });
             }
         }
 

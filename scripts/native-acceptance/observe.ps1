@@ -84,5 +84,11 @@ $links = foreach ($folder in @('DesktopDirectory','Programs')) {
         @{ pid = $_.ProcessId; parent = $_.ParentProcessId; image = $_.ExecutablePath; born = $_.CreationDate.Ticks.ToString() }
     })
     children = @($children | ForEach-Object { $_.ProcessId })
+    sampledAtMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    resources = @($children | ForEach-Object {
+        @{ pid = $_.ProcessId; name = $_.Name; born = $_.CreationDate.Ticks.ToString()
+           workingSetBytes = [double]$_.WorkingSetSize
+           cpuMs = ([double]$_.KernelModeTime + [double]$_.UserModeTime) / 10000 }
+    })
     ports = $ports
 } | ConvertTo-Json -Depth 5 -Compress

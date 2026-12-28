@@ -71,16 +71,6 @@ export function suggestImageFilename(options: {
   return `${sanitized.slice(0, 110)}.${ext}`;
 }
 
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  const chunkSize = 0x4000;
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
-
 function decodeDataUrlToBlob(dataUrl: string): Blob | null {
   const trimmed = dataUrl.trim();
   if (!/^data:/i.test(trimmed)) return null;
@@ -121,20 +111,38 @@ async function resolveImageBlob(target: ImageActionTarget): Promise<Blob> {
   return response.blob();
 }
 
-async function resolveDesktopPayload(target: ImageActionTarget): Promise<{
-  dataBase64: string;
-  filename: string;
-  blob: Blob;
-}> {
-  const blob = await resolveImageBlob(target);
-  const dataBase64 = arrayBufferToBase64(await blob.arrayBuffer());
-  const filename = suggestImageFilename({
-    workspacePath: target.workspacePath,
-    name: target.name,
-    alt: target.alt,
-    mimeType: blob.type || undefined,
-  });
-  return { dataBase64, filename, blob };
+const imageReferences = new WeakMap<Blob, string>();
+type ImageResult = { missing: true } | { path: string | null; reference: string | null };
+
+function filenameFor(target: ImageActionTarget, blob: Blob) {
+  return suggestImageFilename({ ...target, mimeType: blob.type || undefined });
+}
+
+// The first three bytes are the dialog flag and little-endian UTF-8 name
+// length. Blob concatenation avoids building a JS string of the image bytes.
+async function nativeImage(target: ImageActionTarget, blob: Blob, command: "save_desktop_image" | "open_desktop_image", prompt = false) {
+  const invoke = getTauriInvoke();
+  if (!invoke) throw new Error("Desktop image IPC is unavailable");
+  if (!blob.size || blob.size > 32 * 1024 * 1024) throw new Error("Invalid image size (maximum 32 MiB)");
+  const filename = filenameFor(target, blob);
+  const reference = imageReferences.get(blob);
+  if (reference) {
+    const result = await invoke<ImageResult>(command, { reference, filename, prompt });
+    // Only an explicit miss before the side effect permits a byte upload.
+    if (!("missing" in result)) {
+      if (result.reference) imageReferences.set(blob, result.reference);
+      return result.path;
+    }
+    if (result.missing !== true || Object.keys(result).length !== 1) throw new Error("Invalid desktop image response");
+    if (imageReferences.get(blob) === reference) imageReferences.delete(blob);
+  }
+  const name = new TextEncoder().encode(filename);
+  const header = new Uint8Array([Number(prompt), name.length & 255, name.length >> 8]);
+  const packet = await new Blob([header, name, blob]).arrayBuffer();
+  const result = await invoke<ImageResult>(command, packet);
+  if ("missing" in result) throw new Error("Missing desktop image");
+  if (result.reference) imageReferences.set(blob, result.reference);
+  return result.path;
 }
 
 export function triggerBrowserDownload(blob: Blob, filename: string): void {
@@ -155,44 +163,22 @@ export function triggerBrowserDownload(blob: Blob, filename: string): void {
 }
 
 export async function downloadImage(target: ImageActionTarget): Promise<string | null> {
-  const { dataBase64, filename, blob } = await resolveDesktopPayload(target);
-  if (isTauriDesktop()) {
-    const invoke = getTauriInvoke();
-    if (invoke) {
-      return invoke<string | null>("save_desktop_image", {
-        dataBase64,
-        filename,
-        prompt: false,
-      });
-    }
-  }
+  const blob = await resolveImageBlob(target);
+  if (isTauriDesktop()) return nativeImage(target, blob, "save_desktop_image");
+  const filename = filenameFor(target, blob);
   triggerBrowserDownload(blob, filename);
   return filename;
 }
 
 export async function saveImageAs(target: ImageActionTarget): Promise<string | null> {
-  if (canSaveImageAs()) {
-    const invoke = getTauriInvoke();
-    if (invoke) {
-      const { dataBase64, filename } = await resolveDesktopPayload(target);
-      return invoke<string | null>("save_desktop_image", {
-        dataBase64,
-        filename,
-        prompt: true,
-      });
-    }
-  }
-  return downloadImage(target);
+  if (!canSaveImageAs()) return downloadImage(target);
+  return nativeImage(target, await resolveImageBlob(target), "save_desktop_image", true);
 }
 
 export async function openImageInNewWindow(target: ImageActionTarget): Promise<void> {
   if (isTauriDesktop()) {
-    const invoke = getTauriInvoke();
-    if (invoke) {
-      const { dataBase64, filename } = await resolveDesktopPayload(target);
-      await invoke("open_desktop_image", { dataBase64, filename });
-      return;
-    }
+    await nativeImage(target, await resolveImageBlob(target), "open_desktop_image");
+    return;
   }
   if (typeof window === "undefined") return;
   const blob = await resolveImageBlob(target);

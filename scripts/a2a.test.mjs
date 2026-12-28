@@ -83,6 +83,125 @@ test('A2A is opt-in, authenticated and versioned; invalid input never starts a t
   assert.equal(calls, 0);
 });
 
+test('A2A receipts deduplicate in flight and after restart, retain contexts and reject conflicting sends', async t => {
+  const f = await fixture();
+  const gate = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  const options = { token, port: 0, cwd: f.project, directory: f.agent };
+  const sessions = [];
+  const run = async ({ store, contextId, emit, text, progress }) => {
+    sessions.push(store.session(contextId).id);
+    entered.resolve();
+    progress('planning', { phase: 'planning' });
+    await gate.promise;
+    emit(text);
+    return { stopReason: 'end_turn' };
+  };
+  let server = await serve(options, run);
+  t.after(async () => { gate.resolve(); await server?.close(); await f.close(); });
+  const send = (id, text = 'work', async = false) => rpc(server.origin, 'SendMessage', {
+    message: { ...message, contextId: 'thread', messageId: id, parts: [{ text }] },
+    configuration: { returnImmediately: async },
+  });
+  const first = send('one');
+  await entered.promise;
+  const duplicate = await send('one', 'work', true);
+  assert.equal((await send('one', 'different')).error.code, -32602);
+  gate.resolve();
+  const { result: { task } } = await first;
+  assert.equal(duplicate.result.task.id, task.id);
+  assert.equal(answer(task), 'work');
+  assert.ok(task.history.some(item => item.parts[0].text === 'planning'));
+  await server.close();
+  server = await serve(options, run);
+  assert.equal((await send('one')).result.task.id, task.id);
+  assert.equal(sessions.length, 1);
+  assert.equal((await rpc(server.origin, 'GetTask', { id: task.id })).result.status.state, 'TASK_STATE_COMPLETED');
+  assert.equal((await send('two')).result.task.contextId, task.contextId);
+  assert.equal(sessions[0], sessions[1]);
+  const tasks = await rpc(server.origin, 'ListTasks', { contextId: 'thread', includeArtifacts: true });
+  assert.equal(tasks.result.totalSize, 2);
+  assert.ok(tasks.result.tasks.every(item => answer(item) === 'work'));
+});
+
+test('A2A restart marks admitted work interrupted without losing its receipt or accepting unknown stores', async t => {
+  const { TaskStore } = await import('../engine/a2a/store.mjs');
+  const { Task } = await import('@a2a-js/sdk');
+  const f = await fixture();
+  t.after(() => f.close());
+  const path = join(f.agent, 'interrupted.sqlite');
+  const store = new TaskStore(path);
+  store.reserve(message);
+  store.admit(Task.fromJSON({ id: 'id', contextId: 'ctx', status: { state: 'TASK_STATE_WORKING' } }), message.messageId);
+  store.close();
+  const recovered = new TaskStore(path);
+  try {
+    assert.equal(recovered.reserve(message).duplicate, 'id');
+    assert.equal(Task.toJSON(await recovered.load('id')).status.state, 'TASK_STATE_FAILED');
+  } finally { recovered.close(); }
+  const unknown = join(f.agent, 'unknown.sqlite');
+  writeFileSync(unknown, 'unknown-history-format');
+  assert.throws(() => new TaskStore(unknown));
+  assert.equal(readFileSync(unknown, 'utf8'), 'unknown-history-format');
+});
+
+test('A2A subscriptions deliver live status and the final snapshot without redispatch', async t => {
+  const f = await fixture();
+  const gate = Promise.withResolvers();
+  let runs = 0;
+  const server = await serve({ token, port: 0 }, async ({ progress, emit }) => {
+    runs++;
+    progress('work in progress');
+    await gate.promise;
+    emit('finished');
+    return { stopReason: 'end_turn' };
+  });
+  t.after(async () => { gate.resolve(); await server.close(); await f.close(); });
+  const call = configure(t, f, server.origin);
+  const input = { messageId: 'client-retry-id', text: 'test' };
+  const { task } = await call('send', { ...input, returnImmediately: true });
+  const events = [];
+  const result = await call('subscribe', { taskId: task.id }, { snapshot: true, onEvent: event => {
+    events.push(event);
+    if (event.task) gate.resolve();
+  } });
+  assert.equal(events.at(-1).statusUpdate.status.state, 'TASK_STATE_COMPLETED');
+  assert.equal(answer(result), 'finished');
+  assert.ok(result.history.some(m => m.parts[0].text === 'work in progress'));
+  const replay = [];
+  await call('send', input, { onEvent: event => replay.push(event) });
+  assert.equal(replay[0].task.id, task.id);
+  assert.equal(answer(replay[0].task), 'finished');
+  assert.equal(runs, 1);
+});
+
+test('A2A queue is bounded, serial and cancellable before execution', async t => {
+  const gate = Promise.withResolvers();
+  const started = [];
+  const server = await serve({ token, port: 0, queue: 2 }, async ({ text, emit }) => {
+    started.push(text);
+    await gate.promise;
+    emit('done');
+    return { stopReason: 'end_turn' };
+  });
+  t.after(async () => { gate.resolve(); await server.close(); });
+  const send = async text => (await rpc(server.origin, 'SendMessage', {
+    message: { ...message, messageId: text, parts: [{ text }] }, configuration: { returnImmediately: true },
+  })).result.task.id;
+  const state = async id => (await rpc(server.origin, 'GetTask', { id })).result.status.state;
+  await send('running');
+  const queued = await send('queued');
+  const canceled = await send('cancel');
+  const rejected = await send('full');
+  assert.equal(await state(rejected), 'TASK_STATE_REJECTED');
+  assert.equal(await state(queued), 'TASK_STATE_SUBMITTED');
+  assert.equal((await rpc(server.origin, 'CancelTask', { id: canceled })).result.status.state, 'TASK_STATE_CANCELED');
+  assert.deepEqual(started, ['running']);
+  gate.resolve();
+  await t.waitFor(async () => assert.equal(await state(queued), 'TASK_STATE_COMPLETED'));
+  assert.deepEqual(started, ['running', 'queued']);
+});
+
 test('A2A rejects a non-string cancellation ID without stopping the matching task', async t => {
   const finish = Promise.withResolvers();
   const server = await serve({ token, port: 0 }, async ({ signal, emit }) => {
@@ -197,7 +316,7 @@ test('A2A never advertises a review or retry from a provider exception or invali
     { code: secret, reason: 'paused' }, { code: 'execution_failed', failureKind: secret },
   ]) {
     const text = typeof input === 'string' ? input : JSON.stringify(input);
-    const { result: { task } } = await rpc(server.origin, 'SendMessage', { message: { ...message, parts: [{ text }] } });
+    const { result: { task } } = await rpc(server.origin, 'SendMessage', { message: { ...message, messageId: text, parts: [{ text }] } });
     assert.equal(task.status.state, 'TASK_STATE_FAILED', text);
     // The peer's input itself is present in history. Check the agent's output.
     assert.match(task.status.message.parts[0].text, input === 'tool' ? /tool failed/ : /execution failed/, text);
@@ -240,6 +359,29 @@ test('A2A integration details show the local launcher and names but no destinati
   assert.doesNotMatch(JSON.stringify(info), /example\.invalid|SECRET/);
   assert.ok(!JSON.stringify(info).includes(token));
   assert.ok(!existsSync(join(f.agent, 'a2a-runtime')));
+});
+
+test('A2A client enforces separate discovery, response idle and total deadlines', { timeout: 10000 }, async t => {
+  const f = await fixture();
+  let partial = false;
+  const server = createServer((_req, res) => { if (partial) res.write('{'); });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => { server.closeAllConnections(); server.close(); await f.close(); });
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const call = configure(t, f, url);
+  const limits = config => writeFileSync(join(f.agent, 'a2a.json'),
+    JSON.stringify({ agents: { peer: { url, ...config } } }));
+  limits({ connectTimeoutMs: 100, taskTimeoutMs: 2000 });
+  await assert.rejects(call('card'), /connection timeout/);
+  partial = true;
+  limits({ idleTimeoutMs: 100, taskTimeoutMs: 2000 });
+  await assert.rejects(call('card'), /idle timeout|aborted/i);
+  partial = false;
+  limits({ taskTimeoutMs: 100, connectTimeoutMs: 2000 });
+  await assert.rejects(call('card'), /timeout/i);
+  limits({ taskTimeoutMs: -1 });
+  await assert.rejects(call('card'), /positive millisecond/);
 });
 
 test('A2A client discovers a named agent, consumes SSE, gets and lists tasks and redacts failures', async t => {
@@ -513,15 +655,18 @@ async function launch(t, f, ...args) {
   const closed = childClosed(child);
   let stderr = '';
   child.stderr.on('data', bytes => { stderr += bytes; });
-  t.after(async () => {
-    try {
-      child.kill('SIGTERM');
-      await scheduleTermination(child, closed, { graceMs: 5000 });
-    } finally { await f.close(); }
-  });
+  let stopping;
+  const stop = () => stopping ??= (async () => {
+    child.kill('SIGTERM');
+    await scheduleTermination(child, closed, { graceMs: 5000 });
+  })();
+  // One fixture may restart its listener. Stop every remaining connection
+  // before removing the shared cwd, including the listener after restart.
+  f.connections.add({ close: stop });
+  t.after(() => f.close());
   for await (const line of createInterface({ input: child.stdout })) {
     const origin = line.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
-    if (origin) return configure(t, f, origin);
+    if (origin) return Object.assign(configure(t, f, origin), { stop });
   }
   assert.fail(stderr);
 }
@@ -640,6 +785,23 @@ test('A2A Direct passes commands, templates and skills literally while ACP still
     await ask(api, sessionId, alias + ' src');
     assert.match(lastInput()[0].text, /<skill name="review".*Review the changes\..*<\/skill>\s+src$/s);
   }
+});
+
+test('A2A Direct restores the Pi session and the original task receipt across listener restarts', { timeout: 60000 }, async t => {
+  const f = await fixture();
+  const first = await launch(t, f);
+  const input = { text: 'first question', messageId: 'persisted-key' };
+  const { task } = await first('send', input);
+  assert.equal(answer(task), 'Piⁿ:hello');
+  await first.stop();
+  const second = await launch(t, f);
+  assert.equal((await second('send', input)).task.id, task.id);
+  assert.equal(f.requests.length, 1);
+  const continued = await second('send', { text: 'follow-up', contextId: task.contextId });
+  assert.equal(continued.task.contextId, task.contextId);
+  assert.equal(answer(continued.task), 'Piⁿ:hello');
+  assert.deepEqual(f.requests[1].messages.filter(m => m.role === 'user').map(m => m.content[0].text),
+    ['first question', 'follow-up']);
 });
 
 test('A2A Direct launches without ACP, continues context, subscribes and cancels the real Pi worker', { timeout: 90000 }, async t => {
@@ -762,7 +924,12 @@ test('A2A Compile runs the native graph and only publishes Planner text', {
   assert.equal((await call('card')).skills[0].id, 'compile');
   const { task } = await call('send', { text: 'compile-proof' });
   assert.equal(task.status.state, 'TASK_STATE_COMPLETED', JSON.stringify(task));
-  assert.match(answer(task), /Planner:reviewed/);
+  assert.equal(answer(task), 'Planner:reviewed');
+  // Sends request historyLength: 0. Intermediate statuses belong to
+  // the retained history and live SSE, not the response artifact.
+  const { history } = await call('get', { taskId: task.id });
+  assert.ok(history.some(item => item.parts[0].text === 'Planner:planned'));
+  assert.ok(history.some(item => item.parts[0].text.startsWith('Compile · ')));
   assert.deepEqual(f.requests[0].messages.findLast(m => m.role === 'user').content, [{ type: 'text', text: 'compile-proof' }]);
   assert.ok(f.requests.some(r => r.tools?.some(tool => tool.function.name === 'a2a') &&
     r.messages.some(m => m.role === 'user' && JSON.stringify(m.content).includes('NODE_ACTION'))));

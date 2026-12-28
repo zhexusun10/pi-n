@@ -632,26 +632,8 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 });
             if let Some((node_name, lineage, result)) = completed {
                 if !superseded {
-                    // Shared writers return no commit. Two empty heads cannot
-                    // prove that an in-graph edit left downstream inputs intact.
-                    // Standalone post-delivery turns have no baseline at all.
-                    let changed = state
-                        .nodes
-                        .get(&node_name)
-                        .and_then(|node| node.baseline_head.as_deref())
-                        .is_some_and(|baseline| {
-                            baseline != head.as_str()
-                                || (head.is_empty() && state.planner_workspaces())
-                        });
-                    let dependents: Vec<String> =
-                        if changed {
-                            crate::compiler::downstream(&state.graph, &node_name)
-                                .into_iter()
-                                .filter(|name| name != &node_name)
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
+                    let dependents = state.changed_dependents(&node_name, head);
+                    let changed = dependents.is_some();
                     state.record_feedback_dependencies(&node_name, head);
                     if let Some(node) = state.nodes.get_mut(&node_name) {
                         node.status = "completed".into();
@@ -677,7 +659,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                     }
                     // A follow-up that changed the result makes every descendant
                     // recompute from it. Unrelated branches stay valid.
-                    for name in dependents {
+                    for name in dependents.into_iter().flatten() {
                         let never_executed = !state
                             .executions
                             .iter()
@@ -978,14 +960,9 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             source_direct,
             ..
         } => {
-            let Some(anchor_index) = state
-                .executions
-                .iter()
-                .position(|execution| execution.id == *from_execution_id && execution.node == *target)
-            else {
+            let Some((anchor, retired)) = state.edit_branch(target, from_execution_id, nodes) else {
                 return false;
             };
-            let anchor = &state.executions[anchor_index];
             // Only a fork records a separate writer. Otherwise the cut
             // attempt owns the session, and a second edit cannot switch
             // sessions while dispatch is pending.
@@ -1027,19 +1004,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             } else {
                 Vec::new()
             };
-            // A node history branch still belongs to its held private batch.
-            // Keep unpublished peers behind the same delivery barrier.
-            // Use append order (`executions` index) rather than wall-clock
-            // timestamps so same-millisecond executions or clock skew cannot
-            // mis-classify executions around the edit anchor.
-            for (index, execution) in state.executions.iter().enumerate() {
-                if index >= anchor_index
-                    && nodes.contains(&execution.node)
-                    && !state.superseded_execution_ids.contains(&execution.id)
-                {
-                    state.superseded_execution_ids.push(execution.id.clone());
-                }
-            }
+            state.superseded_execution_ids.extend(retired);
             if !source_direct {
                 state.publication = None;
             }

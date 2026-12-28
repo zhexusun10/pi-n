@@ -354,6 +354,7 @@ function assertHostCapabilities(files) {
     'engine/pi-transcript-compat': {
       'engine/acp/agent.mjs': ['findAcpTranscript', 'listAcpTranscripts', 'readAcpTranscript'],
       'engine/acp/v2.mjs': ['readAcpTranscript'],
+      'engine/a2a/runner.mjs': ['findAcpTranscript'],
       'engine/entrypoint.mjs': ['exportPiSessionBranch'],
       'engine/pi-cli-compat.ts': ['isPiSessionFile'],
       'engine/pi-history-compat.ts': ['checkPiSessionFile', 'assertCurrentSessionHeader', 'readPiSnapshot',
@@ -371,7 +372,7 @@ function assertHostCapabilities(files) {
     },
     'engine/pi-provider-compat': {
       'engine/provider-host.ts': ['createProviderRuntime', 'getProviderDeviceId', 'getModelThinkingCapabilities'],
-      'engine/acp/catalog.mjs': ['acpDiscovery', 'getModelThinkingCapabilities'],
+      'engine/headless/catalog.mjs': ['acpDiscovery', 'getModelThinkingCapabilities'],
       'engine/pi-cli-services.ts': ['createPiNModelRuntime', 'createProviderRuntime'],
     },
     'engine/pi-storage-compat': {

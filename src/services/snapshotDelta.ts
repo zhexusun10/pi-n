@@ -1,7 +1,7 @@
 import { isRunPhase } from '../lib/runPhases.generated';
 import { requireExecutionDelivery } from '../lib/steerRecords';
 import type { DisplayFields, GraphEvent, HistoryTrace, HomeSnapshot, Snapshot, WireSnapshot } from '../types';
-import type { PlanningSummary, SnapshotDelta } from './apiContract.generated';
+import type { PlanningSummary, SnapshotDelta, SnapshotPollResponse } from './apiContract.generated';
 import { shareJson } from './structuralSharing';
 import { validModelProfile, validRoleProfile } from './configFields';
 import {
@@ -353,8 +353,21 @@ export function validateHistoryTrace(value: unknown, runId: string): HistoryTrac
   return value;
 }
 
+export function validObservation(result: Pick<SnapshotPollResponse, 'version' | 'activity'>) {
+  return !!result && typeof result === 'object' && typeof result.version === 'string' &&
+    Array.isArray(result.activity) && result.activity.every(item => item && typeof item.kind === 'string' &&
+      Array.isArray(item.nodes) && item.nodes.every((node: unknown) => typeof node === 'string') &&
+      (item.phase === undefined || typeof item.phase === 'string'));
+}
+
 function checkFields(value: unknown, base?: Evidence): asserts value is WireSnapshot {
   checkDisplay(value, false, base);
+  // Cached validation evidence is also used for repeat reads of a write
+  // receipt. Only the delta decoder can decide whether this is a patch.
+  if (value.observation !== undefined && (!value.runId ||
+      !validObservation(value.observation) || !value.observation.version)) {
+    throw new Error('Invalid snapshot observation');
+  }
   const error = decisionError(value);
   if (error) throw new Error(error);
   checkHistory(value, base);
@@ -509,14 +522,14 @@ export function applySnapshotDelta(input: Snapshot, baseVersion: string, version
   // A shared prefix proves neither the enclosing observation nor its owner.
   const base = validateRunSnapshot(input);
   const prefix = verified.get(base.events);
-  if (!record(delta) || ('runId' in delta && delta.runId !== base.runId) ||
+  if (base.observation !== undefined || !record(delta) || ('runId' in delta && delta.runId !== base.runId) ||
       !identifier(baseVersion) || !identifier(version) || baseVersion === version ||
       delta.baseVersion !== baseVersion || delta.version !== version ||
-      !record(delta.set) || !Array.isArray(delta.removed) ||
+      !record(delta.set) || Object.hasOwn(delta.set, 'observation') || !Array.isArray(delta.removed) ||
       delta.removed.some(key => typeof key !== 'string' || Object.hasOwn(delta.set, key)) ||
       !Array.isArray(delta.events) || !prefix || delta.afterSequence !== prefix.sequence ||
       Object.hasOwn(delta.set, 'events') || Object.hasOwn(delta.set, 'runId') ||
-      delta.removed.includes('events') || delta.removed.includes('runId')) {
+      delta.removed.includes('events') || delta.removed.includes('runId') || delta.removed.includes('observation')) {
     throw new Error('Invalid snapshot delta base or payload');
   }
   const last = checkEvents(delta.events, base.eventCursor, base.runId);

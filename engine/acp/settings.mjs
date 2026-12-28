@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveAgentDir } from '../agent-dir.mjs';
 import { writeJson } from '../atomic-file.mjs';
-import { alive } from './process-liveness.mjs';
+import { alive } from '../headless/process-liveness.mjs';
 
 export { alive, writeJson };
 

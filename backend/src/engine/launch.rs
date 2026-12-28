@@ -397,6 +397,13 @@ pub(super) fn run_pi_inner(
     let initial_rpc_id = uuid::Uuid::new_v4().to_string();
     if rpc_agent {
         let (tx, rx) = mpsc::channel::<String>();
+        // Bootstrap via stdin before the first RPC. Credentials must never
+        // enter the command line, inherited environment or session logs.
+        if request.role == PiRole::Planner {
+            if let Some(servers) = ACP_COMPILE.get().and_then(|p| p.planner_mcp.as_ref()) {
+                tx.send(servers.clone()).map_err(|_| "Planner bootstrap failed")?;
+            }
+        }
         let pending = PendingRpcReplies::default();
         rpc_guard = Some(host::start(
             &request,

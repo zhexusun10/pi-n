@@ -102,6 +102,10 @@ export function hasUnknownOutcome(error: unknown): error is Error & { outcomeUnk
   return error instanceof Error && "outcomeUnknown" in error && error.outcomeUnknown === true;
 }
 
+export function isProtocolMismatch(error: unknown): error is ApiRequestError & { code: "PROTOCOL_MISMATCH" } {
+  return error instanceof ApiRequestError && error.code === "PROTOCOL_MISMATCH";
+}
+
 export function isTransientReadError(error: unknown) {
   if (error instanceof ApiRequestError) {
     return error.code !== "RUN_NOT_FOUND" && error.code !== "NOT_FOUND" &&

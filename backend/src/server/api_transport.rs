@@ -94,11 +94,12 @@ pub(super) fn compact_outcome(
         (id(&state["runId"]), id(&state["planningId"]).or_else(|| id(&state["planning"]["planningId"])))
     };
     let projection = expected.filter(|kind| {
-        status == 200 && state["graph"].is_object() && state["nodes"].is_object() && match kind {
-            Snapshot => run_id.is_some() && result.get("snapshot").is_none(),
-            Bootstrap => (run_id.is_some() || state["runId"] == "")
+        let run = run_id.is_some() && state["graph"].is_object() && state["nodes"].is_object();
+        status == 200 && match kind {
+            Snapshot => run && result.get("snapshot").is_none(),
+            Bootstrap => (run || result.get("snapshot") == Some(&Value::Null))
                 && result["config"].is_object() && result["dataPath"].is_string(),
-            Planner => run_id.is_some() && result.as_object().is_some_and(|map| map.len() == 1),
+            Planner => run && result.as_object().is_some_and(|map| map.len() == 1),
         }
     });
     let error_info = (status >= 400).then(|| ApiErrorInfo {

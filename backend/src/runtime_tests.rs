@@ -175,7 +175,7 @@ fn prepare_edit_job(runtime: &mut Runtime, job: &mut Job) {
 }
 
 /// Pi has persisted the opening before a model failure, without a reply.
-fn record_session(runtime: &Runtime, execution: &Execution) {
+pub(crate) fn record_session(runtime: &Runtime, execution: &Execution) {
     let directory = runtime.root.join("sessions").join(&execution.id);
     fs::create_dir_all(&directory).unwrap();
     let input = runtime.state.turn_input(&execution.id).unwrap();

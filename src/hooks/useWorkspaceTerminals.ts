@@ -1,7 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   createDesktopTerminal,
-  decodeBase64ToBytes,
   isWorkspaceTerminalSupported,
   killDesktopTerminal,
   resizeDesktopTerminal,
@@ -56,7 +55,7 @@ const DEFAULT_HOME_TERMINAL_KEY = "__pi_n_default_home__";
 const DEFAULT_TERMINAL_HEIGHT = 240;
 const MAX_BUFFERED_CHUNKS_BYTES = 256 * 1024;
 
-type OutputListener = (chunk: Uint8Array) => void;
+type OutputListener = (chunk: Uint8Array) => void | Promise<void>;
 
 interface PendingBuffer {
   chunks: Uint8Array[];
@@ -126,8 +125,7 @@ export function useWorkspaceTerminals(activeWorkspacePath: string) {
     if (bytes.length === 0) return;
     const listener = listenersByInstanceRef.current.get(instanceId);
     if (listener) {
-      listener(bytes);
-      return;
+      return listener(bytes);
     }
     let buffer = pendingBuffersRef.current.get(instanceId);
     if (!buffer) {
@@ -172,15 +170,9 @@ export function useWorkspaceTerminals(activeWorkspacePath: string) {
     const task = subscribeDesktopTerminalEvents({
       onOutput: (event) => {
         const entry = sessionsRef.current.get(event.sessionId);
-        try {
-          if (entry) pushOutputForInstance(entry.instanceId, decodeBase64ToBytes(event.data));
-          else {
-            const pending = earlyEvents(event.sessionId);
-            if (pending) bufferChunk(pending, decodeBase64ToBytes(event.data));
-          }
-        } catch {
-          // Ignore malformed output frame.
-        }
+        if (entry) return pushOutputForInstance(entry.instanceId, event.data);
+        const pending = earlyEvents(event.sessionId);
+        if (pending) bufferChunk(pending, event.data);
       },
       onExit: (event) => {
         if (sessionsRef.current.has(event.sessionId)) handleExit(event.sessionId, event.exitCode);

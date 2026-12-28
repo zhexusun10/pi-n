@@ -361,7 +361,7 @@ export async function executionResources(input: string[], defaultDirectory: stri
   }
   if (selection.discoverExtensions) {
     const discovery = discoveryExtensions(codeMode, directory, globalAgentDir, bridge, simpleTimeoutEnabled,
-      openaiCodeModeOnly(preferences));
+      openaiCodeModeOnly(preferences), role === 'planner' ? process.env.PI_N_PLANNER_MCP_ROOT : undefined);
     // Only the operator's agent directory may grant remote delegation. Do
     // not consult project files, or load a network client during prewarm.
     if (existsSync(join(directory, 'a2a.json'))) {

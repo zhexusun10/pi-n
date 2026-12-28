@@ -1,35 +1,59 @@
-import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolveAgentDir } from '../agent-dir.mjs';
-import { compileControl, Session } from '../acp/session.mjs';
-import { turnError } from '../acp/result.mjs';
+import { ExecutionSession, compileControl } from '../headless/session.mjs';
+import { ExecutionTurn } from '../headless/turn.mjs';
+import { turnError } from '../headless/result.mjs';
 import { DirectToolCatalog } from './catalog.mjs';
 
-// Reuse Pi's Direct worker and native Compile lifecycle, not the ACP wire
-// protocol. Only local launch options set permissions; the peer has no vote.
-class AgentTurn extends Session {
-  prepare({ text, control }) {
-    return { message: text, images: [], control };
-  }
-
+// Local launch grants execution. The peer can neither authorize tools nor
+// receive the private worker stream (thoughts, arguments, tool bodies, IDs).
+class PeerSession extends ExecutionSession {
   settings() {
     return { maxWorkers: 1, idleMinutes: 0, trustProject: false, workerDirectory: this.options.workerDirectory };
   }
 
-  async permission(_call, signal) {
-    return !signal.aborted;
+  newTurn() { return new ExecutionTurn(); }
+  authorizeCompile() { return true; }
+
+  dialog(event, rpc) {
+    const allowed = event.method === 'confirm' && event.title === 'pi-n:acp:permission' &&
+      this.turn && !this.turn.cancellation.signal.aborted;
+    rpc.send({ type: 'extension_ui_response', id: event.id, ...(allowed ? { confirmed: true } : { cancelled: true }) });
   }
 
-  event(event) {
+  reportUsage(tokens, _context, cost) {
+    return { input: tokens.input, output: tokens.output, total: tokens.total, costUsd: cost };
+  }
+
+  onDirect(event, turn) {
     if (event.type === 'pi_n_a2a_tools') return this.options.catalog.update(event.names);
-    super.event(event);
+    turn.observe(event);
+    this.observeReply(event);
   }
 
-  async update(update) {
-    // Never export private reasoning, tool inputs, UI notices or node logs.
-    if (update.sessionUpdate === 'agent_message_chunk' && update.messageId === this.turn?.messageId &&
-        update.content.type === 'text') this.client(update.content.text);
+  onCompile(event) {
+    if (event.type === 'started') {
+      this.options.initialized();
+      this.options.progress('Planning', { phase: 'planning' });
+    } else if (event.type === 'progress') {
+      const completed = event.nodes.filter(node => node.status === 'completed').length;
+      const total = event.nodes.length;
+      this.options.progress('Compile · ' + event.phase + ' · ' + completed + '/' + total,
+        { phase: event.phase, completed, total });
+    } else this.observeReply(event);
+  }
+
+  observeReply({ type, message }) {
+    if (type !== 'message_end' || message.role !== 'assistant' || ['error', 'aborted'].includes(message.stopReason)) return;
+    const text = message.content.filter(part => part?.type === 'text').map(part => part.text).join('');
+    if (!text.trim()) return;
+    // A stop can be followed by another Planner review or a background
+    // wake. Only commit the last complete reply after native settlement.
+    if (this.answer) this.options.progress(this.answer);
+    this.answer = undefined;
+    if (message.stopReason === 'stop' && !message.content.some(part => part?.type === 'toolCall')) this.answer = text;
+    else this.options.progress(text);
   }
 }
 
@@ -37,36 +61,39 @@ export function createRunner({ cwd, mode, model }) {
   const catalog = mode === 'direct' ? new DirectToolCatalog(cwd, model) : undefined;
   const root = resolveAgentDir();
   const directory = join(root, 'a2a-sessions');
-  const plannerDirectory = join(root, 'a2a-planner-sessions');
   const workerDirectory = join(root, 'a2a-runtime');
-  const contexts = new Map();
-
-  const run = async ({ contextId, text, singlePart, signal, emit }) => {
+  const run = async ({ contextId, text, singlePart, signal, emit, progress, store }) => {
     for (const path of [directory, workerDirectory]) mkdirSync(path, { recursive: true, mode: 0o700 });
-    // Context IDs are opaque peer input, never local session IDs or paths.
-    const previous = contexts.get(contextId);
     const control = mode === 'compile' && singlePart ? compileControl(text) : undefined;
-    if (control && !previous) throw new Error('Unknown Compile context');
-    const options = previous ?? {
-      id: randomUUID(), cwd, directory, plannerDirectory, workerDirectory, mode,
-      trusted: false, mcpServers: [], a2a: 'turn', catalog,
-    };
-    contexts.delete(contextId);
-    contexts.set(contextId, options);
-    if (contexts.size > 128) contexts.delete(contexts.keys().next().value);
-    const session = new AgentTurn(options, emit);
+    const { id, initialized } = store.session(contextId, control);
+    let file;
+    if (mode === 'direct') {
+      const { findAcpTranscript } = await import('../pi-transcript-compat.ts');
+      file = findAcpTranscript(cwd, id, directory);
+      if (!file && initialized) throw new Error('Missing Direct history');
+    }
+    const session = new PeerSession({ id, cwd, directory, file, workerDirectory, mode, hasRun: initialized,
+      initialized: () => store.initialized(contextId), progress, adapter: 'a2a',
+      trusted: false, mcpServers: [], a2a: 'turn', catalog });
     const close = () => { void session.close()?.catch(() => {}); };
     signal.addEventListener('abort', close, { once: true });
     try {
-      await session.open();
-      if (model) session.configure({ configId: 'model', value: model });
+      await session.setup();
+      if (model) {
+        const selected = session.models.get(model);
+        if (!selected) throw new Error('Unknown model');
+        session.select(selected, selected.preferred ?? session.thinking);
+      }
       signal.throwIfAborted();
-      return await session.prompt({ text, control }, signal);
+      const result = await session.run({ message: text, images: [], control }, { signal });
+      if (result.stopReason === 'end_turn' && session.answer) emit(session.answer);
+      return result;
     } catch (error) {
       return turnError(error);
     } finally {
       signal.removeEventListener('abort', close);
       await session.close();
+      if (session.options.file) store.initialized(contextId);
     }
   };
   return { catalog, run };

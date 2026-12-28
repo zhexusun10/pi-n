@@ -16,6 +16,104 @@ fn review_branch(private: &[&str]) -> Graph {
 }
 
 #[test]
+fn changed_parent_reconciles_child_claim_before_redispatch() {
+    for late in [true, false] {
+        let graph = planned(&["a", "worker"], &[], &[("a", "worker")]);
+        let (_tmp, _source, mut rt) = adaptive(false, graph, true, 1);
+        let first = rt.jobs().unwrap().remove(0);
+        rt.intervene("worker", "one request").unwrap();
+        finish_retained_turn(&mut rt, &first);
+        let worker = rt.jobs().unwrap().remove(0);
+        assert!(worker.task.contains("one request"));
+        rt.finish(&worker.execution, Err("worker interrupted".into())).unwrap();
+        assert!(rt.input_deferred(&worker.execution));
+
+        rt.intervene("a", "new input").unwrap();
+        let changed = rt.jobs().unwrap().remove(0);
+        assert_eq!(changed.execution.node, "a");
+        if late {
+            append_pi_turn(&rt, &worker, "already seen");
+        }
+        finish_retained_turn(&mut rt, &changed);
+        rt.state = rt.store.load(&rt.state.run_id).unwrap();
+        let next = rt.jobs().unwrap().remove(0);
+        assert_eq!(next.execution.node, "worker");
+        assert_eq!(next.task.matches("one request").count(), usize::from(!late));
+    }
+}
+
+#[test]
+fn ambiguous_child_receipt_never_requeues_or_strands_the_parent_writer() {
+    let graph = planned(&["a", "worker"], &[], &[("a", "worker")]);
+    let (_tmp, _source, mut rt) = adaptive(false, graph, true, 1);
+    let first = rt.jobs().unwrap().remove(0);
+    rt.intervene("worker", "one request").unwrap();
+    finish_retained_turn(&mut rt, &first);
+    let worker = rt.jobs().unwrap().remove(0);
+    rt.finish(&worker.execution, Err("interrupted".into())).unwrap();
+    rt.intervene("a", "new input").unwrap();
+    let changed = rt.jobs().unwrap().remove(0);
+    append_pi_turn(&rt, &worker, "late");
+    let file = crate::session_branch::find_session_path(
+        &rt.node_session_directory(&worker.execution).unwrap(), &worker.execution.session_id,
+    ).unwrap().unwrap();
+    let corrupt = fs::read_to_string(&file).unwrap().replace(worker.turn_id().unwrap(), "invalid");
+    fs::write(&file, &corrupt).unwrap();
+    record_pi_turn(&mut rt, &changed, "changed");
+    rt.finish(&changed.execution, Ok((String::new(), "changed".into()))).unwrap();
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    assert_eq!(rt.state.nodes["a"].failure(), Some(FailureKind::Protocol));
+    assert!(!rt.active());
+    assert_eq!(rt.state.nodes["worker"].status, "failed");
+    assert_eq!(rt.state.nodes["worker"].feedback_claims.len(), 1);
+    assert!(rt.state.nodes["worker"].pending_messages.is_empty());
+    assert!(rt.jobs().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(&file).unwrap(), corrupt);
+}
+
+#[test]
+fn editing_reviewer_reconciles_claim_before_withdrawing_repair() {
+    for delivered in [true, false] {
+        check_edited_reviewer_receipt(delivered);
+    }
+}
+
+fn check_edited_reviewer_receipt(delivered: bool) {
+    let (_tmp, _source, mut rt) = adaptive(false, review_branch(&[]), true, 2);
+    let a = rt.jobs().unwrap().remove(0);
+    finish_retained_turn(&mut rt, &a);
+    let jobs = rt.jobs().unwrap();
+    let reviewer = jobs.iter().find(|job| job.execution.node == "review").unwrap();
+    let sibling = jobs.iter().find(|job| job.execution.node == "worker").unwrap();
+    finish_retained_turn(&mut rt, sibling);
+    record_pi_turn(&mut rt, reviewer, "repair\n<FEEDBACK>");
+    finish_shared(&mut rt, reviewer, "repair\n<FEEDBACK>");
+    rt.drain_feedback().unwrap();
+    rt.intervene("a", "already seen").unwrap();
+    let repair = rt.jobs().unwrap().remove(0);
+    assert!(repair.task.contains("already seen"));
+    rt.finish(&repair.execution, Err("interrupted".into())).unwrap();
+    assert!(rt.input_deferred(&repair.execution));
+    if delivered {
+        append_pi_turn(&rt, &repair, "late");
+    }
+
+    rt.edit_node_message("review", &reviewer.execution.id, &reviewer.task, "new review", None)
+        .unwrap();
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    assert!(rt.state.nodes["a"].feedback_inputs.is_empty());
+    if delivered {
+        assert!(rt.state.nodes["a"].pending_messages.is_empty());
+        assert_eq!(rt.state.nodes["a"].status, "completed");
+        assert_eq!(rt.state.node_turns.delivery(&repair.execution.id), Some(&InputDelivery::Delivered));
+    } else {
+        let next = rt.jobs().unwrap().remove(0);
+        assert_eq!(next.execution.node, "a");
+        assert_eq!(next.task, "already seen");
+    }
+}
+
+#[test]
 fn feedback_interruption_before_prepared_preserves_queued_text_and_image() {
     let plan = review_branch(&["worker"]);
     let (_tmp, _source, mut rt) = adaptive(false, plan, true, 2);

@@ -157,7 +157,8 @@ fn launch(
     }
     // Skip CLI history lookup. The home host gives the SDK this directory
     // for its first-message flush and checks it again at Run admission.
-    command.env("PI_N_EXECUTION_CONTRACT", crate::execution_contract::binding()).args([
+    bind_session_environment(&mut command, &[]);
+    command.args([
         "--pi-n-home",
         "--mode",
         "rpc",
@@ -170,10 +171,9 @@ fn launch(
         "--session-dir",
     ]).arg(crate::native::host_path(&directory));
     command.env("PI_N_MODE", if role == PiRole::Planner { "planner" } else { "node" });
+    role.bind_project(&mut command, Some(&slot.repository));
     if role == PiRole::Planner || slot.repository.as_os_str().is_empty() {
-        command.args(["--no-approve", "--no-context-files"]);
-    } else {
-        command.arg("--approve");
+        command.arg("--no-context-files");
     }
     if !selection.0.is_empty() {
         command.args(["--model", &selection.0]);
@@ -192,6 +192,7 @@ fn launch(
     let mut views = slot.views.lock().unwrap_or_else(|e| e.into_inner());
     let view = Arc::downgrade(&host.channels.display);
     if role == PiRole::Planner { views.graph = view; } else { views.serial = view; }
+    crate::committed::RuntimeNotice::SessionUiChanged(None).publish();
     Ok(host)
 }
 
@@ -439,16 +440,22 @@ pub(crate) fn reserve(
 
 /// Read both roles without switching, preparing an idle host, or renewing the
 /// draft lease. An expired or already admitted Home has no display to show.
-pub(crate) fn display(id: &str, repository: &Path) -> Result<crate::api_contract::HomeDisplay, String> {
-    let Some(slot) = slots().lock().unwrap().get(id).cloned() else { return Ok(Default::default()) };
+#[cfg(test)]
+fn display(id: &str, repository: &Path) -> Result<crate::api_contract::HomeDisplay, String> {
+    Ok(display_read(id, repository, None)?.display.unwrap())
+}
+
+pub(crate) fn display_read(id: &str, repository: &Path, previous: Option<&str>)
+    -> Result<crate::api_contract::DisplayRead<crate::api_contract::HomeDisplay>, String>
+{
+    let Some(slot) = slots().lock().unwrap().get(id).cloned() else {
+        return Ok(session_ui::home(&Default::default(), &Default::default(), previous));
+    };
     if !slot.same_project(repository) {
         return Err("Home session project changed".into());
     }
     let views = slot.views.lock().map_err(|e| e.to_string())?;
-    Ok(crate::api_contract::HomeDisplay {
-        serial: session_ui::snapshot(&views.serial),
-        graph: session_ui::snapshot(&views.graph),
-    })
+    Ok(session_ui::home(&views.serial, &views.graph, previous))
 }
 
 /// Peek without allocating a host or extending the lifetime of a draft.

@@ -3,6 +3,7 @@ use super::*;
 fn complete_first(runtime: &mut Runtime) -> Execution {
     runtime.approve().unwrap();
     let first = runtime.jobs().unwrap().remove(0).execution;
+    record_input_history(runtime, &first);
     runtime
         .emit(EventKind::Finished {
             execution_id: first.id.clone(),
@@ -202,7 +203,6 @@ fn node_input_recovery_private_followup_keeps_real_session_anchor_and_pending_in
     for fork_created in [false, true] {
         let (_temp, _source, mut runtime) = setup(true, single());
         let first = complete_first(&mut runtime);
-        record_input_history(&runtime, &first);
         runtime
             .emit(EventKind::PublicationCompleted {
                 head: runtime.state.base.clone(),
@@ -964,6 +964,7 @@ fn node_message_queue_waits_for_capacity_without_cross_node_claims() {
         .iter()
         .find(|job| job.execution.node == "other")
         .unwrap();
+    record_session(&runtime, &task.execution);
     runtime
         .finish(
             &task.execution,

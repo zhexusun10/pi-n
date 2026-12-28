@@ -67,7 +67,9 @@ fn deliver_text(runtime: &Runtime, job: &Job, text: &str, delivery: Option<&str>
                 .ends_with(&suffix)
         })
         .unwrap();
-    let mut entry = serde_json::json!({"type":"message", "id":Uuid::new_v4().to_string(),
+    let history = fs::read_to_string(&path).unwrap();
+    let tip: serde_json::Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+    let mut entry = serde_json::json!({"type":"message", "id":Uuid::new_v4().to_string(), "parentId":tip["id"],
         "message":{"role":"user", "content":[{"type":"text", "text":text}]}});
     if let Some(id) = delivery { entry["message"]["piNFeedbackId"] = id.into(); }
     if conflicting { entry["message"]["piNPlannerSteerId"] = Uuid::new_v4().to_string().into(); }
@@ -430,6 +432,22 @@ fn feedback_delivery_late_receipt_is_committed_before_an_empty_continue() {
     assert_eq!(runtime.state.node_turns.delivery(&recheck.execution.id), Some(&InputDelivery::Delivered));
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
     assert_eq!(replay.node_turns.delivery(&recheck.execution.id), Some(&InputDelivery::Delivered));
+}
+
+#[test]
+fn feedback_delivery_rejects_a_receipt_outside_the_active_path() {
+    let (_temp, mut runtime, _review, recheck) = ready_rechecks();
+    bind(&runtime, &recheck);
+    let file = runtime.node_session_directory(&recheck.execution).unwrap()
+        .join(format!("pi_n_{}.jsonl", recheck.execution.session_id));
+    let before = fs::read_to_string(&file).unwrap();
+    let parent: serde_json::Value = serde_json::from_str(before.lines().last().unwrap()).unwrap();
+    append_pi_turn(&runtime, &recheck, "partial");
+    runtime.finish(&recheck.execution, Err("failure".into())).unwrap();
+    let other = serde_json::json!({"type":"session_info","id":"other","parentId":parent["id"]});
+    writeln!(fs::OpenOptions::new().append(true).open(file).unwrap(), "{other}").unwrap();
+    runtime.resume_node("review").unwrap();
+    assert!(runtime.jobs().is_err(), "a discarded review cannot be continued");
 }
 
 #[test]

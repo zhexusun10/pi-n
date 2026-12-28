@@ -186,7 +186,7 @@ const adapterCapabilities = {
   ambient: ['metadata'],
   attachments: ['metadata'],
   catalog: ['getApiTransportSignal', 'metadata'],
-  connection: ['getBackendInstance', 'getDesktopBackendState', 'resolveBackendBaseUrl', 'subscribeDesktopBackendState'],
+  connection: ['getBackendInstance', 'getDesktopBackendState', 'resolveBackendBaseUrl', 'subscribeDesktopBackendState', 'subscribeProtocolMismatch'],
   conversation: ['request', 'metadata'],
   files: ['metadata'],
   graph: ['request'],
@@ -447,6 +447,15 @@ const reviewed = {
     'SessionManager._rewriteFile'],
 };
 
+// Overriding a hook on our own subclass grants neither a write to a Pi
+// instance nor an extracted reference to the protected implementation.
+const reviewedInheritance = {
+  'engine/virtual-terminal.ts#createSessionScreen': [
+    'override:TuiBase.start', 'override:TuiMainScreen.doRender',
+    'super:TuiMainScreen.resetRenderState', 'super:TuiMainScreen.doRender',
+  ],
+};
+
 // Public APIs are safe to call, not automatically safe to replace. Keep one
 // grant per declaration and installing operation, including function-valued
 // properties, temporary guards and callbacks on the Agent's loop config.
@@ -465,10 +474,6 @@ const reviewedOverrides = {
   'engine/tool-registry.ts#bindDiscoveryLoadout': ['ExtensionActions.getActiveTools', 'ExtensionActions.setActiveTools',
     'ExtensionActions.refreshTools'],
   'engine/rpc-extensions.ts#composerCommandsExtension': ['ExtensionUIContext.custom'],
-  'engine/session-startup-ui.ts#bindStartupUi': ['ExtensionUIContext.select', 'ExtensionUIContext.confirm',
-    'ExtensionUIContext.input', 'ExtensionUIContext.editor'],
-  'engine/session-editor.ts#createEditor': ['ExtensionUIContext.getEditorText', 'ExtensionUIContext.setEditorText',
-    'ExtensionUIContext.pasteToEditor', 'ExtensionUIContext.onTerminalInput', 'ExtensionUIContext.addAutocompleteProvider'],
   'engine/command-drafts.ts#deferPlanner': ['InlineExtension.factory', 'ResourceLoader.getSystemPrompt'],
   'engine/command-drafts.ts#runBetweenAttempts': ['AgentSession.prompt'],
   'engine/pi-cli-compat.ts#createCliSettings': ['SettingsManager.setProjectTrusted'],
@@ -513,16 +518,34 @@ function operation(node) {
   return owner && rel(owner.getSourceFile().fileName) + '#' + owner.name?.text;
 }
 
+function auditPiMembers(grants) {
+  const members = new Set(), violations = [], unused = piGrants(grants);
+  function record(node, member, access = 'typed') {
+    const binding = operation(node);
+    members.add(member);
+    if (access !== 'unchecked' && grants[binding]?.includes(member)) {
+      // Restoring a descriptor is a dependency, not a typed use that
+      // justifies an exception on its own.
+      if (access === 'typed') unused.delete(binding + ' ' + member);
+      return;
+    }
+    const file = node.getSourceFile();
+    const { line } = file.getLineAndCharacterOfPosition(node.getStart());
+    violations.push(`${rel(file.fileName)}:${line + 1} ${member}` + (access === 'unchecked' ? ' (unchecked write)' : ''));
+  }
+  return { record, violations, get members() { return [...members].sort(); }, get unused() { return [...unused]; } };
+}
+
 export function inspectEngine(program) {
   const checker = program.getTypeChecker();
   const sites = {
     managerToSession: [], sessionBind: [], sessionReload: [], sessionDispose: [],
     steeringMode: [], followUpMode: [], setActiveTools: [], selectedTools: [],
   };
-  const members = new Set();
-  const violations = [], computedImports = [], queueAccess = [], queueInstalls = [];
-  const unused = piGrants(reviewed);
-  const overrides = new Set(), overrideViolations = [], unusedOverrides = piGrants(reviewedOverrides);
+  const computedImports = [], queueAccess = [], queueInstalls = [];
+  const privateAccess = auditPiMembers(reviewed);
+  const inheritance = auditPiMembers(reviewedInheritance);
+  const overrides = auditPiMembers(reviewedOverrides);
   for (const file of program.getSourceFiles()) {
     const path = rel(file.fileName);
     if (!path.startsWith('engine/')) continue;
@@ -544,6 +567,10 @@ export function inspectEngine(program) {
           const owner = decl.parent.name?.text ?? (ts.isTypeLiteralNode(decl.parent)
             ? ts.findAncestor(decl, ts.isTypeAliasDeclaration)?.name.text : undefined);
           const member = `${owner}.${key}`;
+          if (access === 'override') {
+            if (declaredByPi(decl)) inheritance.record(node, 'override:' + member);
+            continue;
+          }
           const display = displayQueue.includes(member) && operation(node) !== queueBinding;
           if ((display || physicalQueue.has(member)) && !ts.isIndexedAccessTypeNode(node) && declaredByPi(decl)) {
             // The adapter may install the typed policy with overrideMethods.
@@ -551,30 +578,21 @@ export function inspectEngine(program) {
             if (installing) queueInstalls.push([operation(node), member]);
             else queueAccess.push([path, member]);
           }
-          if (!(ts.getCombinedModifierFlags(decl) & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected))) {
+          const flags = ts.getCombinedModifierFlags(decl);
+          if (!(flags & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected))) {
             if (!write || !declaredByPi(decl)) continue;
             const property = checker.getNonNullableType(checker.getTypeOfSymbolAtLocation(symbol, node));
             if (!property.getCallSignatures().length) continue;
-            const binding = operation(node);
-            overrides.add(member);
-            if (reviewedOverrides[binding]?.includes(member)) unusedOverrides.delete(binding + ' ' + member);
-            else {
-              const { line } = file.getLineAndCharacterOfPosition(node.getStart());
-              overrideViolations.push(`${path}:${line + 1} ${member}`);
-            }
+            overrides.record(node, member);
             continue;
           }
           if (!declaredByPi(decl)) continue;
-          members.add(member);
-          const binding = operation(node);
-          if (access !== 'unchecked' && reviewed[binding]?.includes(member)) {
-            // Restoring a descriptor is a dependency, not a typed use that
-            // justifies an exception on its own.
-            if (access === 'typed') unused.delete(binding + ' ' + member);
-            continue;
+          if ((flags & ts.ModifierFlags.Protected) && ts.isMethodDeclaration(decl) &&
+              receiver.kind === ts.SyntaxKind.SuperKeyword && ts.isCallExpression(parent) && parent.expression === node) {
+            inheritance.record(node, 'super:' + member);
+          } else {
+            privateAccess.record(node, member, access);
           }
-          const { line } = file.getLineAndCharacterOfPosition(node.getStart());
-          violations.push(`${path}:${line + 1} ${member}` + (access === 'unchecked' ? ' (unchecked write)' : ''));
         }
       }
     }
@@ -585,7 +603,16 @@ export function inspectEngine(program) {
       }
     }
     function visit(node) {
-      if (ts.isElementAccessExpression(node) || ts.isIndexedAccessTypeNode(node)) {
+      if (ts.isClassLike(node)) {
+        // Resolve the inherited declaration, not the local override. A
+        // subclass can replace a hook without ever calling super.
+        const base = node.heritageClauses?.find(c => c.token === ts.SyntaxKind.ExtendsKeyword)?.types[0];
+        if (base) for (const member of node.members) {
+          if (!member.name || (ts.getCombinedModifierFlags(member) & ts.ModifierFlags.Static)) continue;
+          if (ts.isComputedPropertyName(member.name)) keyed(member, base, member.name.expression, 'override');
+          else if (member.name.text) check(member, base, member.name.text, 'override');
+        }
+      } else if (ts.isElementAccessExpression(node) || ts.isIndexedAccessTypeNode(node)) {
         keyed(node, node.expression ?? node.objectType, node.argumentExpression ?? node.indexType);
       } else if (ts.isPropertyAccessExpression(node)) {
         check(node, node.expression, node.name.text);
@@ -638,8 +665,10 @@ export function inspectEngine(program) {
     }
     visit(file);
   }
-  return { sites, members: [...members].sort(), violations, unused: [...unused], computedImports, queueAccess, queueInstalls,
-    overrides: [...overrides].sort(), overrideViolations, unusedOverrides: [...unusedOverrides] };
+  return { sites, computedImports, queueAccess, queueInstalls,
+    members: privateAccess.members, violations: privateAccess.violations, unused: privateAccess.unused,
+    inheritance: inheritance.members, inheritanceViolations: inheritance.violations, unusedInheritance: inheritance.unused,
+    overrides: overrides.members, overrideViolations: overrides.violations, unusedOverrides: overrides.unused };
 }
 
 // Same three source roots as the audit. Exclude standalone tests, generated
@@ -706,12 +735,13 @@ function counts(groups) {
 
 function measure(snapshot) {
   const program = engineProgram(snapshot);
-  const { members, violations, sites, overrides, overrideViolations } = inspectEngine(program);
+  const { members, violations, sites, inheritance, inheritanceViolations, overrides, overrideViolations } = inspectEngine(program);
   const { metrics, edges } = analyzeModules(sourceModules({ snapshot, program }));
   return {
     edges,
     report: {
       privatePi: { count: members.length, members, violations: violations.length },
+      piInheritance: { count: inheritance.length, members: inheritance, violations: inheritanceViolations.length },
       publicPiOverrides: { count: overrides.length, members: overrides, violations: overrideViolations.length },
       ...metrics, engine: counts(sites), delivery: counts(deliverySites(snapshot)), replayImports: replayImports(snapshot),
     },

@@ -1,4 +1,4 @@
 [[permission]]
 identifier = "allow-backend-url"
-description = "Allows the main window to query the local Pi^n backend loopback URL."
+description = "Allows the main window to query the owned backend URL or explicitly retry a failed or exited backend."
 commands.allow = ["backend_url"]

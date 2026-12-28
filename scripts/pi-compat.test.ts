@@ -1396,6 +1396,61 @@ test('queue recall excludes drained-but-not-yet-rendered turns and preserves que
   assert.equal(agent.peekQueuedMessages()[0], control);
 });
 
+test('startup UI hands off the same prompt callbacks without patching Pi or consuming buffered RPC', async t => {
+  const { PassThrough } = await import('node:stream');
+  const { createTestUiContext } = await import('./fixtures/pi-session.ts');
+  const { bindStartupUi } = await import('../engine/session-startup-ui.ts');
+  const { EXECUTION } = await import('../engine/contracts/execution.generated.ts');
+  const input = new PassThrough();
+  t.mock.getter(process, 'stdin', () => input);
+  const source = Object.freeze(createTestUiContext({ confirm: async () => true }));
+  const requests: unknown[] = [];
+  const initial = '{"type":"get_commands"}\n', tail = '{"type":"prompt",';
+  const control = JSON.stringify({ type: 'prompt', id: EXECUTION.tui + ':test',
+    message: EXECUTION.prefix + JSON.stringify({ kind: 'tui', request: { data: 'a' } }) });
+  let bound!: typeof source;
+  await bindStartupUi(source, async ui => {
+    bound = ui;
+    assert.notEqual(ui, source);
+    assert.equal(await ui.confirm('startup', '', { signal: AbortSignal.abort() }), false);
+    await ui.custom(() => { throw Error('The RPC stub does not mount components'); });
+    input.write(initial + control + '\n' + tail);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(requests, [{ data: 'a' }]);
+  }, request => requests.push(request));
+  assert.equal(input.listenerCount('readable'), 0);
+  assert.equal(input.read().toString(), initial + tail);
+  assert.equal(await bound.confirm('after bind', ''), true);
+  await bound.custom(() => { throw Error('unexpected mount'); });
+  assert.equal(input.listenerCount('readable'), 0);
+  assert.deepEqual(requests, [{ data: 'a' }], 'handoff must not cancel the terminal');
+});
+
+test('an overlapping editor bind retires the old startup reader before its rollback', { timeout: 10000 }, async t => {
+  const { PassThrough } = await import('node:stream');
+  const { createHarness, createTestUiContext } = await import('./fixtures/pi-session.ts');
+  const { bindStartupUi } = await import('../engine/session-startup-ui.ts');
+  const { bindEditor } = await import('../engine/session-editor.ts');
+  const input = new PassThrough();
+  t.mock.getter(process, 'stdin', () => input);
+  const h = await createHarness({ tools: [] });
+  t.after(h.cleanup);
+  const source = Object.freeze(createTestUiContext());
+  const old = bindEditor(h.session, source, true);
+  const pending = bindStartupUi(old.context, async ui => {
+    assert.equal(await ui.confirm('still starting', ''), false);
+    throw Error('late startup failure');
+  }, old.terminal, old.retired);
+  assert.equal(input.listenerCount('readable'), 1);
+  const next = bindEditor(h.session, source, true);
+  assert.equal(input.listenerCount('readable'), 0, 'the retired reader must not consume a successor’s commands');
+  await assert.rejects(pending, /late startup failure/);
+  old.release();
+  assert.equal(next.retired.aborted, false, 'a late failure must not release the new editor');
+  next.release();
+  assert.equal(next.retired.aborted, true);
+});
+
 test('managed interactive extensions retain the RPC queue and renew the UI on reload', async t => {
   const { createHarness } = await import('./fixtures/pi-session.ts');
   const { usesRpc } = await import('../engine/session-transport.ts');
@@ -1413,7 +1468,7 @@ test('managed interactive extensions retain the RPC queue and renew the UI on re
     settings: { steeringMode: 'one-at-a-time', followUpMode: 'one-at-a-time' } });
   t.after(h.cleanup);
   const { session } = h;
-  const ui = { ...session.extensionRunner.getUIContext() };
+  const ui = Object.freeze({ ...session.extensionRunner.getUIContext() });
   await session.bindExtensions({ mode: 'rpc', uiContext: ui });
   let disposed = 0;
   const component = () => ({ invalidate() {}, render: () => ['visible'], dispose() { disposed++; } });
@@ -1425,11 +1480,17 @@ test('managed interactive extensions retain the RPC queue and renew the UI on re
   first.ui.setWidget('same', component);
   first.ui.setWidget('same', component, { placement: 'belowEditor' });
   assert.equal(disposed, 1);
-  const pending = first.ui.custom(component, { overlay: true });
+  const detached = first.ui;
+  const pending = detached.custom(component, { overlay: true });
   await session.reload();
   assert.equal(await pending, undefined);
   assert.equal(disposed, 3);
   const current = session.extensionRunner.createContext();
+  assert.notEqual(current.ui, detached);
+  const stale = () => { throw Error('retired UI mounted a component'); };
+  detached.setWidget('same', stale);
+  detached.addAutocompleteProvider(stale);
+  assert.equal(await detached.custom(stale), undefined);
   assert.equal(current.mode, 'tui');
   assert.equal(usesRpc(current), true);
   assert.equal(session.followUpMode, 'all');
@@ -1446,9 +1507,59 @@ test('managed interactive extensions retain the RPC queue and renew the UI on re
   await Promise.resolve();
   assert.equal(disposed, 4);
   await assert.rejects(rebound.ui.custom(async () => { throw Error('factory failed'); }), /factory failed/);
+
+  await assert.rejects(session.reload({ beforeSessionStart() {
+    session.extensionRunner.getUIContext().setHeader(component);
+    throw Error('reject after mounting');
+  } }), /reject after mounting/);
+  assert.equal(disposed, 5, 'a failed reload releases the components it mounted');
+  session.extensionRunner.getUIContext().setHeader(stale);
   await session.bindExtensions({ mode: 'print' });
   assert.equal(usesRpc(session.extensionRunner.createContext()), false);
   assert.equal(session.steeringMode, 'one-at-a-time');
+});
+
+test('embedded Pi frames repaint unchanged rows and the cursor, and route keys only to the painted focus', async t => {
+  const { createSessionScreen } = await import('../engine/virtual-terminal.ts');
+  const { CURSOR_MARKER } = await import('../pi/packages/tui/src/index.ts');
+  const frames: { generation: string; focus: string; data: string; closed?: boolean }[] = [];
+  const screen = createSessionScreen('above', error => { throw error; }, line => frames.push(JSON.parse(line)));
+  const { tui } = screen;
+  t.after(() => screen.dispose());
+  const keys: string[] = [];
+  let text = 'first';
+  const view = { invalidate() {}, render: () => ['unchanged', text + CURSOR_MARKER],
+    handleInput: (key: string) => keys.push(key) };
+  tui.addChild(view);
+  tui.setFocus(view);
+  tui.start();
+  tui.renderNow();
+  const { generation, focus } = frames[0];
+  assert.ok(focus);
+  screen.accept({ generation, focus, data: 'a' });
+  text = 'next';
+  tui.renderNow();
+  assert.ok(frames[1].data.includes('unchanged'));
+  assert.ok(frames[1].data.includes('next'));
+  assert.ok(frames[1].data.includes('\x1b[5G\x1b[?25h'));
+  tui.renderNow();
+  assert.equal(frames.length, 2, 'identical paints are suppressed');
+  tui.setFocus({ ...view });
+  screen.accept({ generation, focus, data: 'b' });
+  tui.renderNow();
+  assert.notEqual(frames[2].focus, focus);
+  screen.accept({ generation, focus, data: 'c' });
+  screen.accept({ generation, focus: frames[2].focus, data: 'd' });
+  screen.dispose();
+  screen.accept({ generation, focus: frames[2].focus, data: 'e' });
+  // A component may have retained Pi's TUI and resume after reload.
+  const exits = process.listenerCount('exit');
+  tui.start();
+  tui.renderNow();
+  assert.equal(process.listenerCount('exit'), exits);
+  assert.deepEqual(keys, ['a', 'd']);
+  assert.equal(frames.length, 4);
+  assert.equal(frames[3].closed, true);
 });
 
 test('embedded Pi paints preserve wide text, color and cursor but cannot issue terminal queries or clipboard commands', async () => {

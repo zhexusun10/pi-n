@@ -604,7 +604,7 @@ fn saving_model_defaults_does_not_rediscover_or_scan_the_repository() {
     let saved = save_config(config, &primary).unwrap();
     assert_eq!(saved.config.model, "mock/model");
     assert!(
-        saved.repository_info.is_none(),
+        serde_json::to_value(&saved).unwrap().get("repositoryInfo").is_none(),
         "Saving model settings is not repository discovery"
     );
 }
@@ -709,7 +709,7 @@ fn sidebar_failure_cannot_fail_bootstrap_or_an_already_committed_settings_save()
     );
     let saved = save_config(config.clone(), &primary).unwrap();
     assert!(
-        saved.conversations.is_none(),
+        serde_json::to_value(&saved).unwrap().get("conversations").is_none(),
         "settings saves do not build the catalog"
     );
     assert_eq!(saved.config.model, "mock/model");

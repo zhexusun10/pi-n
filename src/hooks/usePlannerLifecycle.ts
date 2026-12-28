@@ -238,7 +238,7 @@ export function usePlannerLifecycle({
         const bindTiming = dispatchTiming(effectiveMode === 'serial' ? 'direct' : 'planner', sentAt);
         const snapshot = await planning.planGoalStream(request, event => {
           if (snapshots.connected(since)) onEvent(event);
-        }, signal);
+        }, signal, admission.detached);
         if (admission.stopping()) await admission.settleStop();
         if (signal.aborted || !current() || !snapshots.connected(since) || snapshots.isDeleted(snapshot.runId)) return;
         rememberMode(snapshot.runId, effectiveMode);

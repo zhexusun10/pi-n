@@ -162,24 +162,8 @@ pub(in crate::runtime) fn feedback_receipt(
             return Err("Invalid feedback delivery boundary".into());
         }
     }
-    while let Some(entry) = session_branch::read_session_entry(&mut reader, &mut line)? {
-        if matches!(entry.role(), Some("assistant" | "toolResult")) {
-            return Err(
-                "Feedback turn has activity without a recorded user input; refusing to resend"
-                    .into(),
-            );
-        }
-        if entry.role() != Some("user") {
-            continue;
-        }
-        // Only the first new user entry at the pinned cursor is eligible.
-        // Its body, image hints and extension edits carry no authority.
-        if entry.verify_turn(session_branch::TurnReceipt::Feedback(&boundary.turn_id)).is_ok() {
-            return Ok(true);
-        }
-        return Err("Feedback input differs from the recorded turn; refusing to resend an ambiguous message".into());
-    }
-    Ok(false)
+    session_branch::turn_receipt(&mut reader, Some(session_branch::TurnReceipt::Feedback(&boundary.turn_id)))
+        .map_err(|error| format!("Feedback input differs from the recorded turn: {error}"))
 }
 
 #[cfg(test)]

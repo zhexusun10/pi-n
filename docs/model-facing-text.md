@@ -273,9 +273,9 @@
 
 - The tool description covers operations and continuation parameters only. Neither Direct nor Compile prefixes user messages with a source label.
   - Upstream: None.
-  - Piⁿ: `List agents, inspect cards, and send or manage text tasks. On send, contextId continues a conversation; taskId resumes a paused task.`
+  - Piⁿ: `List agents, inspect cards, and send or manage text tasks. Use subscribe for progress on a running task. On send, contextId continues a conversation; taskId resumes a paused task.`
 
-### `engine/acp/content.mjs`, `engine/acp/session.mjs`, `engine/acp/worker.ts`
+### `engine/acp/content.mjs`, `engine/acp/session.mjs`, `engine/headless/worker.ts`
 
 - Preserve the origin of an ACP resource. This example includes a file and its text.
   - Upstream: None.

@@ -67,7 +67,7 @@ export function smokeDesktopRuntime(target, resources, files, metadata, base) {
         const { cached } = verifyRuntimeBaseline();
         await import('./engine/a2a/client.mjs');
         const commands = process.argv[1]
-          ? (await (await import('./engine/acp/catalog.mjs')).discover(process.argv[1], false)).commands
+          ? (await (await import('./engine/headless/catalog.mjs')).discover(process.argv[1], false)).commands
           : [];
         console.log(JSON.stringify({ cached, names: commands.map(item => item.name) }));
       `, dir === runtime ? options.cwd : ''], { cwd: dir }));

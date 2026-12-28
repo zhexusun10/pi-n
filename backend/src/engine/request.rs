@@ -26,6 +26,16 @@ pub enum PiRole {
 }
 
 impl PiRole {
+    /// Only nodes (including Direct) grant Pi general project trust. Give the
+    /// Planner's MCP loader just the selected root, never the fallback Home cwd.
+    pub(super) fn bind_project(self, command: &mut std::process::Command, project: Option<&Path>) {
+        let project = project.filter(|path| !path.as_os_str().is_empty());
+        command.arg(if self == Self::NodeAgent && project.is_some() { "--approve" } else { "--no-approve" });
+        if let (Self::Planner, Some(root)) = (self, project) {
+            command.env("PI_N_PLANNER_MCP_ROOT", crate::native::host_path(root));
+        }
+    }
+
     /// Pi resolves the loadout, including defaults, extension tools and MCP.
     /// Express role restrictions once, including for drafts promoted in place.
     pub(super) fn tool_args(self, requested: Option<&str>) -> Vec<&str> {

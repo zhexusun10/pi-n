@@ -1,11 +1,11 @@
 // Mount extension components inside the existing Pi session. Pi renders each
 // surface and dispatches keys. The workbench keeps its text editor and dialogs.
-import { overrideMethods } from './contracts/instance-methods.ts';
-import { Container, FooterDataProvider, type AgentSession, type PiKeybindings,
+import { Container, FooterDataProvider, type AgentSession, type ExtensionUIContext as UI, type PiKeybindings,
   type Component, type OverlayHandle } from './pi-compat.ts';
-import { SessionScreen, type Area } from './virtual-terminal.ts';
+import { createSessionScreen, type Area } from './virtual-terminal.ts';
 
-type UI = NonNullable<Parameters<AgentSession['bindExtensions']>[0]['uiContext']>;
+type Screen = ReturnType<typeof createSessionScreen>;
+type SurfaceMethods = Pick<UI, 'setStatus' | 'setWidget' | 'setHeader' | 'setFooter' | 'custom'>;
 type Mounted = Component & { dispose?(): void };
 type Listener = Parameters<UI['onTerminalInput']>[0];
 
@@ -13,8 +13,9 @@ function dispose(component?: Mounted) {
   try { component?.dispose?.(); } catch { /* Pi isolates extension cleanup errors. */ }
 }
 
-export function createSessionTui(session: AgentSession, ui: UI, bindings: PiKeybindings, listen: Listener) {
-  const screens = new Map<Area, SessionScreen>();
+export function createSessionTui(session: AgentSession, ui: Pick<UI, 'notify' | 'theme' | 'setStatus' | 'setWidget'>,
+  bindings: PiKeybindings, listen: Listener) {
+  const screens = new Map<Area, Screen>();
   const widgets = new Map<string, { area: Area; component: Mounted }>();
   const dialogs = new Set<Mounted>();
   const pending = new Set<() => void>();
@@ -52,7 +53,7 @@ export function createSessionTui(session: AgentSession, ui: UI, bindings: PiKeyb
   function get(area: Area) {
     let screen = screens.get(area);
     if (!screen) {
-      screen = new SessionScreen(area, error => {
+      screen = createSessionScreen(area, error => {
         clear(area);
         ui.notify(error instanceof Error ? error.message : String(error), 'error');
       });
@@ -60,24 +61,24 @@ export function createSessionTui(session: AgentSession, ui: UI, bindings: PiKeyb
       // A component can read live session state during render. Mirror Pi's
       // redraw on session activity, leaving throttling to TuiMainScreen.
       unsubscribe ??= session.subscribe(() => {
-        if (header.children.length || upper.children.length || pending.size) screens.get('above')?.requestRender();
-        if (footer.children.length || lower.children.length) screens.get('below')?.requestRender();
+        if (header.children.length || upper.children.length || pending.size) screens.get('above')?.tui.requestRender();
+        if (footer.children.length || lower.children.length) screens.get('below')?.tui.requestRender();
       });
-      for (const slot of area === 'above' ? [header, upper, dialog] : [lower, footer]) screen.addChild(slot);
-      screen.addInputListener(listen);
-      screen.start();
+      for (const slot of area === 'above' ? [header, upper, dialog] : [lower, footer]) screen.tui.addChild(slot);
+      screen.tui.addInputListener(listen);
+      screen.tui.start();
     }
-    return screen;
+    return screen.tui;
   }
 
   function unmount(area: Area, component?: Mounted) {
-    const screen = screens.get(area);
+    const screen = screens.get(area)?.tui;
     if (component && screen?.getFocusedComponent() === component) screen.setFocus(null);
     dispose(component);
     screen?.requestRender();
   }
 
-  function replace(slot: Container, area: Area, factory?: (screen: SessionScreen) => Mounted) {
+  function replace(slot: Container, area: Area, factory?: (screen: Screen['tui']) => Mounted) {
     if (closed) return;
     const old = slot.children[0];
     slot.clear();
@@ -85,15 +86,14 @@ export function createSessionTui(session: AgentSession, ui: UI, bindings: PiKeyb
     if (factory) slot.addChild(factory(get(area)));
   }
 
-  const { setWidget, setStatus } = ui;
-  const restore = overrideMethods(ui, {
+  const methods: SurfaceMethods = {
     setStatus(key, value) {
       if (closed) return;
       if (value === undefined) statuses.delete(key);
       else statuses.set(key, value);
       footerData?.setExtensionStatus(key, value);
-      screens.get('below')?.requestRender();
-      setStatus.call(ui, key, value);
+      screens.get('below')?.tui.requestRender();
+      ui.setStatus(key, value);
     },
     setWidget(key, content, options) {
       if (closed) return;
@@ -103,9 +103,9 @@ export function createSessionTui(session: AgentSession, ui: UI, bindings: PiKeyb
         (old.area === 'above' ? upper : lower).removeChild(old.component);
         unmount(old.area, old.component);
       }
-      if (typeof content !== 'function') return setWidget(key, content, options);
+      if (typeof content !== 'function') return ui.setWidget(key, content, options);
       // One namespace for GUI and native widgets, including placement changes.
-      if (!old) setWidget(key, undefined);
+      if (!old) ui.setWidget(key, undefined);
       const area = options?.placement === 'belowEditor' ? 'below' : 'above';
       const screen = get(area);
       const component = content(screen, ui.theme);
@@ -177,8 +177,9 @@ export function createSessionTui(session: AgentSession, ui: UI, bindings: PiKeyb
         void mount().catch(error => { if (clean()) reject(error); });
       });
     },
-  });
+  };
   return {
+    methods,
     request(request?: Record<string, unknown>) {
       if (!request) { for (const cancel of [...pending]) cancel(); return; }
       for (const screen of screens.values()) screen.accept(request);
@@ -189,7 +190,6 @@ export function createSessionTui(session: AgentSession, ui: UI, bindings: PiKeyb
       clear('above');
       clear('below');
       statuses.clear();
-      restore();
     },
   };
 }

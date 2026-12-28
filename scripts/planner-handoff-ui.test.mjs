@@ -785,6 +785,7 @@ test("a first-launch Planner sends only to its SSE admission and blocks missing 
     }
     const results = {
       bootstrap: { config, snapshot: empty, runs: [], conversations: [], dataPath: "/mock" },
+      extension_command: { instance: "home", draftId: "home", commands: [] },
       snapshot_if_changed: { version: body.version ?? "", snapshot: null, busy: true },
       list_plannings: [],
       get_file_changes: fixtureFileChanges(body), repository_status: { repository: config.repository, valid: true },

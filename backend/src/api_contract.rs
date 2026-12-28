@@ -501,6 +501,13 @@ pub(crate) struct HomeDisplay {
     pub graph: Vec<SessionComponent>,
 }
 
+#[derive(Serialize, TS)]
+pub(crate) struct DisplayRead<T> {
+    pub version: String,
+    pub scopes: Vec<String>,
+    pub display: Option<T>,
+}
+
 /// The native input stays inside the exact Pi process that suspended it.
 #[derive(Serialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -674,6 +681,7 @@ pub(crate) fn declarations() -> impl IntoIterator<Item = String> {
         PlannerRequest::decl(),
         SessionComponent::decl(),
         HomeDisplay::decl(),
+        DisplayRead::<HomeDisplay>::decl(),
         CommandOpening::decl(),
         Value::decl(),
         ErrorCode::decl(),

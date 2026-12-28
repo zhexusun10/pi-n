@@ -176,9 +176,11 @@ const XtermSurface: React.FC<XtermSurfaceProps & { Terminal: typeof XtermTermina
       onDataRef.current(data);
     });
 
-    const detachOutput = attachOutputListener(instanceId, (chunk) => {
-      term.write(chunk);
-    });
+    const pendingWrites = new Set<() => void>();
+    const detachOutput = attachOutputListener(instanceId, chunk => new Promise<void>(resolve => {
+      pendingWrites.add(resolve);
+      term.write(chunk, () => { pendingWrites.delete(resolve); resolve(); });
+    }));
 
     let rafId: number | null = null;
     const scheduleFit = () => {
@@ -203,6 +205,9 @@ const XtermSurface: React.FC<XtermSurfaceProps & { Terminal: typeof XtermTermina
       if (rafId !== null) cancelAnimationFrame(rafId);
       resizeObserver?.disconnect();
       detachOutput();
+      // A disposed renderer may never invoke its outstanding write callbacks.
+      for (const release of pendingWrites) release();
+      pendingWrites.clear();
       dataDisposable.dispose();
       term.dispose();
       terminalRef.current = null;

@@ -1,4 +1,5 @@
 //! Runtime messaging operations.
+use super::workspace_policy::NodeUpdate;
 use crate::model::RunPhase;
 use super::*;
 
@@ -290,7 +291,7 @@ impl Runtime {
         }) {
             return Err("No previous node session to continue; revise the plan instead".into());
         }
-        let standalone = self.validate_node_turn(node, true)? == TurnIntent::Standalone;
+        let standalone = self.validate_node_turn(node, NodeUpdate::Followup)? == TurnIntent::Standalone;
         self.sync_failed_node_models(Some(&[node.to_string()]))?;
         self.emit(EventKind::Invalidated {
             nodes: vec![node.into()],
@@ -390,7 +391,7 @@ impl Runtime {
     fn validate_node_turn(
         &self,
         node: &str,
-        allow_disjoint_publication: bool,
+        update: NodeUpdate,
     ) -> Result<TurnIntent, String> {
         if self
             .state
@@ -403,7 +404,8 @@ impl Runtime {
         if self.state.phase == RunPhase::Planning {
             return Err("Wait for planning to finish".into());
         }
-        if self.state.phase.owns_publication() && (!allow_disjoint_publication || !self.private_continuation_during_publication(node))
+        if self.state.phase.owns_publication()
+            && (update != NodeUpdate::Followup || !self.private_continuation_during_publication(node))
         {
             return Err("This node shares publication inputs or has no retained private workspace; wait for delivery or retry failed publication".into());
         }
@@ -433,17 +435,7 @@ impl Runtime {
         }) {
             return Err("Wait for running mergers in this branch before updating this node".into());
         }
-        let repository = resolve_repository(
-            &self.root,
-            self.state.config.as_ref().ok_or("Missing config")?,
-        )?;
-        let private = self.batch_workspaces() && self.state.graph.nodes.iter()
-            .find(|n| n.id == node).is_some_and(|n| self.dag_private_workspace(n));
-        if private && !workspace::is_standard_git(&repository) {
-            // Explicit node updates must not be blocked by live user edits;
-            // they only require the recorded source snapshot to still exist.
-            workspace::check_shadow_base(&repository, self.latest_source_head())?;
-        }
+        self.validate_graph_turn_workspace(node, update)?;
         Ok(TurnIntent::Graph)
     }
 

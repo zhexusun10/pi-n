@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { RequestError } from '@agentclientprotocol/sdk/unstable';
-import { commandOwners, discover, key, previewCommands, workerSelection } from './catalog.mjs';
-import { PiRpc } from './pi-rpc.mjs';
-import { directResult } from './result.mjs';
+import { ExecutionSession, compileControl } from '../headless/session.mjs';
+import { commandOwners, previewCommands } from '../headless/catalog.mjs';
+import { requestError } from './result.mjs';
 import { promptContent, replay, toolCall, Turn } from './content.mjs';
-import { claimWorker, enabledSettings } from './runtime.mjs';
+import { enabledSettings } from './runtime.mjs';
+import { runtimeDir } from './settings.mjs';
+import { saveMode } from './mode.mjs';
 
 const invalid = message => RequestError.invalidParams(undefined, message);
 const modes = [
@@ -17,41 +18,25 @@ const permissions = [
   { optionId: 'deny', name: 'Reject', kind: 'reject_once' },
 ];
 
-// Both adapters check the original message parts before flattening attachments.
-export function compileControl(text) {
-  const command = text.trim();
-  return command === '/retry-publication' ? command : undefined;
-}
-
-export class Session {
+export class Session extends ExecutionSession {
   skills = new Set();
 
   constructor(options, client) {
-    this.options = options;
-    this.id = options.id;
-    this.cwd = options.cwd;
-    this.mode = options.mode;
+    super({ ...options, adapter: 'acp' });
     this.client = client;
   }
 
-  // A different transport can reuse the turn lifecycle without enabling ACP
-  // or inheriting ACP's project trust, idle pool or tool permissions.
   settings() {
-    return enabledSettings();
+    return { ...enabledSettings(), workerDirectory: runtimeDir() };
   }
+
+  newTurn() { return new Turn(); }
 
   update(update) {
     return this.client.notify('session/update', { sessionId: this.id, update });
   }
 
-  event(event) {
-    if (event.type === 'extension_ui_request') {
-      if (event.method === 'setStatus' && event.statusKey === 'pi-n:acp:policy') this.policyReady = event.statusText === 'ready';
-      if (event.method === 'setStatus' && event.statusKey === 'pi-n:acp:rss') this.workerRss = Number(event.statusText);
-      if (['confirm', 'select', 'input', 'editor'].includes(event.method)) void this.dialog(event, this.rpc);
-    }
-    const turn = this.turn;
-    if (!turn) return;
+  onDirect(event, turn) {
     // Don't start the clock for worker startup, local commands or later model
     // requests. T3 keeps notices in the timeline, so report a past interval.
     if (event.type === 'turn_start' && this.options.notices && !turn.last && !turn.waitNotice) {
@@ -117,16 +102,16 @@ export class Session {
     await this.update({ sessionUpdate: 'available_commands_update', availableCommands: this.availableCommands });
   }
 
-  // Opening a picker or replaying a thread is metadata work, not a turn.
   async setup(transcript) {
-    const trusted = this.options.trusted || this.settings().trustProject;
-    const { models, availableModels, commands, initial, thinking } = await discover(this.cwd, trusted);
-    this.models = models;
+    let data;
+    try { data = await super.setup(transcript); }
+    catch (error) {
+      if (error.authRequired) throw RequestError.authRequired(undefined, error.message);
+      throw error;
+    }
+    const { availableModels, commands } = data;
     this.modelOptions = availableModels.map(({ modelId, name }) => ({ value: modelId, name }));
     this.hasThinking = availableModels.some(model => model._meta.reasoningEfforts);
-    const saved = transcript?.model;
-    const model = saved && models.get(key({ provider: saved.provider, id: saved.modelId }));
-    this.select(model || initial, transcript?.thinkingLevel ?? initial.preferred ?? thinking);
     this.directCommands = commands;
     return availableModels;
   }
@@ -139,11 +124,6 @@ export class Session {
     await this.publishCommands(this.mode === 'compile' ? [] : this.directCommands);
     return { configOptions: this.config(), modes: { currentModeId: this.mode, availableModes: modes },
       models: { currentModelId: this.model.modelId, availableModels } };
-  }
-
-  select(model, level) {
-    this.model = model;
-    this.thinking = model.levels.includes(level) ? level : model.fallback[level] ?? model.levels[0];
   }
 
   config() {
@@ -164,8 +144,9 @@ export class Session {
       if (model !== this.model) this.select(model, model.preferred ?? this.thinking);
     } else if (configId === 'mode' && modes.some(mode => mode.id === value)) {
       if (this.mode !== value) {
+        if (!this.options.probe) saveMode(this.cwd, this.id, value);
         this.mode = value;
-        if (value === 'compile') void this.release()?.catch(() => {});
+        void this.release()?.catch(() => {});
         if (value === 'direct') this.directCommands = previewCommands(this.directCommands.filter(item => item.source));
         if (!initial) void this.publishCommands(value === 'compile' ? [] : this.directCommands).catch(() => {});
       }
@@ -174,86 +155,36 @@ export class Session {
     return { configOptions: this.config() };
   }
 
-  async acquire(turn, localCommand) {
-    await this.closing;
-    const settings = this.settings();
-    const trusted = this.options.trusted || settings.trustProject;
-    const selection = workerSelection();
-    if (this.rpc && (this.rpc.error || this.trusted !== trusted || this.workerSelection !== selection ||
-        !this.lease.wake(settings.maxWorkers))) await this.release();
-    turn.cancellation.signal.throwIfAborted();
-    const starting = !this.rpc;
-    if (starting) {
-      if (this.options.file && !existsSync(this.options.file)) throw RequestError.sessionNotFound(this.id);
-      this.lease = await claimWorker(settings.maxWorkers, settings.workerDirectory);
-      this.trusted = trusted;
-      this.workerSelection = selection;
-      this.policyReady = false;
-      if (turn.cancellation.signal.aborted) {
-        await this.release();
-        turn.cancellation.signal.throwIfAborted();
-      }
-      const rpc = this.rpc = new PiRpc({ ...this.options, trusted },
-        event => { if (this.rpc === rpc) this.event(event); },
-        error => { if (this.rpc === rpc) this.turn?.settled.reject(error); });
+  async onCommands(commands, localCommand) {
+    await this.publishCommands(commands);
+    if (localCommand && !commands.some(command => command.name === localCommand && command.source === 'extension')) {
+      throw invalid(`/${localCommand} requires ${commandOwners.get(localCommand).name}. Enable it in Piⁿ Settings → Extensions.`);
     }
-    // A reused worker may have reloaded its extensions. Pi would send an
-    // unknown slash command to the model, so check the live registry first.
-    if (starting || localCommand) {
-      const { commands } = await this.rpc.request('get_commands');
-      await this.publishCommands(commands);
-      if (localCommand && !commands.some(command => command.name === localCommand && command.source === 'extension')) {
-        throw invalid(`/${localCommand} requires ${commandOwners.get(localCommand).name}. Enable it in Piⁿ Settings → Extensions.`);
-      }
-    }
-    const state = await this.rpc.request('get_state');
-    // Pi can keep running after a broken extension. Fail closed without the approval hook.
-    if (!this.policyReady || state.sessionId !== this.id) throw new Error('Piⁿ ACP worker identity or policy mismatch');
-    this.sessionFile = state.sessionFile;
-    if (key(state.model) !== this.model.modelId) {
-      await this.rpc.request('set_model', { provider: this.model.provider, modelId: this.model.id });
-    }
-    if (state.thinkingLevel !== this.thinking || key(state.model) !== this.model.modelId) {
-      await this.rpc.request('set_thinking_level', { level: this.thinking });
-    }
-    return this.rpc;
   }
 
-  async usage() {
-    const { contextUsage, cost, tokens } = await this.rpc.request('get_session_stats');
-    if (contextUsage?.tokens != null) {
-      await this.update({ sessionUpdate: 'usage_update', used: contextUsage.tokens, size: contextUsage.contextWindow,
+  async reportUsage(tokens, context, cost) {
+    if (context?.tokens != null && context.window) {
+      await this.update({ sessionUpdate: 'usage_update', used: context.tokens, size: context.window,
         ...(cost > 0 ? { cost: { currency: 'USD', amount: cost } } : {}) });
     }
     return { totalTokens: tokens.total, inputTokens: tokens.input, outputTokens: tokens.output,
-      cachedReadTokens: tokens.cacheRead, cachedWriteTokens: tokens.cacheWrite };
+      cachedReadTokens: tokens.cacheRead, cachedWriteTokens: tokens.cacheWrite,
+      ...(tokens.reasoning ? { thoughtTokens: tokens.reasoning } : {}) };
   }
 
-  async compile(input, turn) {
-    await this.closing;
-    const signal = turn.cancellation.signal;
-    signal.throwIfAborted();
+  async authorizeCompile(command, signal) {
     this.settings();
-    // The client grants one turn, not individual node tools. Supervised can
-    // decline before Planner starts; graph approval itself belongs to Runtime.
-    const allowed = await this.permission({ toolCallId: randomUUID(), kind: 'execute', name: 'compile',
-      title: 'Run Piⁿ Compile: Planner and all graph nodes may run commands and change files',
-      rawInput: { cwd: this.cwd, autoApprove: true } }, signal);
-    if (!allowed) return { stopReason: 'cancelled' };
-    const { runCompile } = await import('./compile.mjs');
-    signal.throwIfAborted();
-    const settings = this.settings();
-    const lease = await claimWorker(settings.maxWorkers, settings.workerDirectory);
-    if (signal.aborted) {
-      lease.release();
-      signal.throwIfAborted();
-    }
-    this.lease = lease;
-    this.compileTask = runCompile(this, input, turn, this.options.trusted || settings.trustProject);
-    try {
-      const stopReason = await this.compileTask;
-      return { stopReason: signal.aborted ? 'cancelled' : stopReason };
-    } finally { this.compileTask = undefined; }
+    if (commandOwners.get(command)?.factory === 'timeout') throw invalid(`/${command} is only available in ACP Direct mode.`);
+    const servers = this.options.mcpServers.map(server => server.name);
+    return this.permission({ toolCallId: randomUUID(), kind: 'execute', name: 'compile',
+      title: 'Run Piⁿ Compile: Planner and graph nodes may run commands and change files' +
+        (servers.length ? '; Planner may use client MCP: ' + servers.join(', ') : ''),
+      rawInput: { cwd: this.cwd, autoApprove: true, plannerMcp: servers } }, signal);
+  }
+
+  async onCompile(event, input, turn) {
+    const { plannerEvent } = await import('./compile.mjs');
+    await plannerEvent(this, input, turn, event);
   }
 
   prepare(prompt) {
@@ -276,85 +207,27 @@ export class Session {
     return this.run(this.prepare(prompt), { signal });
   }
 
-  async run({ command, skill, control, ...input }, { signal, userMessageId }) {
-    const turn = this.turn = new Turn();
-    turn.userMessageId = userMessageId;
-    // A child can exit during startup, before the prompt receipt exists.
-    turn.settled.promise.catch(() => {});
-    const cancel = () => this.cancel();
-    signal?.addEventListener('abort', cancel, { once: true });
+  prepareDirect(input, command, skill) {
+    // Pi separates extension commands from arguments at the first ASCII space.
+    if (command) input.message = input.message.replace(/^\/(\S+)\s+/, '/$1 ');
+    // Resolve against the live registry after binding package extensions.
+    if (skill && this.skills.has(skill)) input.message = input.message.replace(/^\/?\$/, '/skill:');
+  }
+
+  async run(input, options) {
+    try { return await super.run(input, options); }
+    catch (error) { throw requestError(error); }
+  }
+
+  async finishTurn(turn) {
+    clearTimeout(turn.waitNotice);
     try {
-      if (signal?.aborted) return { stopReason: 'cancelled' };
-      if (this.mode === 'compile') {
-        // ACP v2 acknowledges insertion before reporting an execution error.
-        if (commandOwners.get(command)?.factory === 'timeout') throw invalid(`/${command} is only available in ACP Direct mode.`);
-        return await this.compile({ ...input, control }, turn);
+      if (turn.history && turn.calls.size) {
+        const { finishPlannerCalls } = await import('./compile.mjs');
+        finishPlannerCalls(turn);
       }
-      // A disabled bundled command must never fall through to a same-name
-      // prompt template or a provider. /bg can also be owned by Code Mode.
-      const rpc = await this.acquire(turn, command);
-      turn.cancellation.signal.throwIfAborted();
-      // Pi separates extension commands from arguments at the first ASCII space.
-      if (command) input.message = input.message.replace(/^\/(\S+)\s+/, '/$1 ');
-      // Resolve against the live registry after binding package extensions.
-      if (skill && this.skills.has(skill)) input.message = input.message.replace(/^\/?\$/, '/skill:');
-      // RPC acknowledges preflight, NOT completion. Wait through tools, retries and /goal.
-      const receipt = rpc.request('prompt', input).then(({ disposition }) => {
-        if (disposition === 'handled') turn.settled.resolve(false);
-        else if (turn.cancellation.signal.aborted) rpc.send({ type: 'abort' });
-        return disposition;
-      });
-      const [disposition, aborted] = await Promise.all([receipt, turn.settled.promise]);
-      const stopReason = directResult(turn, disposition, aborted);
-      if (stopReason === 'cancelled') return { stopReason };
-      const usage = await this.usage();
-      return turn.cancellation.signal.aborted ? { stopReason: 'cancelled' } : { stopReason, usage };
-    } catch (error) {
-      if (turn.cancellation.signal.aborted) return { stopReason: 'cancelled' };
-      if (error instanceof RequestError) throw error;
-      throw RequestError.internalError(undefined, error.message);
     } finally {
-      clearTimeout(turn.waitNotice);
-      signal?.removeEventListener('abort', cancel);
-      // A worker can exit on close without sending turn_end or agent_settled.
       for (const update of turn.finishCalls()) await this.update(update).catch(() => {});
-      if (this.sessionFile && existsSync(this.sessionFile)) this.options.file = this.sessionFile;
-      this.turn = undefined;
-      this.idleSince = Date.now();
-      let settings;
-      try { settings = this.settings(); } catch { /* Disabled mid-turn. */ }
-      if (this.rpc && !this.rpc.error && this.policyReady && settings?.idleMinutes && !this.closed) {
-        const lease = this.lease;
-        lease.park(() => { if (this.lease === lease && !this.turn) void this.release()?.catch(() => {}); });
-      } else await this.release();
     }
-  }
-
-  cancel() {
-    if (!this.turn || this.turn.cancellation.signal.aborted) return;
-    this.turn.cancellation.abort();
-    this.rpc?.send({ type: 'abort' });
-  }
-
-  releaseIfIdle(settings) {
-    if (!this.turn && this.rpc && (!settings || !this.lease.held(settings.maxWorkers) ||
-        this.trusted !== (this.options.trusted || settings.trustProject) ||
-        Date.now() - this.idleSince >= settings.idleMinutes * 60000)) void this.release()?.catch(() => {});
-  }
-
-  release() {
-    const { rpc, lease } = this;
-    if (!lease) return this.closing;
-    this.lease = this.rpc = undefined;
-    this.workerRss = 0;
-    return this.closing = (rpc?.close() ?? this.compileTask?.catch(() => {}) ?? Promise.resolve()).finally(() => lease.release());
-  }
-
-  close() {
-    this.closed = true;
-    this.cancel();
-    // RPC unsubscribe on EOF can suppress the final agent_settled frame.
-    this.turn?.settled.resolve(true);
-    return this.release();
   }
 }

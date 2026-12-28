@@ -145,7 +145,7 @@ Shared repairs can reuse both the revision and an empty head.
 `model/outcome.rs` derives `turnOutcome` from ordered evidence, both live
 and after restart. Browser, Compile adapters and Ambient Hooks use that
 decision. A late cancellation during teardown cannot rewrite a terminal
-result. Pi-only Direct has no Run; `engine/acp/result.mjs` maps Pi's
+result. Pi-only Direct has no Run; `engine/headless/result.mjs` maps Pi's
 disposition instead.
 
 Only `turnOutcome.notification` authorizes a completion notice. Deduplicate
@@ -174,6 +174,42 @@ has its own outcome. ACP and A2A Compile wait for execution, write-back
 and review before returning, even when the workbench can already report
 delivery.
 
+`engine/headless` owns worker leases, turn settlement and the native stdio
+session. A Compile process binds one workspace, conversation, trust policy
+and set of client MCP servers. Only a fresh Planner receives the private
+MCP bootstrap on stdin. ACP projects assistant and tool events for replay;
+A2A consumes the underlying events directly, emitting progress separately
+from the final answer. The listener commits an A2A message receipt before
+allowing the corresponding worker to execute. Restart fails unfinished
+tasks rather than resubmitting side effects.
+
+## Desktop shell
+
+The shell registers the process owner and its updater shutdown guard before
+returning from setup. PATH and Git discovery, process launch and the readiness
+handshake run on a worker. `backend_url` waits off the window thread. Only an
+explicit Retry sends `restart: true`; it joins an active attempt, returns a
+healthy child's URL, or replaces a failed launch or a confirmed exited child.
+A failed liveness query is not proof of exit. Shutdown closes admission and
+waits for any in-flight child to be released. A restart never retries a write.
+
+The main WebView sends images to the shell as a binary packet: one dialog
+flag byte, a little-endian u16 UTF-8 filename length, name, then up to 32 MiB
+of image bytes. The shell validates the type and destination. For the same
+immutable Blob it can also accept an opaque reference to its own previous
+write. The last 16 grants expire after ten minutes; no arbitrary source path
+is accepted. Only an explicit miss before a save/open permits a byte upload.
+
+Each desktop PTY has a private ordered Tauri Channel. A native writer batches
+up to 64 KiB or 3 ms of bytes; at eight unacknowledged batches it stalls that
+reader, not other terminals. The WebView acknowledges every four processed
+batches. Exit travels on the same channel after the final bytes. Page reload
+retires the old generation before scheduling process-tree cleanup. The HTTP
+terminal uses its own base64 cursor stream, not the desktop channel.
+
+See [Windows native acceptance](../../scripts/native-acceptance/README.en.md)
+for the isolated launch, IPC latency and process-resource measurements.
+
 ## Browser transport
 
 `server::protocol::typescript` combines command contracts, wire types and
@@ -201,6 +237,9 @@ the registration or owning type, then follow the [API review procedure](api.md#c
   with 415 before receipt lookup. Report it without retrying. This checks
   compatibility, not authorization.
   Only current responses can supply `X-Pi-N-Instance` or event capability.
+  POST responses forbid HTTP storage. Leave the fetch cache mode at its
+  default so desktop browsers can reuse CORS preflight permission for five
+  minutes; every actual request still passes the full admission checks.
   Callers needing an epoch share a read-only `operation_epoch` probe.
   A new epoch retires old reads even at the same URL.
 - `src/services/backend/metadata.ts` handles independent JSON commands
@@ -268,6 +307,16 @@ permissions or provide delta bases.
 
 ### Reads and updates
 
+For a metadata write or startup, an optional `observation` on the Run
+supplies its version and activity. Only the winning publication can install
+the cursor. `Runtime::capture_snapshot` takes an immutable copy and its
+projection cache slot under the same lock. The writer can serialize it
+after handoff. A read at that version shares the same projection, and a
+late reply cannot fill the next version's slot. A writer advancing before
+serialization finishes can skip that delta base without waiting. Strip
+the observation before applying any delta. New hints and reads superseded
+by the write still require reconciliation.
+
 A named metadata `snapshot` can request `withVersion: true`. A versioned
 reply uses the `snapshot_if_changed` envelope. A busy owner may return
 plain metadata for that read. Only a winning read can install its version. A busy poll
@@ -298,6 +347,12 @@ keeping the highest byte count and any terminal flag. Queue overflow closes
 affected streams. On open and reconnect, `conversation_revisions` reconciles
 sidebar watermarks. Startup uses `list_plannings` with `activeOnly: true`
 for published attempts; the selected Run still needs confirmation.
+
+The page budgets one HTTP/1.1 connection each for runtime events, terminal
+output and TUI paints, at most two for concurrent Planner streams, leaving
+room for short requests. A detached Planner closes its reader only after
+validated admission and follows its original operation receipt, never
+resubmitting the goal. A full admission budget rejects before dispatch.
 
 Retiring a connection closes the stream and invalidates queued callbacks,
 polls and notification reads, even on port reuse. Hiding a view stops
@@ -610,6 +665,13 @@ discovered ones. After approval the host refreshes those paths before
 Pi reloads its loader. Reload retains the session's selected factories
 while picking up project resources and Pi exclusions.
 
+The Planner keeps `--no-approve` for project extensions, skills and settings.
+For a selected workbench project, the launcher binds `PI_N_PLANNER_MCP_ROOT`
+to the project directory. Only the MCP loader uses that grant, and only
+when the session's cwd matches. Home, idle commands and Run launches use
+the same rule. An unbound Home gets no grant. ACP Compile requires project
+trust for both Planner and node project MCP. The Merger never mounts MCP.
+
 ### Tool selection
 
 `tool-registry.ts` coordinates live selection and request declarations.
@@ -841,6 +903,24 @@ operations when they provide the same guarantees.
 unwinds in reverse order, restoring descriptors only where the binding
 still owns them. Public method overrides are reviewed separately.
 
+The workbench composes a new `ExtensionUIContext` per runner instead of
+patching Pi's RPC context. Startup prompts release their temporary stdin
+reader on handoff or replacement. A bind or reload can only activate or
+release its own editor. A rejected startup disposes its components, even
+when the next binding is already running.
+
+The [virtual terminal](../../engine/virtual-terminal.ts) is the only adapter
+that delegates to protected Pi renderer hooks. Within Pi's scheduled frame,
+`createSessionScreen` calls `super.resetRenderState()` and `super.doRender()`
+so a reconnect can start with any frame, including the hardware cursor
+column missing from the public snapshot. A public replacement must preserve
+frame throttling and capture the full paint without scheduling a second one.
+The check reviews subclass overrides separately from writes to Pi objects.
+Only direct calls to the two protected methods are permitted, not renderer
+state access or extracted methods. Terminal start and stop own input
+availability; the screen's start hook prevents a retired generation from
+reattaching its process listeners or painting over its replacement.
+
 ### Session policies
 
 **Reading Pi history.** `SessionManager.open` can modify a file. The
@@ -1022,8 +1102,10 @@ The projection stores journal positions rather than copies of messages.
 Checkpoint restoration folds the retained prefix as well as the suffix.
 The database enforces one payload per turn and one binding per dispatch.
 The journal pairs each binding with the matching `Started` in the same
-transaction. Competing retries cannot take the same deferred input.
-If the writer cannot be read, admission stops before claiming queued input.
+transaction. Only a new binding can claim queue entries; a continuation
+or exact retry cannot consume them. Competing retries cannot take the
+same deferred input. If an existing writer or fork source is unavailable,
+admission stops before claiming queued input.
 Empty continuations advance the active session without claiming a new
 input. An attempt's failure kind, PID and output length do not drive
 delivery, and recovery does not parse worker logs.
@@ -1045,8 +1127,11 @@ to the current execution; that launch ID is not a turn ID. Planner and
 steer admissions have separate identities.
 
 Recovery checks the receipt at the correct writer cursor even after
-delivery. A conflicting row, missing confirmed receipt, progress without
-a receipt, or broken replay edge fails closed. A late matching receipt
+delivery. The same suffix reader checks both channels: exactly one
+opening receipt must remain on the active path to Pi's current leaf.
+Steers may follow it without acquiring a second opening identity.
+A conflicting row, missing confirmed receipt, progress without a
+receipt, or broken replay edge fails closed. A late matching receipt
 prevents replay; the worker rechecks the writer seal after preparation.
 A missing writer with prior activity blocks retry before a new attempt
 can claim messages. A never-created opening or fork can be rebuilt.
@@ -1339,7 +1424,7 @@ cargo test --manifest-path backend/Cargo.toml --features fixture --lib recover_s
 
 | Boundary | Targeted examples |
 | --- | --- |
-| Dependencies and Pi access | `scripts/repo-contracts.test.mjs`: `Run replay depends`, `scheduling decisions`, `browser HTTP and IPC`. `scripts/engine-boundaries.test.mjs`: `private Pi members`, `public Pi methods`, `CLI links follow`. |
+| Dependencies and Pi access | `scripts/repo-contracts.test.mjs`: `Run replay depends`, `scheduling decisions`, `browser HTTP and IPC`. `scripts/engine-boundaries.test.mjs`: `private Pi members`, `Pi inheritance`, `public Pi methods`, `CLI links follow`. |
 | Store admission and integrity | Rust `--lib`: `store::schema::`, `store::settings::`, `store::checkpoint::`, `unsupported_checkpoint_is_reported`, `run_heads_`. |
 | Controls, review and partial dispatch | Rust `--features fixture --lib`: `model::decisions::`, `capabilities::tests::`, `post_task_review_passive_message`, `partial_graph_dispatch_drains`. |
 | Snapshots and receipts | Rust `--features fixture --lib`: `browser_poll_`, `operation_receipts_`. `scripts/api-protocol.test.ts`: `Graph controls`, `a truncated 409`, `never infers admission`. |

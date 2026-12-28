@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { BROWSER_API_MEDIA_TYPE } from "../../src/services/apiContract.generated.ts";
 import { executionFixture } from "./execution.ts";
 import { fixtureConfig } from "./run-snapshot.ts";
@@ -52,6 +53,13 @@ export function fixtureTrace(snapshot) {
 
 function fixtureResult(command, request, result) {
   if (!result || typeof result !== "object") return result;
+  if (command === "session_ui" && !Object.hasOwn(result, "display")) {
+    const { operation, version: previous } = request.postDataJSON();
+    if (operation === "home" || operation === "run") {
+      const version = createHash("sha256").update(JSON.stringify(result)).digest("hex");
+      return { version, scopes: ["fixture"], display: version === previous ? null : result };
+    }
+  }
   if (command === "get_planning") return summary(result);
   if (command === "list_plannings" && Array.isArray(result)) return result.map(summary);
   if (command === "history") {

@@ -106,7 +106,7 @@ export function useSettings(workspace: WorkspaceStore, stateRunId: string) {
   }
 
   return {
-    config, setConfig, defaultSettings, setDefaultSettings, repoInfo, envOverrides, setEnvOverrides,
+    config, setConfig, defaultSettings, setDefaultSettings, repoInfo, envOverrides,
     dataPath, setDataPath, previousDataPath, dismissDataNotice, isBootstrapReady, setIsBootstrapReady, acceptedSettingsRef, displayedRunIdRef,
     stateRunId, restore, bindDiscovered, selectRepository, selectConversation, snapshotModelConfig,
   };

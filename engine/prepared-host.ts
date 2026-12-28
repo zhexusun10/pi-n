@@ -115,6 +115,10 @@ function validateBinding(value: any, role: string, cwd: string): asserts value i
   if (role !== 'node' && value.environment.PI_N_AGENT_KIND != null) {
     throw new Error('Only Node roles may bind a node agent identity');
   }
+  const mcpRoot = value.environment.PI_N_PLANNER_MCP_ROOT;
+  if (mcpRoot != null && (role !== 'planner' || !isAbsolute(mcpRoot) || !samePath(mcpRoot, cwd))) {
+    throw new Error('Invalid Planner MCP project');
+  }
   for (const key of ['PI_N_WORKSPACE_ROOT', 'PI_N_ORIGINAL_ROOT', 'PI_N_SOURCE_ALIAS']) {
     if (!value.environment[key] || !samePath(value.environment[key], cwd)) throw new Error(`Invalid ${key}`);
   }
@@ -132,7 +136,7 @@ export function applySourceBinding(binding: unknown, role: string, cwd: string):
 }
 
 // Do not inherit an outer Run's identity into a new source process.
-export function clearRunBinding() {
+function clearRunBinding() {
   for (const key of parentSessionEnvironment) delete process.env[key];
 }
 

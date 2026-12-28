@@ -88,7 +88,7 @@ export interface Results {
   EpochHeaderNull: null;
   OperationStatus: Wire.OperationStatus;
   Bootstrap: Wire.Bootstrap;
-  SettingsBootstrap: Omit<Wire.Bootstrap, "snapshot"> & { snapshot: Wire.Snapshot | null };
+  SettingsResult: Wire.SettingsResult;
   ConversationRevisions: (number | null)[];
   ConversationSearch: Wire.ConversationSearchResponse;
   Snapshot: Wire.Snapshot;
@@ -126,8 +126,8 @@ export interface Results {
   WebSearchSettings: WebSearchSettings;
   CommandCatalogOrExpiredDraft: (PiCommandCatalog & { draftExpired?: false; draftId?: string }) | { draftExpired: true };
   ExtensionJobStatus: Job;
-  HomeDisplay: Wire.HomeDisplay;
-  SessionDisplay: Wire.SessionComponent[];
+  HomeDisplay: Wire.DisplayRead<Wire.HomeDisplay>;
+  SessionDisplay: Wire.DisplayRead<Wire.SessionComponent[]>;
   EditorResult: import("../../engine/contracts/editor").EditorResult | null;
   PendingCommandOpening: Wire.CommandOpening | null;
   ExtensionJobEvents: Job & { events: ExtensionUIRequest[]; error?: string; opening?: Wire.CommandOpening };

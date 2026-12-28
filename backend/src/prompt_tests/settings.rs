@@ -336,7 +336,9 @@ fn save_config_updates_bootstrap_and_persists() {
     service.driving.store(true, Ordering::SeqCst);
     let updated = save_config(new_config.clone(), &service).unwrap();
     service.driving.store(false, Ordering::SeqCst);
-    assert_eq!(updated.snapshot, wire);
+    assert!(updated.snapshot.is_null(), "a global save never borrows a Run");
+    let boot = bootstrap(&service, false).unwrap();
+    assert_eq!(boot.snapshot, wire);
     {
         let runtime = service.runtime.lock().unwrap();
         assert_eq!(runtime.snapshot_version(), version);
@@ -349,11 +351,11 @@ fn save_config_updates_bootstrap_and_persists() {
     assert_eq!(updated.config.thinking_level, "high");
     assert!(updated.config.auto_approve);
     assert_eq!(
-        updated.effective_role_models.get("planner").unwrap(),
+        boot.effective_role_models.get("planner").unwrap(),
         "openai/gpt-4o"
     );
     assert_eq!(
-        updated.effective_role_models.get("nodeAgent").unwrap(),
+        boot.effective_role_models.get("nodeAgent").unwrap(),
         "openai/gpt-4o"
     );
 

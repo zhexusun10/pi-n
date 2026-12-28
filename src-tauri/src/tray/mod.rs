@@ -106,11 +106,17 @@ fn quit_windows_app(app_handle: &tauri::AppHandle) {
     if let Some(tray_state) = app_handle.try_state::<WindowsTrayState>() {
         tray_state.mark_quitting();
     }
-    let _ = app_handle.remove_tray_by_id(WINDOWS_TRAY_ID);
     if let Some(state) = app_handle.try_state::<BackendState>() {
-        state.shutdown();
+        state.begin_shutdown();
     }
-    app_handle.exit(0);
+    let _ = app_handle.remove_tray_by_id(WINDOWS_TRAY_ID);
+    let handle = app_handle.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(state) = handle.try_state::<BackendState>() {
+            state.shutdown();
+        }
+        handle.exit(0);
+    });
 }
 
 #[cfg(target_os = "windows")]

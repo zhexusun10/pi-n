@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { RequestError } from '@agentclientprotocol/sdk/unstable';
 import { resolveAgentDir } from '../agent-dir.mjs';
 import { declarations, extensionRevision } from '../extension-manifest.mjs';
 import { enabledFor, readExtensionPreferences } from '../extension-preferences.mjs';
@@ -59,8 +58,7 @@ export async function discover(cwd, trusted) {
     const _meta = levels.length > 1 ? { reasoningEfforts: levels.map(value => ({ value })) } : { supportsReasoningEffort: false };
     availableModels.push({ modelId, name: `${model.name || model.id} (${model.provider})`, _meta });
   }
-  if (!models.size) throw RequestError.authRequired(undefined,
-    'No visible model. Sign in or enable a model in Piⁿ Settings → Providers.');
+  if (!models.size) throw Object.assign(new Error('No visible model. Sign in or enable a model in Piⁿ Settings → Providers.'), { authRequired: true });
   const resources = [
     ...data.templates.filter(item => !commandOwners.has(item.name)).map(({ name, description }) => ({ name, description, source: 'prompt' })),
     ...data.skills.map(skill => ({ source: 'skill', name: `skill:${skill.name}`, description: skill.description })),

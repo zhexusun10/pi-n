@@ -7,23 +7,8 @@ import { controlLine } from '../prepared-host.ts';
 import { createBashTimeoutBridge } from '../bash-timeout.ts';
 import { toolObservation } from '../tool-scope.ts';
 import { runPiCli, runPiCommandCli } from '../pi-cli-services.ts';
-import { validateMcpServerConfig, writeRawStdout, type ExtensionAPI, type InlineExtension } from '../pi-compat.ts';
-
-function literalValues(entries: { name: string; value: string }[]) {
-  // Pi's mcp.json syntax can execute !commands or expand ${VAR}. ACP sends literals.
-  return Object.fromEntries(entries.map(({ name, value }) => [name,
-    value.replaceAll('$', () => '$$').replace(/^!/, () => '$!')]));
-}
-
-function clientServer(server: McpServer) {
-  const raw = 'command' in server
-    ? { command: server.command, args: server.args, env: literalValues(server.env) }
-    : server.type === 'http' ? { url: server.url, headers: literalValues(server.headers) } : null;
-  if (!raw) throw new Error('Unsupported ACP MCP transport');
-  const config = validateMcpServerConfig(server.name, { ...raw, exposure: 'direct' });
-  if (typeof config === 'string') throw new Error(`Invalid ACP MCP server: ${server.name}`);
-  return { name: server.name, config };
-}
+import { writeRawStdout, type ExtensionAPI, type InlineExtension } from '../pi-compat.ts';
+import { clientMcp } from './client-mcp.ts';
 
 // Match Pi's declared tools plus tools reached through Code Mode / tool
 // search. Never export schemas, instructions, server addresses or credentials.
@@ -54,7 +39,6 @@ export async function runAcpWorker(args: string[]) {
   const { mcpServers, v2, a2a } = JSON.parse(line) as {
     mcpServers: McpServer[]; v2: boolean; a2a?: 'catalog' | 'turn';
   };
-  const servers = mcpServers.map(clientServer);
   const policy: InlineExtension = {
     name: 'pi-n-acp',
     factory(pi) {
@@ -90,9 +74,7 @@ export async function runAcpWorker(args: string[]) {
   });
   // MCP registration errors must never prevent the approval hook from loading.
   const extensions: InlineExtension[] = [policy];
-  if (servers.length) extensions.push({ name: 'pi-n-acp-mcp', factory(pi) {
-    for (const { name, config } of servers) pi.registerMcpServer(name, config);
-  } });
+  if (mcpServers.length) extensions.push(clientMcp(mcpServers));
   const load: typeof discover = async context => {
     const resources = await discover(context);
     resources.extensionFactories.push(...extensions);

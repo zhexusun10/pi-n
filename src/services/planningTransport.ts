@@ -3,13 +3,19 @@ import { t } from '../i18n';
 import { isCurrentApiResponse, probeDesktopBackendError } from './apiBase';
 import { apiOperation, recoverOperationResponse, type PendingAdmission } from './apiClient';
 import { isTauriDesktop } from './desktopPlatform';
-import { withRequestTimeout } from './requestTimeout';
+import { combineAbortSignals, withRequestTimeout } from './requestTimeout';
 import { PlanningNotDispatchedError } from './planningErrors';
 import { sseFrames } from './sseFrames';
 
+// HTTP/1.1: one shared event stream, one terminal, one TUI and a
+// reserved short-request slot leave two simultaneous Planner readers.
+// Never queue a stale write or evict a submission before admission.
+const plannerReaders = new Set<AbortController>();
+const maxPlannerReaders = 2;
+
 /** One streaming write. Only a lost transport can switch to receipt reads;
  * a consumer returning or throwing closes the iterator, never retries the POST. */
-export function postPlanningStream(body: ApiRequest<'plan_goal_stream'>, signal: AbortSignal | undefined, pending: PendingAdmission) {
+export function postPlanningStream(body: ApiRequest<'plan_goal_stream'>, signal: AbortSignal | undefined, pending: PendingAdmission, detached?: AbortSignal) {
   const operation = apiOperation('plan_goal_stream', body);
   const { requestId } = operation;
   const idleMs = 45_000;
@@ -20,8 +26,19 @@ export function postPlanningStream(body: ApiRequest<'plan_goal_stream'>, signal:
     body: await response.json().catch(() => null),
   });
 
+  const reader = new AbortController();
+  const handoff = () => reader.abort();
+  const admitted = () => {
+    if (detached?.aborted) handoff();
+    else detached?.addEventListener('abort', handoff, { once: true });
+  };
+
   async function* receive() {
     let response: Response | undefined, error: unknown;
+    if (plannerReaders.size >= maxPlannerReaders) {
+      throw new PlanningNotDispatchedError(new Error(t('后端正在处理过多操作，请稍后重试。')));
+    }
+    plannerReaders.add(reader);
     try {
       // Keep JSON replays under the header deadline, including their body.
       // For SSE the reader takes over cancellation and the per-packet deadline.
@@ -35,9 +52,16 @@ export function postPlanningStream(body: ApiRequest<'plan_goal_stream'>, signal:
       }
       response = opened;
       if (!response.body) throw new Error(t('浏览器不支持流式响应读取'));
-      yield* sseFrames(response.body, idleMs, idleMessage, signal);
+      // Handoff cancels only the SSE reader. Recovery below keeps the
+      // original token and the independent caller cancellation signal.
+      yield* sseFrames(response.body, idleMs, idleMessage, combineAbortSignals(reader.signal, signal));
       error = new Error(t('规划连接已结束，但未收到完成结果。请刷新检查规划记录后重试。'));
     } catch (cause) { error = cause; }
+    finally {
+      plannerReaders.delete(reader);
+      detached?.removeEventListener('abort', handoff);
+      reader.abort();
+    }
 
     signal?.throwIfAborted();
     if (!operation.dispatched) throw new PlanningNotDispatchedError(error);
@@ -48,12 +72,12 @@ export function postPlanningStream(body: ApiRequest<'plan_goal_stream'>, signal:
       yield receipt instanceof Response ? await reply(receipt) : { outcome: receipt };
       return;
     }
-    if (response && isTauriDesktop() && isCurrentApiResponse(response)) {
+    if (!detached?.aborted && response && isTauriDesktop() && isCurrentApiResponse(response)) {
       try { error = await probeDesktopBackendError(error, signal) ?? error; }
       finally { signal?.throwIfAborted(); }
     }
     if (error instanceof Error && Object.isExtensible(error)) Object.assign(error, { requestId, operationId, outcomeUnknown: true });
     throw error;
   }
-  return { requestId, get operationId() { return operation.operationId; }, events: receive() };
+  return { requestId, admitted, get operationId() { return operation.operationId; }, events: receive() };
 }

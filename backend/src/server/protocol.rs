@@ -24,6 +24,7 @@ fn declarations() -> impl Iterator<Item = String> {
     wire_contract::declarations().into_iter().chain([
         crate::session_branch::conversation::Checkpoint::decl(),
         Bootstrap::decl(),
+        super::graph_config::SettingsResult::decl(),
         crate::native::HostPreflight::decl(),
         crate::environment::Capabilities::decl(),
         workspace::WorkspaceDirectory::decl(),

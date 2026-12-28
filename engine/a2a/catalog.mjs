@@ -1,4 +1,4 @@
-import { PiRpc } from '../acp/pi-rpc.mjs';
+import { PiRpc } from '../headless/pi-rpc.mjs';
 
 const priority = ['codemode', 'bash', 'read', 'edit', 'write', 'web_search'];
 

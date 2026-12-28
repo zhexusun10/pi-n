@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { resetApiBaseForTest } from '../src/services/apiBase.ts';
+import { readPrivateStream } from '../src/services/backend/privateStream.ts';
+import { invalidateBackendBaseUrl, resetApiBaseForTest } from '../src/services/apiBase.ts';
 import { BROWSER_API_MEDIA_TYPE } from '../src/services/apiContract.generated.ts';
-import { createDesktopTerminal, resizeDesktopTerminal, writeDesktopTerminal } from '../src/services/desktopTerminal.ts';
+import { createDesktopTerminal, resizeDesktopTerminal, writeDesktopTerminal, subscribeDesktopTerminalEvents } from '../src/services/desktopTerminal.ts';
 import { createWebTerminal, killWebTerminal, subscribeWebTerminalEvents } from '../src/services/webTerminal.ts';
 
 function stubTransport(mode: 'desktop' | 'browser', call: (command: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>) {
@@ -10,8 +11,11 @@ function stubTransport(mode: 'desktop' | 'browser', call: (command: string, args
   const originalTauri = host.__TAURI_INTERNALS__;
   const originalFetch = globalThis.fetch;
   async function invoke(command: string, args: Record<string, unknown> = {}) { return call(command, args); }
-  if (mode === 'desktop') host.__TAURI_INTERNALS__ = { invoke };
-  else delete host.__TAURI_INTERNALS__;
+  const originalWindow = Object.getOwnPropertyDescriptor(host, 'window');
+  if (mode === 'desktop') {
+    Object.defineProperty(host, 'window', { configurable: true, value: host });
+    Object.assign(host, { __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} } });
+  } else delete host.__TAURI_INTERNALS__;
   const epoch = crypto.randomUUID();
   globalThis.fetch = async (input, init) => {
     const headers = new Headers(init?.headers);
@@ -34,6 +38,8 @@ function stubTransport(mode: 'desktop' | 'browser', call: (command: string, args
   return () => {
     globalThis.fetch = originalFetch;
     host.__TAURI_INTERNALS__ = originalTauri;
+    if (originalWindow) Object.defineProperty(host, 'window', originalWindow);
+    else Reflect.deleteProperty(host, 'window');
     resetApiBaseForTest();
   };
 }
@@ -51,6 +57,80 @@ for (const mode of ['desktop', 'browser'] as const) {
     } finally { restore(); }
   });
 }
+
+test('desktop terminal grants credit only after rendering and orders exit after the tail', { timeout: 5000 }, async () => {
+  const release = Promise.withResolvers<void>();
+  const done = Promise.withResolvers<void>();
+  const received: string[] = [];
+  const restore = stubTransport('desktop', async (command, args) => {
+    if (command === 'terminal_create') {
+      const output = args.output as { onmessage(value: unknown): void };
+      for (const byte of [0, 128, 255, 1, 2]) output.onmessage(new Uint8Array([byte]).buffer);
+      output.onmessage({ sessionId: 'new', exitCode: 3 });
+      return { sessionId: 'new', shell: 'sh', cwd: '/repo', ptyBackend: 'unix' };
+    }
+    if (command === 'terminal_ack') received.push('ack:' + args.through);
+  });
+  const unsubscribe = await subscribeDesktopTerminalEvents({
+    async onOutput({ data }) {
+      if (data[0] === 1) await release.promise;
+      received.push(String(data[0]));
+    },
+    onExit({ exitCode }) { received.push('exit:' + exitCode); done.resolve(); },
+  });
+  try {
+    await createDesktopTerminal('/repo');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(received, ['0', '128', '255']);
+    release.resolve();
+    await done.promise;
+    assert.deepEqual(received, ['0', '128', '255', '1', 'ack:4', '2', 'exit:3']);
+  } finally { release.resolve(); unsubscribe(); restore(); }
+});
+
+test('private stream fences buffered frames on backend retirement and stops on protocol refusal', async t => {
+  resetApiBaseForTest();
+  const seen: string[] = [];
+  let cancelled = false;
+  const page = { key: 'surface', cols: 80, rows: 24, data: 'paint' };
+  const frame = 'data: ' + JSON.stringify(page) + '\n\n';
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode(frame + frame)); },
+    cancel() { cancelled = true; },
+  }), { headers: { 'Content-Type': 'text/event-stream' } }));
+  const watch = () => readPrivateStream(new AbortController(), 'session_tui_stream', { keys: ['surface'] }, paint => {
+    seen.push(paint.data);
+    invalidateBackendBaseUrl();
+  });
+  await watch();
+  assert.deepEqual(seen, ['paint']);
+  assert.equal(cancelled, true);
+  fetch.mock.mockImplementation(async () => new Response('mismatch', { status: 415 }));
+  const reported = Promise.withResolvers<void>();
+  t.mock.method(console, 'error', () => reported.resolve());
+  let done = false;
+  const parked = watch().then(() => { done = true; });
+  await reported.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(done, false, 'a refusal cannot cause a timed reconnect');
+  invalidateBackendBaseUrl();
+  await parked;
+  assert.equal(fetch.mock.callCount(), 2);
+});
+
+test('a late refusal from a retired private stream cannot block the next reader', async t => {
+  resetApiBaseForTest();
+  const reading = Promise.withResolvers<void>();
+  const body = Promise.withResolvers<unknown>();
+  const response = new Response(null, { status: 415 });
+  response.json = () => { reading.resolve(); return body.promise; };
+  t.mock.method(globalThis, 'fetch', async () => response);
+  const result = readPrivateStream(new AbortController(), 'session_tui_stream', { keys: ['screen'] }, () => {});
+  await reading.promise;
+  invalidateBackendBaseUrl();
+  body.resolve({});
+  assert.equal(await result, undefined);
+});
 
 test('browser terminals share a live stream and resume only complete frames', { timeout: 5000 }, async () => {
   type Connection = {
@@ -132,7 +212,9 @@ for (const mode of ['desktop', 'browser'] as const) {
     try {
       const first = resizeDesktopTerminal('resize-main', 80, 24);
       await firstStarted.promise;
+      const intermediate = resizeDesktopTerminal('resize-main', 100, 30);
       const last = resizeDesktopTerminal('resize-main', 120, 40);
+      assert.equal(intermediate, last);
       await resizeDesktopTerminal('resize-other', 90, 30);
       release.resolve();
       await Promise.all([first, last]);

@@ -29,6 +29,11 @@ impl BoundCommand {
         if !is_source_native_agent(request) {
             crate::native::bind_process_paths(&mut command, request.session_dir);
         }
+        if restore.is_none() && request.role == PiRole::Planner
+            && ACP_COMPILE.get().is_some_and(|policy| policy.planner_mcp.is_some())
+        {
+            command.arg("--pi-n-planner-mcp");
+        }
         if let Some((_, between_attempts)) = restore {
             command.arg(if between_attempts { "--pi-n-between-attempts" } else { "--pi-n-resident" });
         }
@@ -164,20 +169,10 @@ fn arguments(command: &mut Command, request: &PiRequest<'_>, file: Option<&Path>
     if !rpc_agent {
         command.arg("--print");
     }
-    if request.role == PiRole::NodeAgent {
-        command.arg(
-            if ACP_COMPILE.get().is_none_or(|acp| acp.trust_node_project) {
-                "--approve"
-            } else {
-                "--no-approve"
-            },
-        );
-    } else if request.role == PiRole::Planner {
-        command.arg("--no-approve");
-    } else {
+    if request.role == PiRole::Merger {
         // Continuity applies to Merger as an exception, so do not pass --no-extensions here.
         // User extensions/MCP/skills remain excluded at the host launcher boundary.
-        command.args(["--no-skills", "--no-approve", "--no-context-files"]);
+        command.args(["--no-skills", "--no-context-files"]);
     }
     command.args(request.role.tool_args(request.tools));
     if let Some(_extension) = request.extension {
@@ -255,6 +250,8 @@ fn bind_worker(command: &mut Command, request: &PiRequest<'_>) -> Result<(), Exe
     #[cfg(not(any(test, feature = "fixture")))]
     let overrides = &[];
     bind_session_environment(command, overrides);
+    let trusted = ACP_COMPILE.get().is_none_or(|policy| policy.trust_project);
+    request.role.bind_project(command, trusted.then_some(request.cwd));
     if let Some(run) = &binding.run_id {
         command.env("PI_N_ACTIVE_RUN_ID", run);
     }
@@ -445,6 +442,18 @@ mod tests {
     use crate::engine::{ExecutionBinding, PlannerBinding};
 
     #[test]
+    fn untrusted_and_unbound_planners_cannot_load_project_mcp() {
+        for project in [None, Some(Path::new(""))] {
+            let mut command = Command::new("unused");
+            command.env("PI_N_PLANNER_MCP_ROOT", "outer");
+            bind_session_environment(&mut command, &[]);
+            PiRole::Planner.bind_project(&mut command, project);
+            assert!(command.get_args().any(|arg| arg == "--no-approve"));
+            assert!(!command.get_envs().any(|(key, value)| key == "PI_N_PLANNER_MCP_ROOT" && value.is_some()));
+        }
+    }
+
+    #[test]
     fn typed_launch_binding_owns_worker_identity_and_options() {
         let config = serde_json::from_value(serde_json::json!({
             "repository":".", "model":"p/m"
@@ -485,6 +494,8 @@ mod tests {
         assert_eq!(env["PI_N_ACTIVE_RUN_ID"], "run");
         assert_eq!(env["PI_N_FEEDBACK_SOURCE"], "true");
         assert_eq!(env["PI_N_AGENT_KIND"], "serial");
+        assert!(args.iter().any(|arg| arg == "--approve"));
+        assert!(!env.contains_key("PI_N_PLANNER_MCP_ROOT"));
         request.role = PiRole::Planner;
         assert!(request.binding.validate(request.role).is_err());
         request.binding = ExecutionBinding {
@@ -497,7 +508,9 @@ mod tests {
             }),
             ..Default::default()
         };
-        let (_, env) = inspect(&request);
+        let (args, env) = inspect(&request);
+        assert!(args.iter().any(|arg| arg == "--no-approve"));
+        assert_eq!(env["PI_N_PLANNER_MCP_ROOT"], ".");
         assert_eq!(env["PI_N_PLANNER_RUN_ID"], "revision");
         assert_eq!(env["PI_N_GRAPH_PATH"], "draft.json");
         assert_eq!(env["PI_N_UNREMOVABLE_NODES"], r#"["locked"]"#);
@@ -505,7 +518,8 @@ mod tests {
         request.role = PiRole::Merger;
         assert!(request.binding.validate(request.role).is_err());
         request.binding = Default::default();
-        let (args, _) = inspect(&request);
+        let (args, env) = inspect(&request);
+        assert!(!env.contains_key("PI_N_PLANNER_MCP_ROOT"));
         assert_eq!(args.iter().filter(|arg| *arg == "--no-context-files").count(), 1);
     }
 }

@@ -188,6 +188,7 @@ fn retained_private_followup_combines_its_input_with_new_planner_source_writes()
         let node_head =
             workspace::snapshot_node_for_run(path, &source, "task", Some(&runtime.state.run_id))
                 .unwrap();
+        record_session(&runtime, &first.execution);
         runtime
             .finish(
                 &first.execution,

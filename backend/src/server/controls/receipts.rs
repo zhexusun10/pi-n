@@ -20,7 +20,7 @@ pub(super) fn submit(
     runtime: &mut Runtime,
     events: Vec<EventKind>,
     reservation: Result<Reservation, String>,
-) -> ApiResult<Snapshot> {
+) -> ApiResult<CapturedSnapshot> {
     // The submission itself addresses both the failure receipt and deadline.
     let Some((key, DeliveryStatus::Submitted)) = events.last().and_then(EventKind::delivery) else {
         return Err(ApiError::internal("Missing live input submission"));
@@ -44,7 +44,7 @@ pub(super) fn submit(
     } else {
         watch(service, &runtime.state.run_id, target, request);
     }
-    Ok(runtime.state.clone())
+    Ok(runtime.capture_snapshot())
 }
 
 fn watch(service: &Arc<Service>, run: &str, target: DeliveryTarget, request: String) {

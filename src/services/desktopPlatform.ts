@@ -1,4 +1,4 @@
-export type TauriInvoke = <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+export type TauriInvoke = <T = unknown>(cmd: string, args?: Record<string, unknown> | ArrayBuffer) => Promise<T>;
 
 interface TauriRuntimeGlobal {
   isTauri?: boolean;

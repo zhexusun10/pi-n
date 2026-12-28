@@ -20,7 +20,7 @@ pub(crate) use node_marker::NodeMarker;
 use edit_tree::{EditTree, SessionPin};
 #[cfg(not(feature = "fixture"))]
 pub(crate) use edit_tree::{session_stamp, SessionStamp};
-pub(crate) use edit_tree::{ensure_planner_marker, read_session_entry, verify_edit_retry, verify_edited_session, writer_seal};
+pub(crate) use edit_tree::{ensure_planner_marker, read_session_entry, turn_receipt, verify_edit_retry, verify_edited_session, writer_seal};
 pub(crate) use files::find_session_path;
 pub(crate) use lineage::prepare_execution_user_branch;
 
@@ -198,7 +198,7 @@ pub(crate) fn input_delivered(
     cursor: u64,
     turn: Option<TurnReceipt<'_>>,
 ) -> Result<bool, String> {
-    use std::io::{BufRead, Read, Seek, SeekFrom};
+    use std::io::{Read, Seek, SeekFrom};
     let start = reader.stream_position().map_err(|e| e.to_string())?;
     let offset = start.checked_add(cursor).ok_or("Invalid Pi input boundary")?;
     let size = reader.get_ref().metadata().map_err(|e| e.to_string())?.len();
@@ -214,28 +214,7 @@ pub(crate) fn input_delivered(
     if last != *b"\n" {
         return Err("Invalid Pi input boundary".into());
     }
-    // Extensions can append metadata larger than the startup log preview.
-    // Read one record at a time and stop at the first user turn.
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
-            return Ok(false);
-        }
-        if !line.ends_with('\n') {
-            return Err("Incomplete Pi session entry".into());
-        }
-        let entry: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-        if entry["type"] == "message" && entry["message"]["role"] == "user" {
-            if let Some(expected) = turn {
-                edit_tree::Row::parse(&line, true)?.verify_turn(expected)?;
-            }
-            return Ok(true);
-        }
-        if !startup_metadata(&entry) {
-            return Err("Unexpected Pi activity after the input boundary".into());
-        }
-    }
+    turn_receipt(&mut reader, turn)
 }
 
 pub(crate) fn startup_metadata(entry: &Value) -> bool {

@@ -128,7 +128,7 @@ impl ControlRequest {
         }
     }
 
-    fn send_input(mut self, mut command: RunCommand<'_>) -> ApiResult<Snapshot> {
+    fn send_input(mut self, mut command: RunCommand<'_>) -> ApiResult<CapturedSnapshot> {
         let planner = self.action.is_planner_input();
         let execution = self.execution_id.take();
         let owner = if planner {
@@ -305,11 +305,11 @@ pub(super) fn dispatch_control(
     request: ControlRequest,
     service: &Arc<Service>,
 ) -> ApiResult<Snapshot> {
-    RunCommand::new(service, None).control(request)
+    RunCommand::new(service, None).control(request).map(CapturedSnapshot::into_state)
 }
 
 impl RunCommand<'_> {
-    pub(in crate::server) fn control(self, request: ControlRequest) -> ApiResult<Snapshot> {
+    pub(in crate::server) fn control(self, request: ControlRequest) -> ApiResult<CapturedSnapshot> {
         use ControlAction::*;
         let owner = request.run_id.as_deref().filter(|id| !id.trim().is_empty())
             .ok_or_else(|| ApiError::invalid("Missing Run identity"))?;

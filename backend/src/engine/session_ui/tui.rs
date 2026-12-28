@@ -28,6 +28,7 @@ pub(super) struct Surface {
 }
 
 impl Surface {
+    #[cfg(not(feature = "fixture"))]
     pub(super) fn waiting(&self) -> bool {
         matches!(self.component, SessionComponent::Tui { focus: Some(_), .. })
     }
@@ -90,7 +91,7 @@ pub(super) fn observe(display: &Arc<Display>, line: &str) -> bool {
     if event["closed"] == true {
         if let Some(index) = existing.filter(|i| surfaces[*i].generation == generation) {
             surfaces.remove(index);
-            SessionUiChanged.publish();
+            state.changed();
         }
         return true;
     }
@@ -120,13 +121,12 @@ pub(super) fn observe(display: &Arc<Display>, line: &str) -> bool {
     );
     if let Some(i) = existing.filter(|i| surfaces[*i].key == key) {
         let surface = &mut surfaces[i];
-        if surface.component != component {
-            surface.component = component;
-            SessionUiChanged.publish();
-        }
+        let changed = surface.component != component;
+        surface.component = component;
         surface.frame = frame;
         surface.sequence += 1;
         surface.wake();
+        if changed { state.changed(); }
     } else {
         if let Some(i) = existing {
             surfaces.remove(i);
@@ -144,7 +144,7 @@ pub(super) fn observe(display: &Arc<Display>, line: &str) -> bool {
             frame,
             listeners: Vec::new(),
         });
-        SessionUiChanged.publish();
+        state.changed();
     }
     true
 }

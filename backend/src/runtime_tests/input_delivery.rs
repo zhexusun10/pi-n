@@ -193,6 +193,59 @@ fn feedback_tag_cannot_acknowledge_a_regular_user_turn() {
 }
 
 #[test]
+fn completed_writer_cannot_be_claimed_while_missing() {
+    let (_tmp, mut rt, file) = direct();
+    let parked = file.with_extension("parked");
+    fs::rename(&file, &parked).unwrap();
+    rt.intervene("task", "question while history is offline").unwrap();
+    let count = rt.state.executions.len();
+    assert!(rt.jobs().is_err(), "cannot admit an input without its writer boundary");
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    assert_eq!(rt.state.executions.len(), count);
+    assert_eq!(rt.state.nodes["task"].pending_messages.len(), 1);
+    fs::rename(&parked, &file).unwrap();
+    let job = rt.jobs().unwrap().remove(0);
+    assert_eq!(job.task, "question while history is offline");
+    fail(&mut rt, &job, "not launched".into());
+    let retry = resume(&mut rt);
+    assert_eq!(retry.turn_id(), job.turn_id());
+    assert_eq!(retry.task, job.task);
+}
+
+#[test]
+fn a_receipt_on_an_abandoned_branch_cannot_authorize_continue() {
+    let (_tmp, mut rt, file) = direct();
+    let prior = fs::read_to_string(&file).unwrap();
+    let parent: serde_json::Value = serde_json::from_str(prior.lines().last().unwrap()).unwrap();
+    rt.intervene("task", "new question").unwrap();
+    let sent = rt.jobs().unwrap().remove(0);
+    record_pi_turn(&mut rt, &sent, "partial");
+    rt.finish(&sent.execution, Err("provider unavailable".into())).unwrap();
+    rt.jobs().unwrap();
+    let before = fs::read_to_string(&file).unwrap();
+    let branch = json!({"type":"session_info","id":"other-leaf","parentId":parent["id"]});
+    fs::write(&file, format!("{before}{branch}\n")).unwrap();
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    rt.resume_node("task").unwrap();
+    assert!(rt.jobs().is_err(), "the active path no longer contains the receipt");
+    assert_eq!(rt.state.executions.last().unwrap().id, sent.execution.id);
+}
+
+#[test]
+fn a_second_opening_receipt_in_the_same_dispatch_is_not_an_acknowledgement() {
+    let (_tmp, mut rt, file) = direct();
+    let job = rejection(&mut rt, "new question");
+    let before = fs::read_to_string(&file).unwrap();
+    let tip: serde_json::Value = serde_json::from_str(before.lines().last().unwrap()).unwrap();
+    let message = json!({"role":"user", "content":job.task, "piNTurnId":job.turn_id()});
+    let first = json!({"type":"message", "id":"first", "parentId":tip["id"], "message":message});
+    let second = json!({"type":"message", "id":"second", "parentId":"first", "message":message});
+    fs::write(&file, format!("{before}{first}\n{second}\n")).unwrap();
+    rt.resume_node("task").unwrap();
+    assert!(rt.jobs().is_err(), "two durable receipts must not select an arbitrary opening");
+}
+
+#[test]
 fn delivered_turn_with_a_lost_receipt_cannot_continue_the_previous_answer() {
     let (_tmp, mut rt, file) = direct();
     let history = fs::read_to_string(&file).unwrap();
@@ -322,6 +375,52 @@ fn turn_projection_survives_every_checkpoint_and_payload_is_written_once() {
 }
 
 #[test]
+fn a_queued_steer_can_follow_the_only_opening_on_the_active_path() {
+    let (_tmp, mut rt, file) = direct();
+    let job = rejection(&mut rt, "new question");
+    let prior = fs::read_to_string(&file).unwrap();
+    let tip: serde_json::Value = serde_json::from_str(prior.lines().last().unwrap()).unwrap();
+    let receipt = json!({"type":"message", "id":"first", "parentId":tip["id"],
+        "message":{"role":"user", "content":"new question", "piNTurnId":job.turn_id()}});
+    let steer = json!({"type":"message", "id":"second", "parentId":"first",
+        "message":{"role":"user", "content":"one more detail"}});
+    fs::write(&file, format!("{prior}{receipt}\n{steer}\n")).unwrap();
+    let retry = resume(&mut rt);
+    assert!(retry.is_continuation());
+    assert_eq!(rt.state.node_turns.delivery(&job.execution.id), Some(&InputDelivery::Delivered));
+}
+
+#[test]
+fn only_a_new_bound_batch_can_claim_queued_messages() {
+    for retry in [false, true] {
+        let (_tmp, mut rt, _) = direct();
+        let first = rejection(&mut rt, "question");
+        rt.intervene("task", "new detail").unwrap();
+        let seq = rt.state.nodes["task"].pending_messages[0].sequence;
+        let mut execution = first.execution.clone_without_output();
+        execution.id = Uuid::new_v4().to_string();
+        execution.revision = rt.state.nodes["task"].revision;
+        let mut events = Vec::new();
+        if retry {
+            events.push(EventKind::NodeInputRetried {
+                node: "task".into(),
+                turn_id: Uuid::parse_str(first.turn_id().unwrap()).unwrap(),
+                execution_id: execution.id.clone(),
+                replay_of: first.execution.id.clone(), session_bytes: Some(0),
+            });
+        }
+        events.push(EventKind::Started {
+            execution, message_sequences: Some(vec![seq]), fresh_restart: false,
+        });
+        let count = rt.state.events.len();
+        assert!(rt.emit_outputs(events).is_err(), "invalid queue claim, retry={retry}");
+        rt.state = rt.store.load(&rt.state.run_id).unwrap();
+        assert_eq!(rt.state.events.len(), count);
+        assert_eq!(rt.state.nodes["task"].pending_messages[0].sequence, seq);
+    }
+}
+
+#[test]
 fn invalid_retry_cannot_rebind_a_different_turn_or_steal_its_payload() {
     let (_tmp, mut rt, _) = direct();
     let first = rejection(&mut rt, "first");
@@ -339,6 +438,13 @@ fn invalid_retry_cannot_rebind_a_different_turn_or_steal_its_payload() {
             execution, message_sequences: Some(vec![]), fresh_restart: false,
         }]
     };
+    let mut stolen = first.execution.clone_without_output();
+    stolen.id = Uuid::new_v4().to_string();
+    stolen.node = "other".into();
+    let start = EventKind::Started {
+        execution: stolen, message_sequences: Some(vec![]), fresh_restart: false,
+    };
+    assert!(rt.state.node_turns.validate_commit(&[start], &rt.state.executions).is_err());
     assert!(rt.emit(retry_events(id, "task").remove(0)).is_err());
     assert!(rt.emit_outputs(retry_events(Uuid::new_v4(), "task")).is_err());
     assert!(rt.emit_outputs(retry_events(id, "other")).is_err());

@@ -99,10 +99,27 @@ pub use warming::{begin_planning_prewarm, invalidate_prepared_processes, invalid
 #[cfg(not(feature = "fixture"))]
 pub(crate) use warming::{set_compile_prewarm_enabled, warm_source_graph_node, with_compile_prewarm};
 
-// One ACP process owns one Compile request, including follow-up review turns.
-// Workbench never installs this policy. Graph approval is separate from trust.
+// A headless process is bound to one conversation and one trust/MCP policy.
+// Only the Planner bootstrap consumes the client servers, never a node.
 pub(crate) struct AcpCompilePolicy {
-    pub trust_node_project: bool,
+    pub trust_project: bool,
+    pub planner_mcp: Option<String>,
+    pub charges: Mutex<(crate::model::TokenUsage, f64)>,
+}
+
+impl AcpCompilePolicy {
+    pub fn observe(&self, event: &Value) {
+        use crate::transcript::{kind, metric, Kind, Metric};
+        if !matches!(kind(event), Kind::MessageEnd | Kind::Entry) { return; }
+        let usage = match metric(event) {
+            Some(Metric::Assistant { usage: Some(u), .. } | Metric::Charge(u)) => u,
+            _ => return,
+        };
+        if let Ok(mut charges) = self.charges.lock() {
+            charges.0.accumulate(&crate::model::TokenUsage::from_message_usage(usage));
+            charges.1 += usage["cost"]["total"].as_f64().unwrap_or_default().max(0.0);
+        }
+    }
 }
 pub(crate) static ACP_COMPILE: OnceLock<AcpCompilePolicy> = OnceLock::new();
 

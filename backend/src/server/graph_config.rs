@@ -13,11 +13,41 @@ pub(super) fn save_graph(
     draft: Option<(String, i64)>,
     service: &Arc<Service>,
 ) -> ApiResult<Snapshot> {
-    RunCommand::new(service, None).save_graph(original_goal, graph, config, draft)
+    RunCommand::new(service, None).save_graph(original_goal, graph, config, draft).map(CapturedSnapshot::into_state)
+}
+
+#[derive(Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SettingsResult {
+    #[ts(type = "Config")]
+    pub config: Config,
+    pub hide_compile_mode: bool,
+    pub data_path: String,
+    #[ts(type = "Snapshot | null")]
+    pub snapshot: serde_json::Value,
+}
+
+// A settings acknowledgement and its receipt read-back never need the
+// sidebar, repository discovery, preflight or an unrelated selected Run.
+pub(super) fn settings_result(service: &Arc<Service>, run: Option<&str>, metadata: bool) -> Result<SettingsResult, String> {
+    let runtime = service.runtime.lock().map_err(|e| e.to_string())?;
+    let saved = crate::runtime::startup_settings(runtime.store.settings()?, || None)
+        .ok_or("Missing committed settings")?;
+    let snapshot = match run {
+        None => serde_json::Value::Null,
+        Some(id) if id != runtime.state.run_id => return Err("Settings Run changed".into()),
+        Some(_) if metadata => run_queries::versioned_metadata(&runtime)?,
+        Some(_) => snapshot_wire(&runtime.state, false)?,
+    };
+    Ok(SettingsResult {
+        config: saved.config, hide_compile_mode: saved.hide_compile_mode,
+        data_path: crate::native::host_path(&runtime.root).to_string_lossy().into(),
+        snapshot,
+    })
 }
 
 #[cfg(test)]
-pub(super) fn save_config(config: Config, service: &Arc<Service>) -> ApiResult<Bootstrap> {
+pub(super) fn save_config(config: Config, service: &Arc<Service>) -> ApiResult<SettingsResult> {
     save_config_projection(config, None, service, false)
 }
 
@@ -41,7 +71,7 @@ pub(super) fn save_config_projection(
     run_id: Option<String>,
     service: &Arc<Service>,
     metadata: bool,
-) -> ApiResult<Bootstrap> {
+) -> ApiResult<SettingsResult> {
     save_settings_projection(config, None, run_id, service, metadata, None)
 }
 
@@ -52,7 +82,7 @@ pub(super) fn save_settings_projection(
     service: &Arc<Service>,
     metadata: bool,
     receipt: Option<&mut api_transport::ReceiptGuard>,
-) -> ApiResult<Bootstrap> {
+) -> ApiResult<SettingsResult> {
     config.environment = None; // Native admission is Runtime-owned, never a UI default.
     crate::runtime::validate_run_settings(&config)?;
     config.max_feedback = normalize_max_feedback(config.max_feedback);
@@ -111,6 +141,6 @@ pub(super) fn save_settings_projection(
         crate::engine::warm_planning_engines(config);
     }
     // Saving settings must not depend on a global sidebar read after commit.
-    bootstrap_projection(service, metadata, false, false)
+    settings_result(service, run_id.as_deref(), metadata)
         .map_err(|error| ApiError::new(ErrorCode::OperationOutcomeUnknown, error))
 }

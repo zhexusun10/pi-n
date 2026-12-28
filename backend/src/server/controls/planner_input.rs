@@ -79,12 +79,12 @@ impl Input {
         Ok(recorded)
     }
 
-    pub(super) fn send_planner(self, service: &Arc<Service>, plan: String) -> ApiResult<Snapshot> {
+    pub(super) fn send_planner(self, service: &Arc<Service>, plan: String) -> ApiResult<CapturedSnapshot> {
         let deadline = Instant::now() + Duration::from_secs(8);
         let bound = loop {
             let runtime = self.runtime(service)?;
             if self.planner_recorded(&runtime.state, &plan)? {
-                return Ok(runtime.state.clone());
+                return Ok(runtime.capture_snapshot());
             }
             if let Some(rpc) = live_planner(service, &runtime, &plan)? {
                 break rpc;
@@ -108,7 +108,7 @@ impl Input {
         service: &Arc<Service>,
         plan: String,
         bound: &PlannerRegistration,
-    ) -> ApiResult<Snapshot> {
+    ) -> ApiResult<CapturedSnapshot> {
         let claim = || InputSlot::planner(bound, &self.request_id)
             .map_err(ApiError::conflict)?.ok_or_else(changed);
         let slot = if self.interrupt() {
@@ -118,7 +118,7 @@ impl Input {
         };
         let mut runtime = self.runtime(service)?;
         if self.planner_recorded(&runtime.state, &plan)? {
-            return Ok(runtime.state.clone());
+            return Ok(runtime.capture_snapshot());
         }
         let current = live_planner(service, &runtime, &plan)?.ok_or_else(changed)?;
         if &current != bound {

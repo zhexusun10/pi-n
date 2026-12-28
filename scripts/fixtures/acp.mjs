@@ -104,6 +104,7 @@ export async function fixture() {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     function emit(delta, finish_reason = null) {
       res.write(`data: ${JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model,
+        ...(finish_reason && state.usage && { usage: state.usage }),
         choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
     }
     emit({ role: 'assistant' });

@@ -76,6 +76,7 @@ async function smoke(root, paths, project) {
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-address=127.0.0.1 --remote-debugging-port=0',
   });
   cold(observe(root));
+  const launchedAt = Date.now();
   const child = spawn(paths.gui, [], { cwd: home, env, stdio: 'ignore' });
   child.unref();
   let failed = false;
@@ -85,8 +86,13 @@ async function smoke(root, paths, project) {
     assert.ok(!failed && child.exitCode === null, 'GUI failed to start');
     return files.some(existsSync);
   }, 'private WebView2 profile');
-  await waitFor(() => observe(root).apps.length >= 2, 'sidecar');
-  const facts = observe(root);
+  // Window creation and process readiness now proceed independently.
+  let facts;
+  await waitFor(() => {
+    facts = observe(root);
+    const side = facts.apps.find(app => app.image === paths.backend && app.parent === child.pid);
+    return side && facts.ports.some(port => port.pid === side.pid);
+  }, 'sidecar listener');
   const owners = pair(facts, paths);
   assert.equal(owners[0].pid, child.pid);
   const active = files.filter(existsSync);
@@ -99,17 +105,41 @@ async function smoke(root, paths, project) {
   const pages = browser.contexts().flatMap(context => context.pages());
   assert.equal(pages.length, 1);
   const [page] = pages;
+  await page.waitForURL(/^https?:\/\/tauri\.localhost\/$/);
   assert.match(page.url(), /^https?:\/\/tauri\.localhost\/$/);
-  assert.equal(await page.evaluate(() => window.__TAURI_INTERNALS__.invoke('backend_url')), origin);
+  await page.waitForFunction(() => document.querySelector('.app-shell') && !document.hidden);
+  const timing = await page.evaluate(async ({ launchedAt, origin }) => {
+    const ipcMs = [];
+    for (let i = 0; i < 21; i++) {
+      const start = performance.now();
+      if (await window.__TAURI_INTERNALS__.invoke('backend_url') !== origin) throw new Error('Backend changed');
+      if (i) ipcMs.push(performance.now() - start);
+    }
+    const fcp = performance.getEntriesByName('first-contentful-paint')[0];
+    ipcMs.sort((a, b) => a - b);
+    return {
+      firstContentfulPaintMs: fcp ? performance.timeOrigin + fcp.startTime - launchedAt : null,
+      backendUrlIpcMs: { samples: ipcMs.length, p50: ipcMs[9], p95: ipcMs[18] },
+    };
+  }, { launchedAt, origin });
+  const sample = () => {
+    const info = observe(root);
+    assert.deepEqual(pair(info, paths), owners);
+    return { sampledAtMs: info.sampledAtMs, processes: info.resources };
+  };
   assert.equal(await page.evaluate(() => devicePixelRatio), 1.5);
   assert.equal(await page.evaluate(() => document.hidden), false);
   const args = JSON.stringify([origin, project]);
   const write = await page.evaluate(expression + '.then(p => p.firstWrite(...' + args + '))');
   const protocol = verifyTrace(write, project);
   const terminal = await page.evaluate(expression + '.then(p => p.terminal(' + JSON.stringify(project) + '))');
+  const visible = sample();
   console.error('Close the main window to tray, then wait.');
   await page.waitForFunction(() => document.hidden, null, { polling: 200, timeout: 60000 });
-  assert.deepEqual(pair(observe(root), paths), owners);
+  await sleep(2000);
+  const hidden = sample();
+  await sleep(5000);
+  const idle = sample();
   console.error('Restore from tray now.');
   await page.waitForFunction(() => !document.hidden, null, { polling: 200, timeout: 60000 });
   assert.deepEqual(pair(observe(root), paths), owners);
@@ -135,6 +165,7 @@ async function smoke(root, paths, project) {
   const db = new DatabaseSync(ordinary(dbPath), { readOnly: true });
   try {
     return { media, owners, webview: cdp.pid, protocol, terminal, visibility: ['visible', 'hidden', 'visible'],
+      performance: { ...timing, visible, hidden, idle },
       store: verifyStore(db, write), released: true };
   } finally { db.close(); }
 }

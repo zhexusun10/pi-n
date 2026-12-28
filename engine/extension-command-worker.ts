@@ -11,7 +11,7 @@ const [{ executionResourcePlan }, { runPiCommandCli }] = await Promise.all([
 const args = ['--mode', 'rpc', '--no-session', '--no-context-files', '--no-skills', '--offline'];
 const model = process.argv[2];
 if (model) args.push('--model', model);
-// Match the live Planner's trust boundary even when the composer has a project.
+// The Planner's separate MCP root does not authorize project extensions.
 const planner = process.env.PI_N_MODE === 'planner';
 args.push(!planner && process.env.PI_N_COMMAND_PROJECT === '1' ? '--approve' : '--no-approve');
 await runPiCommandCli(args, executionResourcePlan(args, directory, planner ? 'planner' : 'node'));

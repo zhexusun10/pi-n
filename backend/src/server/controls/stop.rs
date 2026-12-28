@@ -164,7 +164,7 @@ impl Batch {
             .map(|e| (e.node.clone(), e.id.clone())));
     }
 
-    fn apply(mut self, command: RunCommand<'_>, runtime: MutexGuard<'_, Runtime>) -> ApiResult<Snapshot> {
+    fn apply(mut self, command: RunCommand<'_>, runtime: MutexGuard<'_, Runtime>) -> ApiResult<CapturedSnapshot> {
         let state = &runtime.state;
         let mut mergers = Vec::new();
         for id in &self.mergers {
@@ -202,7 +202,7 @@ impl Batch {
 }
 
 impl RunCommand<'_> {
-    pub(super) fn stop(mut self, request: ControlRequest) -> ApiResult<Snapshot> {
+    pub(super) fn stop(mut self, request: ControlRequest) -> ApiResult<CapturedSnapshot> {
         let (run, target) = Target::decode(&request)?;
         let runtime = self.acquire(Some(run), |_| Ok(()))?;
         let published = if matches!(target, Target::Planner(_)) {
@@ -211,13 +211,13 @@ impl RunCommand<'_> {
             None
         };
         match target.decide(&runtime.state, runtime.is_serial(), published.as_deref())? {
-            Decision::Unchanged => Ok(runtime.state.clone()),
+            Decision::Unchanged => Ok(runtime.capture_snapshot()),
             Decision::Planner(id) => {
                 // Only the Planner lifecycle can commit its own terminal.
                 // Lost replies in this window recover as unknown, not success.
                 self.planner_stop_intent(&runtime, id)?;
                 cancel_planning(self.service, run, StopScope::Planner)?;
-                Ok(runtime.state.clone())
+                Ok(runtime.capture_snapshot())
             }
             Decision::Commit(plan) => plan.apply(self, runtime),
         }
@@ -230,7 +230,7 @@ impl RunCommand<'_> {
         events: Vec<EventKind>,
         node: Option<&str>,
         whole_run: bool,
-    ) -> ApiResult<Snapshot> {
+    ) -> ApiResult<CapturedSnapshot> {
         let mut plan = Batch { events, whole_run, ..Default::default() };
         plan.workers(&runtime.state, node);
         plan.apply(self, runtime)

@@ -689,6 +689,27 @@ test("visible desktop animations keep running after blur and resume when shown",
   }
 });
 
+test("Windows coalesces titlebar resize bursts without macOS transition probes", async () => {
+  const { context, page } = await setupContext({
+    tauriMode: true,
+    platformOverride: { platform: "Win32", uaPlatform: "Windows", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
+    initialBackendResult: { kind: "pending" },
+  });
+  try {
+    await page.goto(origin);
+    await page.waitForFunction(() => window.__TEST_WINDOW__.state.shownShells.length === 1);
+    await page.waitForTimeout(100);
+    const calls = await page.evaluate(async () => {
+      const invoked = window.__TEST_TAURI__.invokedCommands;
+      const from = invoked.length;
+      for (let i = 0; i < 100; i++) window.dispatchEvent(new Event("resize"));
+      await new Promise(resolve => setTimeout(resolve, 1100));
+      return invoked.slice(from).filter(cmd => cmd === "plugin:window|is_fullscreen" || cmd === "plugin:window|is_maximized");
+    });
+    assert.deepEqual(calls, ["plugin:window|is_fullscreen", "plugin:window|is_maximized"]);
+  } finally { await context.close(); }
+});
+
 test("Windows startup retries transient window IPC failures with animations enabled while backend IPC remains pending", async () => {
   const { context, page, requests, pageErrors } = await setupContext({
     tauriMode: true,

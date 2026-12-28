@@ -32,7 +32,7 @@ if (args[0] === '--pi-n-home') {
   process.exit(0);
 }
 if (args[0] === '--pi-n-acp-worker') {
-  const { runAcpWorker } = await import('./acp/worker.ts');
+  const { runAcpWorker } = await import('./headless/worker.ts');
   await runAcpWorker(args.slice(1));
   process.exit(0);
 }
@@ -69,8 +69,28 @@ applyLaunchBinding();
 const betweenAttempts = managed && args[0] === '--pi-n-between-attempts';
 const initiallyParked = managed && args[0] === '--pi-n-resident';
 if (betweenAttempts || initiallyParked) args = args.slice(1);
+// Only a managed Planner receives this private bootstrap frame. The marker
+// carries no secrets and is removed before Pi or command extensions see it.
+const clientServers = args[0] === '--pi-n-planner-mcp';
+if (clientServers) {
+  if (!managed || process.env.PI_N_MODE !== 'planner') throw new Error('Expected a managed Planner');
+  args.shift();
+}
 if (process.env.PI_N_MODE) bindBashOutputDirectory(parsePiArgs(args));
-const discover = executionResourcePlan(args, resolveAgentDir(), process.env.PI_N_MODE || 'node', preparedExtensions);
+const resources = executionResourcePlan(args, resolveAgentDir(), process.env.PI_N_MODE || 'node', preparedExtensions);
+let discover = resources;
+if (clientServers) {
+  const { controlLine } = await import('./prepared-host.ts');
+  const { clientMcp } = await import('./headless/client-mcp.ts');
+  const line = await controlLine();
+  if (!line) process.exit(0);
+  const extension = clientMcp(JSON.parse(line));
+  discover = async context => {
+    const loaded = await resources(context);
+    loaded.extensionFactories.push(extension);
+    return loaded;
+  };
+}
 preparedExtensions = undefined;
 if (betweenAttempts) {
   const { runBetweenAttempts } = await import('./command-drafts.ts');

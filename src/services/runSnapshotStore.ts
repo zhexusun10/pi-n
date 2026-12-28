@@ -7,7 +7,7 @@ import { revokeDecisions } from "../lib/runCapabilities";
 import { connectionApi } from "./backend/connection";
 import { currentObservationOrder, nextObservation } from "./observationOrder";
 import { shareJson } from "./structuralSharing";
-import { checkSnapshotOrder, shareProjection, validateRunSnapshot } from "./snapshotDelta";
+import { checkSnapshotOrder, shareProjection, validObservation, validateRunSnapshot } from "./snapshotDelta";
 import { RunIndicators } from "./runIndicators";
 
 const noActivity: RuntimeActivity[] = [];
@@ -222,8 +222,16 @@ export class RunSnapshotStore {
     if (current() && !poll?.ticket) this.wakeListeners.forEach(listener => listener(snapshot.runId));
     return true;
   }
-  /** An accepted operation/open supersedes outstanding polls, even at equal sequence. */
-  commit = (snapshot: Snapshot, options: CommitOptions = {}) => this.publish(snapshot, options);
+  /** A command may also carry the exact live metadata cursor. Strip this
+   * transport-only field before sharing or patching the durable projection.
+   * Never acknowledge an outstanding SSE hint with a write response. */
+  commit = (snapshot: Snapshot, options: CommitOptions = {}) => {
+    if (snapshot?.observation === undefined) return this.publish(snapshot, options);
+    const { observation, ...projection } = snapshot;
+    if (!validObservation(observation) || !observation.version) return false;
+    const result = { version: observation.version, activity: observation.activity, snapshot: null };
+    return this.publish(projection, options, { result, now: performance.now() });
+  };
   /** A superseded receipt or read may still select the newest durable
    * projection. Leave that projection's version and poll ownership intact. */
   selectLatest(observed: Snapshot, belongs: (snapshot: Snapshot) => boolean, since: number, receipt = false) {

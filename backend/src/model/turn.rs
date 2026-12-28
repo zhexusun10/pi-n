@@ -78,6 +78,36 @@ impl Event {
 }
 
 impl Snapshot {
+    /// Only a changed in-graph follow-up invalidates its consumers. Shared
+    /// writers have no commit to compare; standalone turns have no baseline.
+    /// Some(empty) still means the producer's own publication is obsolete.
+    pub(crate) fn changed_dependents(&self, node: &str, head: &str) -> Option<BTreeSet<String>> {
+        let baseline = self.nodes.get(node)?.baseline_head.as_deref()?;
+        if baseline == head && !(head.is_empty() && self.planner_workspaces()) {
+            return None;
+        }
+        let mut descendants = crate::compiler::downstream(&self.graph, node);
+        descendants.remove(node);
+        Some(descendants)
+    }
+
+    /// A history cut retires only scoped attempts at or after the anchor,
+    /// in dispatch order. Receipt reconciliation and replay must agree on
+    /// which reviewers lose ownership, even for equal timestamps.
+    pub(super) fn edit_branch(
+        &self,
+        target: &str,
+        from: &str,
+        nodes: &[String],
+    ) -> Option<(&super::Execution, Vec<String>)> {
+        let index = self.executions.iter().position(|e| e.id == from && e.node == target)?;
+        let retired = self.executions[index..].iter()
+            .filter(|e| nodes.contains(&e.node) && !self.superseded_execution_ids.contains(&e.id))
+            .map(|e| e.id.clone())
+            .collect();
+        Some((&self.executions[index], retired))
+    }
+
     /// A completed intermediate result is provisional while an upstream turn
     /// may still change it. Dispatch and targeted retries must agree on which
     /// graph inputs are usable. Standalone turns don't consume graph inputs.

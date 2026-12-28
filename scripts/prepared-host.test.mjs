@@ -178,7 +178,7 @@ test('relocated extension manifest: cold and prepared /probe use only the pinned
   const advertised = () => JSON.parse(run(['--input-type=module', '-e', `
     import { verifyRuntimeBaseline } from './scripts/pi-baseline.mjs';
     verifyRuntimeBaseline();
-    const { discover } = await import('./engine/acp/catalog.mjs');
+    const { discover } = await import('./engine/headless/catalog.mjs');
     console.log(JSON.stringify((await discover(${JSON.stringify(cwd)}, false)).commands));
   `], { cwd: installation })).filter(item => item.name === 'probe').length;
   const cold = (dir = runtime, role = 'node') => {
@@ -605,7 +605,7 @@ export default function(pi) {
         ...(role === 'node' ? { PI_N_AGENT_KIND: 'serial' } : { PI_N_AGENT_KIND: null }),
         PI_N_WORKSPACE_ROOT: source, PI_N_ORIGINAL_ROOT: source, PI_N_GRAPH_PATH: graph,
         PI_N_ACTIVE_RUN_ID: `run-${role}`, PI_N_NODE_EXECUTION_ID: `execution-${role}`,
-        ...(role === 'planner' ? { PI_N_UNREMOVABLE_NODES: JSON.stringify(['published']) } : {}),
+        ...(role === 'planner' ? { PI_N_UNREMOVABLE_NODES: JSON.stringify(['published']), PI_N_PLANNER_MCP_ROOT: source } : {}),
         PI_N_FEEDBACK_SOURCE: role === 'node' ? 'true' : null,
         PI_N_FEEDBACK_ENABLED: role === 'planner' ? 'false' : null,
         PI_N_ISOLATED_WORKSPACES_ENABLED: role === 'planner' ? 'true' : null,
@@ -784,6 +784,7 @@ export default function(pi) {
 
     // A failed bind must not initialize resources, create a session or invoke a model.
     for (const change of [{ role: 'node' }, { cwd: other }, { environment: { NODE_OPTIONS: '--eval bad' } },
+      { environment: { ...plannerBinding.environment, PI_N_PLANNER_MCP_ROOT: other } },
       { environment: { ...plannerBinding.environment, PI_N_COMMAND_PROJECT: '1', PI_N_COMMAND_RUN_ID: 'stale' } }]) {
       const value = host('planner', source, env);
       children.push(value);

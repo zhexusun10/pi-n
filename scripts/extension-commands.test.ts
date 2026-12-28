@@ -151,7 +151,7 @@ test('standalone command dialogs retain the selected project without a conversat
 
 test('standalone commands receive only their own project and role, without an outer Compile binding', t => fixture(t, async (host, paths) => {
   const outer = { PI_N_ACTIVE_RUN_ID: randomUUID(), PI_N_GRAPH_PATH: join(paths.b, 'graph.json'),
-    PI_N_PLANNER_RPC_TOKEN: 'outer', PI_N_ACP_COMPILE: '1', PI_N_ORIGINAL_ROOT: paths.b,
+    PI_N_PLANNER_RPC_TOKEN: 'outer', PI_N_PLANNER_MCP_ROOT: paths.b, PI_N_ACP_COMPILE: '1', PI_N_ORIGINAL_ROOT: paths.b,
     PI_SESSION_FILE: join(paths.b, 'session.jsonl') };
   writeFileSync(join(paths.a, '.pi/extensions/scope.ts'), `export default function(pi) {
     pi.registerCommand('inspect-scope', { handler: async (_args, ctx) => {
@@ -215,21 +215,21 @@ test('idle Planner can start with retired project settings while trusted discove
   assert.equal(readFileSync(path, 'utf8'), bytes);
 }));
 
-test('idle Planner ignores project extensions and MCP during command discovery and execution', { timeout: 30_000 }, t => fixture(t, async (host, paths) => {
+test('idle Planner loads project MCP but not project extensions during command discovery and execution', { timeout: 30_000 }, t => fixture(t, async (host, paths) => {
   const repository = paths.a;
-  for (const [mode, nodeScope, trusted] of [['graph', false, false], ['serial', false, true], ['graph', true, true]] as const) {
+  for (const [mode, nodeScope, projectExtensions] of [['graph', false, false], ['serial', false, true], ['graph', true, true]] as const) {
     const catalog: any = await host.dispatch({ operation: 'catalog', repository, mode, nodeScope });
     const names = catalog.commands.map((item: { name: string }) => item.name);
     assert.ok(names.includes('timeout'));
     assert.equal(names.includes('bg'), !nodeScope);
-    assert.equal(names.includes('project-a-command'), trusted);
+    assert.equal(names.includes('project-a-command'), projectExtensions);
 
     const fields = { repository, instance: host.instance, commandId: randomUUID() };
     await host.dispatch({ ...fields, operation: 'execute', mode, nodeScope, text: '/mcp' });
     const state = await poll(host, fields, result => result.status === 'complete');
     const status = state.events.map((event: any) => event.message).join('\n');
     assert.match(status, /global: disabled/);
-    assert.equal(status.includes('projectA: disabled'), trusted, status);
+    assert.match(status, /projectA: disabled/);
   }
   const fields = { repository, instance: host.instance, commandId: randomUUID() };
   const timeoutRunId = randomUUID();
@@ -237,6 +237,17 @@ test('idle Planner ignores project extensions and MCP during command discovery a
   await poll(host, fields, state => state.status === 'complete');
   const file = join(paths.own, 'timeout-sessions', timeoutRunId + '.json');
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).defaultTimeoutSeconds, 75);
+}));
+
+test('unbound Planner does not treat its fallback cwd as a project', t => fixture(t, async (host, paths) => {
+  mkdirSync(join(paths.own, '.pi'));
+  writeFileSync(join(paths.own, '.pi/mcp.json'), readFileSync(join(paths.a, '.pi/mcp.json')));
+  const fields = { repository: '', instance: host.instance, commandId: randomUUID() };
+  await host.dispatch({ ...fields, operation: 'execute', mode: 'graph', text: '/mcp' });
+  const state = await poll(host, fields, result => result.status === 'complete');
+  const status = state.events.map((event: any) => event.message).join('\n');
+  assert.match(status, /global: disabled/);
+  assert.doesNotMatch(status, /projectA/);
 }));
 
 test('standalone Fast can update the selected Run while its Planner is idle', { timeout: 30_000 }, t => fixture(t, async (host, paths) => {

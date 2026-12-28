@@ -37,7 +37,8 @@ let boundDocument: Pick<Document, "hidden" | "addEventListener" | "removeEventLi
 
 const planningListeners = new Set<(event: { runId: string; planningId: string }) => void>();
 const hookRunListeners = new Set<(event: void) => void>();
-const sessionUiListeners = new Set<() => void>();
+type DisplayWake = (scopes?: readonly string[]) => void;
+const sessionUiListeners = new Set<DisplayWake>();
 const openingListeners = new Set<() => void>();
 const hookActivityListeners = new Set<(id: string) => void>();
 const snapshotListeners = new Set<(event: SnapshotChangedEvent) => void>();
@@ -156,7 +157,15 @@ function openEventSource(url: string, signal: AbortSignal): void {
       else disconnected(); // The browser is already reconnecting this EventSource.
     };
     es.addEventListener("hook_runs_changed", () => dispatch(signal, hookRunListeners, undefined));
-    es.addEventListener("session_ui_changed", () => dispatch(signal, sessionUiListeners, undefined));
+    es.addEventListener("session_ui_changed", (event: MessageEvent) => {
+      if (!sessionUiListeners.size) return;
+      try {
+        const { scopes } = JSON.parse(event.data);
+        if (scopes === undefined || (Array.isArray(scopes) && scopes.every(scope => typeof scope === "string"))) {
+          dispatch(signal, sessionUiListeners, scopes);
+        }
+      } catch {}
+    });
     es.addEventListener("command_opening", () => dispatch(signal, openingListeners, undefined));
     es.addEventListener("hook_activity", (event: MessageEvent) => {
       if (!hookActivityListeners.size) return;
@@ -268,8 +277,13 @@ export function subscribeHookRunChanges(listener: () => void): () => void {
   return subscribe(hookRunListeners, listener);
 }
 
-export function subscribeSessionUi(listener: () => void): () => void {
-  return subscribe(sessionUiListeners, listener);
+export function subscribeSessionUi(listener: () => void, currentScopes?: () => readonly string[] | undefined): () => void {
+  return subscribe(sessionUiListeners, changed => {
+    const scopes = currentScopes?.();
+    // Until the first read, no event may be ruled out. A binding change
+    // invalidates even a known empty display.
+    if (!changed || !scopes || scopes.some(scope => changed.includes(scope))) listener();
+  });
 }
 
 export function subscribeCommandOpenings(listener: () => void): () => void {

@@ -194,7 +194,7 @@ impl TurnRequest {
         self,
         service: &Arc<Service>,
         callbacks: Callbacks<'_>,
-    ) -> PlanningResult {
+    ) -> PlanningResult<CapturedSnapshot> {
         #[cfg(feature = "fixture")]
         if self.config.engine != "pi" {
             return Err((
@@ -206,7 +206,7 @@ impl TurnRequest {
     }
 }
 
-pub(in crate::server) fn plan_opening(body: &Value, service: &Arc<Service>) -> ApiResult<Snapshot> {
+pub(in crate::server) fn plan_opening(body: &Value, service: &Arc<Service>) -> ApiResult<CapturedSnapshot> {
     let input = TurnRequest::decode(body).map_err(ApiError::invalid)?;
     if !matches!(input.target, TurnTarget::New { draft: None, .. }) {
         return Err(ApiError::invalid(

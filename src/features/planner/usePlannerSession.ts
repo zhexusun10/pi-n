@@ -22,6 +22,8 @@ type PlannerInputs = RunContext & Pick<RunForeground, "busy" | "setError" | "for
 export function usePlannerSession(state: Snapshot, inputs: PlannerInputs, isInitialViewReady: boolean) {
   const { config, snapshots, conversation, plannerQueries, busy, setError, foregroundGeneration, index } = inputs;
   const attached = useRef<AbortController | null>(null);
+  // Leaving a view releases its stream, not the operation or its receipt.
+  const observer = useRef<AbortController | null>(null);
   const [goal, setGoal] = useState("");
   const [selected, setSelected] = useState<string>("");
   const [selectedMergerId, setSelectedMergerId] = useState<string>("");
@@ -83,6 +85,8 @@ export function usePlannerSession(state: Snapshot, inputs: PlannerInputs, isInit
   const detach = (repository: string) => {
     const scope = planningRecovery.begin(repository);
     attached.current = null;
+    observer.current?.abort();
+    observer.current = null;
     // A detached SSE request continues on the backend, but cannot replace the
     // newly selected view or leave its old busy/planning flags behind.
     setIsPlanning(false);
@@ -106,7 +110,9 @@ export function usePlannerSession(state: Snapshot, inputs: PlannerInputs, isInit
     starts.set(key, start);
     let admittedId: string | undefined;
     const controller = new AbortController();
+    const observation = new AbortController();
     return {
+      detached: observation.signal,
       provisionalId: revisionId ? undefined : key,
       stopping: () => start.stopping,
       // Completion can arrive in the same packet as admission. Do not
@@ -117,6 +123,7 @@ export function usePlannerSession(state: Snapshot, inputs: PlannerInputs, isInit
       },
       attach() {
         attached.current = controller;
+        observer.current = observation;
         return controller.signal;
       },
       confirm(runId: string, planningId?: string) {
@@ -126,6 +133,7 @@ export function usePlannerSession(state: Snapshot, inputs: PlannerInputs, isInit
       },
       finish() {
         if (attached.current === controller) attached.current = null;
+        if (observer.current === observation) observer.current = null;
         resolve();
         if (starts.get(key) === start) starts.delete(key);
         if (admittedId && starts.get(admittedId) === start) starts.delete(admittedId);

@@ -3,10 +3,7 @@
 use crate::macos_window;
 #[cfg(desktop)]
 use crate::terminal;
-use crate::{
-    managed_git::{GitBootstrapManager, GitBootstrapStatus},
-    BackendState,
-};
+use crate::{managed_git::GitBootstrapStatus, BackendState};
 #[cfg(target_os = "windows")]
 use crate::{platform::shell_execute_open, windows_dialog};
 #[cfg(desktop)]
@@ -18,22 +15,24 @@ use std::{
 use tauri::Manager;
 
 #[tauri::command]
-pub(crate) fn backend_url(state: tauri::State<'_, BackendState>) -> Result<String, String> {
-    state.backend_url()
+pub(crate) async fn backend_url(
+    state: tauri::State<'_, BackendState>,
+    restart: Option<bool>,
+) -> Result<String, String> {
+    let backend = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || backend.resolve(restart == Some(true)))
+        .await
+        .map_err(|e| format!("Backend readiness task failed: {e}"))?
 }
 
 #[tauri::command]
-pub(crate) fn git_bootstrap_status(
-    manager: tauri::State<'_, GitBootstrapManager>,
-) -> GitBootstrapStatus {
-    manager.status()
+pub(crate) fn git_bootstrap_status(backend: tauri::State<'_, BackendState>) -> GitBootstrapStatus {
+    backend.git_status(false)
 }
 
 #[tauri::command]
-pub(crate) fn retry_git_bootstrap(
-    manager: tauri::State<'_, GitBootstrapManager>,
-) -> GitBootstrapStatus {
-    manager.retry()
+pub(crate) fn retry_git_bootstrap(backend: tauri::State<'_, BackendState>) -> GitBootstrapStatus {
+    backend.git_status(true)
 }
 
 const MAX_EXTERNAL_URL_BYTES: usize = 4096;
@@ -234,16 +233,16 @@ pub(crate) async fn save_conversation_export(
 #[cfg(desktop)]
 #[tauri::command]
 pub(crate) async fn terminal_create(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, Arc<terminal::TerminalManager>>,
+    state: tauri::State<'_, Arc<terminal::DesktopTerminals>>,
+    output: tauri::ipc::Channel,
     workspace_path: String,
     cols: Option<u16>,
     rows: Option<u16>,
 ) -> Result<terminal::TerminalSessionInfo, String> {
     let manager = Arc::clone(state.inner());
-    let sink = Arc::new(terminal::TauriTerminalEventSink::new(app));
+    let generation = manager.generation();
     tauri::async_runtime::spawn_blocking(move || {
-        manager.create_session(sink, &workspace_path, cols, rows)
+        manager.create(generation, &workspace_path, cols, rows, output)
     })
     .await
     .map_err(|error| format!("Terminal startup task failed: {error}"))?
@@ -251,8 +250,18 @@ pub(crate) async fn terminal_create(
 
 #[cfg(desktop)]
 #[tauri::command]
+pub(crate) fn terminal_ack(
+    state: tauri::State<'_, Arc<terminal::DesktopTerminals>>,
+    session_id: String,
+    through: u64,
+) {
+    state.acknowledge(&session_id, through);
+}
+
+#[cfg(desktop)]
+#[tauri::command]
 pub(crate) fn terminal_write(
-    state: tauri::State<'_, Arc<terminal::TerminalManager>>,
+    state: tauri::State<'_, Arc<terminal::DesktopTerminals>>,
     session_id: String,
     data: String,
 ) -> Result<(), String> {
@@ -261,23 +270,28 @@ pub(crate) fn terminal_write(
 
 #[cfg(desktop)]
 #[tauri::command]
-pub(crate) fn terminal_resize(
-    state: tauri::State<'_, Arc<terminal::TerminalManager>>,
+pub(crate) async fn terminal_resize(
+    state: tauri::State<'_, Arc<terminal::DesktopTerminals>>,
     session_id: String,
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    state.resize_session(&session_id, cols, rows)
+    let owner = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || owner.resize_session(&session_id, cols, rows))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[cfg(desktop)]
 #[tauri::command]
-pub(crate) fn terminal_kill(
-    state: tauri::State<'_, Arc<terminal::TerminalManager>>,
+pub(crate) async fn terminal_kill(
+    state: tauri::State<'_, Arc<terminal::DesktopTerminals>>,
     session_id: String,
 ) -> Result<(), String> {
-    state.kill_session(&session_id);
-    Ok(())
+    let owner = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || owner.kill_session(&session_id))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

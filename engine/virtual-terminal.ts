@@ -49,77 +49,85 @@ class VirtualTerminal implements Terminal {
   setProgramStatus() {}
 }
 
-export class SessionScreen extends TuiMainScreen {
-  readonly generation = randomUUID();
-  private readonly device: VirtualTerminal;
-  private previous = '';
-  private target: Component | null = null;
-  private token: string | null = null;
+// Only the Pi screen goes to component factories. The host keeps the
+// transport, generation and focus tokens outside the extension's TUI.
+export function createSessionScreen(area: Area, fail: (error: unknown) => void, write = writeRawStdout) {
+  const generation = randomUUID();
+  const device = new VirtualTerminal();
+  let disposed = false;
+  let previous = '';
+  let target: Component | null = null;
+  let token: string | null = null;
 
-  readonly area: Area;
-  private readonly fail: (error: unknown) => void;
-
-  constructor(area: Area, fail: (error: unknown) => void) {
-    const device = new VirtualTerminal();
-    super(device, true);
-    this.area = area;
-    this.fail = fail;
-    this.device = device;
+  function hide() {
+    if (!previous) return;
+    previous = '';
+    token = null;
+    target = null;
+    write(JSON.stringify({ type: EXECUTION.tui, generation, area, closed: true }) + '\n');
   }
 
-  private hide() {
-    if (!this.previous) return;
-    this.previous = '';
-    this.token = null;
-    this.target = null;
-    writeRawStdout(JSON.stringify({ type: EXECUTION.tui, generation: this.generation, area: this.area, closed: true }) + '\n');
+  function publish(focus: Component | null, height: number, output: string) {
+    const rows = Math.min(device.rows, Math.max(focus ? 1 : 0, height));
+    if (!rows) return hide();
+    if (focus !== target) {
+      target = focus;
+      token = focus ? randomUUID() : null;
+    }
+    const data = displayAnsi(output);
+    if (Buffer.byteLength(data) > maxFrame) throw new Error('Pi component exceeds the display limit');
+    const line = JSON.stringify({ type: EXECUTION.tui, area, generation, focus: token, cols: device.columns, rows, data });
+    if (line !== previous) {
+      previous = line;
+      write(line + '\n');
+    }
   }
 
-  protected override doRender() {
-    if (this.stopped) return;
-    const device = this.device;
-    try {
-      device.output = '';
-      this.resetRenderState();
-      super.doRender();
-      const focus = this.getFocusedComponent();
-      const rows = Math.min(device.rows, Math.max(focus ? 1 : 0, this.captureRenderState().previousLines.length));
-      if (!rows) return this.hide();
-      if (focus !== this.target) {
-        this.target = focus;
-        this.token = focus ? randomUUID() : null;
-      }
-      const data = displayAnsi(device.output);
-      if (Buffer.byteLength(data) > maxFrame) throw new Error('Pi component exceeds the display limit');
-      const line = JSON.stringify({ type: EXECUTION.tui, area: this.area, generation: this.generation,
-        focus: this.token, cols: device.columns, rows, data });
-      if (line !== this.previous) {
-        this.previous = line;
-        writeRawStdout(line + '\n');
-      }
-    } catch (error) { this.fail(error); }
-    finally { device.output = undefined; }
+  class FrameScreen extends TuiMainScreen {
+    override start() {
+      // stop/start is reversible for a live Pi screen, not after the
+      // host released this generation and its process listeners.
+      if (!disposed) super.start();
+    }
+
+    protected override doRender() {
+      if (disposed || !device.input) return;
+      try {
+        // Keep Pi's scheduler. renderNow(true) would re-enter this hook;
+        // requestRender(true) would bypass normal frame throttling.
+        device.output = '';
+        super.resetRenderState();
+        super.doRender();
+        if (disposed || !device.input) return;
+        publish(this.getFocusedComponent(), this.captureRenderState().previousLines.length, device.output);
+      } catch (error) { if (!disposed) fail(error); }
+      finally { device.output = undefined; }
+    }
   }
 
-  accept(request: Record<string, unknown>) {
-    if (this.stopped || request.generation !== this.generation) return;
-    const { cols, rows, focus, data } = request;
-    const device = this.device;
-    try {
-      if (typeof data === 'string') {
-        if (this.token && focus === this.token && this.getFocusedComponent() === this.target) device.input?.(data);
-      } else if (typeof cols === 'number' && Number.isInteger(cols) && cols >= 8 && cols <= 240 &&
-                 typeof rows === 'number' && Number.isInteger(rows) && rows >= 1 && rows <= 64 &&
-                 (cols !== device.columns || rows !== device.rows)) {
-        device.columns = cols;
-        device.rows = rows;
-        device.resize?.();
-      }
-    } catch (error) { this.fail(error); }
-  }
-
-  dispose() {
-    this.stop({ preserveScreen: true });
-    this.hide();
-  }
+  const tui: TuiMainScreen = new FrameScreen(device, true);
+  return {
+    tui,
+    accept(request: Record<string, unknown>) {
+      if (disposed || !device.input || request.generation !== generation) return;
+      const { cols, rows, focus, data } = request;
+      try {
+        if (typeof data === 'string') {
+          if (token && focus === token && tui.getFocusedComponent() === target) device.input(data);
+        } else if (typeof cols === 'number' && Number.isInteger(cols) && cols >= 8 && cols <= 240 &&
+                   typeof rows === 'number' && Number.isInteger(rows) && rows >= 1 && rows <= 64 &&
+                   (cols !== device.columns || rows !== device.rows)) {
+          device.columns = cols;
+          device.rows = rows;
+          device.resize?.();
+        }
+      } catch (error) { if (!disposed) fail(error); }
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      tui.stop({ preserveScreen: true });
+      hide();
+    },
+  };
 }

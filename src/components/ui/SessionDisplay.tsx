@@ -5,6 +5,8 @@ import { t } from "../../i18n";
 import type { PlanMode } from "../../types";
 import type { SessionComponent } from "../../services/apiContract.generated";
 import { conversationApi } from "../../services/backend/conversation";
+import { connectionApi } from "../../services/backend/connection";
+import { isProtocolMismatch } from "../../services/apiErrors";
 import { isRuntimeEventsConnected, RUNTIME_EVENTS_WATCHDOG_MS, subscribeRuntimeEventsStatus, subscribeSessionUi } from "../../services/runtimeEvents";
 import { startVisibilityPolling, type PollingController } from "../../services/visibilityPolling";
 import { PromptSuggestions, type PromptSuggestionProps } from "./prompt-input/PromptSuggestions";
@@ -255,28 +257,30 @@ export function SessionPanel({ suggestions, notice, dialog }: {
 // Updates rerender just the display. The editor is always the same child,
 // including while the selected Home role or the displayed items change.
 export function SessionDisplay({ instance, repository, mode, runId, node, sessionId, busy, children, editor, onBinding, onCapture }: Props) {
+  // A display's scopes, version and input handles expire with its backend.
+  const backend = useSyncExternalStore(connectionApi.subscribeLifetime, () => connectionApi.lifetime);
   const target = useMemo(() => {
     if (instance && !runId) return { operation: "home", instance, repository } as const;
     if (!runId || runId.startsWith("pending-") || (node && !sessionId)) return;
     return { operation: "run", runId, sessionId } as const;
-  }, [instance, repository, runId, node, sessionId]);
+  }, [instance, repository, runId, node, sessionId, backend]);
   const [view, setView] = useState<{ target: typeof target; items: Row[]; stale: boolean }>();
   const controller = useRef<PollingController | null>(null);
   useEffect(() => {
     if (!target) return;
     const abort = new AbortController();
-    let previous = "", unchanged = 0, hasItems = false;
+    const signal = connectionApi.untilBackendChange(abort.signal);
+    let version: string | undefined, scopes: string[] | undefined;
+    let unchanged = 0, hasItems = false;
     const poll = startVisibilityPolling(async () => {
       try {
-        const data = await conversationApi.sessionUi(target, abort.signal);
-        if (abort.signal.aborted) return null;
-        // Compare the compact source before expanding terminal styles. A color
-        // change matters even if the visible characters haven't changed.
-        const snapshot = JSON.stringify(data);
-        if (snapshot !== previous) {
-          if (Array.isArray(data) !== (target.operation === "run")) throw new Error("Invalid Pi session display");
+        const reply = await conversationApi.sessionUi({ ...target, version }, signal);
+        if (signal.aborted) return null;
+        const data = reply.display;
+        if (data !== null) {
           const items = Array.isArray(data) ? rows(data) : [...rows(data.serial, "serial"), ...rows(data.graph, "graph")];
-          previous = snapshot;
+          version = reply.version;
+          scopes = reply.scopes;
           unchanged = 0;
           hasItems = items.length > 0;
           setView({ target, items, stale: false });
@@ -285,15 +289,20 @@ export function SessionDisplay({ instance, repository, mode, runId, node, sessio
         // events are unavailable, fall back to short polls for moving widgets.
         if (isRuntimeEventsConnected()) return RUNTIME_EVENTS_WATCHDOG_MS;
         return hasItems ? Math.min(650, 60 * 2 ** Math.min(4, unchanged)) : 1200;
-      } catch {
-        if (abort.signal.aborted) return null;
-        previous = "";
+      } catch (error) {
+        if (signal.aborted) return null;
+        version = scopes = undefined;
+        if (isProtocolMismatch(error)) {
+          console.error(error.message);
+          setView(undefined);
+          return null;
+        }
         setView(current => current?.target === target && !current.stale ? { ...current, stale: true } : current);
         return 2000;
       }
     });
     controller.current = poll;
-    const unsubscribe = subscribeSessionUi(poll.wake);
+    const unsubscribe = subscribeSessionUi(poll.wake, () => scopes);
     const disconnect = subscribeRuntimeEventsStatus(poll.wake);
     return () => {
       unsubscribe();

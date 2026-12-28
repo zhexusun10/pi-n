@@ -1,42 +1,61 @@
-//! Host resources outlive the webview and must also shut down during an update.
+//! The app and the updater share one process owner. Startup and explicit
+//! retries run off the UI thread; address lookups only join the active launch.
 #[cfg(desktop)]
 use crate::terminal;
 use crate::{
-    managed_git::{existing_managed_git, expected_managed_git_path, GitBootstrapManager},
-    paths::{resolve_desktop_user_path, resolve_runtime_paths_with_path, ResolvedRuntimePaths},
-    sidecar::{BackendSidecar, SidecarConfig, DEFAULT_STARTUP_TIMEOUT},
+    managed_git::{
+        existing_managed_git, expected_managed_git_path, GitBootstrapManager, GitBootstrapStatus,
+    },
+    paths::{resolve_desktop_user_path, resolve_runtime_paths_with_path},
+    sidecar::{BackendSidecar, SidecarConfig},
 };
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+    },
+    time::{Duration, Instant},
 };
 use tauri::{Manager, Resource};
 
-pub struct BackendState {
-    outcome: Result<Arc<BackendSidecar>, String>,
+const CLOSED: &str = "Pi^n backend has already shut down.";
+type Launch = dyn Fn(&AtomicBool, &OnceLock<GitBootstrapManager>, bool) -> Result<BackendSidecar, String>
+    + Send
+    + Sync;
+
+enum Phase {
+    Starting,
+    Ready(BackendSidecar),
+    Failed(String),
+    Stopped,
 }
 
-/// Resource registered in Tauri's app-level `ResourceTable` so `cleanup_before_exit()`
-/// (called by `tauri-plugin-updater` on Windows right after signature verification and
-/// installer extraction, immediately before launching NSIS and calling `std::process::exit(0)`)
-/// shuts down the `pi-n` sidecar before the installer replaces bundled binaries.
-struct SidecarShutdownGuard(Arc<BackendSidecar>);
+struct Supervisor {
+    phase: Mutex<Phase>,
+    changed: Condvar,
+    stopping: AtomicBool,
+    git: OnceLock<GitBootstrapManager>,
+    launch: Box<Launch>,
+}
 
+#[derive(Clone)]
+pub struct BackendState(Arc<Supervisor>);
+
+// Tauri clears application resources before launching the installer. Guard
+// the supervisor (including in-flight and future children), not one PID.
+struct SidecarShutdownGuard(BackendState);
 impl Resource for SidecarShutdownGuard {}
-
 impl Drop for SidecarShutdownGuard {
     fn drop(&mut self) {
-        let _ = self.0.shutdown();
+        self.0.shutdown();
     }
 }
 
 #[cfg(desktop)]
-struct TerminalShutdownGuard(Arc<terminal::TerminalManager>);
-
+struct TerminalShutdownGuard(Arc<terminal::DesktopTerminals>);
 #[cfg(desktop)]
 impl Resource for TerminalShutdownGuard {}
-
 #[cfg(desktop)]
 impl Drop for TerminalShutdownGuard {
     fn drop(&mut self) {
@@ -45,33 +64,125 @@ impl Drop for TerminalShutdownGuard {
 }
 
 impl BackendState {
-    pub fn ready(sidecar: BackendSidecar) -> Self {
-        Self {
-            outcome: Ok(Arc::new(sidecar)),
+    fn start(
+        launch: impl Fn(&AtomicBool, &OnceLock<GitBootstrapManager>, bool) -> Result<BackendSidecar, String>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        let state = Self(Arc::new(Supervisor {
+            phase: Mutex::new(Phase::Starting),
+            changed: Condvar::new(),
+            stopping: AtomicBool::new(false),
+            git: OnceLock::new(),
+            launch: Box::new(launch),
+        }));
+        let worker = state.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("pi-n-startup".into())
+            .spawn(move || worker.launch(false))
+        {
+            state.publish(Err(format!("Cannot start backend worker: {error}")));
         }
+        state
     }
 
-    pub fn failed(message: impl Into<String>) -> Self {
-        Self {
-            outcome: Err(message.into()),
-        }
+    fn launch(&self, retry: bool) {
+        let start = Instant::now();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (self.0.launch)(&self.0.stopping, &self.0.git, retry)
+        }))
+        .unwrap_or_else(|_| Err("Backend startup worker failed".into()));
+        eprintln!(
+            "[Pi^n-desktop] Backend startup retry={retry} elapsed_ms={} ready={}",
+            start.elapsed().as_millis(),
+            result.is_ok()
+        );
+        self.publish(result);
     }
 
-    pub fn sidecar(&self) -> Option<Arc<BackendSidecar>> {
-        self.outcome.as_ref().ok().map(Arc::clone)
+    fn publish(&self, outcome: Result<BackendSidecar, String>) {
+        let mut phase = self.0.phase.lock().unwrap_or_else(|e| e.into_inner());
+        *phase = if self.0.stopping.load(Ordering::Acquire) {
+            // Shutdown cannot return to the updater before this child is gone.
+            drop(outcome);
+            Phase::Stopped
+        } else {
+            match outcome {
+                Ok(sidecar) => Phase::Ready(sidecar),
+                Err(message) => {
+                    eprintln!("[Pi^n-desktop] Startup failed: {message}");
+                    Phase::Failed(message)
+                }
+            }
+        };
+        self.0.changed.notify_all();
     }
 
     pub fn backend_url(&self) -> Result<String, String> {
-        match &self.outcome {
-            Ok(sidecar) => sidecar.backend_url(),
-            Err(error) => Err(error.clone()),
+        self.resolve(false)
+    }
+
+    // Called on a blocking worker. A waiter on Starting consumes that
+    // attempt, even if it failed; it never chains another retry.
+    pub(crate) fn resolve(&self, mut restart: bool) -> Result<String, String> {
+        let mut phase = self.0.phase.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if self.0.stopping.load(Ordering::Acquire) {
+                return Err(CLOSED.into());
+            }
+            match &*phase {
+                Phase::Starting => {
+                    restart = false;
+                    phase = self
+                        .0
+                        .changed
+                        .wait(phase)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                Phase::Ready(child) => match child.backend_url() {
+                    Err(error) if child.stopped() => *phase = Phase::Failed(error),
+                    result => return result,
+                },
+                Phase::Failed(message) if !restart => return Err(message.clone()),
+                Phase::Failed(_) => {
+                    *phase = Phase::Starting;
+                    drop(phase);
+                    self.launch(true);
+                    return self.backend_url();
+                }
+                Phase::Stopped => return Err(CLOSED.into()),
+            }
         }
     }
 
-    pub fn shutdown(&self) {
-        if let Ok(sidecar) = &self.outcome {
-            let _ = sidecar.shutdown();
+    pub(crate) fn git_status(&self, retry: bool) -> GitBootstrapStatus {
+        match self.0.git.get() {
+            Some(manager) if retry => manager.retry(),
+            Some(manager) => manager.status(),
+            None => GitBootstrapStatus::downloading(),
         }
+    }
+
+    pub(crate) fn begin_shutdown(&self) {
+        self.0.stopping.store(true, Ordering::Release);
+        self.0.changed.notify_all();
+    }
+
+    pub fn shutdown(&self) {
+        self.begin_shutdown();
+        let mut phase = self.0.phase.lock().unwrap_or_else(|e| e.into_inner());
+        while matches!(*phase, Phase::Starting) {
+            phase = self
+                .0
+                .changed
+                .wait(phase)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        if let Phase::Ready(child) = &*phase {
+            child.shutdown();
+        }
+        *phase = Phase::Stopped;
     }
 }
 
@@ -88,172 +199,175 @@ fn dev_repo_root() -> Option<PathBuf> {
     }
 }
 
-fn initialize_backend(
-    app_data_dir: &Path,
-    resource_dir: Option<&Path>,
-    current_exe: Option<&Path>,
-    dev_root: Option<&Path>,
-    require_bundled_node: bool,
-    startup_timeout: Duration,
-) -> Result<(BackendSidecar, GitBootstrapManager), String> {
-    let desktop_user_path = resolve_desktop_user_path();
-    let resolved: ResolvedRuntimePaths = resolve_runtime_paths_with_path(
-        resource_dir,
-        current_exe,
-        dev_root,
-        require_bundled_node,
-        desktop_user_path.as_deref(),
-    )?;
-
-    let effective_git = resolved
-        .trusted_git
-        .or_else(|| existing_managed_git(app_data_dir));
-    let git_bootstrap = GitBootstrapManager::new(app_data_dir.to_path_buf(), effective_git.clone());
-    git_bootstrap.start_background_if_needed();
-
-    let data_dir = app_data_dir.join("data");
+fn prepare(
+    data: &Path,
+    resources: Option<&Path>,
+    exe: Option<&Path>,
+    dev: Option<&Path>,
+    bundled: bool,
+) -> Result<SidecarConfig, String> {
+    let path = resolve_desktop_user_path();
+    let resolved = resolve_runtime_paths_with_path(resources, exe, dev, bundled, path.as_deref())?;
+    let git = resolved.trusted_git.or_else(|| existing_managed_git(data));
     let mut config = SidecarConfig::new(
         resolved.backend_executable,
         resolved.installation_root,
         resolved.bundled_node,
-        effective_git,
-        data_dir,
+        git,
+        data.join("data"),
     );
-    config.managed_git_path = expected_managed_git_path(app_data_dir);
-    config.base_path = desktop_user_path;
-    config.startup_timeout = startup_timeout;
-    let sidecar = BackendSidecar::start(config)?;
-    Ok((sidecar, git_bootstrap))
+    config.managed_git_path = expected_managed_git_path(data);
+    config.base_path = path;
+    Ok(config)
 }
 
 pub(crate) fn setup(
     app: &mut tauri::App,
     windows_autostart: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let app_data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| format!("Cannot resolve Tauri application data directory: {error}"))?;
-    let resource_dir = app.path().resource_dir().ok();
-    let current_exe = std::env::current_exe().ok();
-    let require_bundled_node = !cfg!(debug_assertions);
-
-    let (state, git_bootstrap) = match initialize_backend(
-        &app_data_dir,
-        resource_dir.as_deref(),
-        current_exe.as_deref(),
-        dev_repo_root().as_deref(),
-        require_bundled_node,
-        // Login services compete for CPU and disk during recovery. Do
-        // not terminate the sidecar at the normal interactive deadline.
-        if windows_autostart {
-            Duration::from_secs(90)
-        } else {
-            DEFAULT_STARTUP_TIMEOUT
-        },
-    ) {
-        Ok((sidecar, git_bootstrap)) => {
-            eprintln!(
-                "[Pi^n-desktop] Backend ready at {} (data: {})",
-                sidecar.info().base_url,
-                sidecar.info().data_dir
-            );
-            (BackendState::ready(sidecar), git_bootstrap)
+    let data = app.path().app_data_dir()?;
+    let resources = app.path().resource_dir().ok();
+    let exe = std::env::current_exe().ok();
+    let state = BackendState::start(move |stopping, git, retry| {
+        let mut config = prepare(
+            &data,
+            resources.as_deref(),
+            exe.as_deref(),
+            dev_repo_root().as_deref(),
+            !cfg!(debug_assertions),
+        )?;
+        if stopping.load(Ordering::Acquire) {
+            return Err(CLOSED.into());
         }
-        Err(error) => {
-            eprintln!("[Pi^n-desktop] Startup failed: {error}");
-            (
-                BackendState::failed(error),
-                GitBootstrapManager::new(app_data_dir.clone(), None),
-            )
+        git.get_or_init(|| GitBootstrapManager::new(data.clone(), config.trusted_git.clone()))
+            .start_background_if_needed();
+        if windows_autostart && !retry {
+            config.startup_timeout = Duration::from_secs(90);
         }
-    };
-
-    if let Some(sidecar) = state.sidecar() {
-        app.resources_table().add(SidecarShutdownGuard(sidecar));
-    }
+        BackendSidecar::start_cancellable(config, stopping)
+    });
+    app.resources_table()
+        .add(SidecarShutdownGuard(state.clone()));
+    app.manage(state);
     #[cfg(desktop)]
     {
-        let terminal_manager = Arc::new(terminal::TerminalManager::new());
+        let manager = Arc::new(terminal::DesktopTerminals::new());
         app.resources_table()
-            .add(TerminalShutdownGuard(Arc::clone(&terminal_manager)));
-        app.manage(terminal_manager);
+            .add(TerminalShutdownGuard(Arc::clone(&manager)));
+        app.manage(manager);
     }
-    app.manage(state);
-    app.manage(git_bootstrap);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
-    fn backend_state_surfaces_setup_failure_and_handles_idempotent_shutdown() {
-        let state = BackendState::failed("Bundled runtime missing");
-        let err = state.backend_url().unwrap_err();
-        assert_eq!(err, "Bundled runtime missing");
+    fn startup_is_async_and_only_explicit_retry_can_launch_again() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = attempts.clone();
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let worker = gate.clone();
+        let state = BackendState::start(move |_, _, retry| {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            if !retry {
+                worker.wait();
+            }
+            Err(format!("failure-{n}"))
+        });
+        gate.wait();
+        for _ in 0..3 {
+            assert_eq!(state.backend_url().unwrap_err(), "failure-0");
+        }
+        assert_eq!(state.resolve(true).unwrap_err(), "failure-1");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        drop(SidecarShutdownGuard(state.clone()));
+        assert_eq!(state.resolve(true).unwrap_err(), CLOSED);
         state.shutdown();
-        assert_eq!(state.backend_url().unwrap_err(), "Bundled runtime missing");
+    }
+
+    #[test]
+    fn shutdown_fences_an_in_flight_launch_and_wakes_waiters() {
+        let state = BackendState::start(|stopping, _, _| {
+            while !stopping.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            Err("cancelled".into())
+        });
+        let waiter = state.clone();
+        let join = std::thread::spawn(move || waiter.backend_url());
+        state.shutdown();
+        assert_eq!(join.join().unwrap().unwrap_err(), CLOSED);
+    }
+
+    #[test]
+    fn retry_reaps_the_failed_child_and_guard_owns_the_replacement() {
+        use std::process::{Command, Stdio};
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = attempts.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let done = dir.path().join("closed");
+        let marker = done.clone();
+        let state = BackendState::start(move |_, _, _| {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            let mut command = Command::new(
+                std::env::var_os("npm_node_execpath").unwrap_or_else(|| "node".into()),
+            );
+            command.env_remove("NODE_OPTIONS").arg("-e").arg(r#"
+                const retry = process.argv[1] === "1";
+                console.log(JSON.stringify({type:"pi_n_ready",port: retry ? 43220 : 43219,dataDir:"test"}));
+                if (retry) {
+                    process.stdin.resume();
+                    process.stdin.on("end", () => require("fs").writeFileSync(process.argv[2], "closed"));
+                }
+            "#).arg(n.to_string()).arg(&marker);
+            crate::sidecar::configure_child_isolation(&mut command);
+            let child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            BackendSidecar::start_child(child, Duration::from_secs(10), Duration::from_secs(3))
+        });
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while state.backend_url().is_ok() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(state
+            .backend_url()
+            .unwrap_err()
+            .contains("exited unexpectedly"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        let waiters: Vec<_> = (0..8)
+            .map(|_| {
+                let state = state.clone();
+                std::thread::spawn(move || state.resolve(true))
+            })
+            .collect();
+        for waiter in waiters {
+            assert_eq!(waiter.join().unwrap().unwrap(), "http://127.0.0.1:43220");
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        drop(SidecarShutdownGuard(state.clone()));
+        assert!(done.exists());
+        assert_eq!(state.resolve(true).unwrap_err(), CLOSED);
     }
 
     #[test]
     fn initialize_backend_fails_cleanly_when_bundled_resources_are_absent() {
         let temp = tempfile::tempdir().unwrap();
-        let app_data = temp.path().join("app-data");
-        let empty_res = temp.path().join("empty-resources");
-        fs::create_dir_all(&empty_res).unwrap();
-
-        let err = initialize_backend(
-            &app_data,
-            Some(&empty_res),
-            None,
-            None,
-            true,
-            DEFAULT_STARTUP_TIMEOUT,
-        )
-        .err()
-        .unwrap();
+        let data = temp.path().join("app-data");
+        let resources = temp.path().join("empty-resources");
+        std::fs::create_dir_all(&resources).unwrap();
+        let error = prepare(&data, Some(&resources), None, None, true).unwrap_err();
         assert!(
-            err.contains("Bundled Pi^n runtime resources are missing"),
-            "{err}"
+            error.contains("Bundled Pi^n runtime resources are missing"),
+            "{error}"
         );
-        // Setup failure must not leave a partial `data` directory behind.
-        assert!(!app_data.join("data").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn sidecar_shutdown_guard_stops_sidecar_when_resource_is_dropped() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp = tempfile::tempdir().unwrap();
-        let script = temp.path().join("fake-backend.sh");
-        fs::write(
-            &script,
-            "#!/bin/sh\nprintf '{\"type\":\"pi_n_ready\",\"port\":43219,\"dataDir\":\"/tmp/d\"}\\n'\nwhile IFS= read -r _; do :; done\nexit 0\n",
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let config = SidecarConfig::new(
-            script,
-            temp.path().to_path_buf(),
-            None,
-            None,
-            temp.path().join("data"),
-        );
-        let state = BackendState::ready(BackendSidecar::start(config).unwrap());
-        let guard = SidecarShutdownGuard(state.sidecar().unwrap());
-        assert!(state.backend_url().is_ok());
-
-        // Simulates Tauri's `cleanup_before_exit()` clearing `app.resources_table()`
-        // right before Windows NSIS handoff + `std::process::exit(0)`.
-        drop(guard);
-        assert!(state.backend_url().is_err());
-
-        // Subsequent `RunEvent::Exit` shutdown stays idempotent.
-        state.shutdown();
+        assert!(!data.join("data").exists());
     }
 }

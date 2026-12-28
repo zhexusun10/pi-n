@@ -172,7 +172,9 @@ fn settings_commit_survives_lost_reply_without_borrowing_the_selected_run() {
         }
         let (token, mut guard) = admit(&service, "save_config", &body);
         let result = dispatch(&service, "save_config", body, &mut guard).unwrap();
-        assert_eq!(result["snapshot"]["runId"], if scope == "home" { "" } else { &run });
+        if scope == "home" { assert!(result["snapshot"].is_null()); }
+        else { assert_eq!(result["snapshot"]["runId"], run); }
+        assert!(result.get("runs").is_none() && result.get("conversations").is_none());
         assert_eq!(result["config"]["model"], "private/default");
         assert_eq!(result["hideCompileMode"], true);
         // Simulate a lost reply and a projection failure after COMMIT.

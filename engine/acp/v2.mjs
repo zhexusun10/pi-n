@@ -13,7 +13,7 @@ const invalid = message => RequestError.invalidParams(undefined, message);
 function* history(cwd, transcript) {
   const messages = new Map();
   const updates = [];
-  for (const update of replay(cwd, transcript.messages)) {
+  for (const update of replay(cwd, transcript.messages, true)) {
     if (!update.messageId) { updates.push(update); continue; }
     const sessionUpdate = update.sessionUpdate.replace(/_chunk$/, '');
     const key = `${sessionUpdate}:${update.messageId}`;

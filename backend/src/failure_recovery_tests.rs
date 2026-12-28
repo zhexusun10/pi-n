@@ -616,8 +616,10 @@ fn missing_session_after_a_completed_turn_is_not_silently_restarted() {
     runtime
         .finish(&first.execution, Ok((String::new(), "done".into())))
         .unwrap();
+    record_session(&runtime, &first.execution);
     runtime.intervene("task", "follow up").unwrap();
     let failed = runtime.jobs().unwrap().remove(0);
+    fs::remove_dir_all(runtime.node_session_directory(&failed.execution).unwrap()).unwrap();
     runtime
         .finish(&failed.execution, Err("unknown follow-up failure".into()))
         .unwrap();
@@ -630,21 +632,11 @@ fn missing_session_after_a_completed_turn_is_not_silently_restarted() {
 }
 
 fn check_unstarted_private_followup(fork_created: bool) {
-    let (_temp, source, mut runtime) = setup(true, single());
-    runtime.approve().unwrap();
-    let first = runtime.jobs().unwrap().remove(0);
-    record_session(&runtime, &first.execution);
-    runtime
-        .finish(
-            &first.execution,
-            Ok((runtime.state.base.clone(), "done".into())),
-        )
-        .unwrap();
-    runtime
-        .emit(EventKind::PublicationCompleted {
-            head: runtime.state.base.clone(),
-        })
-        .unwrap();
+    let (_temp, source, mut runtime, _) = publish_single_node();
+    let original = runtime.state.latest_attempt("task").unwrap();
+    let original_id = original.id.clone();
+    record_session(&runtime, original);
+    runtime.cleanup_worktrees().unwrap();
     runtime.intervene("task", "the original follow-up").unwrap();
     let failed = runtime.jobs().unwrap().remove(0);
     assert!(!failed.source_direct);
@@ -669,10 +661,23 @@ fn check_unstarted_private_followup(fork_created: bool) {
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
     runtime.pause(false).unwrap();
+    if !fork_created {
+        // Losing both the uncreated fork and its only anchor must not
+        // manufacture a Continue without a writer or retire this claim.
+        let file = root.join("sessions").join(&first_anchor.id)
+            .join(format!("test_{}.jsonl", first_anchor.session_id));
+        let parked = file.with_extension("parked");
+        fs::rename(&file, &parked).unwrap();
+        let count = runtime.state.executions.len();
+        assert!(runtime.jobs().is_err());
+        assert_eq!(runtime.state.executions.len(), count);
+        fs::rename(&parked, &file).unwrap();
+    }
     let retry = runtime.jobs().unwrap().remove(0);
     assert!(!retry.source_direct);
     assert!(!retry.initial_recovery);
     assert!(!retry.is_continuation());
+    assert_eq!(retry.turn_id(), failed.turn_id());
     assert_eq!(retry.task, "the original follow-up");
     assert_eq!(retry.execution.worktree, failed.execution.worktree);
     assert_ne!(Path::new(&retry.execution.worktree), source.as_path());
@@ -687,7 +692,7 @@ fn check_unstarted_private_followup(fork_created: bool) {
             .join(format!("pi_n_{}.jsonl", failed.execution.session_id))
     } else {
         let anchor = retry.session_fork.as_ref().unwrap();
-        assert_eq!(anchor.id, first.execution.id);
+        assert_eq!(anchor.id, original_id);
         crate::session_branch::fork_session(
             &root.join("sessions").join(&anchor.id),
             &anchor.session_id,

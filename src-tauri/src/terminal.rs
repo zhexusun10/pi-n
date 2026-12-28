@@ -1,29 +1,307 @@
-//! Tauri adapter for the shared native PTY implementation.
+//! Each PTY owns an ordered binary channel. The WebView acknowledges batches
+//! cumulatively. If it falls behind, only that PTY's reader waits.
 pub use pi_n_host::terminal::*;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Condvar, Mutex, RwLock, Weak},
+    time::{Duration, Instant},
+};
+use tauri::ipc::{Channel, InvokeResponseBody};
 
-#[derive(Clone)]
-pub struct TauriTerminalEventSink {
-    app_handle: tauri::AppHandle,
+const MAX_BATCH: usize = 64 * 1024;
+const FLUSH: Duration = Duration::from_millis(3);
+const WINDOW: u64 = 8;
+
+#[derive(Default)]
+struct Pending {
+    data: Vec<u8>,
+    deadline: Option<Instant>,
+    exit: Option<TerminalExitEvent>,
+    sent: u64,
+    acknowledged: u64,
+    closed: bool,
 }
 
-impl TauriTerminalEventSink {
-    pub fn new(app_handle: tauri::AppHandle) -> Self {
-        Self { app_handle }
-    }
+#[derive(Default)]
+struct Stream {
+    pending: Mutex<Pending>,
+    wake: Condvar,
 }
 
-impl TerminalEventSink for TauriTerminalEventSink {
-    fn emit_output(&self, event: TerminalOutputEvent) {
-        use tauri::Emitter;
-        let _ = self
-            .app_handle
-            .emit_to("main", DESKTOP_TERMINAL_OUTPUT_EVENT, event);
+impl TerminalEventSink for Stream {
+    fn emit_bytes(&self, _: &str, mut input: &[u8]) {
+        let mut pending = self.pending.lock().unwrap();
+        while !input.is_empty() {
+            while !pending.closed && pending.data.len() == MAX_BATCH {
+                pending = self.wake.wait(pending).unwrap();
+            }
+            if pending.closed {
+                return;
+            }
+            if pending.data.is_empty() {
+                pending.deadline = Some(Instant::now() + FLUSH);
+            }
+            let count = (MAX_BATCH - pending.data.len()).min(input.len());
+            pending.data.extend_from_slice(&input[..count]);
+            input = &input[count..];
+            if pending.data.len() == count || pending.data.len() == MAX_BATCH {
+                self.wake.notify_all();
+            }
+        }
     }
 
     fn emit_exit(&self, event: TerminalExitEvent) {
-        use tauri::Emitter;
-        let _ = self
-            .app_handle
-            .emit_to("main", DESKTOP_TERMINAL_EXIT_EVENT, event);
+        self.pending.lock().unwrap().exit = Some(event);
+        self.wake.notify_all();
+    }
+}
+
+impl Stream {
+    fn acknowledge(&self, through: u64) {
+        let mut pending = self.pending.lock().unwrap();
+        if through > pending.acknowledged && through <= pending.sent {
+            pending.acknowledged = through;
+            self.wake.notify_all();
+        }
+    }
+
+    fn close(&self) {
+        self.pending.lock().unwrap().closed = true;
+        self.wake.notify_all();
+    }
+
+    fn pump(&self, output: Channel) {
+        loop {
+            let mut pending = self.pending.lock().unwrap();
+            loop {
+                if pending.closed {
+                    return;
+                }
+                if pending.data.is_empty() {
+                    if let Some(exit) = pending.exit.take() {
+                        drop(pending);
+                        let _ = output.send(InvokeResponseBody::Json(
+                            serde_json::to_string(&exit).unwrap(),
+                        ));
+                        return;
+                    }
+                } else if pending.sent - pending.acknowledged < WINDOW {
+                    let remaining = pending
+                        .deadline
+                        .unwrap()
+                        .saturating_duration_since(Instant::now());
+                    if pending.data.len() == MAX_BATCH
+                        || pending.exit.is_some()
+                        || remaining.is_zero()
+                    {
+                        break;
+                    }
+                    pending = self.wake.wait_timeout(pending, remaining).unwrap().0;
+                    continue;
+                }
+                pending = self.wake.wait(pending).unwrap();
+            }
+            let data = std::mem::take(&mut pending.data);
+            pending.sent += 1;
+            self.wake.notify_all();
+            drop(pending);
+            if output.send(InvokeResponseBody::Raw(data)).is_err() {
+                self.close();
+                return;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Registry {
+    generation: u64,
+    streams: HashMap<String, Weak<Stream>>,
+}
+
+// Retire old registrations synchronously at navigation. Killing their OS
+// process trees may block, and must not kill a new page's terminals.
+pub struct DesktopTerminals {
+    manager: TerminalManager,
+    registry: Mutex<Registry>,
+    lifetime: RwLock<bool>,
+}
+
+impl DesktopTerminals {
+    pub fn new() -> Self {
+        Self {
+            manager: TerminalManager::new(),
+            registry: Mutex::default(),
+            lifetime: RwLock::new(true),
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.registry.lock().unwrap().generation
+    }
+
+    pub fn create(
+        &self,
+        generation: u64,
+        path: &str,
+        cols: Option<u16>,
+        rows: Option<u16>,
+        output: Channel,
+    ) -> Result<TerminalSessionInfo, String> {
+        let alive = self.lifetime.read().unwrap();
+        if !*alive || self.generation() != generation {
+            return Err("Terminal view closed".into());
+        }
+        let stream = Arc::new(Stream::default());
+        let worker = stream.clone();
+        std::thread::Builder::new()
+            .name("pi-n-pty-output".into())
+            .spawn(move || worker.pump(output))
+            .map_err(|e| e.to_string())?;
+        let info = match self
+            .manager
+            .create_session(stream.clone(), path, cols, rows)
+        {
+            Ok(info) => info,
+            Err(error) => {
+                stream.close();
+                return Err(error);
+            }
+        };
+        let mut registry = self.registry.lock().unwrap();
+        if registry.generation != generation {
+            drop(registry);
+            stream.close();
+            self.manager.kill_session(&info.session_id);
+            return Err("Terminal view closed".into());
+        }
+        registry.streams.retain(|_, s| s.strong_count() > 0);
+        registry
+            .streams
+            .insert(info.session_id.clone(), Arc::downgrade(&stream));
+        Ok(info)
+    }
+
+    pub fn acknowledge(&self, id: &str, through: u64) {
+        let stream = self
+            .registry
+            .lock()
+            .unwrap()
+            .streams
+            .get(id)
+            .and_then(Weak::upgrade);
+        if let Some(stream) = stream {
+            stream.acknowledge(through);
+        }
+    }
+
+    pub fn write_session(&self, id: &str, data: &str) -> Result<(), String> {
+        self.manager.write_session(id, data)
+    }
+
+    pub fn resize_session(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
+        self.manager.resize_session(id, cols, rows)
+    }
+
+    pub fn kill_session(&self, id: &str) {
+        let _lifetime = self.lifetime.read().unwrap();
+        if let Some(stream) = self
+            .registry
+            .lock()
+            .unwrap()
+            .streams
+            .remove(id)
+            .and_then(|s| s.upgrade())
+        {
+            stream.close();
+        }
+        self.manager.kill_session(id);
+    }
+
+    pub fn retire_page(self: &Arc<Self>) {
+        let ids = {
+            let mut registry = self.registry.lock().unwrap();
+            registry.generation += 1;
+            registry
+                .streams
+                .drain()
+                .map(|(id, stream)| {
+                    if let Some(stream) = stream.upgrade() {
+                        stream.close();
+                    }
+                    id
+                })
+                .collect::<Vec<_>>()
+        };
+        if !ids.is_empty() {
+            let owner = self.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                for id in ids {
+                    owner.kill_session(&id);
+                }
+            });
+        }
+    }
+
+    pub fn kill_all(&self) {
+        let mut alive = self.lifetime.write().unwrap();
+        *alive = false;
+        for (_, stream) in self.registry.lock().unwrap().streams.drain() {
+            if let Some(stream) = stream.upgrade() {
+                stream.close();
+            }
+        }
+        self.manager.kill_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn batches_binary_output_limits_unacknowledged_frames_and_drains_before_exit() {
+        let (tx, rx) = mpsc::channel();
+        let channel = Channel::new(move |frame| {
+            tx.send(frame).unwrap();
+            Ok(())
+        });
+        let stream = Arc::new(Stream::default());
+        let worker = stream.clone();
+        let join = std::thread::spawn(move || worker.pump(channel));
+        let batch = vec![0x9f; MAX_BATCH];
+        for _ in 0..=WINDOW {
+            stream.emit_bytes("s", &batch);
+        }
+        let next = || rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        for _ in 0..WINDOW {
+            assert!(matches!(next(), InvokeResponseBody::Raw(bytes) if bytes == batch));
+        }
+        stream.acknowledge(WINDOW + 1); // future acknowledgements are invalid
+        assert!(rx.recv_timeout(Duration::from_millis(30)).is_err());
+        stream.acknowledge(4);
+        assert!(matches!(next(), InvokeResponseBody::Raw(bytes) if bytes == batch));
+        stream.emit_bytes("s", &[0, 255, 27]);
+        stream.emit_exit(TerminalExitEvent {
+            session_id: "s".into(),
+            exit_code: Some(7),
+        });
+        assert!(matches!(next(), InvokeResponseBody::Raw(bytes) if bytes == [0, 255, 27]));
+        assert!(
+            matches!(next(), InvokeResponseBody::Json(json) if json.contains("\"exitCode\":7"))
+        );
+        join.join().unwrap();
+    }
+
+    #[test]
+    fn retirement_unblocks_a_backpressured_pty() {
+        let stream = Arc::new(Stream::default());
+        stream.emit_bytes("s", &vec![1; MAX_BATCH]);
+        let writer = stream.clone();
+        let join = std::thread::spawn(move || writer.emit_bytes("s", b"extra"));
+        stream.close();
+        join.join().unwrap();
+        assert_eq!(stream.pending.lock().unwrap().data.len(), MAX_BATCH);
     }
 }

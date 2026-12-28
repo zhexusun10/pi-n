@@ -92,6 +92,7 @@ fn intervention_continues_the_previous_result_in_place() {
     runtime.approve().unwrap();
     let mut first = runtime.jobs().unwrap().remove(0);
     assert_admitted_source(&mut runtime, &mut first);
+    record_session(&runtime, &first.execution);
     let session_id = first.execution.session_id.clone();
     let first_execution_id = first.execution.id.clone();
     let path = Path::new(&first.execution.worktree);
@@ -120,6 +121,7 @@ fn serial_followup_resumes_completed_pi_session_with_images_after_settlement() {
     runtime.set_route("serial").unwrap();
     runtime.approve().unwrap();
     let first = runtime.jobs().unwrap().remove(0);
+    record_session(&runtime, &first.execution);
     runtime
         .finish(
             &first.execution,
@@ -496,6 +498,7 @@ fn mid_run_completed_node_message_keeps_worktree_semantics() {
     let head =
         workspace::snapshot_node_for_run(path, &source, "parent", Some(&runtime.state.run_id))
             .unwrap();
+    record_session(&runtime, &parent.execution);
     runtime
         .finish(&parent.execution, Ok((head, "completed".into())))
         .unwrap();

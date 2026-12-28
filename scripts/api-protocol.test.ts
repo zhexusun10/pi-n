@@ -704,6 +704,111 @@ async function identifyBackend() {
   finally { globalThis.fetch = original; }
 }
 
+test('a versioned receipt can lose to a newer poll without losing the selected Run', () => {
+  const id = 'observed';
+  const store = new RunSnapshotStore(wireSnapshot(id));
+  const since = store.capture();
+  const observation = { version: 'v2', activity: [] };
+  const reply = validateSnapshot({ ...wireSnapshot(id, 2), observation });
+  assert.equal(validateSnapshot(reply), reply);
+  const newer = wireSnapshot(id, 3);
+  store.finishPoll(store.beginPoll(id)!, { snapshot: newer, version: 'v3', activity: [] });
+  assert.equal(store.commit(reply, { since }), false);
+  assert.equal(store.selectLatest(reply, () => true, since, true)?.snapshot.eventCursor, 3);
+  assert.equal(store.status(id).version, 'v3');
+  const patch = { ...unchanged, afterSequence: 0, set: { observation } };
+  assert.throws(() => applySnapshotDelta(newer, 'a', 'b', patch), /delta base/);
+  assert.throws(() => applySnapshotDelta(reply, 'a', 'b', { ...patch, set: {} }), /delta base/);
+  reply.observation!.version = '';
+  assert.throws(() => validateSnapshot(reply), /observation/);
+});
+
+test('a versioned write seeds the exact delta base without consuming concurrent hints', () => {
+  const runId = 'versioned';
+  const store = new RunSnapshotStore(wireSnapshot(runId));
+  const first = store.beginPoll(runId)!;
+  store.push(runId, '');
+  const observation = { version: 'after', activity: [{ kind: 'bash', nodes: [] }] };
+  assert.equal(store.commit({ ...wireSnapshot(runId, 2), observation }), true);
+  assert.equal(store.current(first), false);
+  assert.ok(store.status(runId).pending?.activity);
+  assert.deepEqual(store.getActivity(), observation.activity);
+  const ticket = store.beginPoll(runId)!;
+  assert.equal(ticket.version, 'after');
+  assert.equal(ticket.base?.snapshot.eventCursor, 2);
+  assert.equal(Object.hasOwn(ticket.base!.snapshot, 'observation'), false);
+  store.finishPoll(ticket, { snapshot: null, ...observation });
+  assert.equal(store.status(runId).pending, null);
+  store.push(runId, 'after');
+  assert.equal(store.status(runId).pending, null);
+  assert.equal(store.commit({ ...wireSnapshot(runId, 3), observation: { ...observation, version: '' } }), false);
+  assert.equal(store.status(runId).version, 'after');
+});
+
+test('detached Planner releases SSE only after admission and follows its original receipt', { timeout: 4000 }, async t => {
+  await identifyBackend();
+  const detached = new AbortController();
+  const runId = 'owner', planningId = 'attempt';
+  const snapshot = { ...wireSnapshot(runId), planningId };
+  const commands: string[] = [];
+  let token: string | null = null, cancelled = false;
+  const bytes = new TextEncoder();
+  const started = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const command = url.split('/').at(-1)!;
+    commands.push(command);
+    assert.equal(init.cache, undefined);
+    if (command === 'plan_goal_stream') {
+      token = new Headers(init.headers).get('x-pi-n-operation');
+      return new Response(new ReadableStream<Uint8Array>({
+        start(c) { started.resolve(c); }, cancel() { cancelled = true; },
+      }), { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (command === 'operation_status') {
+      assert.equal(cancelled, true);
+      assert.ok(token);
+      assert.deepEqual(JSON.parse(String(init.body)), { operationId: token });
+      return response({ operationId: token, state: 'completed', outcome: { status: 200, projection: 'planner', runId, planningId } });
+    }
+    assert.equal(command, 'snapshot');
+    assert.equal(JSON.parse(String(init.body)).runId, runId);
+    return response(snapshot);
+  });
+  const events: string[] = [];
+  const work = plannerApi.planGoalStream({ config: defaultConfig, goal: 'work', mode: 'graph' },
+    event => events.push(event.type), undefined, detached.signal);
+  const writer = await started.promise;
+  detached.abort();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(cancelled, false);
+  writer.enqueue(bytes.encode('event: run_started\ndata: ' + JSON.stringify({ runId, planningId }) + '\n\n'));
+  assert.equal((await work).runId, runId);
+  assert.deepEqual(commands, ['plan_goal_stream', 'operation_status', 'snapshot']);
+  assert.deepEqual(events, ['run_started', 'complete']);
+});
+
+test('Planner admission reserves short request capacity before dispatch', async t => {
+  await identifyBackend();
+  let posts = 0;
+  const controllers = [new AbortController(), new AbortController()];
+  const ready = Promise.withResolvers<void>();
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    assert.ok(url.endsWith('/plan_goal_stream'));
+    if (++posts === 2) ready.resolve();
+    return new Response(new ReadableStream(), { headers: { 'Content-Type': 'text/event-stream' } });
+  });
+  const send = (signal?: AbortSignal) => plannerApi.planGoalStream({ config: defaultConfig, goal: 'work' }, () => {}, signal);
+  const pending = controllers.map(c => send(c.signal));
+  try {
+    await ready.promise;
+    await assert.rejects(send(), error => planningFailureDisposition(error, false) === 'rejected');
+    assert.equal(posts, 2);
+  } finally {
+    controllers.forEach(c => c.abort());
+    await Promise.allSettled(pending);
+  }
+});
+
 test('Run lookup busy retries only reads, within the original timeout and attempt budget', async () => {
   await identifyBackend();
   const original = globalThis.fetch;
@@ -798,7 +903,7 @@ test('browser v1 identifies each generated command and operation without treatin
     }
   }
   // All inherited variants are callable; operation-only commands have no unnamed entry.
-  assert.deepEqual(counts, { read: 56, connectionToken: 55, businessRequestId: 3 });
+  assert.deepEqual(counts, { read: 57, connectionToken: 55, businessRequestId: 3 });
   assert.equal(requestPolicy('session_ui', { operation: 'editor' }).identity, 'connectionToken');
   assert.equal(requestPolicy('session_ui', { operation: 'tui' }).identity, 'connectionToken');
   assert.equal(requestPolicy('session_tui_stream', {}).identity, 'read');
@@ -1608,6 +1713,7 @@ test('Settings receipts refresh defaults without selecting an unrelated Run or r
     }
     assert.equal(new Headers(init.headers).has('X-Pi-N-Operation'), false);
     if (command === 'bootstrap') return response(bootstrap, { 'x-pi-n-instance': epoch });
+    if (command === 'get_settings') return response({ config: bootstrap.config, hideCompileMode: true, snapshot: null, dataPath: '/data' });
     assert.equal(command, 'snapshot');
     assert.equal(body.runId, fresh.runId);
     return response(fresh);
@@ -1620,13 +1726,13 @@ test('Settings receipts refresh defaults without selecting an unrelated Run or r
         const result = await settingsApi.saveConfig(sent, target || undefined);
         assert.deepEqual(result.config, newer);
         assert.equal(result.hideCompileMode, true);
-        assert.deepEqual(result.snapshot, target ? fresh : compact ? emptySnapshot : target === null ? null : wireSnapshot(''));
-        assert.deepEqual(calls.splice(0), ['save_config', 'operation_status', 'bootstrap', ...(target ? ['snapshot'] : [])]);
+        assert.deepEqual(result.snapshot, target ? fresh : null);
+        assert.deepEqual(calls.splice(0), ['save_config', 'operation_status', 'get_settings', ...(target ? ['snapshot'] : [])]);
         assert.equal(sent.model, 'test/first');
       }
       bootstrap.config = { ...newer, maxFeedback: -1 };
       await assert.rejects(settingsApi.saveConfig(sent), CompletedWithoutResultError);
-      assert.deepEqual(calls.splice(0), ['save_config', 'operation_status', 'bootstrap']);
+      assert.deepEqual(calls.splice(0), ['save_config', 'operation_status', 'get_settings']);
       bootstrap.config = newer;
       target = 'wrong-run';
       await assert.rejects(settingsApi.saveConfig(sent, 'original'), CompletedWithoutResultError);

@@ -47,7 +47,13 @@ fn events_and_checkpoints_share_bytes_without_changing_replay_or_image_metadata(
             nodes: vec![crate::model::Node { id: "task".into(), task: "test".into(), isolated_workspace: None }],
             edges: vec![],
         },
-        config: Default::default(),
+        // The default fixture command embeds the checkout's absolute
+        // path in both records. Keep the projection size test portable.
+        config: crate::model::Config {
+            #[cfg(feature = "fixture")]
+            pi_args: vec![],
+            ..Default::default()
+        },
         planning_id: None,
         planning: None,
     }).unwrap();

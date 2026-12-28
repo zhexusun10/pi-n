@@ -393,6 +393,9 @@ pub(super) fn run_turn(
                     if !pi_adapter::project(event, &mut background, &mut tool_output, file_evidence.as_mut()) {
                         continue;
                     }
+                    if let Some(policy) = crate::engine::ACP_COMPILE.get() {
+                        policy.observe(event);
+                    }
                     if let Some(clock) = &mut timing {
                         clock.observe(event);
                     }

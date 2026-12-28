@@ -786,7 +786,7 @@ mod turn_lifecycle {
             runtime
                 .update_draft_graph(graph, planning.planning_id.clone(), planning)
                 .unwrap();
-            (old, runtime.state.clone())
+            (old, runtime.capture_snapshot())
         };
         let mut enabled = committed.config.clone().unwrap();
         enabled.auto_approve = true;
@@ -1201,7 +1201,8 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         turn.publish_identity(&service.runtime.lock().unwrap().root, &Uuid::new_v4().to_string());
         turn.pause_for_revision(&mut service.runtime.lock().unwrap())
             .unwrap();
-        let paused = command(&service, &run, "pause");
+        command(&service, &run, "pause");
+        let paused = service.runtime.lock().unwrap().capture_snapshot();
         command(&service, &run, "stop_planner");
         let settled = turn.finish(Ok(paused)).unwrap();
         assert!(settled.paused);

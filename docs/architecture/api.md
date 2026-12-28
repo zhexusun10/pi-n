@@ -42,6 +42,12 @@ mutations, check the target and relevant versions under the Run lock.
 
 - Without `runId`, `snapshot` and `snapshot_if_changed` follow the current
   selection. `get_file_changes` and `get_file_diff` require `runId`.
+- Metadata writes and startup may include `snapshot.observation` (or
+  `observation` directly on a returned Run). Its `version` and `activity`
+  describe the exact metadata projection. Remove `observation` before using
+  that projection as a delta base. It can be omitted, for example when a
+  fork has no live owner. Never infer a version from `eventCursor` or an
+  SSE hint.
 - For `save_graph`, send `runId` and `draftSequence` together to update a
   draft; omit both to create a Run. For draft saves, approval and rejection,
   use `approvalSequence` as `draftSequence`. Recovery uses the event cursor
@@ -109,6 +115,12 @@ execution, poll `recover_stopped` while pending. Keep the original
 fields in `config`, including boolean `autoApprove`. Omit `runId` for Home.
 Stored preferences use current defaults for incompatible fields.
 
+A successful save returns `SettingsResult`: `config`, `hideCompileMode`,
+`dataPath` and `snapshot` (null for Home). It never loads the sidebar.
+To revalidate a settings receipt, use `get_settings` with `{}` to read
+committed global preferences without a Run, then read the receipt's named
+Run separately if present. The stored compact projection label is `bootstrap`.
+
 One SQLite transaction covers preferences, any model change event for the
 named Run and the compact receipt (see `settingsCommit`). Preferences alone
 do not advance the Run cursor. The receipt does not cover later automatic
@@ -175,14 +187,19 @@ to a replacement host.
 
 ## Session UI
 
-`session_ui` reads return full snapshots of widgets, statuses, interactions,
-editors and terminal surface metadata. Replace the display on success. An empty array clears it.
-Recheck on `session_ui_changed`. There is no event cursor.
+`session_ui` reads return `{version, scopes, display}`. On entry read without a
+version. Send the opaque `version` on subsequent reads of the same owner.
+A null `display` confirms that exact version. Otherwise replace the display,
+including widgets, statuses, interactions, editors and terminal metadata.
+An empty array clears it. The random `scopes` are observation hints, not
+session IDs or input handles. Recheck on matching `session_ui_changed`
+scopes, on an unscoped binding change and after reconnecting. There is no
+replay cursor.
 
-- `home`: send `instance` and the catalog's repository, if any. The result
+- `home`: send `instance` and the catalog's repository, if any. The display
   has separate `serial` and `graph` arrays.
 - `run`: send `runId` and, for Direct or a graph node, the Pi `sessionId`.
-  Omit `sessionId` for Planner. The result is one array.
+  Omit `sessionId` for Planner. The display is one array.
 - `respond`: send the interaction's single-use `key` and a `response` object.
   Use `{}` for notifications and editor text updates, boolean `confirmed`
   for confirmations, string `value` for other answers or `{"cancelled":true}`

@@ -79,11 +79,44 @@ impl NodeState {
 }
 
 impl Snapshot {
+    fn claim_owners(
+        &self,
+        released: impl Fn(&String, &NodeState) -> bool,
+    ) -> Vec<&Execution> {
+        self.nodes.iter()
+            .filter(|(name, node)| !node.feedback_claims.is_empty() && released(name, node))
+            .filter_map(|(name, _)| self.latest_attempt(name))
+            .collect()
+    }
+
+    pub(crate) fn followup_claims(&self, producer: &str, head: &str) -> Vec<&Execution> {
+        let Some(scope) = self.changed_dependents(producer, head) else {
+            return Vec::new();
+        };
+        self.claim_owners(|name, _| scope.contains(name))
+    }
+
     /// Identify claims that an invalidation can put back in the queue.
     /// A removed reviewer can withdraw a repair even when its upstream
     /// target is outside the graph revision's downstream invalidation set.
     pub(crate) fn restoring_claims(&self, event: &EventKind) -> Vec<&Execution> {
         let (scope, retained, revision) = match event {
+            EventKind::ConversationEdited { target, nodes, from_execution_id, .. } => {
+                // The edited conversation is cut, not replayed. But retiring
+                // its verdict can restore claims on a different repair owner.
+                if !self.nodes.values().any(|node| {
+                    !node.feedback_claims.is_empty() && !node.feedback_inputs.is_empty()
+                }) {
+                    return Vec::new();
+                }
+                let Some((_, retired)) = self.edit_branch(target, from_execution_id, nodes) else {
+                    return Vec::new();
+                };
+                return self.claim_owners(|name, node| {
+                    !nodes.contains(name)
+                        && retired.iter().any(|id| node.feedback_inputs.contains_key(id))
+                });
+            }
             EventKind::Invalidated { nodes, target, source_direct: false, .. } =>
                 (nodes, Some(target), None),
             EventKind::GraphRevised { graph, invalidated, .. } =>
@@ -93,17 +126,16 @@ impl Snapshot {
                 (invalidated, None, Some(graph)),
             _ => return Vec::new(),
         };
-        self.nodes.iter().filter_map(|(name, node)| {
-            if node.feedback_claims.is_empty() || retained == Some(name) {
-                return None;
+        self.claim_owners(|name, node| {
+            if retained == Some(name) {
+                return false;
             }
-            let withdrawn = revision.is_some_and(|graph| node.feedback_inputs.keys().any(|id| {
+            scope.contains(name) || revision.is_some_and(|graph| node.feedback_inputs.keys().any(|id| {
                 self.turn_execution(id).is_some_and(|source| {
                     scope.contains(&source.node) || !graph.nodes.iter().any(|n| n.id == source.node)
                 })
-            }));
-            if withdrawn || scope.contains(name) { self.latest_attempt(name) } else { None }
-        }).collect()
+            }))
+        })
     }
 
     /// A private repair can include files from a reverse edge, even though

@@ -8,8 +8,17 @@ import type { EditorRequest } from "../../../engine/contracts/editor";
 export const conversationApi = {
   ...createConversationCommands(request),
   snapshotForRun: runQueries.snapshotForRun,
-  sessionUi: <const B extends ApiRequest<"session_ui">>(target: B, signal: AbortSignal) =>
-    metadata("session_ui", target, signal),
+  async sessionUi(target: ApiRequest<"session_ui", { policy: { identity: "read" } }>, signal: AbortSignal) {
+    const reply = await metadata("session_ui", target, signal);
+    signal.throwIfAborted();
+    if (!reply || typeof reply.version !== "string" || !reply.version ||
+        !Array.isArray(reply.scopes) || !reply.scopes.every(scope => typeof scope === "string" && scope) ||
+        (reply.display === null ? reply.version !== target.version :
+          !reply.display || Array.isArray(reply.display) !== (target.operation === "run"))) {
+      throw new Error("Invalid Pi display response");
+    }
+    return reply;
+  },
   respondSessionUi: (key: string, response: Record<string, unknown>) =>
     metadata("session_ui", { operation: "respond", key, response }),
   sessionTui: (key: string, input: { focus: string; data: string } | { cols: number; rows: number }) =>

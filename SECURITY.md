@@ -10,7 +10,7 @@ Please report security issues privately through [GitHub Security Advisories](htt
 
 ## Security Considerations
 
-**Open only trusted projects.** Direct can load project extensions and MCP servers on Home, before you send a message. Extensions can run local code and request model turns. Keep the local API private.
+**Open only trusted projects.** On Home, both Direct and the Compile Planner can start MCP servers from `.pi/mcp.json` before you send a message. These servers can run local code. Direct can also load project extensions that run local code and request model turns. Keep the local API private.
 
 Compile’s **Auto Approve** is on by default. Even with it off, the Planner can execute commands and modify project files before approval. Rejecting a graph does not undo those changes. Private node workspaces do not isolate the Planner or provide a general security sandbox.
 

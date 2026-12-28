@@ -1,4 +1,4 @@
-import { RunNotFoundError } from "./apiErrors";
+import { isProtocolMismatch, RunNotFoundError } from "./apiErrors";
 import type { RunSnapshotStore } from "./runSnapshotStore";
 import { runQueries } from "./backend/runs";
 import {
@@ -35,6 +35,7 @@ export function startSnapshotPolling(store: RunSnapshotStore) {
   let hiddenSince = performance.now();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let scheduledAt = Infinity;
+  let incompatible = false;
 
   const available = (id: string) => ids.has(id) && !store.isDeleted(id) && !store.status(id).suspended;
   const active = (id: string) => {
@@ -52,10 +53,22 @@ export function startSnapshotPolling(store: RunSnapshotStore) {
 
   // A single clock coalesces bursts. A later wake never postpones an earlier deadline.
   function schedule(at = 0) {
-    if (lifetime.signal.aborted || at >= scheduledAt) return;
+    if (incompatible || lifetime.signal.aborted || at >= scheduledAt) return;
     clearTimeout(timer);
     scheduledAt = at;
     timer = setTimeout(pump, Math.max(0, Math.ceil(at - performance.now())));
+  }
+
+  // A 415 applies to the whole contract, not to one missing or busy Run.
+  function refuse(error: Error) {
+    if (incompatible) return;
+    incompatible = true;
+    clearTimeout(timer);
+    scheduledAt = Infinity;
+    clearTimeout(retry);
+    checking?.abort();
+    for (const id of inFlight.keys()) cancel(id);
+    console.error(error.message);
   }
 
   async function read(ticket: Ticket, controller: AbortController) {
@@ -69,6 +82,7 @@ export function startSnapshotPolling(store: RunSnapshotStore) {
       if (!store.current(ticket)) return;
       // A retired backend cannot announce completion or suspend this Run.
       // Retain its pending wake with normal backoff, even on repeated drops.
+      if (!signal.aborted && isProtocolMismatch(error)) return refuse(error);
       if (!signal.aborted && error instanceof RunNotFoundError) store.suspend(id);
       else {
         store.failPoll(ticket);
@@ -169,7 +183,7 @@ export function startSnapshotPolling(store: RunSnapshotStore) {
     if (refreshView && available(front) && !inFlight.has(front)) {
       // Navigation already installed a validated projection and its cursor.
       // Pending hints and overdue watchdogs still run through pump().
-      const selectedBase = switched && store.status(front).version && store.latest(front) === store.getView();
+      const selectedBase = store.status(front).version && store.latest(front) === store.getView();
       if (!selectedBase) ready.add(front);
     }
     schedule();
@@ -200,7 +214,7 @@ export function startSnapshotPolling(store: RunSnapshotStore) {
   let reconnectPending = false;
   let retry: ReturnType<typeof setTimeout> | undefined;
   async function reconcile() {
-    if (checking || lifetime.signal.aborted || document.hidden) return;
+    if (incompatible || checking || lifetime.signal.aborted || document.hidden) return;
     clearTimeout(retry);
     reconnectPending = false;
     // Check idle history in one request, including reads started before disconnect.
@@ -213,8 +227,9 @@ export function startSnapshotPolling(store: RunSnapshotStore) {
       idle.forEach((id, i) => {
         if (available(id) && (revisions[i] === null || revisions[i] > store.knownSequence(id))) store.push(id);
       });
-    } catch {
+    } catch (error) {
       if (request.signal.aborted) return;
+      if (isProtocolMismatch(error)) return refuse(error);
       reconnectPending = true;
       retry = setTimeout(reconcile, RUNTIME_EVENTS_WATCHDOG_MS);
       return;
@@ -256,6 +271,7 @@ export function startSnapshotPolling(store: RunSnapshotStore) {
   function replaceBackend() {
     backend = store.connection;
     backend.addEventListener("abort", replaceBackend, { once: true });
+    incompatible = false;
     earlyPushes.clear();
     checking?.abort();
     checking = undefined;

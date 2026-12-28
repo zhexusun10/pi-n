@@ -19,7 +19,7 @@ impl RunCommand<'_> {
         graph: Graph,
         config: Config,
         draft: Option<(String, i64)>,
-    ) -> ApiResult<Snapshot> {
+    ) -> ApiResult<CapturedSnapshot> {
         crate::runtime::validate_run_settings(&config).map_err(ApiError::invalid)?;
         if let Some((run, seen)) = draft {
             let runtime = self.acquire(Some(&run), idle)?;
@@ -55,14 +55,14 @@ impl RunCommand<'_> {
                 crate::runtime::CreationError::Commit(message) => ApiError::internal(message),
             })
         })?;
-        Ok(runtime.state.clone())
+        Ok(runtime.capture_snapshot())
     }
 
     pub(in crate::server) fn add_manual_node(
         mut self,
         run: String,
         request: crate::runtime::ManualNodeRequest,
-    ) -> ApiResult<Snapshot> {
+    ) -> ApiResult<CapturedSnapshot> {
         let repository = self
             .acquire(Some(&run), |_| Ok(()))?
             .source_repository()?
@@ -86,7 +86,7 @@ impl RunCommand<'_> {
         let event = runtime.manual_node_event(request)?;
         self.commit(&mut runtime, vec![event])?;
         runtime.retire_after_manual_node();
-        let snapshot = runtime.state.clone();
+        let snapshot = runtime.capture_snapshot();
         if snapshot.approved && !snapshot.paused && snapshot.phase == RunPhase::Running {
             drive_locked(self.service, runtime);
         }

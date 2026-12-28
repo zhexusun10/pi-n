@@ -460,6 +460,22 @@ for (const reentry of ["ready", "error", "IPC"]) {
   });
 }
 
+test("only explicit desktop Retry asks the supervisor for a new process", async context => {
+  const probes: unknown[] = [];
+  installTauriInvoke(async (cmd, args) => {
+    assert.equal(cmd, "backend_url");
+    probes.push(args?.restart);
+    if (probes.length < 4) throw new Error("Pi^n backend exited unexpectedly");
+    return "http://127.0.0.1:43210";
+  });
+  context.after(clearTauriGlobals);
+  await assert.rejects(resolveBackendBaseUrl());
+  await assert.rejects(connectionApi.retryDesktopBackend());
+  await assert.rejects(resolveBackendBaseUrl());
+  await Promise.all([connectionApi.retryDesktopBackend(), connectionApi.retryDesktopBackend()]);
+  assert.deepEqual(probes, [false, true, false, true]);
+});
+
 test("desktop URL waiters follow a refresh during ready publication and before the await resumes", async context => {
   const first = "http://127.0.0.1:43101";
   const second = "http://127.0.0.1:43102";
@@ -777,7 +793,7 @@ test("SSE reconnects cleanly in browser mode using relative /api/events", async 
   const unsubStatus = subscribeRuntimeEventsStatus(status => statuses.push(status));
   const unsubSnap = subscribeSnapshotChanges(event => snapshots.push(event.version));
   let updates = 0;
-  const unsubscribeUi = subscribeSessionUi(() => updates++);
+  const unsubscribeUi = subscribeSessionUi(() => updates++, () => ["active", "alternate"]);
   let openings = 0;
   const unsubscribeOpenings = subscribeCommandOpenings(() => openings++);
   try {
@@ -805,6 +821,10 @@ test("SSE reconnects cleanly in browser mode using relative /api/events", async 
     assert.deepEqual(statuses.at(-1), { connected: true, reconnected: true });
     assert.deepEqual(snapshots, ["v2"]);
     assert.equal(updates, 1);
+    MockEventSource.instances[1].emitEvent("session_ui_changed", { scopes: ["other"] });
+    MockEventSource.instances[1].emitEvent("session_ui_changed", { scopes: ["alternate", "active"] });
+    await flushMicrotasks();
+    assert.equal(updates, 2, "ignore unrelated scopes and coalesce both Home roles");
     assert.equal(openings, 1);
   } finally {
     unsubscribeOpenings();
@@ -983,6 +1003,38 @@ test("old SSE cleanup cannot unsubscribe a remounted callback from a fresh conne
   await flushMicrotasks();
   assert.deepEqual(versions, ["fresh"]);
   assert.equal(sources[1].closed, false);
+});
+
+test("protocol refusal stops snapshot retries and reports once until manual reconnection", async context => {
+  mockEventSources(context);
+  const host = globalThis as { document?: unknown };
+  const original = host.document;
+  host.document = Object.assign(new EventTarget(), { hidden: false });
+  installTauriInvoke(async () => "http://127.0.0.1:43200");
+  await resolveBackendBaseUrl();
+  const id = "test", store = new RunSnapshotStore(wireSnapshot(id));
+  let reads = 0, reports = 0;
+  const unsubscribe = connectionApi.subscribeProtocolMismatch(() => reports++);
+  const scheduler = startSnapshotPolling(store);
+  context.after(() => { scheduler.stop(); unsubscribe(); host.document = original; });
+  context.mock.method(console, "error", () => {});
+  context.mock.method(globalThis, "fetch", async () => ++reads === 1
+    ? new Response("contract", { status: 415 })
+    : jsonResponse({ snapshot: wireSnapshot(id), version: "fresh", activity: [] }));
+  scheduler.update({ runIds: [id], viewedRunId: id, viewedPhase: "draft", viewedHasActiveExecutions: false,
+    heldRunId: "", workingRunIds: [], hiddenNotifications: false });
+  context.mock.timers.tick(0);
+  await flushMicrotasks();
+  assert.equal(reports, 1);
+  store.push(id);
+  context.mock.timers.tick(10_000);
+  await flushMicrotasks();
+  assert.equal(reads, 1);
+  assert.equal(store.status(id).suspended, false);
+  await connectionApi.retryDesktopBackend();
+  context.mock.timers.tick(0);
+  await flushMicrotasks();
+  assert.equal(store.status(id).version, "fresh");
 });
 
 for (const stale of ["completed", "missing"]) {

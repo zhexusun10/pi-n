@@ -1,7 +1,7 @@
 //! The Pi host owns the display, including while command/turn delivery is
 //! parked. The stdout reader and browser indexes only hold weak views. Even
 //! a service inheriting the pipe cannot extend the lifetime of the host UI.
-use crate::api_contract::SessionComponent;
+use crate::api_contract::{DisplayRead, HomeDisplay, SessionComponent};
 use crate::committed::RuntimeNotice::SessionUiChanged;
 use serde_json::{json, Value};
 use std::{
@@ -24,19 +24,37 @@ impl Drop for Display {
     fn drop(&mut self) {
         let state = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
         if !state.items.is_empty() || state.editor.component.is_some() || !state.surfaces.is_empty() {
-            SessionUiChanged.publish();
+            state.changed();
         }
     }
 }
 
 #[derive(Default)]
 struct Contents {
+    // Random, observation-only scope. Never expose a session, RPC key or
+    // interaction handle on the shared event stream.
+    scope: OnceLock<uuid::Uuid>,
+    revision: u64,
     surfaces: Vec<tui::Surface>,
     editor: editor::Editor,
     items: Vec<SessionComponent>,
     fast_mode: Option<String>,
     input: Option<Sender<String>>,
     command: Option<String>,
+}
+
+impl Contents {
+    fn changed(&mut self) {
+        self.revision += 1;
+        if let Some(scope) = self.scope.get() {
+            SessionUiChanged(Some(*scope)).publish();
+        }
+    }
+
+    fn items(&self) -> Vec<SessionComponent> {
+        self.items.iter().chain(self.editor.component.iter())
+            .chain(self.surfaces.iter().map(|s| &s.component)).cloned().collect()
+    }
 }
 
 impl SessionComponent {
@@ -137,7 +155,7 @@ impl Display {
         if content.is_null() || content.as_array().is_some_and(Vec::is_empty) || content == "" {
             if let Some(index) = index {
                 items.remove(index);
-                SessionUiChanged.publish();
+                state.changed();
             }
             return true;
         }
@@ -166,7 +184,7 @@ impl Display {
                 Some(i) => items[i] = next,
                 None => items.push(next),
             }
-            SessionUiChanged.publish();
+            state.changed();
         }
         true
     }
@@ -198,13 +216,14 @@ impl Display {
         pending.retain(|_, owner| owner.strong_count() != 0);
         pending.insert(key.clone(), Arc::downgrade(self));
         state.items.push(SessionComponent::Interaction { key, request: event });
-        SessionUiChanged.publish();
+        state.changed();
         true
     }
 
     pub(super) fn clear(&self) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.items.is_empty() || state.editor.component.is_some() || !state.surfaces.is_empty() {
+        let visible = !state.items.is_empty() || state.editor.component.is_some() || !state.surfaces.is_empty();
+        if visible {
             let mut pending = pending().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(SessionComponent::Editor { key, .. }) = &state.editor.component {
                 pending.remove(key);
@@ -212,9 +231,12 @@ impl Display {
             for item in &state.items {
                 if let SessionComponent::Interaction { key, .. } = item { pending.remove(key); }
             }
-            SessionUiChanged.publish();
         }
-        *state = Contents::default();
+        // Preserve scope on clear: subsequent widgets must still wake this reader.
+        let old = std::mem::take(&mut *state);
+        state.scope = old.scope;
+        state.revision = old.revision;
+        if visible { state.changed(); }
     }
 
     #[cfg(not(feature = "fixture"))]
@@ -225,8 +247,12 @@ impl Display {
     pub(super) fn bind(self: &Arc<Self>, run: &str, node_session: Option<&str>) {
         let mut runs = RUNS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
         runs.retain(|_, view| view.strong_count() != 0);
-        runs.insert((run.into(), node_session.map(str::to_owned)), Arc::downgrade(self));
-        SessionUiChanged.publish();
+        let key = (run.into(), node_session.map(str::to_owned));
+        let view = Arc::downgrade(self);
+        if runs.get(&key).is_some_and(|previous| previous.ptr_eq(&view)) { return; }
+        runs.insert(key, view);
+        // An empty or replaced binding has no common display scope.
+        SessionUiChanged(None).publish();
     }
 }
 
@@ -267,31 +293,97 @@ pub(crate) fn respond(key: &str, answer: &Value) -> Result<(), String> {
 fn remove_interaction(state: &mut Contents, index: usize) {
     if let SessionComponent::Interaction { key, .. } = state.items.remove(index) {
         pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-        SessionUiChanged.publish();
+        state.changed();
     }
 }
 type RunKey = (String, Option<String>);
 static RUNS: OnceLock<Mutex<HashMap<RunKey, View>>> = OnceLock::new();
 
-pub(super) fn snapshot(view: &View) -> Vec<SessionComponent> {
-    view.upgrade().map(|display| {
-        let state = display.0.lock().unwrap_or_else(|e| e.into_inner());
-        state.items.iter().chain(state.editor.component.iter())
-            .chain(state.surfaces.iter().map(|s| &s.component)).cloned().collect()
-    }).unwrap_or_default()
+// Compare under the same lock(s) as the copied items. Role order and
+// absence are part of the cursor, even when both displays are empty.
+fn read<T>(states: &[Option<&Contents>], previous: Option<&str>, copy: impl FnOnce() -> T) -> DisplayRead<T> {
+    let mut scopes = Vec::new();
+    let version = states.iter().map(|state| match state {
+        None => "-".to_owned(),
+        Some(state) => {
+            let scope = state.scope.get_or_init(uuid::Uuid::new_v4).to_string();
+            let token = format!("{scope}:{}", state.revision);
+            scopes.push(scope);
+            token
+        }
+    }).collect::<Vec<_>>().join(",");
+    let display = (previous != Some(version.as_str())).then(copy);
+    DisplayRead { version, scopes, display }
 }
 
+#[cfg(feature = "fixture")]
+pub(crate) fn empty_home(previous: Option<&str>) -> DisplayRead<HomeDisplay> {
+    home(&View::new(), &View::new(), previous)
+}
+
+pub(super) fn home(serial: &View, graph: &View, previous: Option<&str>) -> DisplayRead<HomeDisplay> {
+    // Home owns two distinct Pi hosts. Lock in role order only.
+    let serial = serial.upgrade();
+    let graph = graph.upgrade();
+    let serial = serial.as_ref().map(|d| d.0.lock().unwrap_or_else(|e| e.into_inner()));
+    let graph = graph.as_ref().map(|d| d.0.lock().unwrap_or_else(|e| e.into_inner()));
+    let (serial, graph) = (serial.as_deref(), graph.as_deref());
+    read(&[serial, graph], previous, || HomeDisplay {
+        serial: serial.map(Contents::items).unwrap_or_default(),
+        graph: graph.map(Contents::items).unwrap_or_default(),
+    })
+}
+
+pub(crate) fn run_display(run: &str, node_session: Option<&str>, previous: Option<&str>) -> DisplayRead<Vec<SessionComponent>> {
+    let display = RUNS.get().and_then(|runs| runs.lock().unwrap_or_else(|e| e.into_inner())
+        .get(&(run.into(), node_session.map(str::to_owned))).and_then(View::upgrade));
+    let state = display.as_ref().map(|d| d.0.lock().unwrap_or_else(|e| e.into_inner()));
+    read(&[state.as_deref()], previous, || state.as_deref().map(Contents::items).unwrap_or_default())
+}
+
+#[cfg(test)]
 pub(crate) fn for_run(run: &str, node_session: Option<&str>) -> Vec<SessionComponent> {
-    let Some(runs) = RUNS.get() else { return Vec::new() };
-    let view = runs.lock().unwrap_or_else(|e| e.into_inner())
-        .get(&(run.into(), node_session.map(str::to_owned))).cloned();
-    view.as_ref().map_or_else(Vec::new, snapshot)
+    run_display(run, node_session, None).display.unwrap()
+}
+
+#[cfg(test)]
+fn snapshot(view: &View) -> Vec<SessionComponent> {
+    view.upgrade().map(|d| d.0.lock().unwrap().items()).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn display_reads_skip_unchanged_items_and_track_binding_and_role_changes() {
+        let run = uuid::Uuid::new_v4().to_string();
+        let a = Arc::new(Display::default());
+        let b = Arc::new(Display::default());
+        let va = Arc::downgrade(&a);
+        let vb = Arc::downgrade(&b);
+        let missing = run_display(&run, None, None);
+        a.bind(&run, None);
+        let first = run_display(&run, None, Some(&missing.version));
+        assert!(first.display.unwrap().is_empty());
+        assert_eq!(first.scopes.len(), 1);
+        assert!(!first.version.contains(&run));
+        assert!(run_display(&run, None, Some(&first.version)).display.is_none());
+        let both = home(&va, &vb, None);
+        assert_eq!(both.scopes.len(), 2);
+        let input = json!({"type":"extension_ui_request","method":"setStatus","statusKey":"key","statusText":"text"}).to_string();
+        b.observe(&input);
+        assert!(run_display(&run, None, Some(&first.version)).display.is_none());
+        let changed = home(&va, &vb, Some(&both.version));
+        assert_eq!(changed.display.unwrap().graph.len(), 1);
+        b.observe(&input);
+        assert!(home(&va, &vb, Some(&changed.version)).display.is_none());
+        b.clear();
+        assert!(home(&va, &vb, Some(&changed.version)).display.unwrap().graph.is_empty());
+        b.bind(&run, None);
+        assert_ne!(run_display(&run, None, Some(&first.version)).scopes, first.scopes);
+    }
 
     #[test]
     fn async_ui_survives_ack_and_replies_only_to_the_original_process() {

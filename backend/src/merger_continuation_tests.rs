@@ -1062,10 +1062,11 @@ fn full_pipeline_compile_graph_merge_feedback_publication_and_review() {
         &script,
         r#"
 import fs from "node:fs";
+import path from "node:path";
 import { execFileSync } from "node:child_process";
 
 const input = fs.readFileSync(0, "utf8");
-const statePath = process.env.PI_N_SIM_STATE;
+const statePath = new URL("./sim-state.json", import.meta.url);
 const mode = process.env.PI_N_MODE || "";
 
 function loadState() {
@@ -1074,11 +1075,45 @@ function loadState() {
 function saveState(next) {
   fs.writeFileSync(statePath, JSON.stringify(next, null, 2));
 }
+
+// Print-mode openings are plain text. The recheck carries a typed feedback
+// turn and must inherit the reviewer's own session, not the integrator's.
+function saveNodeTurn(answer) {
+  const arg = key => process.argv[process.argv.indexOf(key) + 1];
+  const id = arg("--session-id");
+  const file = path.join(arg("--session-dir"), "pi_n_" + id + ".jsonl");
+  const prefix = "\0pi-n-v1:";
+  const frame = input.startsWith(prefix) ? JSON.parse(input.slice(prefix.length)) : null;
+  const prior = fs.existsSync(file)
+    ? fs.readFileSync(file, "utf8").trimEnd().split("\n").map(JSON.parse) : [];
+  if (frame?.kind === "feedback" || input.includes("include-v2")) {
+    const opening = frame?.kind === "feedback" ? "Verify bundle.txt" : "Assemble bundle.txt";
+    if (!prior.some(row => row.message?.role === "user" && row.message.content[0].text.includes(opening))) {
+      throw new Error("Missing original conversation: " + opening);
+    }
+    const key = frame?.kind === "feedback" ? "reviewerRechecked" : "integratorResumed";
+    saveState({...loadState(), [key]:true});
+  }
+  if (!prior.length) {
+    const header = {type:"session", version:3, piNFormat:1, piNRunId:process.env.PI_N_ACTIVE_RUN_ID,
+      id, cwd:process.cwd(), timestamp:new Date().toISOString()};
+    fs.mkdirSync(path.dirname(file), {recursive:true});
+    fs.writeFileSync(file, JSON.stringify(header) + "\n", {flag:"wx"});
+  }
+  const user = {role:"user", content:[{type:"text", text:frame?.text ?? input}],
+    piNFeedbackId:frame?.kind === "feedback" ? frame.turnId : undefined};
+  let parentId = prior.at(-1)?.type === "message" ? prior.at(-1).id : null;
+  for (const message of [user, answer]) {
+    const row = {type:"message", id:crypto.randomUUID(), parentId, timestamp:new Date().toISOString(),
+      message:{...message, timestamp:Date.now()}};
+    fs.appendFileSync(file, JSON.stringify(row) + "\n");
+    parentId = row.id;
+  }
+}
 function reply(text) {
-  process.stdout.write(JSON.stringify({
-    type: "message_end",
-    message: { role: "assistant", content: [{ type: "text", text }] },
-  }) + "\n");
+  const message = {role:"assistant", content:[{type:"text", text}]};
+  if (mode === "node") saveNodeTurn(message);
+  process.stdout.write(JSON.stringify({type:"message_end", message}) + "\n");
 }
 async function plannerRpc(endpoint, payload) {
   const url = `${process.env.PI_N_PLANNER_RPC_URL}/${endpoint}`;
@@ -1221,12 +1256,6 @@ if (mode === "planner") {
     )
     .unwrap();
 
-    // Pass state file path via env for the fixture script.
-    let prev_sim_state = std::env::var_os("PI_N_SIM_STATE");
-    unsafe {
-        std::env::set_var("PI_N_SIM_STATE", &state_file);
-    }
-
     let config: Config = serde_json::from_value(serde_json::json!({
         "repository": source,
         "model": "fixture/sim",
@@ -1319,7 +1348,7 @@ if (mode === "planner") {
             let err = idle
                 && matches!(
                     runtime.state.phase.as_str(),
-                    "needs_attention" | "publication_failed"
+                    "needs_attention" | "publication_failed" | "paused"
                 );
             (done, err)
         };
@@ -1345,12 +1374,7 @@ if (mode === "planner") {
         thread::sleep(std::time::Duration::from_millis(25));
     }
 
-    // Stop HTTP server & restore env.
     drop(http);
-    match prev_sim_state {
-        Some(val) => unsafe { std::env::set_var("PI_N_SIM_STATE", val) },
-        None => unsafe { std::env::remove_var("PI_N_SIM_STATE") },
-    }
 
     // Verify full end-to-end invariants!
     let sim_state: serde_json::Value =
@@ -1358,6 +1382,8 @@ if (mode === "planner") {
     assert_eq!(sim_state["cycleRejected"], true);
     assert_eq!(sim_state["edgeCountAfterPrune"], 6); // 4 worker->integrator + 1 integrator->reviewer + 1 feedback
     assert_eq!(sim_state["mergerTurns"], 2, "Merger must run validation repair loop (2 turns)");
+    assert_eq!(sim_state["integratorResumed"], true);
+    assert_eq!(sim_state["reviewerRechecked"], true);
     assert_eq!(sim_state["reviewVerified"], true);
     assert_eq!(snapshot_metadata(&service.runtime.lock().unwrap().state).unwrap()["turnOutcome"]["status"],
         "completed");

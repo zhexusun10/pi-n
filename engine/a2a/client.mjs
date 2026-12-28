@@ -8,27 +8,46 @@ import { ClientFactory, JsonRpcTransportFactory, RestTransportFactory } from '@a
 
 // Never send a configured credential or prompt to a second origin chosen by
 // a remote card, redirect, or model. This also covers REST method URLs.
-function scopedFetch(directory, origin, token, signal) {
+function scopedFetch(directory, origin, token, signal, config, streaming) {
   return async (url, init) => {
     // A peer may have kept card discovery pending while access was revoked.
     requireA2aAccess(directory);
     if (endpoint(url, true).origin !== origin) throw new Error('Cross-origin A2A interface denied');
     const headers = new Headers(init?.headers);
     if (token) headers.set('Authorization', `Bearer ${token}`);
-    const response = await fetch(url, { ...init, headers, signal, redirect: 'error' });
-    if (!response.ok || !response.body) {
-      await response.body?.cancel();
-      throw new Error(`A2A HTTP ${response.status}`);
-    }
-    let bytes = 0;
-    const limited = response.body.pipeThrough(new TransformStream({
-      transform(chunk, controller) {
-        bytes += chunk.byteLength;
-        if (bytes > 4 * 1024 * 1024) throw new Error('A2A response too large');
-        controller.enqueue(chunk);
-      },
-    }));
-    return new Response(limited, { headers: response.headers, status: response.status });
+    const deadline = new AbortController();
+    const requestSignal = AbortSignal.any([signal, deadline.signal]);
+    let timer;
+    const clear = () => clearTimeout(timer);
+    const arm = (ms, phase) => {
+      clear();
+      timer = setTimeout(() => deadline.abort(new Error('A2A ' + phase + ' timeout')), ms);
+      timer.unref();
+    };
+    // A blocking SendMessage may legitimately have no headers until the
+    // entire job finishes. Only the overall deadline bounds that wait.
+    if (!init?.method || streaming) arm(config.connectTimeoutMs ?? 30000, 'connection');
+    requestSignal.addEventListener('abort', clear, { once: true });
+    try {
+      const response = await fetch(url, { ...init, headers, signal: requestSignal, redirect: 'error' });
+      if (!response.ok || !response.body) {
+        await response.body?.cancel();
+        throw new Error(`A2A HTTP ${response.status}`);
+      }
+      let bytes = 0;
+      const idle = () => arm(config.idleTimeoutMs ?? 300000, 'idle');
+      idle();
+      const limited = response.body.pipeThrough(new TransformStream({
+        transform(chunk, controller) {
+          bytes += chunk.byteLength;
+          if (bytes > 4 * 1024 * 1024) { clear(); throw new Error('A2A response too large'); }
+          idle();
+          controller.enqueue(chunk);
+        },
+        flush: clear, cancel: clear,
+      }));
+      return new Response(limited, { headers: response.headers, status: response.status });
+    } catch (error) { clear(); throw error; }
   };
 }
 
@@ -87,7 +106,8 @@ async function consumeStream(events, request, onEvent) {
   }
 }
 
-export async function callAgent(directory, request, { signal, onEvent } = {}) {
+/** @param {{ signal?: AbortSignal, onEvent?: (event: unknown) => unknown, snapshot?: boolean }} [options] */
+export async function callAgent(directory, request, { signal, onEvent, snapshot } = {}) {
   const { agent, action, taskId, contextId, text, pageToken, returnImmediately } = request;
   requireA2aAccess(directory);
   const agents = await configuredAgents(directory);
@@ -100,8 +120,12 @@ export async function callAgent(directory, request, { signal, onEvent } = {}) {
   if (token && !/^[A-Za-z0-9._~+/-]+=*$/.test(token)) throw new Error('Invalid A2A bearer token');
   if (['get', 'cancel', 'subscribe'].includes(action) && !taskId) throw new Error('taskId is required');
   if (action === 'send' && !text?.trim()) throw new Error('text is required');
-  const timeout = AbortSignal.timeout(15 * 60_000);
-  const fetchImpl = scopedFetch(directory, url.origin, token, signal ? AbortSignal.any([signal, timeout]) : timeout);
+  if (request.messageId !== undefined && (typeof request.messageId !== 'string' || !request.messageId.trim())) {
+    throw new Error('Expected a nonempty messageId');
+  }
+  const timeout = AbortSignal.timeout(config.taskTimeoutMs ?? 15 * 60_000);
+  const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const fetchImpl = scopedFetch(directory, url.origin, token, deadline, config, Boolean(onEvent));
   const cardUrl = url.pathname === '/' ? new URL(AGENT_CARD_PATH, url) : url;
   const response = await fetchImpl(cardUrl, { headers: { 'A2A-Version': A2A_PROTOCOL_VERSION } });
   const raw = await response.json();
@@ -122,10 +146,12 @@ export async function callAgent(directory, request, { signal, onEvent } = {}) {
     transports: [new JsonRpcTransportFactory({ fetchImpl }), new RestTransportFactory({ fetchImpl })],
   });
   const client = await factory.createFromAgentCard({ ...card, supportedInterfaces: [selected] });
-  const options = { signal };
+  const options = { signal: deadline };
+  const readTask = async () => Task.toJSON(checkedTask(
+    await client.getTask(GetTaskRequest.fromJSON({ id: taskId }), options), request));
   switch (action) {
     case 'get':
-      return Task.toJSON(checkedTask(await client.getTask(GetTaskRequest.fromJSON({ id: taskId }), options), request));
+      return readTask();
     case 'cancel':
       return Task.toJSON(checkedTask(await client.cancelTask(CancelTaskRequest.fromJSON({ id: taskId }), options), request));
     case 'tasks': {
@@ -137,7 +163,7 @@ export async function callAgent(directory, request, { signal, onEvent } = {}) {
     case 'send':
     case 'subscribe': {
       const params = action === 'send' && SendMessageRequest.fromJSON({
-        message: { messageId: randomUUID(), role: 'ROLE_USER', parts: [{ text }], taskId, contextId },
+        message: { messageId: request.messageId ?? randomUUID(), role: 'ROLE_USER', parts: [{ text }], taskId, contextId },
         configuration: { acceptedOutputModes: ['text/plain'], returnImmediately, historyLength: 0 },
       });
       if (action === 'send' && !onEvent) {
@@ -149,7 +175,11 @@ export async function callAgent(directory, request, { signal, onEvent } = {}) {
       if (!card.capabilities?.streaming || !onEvent) throw new Error('A2A streaming unavailable');
       const events = action === 'send' ? client.sendMessageStream(params, options)
         : client.resubscribeTask(SubscribeToTaskRequest.fromJSON({ id: taskId }), options);
-      return consumeStream(events, request, onEvent);
+      await consumeStream(events, request, onEvent);
+      // A status frame doesn't contain the artifact. Use the same authenticated
+      // peer and overall deadline, without rediscovering or switching peers.
+      if (action === 'subscribe' && snapshot) return readTask();
+      return;
     }
     default: throw new Error('Unknown A2A action');
   }

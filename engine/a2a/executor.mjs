@@ -1,45 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { Task, TaskArtifactUpdateEvent, TaskState, TaskStatusUpdateEvent } from '@a2a-js/sdk';
-import { AgentEvent, InMemoryTaskStore } from '@a2a-js/sdk/server';
+import { Task, TaskArtifactUpdateEvent, TaskStatusUpdateEvent } from '@a2a-js/sdk';
+import { AgentEvent } from '@a2a-js/sdk/server';
 import { TaskNotCancelableError } from '@a2a-js/sdk/errors';
-import { turnFailureData } from '../acp/result.mjs';
-
-// One listener = one authenticated principal. Retain a bounded task window;
-// let the SDK own its cursor, filters and history semantics.
-export class TaskWindow {
-  tasks = new Map();
-
-  async load(id) {
-    return structuredClone(this.tasks.get(id));
-  }
-
-  async save(task) {
-    const stored = structuredClone(task);
-    // Our single text artifact is sent in chunks. Preserve those boundaries
-    // on SSE only, not as separate (sometimes empty) parts in task snapshots.
-    const answer = stored.artifacts[0];
-    if (answer?.parts.length > 1) {
-      const [part] = answer.parts;
-      part.content.value = answer.parts.map(p => p.content.value).join('');
-      answer.parts = [part];
-    }
-    this.tasks.set(task.id, stored);
-    if (this.tasks.size > 128) {
-      for (const [id, item] of this.tasks) {
-        if (item.status.state === TaskState.TASK_STATE_WORKING || item.status.state === TaskState.TASK_STATE_SUBMITTED) continue;
-        this.tasks.delete(id);
-        break;
-      }
-    }
-  }
-
-  /** @returns {Promise<import('@a2a-js/sdk').ListTasksResponse>} */
-  async list(params, context) {
-    const snapshot = new InMemoryTaskStore();
-    for (const task of this.tasks.values()) await snapshot.save(task, context);
-    return snapshot.list(params, context);
-  }
-}
+import { turnFailureData } from '../headless/result.mjs';
 
 const timestamp = () => new Date().toISOString();
 
@@ -56,42 +19,66 @@ function failureMessage(error) {
 }
 
 export class Executor {
-  constructor(run) {
+  queue = new Map();
+
+  constructor(run, store, capacity) {
     this.run = run;
+    this.store = store;
+    this.capacity = capacity;
   }
 
   async cancelTask(id) {
-    if (this.active?.id !== id) throw new TaskNotCancelableError('Task is not running');
-    this.active.controller.abort();
+    if (this.active?.id === id) return this.active.controller.abort();
+    const entry = this.queue.get(id);
+    if (!entry) throw new TaskNotCancelableError('Task is not running');
+    this.queue.delete(id);
+    entry.ready.resolve(false);
   }
 
   async shutdown() {
     this.stopping = true;
+    for (const entry of this.queue.values()) entry.ready.resolve(false);
+    this.queue.clear();
     this.active?.controller.abort();
-    await this.active?.done;
+    await this.active?.done.promise;
   }
 
   async execute({ taskId, contextId, userMessage }, bus) {
     const ids = { taskId, contextId };
-    const status = (state, text) => {
+    const status = (state, text, metadata) => {
       const message = text && { ...ids, role: 'ROLE_AGENT', messageId: randomUUID(), parts: [{ text }] };
       bus.publish(AgentEvent.statusUpdate(TaskStatusUpdateEvent.fromJSON({
-        ...ids, status: { state, timestamp: timestamp(), message },
+        ...ids, status: { state, timestamp: timestamp(), message }, metadata,
       })));
     };
-    bus.publish(AgentEvent.task({
+    const submitted = {
       ...Task.fromJSON({ id: taskId, contextId, status: { state: 'TASK_STATE_SUBMITTED', timestamp: timestamp() } }),
       history: [userMessage],
-    }));
-    // No overlapping writes to a shared working directory, even across contexts.
-    if (this.active || this.stopping) {
-      status('TASK_STATE_REJECTED', 'Piⁿ workspace is busy. Retry later.');
+    };
+    this.store.admit(submitted, userMessage.messageId);
+    bus.publish(AgentEvent.task(submitted));
+    // Admission and execution are distinct. A queued task has a durable
+    // receipt but cannot claim a session, run hooks or change files yet.
+    const entry = { id: taskId, controller: new AbortController(), done: Promise.withResolvers() };
+    if (this.stopping || (this.active && this.queue.size >= this.capacity)) {
+      status('TASK_STATE_REJECTED', 'Piⁿ workspace is busy. Retry later with a new messageId.');
       return;
     }
-    const controller = new AbortController();
+    if (this.active) {
+      entry.ready = Promise.withResolvers();
+      this.queue.set(taskId, entry);
+      if (!await entry.ready.promise) return status('TASK_STATE_CANCELED');
+    } else this.active = entry;
+    const { controller } = entry;
     const { signal } = controller;
-    const done = Promise.withResolvers();
-    this.active = { id: taskId, controller, done: done.promise };
+    // The SDK retains each status message. Bound the history separately
+    // from the final answer so long jobs remain retrievable.
+    let notices = 0;
+    const progress = (text, metadata) => {
+      if (signal.aborted) return;
+      const preview = text.length > 1000 ? text.slice(0, 1000) + '…' : text;
+      status('TASK_STATE_WORKING', notices++ < 256 ? preview : undefined, metadata);
+    };
     const artifactId = randomUUID();
     let buffer = '', append = false, timer, bytes = 0;
     const flush = lastChunk => {
@@ -118,7 +105,9 @@ export class Executor {
     try {
       status('TASK_STATE_WORKING');
       const text = userMessage.parts.map(part => part.content.value).join('\n');
-      const result = await this.run({ contextId, text, singlePart: userMessage.parts.length === 1, signal, emit });
+      signal.throwIfAborted();
+      const result = await this.run({ contextId, text, singlePart: userMessage.parts.length === 1,
+        signal, emit, progress, store: this.store });
       signal.throwIfAborted();
       if (result?.stopReason === 'cancelled') return status('TASK_STATE_CANCELED');
       if (result?.stopReason === 'error') return status('TASK_STATE_FAILED', failureMessage(result.error));
@@ -126,7 +115,7 @@ export class Executor {
       // proves that the turn delivered an answer.
       if (result?.stopReason !== 'end_turn' || !bytes) throw new Error('Incomplete text result');
       flush(true);
-      status('TASK_STATE_COMPLETED');
+      status('TASK_STATE_COMPLETED', undefined, result.usage && { usage: result.usage });
     } catch {
       // Provider exceptions can contain request bodies, keys and local paths.
       if (bytes > 1024 * 1024) status('TASK_STATE_FAILED', 'Piⁿ response exceeds 1 MiB.');
@@ -134,8 +123,12 @@ export class Executor {
       else status('TASK_STATE_FAILED', failureMessage());
     } finally {
       clearTimeout(timer);
-      this.active = undefined;
-      done.resolve();
+      this.active = this.queue.values().next().value;
+      if (this.active) {
+        this.queue.delete(this.active.id);
+        this.active.ready.resolve(true);
+      }
+      entry.done.resolve();
     }
   }
 }

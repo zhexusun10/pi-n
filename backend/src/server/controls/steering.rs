@@ -117,11 +117,11 @@ impl Input {
         service: &Arc<Service>,
         node: String,
         execution: Option<String>,
-    ) -> ApiResult<Snapshot> {
+    ) -> ApiResult<CapturedSnapshot> {
         let mut runtime = self.runtime(service)?;
         let state = &runtime.state;
         if self.node_recorded(state, &node, execution.as_deref())? {
-            return Ok(state.clone());
+            return Ok(runtime.capture_snapshot());
         }
 
         // A suspended command may resume only its own parked host. Never
@@ -157,7 +157,7 @@ impl Input {
             let result = bound.interrupt_then(|| Ok(claim()));
             runtime = self.runtime(service)?;
             if self.node_recorded(&runtime.state, &node, Some(&bound.id))? {
-                return Ok(runtime.state.clone());
+                return Ok(runtime.capture_snapshot());
             }
             if live_execution(&runtime.state, &node, &bound.id)? != bound {
                 return Err(changed());
@@ -185,7 +185,7 @@ impl Input {
         service: &Arc<Service>,
         mut runtime: MutexGuard<'_, Runtime>,
         node: &str,
-    ) -> ApiResult<Snapshot> {
+    ) -> ApiResult<CapturedSnapshot> {
         #[cfg(not(feature = "fixture"))]
         let opening = if runtime.is_serial() || self.command_instance.is_some() {
             crate::engine::idle::reserve(&runtime.state, node, self.command_instance.as_deref(),
@@ -200,7 +200,7 @@ impl Input {
             // including while a Planner revision holds the Run.
             #[cfg(not(feature = "fixture"))]
             if let Some(opening) = opening { opening.commit(); }
-            return Ok(runtime.state.clone());
+            return Ok(runtime.capture_snapshot());
         }
         if service.planning.load(Ordering::SeqCst) {
             return Err(ApiError::conflict("Wait for planning to finish"));
@@ -210,7 +210,7 @@ impl Input {
         )?;
         #[cfg(not(feature = "fixture"))]
         if let Some(opening) = opening { opening.commit(); }
-        let snapshot = runtime.state.clone();
+        let snapshot = runtime.capture_snapshot();
         drive_locked(service, runtime);
         Ok(snapshot)
     }

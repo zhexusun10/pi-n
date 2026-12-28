@@ -275,6 +275,7 @@ async function withProviderAudit(provider, respond, check, api = 'openai-complet
         TMPDIR: directory, TEMP: directory, TMP: directory, PI_TIMEOUT_SETTINGS: join(agent, 'pi-timeout.json'),
         PI_BETTER_WEB_SEARCH_AUTH: join(agent, 'better-web-search-auth.json'),
         PI_BETTER_WEB_SEARCH_SETTINGS: join(agent, 'better-web-search-settings.json'),
+        PI_N_PLANNER_MCP_ROOT: role === 'planner' ? directory : undefined,
         PI_N_ISOLATED_PI_MODELS: '1', PI_N_EXECUTION_CONTRACT: HOST_BINDING, PI_N_MODE: role, PI_N_AGENT_KIND: agentKind, PI_N_EXECUTION_KIND: 'source', PI_OFFLINE: '1' },
     });
     let stderr = '';
@@ -446,6 +447,7 @@ test('Direct and Compile expose web search up front while MCP uses Code Mode or 
     `);
     const mcpServers = { docs: { command: process.execPath, args: [stub], description: 'Look up documents' } };
     writeFileSync(join(agent, 'better-web-search-auth.json'), JSON.stringify({ version: 1, keys: { exa: 'test-only' } }));
+    mkdirSync(join(directory, '.pi'));
     // Even with no space for optional MCP declarations, active tools stay visible.
     writeFileSync(join(agent, 'settings.json'), JSON.stringify({ codemode: { inlineBudget: 0 } }));
     for (const [mode, role, kind] of [
@@ -456,7 +458,10 @@ test('Direct and Compile expose web search up front while MCP uses Code Mode or 
       const autoEnableCodemode = mode === 'config-off' ? false : undefined;
       const codeMode = mode === 'harness-off' ? 'off' : mode === 'on' || mode === 'only' ? mode : undefined;
       const useScript = mode === 'default' || mode === 'on' || mode === 'only';
-      writeFileSync(join(agent, 'mcp.json'), JSON.stringify({ mcpServers, autoEnableCodemode }));
+      // The Planner must reach the project server even with --no-approve.
+      const project = role === 'planner';
+      writeFileSync(join(agent, 'mcp.json'), JSON.stringify(project ? {} : { mcpServers, autoEnableCodemode }));
+      writeFileSync(join(directory, '.pi/mcp.json'), JSON.stringify(project ? { mcpServers } : {}));
       writeFileSync(join(agent, 'extensions.json'), JSON.stringify({ overrides: {}, codeMode }));
       const args = role === 'planner' ? ['--no-approve', '--exclude-tools', 'write,edit',
         '--system-prompt', join(root, 'backend/resources/prompts/planner.md'),

@@ -1,11 +1,11 @@
-// The Home composer owns a Pi session before any Run exists. Project
-// resources are visible only to a project-bound Direct candidate.
+// The Home composer owns a Pi session before any Run exists. Rust clears
+// parent bindings and grants project MCP separately from project extensions.
 import { readFileSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { bindBashOutputDirectory } from './bash-output-path.mjs';
 import { resolveAgentDir } from './agent-dir.mjs';
 import { executionResources, workspacePolicyName, type ResourcePaths } from './global-extensions.ts';
-import { applySourceBinding, clearRunBinding } from './prepared-host.ts';
+import { applySourceBinding } from './prepared-host.ts';
 import { loadPlannerFactory, parsePiArgs, type ExtensionAPI } from './pi-compat.ts';
 import { runPiCli, runPiCommandCli } from './pi-cli-services.ts';
 import type { AgentSession } from './pi-compat.ts';
@@ -35,7 +35,6 @@ export async function runHomeSession(args: string[]) {
       (planner && initial.projectTrustOverride)) {
     throw new Error('Invalid home session');
   }
-  clearRunBinding();
   if (!planner) process.env.PI_N_AGENT_KIND = 'serial';
   process.env.PI_N_EXECUTION_KIND = 'source';
   process.env.PI_N_ORIGINAL_ROOT = process.env.PI_N_WORKSPACE_ROOT = process.env.PI_N_SOURCE_ALIAS = cwd;

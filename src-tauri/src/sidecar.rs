@@ -12,7 +12,10 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     path::PathBuf,
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -254,20 +257,45 @@ pub struct BackendSidecar {
 
 impl BackendSidecar {
     pub fn start(config: SidecarConfig) -> Result<Self, String> {
+        Self::start_cancellable(config, &AtomicBool::new(false))
+    }
+
+    pub(crate) fn start_cancellable(
+        config: SidecarConfig,
+        stopping: &AtomicBool,
+    ) -> Result<Self, String> {
         let mut command = build_sidecar_command(&config)?;
+        if stopping.load(Ordering::Acquire) {
+            return Err("Pi^n backend has already shut down.".into());
+        }
         let child = command.spawn().map_err(|error| {
             format!(
                 "Cannot launch Pi^n backend `{}`: {error}",
                 config.backend_executable.display()
             )
         })?;
-        Self::start_child(child, config.startup_timeout, config.shutdown_timeout)
+        Self::start_child_cancellable(
+            child,
+            config.startup_timeout,
+            config.shutdown_timeout,
+            stopping,
+        )
     }
 
-    fn start_child(
+    #[cfg(test)]
+    pub(crate) fn start_child(
+        child: Child,
+        startup: Duration,
+        shutdown: Duration,
+    ) -> Result<Self, String> {
+        Self::start_child_cancellable(child, startup, shutdown, &AtomicBool::new(false))
+    }
+
+    fn start_child_cancellable(
         child: Child,
         startup_timeout: Duration,
         shutdown_timeout: Duration,
+        stopping: &AtomicBool,
     ) -> Result<Self, String> {
         let mut process = OwnedChild::new(child);
         #[cfg(windows)]
@@ -288,7 +316,7 @@ impl BackendSidecar {
             .map_err(|error| format!("Cannot start Pi^n backend stderr reader: {error}"))?;
         let ready = spawn_stdout_reader(stdout)
             .map_err(|error| format!("Cannot start Pi^n backend stdout reader: {error}"))
-            .and_then(|rx| wait_for_readiness(child, &rx, startup_timeout));
+            .and_then(|rx| wait_for_readiness(child, &rx, startup_timeout, stopping));
         match ready {
             Ok(info) => Ok(Self {
                 info,
@@ -329,6 +357,12 @@ impl BackendSidecar {
                 "Cannot inspect Pi^n backend process state: {error}"
             )),
         }
+    }
+
+    // A failed process query is not proof of death. A replacement can
+    // start only after try_wait reaped the child and dropped its job.
+    pub(crate) fn stopped(&self) -> bool {
+        self.running.lock().is_ok_and(|running| running.is_none())
     }
 
     /// Close stdin to trigger graceful backend shutdown, wait up to
@@ -416,7 +450,7 @@ pub fn build_sidecar_command(config: &SidecarConfig) -> Result<Command, String> 
     Ok(command)
 }
 
-fn configure_child_isolation(command: &mut Command) {
+pub(crate) fn configure_child_isolation(command: &mut Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -661,9 +695,13 @@ fn wait_for_readiness(
     child: &mut Child,
     rx: &mpsc::Receiver<StdoutEvent>,
     timeout: Duration,
+    stopping: &AtomicBool,
 ) -> Result<ReadyInfo, String> {
     let deadline = Instant::now() + timeout;
     loop {
+        if stopping.load(Ordering::Acquire) {
+            return Err("Pi^n backend has already shut down.".into());
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(format!(

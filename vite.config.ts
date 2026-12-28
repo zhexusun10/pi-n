@@ -18,7 +18,9 @@ export default defineConfig({
   envPrefix: ["VITE_", "TAURI_ENV_"],
   // Keep dev/fixture dependency discovery inside the app entry instead of
   // crawling unrelated HTML in the Pi checkout and Cargo target trees.
-  optimizeDeps: { entries: ["index.html"] },
+  // The terminal opens its Channel lazily. Discover core up front so the
+  // first PTY cannot trigger a dev-server dependency reload mid-session.
+  optimizeDeps: { entries: ["index.html"], include: ["@tauri-apps/api/core"] },
   resolve: {
     alias: {
       "@": fileURLToPath(new URL("./src", import.meta.url)),

@@ -115,7 +115,7 @@ impl<'a> RunCommand<'a> {
         mut runtime: MutexGuard<'_, Runtime>,
         events: Vec<EventKind>,
         after: AfterCommit,
-    ) -> ApiResult<Snapshot> {
+    ) -> ApiResult<CapturedSnapshot> {
         self.commit(&mut runtime, events)?;
         match after {
             AfterCommit::PlannerMarker => {
@@ -131,13 +131,13 @@ impl<'a> RunCommand<'a> {
             // the acceptance boundary; no error below can reverse it.
             AfterCommit::Stop(signals) => signals.send(self.service, &runtime.state.run_id),
             AfterCommit::Drive => {
-                let snapshot = runtime.state.clone();
+                let snapshot = runtime.capture_snapshot();
                 drive_locked(self.service, runtime);
                 return Ok(snapshot);
             }
             AfterCommit::Return => {}
         }
-        Ok(runtime.state.clone())
+        Ok(runtime.capture_snapshot())
     }
 
     /// Edits may inspect the locked state but only this command publishes
@@ -151,7 +151,7 @@ impl<'a> RunCommand<'a> {
         if let Some(event) = prepare(&runtime)? {
             self.commit(&mut runtime, vec![event])?;
         }
-        crate::snapshot_view::snapshot_metadata(&runtime.state)
+        crate::server::run_queries::versioned_metadata(&runtime)
             .map_err(|error| ApiError::new(ErrorCode::OperationOutcomeUnknown, error))
     }
 }

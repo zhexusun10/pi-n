@@ -32,7 +32,7 @@ mod fixture_calls;
 #[cfg(all(test, feature = "fixture"))]
 pub(super) use fixture_calls::*;
 
-fn run(service: &Arc<Service>, request: TurnRequest, callbacks: Callbacks<'_>) -> PlanningResult {
+fn run(service: &Arc<Service>, request: TurnRequest, callbacks: Callbacks<'_>) -> PlanningResult<CapturedSnapshot> {
     let lifecycle = Lifecycle::acquire(service, request.target.run_id().is_some())
         .map_err(|error| (error.before_planning_admission(), None))?;
     run_reserved(lifecycle, request, callbacks)
@@ -96,7 +96,7 @@ fn run_reserved(
     mut lifecycle: Lifecycle,
     request: TurnRequest,
     mut callbacks: Callbacks<'_>,
-) -> PlanningResult {
+) -> PlanningResult<CapturedSnapshot> {
     let process_owner = crate::process_control::planning_owner(&lifecycle.owner);
     let result = crate::process_control::with_owner(&process_owner, || {
         // Rejected admission must leave the previous draft eligible for retry.

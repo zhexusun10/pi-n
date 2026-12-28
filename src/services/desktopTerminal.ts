@@ -1,9 +1,14 @@
 import { getTauriInvoke, isMacosTauriDesktop, isTauriDesktop, isWindowsTauriDesktop } from "./desktopPlatform";
 import { createWebTerminal, killWebTerminal, resizeWebTerminal, subscribeWebTerminalEvents, writeWebTerminal } from "./webTerminal";
-import { acceptTerminalSession, type TerminalExitEvent, type TerminalOutputEvent, type TerminalSessionInfo } from "./terminalSession";
+import { acceptTerminalSession, type TerminalExitEvent, type TerminalSessionInfo } from "./terminalSession";
 
-export const DESKTOP_TERMINAL_OUTPUT_EVENT = "pi-n://terminal-output";
-export const DESKTOP_TERMINAL_EXIT_EVENT = "pi-n://terminal-exit";
+interface Handlers {
+  onOutput: (event: { sessionId: string; data: Uint8Array }) => void | Promise<void>;
+  onExit: (event: TerminalExitEvent) => void;
+}
+type Frame = ArrayBuffer | TerminalExitEvent;
+const handlers = new Set<Handlers>();
+const active = new Map<string, object>();
 
 /** Built-in PTY terminal is supported in the Windows and macOS Tauri desktop clients. */
 export function isDesktopTerminalSupported(): boolean {
@@ -34,12 +39,46 @@ export async function createDesktopTerminal(
   if (!invoke) {
     throw new Error("Desktop terminal IPC is unavailable");
   }
-  const raw = await invoke<TerminalSessionInfo>("terminal_create", {
-    workspacePath,
-    cols,
-    rows,
-  });
-  return acceptTerminalSession(raw, id => invoke<void>("terminal_kill", { sessionId: id }));
+  const { Channel } = await import("@tauri-apps/api/core");
+  const owner = {};
+  let sessionId: string | undefined;
+  let consumed = 0;
+  let tail = Promise.resolve();
+  const early: Frame[] = [];
+  // Tauri delivers channel messages in order. Serialize consumption as
+  // well: ACK after xterm parses a batch, and only then deliver exit.
+  function enqueue(frame: Frame) {
+    const id = sessionId;
+    if (!id) { early.push(frame); return; }
+    tail = tail.then(async () => {
+      if (active.get(id) !== owner) return;
+      if (frame instanceof ArrayBuffer) {
+        const data = new Uint8Array(frame);
+        await Promise.all([...handlers].map(h => h.onOutput({ sessionId: id, data })));
+        // Half of the native eight-batch window, cumulative and idempotent.
+        if (++consumed % 4 === 0 && active.get(id) === owner) {
+          await invoke!("terminal_ack", { sessionId: id, through: consumed });
+        }
+      } else {
+        if (frame.sessionId !== id) throw new Error("Foreign terminal exit");
+        active.delete(id);
+        for (const h of handlers) h.onExit(frame);
+      }
+    }).catch(error => {
+      if (active.get(id) !== owner) return;
+      console.error("Terminal channel failed", error);
+      void killDesktopTerminal(id).catch(() => {});
+      for (const h of handlers) h.onExit({ sessionId: id, exitCode: null });
+    });
+  }
+  const output = new Channel<Frame>(enqueue);
+  const raw = await invoke<TerminalSessionInfo>("terminal_create", { workspacePath, cols, rows, output });
+  const session = await acceptTerminalSession(raw, id => invoke<void>("terminal_kill", { sessionId: id }));
+  sessionId = session.sessionId;
+  active.set(sessionId, owner);
+  for (const frame of early) enqueue(frame);
+  early.length = 0;
+  return session;
 }
 
 const inputQueues = new Map<string, Promise<void>>();
@@ -69,84 +108,45 @@ export async function writeDesktopTerminal(sessionId: string, data: string): Pro
   finally { if (inputQueues.get(sessionId) === task) inputQueues.delete(sessionId); }
 }
 
-const resizeQueues = new Map<string, Promise<void>>();
-export async function resizeDesktopTerminal(
-  sessionId: string,
-  cols: number,
-  rows: number,
-): Promise<void> {
-  if (!sessionId) return;
-  // A late older resize must not leave the PTY at a different grid size from
-  // xterm. Keep independent terminals responsive while ordering each session.
-  const task = (resizeQueues.get(sessionId) ?? Promise.resolve()).catch(() => {}).then(async () => {
+type Resize = { cols: number; rows: number; task: Promise<void>; started: boolean };
+const resizeQueues = new Map<string, Resize>();
+export function resizeDesktopTerminal(sessionId: string, cols: number, rows: number): Promise<void> {
+  if (!sessionId) return Promise.resolve();
+  const previous = resizeQueues.get(sessionId);
+  // Never replace an in-flight call. All waiting callers share the final
+  // grid instead of replaying a drag's obsolete intermediate sizes.
+  if (previous && !previous.started) {
+    previous.cols = cols;
+    previous.rows = rows;
+    return previous.task;
+  }
+  const next: Resize = { cols, rows, task: Promise.resolve(), started: !previous };
+  const apply = async () => {
+    next.started = true;
+    const { cols, rows } = next;
     if (!isTauriDesktop()) return resizeWebTerminal(sessionId, cols, rows);
-    const invoke = getTauriInvoke();
-    if (!invoke) return;
-    await invoke("terminal_resize", { sessionId, cols, rows });
+    await getTauriInvoke()?.("terminal_resize", { sessionId, cols, rows });
+  };
+  resizeQueues.set(sessionId, next);
+  next.task = (previous ? previous.task.then(apply, apply) : Promise.resolve().then(apply)).finally(() => {
+    if (resizeQueues.get(sessionId) === next) resizeQueues.delete(sessionId);
   });
-  resizeQueues.set(sessionId, task);
-  try { await task; }
-  finally { if (resizeQueues.get(sessionId) === task) resizeQueues.delete(sessionId); }
+  return next.task;
 }
 
 export async function killDesktopTerminal(sessionId: string): Promise<void> {
   if (!isTauriDesktop()) return killWebTerminal(sessionId);
+  active.delete(sessionId);
   const invoke = getTauriInvoke();
   if (!invoke || !sessionId) return;
   await invoke("terminal_kill", { sessionId });
 }
 
-export async function subscribeDesktopTerminalEvents(handlers: {
-  onOutput: (event: TerminalOutputEvent) => void;
-  onExit: (event: TerminalExitEvent) => void;
-}): Promise<() => void> {
-  if (!isTauriDesktop()) return subscribeWebTerminalEvents(handlers);
-  if (!isDesktopTerminalSupported()) {
-    return () => {};
-  }
-  let active = true;
-  let unlistenOutput: (() => void) | undefined;
-  let unlistenExit: (() => void) | undefined;
-  const unsubscribe = () => {
-    if (!active) return;
-    active = false;
-    // Tauri's unlisten functions perform asynchronous IPC.
-    for (const unlisten of [unlistenOutput, unlistenExit]) {
-      if (unlisten) void Promise.resolve().then(unlisten).catch(() => {});
-    }
-  };
-
-  try {
-    const { listen } = await import("@tauri-apps/api/event");
-    unlistenOutput = await listen<TerminalOutputEvent>(
-      DESKTOP_TERMINAL_OUTPUT_EVENT,
-      (event) => {
-        if (!active) return;
-        const payload = event.payload;
-        if (payload && typeof payload.sessionId === "string" && typeof payload.data === "string") {
-          handlers.onOutput(payload);
-        }
-      },
-    );
-    unlistenExit = await listen<TerminalExitEvent>(
-      DESKTOP_TERMINAL_EXIT_EVENT,
-      (event) => {
-        if (!active) return;
-        const payload = event.payload;
-        if (payload && typeof payload.sessionId === "string") {
-          handlers.onExit({
-            sessionId: payload.sessionId,
-            exitCode: typeof payload.exitCode === "number" ? payload.exitCode : null,
-          });
-        }
-      },
-    );
-  } catch (error) {
-    // Require both listeners before starting a PTY so a retry cannot leave
-    // behind a partially connected session.
-    unsubscribe();
-    throw error;
-  }
-
-  return unsubscribe;
+export async function subscribeDesktopTerminalEvents(listener: Handlers): Promise<() => void> {
+  if (!isTauriDesktop()) return subscribeWebTerminalEvents({
+    onOutput: ({ sessionId, data }) => listener.onOutput({ sessionId, data: decodeBase64ToBytes(data) }),
+    onExit: listener.onExit,
+  });
+  handlers.add(listener);
+  return () => { handlers.delete(listener); };
 }

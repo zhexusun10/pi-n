@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The Compile Planner now loads `.pi/mcp.json` from trusted projects.
+- ACP and A2A now share worker execution without sharing wire output. Compile reports graph progress and usage. ACP remembers the selected mode, reuses idle Compile workers, and forwards authorized client MCP servers only to the Planner.
+- The A2A listener persists tasks and contexts, deduplicates sends by message ID, supports a bounded optional queue, and separates progress from the final answer. The client adds configurable deadlines and tool subscriptions.
+- ACP Compile now shows Planner tool calls and results during planning and post-task review, including graph reads and edits. Reloading replays the activity without rerunning tools. Node and Merger streams remain private.
 - Direct conversation branches can reuse their parent's OpenAI Codex prompt cache over SSE and WebSocket. Each branch keeps its own local session, connection and request identifiers.
 - **Embedded Pi extension UI.** Direct, Compile and graph node sessions can show Pi's interactive menus, overlays, dynamic widgets, headers and footers inside the composer. Plugins can open a setup screen before the first Run. Closing it returns keyboard focus to the draft.
 - **Agent-to-agent collaboration (A2A 1.0).** Direct, the Planner and graph nodes can delegate work to configured agents. A2A is off by default and has its own switch in **Settings → Integrations**, independent of ACP. Enabling it does not start a server.
@@ -36,6 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Workbench
 
+- The Tauri window can open while Git discovery and the local backend start. **Retry** can now replace a failed or exited backend without repeating a submitted action. Windows titlebar queries are coalesced during resizing.
+- Desktop image save and preview use binary IPC and short-lived, content-checked references. The native terminal batches binary output with bounded backpressure, drains the last output before exit and skips obsolete resize requests.
 - Muted text and icons are slightly darker in both themes. Activity summary labels, Working… and Worked indicators, and the Session details row now share this gray. Summary labels and footer controls darken slightly on hover in light mode and brighten slightly in dark mode.
 - The composer’s thinking-level submenu now shows native lowercase names such as `xhigh` and `max` in every language.
 - The Fast toggle now sits inside the composer’s model picker. Click the bolt to switch Fast on or off, or the model name to open the menu.
@@ -50,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Tools and integrations
 
+- Each Pi extension runner gets its own UI context. Reloading or failing to start releases the old editor and screens so delayed callbacks cannot repaint over a new session.
 - **Web Search** uses Keenable’s free public endpoint by default when no enabled dedicated retrieval key is available. **Queries and URLs sent there may be public.** Disable it in **Settings → Extensions → pi-better-web-search → Configure → Keenable**. Explicit opt-outs are respected, and unreadable preferences do not enable public access.
 - In **Code Mode only**, OpenAI Responses models can emit JavaScript without grammar constraints. Piⁿ requests one top-level tool call at a time; scripts can still run operations in parallel. Gateways can reject either feature independently.
 - Bash and Code Mode share six-digit background job IDs for `/bg stop`. Stopping a job keeps reviewed partial output without waking the agent. Activating Code Mode disables new background Bash requests without stopping existing jobs. A successful script with failed tool calls is labeled **Contains errors**.
@@ -58,6 +65,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Storage and local API
 
+- Desktop requests reuse CORS preflight permission. Detached Planners release their stream after admission and follow the original receipt, keeping room for Stop and other controls. Replacing a backend retires terminal and extension streams; incompatible protocols stop automatic retries.
+- Writes and reads of the same Run version share a single metadata projection. A newer poll can win without invalidating the write receipt. Settings saves no longer load the sidebar; `get_settings` reads committed preferences. Extension displays use scoped wakeups and conditional reads. Local API clients must use the updated contract.
 - Run databases use format v1 with a separate schema fingerprint. Startup preserves incompatible databases and reports the selected path. A damaged current database or incomplete SQLite restore stops startup. Only 3.0.0 shows a one-time notice on a store switch with a copyable path to the original data.
 - Run defaults and the **Enable Compile mode** preference live in the active database. Piⁿ leaves existing `config.json` files untouched. Clearing history keeps these preferences. Settings, affected conversation models and their write receipt commit together. Invalid preferences use current defaults without discarding valid fields.
 - **Local scripts must use the current API contract.** Run `pi-n --api-inventory` for the exact v1 media type, operation names, required fields and write identities. Plain `application/json`, ambiguous JSON and unknown operations are rejected. The desktop also checks the sidecar’s application version and contract before opening data. Restart the backend and reload the workbench together.
@@ -74,8 +83,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- In projects without Git, you can follow up on a delivered private node while new work runs in the same graph. Piⁿ captures current source files instead of requiring a temporary snapshot it already cleaned up.
+- Compile checks late Pi receipts before requeuing messages when an upstream follow-up changes a result or editing a reviewer withdraws a repair. Delivered messages are not sent twice.
+- Large Compile graphs no longer allocate two full reachability matrices to check for redundant dependencies. Validation and automatic edge removal share the dependency order, and reviewers of the same target share one downstream scope.
 - The Windows Mica titlebar no longer flashes a solid color while switching between light and dark themes.
-- Direct and graph nodes now store each input batch once under its own turn ID. Retries and restarts use the same delivery record instead of inferring delivery from worker errors or logs. Adding a follow-up requires a new receipt. The new Run database schema is incompatible with earlier stores. Startup reports the mismatch and selects a separate store without migrating or overwriting the original.
+- Direct and graph nodes now store each input batch once under its own turn ID. Retries and restarts use the same delivery record instead of inferring delivery from worker errors or logs. Adding a follow-up requires a new receipt. Recovery rejects duplicate receipts and receipts on abandoned Pi branches, and leaves queued messages untouched when their writer is missing. The new Run database schema is incompatible with earlier stores. Startup reports the mismatch and selects a separate store without migrating or overwriting the original.
 - The Changes panel now shows edits in linked Git worktrees inside ignored directories. Recorded patches remain available after the temporary worktree is removed.
 - Ambient Hook messages that start with `/` now reach Direct and Compile as text rather than Pi commands. Creating a Hook from Compile with `/ambient hook` clears the submitted command when the new Direct opens, just like `/ambienthook`.
 - Pausing an Ambient Hook no longer loses a queued turn that was about to be claimed. The sidebar refreshes when a manifest becomes invalid or is removed, including while Piⁿ is closed. Explicitly null destinations are rejected instead of starting a new Direct.

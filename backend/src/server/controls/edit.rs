@@ -27,11 +27,11 @@ pub(in crate::server) fn edit_conversation(
     target: EditTarget,
     service: &Arc<Service>,
 ) -> ApiResult<Snapshot> {
-    RunCommand::new(service, None).edit(edit, target)
+    RunCommand::new(service, None).edit(edit, target).map(CapturedSnapshot::into_state)
 }
 
 impl RunCommand<'_> {
-    pub(in crate::server) fn edit(mut self, edit: BranchEdit, target: EditTarget) -> ApiResult<Snapshot> {
+    pub(in crate::server) fn edit(mut self, edit: BranchEdit, target: EditTarget) -> ApiResult<CapturedSnapshot> {
         let mut runtime = self.acquire(Some(&edit.run_id), |service| {
             if service.planning.load(Ordering::SeqCst) {
                 return Err(ApiError::conflict("Wait for planning to finish before editing history"));

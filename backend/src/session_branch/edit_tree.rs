@@ -174,6 +174,45 @@ impl<'a> Row<'a> {
     }
 }
 
+/// Both channels use the same proof after positioning the writer at its
+/// dispatch boundary. The first opening must be unique and an ancestor of
+/// the current tip. A later steer is not another opening.
+pub(crate) fn turn_receipt(
+    reader: &mut impl BufRead,
+    expected: Option<TurnReceipt<'_>>,
+) -> Result<bool, String> {
+    let mut line = String::new();
+    let mut suffix = Topology::<Arc<str>>::default();
+    while let Some(row) = read_session_entry(reader, &mut line)? {
+        let first = suffix.entries.is_empty();
+        if first {
+            if row.role() != Some("user") {
+                let entry = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+                if startup_metadata(&entry) { continue; }
+                return Err("Unexpected Pi activity after the input boundary".into());
+            }
+            let Some(expected) = expected else { return Ok(true) };
+            row.verify_turn(expected)?;
+        } else if row.message.as_ref().is_some_and(|m| m.turn.is_some() || m.feedback.is_some()) {
+            return Err("Multiple Pi opening receipts after the input boundary".into());
+        }
+        // The receipt's parent can predate the cursor. A later branch to
+        // that prefix cannot prove delivery on the active conversation.
+        let parent = row.parent.ok_or("Missing Pi session parent")?;
+        suffix.push(
+            row.kind.as_deref().ok_or(CHANGED)?,
+            Arc::from(row.id.as_deref().ok_or(CHANGED)?),
+            if first { None } else { parent.as_deref() },
+        )?;
+    }
+    if suffix.entries.is_empty() { return Ok(false); }
+    suffix.mark_active();
+    if !suffix.entries[0].active {
+        return Err("The Pi turn receipt is no longer on the active branch".into());
+    }
+    Ok(true)
+}
+
 /// Feedback and Planner recovery need complete records, not a DOM of every
 /// tool result and image. Only tree readers require a full parent chain.
 pub(crate) fn read_session_entry<'a>(

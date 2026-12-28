@@ -1,5 +1,5 @@
 import { t } from "../../i18n";
-import { emptySnapshot, type WireSnapshot } from "../../types";
+import type { WireSnapshot } from "../../types";
 import type { OperationOutcome } from "../apiContract.generated";
 import type { ApiContract, ApiRequest, ApiResult, JsonCommand } from "../apiTypes";
 import { requestContract } from "../apiClient";
@@ -90,11 +90,9 @@ function projectionPolicy(contract: ApiContract, body: Record<string, unknown>) 
   async function refresh(runId: string | null, signal?: AbortSignal) {
     checkOwner(view, requested, runId);
     if (settings) {
-      const bootstrap = await request("bootstrap", {}, signal);
-      if (!validWireConfig(bootstrap.config) || typeof bootstrap.dataPath !== "string") throw new Error("Invalid settings result");
-      if (runId) return { ...bootstrap, snapshot: await readSnapshot(runId, signal, original) };
-      const home = original === undefined ? bootstrap.snapshot : original;
-      return { ...bootstrap, snapshot: home?.runId ? emptySnapshot : home };
+      const preferences = await request("get_settings", {}, signal);
+      if (preferences.snapshot !== null || typeof preferences.dataPath !== "string") throw new Error("Invalid settings result");
+      return runId ? { ...preferences, snapshot: await readSnapshot(runId, signal, original) } : preferences;
     }
     if (!runId || (!direct && !queue)) throw new Error("Invalid operation projection");
     try { return await readSnapshot(runId, signal, original); }

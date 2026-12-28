@@ -7,7 +7,7 @@ import { reasoningDrop } from './contracts/reasoning-notice.ts';
 import { createSessionOwner } from './session-owner.ts';
 import { createSessionStartup } from './session-startup.ts';
 import { bindStartupUi } from './session-startup-ui.ts';
-import { bindEditor, closeEditor, editorReady, tuiRequest } from './session-editor.ts';
+import { bindEditor, closeEditor } from './session-editor.ts';
 import { bindTransport } from './session-transport.ts';
 import { createExecutionRetries } from './retry-policy.ts';
 import { overrideMethods } from './contracts/instance-methods.ts';
@@ -57,8 +57,11 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
     release: jobs.release, stopStartupJobs: jobs.stopStartupJobs, nestedTools: () => piNestedTools(session),
   };
   type Prepare = (mode?: Parameters<typeof bindExtensions>[0]['mode']) => void;
+  type Attach = (config: NonNullable<typeof editor>) => ReturnType<typeof bindEditor>;
   let transportMode: Parameters<Prepare>[0];
-  async function start(run: (prepare: Prepare) => Promise<void>) {
+  async function start(run: (prepare: Prepare, attach: Attach) => Promise<void>) {
+    let attached: ReturnType<typeof bindEditor> | undefined;
+    const attach: Attach = config => attached = bindEditor(session, config.source, config.embedded);
     let finishRetries: ReturnType<typeof retries.bind>;
     let finishTools: ReturnType<typeof bindToolExecution>;
     const prepare: Prepare = mode => {
@@ -71,8 +74,14 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
     };
     let success = false;
     try {
-      await startup.attempt(() => run(prepare));
+      await startup.attempt(async () => {
+        await run(prepare, attach);
+        attached?.ready();
+      });
       success = true;
+    } catch (error) {
+      attached?.release();
+      throw error;
     } finally {
       // Revoke input first. A failed initial RPC owner drains its jobs
       // before giving up the settings they were launched with.
@@ -85,7 +94,7 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
   // separate from each runner's copy, including on partial rebind and reload.
   let sourceUi: Parameters<typeof bindExtensions>[0]['uiContext'];
   let editor: { source: NonNullable<typeof sourceUi>; embedded: boolean } | undefined;
-  const bind: typeof bindExtensions = bindings => start(async prepare => {
+  const bind: typeof bindExtensions = bindings => start(async (prepare, attach) => {
     if (bindings.mode === 'rpc') host.bindCommands?.(session);
     prepare(bindings.mode);
     sourceUi = bindings.uiContext ?? sourceUi;
@@ -94,33 +103,32 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
     const embedded = !!source && host.transport === 'mailbox' && (role === 'node' || role === 'planner');
     editor = source && (embedded || host.bindCommands) ? { source, embedded } : undefined;
     if (!editor) closeEditor(session);
-    const ui = editor ? bindEditor(session, editor.source, embedded) : source;
-    const bindPi = () => bindExtensions.call(session, {
-      ...bindings, uiContext: ui || sourceUi, mode: embedded ? 'tui' : bindings.mode,
+    const active = editor && attach(editor);
+    const ui = active?.context ?? source;
+    const bindPi = (context = ui || sourceUi) => bindExtensions.call(session, {
+      ...bindings, uiContext: context, mode: embedded ? 'tui' : bindings.mode,
     });
     if (initialRpc && ui && !process.stdin.listenerCount('data')) {
-      await bindStartupUi(ui, bindPi, embedded ? request => tuiRequest(session, request) : undefined);
+      await bindStartupUi(ui, bindPi, active?.terminal, active?.retired);
     } else {
       await bindPi();
     }
-    if (ui) initialRpc = false;
-    editorReady(session);
+    if (ui && !active?.retired.aborted) initialRpc = false;
   });
-  const hostReload: typeof reload = options => start(async prepare => {
+  const hostReload: typeof reload = options => start(async (prepare, attach) => {
     try {
       await reload.call(session, {
         ...options,
         async beforeSessionStart() {
           prepare();
           if (editor) {
-            const ui = bindEditor(session, editor.source, editor.embedded);
-            session.extensionRunner.setUIContext(ui, editor.embedded ? 'tui' : 'rpc');
+            const active = attach(editor);
+            session.extensionRunner.setUIContext(active.context, editor.embedded ? 'tui' : 'rpc');
           }
           await options?.beforeSessionStart?.();
           startup.check();
         },
       });
-      editorReady(session);
     } finally {
       // Pi can throw between replacing the runner and calling our observer.
       // A concurrent bind or disposal may have changed the owner as well.

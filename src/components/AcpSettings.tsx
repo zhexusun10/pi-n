@@ -94,7 +94,7 @@ export function AcpIntegrationSettings({ disabled }: { disabled: boolean }) {
       <SettingsReveal>{enabled && view && <>
         <T3Setup disabled={disabled} />
         <div className="settings-toggle-row settings-select-row">
-          <span><strong>{t('空闲后释放进程')}</strong><small>{t('Direct 越早释放进程越省内存，但下次发消息时可能稍慢。对话记录会保留。Compile 固定在每轮结束后释放。')}</small></span>
+          <span><strong>{t('空闲后释放进程')}</strong><small>{t('适用于 Direct 和 Compile。越早释放进程越省内存，但下次发消息时可能稍慢。对话记录会保留。')}</small></span>
           <SettingsSelect label={t('空闲后释放进程')} disabled={locked} value={String(view.settings.idleMinutes)}
             options={[0, 1, 5, 10, 15, 30].map(n => ({ value: String(n), label: n ? t('{0} 分钟', n) : t('每轮结束后') }))}
             onChange={value => void change({ idleMinutes: Number(value) })} />

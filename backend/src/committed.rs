@@ -54,7 +54,7 @@ pub(crate) fn publish(event: CommittedEvent<'_>) {
 /// Version/byte notices describe the final *batch* projection, not each row.
 /// A backend without a live transport needs no queue or notification thread.
 pub(crate) enum RuntimeNotice<'a> {
-    SessionUiChanged,
+    SessionUiChanged(Option<uuid::Uuid>),
     #[cfg(not(feature = "fixture"))]
     CommandOpening,
     Snapshot(&'a str, &'a str),

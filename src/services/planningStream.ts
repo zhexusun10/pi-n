@@ -17,7 +17,7 @@ export function createPlanningStream(
   snapshotForRun: (runId: string, signal?: AbortSignal) => Promise<Snapshot>,
 ) {
   return async function planGoalStream(
-    request: PlannerRequest, onEvent: (event: PlanStreamEvent) => void, signal?: AbortSignal,
+    request: PlannerRequest, onEvent: (event: PlanStreamEvent) => void, signal?: AbortSignal, detached?: AbortSignal,
   ): Promise<WireSnapshot> {
     const { revisionRunId, mode } = request;
     let owner: PlannerAdmission = { runId: revisionRunId };
@@ -39,7 +39,7 @@ export function createPlanningStream(
       following = true;
       onEvent({ type: "planning_recovery", runId: owner.runId, planningId: owner.planningId });
     };
-    const transport = post(request, signal, follow);
+    const transport = post(request, signal, follow, detached);
     const { requestId, events } = transport;
 
     const fail = (body: Failure, status?: number, replayed = true): never => {
@@ -66,7 +66,10 @@ export function createPlanningStream(
           continue;
         }
         switch (frame.event) {
-          case "run_started": start(data?.runId, data?.planningId); break;
+          case "run_started":
+            start(data?.runId, data?.planningId);
+            if (direct || owner.started === "attempt") transport.admitted();
+            break;
           case "route_decision": onEvent({ type: "route_decision", planType: data.planType }); break;
           case "graph_preview": onEvent({ type: "graph_preview", graph: data.graph }); break;
           case "planner": onEvent({ type: "planner", raw: data.raw, event: data.event }); break;

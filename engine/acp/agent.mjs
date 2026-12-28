@@ -8,6 +8,7 @@ import { z } from 'zod';
 import pkg from '../../package.json' with { type: 'json' };
 import { resolveAgentDir } from '../agent-dir.mjs';
 import { enabledSettings, trackConnection } from './runtime.mjs';
+import { loadMode } from './mode.mjs';
 
 const args = process.argv.slice(3);
 const trusted = args.includes('--trust-project');
@@ -106,11 +107,8 @@ async function open({ params, client, method, signal }, v2 = false) {
     file = findAcpTranscript(cwd, params.sessionId, directory);
     plannerFile = findAcpTranscript(cwd, params.sessionId, plannerDirectory);
     if (!file && !plannerFile) throw RequestError.sessionNotFound(params.sessionId);
-    // A live v2 Direct session can replay and advertise a fork cursor even
-    // when Compile wrote more recently. Use timestamps only for cold restores.
-    if (v2 && previous && file) mode = previous.mode;
-    else if (plannerFile && (!file || statSync(plannerFile).mtimeMs > statSync(file).mtimeMs)) mode = 'compile';
-    if (fork && mode === 'compile') throw RequestError.invalidParams(undefined, 'Compile sessions cannot be forked');
+    mode = previous?.mode ?? loadMode(cwd, id);
+    if (fork && (mode === 'compile' || !file)) throw RequestError.invalidParams(undefined, 'Compile sessions cannot be forked');
     if (!fork && !probe && previous) {
       if (previous.turn) throw invalid('Cannot reload a running session');
       await close(params.sessionId);
@@ -122,11 +120,12 @@ async function open({ params, client, method, signal }, v2 = false) {
       id = forked.id;
       plannerFile = undefined;
     }
-    transcript = readAcpTranscript(mode === 'compile' ? plannerFile : file, id, cwd);
+    const selected = mode === 'compile' ? plannerFile : file;
+    transcript = selected ? readAcpTranscript(selected, id, cwd) : { messages: [], userMessageIds: [] };
   }
   if (signal.aborted || loggedOut) throw RequestError.requestCancelled();
   if (sessions.has(id)) throw RequestError.invalidParams(undefined, 'Session already opening');
-  const current = new Session({ id, directory, cwd, mode, file, plannerDirectory, plannerFile, v2, notices: v2 || notices,
+  const current = new Session({ id, directory, cwd, mode, file, plannerDirectory, plannerFile, probe, v2, notices: v2 || notices,
     trusted, mcpServers: params.mcpServers }, client);
   if (probe) return current.open(transcript, params);
   sessions.set(id, current);

@@ -59,7 +59,7 @@ pub(super) fn observe(display: &Arc<Display>, line: &str) -> bool {
         providers: event["providers"] == true, terminal: event["terminal"] == true };
     if editor.component.as_ref() != Some(&component) {
         editor.component = Some(component);
-        SessionUiChanged.publish();
+        state.changed();
     }
     true
 }

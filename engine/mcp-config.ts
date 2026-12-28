@@ -114,7 +114,7 @@ function resolveMcpConfig(options: McpOptions, onAccepted?: (name: string, scope
   return { config, policySource };
 }
 
-// Preview Direct configuration without connecting. Never expose credentials,
+// Preview project MCP configuration without connecting. Never expose credentials,
 // server commands, paths, tool names, patterns or raw validation errors.
 export function projectMcpCatalog(globalDir: string, agentDir: string, repository: string, codeMode?: CodeMode) {
   const sources = new Map<string, Scope[]>();

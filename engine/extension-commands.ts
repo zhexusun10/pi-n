@@ -51,6 +51,7 @@ class Worker {
       cwd: repository || (process.env.PI_CODING_AGENT_DIR ? resolveAgentDir() : globalAgentDir()), windowsHide: true,
       env: { ...env, PI_N_MODE: scope.role === 'planner' ? 'planner' : 'node',
         PI_N_EXECUTION_KIND: 'source', PI_N_COMMAND_PROJECT: repository ? '1' : '0',
+        PI_N_PLANNER_MCP_ROOT: scope.role === 'planner' && repository ? repository : undefined,
         PI_N_AGENT_KIND: scope.role === 'node' ? 'node' : '', PI_N_COMMAND_RUN_ID: scope.fastRunId ?? '',
         PI_N_TIMEOUT_RUN_ID: scope.timeoutRunId, PI_N_TIMEOUT_NODE_SESSION_ID: scope.timeoutNodeSessionId },
       stdio: ['pipe', 'pipe', 'pipe'],

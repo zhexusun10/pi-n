@@ -339,13 +339,12 @@ impl Request<'_> {
     fn arg<T: serde::de::DeserializeOwned>(&self, key: &str) -> ApiResult<T> {
         Ok(argument(&self.body, key)?)
     }
-    fn mutate(self, apply: impl FnOnce(RunCommand<'_>, Value) -> ApiResult<Snapshot>) -> ApiResult<Value> {
+    fn mutate(self, apply: impl FnOnce(RunCommand<'_>, Value) -> ApiResult<CapturedSnapshot>) -> ApiResult<Value> {
         let metadata = self.metadata();
         let compact = self.compact();
         let state = apply(RunCommand::new(self.service, self.receipt), self.body)?;
         // A projection failure cannot retroactively reject the command.
-        project_snapshot(state, metadata, compact)
-            .map_err(|error| ApiError::new(ErrorCode::OperationOutcomeUnknown, error.message))
+        project_capture(state, metadata, compact).map_err(projection_error)
     }
 
     fn branch_edit(&self) -> ApiResult<BranchEdit> {
@@ -402,6 +401,15 @@ fn explicit_run(body: &Value) -> ApiResult<&str> {
         .ok_or_else(|| ApiError::invalid("Missing Run identity"))
 }
 
+fn projection_error(error: ApiError) -> ApiError {
+    ApiError::new(ErrorCode::OperationOutcomeUnknown, error.message)
+}
+
+fn project_capture(state: CapturedSnapshot, metadata: bool, compact: bool) -> ApiResult<Value> {
+    if metadata { return run_queries::captured_metadata(&state).map_err(ApiError::internal); }
+    project_snapshot(state.into_state(), false, compact)
+}
+
 fn project_snapshot(state: Snapshot, metadata: bool, strip_output: bool) -> ApiResult<Value> {
     let mut result = snapshot_wire(&state, metadata).map_err(ApiError::internal)?;
     if strip_output {
@@ -446,7 +454,7 @@ static COMMANDS: &[Command] = &[
     json("snapshot_if_changed", SnapshotPoll, READ, Input::SnapshotPollRequest, Shape::SnapshotPoll, poll_snapshot),
     json("history", Primary, READ, Input::History, Shape::HistorySnapshotOrPreviewOrSession, read_history),
     json("load_run", ExplicitRun, MUTATE, Input::RunTarget, Shape::Snapshot, |r| {
-        r.snapshot(load_run(r.arg("runId")?, r.service)?)
+        project_capture(load_run(r.arg("runId")?, r.service)?, r.metadata(), r.compact())
     }),
     json("compile_graph", Primary, READ, Input::CompileGraph, Shape::CompiledPlan, |r| {
         value(
@@ -480,11 +488,13 @@ static COMMANDS: &[Command] = &[
         let request = r.arg("request")?;
         r.mutate(|command, _| command.add_manual_node(run, request))
     }),
-    json("save_config", Run, SETTINGS, Input::SaveConfig, Shape::SettingsBootstrap, |r| {
+    json("get_settings", Primary, READ, Input::Empty, Shape::SettingsResult, |r| {
+        value(settings_result(r.service, None, true).map_err(ApiError::internal)?)
+    }),
+    json("save_config", Run, SETTINGS, Input::SaveConfig, Shape::SettingsResult, |r| {
         let input: SaveConfig = decode_request(&r.body)?;
-        let home = input.run_id.is_none();
         let metadata = r.metadata();
-        let mut saved = save_settings_projection(
+        let saved = save_settings_projection(
             input.config,
             input.hide_compile_mode,
             input.run_id,
@@ -492,11 +502,6 @@ static COMMANDS: &[Command] = &[
             metadata,
             r.receipt,
         )?;
-        // A global save has no Run. A selected primary must not become
-        // the target of either the response or a compact receipt.
-        if home {
-            saved.snapshot = snapshot_wire(&Snapshot::default(), metadata).map_err(ApiError::internal)?;
-        }
         value(saved)
     }),
     json("control", ExplicitRun, MUTATE, Input::ControlRequest, Shape::Snapshot, |r| {
@@ -542,7 +547,10 @@ static COMMANDS: &[Command] = &[
         let run = r.arg("runId")?;
         let checkpoint = r.arg("checkpoint")?;
         let mode = r.arg("mode")?;
-        r.mutate(|command, _| command.fork(run, checkpoint, mode))
+        // The fork is a new cold Run, never a projection of its parent's cache.
+        let (metadata, compact) = (r.metadata(), r.compact());
+        let child = RunCommand::new(r.service, r.receipt).fork(run, checkpoint, mode)?;
+        project_snapshot(child, metadata, compact).map_err(projection_error)
     }),
     json("delete_run", ExplicitRun, MUTATE, Input::RunTarget, Shape::Null, |r| {
         let target: RunTarget = decode_request(&r.body)?;
@@ -553,7 +561,7 @@ static COMMANDS: &[Command] = &[
         value(delete_workspace(target.repository, r.service)?)
     }).with_receipt(ReceiptPolicy::Cleanup),
     json("plan_goal", NewRun, MUTATE, Input::PlanOpening, Shape::Snapshot, |r| {
-        r.snapshot(plan_opening(&r.body, r.service)?)
+        project_capture(plan_opening(&r.body, r.service)?, r.metadata(), r.compact())
     }),
     command("plan_goal_stream", NewRun, MUTATE, Input::PlannerRequest, Handler::PlanStream),
     json("get_planning_snapshot", Primary, READ, Input::PlanningSnapshot, Shape::Snapshot, planning_snapshot),
@@ -625,7 +633,7 @@ static COMMANDS: &[Command] = &[
         inherit("configure_web_search", Input::SearchSettings, Shape::WebSearchSettings),
     ]),
     json("session_ui", Primary, READ, Input::RequiresOperation, Shape::RequiresOperation, session_ui).operations(&[
-        inherit("home", Input::ExtensionInstance, Shape::HomeDisplay),
+        inherit("home", Input::HomeDisplay, Shape::HomeDisplay),
         inherit("run", Input::RunSession, Shape::SessionDisplay),
         operation("respond", WRITE, Input::SessionResponse, Shape::Null),
         operation("editor", WRITE, Input::EditorInput, Shape::EditorResult),

@@ -71,6 +71,7 @@ fn editing_an_earlier_serial_turn_branches_pi_and_supersedes_later_executions() 
     runtime.set_route("serial").unwrap();
     runtime.approve().unwrap();
     let first = runtime.jobs().unwrap().remove(0);
+    record_session(&runtime, &first.execution);
     runtime
         .finish(
             &first.execution,
@@ -1062,6 +1063,7 @@ fn editing_a_running_node_stops_its_execution_and_branches_from_the_start() {
     runtime.set_route("serial").unwrap();
     runtime.approve().unwrap();
     let first = runtime.jobs().unwrap().remove(0);
+    record_session(&runtime, &first.execution);
     runtime
         .finish(
             &first.execution,

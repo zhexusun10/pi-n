@@ -129,7 +129,7 @@ function requireEpoch(instance: Readonly<BackendInstance>, signal?: AbortSignal)
       if (instance.epoch) return;
       const { headers, requestId } = requestHeaders();
       const result = await fetchApi('/api/operation_epoch', {
-        method: 'POST', headers, cache: 'no-store', body: '{}', signal: deadline,
+        method: 'POST', headers, body: '{}', signal: deadline,
       });
       deadline.throwIfAborted();
       if (!result.ok) throw responseError(await result.json().catch(() => null), result.status, requestId);
@@ -207,7 +207,9 @@ function prepareOperation(command: ApiCommand, body: Record<string, unknown>, op
       if (expected !== actual) throw conflict();
     }
     const dispatch = () => fetchApi(`/api/${command}`, {
-      method: 'POST', headers, cache: 'no-store', body: payload, signal, keepalive: options.keepalive,
+      // Responses forbid storage. Forcing the request cache mode also bypasses
+      // Chromium's separate CORS preflight cache on every loopback POST.
+      method: 'POST', headers, body: payload, signal, keepalive: options.keepalive,
     }, {
       retrySafe: contract.retry === 'Read',
       beforeSend(current) {

@@ -215,7 +215,7 @@ fn planner_workspace_option_is_frozen_and_wide_graphs_default_to_source() {
         let candidate = execution::Candidate { graph: graph.clone(), metrics: None };
         let result = commit::commit(&mut lifecycle, &turn, candidate).unwrap();
         let state = lifecycle.finish(Ok(result)).unwrap();
-        assert_eq!(state.config.unwrap().isolated_workspaces_enabled, enabled);
+        assert_eq!(state.config.as_ref().unwrap().isolated_workspaces_enabled, enabled);
         assert_eq!(state.graph.nodes[0].isolated_workspace, Some(enabled));
         let mut rt = service.runtime.lock().unwrap();
         rt.edit_draft_graph(graph, cfg.clone()).unwrap();

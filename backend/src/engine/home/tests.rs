@@ -182,6 +182,13 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
           }));
         }"#).unwrap();
         let planner = role == PiRole::Planner;
+        if planner {
+            let server = crate::native::installation_root().join("pi/packages/mcp/test/fixtures/stdio-server.mjs");
+            fs::create_dir(repository.join(".pi")).unwrap();
+            fs::write(repository.join(".pi/mcp.json"), json!({"mcpServers": {"home": {
+                "command": crate::native::trusted_node().unwrap(), "args": [server], "exposure": "direct"
+            }}}).to_string()).unwrap();
+        }
         let mode = if planner { "graph" } else { "serial" };
         let config: Config =
             serde_json::from_value(json!({"repository":repository,"model":"probe/second",
@@ -747,7 +754,7 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
                 .unwrap()
                 .iter()
                 .any(|tool| tool["function"]["name"] == "edit_graph"));
-            for name in ["write", "edit"] {
+            for name in ["write", "edit", "mcp__home__echo"] {
                 assert!(body["tools"].as_array().unwrap().iter()
                     .any(|tool| tool["function"]["name"] == name));
             }

@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 mod dependencies;
 mod ir;
 mod revision;
+mod topology;
+use topology::Topology;
 pub use ir::{Edge, Graph, Node, Plan};
 pub(crate) use dependencies::DependencyIndex;
 pub use revision::PlannerRevisionContext;
@@ -100,6 +102,43 @@ pub fn changed_advisories(before: &Graph, after: &Graph) -> Vec<Diagnostic> {
 
 pub fn downstream(graph: &Graph, start: &str) -> BTreeSet<String> {
     DependencyIndex::children(graph).reachable([start])
+}
+
+/// Both entry points must check the same endpoints before indexing the DAG.
+/// Reduction stops at the first error; compilation reports all in IR order.
+fn edge_errors<'a>(
+    graph: &'a Graph,
+    names: &'a BTreeSet<&'a str>,
+) -> impl Iterator<Item = (&'static str, String)> + 'a {
+    let mut pairs = HashSet::new();
+    graph.edges.iter().flat_map(move |edge| {
+        let from = edge.from.as_str();
+        let to = edge.to.as_str();
+        let unknown = (!names.contains(from) || !names.contains(to)).then(|| {
+            let missing = [from, to].into_iter()
+                .filter(|id| !names.contains(*id))
+                .collect::<Vec<_>>().join(", ");
+            let existing = names.iter().copied().collect::<Vec<_>>().join(", ");
+            ("E204", format!(
+                "Unknown endpoint in {from} → {to}. Missing: {missing}. Existing nodes: {existing}."
+            ))
+        });
+        let repeated = !pairs.insert((from, to));
+        [
+            unknown,
+            (from == to).then(|| ("E205", format!("Self edge is not allowed: {from}"))),
+            repeated.then(|| ("E206", format!("Duplicate edge: {from} → {to}"))),
+        ].into_iter().flatten()
+    })
+}
+
+/// Lexicographic traversal makes shortest-path evidence stable across IR orderings.
+fn dependency_adjacency(graph: &Graph) -> BTreeMap<&str, BTreeSet<&str>> {
+    let mut adjacent: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    for edge in graph.edges.iter().filter(|edge| !edge.feedback) {
+        adjacent.entry(edge.from.as_str()).or_default().insert(edge.to.as_str());
+    }
+    adjacent
 }
 
 fn alternate_dependency_path(
@@ -285,194 +324,6 @@ pub struct CompileContextOutput {
     pub revision_impact: Option<RevisionImpact>,
 }
 
-/// BitSet reachability over a validated dependency DAG.
-///
-/// Computed once in reverse topological order in `O(|V| * |E| / 64)` time:
-/// - `reach[u]` has bit `v` set iff `v` is reachable from `u` in `>= 1`
-///   dependency step.
-/// - `indirect[u]` is the bitwise OR of `reach[w]` over all direct dependency
-///   neighbors `w` of `u`. Because the graph is acyclic (`v` is never in
-///   `reach[v]`), a direct edge `u -> v` is redundant iff bit `v` is set in
-///   `indirect[u]`.
-struct DagReachability<'a> {
-    nodes_sorted: Vec<&'a str>,
-    index_of: HashMap<&'a str, usize>,
-    words: usize,
-    reach: Vec<Vec<u64>>,
-    indirect: Vec<Vec<u64>>,
-}
-
-impl<'a> DagReachability<'a> {
-    fn from_topo(
-        nodes_sorted: Vec<&'a str>,
-        batches: &[Vec<String>],
-        dependencies: &[&'a Edge],
-    ) -> Self {
-        let n = nodes_sorted.len();
-        let index_of: HashMap<&'a str, usize> = nodes_sorted
-            .iter()
-            .enumerate()
-            .map(|(index, &name)| (name, index))
-            .collect();
-        let mut out_idx: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for edge in dependencies {
-            if let (Some(&u), Some(&v)) = (
-                index_of.get(edge.from.as_str()),
-                index_of.get(edge.to.as_str()),
-            ) {
-                out_idx[u].push(v);
-            }
-        }
-        let words = n.div_ceil(64);
-        let mut reach = vec![vec![0u64; words]; n];
-        let mut indirect = vec![vec![0u64; words]; n];
-        let topo: Vec<usize> = batches
-            .iter()
-            .flatten()
-            .filter_map(|name| index_of.get(name.as_str()).copied())
-            .collect();
-        for &u in topo.iter().rev() {
-            let mut u_reach = vec![0u64; words];
-            let mut u_indirect = vec![0u64; words];
-            for &v in &out_idx[u] {
-                u_reach[v / 64] |= 1u64 << (v % 64);
-                let v_reach = &reach[v];
-                for w in 0..words {
-                    let bits = v_reach[w];
-                    u_reach[w] |= bits;
-                    u_indirect[w] |= bits;
-                }
-            }
-            reach[u] = u_reach;
-            indirect[u] = u_indirect;
-        }
-        Self {
-            nodes_sorted,
-            index_of,
-            words,
-            reach,
-            indirect,
-        }
-    }
-
-    fn try_from_graph(graph: &'a Graph) -> Option<Self> {
-        let mut names = BTreeSet::new();
-        for node in &graph.nodes {
-            if !names.insert(node.id.as_str()) {
-                return None;
-            }
-        }
-        let nodes_sorted: Vec<&'a str> = names.into_iter().collect();
-        let n = nodes_sorted.len();
-        let index_of: HashMap<&'a str, usize> = nodes_sorted
-            .iter()
-            .enumerate()
-            .map(|(index, &name)| (name, index))
-            .collect();
-        let mut seen_pairs: HashSet<(usize, usize)> = HashSet::with_capacity(graph.edges.len());
-        let mut out_idx: Vec<Vec<usize>> = vec![Vec::new(); n];
-        let mut indegree: Vec<usize> = vec![0; n];
-        for edge in &graph.edges {
-            let &u = index_of.get(edge.from.as_str())?;
-            let &v = index_of.get(edge.to.as_str())?;
-            if u == v || !seen_pairs.insert((u, v)) {
-                return None;
-            }
-            if !edge.feedback {
-                out_idx[u].push(v);
-                indegree[v] += 1;
-            }
-        }
-        let mut queue: VecDeque<usize> = indegree
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &deg)| (deg == 0).then_some(index))
-            .collect();
-        let mut topo = Vec::with_capacity(n);
-        while let Some(u) = queue.pop_front() {
-            topo.push(u);
-            for &v in &out_idx[u] {
-                indegree[v] -= 1;
-                if indegree[v] == 0 {
-                    queue.push_back(v);
-                }
-            }
-        }
-        if topo.len() != n {
-            return None;
-        }
-        let words = n.div_ceil(64);
-        let mut reach = vec![vec![0u64; words]; n];
-        let mut indirect = vec![vec![0u64; words]; n];
-        for &u in topo.iter().rev() {
-            let mut u_reach = vec![0u64; words];
-            let mut u_indirect = vec![0u64; words];
-            for &v in &out_idx[u] {
-                u_reach[v / 64] |= 1u64 << (v % 64);
-                let v_reach = &reach[v];
-                for w in 0..words {
-                    let bits = v_reach[w];
-                    u_reach[w] |= bits;
-                    u_indirect[w] |= bits;
-                }
-            }
-            reach[u] = u_reach;
-            indirect[u] = u_indirect;
-        }
-        Some(Self {
-            nodes_sorted,
-            index_of,
-            words,
-            reach,
-            indirect,
-        })
-    }
-
-    #[inline]
-    fn bit_set(bits: &[u64], index: usize) -> bool {
-        (bits[index / 64] & (1u64 << (index % 64))) != 0
-    }
-
-    fn reaches_strict(&self, from: &str, to: &str) -> bool {
-        match (self.index_of.get(from), self.index_of.get(to)) {
-            (Some(&u), Some(&v)) => Self::bit_set(&self.reach[u], v),
-            _ => false,
-        }
-    }
-
-    fn is_redundant(&self, from: &str, to: &str) -> bool {
-        match (self.index_of.get(from), self.index_of.get(to)) {
-            (Some(&u), Some(&v)) => Self::bit_set(&self.indirect[u], v),
-            _ => false,
-        }
-    }
-
-    /// Return `start` plus all nodes reachable from `start` through dependency
-    /// edges, in deterministic lexicographical order (matching `downstream`).
-    fn downstream_names(&self, start: &str) -> Vec<&'a str> {
-        let Some(&u) = self.index_of.get(start) else {
-            return Vec::new();
-        };
-        let mut names = Vec::new();
-        let bits = &self.reach[u];
-        for w in 0..self.words {
-            let mut word = bits[w];
-            if w == u / 64 {
-                word |= 1u64 << (u % 64);
-            }
-            while word != 0 {
-                let tz = word.trailing_zeros() as usize;
-                let idx = w * 64 + tz;
-                if idx < self.nodes_sorted.len() {
-                    names.push(self.nodes_sorted[idx]);
-                }
-                word &= word - 1;
-            }
-        }
-        names
-    }
-}
-
 /// Remove direct dependency edges already implied by an indirect dependency
 /// path in a valid dependency DAG, returning each pruned edge together with
 /// its deterministic shortest remaining path.
@@ -481,20 +332,14 @@ impl<'a> DagReachability<'a> {
 /// nodes, invalid endpoints, self/duplicate edges, or a dependency cycle so
 /// `compile` can report those primary diagnostics directly.
 pub fn transitive_reduce(graph: &mut Graph) -> Vec<PrunedEdge> {
-    let redundant_indices: Vec<usize> = {
-        let Some(reachability) = DagReachability::try_from_graph(graph) else {
-            return Vec::new();
-        };
-        graph
-            .edges
-            .iter()
-            .enumerate()
-            .filter_map(|(index, edge)| {
-                (!edge.feedback && reachability.is_redundant(&edge.from, &edge.to))
-                    .then_some(index)
-            })
-            .collect()
+    let names: BTreeSet<_> = graph.nodes.iter().map(|node| node.id.as_str()).collect();
+    if names.len() != graph.nodes.len() || edge_errors(graph, &names).next().is_some() {
+        return Vec::new();
+    }
+    let Ok(topology) = Topology::build(graph, names) else {
+        return Vec::new();
     };
+    let redundant_indices = topology.redundant_edges();
     if redundant_indices.is_empty() {
         return Vec::new();
     }
@@ -509,13 +354,7 @@ pub fn transitive_reduce(graph: &mut Graph) -> Vec<PrunedEdge> {
         }
     }
     graph.edges = kept;
-    let mut kept_adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for edge in graph.edges.iter().filter(|edge| !edge.feedback) {
-        kept_adj
-            .entry(edge.from.as_str())
-            .or_default()
-            .insert(edge.to.as_str());
-    }
+    let kept_adj = dependency_adjacency(graph);
     removed
         .into_iter()
         .map(|(from, to)| {
@@ -918,9 +757,9 @@ pub(crate) fn compile_for_creation(
         if node.id.is_empty() {
             add("E201", "Node id must not be empty".into());
         }
-        if !names.insert(node.id.clone()) {
+        if !names.insert(node.id.as_str()) {
             add("E202", format!("Duplicate node: {}", node.id));
-        } else if let Some(previous) = folded_names.insert(node.id.to_lowercase(), node.id.clone())
+        } else if let Some(previous) = folded_names.insert(node.id.to_lowercase(), node.id.as_str())
         {
             add("E202", format!(
                 "Node ids '{previous}' and '{}' differ only by case and would collide on case-insensitive filesystems",
@@ -937,34 +776,8 @@ pub(crate) fn compile_for_creation(
             );
         }
     }
-    let mut pairs = BTreeSet::new();
-    for edge in &graph.edges {
-        if !names.contains(&edge.from) || !names.contains(&edge.to) {
-            add(
-                "E204",
-                format!(
-                    "Unknown endpoint in {} → {}. Missing: {}. Existing nodes: {}.",
-                    edge.from,
-                    edge.to,
-                    [&edge.from, &edge.to]
-                        .into_iter()
-                        .filter(|name| !names.contains(*name))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    names.iter().cloned().collect::<Vec<_>>().join(", ")
-                ),
-            );
-        }
-        if edge.from == edge.to {
-            add("E205", format!("Self edge is not allowed: {}", edge.from));
-        }
-        if !pairs.insert((&edge.from, &edge.to)) {
-            add(
-                "E206",
-                format!("Duplicate edge: {} → {}", edge.from, edge.to),
-            );
-        }
+    for (code, message) in edge_errors(graph, &names) {
+        add(code, message);
     }
     let mut feedback_targets: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for edge in graph.edges.iter().filter(|edge| edge.feedback) {
@@ -988,104 +801,26 @@ pub(crate) fn compile_for_creation(
     if !errors.is_empty() {
         return Err(errors);
     }
-    let dependencies: Vec<_> = graph.edges.iter().filter(|edge| !edge.feedback).collect();
-    let mut degrees: BTreeMap<String, usize> = names.iter().map(|name| (name.clone(), 0)).collect();
-    for edge in &dependencies {
-        *degrees.entry(edge.to.clone()).or_default() += 1;
-    }
-    let roots: Vec<_> = degrees
-        .iter()
-        .filter(|(_, degree)| **degree == 0)
-        .map(|(name, _)| name.clone())
-        .collect();
-    let children = DependencyIndex::children(graph);
-    let terminals = names
-        .iter()
-        .filter(|name| children.neighbors(name).is_empty())
-        .cloned()
-        .collect();
-    let mut batches = Vec::new();
-    let mut ready = roots.clone();
-    let mut visited = BTreeSet::new();
-    while !ready.is_empty() {
-        batches.push(ready.clone());
-        let mut next = BTreeSet::new();
-        for name in &ready {
-            visited.insert(name.clone());
-            for &child in children.neighbors(name) {
-                let degree = degrees.get_mut(child).ok_or_else(|| {
-                    vec![Diagnostic {
-                        code: "E204".into(),
-                        message: format!("Unknown endpoint: {child}"),
-                        dependency_path: None,
-                    }]
-                })?;
-                *degree -= 1;
-                if *degree == 0 {
-                    next.insert(child.to_owned());
-                }
-            }
-        }
-        ready = next.into_iter().collect();
-    }
-    if visited.len() != names.len() {
-        return Err(vec![Diagnostic {
-            code: "E101".into(),
-            message: format!(
-                "Dependency cycle detected. Nodes in or blocked by the cycle: {}. Dependency edges within this unresolved set: {}.",
-                names
-                    .difference(&visited)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                dependencies.iter()
-                    .filter(|edge| !visited.contains(&edge.from) && !visited.contains(&edge.to))
-                    .map(|edge| format!("{} → {}", edge.from, edge.to))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            dependency_path: None,
-        }]);
-    }
-    let reachability = DagReachability::from_topo(
-        names.iter().map(String::as_str).collect(),
-        &batches,
-        &dependencies,
-    );
-    for edge in graph.edges.iter().filter(|edge| edge.feedback) {
-        if !reachability.reaches_strict(&edge.to, &edge.from) {
-            errors.push(Diagnostic {
+    let topology = Topology::build(graph, names).map_err(|error| vec![error])?;
+    let invalid = topology.invalid_feedback();
+    if !invalid.is_empty() {
+        return Err(topology.feedback_reports(|index| invalid.contains(&index), |index, scope| {
+            let edge = &graph.edges[index];
+            Diagnostic {
                 code: "E207".into(),
                 message: format!(
                     "Feedback {} → {} requires a dependency path from {} to {}. Nodes currently reachable from {} through dependencies: {}. Feedback does not provide execution ordering.",
-                    edge.from,
-                    edge.to,
-                    edge.to,
-                    edge.from,
-                    edge.to,
-                    reachability.downstream_names(&edge.to).join(", ")
+                    edge.from, edge.to, edge.to, edge.from, edge.to, scope
                 ),
                 dependency_path: None,
-            });
-        }
+            }
+        }));
     }
-    if !errors.is_empty() {
-        return Err(errors);
-    }
-    let redundant_edges: Vec<&Edge> = dependencies
-        .iter()
-        .copied()
-        .filter(|edge| reachability.is_redundant(&edge.from, &edge.to))
-        .collect();
+    let redundant_edges = topology.redundant_edges();
     if !redundant_edges.is_empty() {
-        let mut dep_adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for edge in &dependencies {
-            dep_adj
-                .entry(edge.from.as_str())
-                .or_default()
-                .insert(edge.to.as_str());
-        }
-        for edge in redundant_edges {
+        let dep_adj = dependency_adjacency(graph);
+        for index in redundant_edges {
+            let edge = &graph.edges[index];
             if let Some(path) = alternate_dependency_path(&dep_adj, &edge.from, &edge.to) {
                 errors.push(Diagnostic {
                     code: "E209".into(),
@@ -1105,17 +840,16 @@ pub(crate) fn compile_for_creation(
         .into_iter()
         .map(|warning| format!("{}: {}", warning.code(), warning.message(false)))
         .collect();
-    for edge in graph.edges.iter().filter(|edge| edge.feedback) {
-        // Match the runtime's invalidation set exactly: target plus dependency
-        // descendants, without following other feedback edges or judging size.
-        // Keep one W303 per feedback edge in graph order for Planner projection.
-        warnings.push(format!(
+    warnings.extend(topology.feedback_reports(|_| true, |index, scope| {
+        let edge = &graph.edges[index];
+        format!(
             "W303: If <FEEDBACK> is sent from {} to {}, these nodes will rerun: {}.",
-            edge.from,
-            edge.to,
-            reachability.downstream_names(&edge.to).join(", ")
-        ));
-    }
+            edge.from, edge.to, scope
+        )
+    }));
+    let batches = topology.batches();
+    let roots = batches.first().cloned().unwrap_or_default();
+    let terminals = topology.terminals();
     Ok(Plan {
         execution_batches: batches,
         root_nodes: roots,

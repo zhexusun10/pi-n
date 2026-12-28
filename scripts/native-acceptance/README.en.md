@@ -11,6 +11,8 @@ node --test scripts/native-acceptance.test.mjs
 
 Even without arguments, the first command only prints the plan and the current generated media type. It does not probe the system or connect to any port. The second uses synthetic HTTP and Tauri events, in-memory SQLite and temporary files to verify the probes. It does not start the desktop app, a browser, a model or a shell session. **Neither command constitutes a native pass.**
 
+The VM-only smoke step records `native.performance`: launch to WebView2 first contentful paint (null if unavailable), P50/P95 over 20 read-only backend URL IPC calls, and per-process working set and cumulative CPU milliseconds while visible, hidden and idle. Compare the two background samples by PID and birth time, using the actual sampled timestamps. Working set includes shared pages. Wait for the prompt before restoring the window.
+
 ## Why not run the app on a development machine?
 
 - `src-tauri/tauri.conf.json` fixes the identifier at `io.github.zhexusun10.pi-n`. The Windows single-instance plugin registers first in `src-tauri/src/lib.rs`. A second instance reveals the existing window. Changing the executable name, HOME, working directory, port or WebView2 profile does not isolate single-instance behavior or OS integration.

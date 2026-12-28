@@ -260,6 +260,9 @@ pub(super) fn handle_http_request_with_options(
     if request.method() == &tiny_http::Method::Options {
         let mut headers = vec![
             ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+            // Cache only permission to send these headers. Every actual
+            // request still checks Host, Origin, contract and identity.
+            ("Access-Control-Max-Age", "300"),
             (
                 "Access-Control-Allow-Headers",
                 "Content-Type, X-Pi-N-Request-Id, X-Pi-N-Operation",
@@ -568,7 +571,7 @@ pub(super) fn handle_http_request_with_options(
                 });
 
                 match result {
-                    Ok(snapshot) => match snapshot_metadata(&snapshot) {
+                    Ok(snapshot) => match run_queries::captured_metadata(&snapshot) {
                         Ok(projected) => {
                             if let Some(receipt) = stream_receipt {
                                 receipt.finish(

@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Blue user message bubbles are slightly brighter in dark mode.
 - New settings default to `max` thinking for the Planner and `high` for Node, Direct and Merger. Saved thinking levels are unchanged.
 - Refreshed the English and Chinese README galleries for macOS and Windows. Close-ups now follow the edges of each control and preserve its own border, removing the extra line along the left side of the composer.
 #### Compile
@@ -86,6 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ACP tests now match completion to the prompt receipt and report terminal errors instead of timing out. Regression tests distinguish per-turn usage from session totals and check A2A queue order, pagination, deadlines and preservation of unsupported history files.
 - ACP connections cannot write competing branches of the same session. Idle worker eviction no longer determines conversation ownership. A2A listeners can work in separate projects concurrently, and A2A uses provider model IDs rather than ACP aliases.
 - A2A validates recovery records before changing them, waits for durable terminal states at shutdown and releases waiting retries on storage failure.
 - ACP no longer leaves Compile progress running after cancellation. ACP v2 and A2A no longer count earlier Direct turns as new usage. ACP v1 Compile token totals and session costs survive reload.

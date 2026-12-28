@@ -74,6 +74,23 @@ export async function connect(f, version = 1) {
 export const ask = (api, sessionId, text) => api.call('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
 export const reply = api => api.updates.filter(u => u.sessionUpdate === 'agent_message_chunk').map(u => u.content.text).join('');
 
+// V2 acknowledges insertion, not completion. A resume or an earlier turn can
+// already have emitted idle, so only accept a terminal update after this receipt.
+export async function waitForTurn(t, api, { messageId }, expected = 'end_turn') {
+  assert.ok(messageId);
+  let terminal;
+  await t.waitFor(() => {
+    const start = api.updates.findIndex(u => u.sessionUpdate === 'user_message' && u.messageId === messageId);
+    assert.notEqual(start, -1, 'missing user message for ' + messageId);
+    const { sessionId } = api.updates[start];
+    terminal = api.updates.find((u, i) => i > start && u.sessionId === sessionId &&
+      u.sessionUpdate === 'state_update' && u.state === 'idle');
+    assert.ok(terminal, 'turn did not finish: ' + messageId);
+  }, { timeout: 20000 });
+  assert.equal(terminal.stopReason, expected, terminal.error?.message);
+  return terminal;
+}
+
 // Replace only the inference endpoint. Both acceptance paths run the shipped
 // launcher, Pi provider adapter, extension stack, tools and JSONL persistence.
 export async function fixture() {
@@ -242,6 +259,9 @@ export async function fixture() {
   writeFileSync(join(agent, 'model-visibility.json'), JSON.stringify({ hiddenModels: ['fixture/hidden'] }));
   const connections = new Set();
   const state = { home, env, project, agent, requests, progress, waiting: waiting.promise, connections };
+  state.setUsage = (input, output) => {
+    state.usage = { prompt_tokens: input, completion_tokens: output, total_tokens: input + output };
+  };
   let closing;
   state.close = () => closing ??= (async () => {
     state.permission?.resolve();

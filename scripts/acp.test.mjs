@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { ask, connect, fixture, launcher, reply } from './fixtures/acp.mjs';
+import { ask, connect, fixture, launcher, reply, waitForTurn } from './fixtures/acp.mjs';
 
 test('ACP and A2A fixture cleanup removes unreadable Linux sandbox masks', { skip: process.platform === 'win32' }, async () => {
   const f = await fixture();
@@ -110,18 +110,18 @@ test('ACP v2 discovers options, approves a tool, replays stable IDs and deduplic
   await api.call('session/set_config_option', { sessionId, configId: 'thinking', type: 'id', value: 'low' });
   assert.deepEqual(api.updates, []);
   assert.deepEqual(readdirSync(join(f.agent, 'acp-sessions')), []);
-  f.usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 };
+  f.setUsage(10, 5);
   const params = { sessionId, idempotencyKey: 'opaque secret', prompt: [{ type: 'text', text: 'write-proof' }] };
   await assert.rejects(api.call('session/prompt', { ...params, idempotencyKey: '' }), { code: -32602 });
   await assert.rejects(api.call('session/prompt', { ...params, prompt: [{ type: '_unsupported' }] }), { code: -32602 });
   f.allow = true;
   const receipt = await api.call('session/prompt', params);
   assert.deepEqual(await api.call('session/prompt', params), receipt);
-  await t.waitFor(() => assert.equal(api.updates.at(-1)?.state, 'idle'), { timeout: 12000 });
-  assert.equal(api.updates.at(-1).stopReason, 'end_turn');
+  const written = await waitForTurn(t, api, receipt);
   assert.equal(api.updates[0].state, 'running');
   assert.equal(api.updates.find(u => u.sessionUpdate === 'user_message').messageId, receipt.messageId);
   assert.equal(reply(api), 'Piⁿ:written');
+  assert.equal(written.usage.totalTokens, 30, 'both provider calls belong to the writing turn');
   const answer = api.updates.find(u => u.sessionUpdate === 'agent_message_chunk').messageId;
   assert.equal(f.requests[0].reasoning_effort, 'low');
   const calls = api.updates.filter(u => u.sessionUpdate === 'tool_call_update');
@@ -147,11 +147,13 @@ test('ACP v2 discovers options, approves a tool, replays stable IDs and deduplic
   const cursor = api.updates.find(u => u.sessionUpdate === 'cursor_update');
   const fork = await api.call('session/fork', { ...resume, cursorId: cursor.cursorId });
   assert.notEqual(fork.sessionId, sessionId);
+  f.setUsage(24, 3);
   const next = await api.call('session/prompt', { ...params, sessionId: fork.sessionId, prompt: [{ type: 'text', text: 'remember-proof' }] });
   assert.notEqual(next.messageId, receipt.messageId);
-  await t.waitFor(() => assert.equal(reply(api), 'Piⁿ:remembered'), { timeout: 10000 });
-  await t.waitFor(() => assert.equal(api.updates.at(-1)?.stopReason, 'end_turn'));
-  assert.equal(api.updates.at(-1).usage.totalTokens, 15, 'forked history is not foreground usage');
+  const remembered = await waitForTurn(t, api, next);
+  assert.equal(reply(api), 'Piⁿ:remembered');
+  assert.equal(remembered.sessionId, fork.sessionId);
+  assert.equal(remembered.usage.totalTokens, 27, 'forked history is not foreground usage');
 });
 
 test('ACP v2 acknowledges before completion, queues in order and cancels held prompts and approvals', { timeout: 30000 }, async t => {
@@ -272,8 +274,7 @@ test('ACP connections cannot fork the active branch by reusing the same session 
   assert.equal(f.requests.length, 1);
   await a.call('session/close', { sessionId });
   await b.call('session/resume', resume);
-  await ask(b, sessionId, 'two');
-  await t.waitFor(() => assert.equal(b.updates.at(-1)?.stopReason, 'end_turn'), { timeout: 20000 });
+  await waitForTurn(t, b, await ask(b, sessionId, 'two'));
   const load = () => a.call('session/load', { sessionId, ...project });
   await assert.rejects(load(), { code: -32602 });
   await b.close();
@@ -298,13 +299,11 @@ test('ACP v2 reports execution errors after insertion and can continue v1 histor
   const other = await v1.call('session/new', project);
   const busy = ask(v1, other.sessionId, 'hold-open');
   await f.waiting;
-  assert.ok((await ask(v2, sessionId, 'no capacity')).messageId);
-  await t.waitFor(() => assert.equal(v2.updates.at(-1)?.stopReason, 'error'), { timeout: 5000 });
-  assert.match(v2.updates.at(-1).error.message, /worker limit/);
+  const denied = await waitForTurn(t, v2, await ask(v2, sessionId, 'no capacity'), 'error');
+  assert.match(denied.error.message, /worker limit/);
   await v1.cancel(other.sessionId);
   await busy;
-  await ask(v2, sessionId, 'hello from v2');
-  await t.waitFor(() => assert.equal(v2.updates.at(-1)?.stopReason, 'end_turn'), { timeout: 10000 });
+  await waitForTurn(t, v2, await ask(v2, sessionId, 'hello from v2'));
   await v2.call('auth/logout', {});
   await assert.rejects(v2.call('session/new', project), { code: -32000 });
   v1.updates.length = 0;
@@ -352,10 +351,8 @@ for (const version of [1, 2]) test(`ACP v${version} keeps /timeout and /bg local
       if (error) await assert.rejects(request, { code: -32602, message: error });
       else assert.equal((await request).stopReason, 'end_turn');
     } else {
-      assert.ok((await request).messageId);
-      await t.waitFor(() => assert.equal(api.updates.at(-1)?.state, 'idle'), { timeout: 12000 });
-      assert.equal(api.updates.at(-1).stopReason, error ? 'error' : 'end_turn');
-      if (error) assert.match(api.updates.at(-1).error.message, error);
+      const terminal = await waitForTurn(t, api, await request, error ? 'error' : 'end_turn');
+      if (error) assert.match(terminal.error.message, error);
     }
   };
   const sessionId = await open('only', false);
@@ -438,9 +435,8 @@ for (const version of [1, 2]) test(`ACP v${version} Direct separates tool failur
   if (version === 1) {
     await assert.rejects(failed, { code: -32603, data: { code: 'provider_failed' } });
   } else {
-    assert.ok((await failed).messageId); // insertion, not a successful reply
-    await t.waitFor(() => assert.equal(api.updates.at(-1)?.stopReason, 'error'), { timeout: 15000 });
-    assert.deepEqual(api.updates.at(-1).error.data, { code: 'provider_failed' });
+    const terminal = await waitForTurn(t, api, await failed, 'error');
+    assert.deepEqual(terminal.error.data, { code: 'provider_failed' });
   }
   assert.equal(api.approvals.length, 1);
   assert.ok(api.updates.some(u => u.sessionUpdate === 'tool_call_update' && u.status === 'failed' &&
@@ -450,7 +446,7 @@ for (const version of [1, 2]) test(`ACP v${version} Direct separates tool failur
   api.updates.length = 0;
   const answer = await ask(api, sessionId, 'ordinary answer');
   if (version === 1) assert.equal(answer.stopReason, 'end_turn');
-  else await t.waitFor(() => assert.equal(api.updates.at(-1)?.stopReason, 'end_turn'), { timeout: 10000 });
+  else await waitForTurn(t, api, answer);
   assert.equal(reply(api), 'Piⁿ:hello');
   assert.equal(f.requests.length, 3, 'no graph review or tool retry');
 });
@@ -517,8 +513,9 @@ for (const version of [1, 2]) test(`ACP v${version} keeps repeated provider tool
     // The fixture derives IDs from the request count. Force the same raw ID.
     f.requests.length = 0;
     api.updates.length = 0;
-    await ask(api, sessionId, 'write-proof');
-    if (version === 2) await t.waitFor(() => assert.equal(api.updates.at(-1)?.state, 'idle'), { timeout: 12000 });
+    const result = await ask(api, sessionId, 'write-proof');
+    if (version === 2) await waitForTurn(t, api, result);
+    else assert.equal(result.stopReason, 'end_turn');
     const approval = api.approvals.at(-1);
     const id = (version === 2 ? approval.subject : approval).toolCall.toolCallId;
     ids.push(id);
@@ -545,9 +542,9 @@ for (const version of [1, 2]) test(`ACP v${version} replays Code Mode children u
   const terminals = () => api.updates.filter(u => ['completed', 'failed'].includes(u.status))
     .map(u => [u.toolCallId, u.status]);
   for (let i = 0; i < 2; i++) {
-    const before = api.updates.length;
-    await ask(api, sessionId, 'nested-proof');
-    if (version === 2) await t.waitFor(() => assert.ok(api.updates.length > before && api.updates.at(-1)?.state === 'idle'), { timeout: 12000 });
+    const result = await ask(api, sessionId, 'nested-proof');
+    if (version === 2) await waitForTurn(t, api, result);
+    else assert.equal(result.stopReason, 'end_turn');
   }
   const live = terminals();
   assert.equal(live.length, 6);

@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { ask, connect, fixture, reply } from './fixtures/acp.mjs';
+import { ask, connect, fixture, reply, waitForTurn } from './fixtures/acp.mjs';
 
 test('ACP Compile rejects unknown or contradictory review and execution evidence without a retry hint', async () => {
   const { compileResult, turnError } = await import('../engine/acp/result.mjs');
@@ -128,25 +128,28 @@ test('ACP v2 Compile gates the entire turn and resumes the same Planner messages
     model.cost = { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 };
   }
   writeFileSync(config, JSON.stringify(models));
-  f.usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 };
+  f.setUsage(10, 5);
   const api = await connect(f, 2);
   t.after(async () => { try { await api.close(); } finally { await f.close(); } });
   const project = { cwd: f.project };
   const { sessionId, availableCommands } = await api.call('session/new', { ...project,
     configOptions: [{ configId: 'mode', type: 'id', value: 'compile' }] });
   assert.deepEqual(availableCommands, []);
-  await ask(api, sessionId, 'declined');
-  await t.waitFor(() => assert.equal(api.updates.at(-1)?.stopReason, 'cancelled'));
+  await waitForTurn(t, api, await ask(api, sessionId, 'declined'), 'cancelled');
   assert.equal(api.approvals[0].subject.toolCall.kind, 'execute');
   assert.equal(f.requests.length, 0);
   f.allow = true;
   const prompt = { sessionId, prompt: [{ type: 'text', text: 'clarify' }], idempotencyKey: 'turn' };
   const receipt = await api.call('session/prompt', prompt);
-  await t.waitFor(() => assert.equal(api.updates.at(-1)?.stopReason, 'end_turn'), { timeout: 20000 });
+  const first = await waitForTurn(t, api, receipt);
   assert.equal(reply(api), 'Planner:continued');
-  const cost = () => api.updates.findLast(u => u.sessionUpdate === 'usage_update').cost.amount;
-  const firstCost = cost();
-  assert.ok(firstCost > 0);
+  const checkUsage = (terminal, tokens, microUsd) => {
+    assert.equal(terminal.usage.totalTokens, tokens, 'v2 reports only the current turn');
+    const { currency, amount } = api.updates.findLast(u => u.sessionUpdate === 'usage_update').cost;
+    assert.equal(currency, 'USD');
+    assert.equal(Math.round(amount * 1_000_000), microUsd, 'cost includes all turns in the session');
+  };
+  checkUsage(first, 15, 20);
   const answer = api.updates.find(u => u.sessionUpdate === 'agent_message_chunk').messageId;
   assert.ok(!api.updates.some(u => u.sessionUpdate === 'cursor_update'));
   await api.call('session/close', { sessionId });
@@ -162,10 +165,9 @@ test('ACP v2 Compile gates the entire turn and resumes the same Planner messages
   const bash = f.requests[0].tools.find(tool => tool.function.name === 'bash').function;
   assert.equal(Object.hasOwn(bash.parameters.properties, 'background'), true);
   api.updates.length = 0;
-  await ask(api, sessionId, 'second question');
-  await t.waitFor(() => assert.equal(api.updates.at(-1)?.stopReason, 'end_turn'), { timeout: 20000 });
-  assert.equal(api.updates.at(-1).usage.totalTokens, 15);
-  assert.equal(cost(), firstCost * 2);
+  f.setUsage(24, 3);
+  const second = await waitForTurn(t, api, await ask(api, sessionId, 'second question'));
+  checkUsage(second, 27, 20 + 30);
 });
 
 test('ACP v2 Compile replays nested Planner calls and their success and failure bodies once', { timeout: 45000 }, async t => {
@@ -177,8 +179,7 @@ test('ACP v2 Compile replays nested Planner calls and their success and failure 
   f.allow = true;
   const { sessionId } = await api.call('session/new', { cwd: f.project,
     configOptions: [{ configId: 'mode', type: 'id', value: 'compile' }] });
-  await ask(api, sessionId, 'nested-proof');
-  await t.waitFor(() => assert.equal(api.updates.at(-1)?.stopReason, 'end_turn'), { timeout: 20000 });
+  await waitForTurn(t, api, await ask(api, sessionId, 'nested-proof'));
   const calls = () => api.updates.filter(u => u.sessionUpdate === 'tool_call_update' && u.status !== 'pending')
     .map(({ toolCallId, status, rawInput, content }) => ({ toolCallId, status, rawInput, content }));
   const live = calls();
@@ -205,8 +206,7 @@ test('ACP v2 forks the replayed Direct transcript even when Compile wrote last',
   for (const value of ['direct', 'compile']) {
     await api.call('session/set_config_option', { sessionId, ...mode(value) });
     api.updates.length = 0;
-    await ask(api, sessionId, `from ${value}`);
-    await t.waitFor(() => assert.equal(api.updates.at(-1)?.stopReason, 'end_turn'), { timeout: 20000 });
+    await waitForTurn(t, api, await ask(api, sessionId, `from ${value}`));
   }
   await assert.rejects(api.call('session/fork', session), { code: -32602 });
   const replayFrom = { type: 'start' };
@@ -238,7 +238,7 @@ test('ACP Compile auto-approves real graphs and only streams Planner, including 
   api = await connect(f);
   const project = { cwd: f.project, mcpServers: [] };
   const { sessionId, modes } = await api.call('session/new', project);
-  f.usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 };
+  f.setUsage(10, 5);
   const set = (configId, value) => api.call('session/set_config_option', { sessionId, configId, value });
   assert.equal(modes.currentModeId, 'direct');
   await assert.rejects(set('mode', 'unknown'), { code: -32602 });
@@ -285,12 +285,14 @@ test('ACP Compile auto-approves real graphs and only streams Planner, including 
     assert.doesNotMatch(JSON.stringify(api.updates), /private node|Executed by Runtime|All nodes are completed/);
     assert.equal(api.approvals.length, 0);
     await api.call('session/set_mode', { sessionId, modeId: 'direct' });
+    f.setUsage(6, 1);
     await ask(api, sessionId, 'direct-marker');
     assert.doesNotMatch(JSON.stringify(f.requests.at(-1).messages), /compile-proof|Planner:reviewed/);
     await set('mode', 'compile');
     await set('model', 'fixture/small');
+    f.setUsage(24, 3);
     const followReply = await ask(api, sessionId, 'follow-up');
-    assert.equal(followReply.usage.totalTokens, response.usage.totalTokens + 15, 'v1 reports the restored Compile total');
+    assert.equal(followReply.usage.totalTokens, response.usage.totalTokens + 27, 'v1 restores Compile usage without Direct tokens');
     const follow = f.requests.at(-1);
     assert.equal(follow.model, 'small');
     assert.match(JSON.stringify(follow.messages), /Planner:reviewed/);

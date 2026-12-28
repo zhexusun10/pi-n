@@ -304,6 +304,10 @@
   --graph-running-border: #7296CB;
 }
 
+:root.dark[data-accent-color="blue"] {
+  --user-bubble-bg: #2A3D5C;
+}
+
 :root.dark[data-accent-color="black"] {
   --user-bubble-border: #3D3D42;
   --brand-subtle: var(--black-accent-card-bg);

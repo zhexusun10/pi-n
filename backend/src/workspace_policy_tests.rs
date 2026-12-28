@@ -103,7 +103,7 @@ fn retain_test_writer(runtime: &Runtime, job: &Job, output: &str) {
 }
 
 fn finish_shared(runtime: &mut Runtime, job: &Job, output: &str) {
-    assert!(job.source_direct);
+    assert!(job.in_source());
     retain_test_writer(runtime, job, output);
     runtime
         .finish(&job.execution, Ok((String::new(), output.into())))
@@ -112,13 +112,12 @@ fn finish_shared(runtime: &mut Runtime, job: &Job, output: &str) {
 
 #[cfg(feature = "fixture")]
 fn prepare_private(runtime: &mut Runtime, job: &mut Job) {
-    assert!(!job.source_direct);
+    assert!(!job.in_source());
     assert_admitted_source(runtime, job);
     let root = runtime.root.clone();
     let result = perform_with_merger(
         job,
         &root,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {

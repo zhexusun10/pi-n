@@ -287,7 +287,7 @@ impl Budget {
     // Split a byte lease only when Started can commit. Unused bytes are
     // automatically returned on busy slots, stale preflights or partial errors.
     pub fn claim(&mut self, job: &Job) -> Result<Option<Permit>, Shortage> {
-        let bytes = if job.inherit_workspace || job.preserved_workspace.is_some() {
+        let bytes = if job.inherits_workspace() || job.retained_workspace().is_some() {
             0
         } else {
             self.reuse
@@ -304,7 +304,7 @@ impl Budget {
             });
         }
         self.remaining.bytes -= bytes;
-        if job.preserved_workspace.is_some() {
+        if job.retained_workspace().is_some() {
             return Ok(None);
         }
         // Even an expected in-place handoff may need recomposition after
@@ -475,7 +475,7 @@ mod tests {
         space(HEADROOM + 3 * MIN_COPY); // one snapshot + two private copies
         let first = rt.jobs().unwrap();
         assert_eq!(first.len(), 2);
-        assert!(first.iter().all(|job| !job.source_direct));
+        assert!(first.iter().all(|job| !job.in_source()));
         assert_eq!(rt.state.graph.nodes.iter().filter(|n| n.isolated_workspace == Some(true)).count(), 4);
         assert_eq!(rt.disk_permits.len(), 2);
         // The preflight has sealed the source. The next free-space probe
@@ -503,7 +503,7 @@ mod tests {
         assert_eq!(rest.len(), 2);
         assert!(rest
             .iter()
-            .all(|job| !job.source_direct && job.execution.attempt == 1));
+            .all(|job| !job.in_source() && job.execution.attempt == 1));
         assert_eq!(rt.state.config.as_ref().unwrap().max_parallel, 8);
         TEST_SPACE.set(None);
     }
@@ -542,7 +542,7 @@ mod tests {
         assert!(rt.disk_permits.is_empty());
         let second = rt.jobs().unwrap();
         assert_eq!(second.len(), 1);
-        assert!(!second[0].source_direct);
+        assert!(!second[0].in_source());
         assert_eq!(second[0].expected_source_head, job.expected_source_head);
         assert!(!rt.state.paused);
         TEST_SPACE.set(None);
@@ -555,7 +555,6 @@ mod tests {
         let result = perform(
             &parent,
             &root,
-            &[],
             |_| {},
             |head| {
                 rt.emit(EventKind::Prepared {
@@ -604,7 +603,6 @@ mod tests {
             perform(
                 job,
                 &root,
-                &[],
                 |_| {},
                 |head| {
                     rt.emit(EventKind::Prepared {
@@ -641,7 +639,7 @@ mod tests {
         rt.pause(false).unwrap();
         let retry = rt.jobs().unwrap().remove(0);
         assert_eq!(retry.execution.attempt, 2);
-        assert!(!retry.source_direct && !retry.expected_source_head.is_empty());
+        assert!(!retry.in_source() && !retry.expected_source_head.is_empty());
         assert_eq!(prepare(&mut rt, &retry).as_str(), "reached Prepared");
         assert!(rt.disk_permits.is_empty());
         assert!(!RESERVED.lock().unwrap().contains_key(&volume));
@@ -660,7 +658,7 @@ mod tests {
         let jobs = rt.jobs().unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].execution.worktree, parent);
-        assert!(jobs[0].inherit_workspace && !jobs[0].source_direct);
+        assert!(jobs[0].inherits_workspace() && !jobs[0].in_source());
         assert!(!rt.state.paused && !RESERVED.lock().unwrap().contains_key(&volume));
         TEST_SPACE.set(None);
     }
@@ -692,7 +690,7 @@ mod tests {
         );
         assert_eq!(jobs[0].execution.node, "n4");
         assert_eq!(jobs[0].execution.worktree, parent);
-        assert!(jobs[0].inherit_workspace && !rt.state.paused);
+        assert!(jobs[0].inherits_workspace() && !rt.state.paused);
         assert_eq!(rt.state.nodes["n2"].status, "waiting");
         assert_eq!(rt.state.nodes["n7"].status, "waiting");
         TEST_SPACE.set(Some((volume, HEADROOM + 2 * MIN_COPY)));
@@ -736,7 +734,7 @@ mod tests {
         // A 32 MiB allowance can fit one 24 MiB fork, not two.
         let forks = rt.jobs().unwrap();
         assert_eq!(forks.len(), 1);
-        assert!(!forks[0].inherit_workspace && !forks[0].source_direct);
+        assert!(!forks[0].inherits_workspace() && !forks[0].in_source());
         assert!(rt.jobs().unwrap().is_empty());
         assert!(!rt.state.paused);
         TEST_SPACE.set(None);
@@ -772,7 +770,7 @@ mod tests {
         rt.pause(false).unwrap();
         let jobs = rt.jobs().unwrap();
         assert_eq!(jobs.len(), 1);
-        assert!(!jobs[0].source_direct);
+        assert!(!jobs[0].in_source());
         assert_eq!(jobs[0].execution.attempt, 1);
         TEST_SPACE.set(None);
     }
@@ -785,7 +783,7 @@ mod tests {
         let mut rt = run(temp.path(), false, 3);
         let jobs = rt.jobs().unwrap();
         assert_eq!(jobs.len(), 3);
-        assert!(jobs.iter().all(|job| job.source_direct));
+        assert!(jobs.iter().all(|job| job.in_source()));
         TEST_SPACE.set(None);
     }
 }

@@ -59,7 +59,7 @@ test("scrolling up to previously unmounted tools from a live batch does not repl
     await scroller.getByText("Virtualized message 79", { exact: true }).waitFor();
     await page.evaluate(() => window.audit.appendToolEvents(Array.from({ length: 100 }, (_, i) => [
       { type: "tool_execution_start", toolCallId: `batch-${i}`, toolName: "bash", args: { command: `echo ${i}` } },
-      { type: "tool_execution_end", toolCallId: `batch-${i}`, toolName: "bash", result: { content: "ok" } },
+      { type: "tool_execution_end", toolCallId: `batch-${i}`, toolName: "bash", isError: false, result: { content: "ok" } },
     ]).flat()));
     await page.waitForFunction(() => document.querySelector(".tool-call-card.success") && !document.querySelector(".card-reveal.entering"));
     const result = await scroller.evaluate(async el => {
@@ -652,7 +652,7 @@ for (const gesture of ["wheel", "past tool", "scrollbar", "keyboard"]) {
       // growing in place while its result and the next call arrive together.
       await append([
         thinking("thinking_end", "Seed" + "\n\nMore reasoning".repeat(12)),
-        { type: "tool_execution_end", toolCallId: "current", toolName: "bash", result: { content: "/project" } },
+        { type: "tool_execution_end", toolCallId: "current", toolName: "bash", isError: false, result: { content: "/project" } },
         tool("next"),
       ]);
       await current.locator(".tool-call-card.success").waitFor();

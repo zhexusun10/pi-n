@@ -1251,21 +1251,9 @@ fn deliver(
         }
         (Mode::Compile, config)
     };
-    let turn = TurnRequest::try_from(crate::api_contract::PlannerRequest {
-        goal: prompt,
-        config,
-        mode: Some(mode.route().into()),
-        images: None,
-        revision_run_id: definition.target_run_id.clone(),
-        continue_planning_id: None,
-        edit_sequence: None,
-        workbench_session_id: None,
-        session_binding: None,
-        opening_ticket: None,
-        command_instance: None,
-        request_id: None,
-        literal_slash: Some(true),
-    })?;
+    let turn = TurnRequest::literal_message(
+        prompt, config, None, mode.route(), definition.target_run_id.clone(),
+    )?;
     turn.submit(
         &target,
         PlannerCallbacks {
@@ -1286,7 +1274,10 @@ fn deliver(
         },
     )
     .map(|_| ())
-    .map_err(|(error, _)| error.into())
+    .map_err(|failure| match failure {
+        planning_turn::TurnFailure::Rejected(error)
+        | planning_turn::TurnFailure::Failed { error, .. } => error.into(),
+    })
 }
 
 type HttpFailure = (u16, String);

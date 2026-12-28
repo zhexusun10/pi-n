@@ -2,35 +2,9 @@
 use super::*;
 use std::time::Instant;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum TurnKind {
-    New,
-    InitialRetry,
-    Revision,
-    Review,
-}
+use crate::runtime::{PlannerIntent, PlannerTargetError};
 
-impl TurnKind {
-    pub fn initial(self) -> bool {
-        matches!(self, Self::New | Self::InitialRetry)
-    }
-}
-
-pub(super) struct RetainedDraft {
-    pub session_dir: PathBuf,
-    pub graph: Vec<u8>,
-    pub edit: Option<crate::session_branch::PlannerEditDelivery>,
-}
-
-impl Admitted {
-    /// Only a turn already in the Pi session can use the private continuation
-    /// prompt. The graph still belongs to the same draft in either case.
-    pub(super) fn continues_context(&self) -> bool {
-        self.continuation.as_ref().is_some_and(|draft| {
-            draft.edit.as_ref().is_none_or(|edit| edit.delivered)
-        })
-    }
-}
+use session::RetainedDraft;
 
 pub(super) struct Admitted {
     pub request: TurnRequest,
@@ -88,7 +62,7 @@ pub(super) fn admit(lifecycle: &Lifecycle, mut request: TurnRequest) -> ApiResul
             PlannerContinuation::Ordinary { .. } if kind != TurnKind::Review => false,
             _ => return Err(ApiError::conflict("Planner continuation target changed")),
         };
-        retained_draft(&runtime, &repository, &id, &mut request, unstarted)?
+        session::retained_draft(&runtime, &repository, &id, &mut request, unstarted)?
     } else {
         None
     };
@@ -132,62 +106,34 @@ fn bind_replacement(state: &Snapshot, request: &mut TurnRequest) -> ApiResult<Op
 }
 
 fn bind_run(runtime: &Runtime, request: &mut TurnRequest) -> ApiResult<(TurnKind, Option<Graph>)> {
-    let Some(run_id) = request.target.run_id() else {
+    let Some((run_id, intent)) = request.target.revision() else {
         runtime.apply_graph_settings(&mut request.config)?;
         return Ok((TurnKind::New, None));
     };
-    let config = &request.config;
-    if let Some(reason) = runtime.state.planner_revision_blocker(run_id) {
-        return Err(ApiError::conflict(reason));
+    if matches!(intent, PlannerIntent::Continue { .. }) && request.images.as_ref().is_some_and(|items| !items.is_empty()) {
+        return Err(target_error(PlannerTargetError::Continuation(ContinuationError::Ineligible)));
     }
-    let Some(bound_repository) = runtime.state.config.as_ref().and_then(|current| {
-        (current.repository == config.repository
-            || crate::path_identity::same_repository_binding(
-                &current.repository,
-                &config.repository,
-            ))
-        .then(|| current.repository.clone())
-    }) else {
-        return Err(ApiError::conflict(
-            "Graph is no longer available for revision",
-        ));
-    };
-    request.config.repository = bound_repository;
-    let review = if let Some(id) = request.target.continuation() {
-        // A failed review's draft has not been approved. Retrying it as an
-        // ordinary revision would dispatch its changes on the old approval.
-        match validate_continuation(&runtime.state, request, id)? {
-            PlannerContinuation::Ordinary { .. } => false,
-            PlannerContinuation::Review { .. } => {
-                request.target.pin_review(runtime.state.event_cursor());
-                true
-            }
-        }
-    } else {
-        request.target.is_automatic_review()
-    };
-    let config = &mut request.config;
-    let initial = !runtime.state.events.iter().any(|event| {
-        matches!(
-            event.kind,
-            EventKind::Created { .. } | EventKind::GraphRevised { .. }
-        )
-    });
-    // Freeze session-level Planner settings on the Run so mid-session
-    // Settings edits only apply to new sessions and never bust the KV cache.
-    if let Some(frozen) = runtime.state.config.as_ref() {
-        config.feedback_enabled = frozen.feedback_enabled;
-        config.post_task_review = frozen.post_task_review;
-        config.isolated_workspaces_enabled = frozen.isolated_workspaces_enabled;
+    let kind = intent.bind(&runtime.state, run_id, &mut request.config)
+        .map_err(target_error)?;
+    if kind == TurnKind::Review {
+        request.target.pin_review(runtime.state.event_cursor());
     }
-    let kind = if initial {
-        TurnKind::InitialRetry
-    } else if review {
-        TurnKind::Review
-    } else {
-        TurnKind::Revision
-    };
     Ok((kind, Some(runtime.state.graph.clone())))
+}
+
+fn target_error(error: PlannerTargetError) -> ApiError {
+    match error {
+        PlannerTargetError::Unavailable(reason) => ApiError::conflict(reason),
+        PlannerTargetError::ReviewChanged => ApiError::conflict("Review target changed. Reload before continuing."),
+        PlannerTargetError::Continuation(reason) => match reason {
+            ContinuationError::MissingFailure => "The failed Planner turn is not recorded".into(),
+            ContinuationError::Replaced => ApiError::conflict(
+                "The graph changed after this Planner turn; its draft can no longer be resumed safely",
+            ),
+            ContinuationError::MissingWorkspace => "Missing Planner workspace".into(),
+            _ => "The selected Planner turn is no longer eligible for continuation".into(),
+        },
+    }
 }
 
 fn validate_continuation<'a>(
@@ -195,151 +141,14 @@ fn validate_continuation<'a>(
     request: &TurnRequest,
     id: &str,
 ) -> ApiResult<PlannerContinuation<'a>> {
-    let ineligible = || ApiError::from("The selected Planner turn is no longer eligible for continuation");
-    if request.target.run_id() != Some(&state.run_id)
-        || request.target.continuation() != Some(id)
-        || request.images.as_ref().is_some_and(|items| !items.is_empty())
-    {
+    let ineligible = || target_error(PlannerTargetError::Continuation(ContinuationError::Ineligible));
+    let Some((run, PlannerIntent::Continue { planning, review_at })) = request.target.revision() else {
+        return Err(ineligible());
+    };
+    if run != state.run_id || id != planning || request.images.as_ref().is_some_and(|v| !v.is_empty()) {
         return Err(ineligible());
     }
-    let planner = state.planner_projection();
-    let continuation = planner.continuation.map_err(|reason| match reason {
-        ContinuationError::MissingFailure => "The failed Planner turn is not recorded".into(),
-        ContinuationError::Replaced => ApiError::conflict(
-            "The graph changed after this Planner turn; its draft can no longer be resumed safely",
-        ),
-        ContinuationError::MissingWorkspace => "Missing Planner workspace".into(),
-        _ => ineligible(),
-    })?;
-    let (target, review) = match continuation {
-        PlannerContinuation::Review { planning_id, .. } => (planning_id, true),
-        PlannerContinuation::Ordinary { planning_id } => (planning_id, false),
-    };
-    if target != id {
-        return Err(ineligible());
-    }
-    // Preserve the first observation through preflight, including Compile selection.
-    if let TurnTarget::ContinueReview { seen, .. } = &request.target {
-        if !review || !state.observed(&state.run_id, *seen) || !planner.review_current(*seen) {
-            return Err(ApiError::conflict("Review target changed. Reload before continuing."));
-        }
-    }
-    Ok(continuation)
-}
-
-fn retained_draft(
-    runtime: &Runtime,
-    repository: &std::path::Path,
-    previous_id: &str,
-    request: &mut TurnRequest,
-    unstarted_review: bool,
-) -> ApiResult<Option<RetainedDraft>> {
-    let root = &runtime.root;
-    let previous = runtime
-        .state
-        .planning
-        .as_ref()
-        .ok_or("Missing Planner turn")?;
-    let workspace = PathBuf::from(
-        previous
-            .worktree
-            .as_ref()
-            .ok_or("Missing Planner workspace")?,
-    );
-    if !crate::path_identity::same_path(&workspace, repository) {
-        return Err("Unsupported Planner workspace: expected the bound source project".into());
-    }
-    if !workspace.is_dir() {
-        return Err("The retained Planner workspace is missing".into());
-    }
-    // Admission must be read-only: even a valid session may have a missing
-    // or invalid draft. Rebind only after the new attempt is admitted.
-    let saved = runtime.state.planner_edit_for_attempt(previous_id);
-    let (session_dir, session) =
-        planner_session_for_workspace(root, repository, &runtime.state).map_err(|e| {
-            if saved.is_some() { uncertain_edit(e) } else { ApiError::from(e) }
-        })?;
-    // The durable failure proves this review never reached Pi. Validate
-    // the original binding before allowing it to start without a draft.
-    // A missing file alone never authorizes resending a prompt.
-    if unstarted_review {
-        if let Some(mut session) = session {
-            validate_planner_continuation_history(&mut session)
-                .map_err(|error| ApiError::internal(format!("Cannot continue Planner session: {error}")))?;
-        }
-        return Ok(None);
-    }
-    let edit = if let Some((edit, attempts)) = saved {
-        let proof = crate::session_branch::PlannerEditDelivery::inspect(
-            &session_dir, &runtime.state.run_id, &workspace,
-            edit.input.session_cut.as_ref(), edit.instruction,
-            edit.input.images.as_deref().unwrap_or_default(),
-        ).map_err(uncertain_edit)?;
-        request.goal = edit.instruction.to_owned();
-        request.literal_slash = !proof.delivered && edit.literal_slash;
-        if !proof.delivered {
-            for attempt in attempts {
-                require_no_planner_activity(root, attempt).map_err(uncertain_edit)?;
-            }
-            request.images.clone_from(&edit.input.images);
-            // A crash immediately after the claim can predate even creation
-            // of the draft. No Pi input means the admitted graph is untouched.
-            let graph = serde_json::to_vec(&runtime.state.graph).map_err(ApiError::internal)?;
-            return Ok(Some(RetainedDraft { session_dir, graph, edit: Some(proof) }));
-        }
-        Some(proof)
-    } else {
-        let mut session = session.ok_or("Cannot continue: the Planner session is missing")?;
-        validate_planner_continuation_history(&mut session)
-            .map_err(|error| ApiError::internal(format!("Cannot continue Planner session: {error}")))?;
-        None
-    };
-    let graph =
-        fs::read(session_dir.join(format!("graph-{previous_id}.json"))).map_err(|error| {
-            ApiError::internal(format!("Cannot read retained Planner draft: {error}"))
-        })?;
-    let graph: Graph = serde_json::from_slice(&graph)
-        .map_err(|error| ApiError::internal(format!("Invalid retained Planner draft: {error}")))?;
-    let graph = serde_json::to_vec(&graph).map_err(ApiError::internal)?;
-    Ok(Some(RetainedDraft { session_dir, graph, edit }))
-}
-
-pub(super) fn uncertain_edit(error: String) -> ApiError {
-    ApiError::conflict(format!(
-        "Cannot verify delivery of the saved Planner edit ({error}). Check the conversation and send a new Planner message if needed."
-    ))
-}
-
-/// A missing session user is not enough if Pi already reported progress to
-/// the attempt log. Replaying a tool call in that case could repeat a write.
-fn require_no_planner_activity(root: &std::path::Path, attempt: &str) -> Result<(), String> {
-    if !is_valid_planning_id(attempt) {
-        return Err("Invalid Planner attempt".into());
-    }
-    let log = root.join("planning").join(attempt).join("planner.jsonl");
-    let Some(path) = crate::path_safety::real_child_path(root, &log, true)? else {
-        return Ok(());
-    };
-    let file = crate::session_branch::files::find_private_file(&path)?
-        .ok_or("Planner log disappeared")?;
-    let mut reader = std::io::BufReader::new(file);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if std::io::BufRead::read_line(&mut reader, &mut line).map_err(|e| e.to_string())? == 0 {
-            return Ok(());
-        }
-        if !line.ends_with('\n') {
-            return Err("Incomplete Planner output".into());
-        }
-        if line.trim().is_empty() || line.starts_with("[stderr] ") {
-            continue;
-        }
-        let row: serde_json::Value = serde_json::from_str(&line).map_err(|_| "Unexpected Planner output")?;
-        if !matches!(row["type"].as_str(), Some("pi_n_process_started" | "pi_n_session_resumed" | "pi_n_process_exited")) {
-            return Err("Planner output contains activity after the edit".into());
-        }
-    }
+    state.checked_planner_continuation(id, review_at).map_err(target_error)
 }
 
 #[test]

@@ -5,6 +5,7 @@ import json
 
 import experiment_history as trial
 from experiment_history import ARMS, HERE, TARGETS, life
+from archived_inputs import sampled_inputs
 
 
 def load():
@@ -13,11 +14,7 @@ def load():
 
 
 def verify(rows, plan, strict=False):
-    expected = trial.metadata(plan['binary'])
-    if strict:
-        # Only offline replay uses the renderer archived at sampling. The live
-        # guard in experiment_history.metadata still fingerprints the product.
-        expected['inputs']['src/services/ambientHook.ts'] = life.lab.sha(HERE/'renderer.ts.txt')
+    expected = trial.registration(plan['binary'], sampled_inputs("history") if strict else None)
     if any(plan[k] != v for k, v in expected.items() if strict or k != 'inputs'):
         raise ValueError('wrong profile, candidates, schedule or inputs')
     jobs = plan['jobs']

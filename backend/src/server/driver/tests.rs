@@ -42,6 +42,93 @@ fn service(rt: Runtime) -> Arc<Service> {
     })
 }
 
+#[test]
+fn releasing_an_unscheduled_planner_wakes_the_driver_without_requesting_work() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = service(runtime(temp.path(), temp.path(), &["task"], false));
+    let turn = planning_turn::Lifecycle::acquire(&service, true).unwrap();
+    let (ready, waiting) = mpsc::channel();
+    let waiter = {
+        let service = service.clone();
+        thread::spawn(move || {
+            let (signal, wake) = &service.drive_signal;
+            let generation = signal.lock().unwrap();
+            // The releaser must acquire this mutex after we enter wait.
+            ready.send(()).unwrap();
+            let (generation, timeout) = wake.wait_timeout(generation, Duration::from_secs(5)).unwrap();
+            assert!(!timeout.timed_out(), "Planner drop left the driver asleep");
+            assert_eq!(*generation, 0, "release is not an extra admission request");
+        })
+    };
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(turn);
+    waiter.join().unwrap();
+    assert!(!service.planning.load(Ordering::SeqCst));
+}
+
+#[test]
+fn stale_publication_error_cannot_fail_a_retry_of_identical_heads() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut rt = runtime(temp.path(), temp.path(), &["task"], false);
+    let owner = rt.state.run_id.clone();
+    let start = || EventKind::PublicationStarted {
+        repository: temp.path().to_string_lossy().into_owned(),
+        heads: vec!["same-head".into()],
+    };
+    rt.emit(start()).unwrap();
+    let old = PublicationTask::capture(&rt, &owner).unwrap();
+    rt.emit_outputs(vec![
+        EventKind::PublicationFailed { error: "first failed".into() },
+        start(),
+    ]).unwrap();
+    let current = PublicationTask::capture(&rt, &owner).unwrap();
+    assert_ne!(current.start, old.start);
+    let service = service(rt);
+    let stale = old.start;
+    let result = publication_driver::publish_batch(&service, temp.path(), &owner, old);
+    assert!(result.unwrap_err().contains("Stale publication worker"));
+    let mut rt = service.runtime.lock().unwrap();
+    let cursor = rt.state.event_cursor();
+    rt.fail_publication_attempt(&owner, stale, "stale completion".into()).unwrap();
+    assert_eq!(rt.state.event_cursor(), cursor);
+    assert_eq!(rt.state.phase, RunPhase::Publishing);
+    rt.fail_publication_attempt(&owner, current.start, "current failure".into()).unwrap();
+    let replay = rt.store.load(&owner).unwrap();
+    assert_eq!(replay.phase, RunPhase::PublicationFailed);
+    assert_eq!(replay.publication.unwrap().error.as_deref(), Some("current failure"));
+}
+
+#[test]
+fn pending_publication_dominates_a_parallel_driver_failure_during_drain() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut rt = runtime(temp.path(), temp.path(), &["task"], false);
+    let owner = rt.state.run_id.clone();
+    rt.emit(EventKind::PublicationStarted {
+        repository: temp.path().to_string_lossy().into_owned(), heads: vec!["installed".into()],
+    }).unwrap();
+    let start = rt.state.event_cursor();
+    let service = service(rt);
+    service.driving.store(true, Ordering::SeqCst);
+    let (output, _reader) = output_channel();
+    let mut driver = Driver::new(&service, &owner, temp.path().to_owned(), output, WriterFailure::default());
+    driver.flights.publication = Some(start);
+    driver.halt("sibling failed".into());
+    driver.complete(Completion::Publication(Ok(
+        publication_driver::PublicationCommit::Pending("confirm installation".into()),
+    ))).unwrap();
+    driver.halt("another failure".into());
+    assert!(driver.flights.idle());
+    let reason = driver.halt.take().unwrap();
+    assert!(matches!(reason, Halt::VerifyPublication(_)));
+    drop(driver);
+    settlement::finish(&service, &owner, Err(reason), true);
+    assert!(!service.driving.load(Ordering::SeqCst));
+    let rt = service.runtime.lock().unwrap();
+    let replay = rt.store.load(&owner).unwrap();
+    assert_eq!(replay.phase, RunPhase::Publishing);
+    assert_eq!(replay.event_cursor(), start);
+}
+
 #[cfg(feature = "fixture")]
 fn private_run(root: &std::path::Path, probe: Option<Vec<String>>) -> Runtime {
     let project = crate::fixture::repository(root).unwrap();
@@ -130,7 +217,7 @@ fn private_preflight_rechecks_revision_and_commits_one_baseline_before_started()
     assert!(!preflight.run_pending());
     assert_eq!(jobs.len(), 4);
     assert_eq!(jobs.iter().find(|job| job.execution.node == "a").unwrap().task, "revised");
-    assert!(jobs.iter().all(|job| job.environment_input.is_some() && !job.source_direct));
+    assert!(jobs.iter().all(|job| job.plan.environment.selected.is_some() && !job.in_source()));
     let state = rt.store.load(&rt.state.run_id).unwrap();
     let mut initialized = state.events.iter().filter(|e| matches!(e.kind, EventKind::EnvironmentInitialized { .. }));
     let first = state.events.iter().find(|e| matches!(e.kind, EventKind::Started { .. })).unwrap();

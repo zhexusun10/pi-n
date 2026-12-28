@@ -104,6 +104,12 @@ test('Tauri v2 config enforces least privilege, synced versions, and .dmg / NSIS
   assert.equal(windowsWindow.decorations, false);
   assert.equal(windowsWindow.theme, undefined, 'Windows must not force a theme before the saved preference loads');
   assert.equal(windowsWindow.visible, false);
+  const args = windowsWindow.additionalBrowserArgs.split(' ');
+  // additionalBrowserArgs replaces Wry's defaults, including autoplay
+  // for completion alerts when the app has been started in the tray.
+  assert.ok(args.includes('--autoplay-policy=no-user-gesture-required'));
+  assert.ok(args.includes('--disable-gpu-rasterization'));
+  assert.ok(!args.includes('--disable-gpu') && !args.includes('--disable-gpu-compositing'));
   assert.equal(windowsWindow.preventOverflow, true);
   assert.equal(windowsWindow.center, true);
   assert.equal(windowsWindow.backgroundColor, '#FFFFFF');
@@ -862,6 +868,17 @@ test('pruneNodeModulesBloat removes declarations, sourcemaps, and docs while pre
   assert.throws(() => lstatSync(typesOnlyDir));
 });
 
+test('the desktop artifact verifier can import staging metadata without build dependencies', () => {
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import { registerHooks } from 'node:module';
+    registerHooks({ resolve(specifier, context, next) {
+      if (specifier === 'esbuild') throw Error('build-only dependency reached artifact verification');
+      return next(specifier, context);
+    } });
+    await import('./scripts/desktop-stage.mjs');
+  `], { cwd: root });
+});
+
 test('stageLeanPiRuntime retains the Code Mode reference but omits development files and workspace duplicates', t => {
   if (!Object.values(DESKTOP_TARGETS).some(target => target.platform === process.platform && target.arch === process.arch)) {
     t.skip('Runtime staging requires a supported desktop build host');
@@ -903,11 +920,26 @@ test('stageLeanPiRuntime retains the Code Mode reference but omits development f
     import { createRequire } from 'node:module';
     import assert from 'node:assert/strict';
     const require = createRequire(import.meta.url);
+    // A split bundle must keep the same public entry points, singleton
+    // format registry and constructors across ESM and Pi's CJS loader.
+    import { Type } from 'typebox';
+    import { Compile } from 'typebox/compile';
+    import { Value } from 'typebox/value';
+    import { Format } from 'typebox/format';
+    assert.equal(Type.String, (await import('typebox/type')).String);
+    assert.equal(Type, require('typebox').Type);
+    assert.equal(Format, require('typebox/format').Format);
+    const token = Type.Object({ id: Type.String() });
+    assert.equal(Compile(token).Check({ id: 'ok' }), true);
+    assert.equal(Value.Check(token, { id: 5 }), false);
     for (const [name, client] of [['openai', 'OpenAI'], ['@anthropic-ai/sdk', 'Anthropic']]) {
       assert.equal(typeof (await import(name))[client], 'function');
       assert.equal(typeof require(name)[client], 'function');
     }
   `], { cwd: destPi, env: { ...process.env, NODE_PATH: '', NODE_OPTIONS: '' } });
+  const typebox = join(destPi, 'node_modules/typebox');
+  assert.ok(lstatSync(join(typebox, 'license')).isFile());
+  assert.ok(readdirSync(join(typebox, 'build'), { recursive: true }).length < 50);
   assert.throws(() => lstatSync(join(destPi, 'node_modules', '@earendil-works', 'pi-coding-agent', 'src')));
   assert.equal(
     lstatSync(join(destPi, 'node_modules', '@earendil-works', 'pi-coding-agent', 'package.json')).isFile(),

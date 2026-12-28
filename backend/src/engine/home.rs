@@ -21,6 +21,18 @@ fn slots() -> &'static Mutex<Slots> {
     SLOTS.get_or_init(Default::default)
 }
 
+pub(super) fn session_count() -> usize {
+    slots().lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+// Local diagnostics only. Never log a lease, binding, path, prompt or
+// extension payload. The random future Run UUID correlates separate RPCs.
+pub(crate) fn trace_stage(run: &str, stage: &'static str, elapsed: Duration) {
+    if crate::trace_enabled() && Uuid::parse_str(run).is_ok() {
+        eprintln!("[Pi^n] [Workbench] run={run} stage={stage} us={}", elapsed.as_micros());
+    }
+}
+
 fn missing() -> ApiError {
     ApiError::new(ErrorCode::SessionNotFound, "Workbench session not found")
 }
@@ -98,8 +110,8 @@ struct Slot {
     lease: Uuid,
     detached: AtomicBool,
     identity: Arc<Identity>,
-    // A cold selection may be blocked on an extension question. UI reads
-    // must not wait for the mutex held by that very handshake.
+    // A startup question can outlive its initial mode. UI reads must
+    // never wait for that handshake or replace the other role's view.
     views: Mutex<HomeViews>,
     inner: Mutex<WorkbenchSession>,
 }
@@ -135,9 +147,7 @@ impl Slot {
 
     fn lock(&self, binding: &str) -> ApiResult<std::sync::MutexGuard<'_, WorkbenchSession>> {
         let state = self.inner.lock()?;
-        if self.detached.load(Ordering::Acquire) || matches!(state.phase, Phase::Closed) {
-            return Err(missing());
-        }
+        if self.detached.load(Ordering::Acquire) { return Err(missing()); }
         if state.binding != binding { return Err(stale()); }
         Ok(state)
     }
@@ -149,11 +159,13 @@ impl Slot {
         }
     }
 
-    fn close(&self, state: &mut WorkbenchSession) {
-        // A concurrent request may already have copied the Arc. Fence it
-        // under the same lock as selection, not only by removing the key.
-        state.phase = Phase::Closed;
+    // Registry membership and Pi input ownership are independent. All
+    // removal paths fence copied Arcs, without changing a reservation.
+    fn close(&self) {
+        self.detached.store(true, Ordering::Release);
         slots().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        // An earlier display reader may still be snapshotting both views.
+        // Finish that read before a committed host publishes Run-only UI.
         *self.views.lock().unwrap_or_else(|e| e.into_inner()) = HomeViews::default();
     }
 }
@@ -162,7 +174,6 @@ enum Phase {
     Open,
     Reserved,
     RollingBack(FirstTurnBinding),
-    Closed,
 }
 
 struct WorkbenchSession {
@@ -205,7 +216,7 @@ impl WorkbenchSession {
             // A stale opening from a dead role must not prevent the other
             // role from being selected. Do not discard a live invocation.
             if active.pending() && active.current().is_ok() { return Err(busy()); }
-            if let RoleSession::Ready(host) = active { host.get().commands.cancel_reads(); }
+            if let RoleSession::Ready(host) = active { host.commands.cancel_reads(); }
         }
         self.role_mut(role).prepare(slot, role, desired, body["refresh"] == true)?;
         // Publish only after a successful handshake. A -> B -> A must not
@@ -223,41 +234,29 @@ impl WorkbenchSession {
 enum RoleSession {
     #[default]
     Cold,
-    Ready(Host),
+    // A single initial preparation owns this candidate outside the slot
+    // lock. It cannot change the selection or confer submission authority.
+    Preparing,
+    Ready(Box<ParkedHost>),
     Lost,
-}
-
-// ParkedSerial is also used by resident workers and cannot implement Drop
-// itself. Retire every unconsumed Home candidate, including abandoned bindings.
-struct Host(Option<Box<ParkedSerial>>);
-
-impl Host {
-    fn new(host: ParkedSerial) -> Self { Self(Some(Box::new(host))) }
-    fn get(&mut self) -> &mut ParkedSerial { self.0.as_deref_mut().expect("owned Pi host") }
-    fn into_inner(mut self) -> ParkedSerial { *self.0.take().expect("owned Pi host") }
-}
-
-impl Drop for Host {
-    fn drop(&mut self) {
-        if let Some(host) = self.0.take() { host.retire(); }
-    }
 }
 
 impl RoleSession {
     fn pending(&mut self) -> bool {
         match self {
-            Self::Ready(host) => host.get().commands.pending(),
+            Self::Ready(host) => host.commands.pending(),
             _ => false,
         }
     }
 
-    fn current(&mut self) -> ApiResult<&mut ParkedSerial> {
+    fn current(&mut self) -> ApiResult<&mut ParkedHost> {
         if let Self::Ready(host) = self {
-            if !fresh(host.get()) { *self = Self::Lost; }
+            if !fresh(host) { *self = Self::Lost; }
         }
         match self {
-            Self::Ready(host) => Ok(host.get()),
+            Self::Ready(host) => Ok(host),
             Self::Lost => Err(lost()),
+            Self::Preparing => Err(busy()),
             Self::Cold => Err(stale()),
         }
     }
@@ -267,13 +266,22 @@ impl RoleSession {
     ) -> ApiResult<()> {
         let cold = matches!(self, Self::Cold);
         if cold {
+            // Do not let the replacement spare start alongside the Home
+            // which just consumed the previous one. The new host takes
+            // over through the first RPC handshake.
             let repository = &slot.identity.repository;
             let command = if repository.as_os_str().is_empty() {
                 crate::native::global_home_command()?
             } else {
                 crate::native::command(role, repository, repository)?
             };
-            *self = Self::Ready(Host::new(launch(slot, role, desired.clone(), command)?));
+            let _startup = prewarm::imports::SDK.foreground();
+            let started = Instant::now();
+            let spare = process_prewarm::take_home(role, repository, &slot.detached);
+            if slot.detached.load(Ordering::Acquire) { return Err(missing()); }
+            let spare = spare.map_err(|_| busy())?;
+            if spare.is_some() { trace_stage(&slot.identity.session, "take_spare", started.elapsed()); }
+            launch(self, slot, role, desired.clone(), command, spare)?;
         }
         let host = self.current()?;
         if !cold && host.commands.pending() {
@@ -317,11 +325,14 @@ fn selection(body: &Value) -> Result<(String, Option<String>), String> {
 }
 
 fn launch(
+    candidate: &mut RoleSession,
     slot: &Slot,
     role: PiRole,
     selection: (String, Option<String>),
     mut command: std::process::Command,
-) -> Result<ParkedSerial, String> {
+    spare: Option<process_prewarm::HomeSpare>,
+) -> Result<(), String> {
+    if !matches!(candidate, RoleSession::Cold) { return Err(lost().message); }
     let identity = &slot.identity;
     let directory = identity.directory(role)?;
     if crate::session_branch::files::directory_exists(&directory)? {
@@ -357,29 +368,48 @@ fn launch(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     process_control::configure_command(&mut command);
-    let host = idle::spawn(command, selection,
+    // A tracking failure can follow successful OS spawn, including
+    // execution of third-party code on Unix. Once we cross that boundary
+    // an error is not proof that this role is still safe to initialize.
+    *candidate = RoleSession::Lost;
+    let spawn = Instant::now();
+    let stage = spare.as_ref().map_or("spawn", |spare| spare.stage);
+    let source = match spare {
+        Some(spare) => {
+            let (process, generation) = process_prewarm::bind_home(spare, &command, &identity.repository)?;
+            idle::Source::Prepared(process, generation)
+        }
+        None => idle::Source::Cold(command),
+    };
+    let host = Box::new(idle::spawn(source, selection,
         Some(cache_usage::Owner::new(identity.root.clone(), &identity.session, &identity.session)),
-        &identity.session, Some(&slot.id), "", None)?;
-    let mut views = slot.views.lock().unwrap_or_else(|e| e.into_inner());
+        &identity.session, Some(&slot.id), "", None)?);
+    trace_stage(&identity.session, stage, spawn.elapsed());
     let view = Arc::downgrade(&host.channels.display);
+    *candidate = RoleSession::Ready(host);
+    let mut views = slot.views.lock().unwrap_or_else(|e| e.into_inner());
     if role == PiRole::Planner { views.graph = view; } else { views.serial = view; }
     drop(views);
     crate::committed::RuntimeNotice::SessionUiChanged(None).publish();
-    Ok(host)
+    Ok(())
 }
 
-fn fresh(host: &mut ParkedSerial) -> bool {
+fn fresh(host: &mut ParkedHost) -> bool {
     host.resource_generation == current_resource_generation() && host.alive()
 }
 
 // Extension handlers can call pi.setModel()/setThinkingLevel() without going
 // through Rust. A cached launch selection is not proof of the current model.
 fn sync_selection(
-    host: &mut ParkedSerial,
+    host: &mut ParkedHost,
     desired: &(String, Option<String>),
     detached: Option<&AtomicBool>,
 ) -> Result<(), String> {
+    let started = Instant::now();
     let reply = send_parked_rpc_until_detached(host, json!({"type":"get_state"}), TIMEOUT, detached)?;
+    let selecting = detached.is_some();
+    trace_stage(&host.run_id, if selecting { "selection_state" } else { "promotion_state" }, started.elapsed());
+    let started = Instant::now();
     let state = &reply["data"];
     if state["sessionId"] != host.run_id {
         return Err("Home session identity changed".into());
@@ -393,7 +423,9 @@ fn sync_selection(
         .1
         .as_ref()
         .and_then(|_| state["thinkingLevel"].as_str().map(str::to_owned));
-    switch_parked_serial_selection(host, desired, TIMEOUT)
+    switch_parked_serial_selection(host, desired, TIMEOUT)?;
+    trace_stage(&host.run_id, if selecting { "selection_model" } else { "promotion_model" }, started.elapsed());
+    Ok(())
 }
 
 pub(crate) fn dispatch(body: &Value) -> ApiResult<Value> {
@@ -406,6 +438,7 @@ pub(crate) fn dispatch(body: &Value) -> ApiResult<Value> {
         return Ok(Value::Null);
     }
     if operation == "open" {
+        let started = Instant::now();
         let lease = body["leaseId"].as_str().and_then(|id| Uuid::parse_str(id).ok())
             .ok_or_else(|| ApiError::invalid("Expected a workbench lease"))?;
         let repository = if repository.as_os_str().is_empty() {
@@ -417,14 +450,17 @@ pub(crate) fn dispatch(body: &Value) -> ApiResult<Value> {
         let reference = slot.reference(&*slot.inner.lock()?);
         let mut sessions = slots().lock()?;
         if sessions.values().any(|current| current.lease == lease) { return Err(busy()); }
-        sessions.insert(slot.id.clone(), slot);
+        sessions.insert(slot.id.clone(), slot.clone());
+        drop(sessions);
+        trace_stage(&slot.identity.session, "open", started.elapsed());
         return Ok(json!(reference));
     }
     let handle = match operation {
-        "select" | "release" | "catalog" | "pending_opening" => "workbenchSessionId",
+        "prepare" | "select" | "release" | "catalog" | "pending_opening" => "workbenchSessionId",
         "execute" | "poll" | "respond" | "cancel" => "instance",
         _ => return Err(ApiError::invalid("Unexpected workbench operation")),
     };
+    let started = Instant::now();
     let id = body[handle].as_str().ok_or_else(missing)?;
     let slot = Slot::lookup(id, repository)?;
     let binding = body["sessionBinding"].as_str().ok_or_else(stale)?;
@@ -435,12 +471,45 @@ pub(crate) fn dispatch(body: &Value) -> ApiResult<Value> {
     state.ensure_open()?;
     match operation {
         "release" => {
-            slot.close(&mut state);
+            slot.close();
             Ok(Value::Null)
         }
+        "prepare" => {
+            // Only before the first selection. The other role may win the
+            // binding, reserve input or even commit while Pi is starting.
+            let role = role(body["mode"].as_str().unwrap_or_default())?;
+            let desired = selection(body)?;
+            if state.selected.is_some() { return Err(stale()); }
+            match state.role_mut(role) {
+                RoleSession::Cold => {}
+                RoleSession::Preparing => return Err(busy()),
+                RoleSession::Ready(_) => return Ok(Value::Null),
+                RoleSession::Lost => return Err(lost()),
+            }
+            *state.role_mut(role) = RoleSession::Preparing;
+            drop(state);
+
+            let mut candidate = RoleSession::Cold;
+            let result = candidate.prepare(&slot, role, desired, false);
+            let mut state = slot.inner.lock()?;
+            if slot.detached.load(Ordering::Acquire) { return Err(missing()); }
+            // Return even a failed or superseded candidate to its exact
+            // role. Never reset a process that crossed the spawn boundary.
+            let target = state.role_mut(role);
+            debug_assert!(matches!(target, RoleSession::Preparing));
+            *target = candidate;
+            drop(state);
+            trace_stage(&slot.identity.session, "prepare_role", started.elapsed());
+            result.map(|()| Value::Null)
+        }
         "select" => {
-            state.select(&slot, role(body["mode"].as_str().unwrap_or_default())?, body)?;
-            Ok(json!(slot.reference(&state)))
+            let role = role(body["mode"].as_str().unwrap_or_default())?;
+            let cold = matches!(state.role_mut(role), RoleSession::Cold);
+            state.select(&slot, role, body)?;
+            let reference = slot.reference(&state);
+            drop(state);
+            trace_stage(&slot.identity.session, if cold { "select_cold" } else { "select_ready" }, started.elapsed());
+            Ok(json!(reference))
         }
         _ => {
             let mode = match operation {
@@ -489,6 +558,9 @@ pub(crate) fn display_read(id: &str, repository: &Path, previous: Option<&str>)
         return Err("Home session project changed".into());
     }
     let views = slot.views.lock().map_err(|e| e.to_string())?;
+    if slot.detached.load(Ordering::Acquire) {
+        return Ok(session_ui::home(&Default::default(), &Default::default(), previous));
+    }
     Ok(session_ui::home(&views.serial, &views.graph, previous))
 }
 
@@ -506,23 +578,23 @@ fn collect(release_idle: bool) -> usize {
     let mut retired = Vec::new();
     for slot in sessions {
         let Ok(mut state) = slot.inner.try_lock() else { continue };
-        if !matches!(state.phase, Phase::Open) { continue; }
-        if state.allocated.elapsed() >= UNATTACHED
-            && !matches!(state.direct, RoleSession::Ready(_))
-            && !matches!(state.compile, RoleSession::Ready(_))
-        {
-            slot.close(&mut state);
-            continue;
-        }
+        if slot.detached.load(Ordering::Acquire) || !matches!(state.phase, Phase::Open) { continue; }
         for role in [PiRole::NodeAgent, PiRole::Planner] {
             let candidate = state.role_mut(role);
             let RoleSession::Ready(host) = candidate else { continue };
-            let host = host.get();
             if !host.alive()
                 || (release_idle && !host.commands.pending() && !host.channels.display.waiting_for_user())
             {
                 retired.push(std::mem::replace(candidate, RoleSession::Lost));
             }
+        }
+        // Recheck after pruning: the last dead candidate may have been
+        // the only thing keeping an otherwise empty allocation resident.
+        if state.allocated.elapsed() >= UNATTACHED
+            && matches!(state.direct, RoleSession::Cold | RoleSession::Lost)
+            && matches!(state.compile, RoleSession::Cold | RoleSession::Lost)
+        {
+            slot.close();
         }
     }
     retired.len()

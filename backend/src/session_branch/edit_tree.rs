@@ -213,6 +213,44 @@ pub(crate) fn turn_receipt(
     Ok(true)
 }
 
+/// A triggered Pi custom message has no user row. Unlike ordinary extension
+/// metadata it can establish a conversation, but only with a prepared
+/// admission and an assistant response on the same active branch.
+pub(crate) fn planner_input_received(reader: &mut impl BufRead, prepared: bool) -> Result<bool, String> {
+    let mut line = String::new();
+    let mut user = false;
+    let mut tree = Topology::<Arc<str>>::default();
+    #[derive(Clone, Copy)]
+    enum Evidence { Empty, Custom, Confirmed }
+    let mut inputs = Vec::new();
+    while let Some(row) = read_session_entry(reader, &mut line)? {
+        user |= row.role() == Some("user");
+        if !prepared { continue; }
+        let kind = row.kind.as_deref().ok_or(CHANGED)?;
+        tree.push(kind, Arc::from(row.id.as_deref().ok_or(CHANGED)?),
+            row.parent.as_ref().ok_or("Missing Pi session parent")?.as_deref())?;
+        let prior = tree.entries.last().and_then(|entry| entry.parent)
+            .map_or(Evidence::Empty, |parent| inputs[parent]);
+        let evidence = match (prior, row.role(), kind) {
+            (_, Some("user"), _) | (Evidence::Custom, Some("assistant"), _) => Evidence::Confirmed,
+            (Evidence::Empty, _, "custom_message") => {
+                let message: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+                if message["customType"].as_str().is_none_or(str::is_empty)
+                    || !message["display"].is_boolean()
+                    || !(message["content"].is_string() || message["content"].is_array())
+                {
+                    return Err("Invalid Pi custom message".into());
+                }
+                Evidence::Custom
+            }
+            _ => prior,
+        };
+        inputs.push(evidence);
+    }
+    if !prepared { return Ok(user); }
+    Ok(matches!(inputs.last(), Some(Evidence::Confirmed)))
+}
+
 /// Feedback and Planner recovery need complete records, not a DOM of every
 /// tool result and image. Only tree readers require a full parent chain.
 pub(crate) fn read_session_entry<'a>(

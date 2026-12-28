@@ -357,12 +357,14 @@ fn events_endpoint_pushes_small_notifications_before_stream_end() {
         assert!(headers.starts_with("HTTP/1.1 200"));
         assert_eq!(read_chunk(&mut reader), b": connected\n\n");
         let run_id = format!("sse-http-{}", Uuid::new_v4());
-        notify_output_available(&run_id, "execution", 42, false);
+        notify_output_available(&run_id, "execution", 42, false, true);
         loop {
             let frame = String::from_utf8(read_chunk(&mut reader)).unwrap();
             if frame.contains(&run_id) {
                 assert!(frame.contains("event: output_available\n"));
                 assert!(frame.contains("\"totalBytes\":42"));
+                assert!(frame.contains("\"firstText\":true"));
+                assert!(frame.contains("\"settled\":false"));
                 break;
             }
         }
@@ -372,7 +374,7 @@ fn events_endpoint_pushes_small_notifications_before_stream_end() {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(result));
     let _ = reader.get_ref().shutdown(Shutdown::Both);
     for _ in 0..30 {
-        notify_output_available("sse-http-disconnect", "execution", 1, false);
+        notify_output_available("sse-http-disconnect", "execution", 1, false, false);
         if done_rx.recv_timeout(Duration::from_millis(100)).is_ok() {
             worker.join().unwrap();
             if let Err(error) = result {

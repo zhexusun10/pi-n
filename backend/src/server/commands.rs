@@ -561,7 +561,7 @@ static COMMANDS: &[Command] = &[
         value(delete_workspace(target.repository, r.service)?)
     }).with_receipt(ReceiptPolicy::Cleanup),
     json("plan_goal", NewRun, MUTATE, Input::PlanOpening, Shape::Snapshot, |r| {
-        project_capture(plan_opening(&r.body, r.service)?, r.metadata(), r.compact())
+        project_capture(api_transport::plan_opening(&r.body, r.service)?, r.metadata(), r.compact())
     }),
     command("plan_goal_stream", NewRun, MUTATE, Input::PlannerRequest, Handler::PlanStream),
     json("get_planning_snapshot", Primary, READ, Input::PlanningSnapshot, Shape::Snapshot, planning_snapshot),
@@ -643,6 +643,7 @@ static COMMANDS: &[Command] = &[
         Input::TuiStream, Handler::TuiStream),
     json("workbench_session", Primary, WRITE, Input::RequiresOperation, Shape::RequiresOperation, workbench_session).operations(&[
         inherit("open", Input::WorkbenchOpen, Shape::WorkbenchSessionRef),
+        inherit("prepare", Input::WorkbenchPreparation, Shape::Null),
         inherit("select", Input::WorkbenchSelection, Shape::WorkbenchSessionRef),
         inherit("release", Input::WorkbenchSession, Shape::Null),
         inherit("abandon", Input::WorkbenchAbandon, Shape::Null),

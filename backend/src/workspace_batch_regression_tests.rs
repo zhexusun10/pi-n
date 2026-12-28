@@ -61,10 +61,10 @@ fn batch_regression_source_prerequisite_retry_keeps_its_directory_and_refreshes_
         );
         let mut recovery = recovery[0].clone();
         assert_eq!(recovery.execution.node, "b");
-        assert!(recovery.source_direct);
+        assert!(recovery.in_source());
         assert_eq!(recovery.execution.worktree, failed.worktree);
         assert_eq!(recovery.execution.session_id, failed.session_id);
-        assert!(recovery.session_fork.is_none());
+        assert!(recovery.fork_source().is_none());
         assert!(runtime.state.publication.is_none());
         assert!(!source.join("a1.txt").exists());
         if !restart {
@@ -80,7 +80,7 @@ fn batch_regression_source_prerequisite_retry_keeps_its_directory_and_refreshes_
             runtime = Runtime::open(&root).unwrap();
             runtime.resume_node("b").unwrap();
             recovery = runtime.jobs().unwrap().remove(0);
-            assert!(recovery.source_direct);
+            assert!(recovery.in_source());
             assert_eq!(recovery.execution.worktree, failed.worktree);
             assert_eq!(recovery.execution.session_id, failed.session_id);
         }
@@ -88,7 +88,7 @@ fn batch_regression_source_prerequisite_retry_keeps_its_directory_and_refreshes_
         finish_shared(&mut runtime, &recovery, "done");
         let mut last = runtime.jobs().unwrap().remove(0);
         assert_eq!(last.execution.node, "b1");
-        assert!(!last.source_direct);
+        assert!(!last.in_source());
         prepare_private(&mut runtime, &mut last);
         assert_ne!(last.expected_source_head, old_baseline);
         assert_eq!(
@@ -176,7 +176,7 @@ fn batch_regression_unrelated_revision_preserves_undelivered_members_across_rest
         );
         assert!(runtime.state.planner_workspaces());
         for job in &mut remaining {
-            assert!(!job.source_direct);
+            assert!(!job.in_source());
             prepare_private(&mut runtime, job);
             finish_private(
                 &mut runtime,
@@ -240,7 +240,7 @@ fn batch_regression_revision_reconciles_removed_members_and_new_prerequisites() 
             }
         );
         for job in &mut next {
-            assert!(!job.source_direct);
+            assert!(!job.in_source());
             prepare_private(&mut runtime, job);
             finish_private(
                 &mut runtime,
@@ -301,6 +301,6 @@ fn batch_regression_shared_ready_groups_are_not_filtered_by_private_topology() {
             .collect::<Vec<_>>(),
         ["b", "c", "d"]
     );
-    assert!(jobs.iter().all(|job| job.source_direct));
+    assert!(jobs.iter().all(|job| job.in_source()));
     assert!(runtime.state.batch_handoff.is_none());
 }

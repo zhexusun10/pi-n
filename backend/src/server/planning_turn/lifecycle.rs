@@ -43,12 +43,13 @@ pub(in crate::server) fn active_planning_id(runtime: &Runtime) -> ApiResult<Opti
 /// Called under the Run lock so a late Stop cannot land on the next turn.
 pub(in crate::server) fn cancel_planning(
     service: &Service,
-    run_id: &str,
+    runtime: &std::sync::MutexGuard<'_, Runtime>,
     scope: StopScope,
 ) -> ApiResult<()> {
     if !service.planning.load(Ordering::SeqCst) {
         return Ok(());
     }
+    let run_id = &runtime.state.run_id;
     let mut active = active_turns().lock()?;
     if let Some(turn) = active.get_mut(run_id) {
         let status = &mut turn.stop;
@@ -56,6 +57,8 @@ pub(in crate::server) fn cancel_planning(
         if *status != Some(StopScope::Run) {
             *status = Some(scope);
         }
+        // Planner-only Stop has no Run event to wake a draining revision.
+        runtime.revision_barrier.notify();
         // Mark the process owner even for Run-wide Stop. A process may still
         // be between the pre-launch check and native process registration.
         // The lifecycle already owns cancellation (including the launch
@@ -166,6 +169,10 @@ impl Lifecycle {
         Ok(())
     }
 
+    pub(super) fn retain_revision_pause(&mut self) {
+        self.pause_sequence = None;
+    }
+
     fn resume_if_owned(&self, runtime: &mut Runtime) {
         let Some(sequence) = self.pause_sequence else {
             return;
@@ -196,10 +203,14 @@ impl Lifecycle {
         ));
         self.service.planning.store(false, Ordering::SeqCst);
         self.released = true;
+        drop(active);
+        // Even an unscheduled finish or unwinding reservation releases
+        // the hold that can be the driver's only remaining wait condition.
+        planner_released(&self.service);
         stop
     }
 
-    pub fn finish(mut self, mut result: PlanningResult<CapturedSnapshot>) -> PlanningResult<CapturedSnapshot> {
+    pub fn finish(mut self, mut result: TurnResult) -> TurnResult {
         let service = self.service.clone();
         let (stop, scheduled) = {
             let mut runtime = service
@@ -212,7 +223,7 @@ impl Lifecycle {
             let same_run = runtime.state.run_id == self.owner;
             // A failed background launch must neither pause a delivered Run
             // nor cause a later user message to retry the same launch.
-            if let (Some(target), None, Err((_, None))) = (&self.review, stop, &result) {
+            if let (Some(target), None, Err(TurnFailure::Rejected(_))) = (&self.review, stop, &result) {
                 if target.is_current(&runtime.state) {
                     if let Err(save) = runtime.emit(EventKind::SharedWorkspaceReviewRequested {
                         execution_id: target.execution.clone(),
@@ -388,19 +399,5 @@ fn reconcile_approval(service: &Arc<Service>, state: &Snapshot) -> ApiResult<Opt
     match PendingDraft::capture(state) {
         Some(draft) if draft.planning_id.is_some() => draft.approve_if_enabled(service),
         _ => Ok(None),
-    }
-}
-
-pub(super) fn prune_snapshots(
-    plan: Option<(
-        crate::environment::Environments,
-        BTreeSet<String>,
-        BTreeSet<String>,
-    )>,
-) {
-    if let Some((store, env, launches)) = plan {
-        if let Err(error) = store.prune_unreferenced_snapshots(&env, &launches) {
-            eprintln!("Cannot prune stale environment snapshots: {error}");
-        }
     }
 }

@@ -538,7 +538,7 @@ function ExecutionHistory({
     const unsubscribeOutput = settled ? () => {} : subscribeExecutionOutput(runId, execution.id, event => {
       const currentWin = windowRef.current;
       if (!event.settled && currentWin && normalizeTranscriptProjection(currentWin) === targetProjection && currentWin.end >= event.totalBytes) return;
-      if (event.settled) {
+      if (event.settled || event.firstText === true) {
         if (coalesceTimer !== null) { clearTimeout(coalesceTimer); coalesceTimer = null; }
         stop.wake();
         return;

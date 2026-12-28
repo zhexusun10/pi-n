@@ -16,6 +16,7 @@ pub(super) struct OutputBuffer {
     since: Option<Instant>,
     seen_thinking: bool,
     seen_text: bool,
+    inline_text: crate::compact_transcript::InlineText,
 }
 
 pub(super) fn delta(event: &Value) -> Option<&str> {
@@ -75,18 +76,22 @@ impl OutputBuffer {
             ) {
                 self.seen_thinking = false;
                 self.seen_text = false;
+                self.inline_text = Default::default();
             }
             return emit(event, output);
         };
         // Thinking can be hidden. Give the reply its own leading edge, even
         // after a long reasoning block. Empty/whitespace frames don't spend it.
-        let seen = if event["assistantMessageEvent"]["type"] == "text_delta" {
-            &mut self.seen_text
+        let (visible, thinking) = if event["assistantMessageEvent"]["type"] == "thinking_delta" {
+            (false, !self.seen_thinking && !text.trim().is_empty())
+        } else if !self.seen_text {
+            self.inline_text.classify_delta(text)
         } else {
-            &mut self.seen_thinking
+            (false, false)
         };
-        if !*seen && !text.trim().is_empty() {
-            *seen = true;
+        if (visible && !self.seen_text) || (thinking && !self.seen_thinking) {
+            self.seen_text |= visible;
+            self.seen_thinking |= thinking;
             self.flush(output)?;
             return emit(event, output);
         }
@@ -202,6 +207,20 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(actual, input);
+    }
+
+    #[test]
+    fn inline_reasoning_does_not_spend_the_first_visible_reply_flush() {
+        let mut buffer = OutputBuffer::default();
+        let mut lines = Vec::new();
+        for part in [" <thi", "nk>private", " thought</thi", "nk>", "answer"] {
+            buffer.push(frame("text_delta", 0, part), &mut |line| lines.push(line)).unwrap();
+        }
+        let last: Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+        assert_eq!(delta(&last), Some("answer"));
+        let count = lines.len();
+        buffer.push(frame("text_delta", 0, " later"), &mut |line| lines.push(line)).unwrap();
+        assert_eq!(lines.len(), count);
     }
 
     #[test]

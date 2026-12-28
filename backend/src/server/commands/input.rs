@@ -172,6 +172,8 @@ inputs! {
     WorkbenchOpen { leaseId: Uuid; repository: Text }
     WorkbenchAbandon { leaseIds: LeaseIds; }
     WorkbenchSession { workbenchSessionId: WorkbenchId, sessionBinding: Uuid; repository: Text }
+    WorkbenchPreparation { workbenchSessionId: WorkbenchId, sessionBinding: Uuid, mode: Mode;
+        repository: Text, model: Text, thinkingLevel: Text }
     WorkbenchSelection { workbenchSessionId: WorkbenchId, sessionBinding: Uuid, mode: Mode;
         repository: Text, model: Text, thinkingLevel: Text, refresh: Bool }
     ExtensionCatalog { ; repository: Text, model: Text, nodeScope: Bool, mode: Mode,

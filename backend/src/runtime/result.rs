@@ -337,15 +337,8 @@ pub(crate) fn perform_result(
                 )?;
                 #[cfg(feature = "fixture")]
                 let mut command = crate::native::fixture_execution_command(path)?;
-                command.arg("--pi-n-run-result").args(&job.args);
-                command
-                    .env("PI_N_MODE", "result")
-                    .env("PI_N_EXECUTION_KIND", "graph")
-                    .env("PI_N_WORKSPACE_ROOT", crate::native::host_path(path))
-                    .env(
-                        "PI_N_ORIGINAL_ROOT",
-                        crate::native::host_path(&repository),
-                    );
+                crate::native::bind_result_program(&mut command, &repository, path);
+                command.args(&job.args);
                 crate::environment::bind_command(
                     &mut command,
                     &job.root,

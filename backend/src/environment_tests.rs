@@ -891,7 +891,6 @@ pub(super) fn run(runtime: &mut Runtime, job: &Job) {
     let result = perform(
         job,
         &root,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {
@@ -950,7 +949,7 @@ fn shared_batch_cannot_launch_an_older_private_result() {
     assert!(runtime.result_descriptor().is_ok());
     runtime.intervene("A", "update source code").unwrap();
     let job = runtime.jobs().unwrap().remove(0);
-    assert!(job.source_direct);
+    assert!(job.in_source());
     fs::write(source.join("code.txt"), "new source version").unwrap();
     runtime
         .finish(&job.execution, Ok((String::new(), "done".into())))
@@ -981,7 +980,7 @@ fn shared_batch_cannot_launch_an_older_private_result() {
     }
     let next = runtime.jobs().unwrap();
     assert_eq!(next.len(), 3);
-    assert!(next.iter().all(|job| !job.source_direct));
+    assert!(next.iter().all(|job| !job.in_source()));
     assert!(runtime
         .result_descriptor()
         .unwrap_err()
@@ -1956,7 +1955,7 @@ fs.writeFileSync(process.env.GTEST_STATE+'/.cache/runtime','cache should not for
     let c1 = runtime.jobs().unwrap().remove(0);
     assert_eq!(a.execution.worktree, c1.execution.worktree);
     assert_eq!(
-        c1.environment_input.as_ref().unwrap().environment_ref,
+        c1.plan.environment.selected.as_ref().unwrap().environment_ref,
         histories[2].environment_ref
     );
     assert_eq!(c1.execution.session_id, c.execution.session_id);
@@ -1973,7 +1972,7 @@ fs.writeFileSync(process.env.GTEST_STATE+'/.cache/runtime','cache should not for
     let c2 = runtime.jobs().unwrap().remove(0);
     assert_eq!(c2.execution.worktree, c1.execution.worktree);
     assert_eq!(
-        c2.environment_input.as_ref().unwrap().environment_ref,
+        c2.plan.environment.selected.as_ref().unwrap().environment_ref,
         runtime
             .state
             .executions
@@ -2074,7 +2073,7 @@ fn dag_turn_private_node_with_only_shared_parents_uses_the_frozen_baseline() {
         rt.set_route("graph").unwrap();
         rt.approve().unwrap();
         let shared = rt.jobs().unwrap().remove(0);
-        assert!(shared.source_direct);
+        assert!(shared.in_source());
         fs::write(source.join("input.txt"), "shared").unwrap();
         rt.finish(&shared.execution, Ok((String::new(), "done".into())))
             .unwrap();
@@ -2084,8 +2083,8 @@ fn dag_turn_private_node_with_only_shared_parents_uses_the_frozen_baseline() {
             assert_eq!(rt.state.nodes["private"].status, "blocked");
         } else {
             let private = jobs.remove(0);
-            assert!(!private.source_direct);
-            assert_eq!(private.environment_input, rt.state.environment_baseline);
+            assert!(!private.in_source());
+            assert_eq!(private.plan.environment.selected, rt.state.environment_baseline);
             run(&mut rt, &private);
         }
     }
@@ -2258,7 +2257,6 @@ fs.writeFileSync('.env/finished','finished');
     let result = perform(
         &first,
         &root,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {
@@ -2274,7 +2272,7 @@ fs.writeFileSync('.env/finished','finished');
         .intervene("A", "retry keeping partial work")
         .unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
-    assert!(retry.preserve_failed_environment);
+    assert!(retry.plan.environment.preserve_failed);
     assert_eq!(first.execution.worktree, retry.execution.worktree);
     run(&mut runtime, &retry);
     assert_eq!(runtime.state.executions[0].input.as_ref().unwrap(), &input);
@@ -2338,7 +2336,6 @@ fn failed_native_initialization_retains_selection_and_partial_work_for_retry() {
     let result = perform(
         &first,
         &root,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {
@@ -2370,7 +2367,7 @@ fn failed_native_initialization_retains_selection_and_partial_work_for_retry() {
         .intervene("A", "retry configured initialization")
         .unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
-    assert!(retry.preserve_failed_environment);
+    assert!(retry.plan.environment.preserve_failed);
     run(&mut runtime, &retry);
     assert_eq!(retry.execution.worktree, first.execution.worktree);
     assert_eq!(runtime.state.nodes["A"].status, "completed");
@@ -2472,12 +2469,12 @@ if (!process.env.GTEST_STATE) {
         .emit(EventKind::PublicationCompleted { head })
         .unwrap();
     let repair = runtime.jobs().unwrap().remove(0);
-    assert!(repair.source_direct && repair.config.environment.is_none());
-    assert!(repair.environment_input.is_none());
+    assert!(repair.in_source() && repair.config.environment.is_none());
+    assert!(repair.plan.environment.selected.is_none());
     assert_eq!(Path::new(&repair.execution.worktree), source);
     assert_eq!(repair.task, "Feedback:\nReview proof.");
     run(&mut runtime, &repair);
-    assert_eq!(repair.resume_execution_id.as_ref(), Some(&a.execution.id));
+    assert_eq!(repair.session_origin(), Some(a.execution.id.as_str()));
     let text = fs::read_to_string(runtime.root.join("sessions").join(&a.execution.id)
         .join(format!("test_{}.jsonl", repair.execution.session_id))).unwrap();
     assert!(text.contains("OWNER PRIVATE HISTORY"));
@@ -2490,9 +2487,9 @@ if (!process.env.GTEST_STATE) {
     )
     .unwrap();
     let verify = runtime.jobs().unwrap().remove(0);
-    assert_eq!(verify.session_fork.as_ref().unwrap().id, b.execution.id);
-    assert!(!verify.source_direct && verify.config.environment.is_some());
-    assert!(verify.environment_input.is_some());
+    assert_eq!(verify.fork_source().unwrap().id, b.execution.id);
+    assert!(!verify.in_source() && verify.config.environment.is_some());
+    assert!(verify.plan.environment.selected.is_some());
     let private_state =
         crate::workspace_state::process_root(Path::new(&b.execution.worktree)).unwrap();
     assert_eq!(
@@ -2683,7 +2680,6 @@ fn snapshot_then_transaction_failure_never_commits_half_a_composite_result() {
     let result = perform(
         &job,
         &root,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {

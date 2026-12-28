@@ -12,9 +12,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod imports;
+
+// The same startup window bounds a speculative readiness probe and the
+// priority given to a silent cold launch. It is never a Run timeout.
+pub(super) const READINESS: Duration = Duration::from_secs(30);
+
 pub(crate) trait Worker: Send + 'static {
     fn alive(&mut self) -> bool;
     fn retire(self);
+    // Additional speculative work only for a worker not already claimed
+    // at the first usable boundary. Never called under the pool mutex.
+    fn prepare_idle(&mut self, _ticket: &Ticket) -> Result<(), String> { Ok(()) }
     fn ready_ms(&self) -> u128 {
         0
     }
@@ -22,11 +31,20 @@ pub(crate) trait Worker: Send + 'static {
 
 #[derive(Clone)]
 pub(crate) struct Ticket {
+    label: &'static str,
+    claimed: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
     generation: u64,
 }
 
 impl Ticket {
+    // Only full SDK processes queue. Command construction (including a
+    // dev-pinned runtime copy) and the Provider/Auth bridge do not.
+    fn import_sdk(&self) -> Result<imports::Import<'static>, String> {
+        imports::SDK.prepare(self.label, || self.cancelled(), || self.claimed.load(Ordering::Acquire))
+            .ok_or_else(|| "Superseded prewarm".into())
+    }
+
     pub fn cancelled(&self) -> bool {
         self.epoch.load(Ordering::Acquire) != self.generation
     }
@@ -46,14 +64,55 @@ struct Ready<K, W> {
     idle_since: Instant,
 }
 
+struct Preparing<K, W> {
+    key: K,
+    generation: u64,
+    // Only one Home may take over this exact startup. Ordinary execution
+    // claims still consume ready workers exclusively and never wait.
+    bootstrap: Option<mpsc::Sender<W>>,
+    claimed: Arc<AtomicBool>,
+}
+
+// A waiting Home lends its priority only while it owns this receiver.
+// Dropping it never cancels an import that is already running.
+pub(super) struct Startup<W> {
+    pub(super) receiver: mpsc::Receiver<W>,
+    claimed: Arc<AtomicBool>,
+}
+
+impl<W> Drop for Startup<W> {
+    fn drop(&mut self) {
+        self.claimed.store(false, Ordering::Release);
+    }
+}
+
 struct State<K, W> {
     ready: Option<Ready<K, W>>,
     target: Option<K>,
     pending: Option<Pending<K, W>>,
-    preparing: Option<(K, u64)>,
+    preparing: Option<Preparing<K, W>>,
     retired: Vec<W>,
     running: bool,
     stopped: bool,
+}
+
+impl<K: Eq, W> State<K, W> {
+    // Called with the pool locked after checking the ticket. Consume the
+    // claim exactly once. A disconnected receiver leaves us the worker.
+    fn hand_off(&mut self, key: &K, worker: W) -> Option<W> {
+        let Some(tx) = self.preparing.as_mut()
+            .filter(|active| &active.key == key && active.claimed.load(Ordering::Acquire))
+            .and_then(|active| active.bootstrap.take())
+        else { return Some(worker) };
+        match tx.send(worker) {
+            Ok(()) => {
+                // The recipient may immediately ask for a replacement.
+                self.preparing = None;
+                None
+            }
+            Err(undelivered) => Some(undelivered.0),
+        }
+    }
 }
 
 struct Shared<K, W> {
@@ -151,7 +210,7 @@ impl<K: Clone + Eq + Send + 'static, W: Worker> Pool<K, W> {
             || state
                 .preparing
                 .as_ref()
-                .is_some_and(|(active, epoch)| active == &key && *epoch == generation)
+                .is_some_and(|active| active.key == key && active.generation == generation)
         {
             return;
         }
@@ -174,6 +233,9 @@ impl<K: Clone + Eq + Send + 'static, W: Worker> Pool<K, W> {
             prepare: Box::new(prepare),
         });
         if state.running {
+            // The previous generation may still be queued for import.
+            drop(state);
+            imports::SDK.wake();
             return;
         }
         state.running = true;
@@ -201,6 +263,7 @@ impl<K: Clone + Eq + Send + 'static, W: Worker> Pool<K, W> {
 
     fn prepare_loop(shared: Arc<Shared<K, W>>) {
         loop {
+            let claimed = Arc::new(AtomicBool::new(false));
             let (pending, retired) = {
                 let Ok(mut state) = shared.state.lock() else {
                     return;
@@ -209,7 +272,10 @@ impl<K: Clone + Eq + Send + 'static, W: Worker> Pool<K, W> {
                 let retired = std::mem::take(&mut state.retired);
                 state.preparing = pending
                     .as_ref()
-                    .map(|pending| (pending.key.clone(), pending.generation));
+                    .map(|pending| Preparing {
+                        key: pending.key.clone(), generation: pending.generation, bootstrap: None,
+                        claimed: claimed.clone(),
+                    });
                 (pending, retired)
             };
             for worker in retired {
@@ -228,6 +294,8 @@ impl<K: Clone + Eq + Send + 'static, W: Worker> Pool<K, W> {
                 return;
             };
             let ticket = Ticket {
+                label: shared.label,
+                claimed,
                 epoch: shared.epoch.clone(),
                 generation: pending.generation,
             };
@@ -236,18 +304,39 @@ impl<K: Clone + Eq + Send + 'static, W: Worker> Pool<K, W> {
             } else {
                 (pending.prepare)(ticket.clone())
             };
+            // Give a waiting Home first use of the verified process. Do
+            // not delay it on optional transports or V8 disk-cache writes.
+            let result = match result {
+                Ok((key, worker)) => {
+                    let unclaimed = {
+                        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if ticket.cancelled() || state.stopped { Some(worker) }
+                        else { state.hand_off(&key, worker) }
+                    };
+                    let Some(mut worker) = unclaimed else { continue };
+                    if ticket.cancelled() {
+                        worker.retire();
+                        continue;
+                    }
+                    match worker.prepare_idle(&ticket) {
+                        Ok(()) => Ok((key, worker)),
+                        Err(error) => { worker.retire(); Err(error) }
+                    }
+                }
+                Err(error) => Err(error),
+            };
             let mut discard = None;
             if let Ok(mut state) = shared.state.lock() {
                 match result {
                     Ok((key, worker)) if !ticket.cancelled() && !state.stopped => {
                         let ready_ms = worker.ready_ms();
                         state.target = Some(key.clone());
-                        state.ready = Some(Ready {
-                            key,
-                            worker,
-                            idle_since: Instant::now(),
-                        });
-                        eprintln!("[Pi^n] {} prewarm ready in {ready_ms}ms", shared.label);
+                        // A second chance for a Home arriving during idle
+                        // preparation. No partially prepared worker is cached.
+                        if let Some(worker) = state.hand_off(&key, worker) {
+                            state.ready = Some(Ready { key, worker, idle_since: Instant::now() });
+                            eprintln!("[Pi^n] {} prewarm ready in {ready_ms}ms", shared.label);
+                        }
                     }
                     Ok((_, worker)) => discard = Some(worker),
                     Err(error) if !ticket.cancelled() => {
@@ -263,6 +352,26 @@ impl<K: Clone + Eq + Send + 'static, W: Worker> Pool<K, W> {
                 worker.retire();
             }
         }
+    }
+
+    /// Take over an exact preparation, including one waiting for SDK
+    /// capacity. No mutex survives the handoff. If the page disappears,
+    /// the producer may serve another Home or publish a normal spare.
+    pub(super) fn claim_startup(&self, key: &K) -> Option<Startup<W>> {
+        let mut state = self.shared.state.lock().ok()?;
+        let active = state.preparing.as_mut()?;
+        if &active.key != key || active.generation != self.shared.epoch.load(Ordering::Acquire)
+            || active.claimed.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel();
+        active.bootstrap = Some(tx);
+        active.claimed.store(true, Ordering::Release);
+        let startup = Startup { receiver: rx, claimed: active.claimed.clone() };
+        drop(state);
+        imports::SDK.wake();
+        Some(startup)
     }
 
     /// Cheap negative lookup before computing a potentially expensive key.
@@ -332,6 +441,7 @@ impl<K: Clone + Eq + Send + 'static, W: Worker> Pool<K, W> {
             }
             retired
         };
+        imports::SDK.wake();
         for worker in retired {
             worker.retire();
         }
@@ -443,6 +553,15 @@ pub(super) struct ReadyProcess {
     tree: process_control::ProcessTree,
     pub startup_output: Vec<String>,
     pub ready_ms: u128,
+    idle_probe: Option<IdleProbe>,
+}
+
+// A bootstrap that no Home claims still has SDK work to do. Keep its
+// permit only through that probe, never in the published spare.
+struct IdleProbe {
+    message: Value,
+    remaining: Duration,
+    _import: imports::Import<'static>,
 }
 
 impl ReadyProcess {
@@ -457,6 +576,7 @@ impl ReadyProcess {
             ticket,
             timeout,
             serde_json::json!({"type":"get_state"}),
+            None,
         )
     }
 
@@ -465,8 +585,9 @@ impl ReadyProcess {
         ticket: &Ticket,
         timeout: Duration,
         message: Value,
+        idle: Option<Value>,
     ) -> Result<Self, String> {
-        Self::start_with_spawn(ticket, timeout, message, || {
+        Self::start_with_spawn(ticket, timeout, message, idle, || {
             process_control::configure_command(command);
             process_control::spawn_tracked(command, None)
         })
@@ -476,8 +597,11 @@ impl ReadyProcess {
         ticket: &Ticket,
         timeout: Duration,
         message: Value,
+        idle: Option<Value>,
         spawn: impl FnOnce() -> Result<(Child, process_control::ProcessTree), String>,
     ) -> Result<Self, String> {
+        // Wait before taking the writer gate or starting the RPC deadline.
+        let import = ticket.import_sdk()?;
         if ticket.cancelled() {
             return Err("Superseded prewarm".into());
         }
@@ -492,20 +616,16 @@ impl ReadyProcess {
             tree,
             startup_output: Vec::new(),
             ready_ms: 0,
+            idle_probe: None,
         };
-        match probe(
-            process.child.as_mut().unwrap(),
-            &mut process.stdout,
+        process.exchange_until(message, timeout, || ticket.cancelled())?;
+        let elapsed = started.elapsed();
+        process.ready_ms = elapsed.as_millis();
+        process.idle_probe = idle.map(|message| IdleProbe {
             message,
-            timeout,
-            || ticket.cancelled(),
-        ) {
-            Ok(output) => process.startup_output = output,
-            Err(error) => {
-                return Err(process.failure(error));
-            }
-        }
-        process.ready_ms = started.elapsed().as_millis();
+            remaining: timeout.saturating_sub(elapsed),
+            _import: import,
+        });
         Ok(process)
     }
 
@@ -531,19 +651,16 @@ impl ReadyProcess {
     }
 
     pub fn exchange(&mut self, message: Value, timeout: Duration) -> Result<(), String> {
-        match probe(
-            self.child.as_mut().unwrap(),
-            &mut self.stdout,
-            message,
-            timeout,
-            || false,
-        ) {
-            Ok(output) => {
-                self.startup_output.extend(output);
-                Ok(())
-            }
-            Err(error) => Err(self.failure(error)),
-        }
+        self.exchange_until(message, timeout, || false)
+    }
+
+    fn exchange_until(
+        &mut self, message: Value, timeout: Duration, cancelled: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        let output = probe(self.child.as_mut().unwrap(), &mut self.stdout, message, timeout, cancelled)
+            .map_err(|error| self.failure(error))?;
+        self.startup_output.extend(output);
+        Ok(())
     }
 
     pub fn commit(
@@ -568,6 +685,14 @@ impl ReadyProcess {
 }
 
 impl Worker for ReadyProcess {
+    fn prepare_idle(&mut self, ticket: &Ticket) -> Result<(), String> {
+        let Some(probe) = self.idle_probe.take() else { return Ok(()) };
+        let start = Instant::now();
+        self.exchange_until(probe.message, probe.remaining, || ticket.cancelled())?;
+        self.ready_ms += start.elapsed().as_millis();
+        Ok(())
+    }
+
     fn alive(&mut self) -> bool {
         self.child
             .as_mut()
@@ -699,6 +824,159 @@ mod tests {
         }
         fn retire(self) {
             self.1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn sdk_capacity_yields_to_the_exact_home_and_discards_superseded_spares() {
+        struct Sdk(usize);
+        impl Worker for Sdk {
+            fn alive(&mut self) -> bool { true }
+            fn retire(self) {}
+        }
+        let pool = Pool::new("test SDK");
+        let busy = imports::SDK.foreground();
+        let timeout = Duration::from_secs(5);
+        let wait = |key| {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if pool.shared.state.lock().unwrap().preparing.as_ref().is_some_and(|p| p.key == key) {
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        let (built, commands) = mpsc::channel();
+        let submit = |key| {
+            let tx = tx.clone();
+            let built = built.clone();
+            pool.request(key, move |ticket| {
+                built.send(key).unwrap();
+                let _import = ticket.import_sdk()?;
+                tx.send(key).unwrap();
+                Ok((key, Sdk(key)))
+            });
+        };
+        submit(1);
+        wait(1);
+        assert_eq!(commands.recv_timeout(timeout).unwrap(), 1, "command setup waited for the SDK");
+        submit(2);
+        wait(2);
+        assert_eq!(commands.recv_timeout(timeout).unwrap(), 2);
+        assert!(rx.try_recv().is_err(), "a queued spare ran while an SDK was starting");
+        assert!(pool.claim_startup(&1).is_none());
+        let owner = pool.claim_startup(&2).unwrap();
+        assert_eq!(owner.receiver.recv_timeout(timeout).unwrap().0, 2);
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), 2);
+        assert!(pool.wait_idle(timeout));
+        assert!(pool.take_if(&2, |_| true).is_none());
+        submit(3);
+        wait(3);
+        pool.shutdown();
+        assert!(pool.wait_idle(timeout), "shutdown waited for another import");
+        drop(busy);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_a_foreground_bootstrap_can_skip_idle_preparation() {
+        struct Phased {
+            idle: bool,
+            entered: mpsc::Sender<()>,
+            finish: mpsc::Receiver<Result<(), String>>,
+        }
+        impl Worker for Phased {
+            fn alive(&mut self) -> bool { true }
+            fn retire(self) {}
+            fn prepare_idle(&mut self, _: &Ticket) -> Result<(), String> {
+                self.entered.send(()).unwrap();
+                self.finish.recv_timeout(Duration::from_secs(5)).unwrap()?;
+                self.idle = true;
+                Ok(())
+            }
+        }
+        for when in ["early", "late", "abandoned", "unused", "invalidated", "failed"] {
+            let pool = Pool::new("test");
+            let (ready, booted) = mpsc::channel();
+            let (resume, wait) = mpsc::channel();
+            let (entered, idle) = mpsc::channel();
+            let (release, finish) = mpsc::channel();
+            let timeout = Duration::from_secs(5);
+            pool.request(1, move |_| {
+                ready.send(()).unwrap();
+                wait.recv_timeout(timeout).unwrap();
+                Ok((1, Phased { idle: false, entered, finish }))
+            });
+            booted.recv_timeout(timeout).unwrap();
+            let mut owner = match when {
+                "early" => Some(pool.claim_startup(&1).unwrap()),
+                "abandoned" => { drop(pool.claim_startup(&1).unwrap()); None }
+                _ => None,
+            };
+            resume.send(()).unwrap();
+            if when != "early" {
+                idle.recv_timeout(timeout).unwrap();
+                assert!(pool.take_if(&1, |_| true).is_none(), "published a partial spare");
+                if matches!(when, "late" | "invalidated" | "failed") {
+                    owner = Some(pool.claim_startup(&1).unwrap());
+                }
+                if when == "invalidated" { pool.invalidate(); }
+                release.send(if when == "failed" { Err("idle probe failed".into()) } else { Ok(()) }).unwrap();
+                if matches!(when, "invalidated" | "failed") {
+                    assert!(pool.wait_idle(timeout));
+                    assert!(matches!(owner.unwrap().receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+                    assert!(pool.take_if(&1, |_| true).is_none());
+                    continue;
+                }
+            }
+            let worker = if let Some(startup) = owner {
+                startup.receiver.recv_timeout(timeout).unwrap()
+            } else {
+                assert!(pool.wait_idle(timeout));
+                pool.take_if(&1, |_| true).unwrap()
+            };
+            assert_eq!(worker.idle, when != "early");
+            assert!(pool.wait_idle(timeout));
+            assert!(pool.take_if(&1, |_| true).is_none());
+        }
+    }
+
+    #[test]
+    fn startup_handoff_is_exclusive_and_an_abandoned_claim_returns_the_unbound_worker() {
+        for cancel in ["none", "page", "replacement", "generation"] {
+            let pool = Pool::new("Home");
+            let retired = Arc::new(AtomicUsize::new(0));
+            let counter = retired.clone();
+            let (entered, entering) = mpsc::channel();
+            let (release, released) = mpsc::channel();
+            pool.request(1, move |_| {
+                entered.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok((1, FakeWorker(1, counter)))
+            });
+            entering.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(pool.claim_startup(&2).is_none());
+            let mut owner = pool.claim_startup(&1);
+            assert!(owner.is_some());
+            assert!(pool.claim_startup(&1).is_none());
+            assert!(pool.take_if(&1, |_| true).is_none());
+            if matches!(cancel, "page" | "replacement") { drop(owner.take()); }
+            if cancel == "replacement" {
+                owner = pool.claim_startup(&1);
+                assert!(owner.is_some(), "departed Home still held startup priority");
+            }
+            if cancel == "generation" { pool.invalidate(); }
+            release.send(()).unwrap();
+            assert!(pool.wait_idle(Duration::from_secs(5)));
+            match cancel {
+                "page" => pool.take_if(&1, |_| true).unwrap().retire(),
+                "generation" => assert!(owner.unwrap().receiver.recv().is_err()),
+                _ => owner.unwrap().receiver.recv().unwrap().retire(),
+            }
+            assert!(pool.take_if(&1, |_| true).is_none());
+            assert_eq!(retired.load(Ordering::SeqCst), 1);
         }
     }
 
@@ -868,8 +1146,7 @@ mod tests {
     fn rpc_readiness_preserves_startup_and_post_probe_output() {
         let epoch = Arc::new(AtomicU64::new(0));
         let ticket = Ticket {
-            epoch,
-            generation: 0,
+            label: "test", claimed: Arc::new(AtomicBool::new(true)), epoch, generation: 0,
         };
         let mut command = Command::new("node");
         command.args(["-e", r#"const r=require('node:readline').createInterface({input:process.stdin});console.log(JSON.stringify({type:'startup'}));r.on('line',line=>{const v=JSON.parse(line);console.log(JSON.stringify({type:'response',id:v.id,success:true}));console.log(JSON.stringify({type:'after_probe'}));});"#]);
@@ -895,7 +1172,9 @@ mod tests {
             ("setInterval(()=>{},1000)", Duration::from_secs(5), true),
         ] {
             let epoch = Arc::new(AtomicU64::new(0));
-            let ticket = Ticket { epoch: epoch.clone(), generation: 0 };
+            let ticket = Ticket {
+                label: "test", claimed: Arc::new(AtomicBool::new(true)), epoch: epoch.clone(), generation: 0,
+            };
             let mut command = Command::new("node");
             command.args(["-e", script]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
             if cancelled {

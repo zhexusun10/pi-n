@@ -139,7 +139,6 @@ fn execute(runtime: &mut crate::runtime::Runtime, job: &Job) {
     let result = perform(
         job,
         &root,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {
@@ -199,9 +198,9 @@ fn feedback_workspace_round_trip_preserves_evidence_cache_and_owner_history() {
     history(&runtime, related, "RELATED PRIVATE HISTORY");
     let repair = runtime.jobs().unwrap().remove(0);
     assert_eq!(repair.execution.node, "owner");
-    assert!(repair.source_direct);
+    assert!(repair.in_source());
     assert_eq!(Path::new(&repair.execution.worktree), source.as_path());
-    assert_eq!(repair.resume_execution_id.as_ref(), Some(&owner.execution.id));
+    assert_eq!(repair.session_origin(), Some(owner.execution.id.as_str()));
     assert_eq!(repair.task, "Feedback:\nRead reports/audit.json.");
     execute(&mut runtime, &repair);
     let text = fs::read_to_string(history_file(&runtime, &repair.execution)).unwrap();
@@ -221,15 +220,15 @@ fn feedback_workspace_round_trip_preserves_evidence_cache_and_owner_history() {
     let next = runtime.jobs().unwrap();
     assert_eq!(next.len(), 2);
     for job in &next {
-        assert!(!job.source_direct);
+        assert!(!job.in_source());
         assert_ne!(job.execution.worktree, repair.execution.worktree);
         let previous = if job.execution.node == "related" {
             related
         } else {
             review
         };
-        assert_eq!(job.session_fork.as_ref().unwrap().id, previous.execution.id);
-        assert!(job.preserved_workspace.is_none());
+        assert_eq!(job.fork_source().unwrap().id, previous.execution.id);
+        assert!(job.retained_workspace().is_none());
         execute(&mut runtime, job);
         let retained = fs::read_to_string(
             runtime
@@ -344,7 +343,7 @@ fn feedback_redispatch_uses_the_latest_conversation_model() {
 
             let repair = runtime.jobs().unwrap().remove(0);
             assert_eq!(repair.execution.node, "owner");
-            assert_eq!(repair.resume_execution_id.as_ref(), Some(&owner.execution.id));
+            assert_eq!(repair.session_origin(), Some(owner.execution.id.as_str()));
             assert_eq!(
                 repair.config.node_agent_settings(),
                 latest.node_agent_settings(),
@@ -393,7 +392,7 @@ fn feedback_redispatch_uses_the_latest_conversation_model() {
             let rerun = runtime.jobs().unwrap().remove(0);
             assert_eq!(rerun.execution.node, "review");
             assert!(
-                rerun.session_fork.is_some(),
+                rerun.fork_source().is_some(),
                 "feedback descendants keep their own history on fresh inputs"
             );
             assert_eq!(
@@ -450,7 +449,7 @@ fn feedback_after_another_node_fails_uses_the_model_saved_for_recovery() {
         repair.config.node_agent_settings(),
         latest.node_agent_settings()
     );
-    assert_eq!(repair.resume_execution_id.as_ref(), Some(&owner.execution.id));
+    assert_eq!(repair.session_origin(), Some(owner.execution.id.as_str()));
     execute(&mut runtime, &repair);
     let reruns = runtime.jobs().unwrap();
     for name in ["review", "fault"] {
@@ -499,7 +498,7 @@ fn pending_feedback_survives_restart_and_replays_its_exact_output_range() {
     assert_eq!(recovered.state.config.as_ref().unwrap().max_feedback, 1);
     recovered.pause(false).unwrap();
     let repair = recovered.jobs().unwrap().remove(0);
-    assert!(repair.source_direct);
+    assert!(repair.in_source());
     assert_eq!(
         Path::new(&repair.execution.worktree),
         Path::new(&repair.config.repository)
@@ -544,7 +543,7 @@ fn parallel_feedback_delivers_batch_code_and_resumes_only_owner_history() {
     assert!(reviews
         .iter()
         .all(|review| review.execution.worktree != repair.execution.worktree));
-    assert!(repair.source_direct);
+    assert!(repair.in_source());
     assert!(repair.feedback_workspace.is_none());
     assert_eq!(repair.task.matches("Feedback:").count(), 2);
     assert_eq!(
@@ -749,9 +748,9 @@ fn post_publication_direct_edit_runs_in_source_and_failed_retry_uses_graph_workt
     )
     .unwrap();
     let failed = runtime.jobs().unwrap().remove(0);
-    assert!(failed.source_direct);
+    assert!(failed.in_source());
     assert_eq!(Path::new(&failed.execution.worktree), source.as_path());
-    let result = perform(&failed, &runtime.root, &[], |_| {}, |_| Ok(()));
+    let result = perform(&failed, &runtime.root, |_| {}, |_| Ok(()));
     assert!(result.is_err());
     runtime.finish(&failed.execution, result).unwrap();
     assert_eq!(
@@ -764,7 +763,7 @@ fn post_publication_direct_edit_runs_in_source_and_failed_retry_uses_graph_workt
         .intervene("owner", "finish without discarding partial ordinary work")
         .unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
-    assert!(retry.source_direct);
+    assert!(retry.in_source());
     assert_eq!(Path::new(&retry.execution.worktree), source.as_path());
 }
 
@@ -821,7 +820,7 @@ fn fan_in_tracked_file_conflict_invokes_git_merger() {
         execute(&mut runtime, &job);
     }
     let joined = runtime.jobs().unwrap().remove(0);
-    let result = perform(&joined, &runtime.root, &[], |_| {}, |_| Ok(()));
+    let result = perform(&joined, &runtime.root, |_| {}, |_| Ok(()));
     assert!(result
         .as_ref()
         .unwrap_err()
@@ -846,7 +845,7 @@ fn terminal_node_followup_keeps_private_placement_and_preserves_its_conversation
         .unwrap();
     let next = runtime.jobs().unwrap().remove(0);
     assert_ne!(next.execution.worktree, repair.execution.worktree);
-    assert_eq!(next.session_fork.as_ref().unwrap().id, review.execution.id);
+    assert_eq!(next.fork_source().unwrap().id, review.execution.id);
     assert!(next.task.contains("fixture: feedback returned"));
     assert!(next.task.contains("review additional inspection"));
     execute(&mut runtime, &next);
@@ -860,7 +859,7 @@ fn terminal_node_followup_keeps_private_placement_and_preserves_its_conversation
     .unwrap();
     assert!(text.contains("REVIEW HISTORY"));
     assert!(!text.contains("OWNER HISTORY"));
-    assert!(!next.source_direct);
+    assert!(!next.in_source());
     assert!(!runtime.state.nodes["review"].head.as_deref().unwrap().is_empty());
 }
 
@@ -876,7 +875,6 @@ fn failed_source_preparation_before_session_resume_retries_without_resetting_fil
     let result = perform(
         &repair,
         &runtime.root,
-        &[],
         |_| {},
         |_| Err("simulate interruption before session fork".into()),
     );
@@ -886,9 +884,9 @@ fn failed_source_preparation_before_session_resume_retries_without_resetting_fil
         .intervene("owner", "retry the interrupted repair")
         .unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
-    assert!(retry.source_direct);
+    assert!(retry.in_source());
     assert_eq!(retry.execution.worktree, repair.execution.worktree);
-    assert_eq!(retry.resume_execution_id.as_ref(), Some(&owner.execution.id));
+    assert_eq!(retry.session_origin(), Some(owner.execution.id.as_str()));
     assert_eq!(
         fs::read_to_string(Path::new(&retry.execution.worktree).join("owner.txt"))
             .unwrap()
@@ -938,7 +936,7 @@ fn historical_edit_does_not_restore_project_files_from_the_original_execution() 
         .before
         .clone();
     let edited = runtime.jobs().unwrap().remove(0);
-    assert!(edited.source_direct);
+    assert!(edited.in_source());
     assert_eq!(edited.execution.worktree, repair.execution.worktree);
     execute(&mut runtime, &edited);
     assert_eq!(
@@ -982,7 +980,7 @@ fn edit_after_feedback(private_owner: bool, private_review: bool, target: &str) 
     let private_edit = if target == "owner" { private_owner } else { private_review };
     let (temp, source, mut rt) = configured_graph(plan, 1);
     let owner = rt.jobs().unwrap().remove(0);
-    assert_eq!(owner.source_direct, !private_owner);
+    assert_eq!(owner.in_source(), !private_owner);
     execute(&mut rt, &owner);
     let review = rt.jobs().unwrap().remove(0);
     execute(&mut rt, &review);
@@ -1011,11 +1009,11 @@ fn edit_after_feedback(private_owner: bool, private_review: bool, target: &str) 
     };
     let transferred = target == "review";
     let file = if transferred {
-        assert_eq!(writer.session_fork.as_ref().unwrap().id, selected.id);
+        assert_eq!(writer.fork_source().unwrap().id, selected.id);
         rt.node_session_directory(&writer.execution).unwrap()
             .join(format!("pi_n_{}.jsonl", writer.execution.session_id))
     } else {
-        assert_eq!(writer.resume_execution_id.as_ref(), Some(&selected.id));
+        assert_eq!(writer.session_origin(), Some(selected.id.as_str()));
         history_file(&rt, selected)
     };
     let writer = &writer.execution;
@@ -1048,23 +1046,23 @@ fn edit_after_feedback(private_owner: bool, private_review: bool, target: &str) 
     rt.pause(false).unwrap();
     let edit = rt.jobs().unwrap().remove(0);
     assert_eq!(edit.task, replacement);
-    assert!(edit.history_edit && !edit.initial_recovery);
+    assert!(edit.history_edit && !edit.recovers_initial());
     assert_eq!(edit.execution.node, target);
     if private_edit {
-        assert!(!edit.source_direct && !edit.inherit_workspace);
+        assert!(!edit.in_source() && !edit.inherits_workspace());
         assert!(edit.config.environment.is_some());
-        assert_eq!(edit.environment_input, rt.state.environment_baseline);
+        assert_eq!(edit.plan.environment.selected, rt.state.environment_baseline);
         assert_ne!(edit.execution.worktree, writer.worktree);
-        assert_eq!(edit.session_fork.as_ref().unwrap().id, writer.id);
+        assert_eq!(edit.fork_source().unwrap().id, writer.id);
         assert_ne!(edit.execution.session_id, writer.session_id);
-        assert!(edit.resume_execution_id.is_none());
+        assert!(edit.session_origin().is_none());
     } else {
-        assert!(edit.source_direct);
+        assert!(edit.in_source());
         assert_eq!(Path::new(&edit.execution.worktree), source);
         assert_eq!(edit.execution.session_id, writer.session_id);
         let origin = rt.state.node_session_origin(writer);
-        assert_eq!(edit.resume_execution_id.as_ref(), Some(&origin.id));
-        assert!(edit.session_fork.is_none());
+        assert_eq!(edit.session_origin(), Some(origin.id.as_str()));
+        assert!(edit.fork_source().is_none());
     }
     let script = temp.path().join("agent.sh");
     let edit = if private_edit {
@@ -1112,7 +1110,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
 fn retry_private_edit(rt: &mut Runtime, edit: &Job, file: &Path, script: &Path) -> Job {
     let root = rt.root.clone();
     let target = &edit.execution.node;
-    let writer = edit.session_fork.as_ref().unwrap();
+    let writer = edit.fork_source().unwrap();
     let edited = fs::read(file).unwrap();
     // Interrupted private preparation owns the files, not a new blank
     // conversation. Its retry still has to fork the *edited recheck*.
@@ -1121,7 +1119,6 @@ fn retry_private_edit(rt: &mut Runtime, edit: &Job, file: &Path, script: &Path) 
     let failed = perform(
         edit,
         &root,
-        &[],
         |_| {},
         |head| {
             rt.emit(EventKind::Prepared {
@@ -1144,10 +1141,10 @@ fn retry_private_edit(rt: &mut Runtime, edit: &Job, file: &Path, script: &Path) 
     assert!(rt.jobs().unwrap().is_empty());
     rt.resume_node(target).unwrap();
     let retry = rt.jobs().unwrap().remove(0);
-    assert_eq!(retry.session_fork.as_ref().unwrap().id, writer.id);
+    assert_eq!(retry.fork_source().unwrap().id, writer.id);
     assert_eq!(retry.execution.worktree, edit.execution.worktree);
     assert_eq!(retry.task, edit.task);
-    assert!(!retry.initial_recovery && !retry.source_direct);
+    assert!(!retry.recovers_initial() && !retry.in_source());
 
     // If Pi then fails after the transfer but before consuming any input,
     // the next retry must use that verified child, not fork the parent again.
@@ -1155,7 +1152,6 @@ fn retry_private_edit(rt: &mut Runtime, edit: &Job, file: &Path, script: &Path) 
     let result = perform(
         &retry,
         &root,
-        &[],
         |_| {},
         |head| {
             rt.emit(EventKind::Prepared {
@@ -1171,8 +1167,8 @@ fn retry_private_edit(rt: &mut Runtime, edit: &Job, file: &Path, script: &Path) 
     rt.resume_node(target).unwrap();
     let resume = rt.jobs().unwrap().remove(0);
     assert_eq!(
-        resume.resume_execution_id.as_ref(),
-        Some(&retry.execution.id)
+        resume.session_origin(),
+        Some(retry.execution.id.as_str())
     );
     assert_eq!(resume.execution.session_id, retry.execution.session_id);
     assert_eq!(resume.execution.worktree, retry.execution.worktree);
@@ -1214,7 +1210,6 @@ fn replaced_edit_writer_cannot_receive_the_replacement_during_setup_or_retry() {
     let result = perform(
         &edit,
         &root,
-        &[],
         |text| output.push_str(&text),
         |head| {
             rt.emit(EventKind::Prepared {
@@ -1249,7 +1244,7 @@ fn replaced_edit_writer_cannot_receive_the_replacement_during_setup_or_retry() {
     assert!(!source.join("received.txt").exists());
     fs::write(&file, &edited).unwrap();
     let retry = rt.jobs().unwrap().remove(0);
-    assert_eq!(retry.resume_execution_id.as_ref(), Some(&e.id));
+    assert_eq!(retry.session_origin(), Some(e.id.as_str()));
     assert_eq!(retry.task, secret);
 }
 
@@ -1259,7 +1254,7 @@ fn feedback_completion_and_queue_rollback_together_on_database_failure() {
     let owner = runtime.jobs().unwrap().remove(0);
     execute(&mut runtime, &owner);
     let review = runtime.jobs().unwrap().remove(0);
-    let result = perform(&review, &runtime.root, &[], |_| {}, |_| Ok(())).unwrap();
+    let result = perform(&review, &runtime.root, |_| {}, |_| Ok(())).unwrap();
     let db = rusqlite::Connection::open(runtime.root.join("events.sqlite")).unwrap();
     db.execute_batch("CREATE TRIGGER reject_feedback BEFORE INSERT ON events WHEN NEW.kind='feedback_queued' BEGIN SELECT RAISE(ABORT, 'test failure'); END;").unwrap();
     assert!(runtime.finish(&review.execution, Ok(result)).is_err());
@@ -1281,7 +1276,7 @@ fn publication_uses_recorded_feedback_bytes_without_importing_late_private_mutat
     let late = Path::new(&review.execution.worktree).join(".cache/review");
     fs::write(&late, "late mutation").unwrap();
     let repair = runtime.jobs().unwrap().remove(0);
-    assert!(repair.source_direct);
+    assert!(repair.in_source());
     assert_eq!(
         fs::read_to_string(source.join(".cache/review"))
             .unwrap()
@@ -1315,7 +1310,7 @@ fn failed_source_feedback_retry_preserves_committed_progress() {
     execute(&mut runtime, &review);
     let repair = runtime.jobs().unwrap().remove(0);
     assert_eq!(repair.execution.node, "owner");
-    assert!(repair.source_direct);
+    assert!(repair.in_source());
     let pin_head = workspace::git(
         Path::new(&repair.execution.worktree),
         &["rev-parse", "HEAD"],
@@ -1329,7 +1324,6 @@ fn failed_source_feedback_retry_preserves_committed_progress() {
     let result = perform(
         &repair,
         &root,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {
@@ -1353,7 +1347,7 @@ fn failed_source_feedback_retry_preserves_committed_progress() {
         .unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
     assert_eq!(
-        retry.resume_execution_id.as_deref(),
+        retry.session_origin(),
         Some(owner.execution.id.as_str())
     );
     assert_eq!(retry.execution.session_id, repair.execution.session_id);
@@ -1396,7 +1390,7 @@ fn continue_recovers_feedback_that_failed_before_its_session_resume() {
     let review = runtime.jobs().unwrap().remove(0);
     execute(&mut runtime, &review);
     let failed = runtime.jobs().unwrap().remove(0);
-    assert_eq!(failed.resume_execution_id.as_ref(), Some(&owner.execution.id));
+    assert_eq!(failed.session_origin(), Some(owner.execution.id.as_str()));
     // Preparation failed before the feedback reached the retained owner.
     runtime
         .finish(
@@ -1411,14 +1405,14 @@ fn continue_recovers_feedback_that_failed_before_its_session_resume() {
     assert!(runtime.state.can_resume());
     runtime.pause(false).unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
-    assert!(!retry.initial_recovery);
+    assert!(!retry.recovers_initial());
     assert!(!retry.is_continuation());
     assert_eq!(
         retry.task, failed.task,
         "the original feedback is delivered exactly once"
     );
-    assert_eq!(retry.resume_execution_id.as_ref(), Some(&owner.execution.id));
-    assert!(retry.source_direct);
+    assert_eq!(retry.session_origin(), Some(owner.execution.id.as_str()));
+    assert!(retry.in_source());
     assert!(retry.feedback_workspace.is_none());
     assert!(Path::new(&retry.execution.worktree)
         .join("reports/audit.json")
@@ -1458,7 +1452,6 @@ fn source_feedback_retry_without_a_session_preserves_progress_and_owner_history(
     let result = perform(
         &repair,
         &root,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {
@@ -1480,7 +1473,7 @@ fn source_feedback_retry_without_a_session_preserves_progress_and_owner_history(
         .intervene("owner", "Continue the failed repair")
         .unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
-    assert_eq!(retry.resume_execution_id.as_ref(), Some(&owner.execution.id));
+    assert_eq!(retry.session_origin(), Some(owner.execution.id.as_str()));
     assert_eq!(fs::read(&session_path).unwrap(), before);
     // The source commit and bytes remain in place through session reuse.
     execute(&mut runtime, &retry);
@@ -1492,7 +1485,7 @@ fn source_feedback_retry_without_a_session_preserves_progress_and_owner_history(
         .rev()
         .find(|execution| execution.id == retry.execution.id)
         .unwrap();
-    assert!(retry.source_direct);
+    assert!(retry.in_source());
     assert_eq!(retry_execution.before, "");
     assert_eq!(
         workspace::git(worktree, &["rev-parse", "HEAD"]).unwrap(),
@@ -1523,7 +1516,7 @@ fn feedback_descendant_keeps_its_previous_attempts() {
     assert_eq!(recomputed.execution.node, "review");
     assert_eq!(recomputed.execution.attempt, 2);
     assert_eq!(
-        recomputed.session_fork.as_ref().unwrap().id,
+        recomputed.fork_source().unwrap().id,
         review.execution.id
     );
     assert!(!runtime
@@ -1555,7 +1548,6 @@ fn feedback_recheck_retry_retains_prepared_files_when_its_session_fork_failed() 
     let result = perform(
         &recheck,
         &root,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {
@@ -1578,11 +1570,14 @@ fn feedback_recheck_retry_retains_prepared_files_when_its_session_fork_failed() 
     let mut runtime = Runtime::open(&root).unwrap();
     runtime.pause(false).unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
-    assert!(!retry.source_direct);
+    assert!(!retry.in_source());
     assert_eq!(retry.execution.worktree, recheck.execution.worktree);
-    assert_eq!(retry.session_fork.as_ref().unwrap().id, review.execution.id);
+    assert_eq!(retry.fork_source().unwrap().id, review.execution.id);
+    assert_eq!(retry.retained_workspace().unwrap().id, recheck.execution.id);
+    assert_eq!(retry.turn_id(), recheck.turn_id());
+    assert!(retry.turn_id().is_some());
     assert_eq!(retry.task, recheck.task);
-    assert!(!retry.is_continuation() && !retry.initial_recovery);
+    assert!(!retry.is_continuation() && !retry.recovers_initial());
     execute(&mut runtime, &retry);
     assert_eq!(
         fs::read_to_string(Path::new(&retry.execution.worktree).join("retained.txt")).unwrap(),
@@ -1619,7 +1614,6 @@ fn failed_feedback_repair_keeps_its_dirty_files_for_the_retry() {
     let result = perform(
         &repair,
         &root,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {
@@ -1651,7 +1645,7 @@ fn failed_feedback_repair_keeps_its_dirty_files_for_the_retry() {
         .rev()
         .find(|execution| execution.id == retry.execution.id)
         .unwrap();
-    assert!(retry.source_direct);
+    assert!(retry.in_source());
     assert_eq!(retry_execution.before, "");
     assert_eq!(
         workspace::git(worktree, &["rev-parse", "HEAD"]).unwrap(),
@@ -1711,7 +1705,6 @@ fi
     let (head, output) = perform(
         &review,
         &root_dir,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {
@@ -1762,7 +1755,6 @@ fi
     let result = perform(
         &review,
         &root_dir,
-        &[],
         |text| streamed.push_str(&text),
         |head| {
             runtime.emit(EventKind::Prepared {
@@ -1819,7 +1811,6 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     let result = perform(
         &review,
         &root_dir,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {
@@ -1880,7 +1871,6 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     let result = perform(
         &related,
         &root_dir,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {

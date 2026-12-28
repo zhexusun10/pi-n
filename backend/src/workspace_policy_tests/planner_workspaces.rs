@@ -54,7 +54,7 @@ fn dag_shared_message_ignores_an_unrelated_private_snapshot() {
     rt.intervene("shared", "continue the task").unwrap();
     let next = rt.jobs().unwrap().remove(0);
     assert_eq!(next.execution.node, "shared");
-    assert!(next.source_direct);
+    assert!(next.in_source());
     assert!(!rt.state.is_standalone(&next.execution));
 }
 
@@ -70,7 +70,7 @@ fn dag_draft_edit_cannot_silently_reenable_legacy_batch_isolation() {
     assert!(rt.state.planner_workspaces());
     let jobs = rt.jobs().unwrap();
     assert_eq!(jobs.len(), 4);
-    assert!(jobs.iter().all(|job| job.source_direct));
+    assert!(jobs.iter().all(|job| job.in_source()));
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn dag_private_repair_composes_only_applied_senders_while_source_is_busy() {
     }
     let (_temp, source, mut rt) = adaptive(false, plan, true, 4);
     let mut jobs = rt.jobs().unwrap();
-    let mut owner = jobs.remove(jobs.iter().position(|j| !j.source_direct).unwrap());
+    let mut owner = jobs.remove(jobs.iter().position(|j| !j.in_source()).unwrap());
     prepare_private(&mut rt, &mut owner);
     finish_private(&mut rt, &owner, "owner.txt", "");
     fs::write(source.join("in-progress.txt"), "unrelated").unwrap();
@@ -465,14 +465,14 @@ fn dag_mixed_join_combines_live_source_with_private_inputs_without_publishing_th
     );
     let (_temp, source, mut rt) = adaptive(false, plan, true, 3);
     let mut jobs = rt.jobs().unwrap();
-    let mut a = jobs.remove(jobs.iter().position(|j| !j.source_direct).unwrap());
+    let mut a = jobs.remove(jobs.iter().position(|j| !j.in_source()).unwrap());
     prepare_private(&mut rt, &mut a);
     finish_private(&mut rt, &a, "a.txt", "");
     assert!(rt.jobs().unwrap().is_empty());
     fs::write(source.join("b.txt"), "shared").unwrap();
     finish_shared(&mut rt, &jobs[0], "");
     let mut join = rt.jobs().unwrap().remove(0);
-    assert!(join.require_parent_heads && !join.source_direct);
+    assert!(join.require_parent_heads && !join.in_source());
     prepare_private(&mut rt, &mut join);
     for file in ["a.txt", "b.txt"] {
         assert!(Path::new(&join.execution.worktree).join(file).exists());
@@ -498,7 +498,7 @@ fn dag_feedback_repair_receives_sender_changes_without_waiting_for_an_independen
     });
     let (_temp, source, mut rt) = adaptive(false, plan, true, 2);
     let mut jobs = rt.jobs().unwrap();
-    let mut slow = jobs.remove(jobs.iter().position(|j| !j.source_direct).unwrap());
+    let mut slow = jobs.remove(jobs.iter().position(|j| !j.in_source()).unwrap());
     prepare_private(&mut rt, &mut slow);
     finish_shared(&mut rt, &jobs[0], "done");
     let mut review = rt.jobs().unwrap().remove(0);
@@ -510,7 +510,7 @@ fn dag_feedback_repair_receives_sender_changes_without_waiting_for_an_independen
     deliver_batch(&mut rt);
     assert!(source.join("review.txt").exists());
     let owner = rt.jobs().unwrap().remove(0);
-    assert!(owner.source_direct && owner.task.contains("fix this"));
+    assert!(owner.in_source() && owner.task.contains("fix this"));
     assert_eq!(rt.state.nodes["slow"].status, "running");
     fs::write(source.join("repair.txt"), "fixed").unwrap();
     finish_shared(&mut rt, &owner, "done");
@@ -569,7 +569,7 @@ fn dag_delivers_only_the_requested_private_path_before_unrelated_writers_drain()
     finish_private(&mut rt, &a, "a.txt", "");
     let mut b = rt.jobs().unwrap().remove(0);
     assert_eq!(b.execution.node, "b");
-    assert!(b.inherit_workspace);
+    assert!(b.inherits_workspace());
     prepare_private(&mut rt, &mut b);
     finish_private(&mut rt, &b, "b.txt", "");
     assert!(rt.jobs().unwrap().is_empty());
@@ -580,7 +580,7 @@ fn dag_delivers_only_the_requested_private_path_before_unrelated_writers_drain()
     assert!(source.join("a.txt").exists() && source.join("b.txt").exists());
     assert!(!source.join("other.txt").exists());
     let c = rt.jobs().unwrap().remove(0);
-    assert!(c.source_direct && c.execution.node == "c");
+    assert!(c.in_source() && c.execution.node == "c");
     finish_shared(&mut rt, &c, "");
     finish_private(&mut rt, &slow, "slow.txt", "");
     assert!(rt.jobs().unwrap().is_empty());
@@ -636,7 +636,7 @@ fn dag_failed_sibling_does_not_hold_a_private_terminal_or_its_shared_consumer() 
     assert!(rt.jobs().unwrap().is_empty());
     deliver_batch(&mut rt);
     let d = rt.jobs().unwrap().remove(0);
-    assert!(d.source_direct && d.execution.node == "d");
+    assert!(d.in_source() && d.execution.node == "d");
     finish_shared(&mut rt, &d, "");
     assert!(rt.jobs().unwrap().is_empty());
     assert_eq!(rt.state.phase, "completed");
@@ -651,7 +651,7 @@ fn dag_shared_parent_refreshes_while_unrelated_private_worker_is_live() {
     );
     let (_temp, source, mut rt) = adaptive(true, plan, true, 2);
     let mut jobs = rt.jobs().unwrap();
-    let mut slow = jobs.remove(jobs.iter().position(|j| !j.source_direct).unwrap());
+    let mut slow = jobs.remove(jobs.iter().position(|j| !j.in_source()).unwrap());
     prepare_private(&mut rt, &mut slow);
     fs::write(source.join("shared.txt"), "new").unwrap();
     finish_shared(&mut rt, &jobs[0], "");
@@ -684,7 +684,7 @@ fn planner_workspaces_override_width() {
         let jobs = rt.jobs().unwrap();
         assert_eq!(jobs.len(), names.len());
         for job in jobs {
-            assert_eq!(job.source_direct, !isolated);
+            assert_eq!(job.in_source(), !isolated);
             assert_eq!(Path::new(&job.execution.worktree) == source, !isolated);
         }
         assert!(rt.state.planner_workspaces());
@@ -711,11 +711,11 @@ fn planner_workspaces_mixed_snapshot_and_delivery_respect_both_dependency_direct
         assert!(!slot.run_pending());
         assert_eq!(jobs.len(), 3);
         assert!(rt.state.planner_workspaces());
-        let mut experiment = jobs.remove(jobs.iter().position(|j| !j.source_direct).unwrap());
+        let mut experiment = jobs.remove(jobs.iter().position(|j| !j.in_source()).unwrap());
         assert_eq!(experiment.execution.node, "experiment");
         assert!(!experiment.expected_source_head.is_empty());
         for job in &jobs {
-            assert!(job.source_direct && job.config.environment.is_none());
+            assert!(job.in_source() && job.config.environment.is_none());
             assert_eq!(Path::new(&job.execution.worktree), source);
         }
         // Even if both source workers write before the first private checkout,
@@ -752,7 +752,7 @@ fn planner_workspaces_mixed_snapshot_and_delivery_respect_both_dependency_direct
                 .position(|j| j.execution.node == "check")
                 .unwrap(),
         );
-        assert!(next[0].source_direct && next[0].execution.node == "consumer");
+        assert!(next[0].in_source() && next[0].execution.node == "consumer");
         prepare_private(&mut rt, &mut check);
         assert_eq!(
             fs::read_to_string(Path::new(&check.execution.worktree).join("api.txt")).unwrap(),
@@ -788,7 +788,7 @@ fn planner_workspaces_revision_releases_old_placement_but_not_live_work() {
         .unwrap();
     assert!(rt.state.planner_workspaces());
     let edit = rt.jobs().unwrap().remove(0);
-    assert!(edit.source_direct && edit.execution.node == "edit");
+    assert!(edit.in_source() && edit.execution.node == "edit");
     finish_shared(&mut rt, &edit, "");
     let mut experiment = rt.jobs().unwrap().remove(0);
     assert_eq!(experiment.execution.node, "experiment");
@@ -807,7 +807,7 @@ fn planner_workspaces_recovery_keeps_private_edits_and_detects_source_conflicts(
     let plan = planned(&["shared", "private"], &["private"], &[]);
     let (_temp, source, mut rt) = adaptive(false, plan, true, 2);
     let mut jobs = rt.jobs().unwrap();
-    let mut private = jobs.remove(jobs.iter().position(|j| !j.source_direct).unwrap());
+    let mut private = jobs.remove(jobs.iter().position(|j| !j.in_source()).unwrap());
     prepare_private(&mut rt, &mut private);
     let path = Path::new(&private.execution.worktree);
     fs::write(path.join("partial.txt"), "retain").unwrap();
@@ -821,7 +821,7 @@ fn planner_workspaces_recovery_keeps_private_edits_and_detects_source_conflicts(
     let mut rt = Runtime::open(&root).unwrap();
     rt.resume_node("private").unwrap();
     let mut retry = rt.jobs().unwrap().remove(0);
-    assert!(!retry.source_direct);
+    assert!(!retry.in_source());
     assert_eq!(retry.execution.worktree, private.execution.worktree);
     prepare_private(&mut rt, &mut retry);
     assert_eq!(
@@ -852,11 +852,11 @@ fn planner_workspaces_shared_refill_does_not_borrow_a_private_parent() {
     );
     let (_temp, source, mut rt) = adaptive(false, plan, true, 2);
     let mut jobs = rt.jobs().unwrap();
-    let mut private = jobs.remove(jobs.iter().position(|j| !j.source_direct).unwrap());
+    let mut private = jobs.remove(jobs.iter().position(|j| !j.in_source()).unwrap());
     prepare_private(&mut rt, &mut private);
     finish_shared(&mut rt, &jobs[0], "");
     let next = rt.jobs().unwrap().remove(0);
-    assert!(next.source_direct && next.execution.node == "next");
+    assert!(next.in_source() && next.execution.node == "next");
     assert!(rt.state.planner_workspaces());
     finish_private(&mut rt, &private, "private.txt", "");
     assert!(rt.jobs().unwrap().is_empty());
@@ -864,7 +864,7 @@ fn planner_workspaces_shared_refill_does_not_borrow_a_private_parent() {
     assert!(rt.jobs().unwrap().is_empty());
     deliver_batch(&mut rt);
     let verify = rt.jobs().unwrap().remove(0);
-    assert!(verify.source_direct && verify.execution.node == "verify");
+    assert!(verify.in_source() && verify.execution.node == "verify");
     assert_eq!(Path::new(&verify.execution.worktree), source);
     assert!(source.join("private.txt").exists());
 }

@@ -55,33 +55,190 @@ test("workbench selections serialize across a rapid role switch and never reuse 
   const claim = refs.claim("/repo", current);
   assert.ok(claim);
   assert.equal(refs.claim("/repo", current), undefined);
-  claim.reject();
+  claim.settle("rejected");
   assert.equal(await select("serial"), current, "a refusal retains the same binding");
   const late = refs.claim("/repo", current)!;
-  claim.finish();
+  claim.settle("accepted");
   assert.equal(refs.claim("/repo", current), undefined, "a late completion cannot release a newer claim");
   const replacement = await select("serial");
   assert.ok(replacement && replacement.workbenchSessionId !== current.workbenchSessionId);
-  late.reject();
-  late.reject();
+  late.settle("rejected");
+  late.settle("rejected");
   assert.equal(await select("serial"), replacement);
   assert.equal(writes.filter(op => op === "release").length, 1);
   const earlier = refs.claim("/repo", replacement)!;
   const later = await select("serial");
   assert.ok(later);
-  refs.claim("/repo", later)!.finish();
-  earlier.reject();
-  earlier.finish();
+  refs.claim("/repo", later)!.settle("accepted");
+  earlier.settle("rejected");
+  earlier.settle("accepted");
   assert.equal(refs.displayId("/repo"), undefined, "the earlier refusal cannot revive a retired Home");
   const final = await select("graph");
   assert.ok(final);
   const removed = refs.claim("/repo", final)!;
   refs.forget("/repo");
-  removed.reject();
+  removed.settle("rejected");
   assert.equal(refs.displayId("/repo"), undefined);
   backend.abort();
   assert.equal(refs.claim("/repo", replacement), undefined);
   await assert.rejects(select("graph"), { name: "AbortError" });
+});
+
+test("the visible role can select and claim during another role's initial preparation", { timeout: 3000 }, async () => {
+  const { WorkbenchRefs } = await import("../src/features/conversation/application/workbenchRefs.ts");
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  let visible = "serial";
+  const base = { workbenchSessionId: "home:first", sessionBinding: "initial" };
+  const refs = new WorkbenchRefs(async body => {
+    if (body.operation === "open") { calls.push("open"); return base; }
+    if (body.operation !== "select" && body.operation !== "prepare") throw Error("unexpected write");
+    assert.equal(body.sessionBinding, "initial");
+    calls.push(body.operation + ":" + body.mode);
+    if (body.operation === "prepare") {
+      if (body.mode === "serial") { entered.resolve(); await release.promise; }
+      return null;
+    }
+    return { ...base, sessionBinding: body.mode };
+  }, new AbortController().signal);
+  const start = (mode: "serial" | "graph") => refs.select("/repo", {
+    mode, model: "local/first", thinkingLevel: "off",
+  }, 0, () => {}, "speculate", () => visible === mode);
+  const first = start("serial");
+  await entered.promise;
+  visible = "graph";
+  const graph = await start("graph");
+  assert.ok(graph);
+  refs.claim("/repo", graph)!.settle("accepted");
+  release.resolve();
+  assert.equal(await first, undefined);
+  assert.deepEqual(calls, ["open", "prepare:serial", "prepare:graph", "select:graph"]);
+  assert.equal(refs.displayId("/repo"), undefined);
+});
+
+test("a lost startup response cannot replay preparation on the same role", async () => {
+  const { WorkbenchRefs } = await import("../src/features/conversation/application/workbenchRefs.ts");
+  const lost = Object.assign(Error("unknown"), { outcomeUnknown: true });
+  const calls: string[] = [];
+  const refs = new WorkbenchRefs(async body => {
+    calls.push(body.operation);
+    if (body.operation === "prepare") throw lost;
+    return { workbenchSessionId: "home:first", sessionBinding: "initial" };
+  }, new AbortController().signal);
+  const start = (automatic: boolean) => refs.select("/repo", {
+    mode: "serial", model: "local/first", thinkingLevel: "off",
+  }, 0, () => {}, automatic ? "speculate" : "select");
+  await assert.rejects(start(true), error => error === lost);
+  await assert.rejects(start(false), error => error === lost);
+  assert.deepEqual(calls, ["open", "prepare"]);
+});
+
+test("selection and submission cannot both take the last ready binding", async () => {
+  const { WorkbenchRefs } = await import("../src/features/conversation/application/workbenchRefs.ts");
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const writes: string[] = [];
+  const refs = new WorkbenchRefs(async body => {
+    writes.push(body.operation);
+    if (body.operation === "select" && body.mode === "graph") {
+      entered.resolve();
+      await release.promise;
+      throw new Error("selection refused");
+    }
+    return { workbenchSessionId: "home:one", sessionBinding: body.operation };
+  }, new AbortController().signal);
+  const select = (mode: "serial" | "graph") => refs.select("/repo", {
+    mode, model: "test/a", thinkingLevel: "off",
+  }, 0, () => {});
+  const original = (await select("serial"))!;
+  const switching = select("graph");
+  await entered.promise;
+  assert.equal(refs.owns("/repo", original), false);
+  assert.equal(refs.claim("/repo", original), undefined);
+  release.resolve();
+  await assert.rejects(switching, /selection refused/);
+  assert.equal(refs.owns("/repo", original), true, "a definite refusal preserves the prior selection");
+
+  const queued = select("graph");
+  const claim = refs.claim("/repo", original)!;
+  assert.ok(claim);
+  assert.equal(await queued, undefined, "a queued write cannot rotate a synchronously claimed binding");
+  assert.deepEqual(writes, ["open", "select", "select"]);
+  claim.settle("rejected");
+  assert.equal(await select("serial"), original);
+
+  const obsolete = select("graph");
+  refs.claim("/repo", original)!.settle("rejected");
+  assert.equal(await obsolete, undefined, "an immediate refusal cannot revive a pre-claim selection");
+  assert.deepEqual(writes, ["open", "select", "select"]);
+});
+
+test("lost open cannot initialize twice and forgetting it cannot release a replacement", async () => {
+  const { WorkbenchRefs } = await import("../src/features/conversation/application/workbenchRefs.ts");
+  const lost = Object.assign(new Error("open reply lost"), { outcomeUnknown: true });
+  const leases: string[] = [], abandoned: string[][] = [];
+  const refs = new WorkbenchRefs(async body => {
+    if (body.operation === "abandon") { abandoned.push(body.leaseIds); return null; }
+    if (body.operation === "open") {
+      leases.push(body.leaseId);
+      if (leases.length === 1) throw lost;
+    }
+    return { workbenchSessionId: "home:replacement", sessionBinding: body.operation };
+  }, new AbortController().signal);
+  const select = () => refs.select("/repo", { mode: "serial", model: "test/a", thinkingLevel: "off" }, 0, () => {});
+  await assert.rejects(select(), error => error === lost);
+  await assert.rejects(select(), error => error === lost);
+  assert.equal(leases.length, 1);
+  refs.forget("/repo");
+  const current = (await select())!;
+  assert.equal(leases.length, 2);
+  assert.notEqual(leases[0], leases[1]);
+  assert.deepEqual(abandoned, [[leases[0]]]);
+  assert.ok(refs.owns("/repo", current));
+});
+
+test("a late selection after project deletion cannot replace another project or a reopened Home", async () => {
+  const { WorkbenchRefs } = await import("../src/features/conversation/application/workbenchRefs.ts");
+  const entered = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>();
+  const abandoned: string[][] = [], leases: string[] = [];
+  const refs = new WorkbenchRefs(async body => {
+    if (body.operation === "open") {
+      leases.push(body.leaseId);
+      return { workbenchSessionId: "home:" + leases.length, sessionBinding: "new" };
+    }
+    if (body.operation === "abandon") { abandoned.push(body.leaseIds); return null; }
+    assert.equal(body.operation, "select");
+    if (body.workbenchSessionId === "home:1") { entered.resolve(); await reply.promise; }
+    return { workbenchSessionId: body.workbenchSessionId, sessionBinding: "selected" };
+  }, new AbortController().signal);
+  const select = (repo: string) => refs.select(repo, { mode: "graph", model: "test/a", thinkingLevel: "off" }, 0, () => {});
+  const first = select("/a");
+  await entered.promise;
+  const other = (await select("/b"))!;
+  refs.forget("/a");
+  const next = (await select("/a"))!;
+  reply.resolve();
+  assert.equal(await first, undefined);
+  assert.ok(refs.owns("/a", next) && refs.owns("/b", other));
+  assert.deepEqual(abandoned, [[leases[0]]]);
+});
+
+test("the page observes lease snapshots, not the live set of Home owners", async () => {
+  const { WorkbenchRefs } = await import("../src/features/conversation/application/workbenchRefs.ts");
+  const leases: string[] = [];
+  const refs = new WorkbenchRefs(async body => {
+    if (body.operation === "open") leases.push(body.leaseId);
+    return { workbenchSessionId: "home:test", sessionBinding: body.operation };
+  }, new AbortController().signal);
+  const snapshots: Iterable<string>[] = [];
+  const unsubscribe = refs.watchLeases(ids => snapshots.push(ids));
+  const select = () => refs.select("/repo", { mode: "serial", model: "test/a", thinkingLevel: "off" }, 0, () => {});
+  const first = await select();
+  assert.ok(first);
+  refs.claim("/repo", first)!.settle("accepted");
+  unsubscribe();
+  await select();
+  assert.equal(leases.length, 2);
+  assert.deepEqual(snapshots.map(ids => [...ids]), [[], [leases[0]], []]);
 });
 
 test("workbench departure covers displaced claims and interactive disposal never waits on Pi", async () => {
@@ -111,12 +268,34 @@ test("workbench departure covers displaced claims and interactive disposal never
   const accepted = refs.claim("/project", (await select())!)!;
   const inFlight = refs.claim("/project", (await select())!)!;
   await select();
-  unknown.finish(false);
-  accepted.finish();
+  unknown.settle("unknown");
+  accepted.settle("accepted");
   refs.leave();
-  inFlight.reject();
+  inFlight.settle("rejected");
   refs.leave();
   assert.deepEqual(abandoned, [[leases[0]], [leases[1], leases[3], leases[4]]]);
+});
+
+test("a missing selection result preserves the display address but never grants a stale binding", async () => {
+  const { WorkbenchRefs } = await import("../src/features/conversation/application/workbenchRefs.ts");
+  const { CompletedWithoutResultError } = await import("../src/services/apiErrors.ts");
+  const writes: string[] = [];
+  const refs = new WorkbenchRefs(async body => {
+    writes.push(body.operation);
+    if (body.operation === "select" && body.mode === "graph") return null;
+    return { workbenchSessionId: "home:test", sessionBinding: body.operation };
+  }, new AbortController().signal);
+  const select = (mode: "graph" | "serial") => refs.select("/repo", {
+    mode, model: "test/a", thinkingLevel: "off",
+  }, 0, () => {});
+  const original = (await select("serial"))!;
+  await assert.rejects(select("graph"), CompletedWithoutResultError);
+  assert.equal(refs.displayId("/repo"), original.workbenchSessionId);
+  assert.equal(refs.owns("/repo", original), false);
+  assert.equal(refs.claim("/repo", original), undefined);
+  await assert.rejects(select("serial"), CompletedWithoutResultError);
+  refs.forget("/repo");
+  assert.deepEqual(writes, ["open", "select", "select", "abandon"]);
 });
 
 test("workbench remount does not replay an unconfirmed selection", async () => {

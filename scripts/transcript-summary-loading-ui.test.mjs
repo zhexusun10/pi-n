@@ -131,7 +131,7 @@ test("collapsed summary rows with raw ranges hydrate only the clicked group with
       },
     }),
     JSON.stringify({ type: "tool_execution_start", toolCallId: "shot", toolName: "read", args: { path: "shot.png" } }),
-    JSON.stringify({ type: "tool_execution_end", toolCallId: "shot", toolName: "read",
+    JSON.stringify({ type: "tool_execution_end", toolCallId: "shot", toolName: "read", isError: false,
       result: { content: [{ type: "image", omitted: true, piNReadImageId: "c".repeat(40) }] },
       piNBodyOmitted: true, piNRawRange: [3200, 3800] }),
     JSON.stringify({

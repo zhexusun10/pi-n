@@ -25,8 +25,7 @@ import { ComposerNotice } from "./ComposerNotice";
 import { SessionDisplay, SessionPanel, SessionStatus } from "./SessionDisplay";
 import { ComposerModelSelector } from "./ComposerModelSelector";
 import { ComposerTools } from "./prompt-input/ComposerTools";
-import { ImagePreviewModal } from "../modals/ImagePreviewModal";
-import { LazyScopedModelsModal } from "../modals/lazyDialogs";
+import { LazyImagePreviewModal, LazyScopedModelsModal } from "../modals/lazyDialogs";
 import { ImageContextMenu } from "./ImageContextMenu";
 import type { ContextMenuAnchor } from "./context-menu";
 import { prepareSubmission } from "./prompt-input/prepareSubmission";
@@ -1205,7 +1204,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
             onClose={() => setImageMenu(null)}
           />
         )}
-        <ImagePreviewModal
+        <LazyImagePreviewModal
           images={composerPreviewImages}
           index={previewIndex}
           onChangeIndex={setPreviewIndex}

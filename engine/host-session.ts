@@ -1,7 +1,7 @@
 // Only a host-created session enters this composition point. Its queues,
 // tool loops, retries and subscribers share the lifetime of the same session.
 import { openingAdmission } from './execution-host.ts';
-import { contentText, getPromptCacheTtlMs, type AgentSession, type AssistantMessage } from './pi-compat.ts';
+import { contentText, getPromptCacheTtlMs, writeRawStdout, type AgentSession, type AssistantMessage } from './pi-compat.ts';
 import { bindPiQueue, interceptLoadout, piNestedTools } from './pi-session-compat.ts';
 import { reasoningDrop } from './contracts/reasoning-notice.ts';
 import { createSessionOwner } from './session-owner.ts';
@@ -22,16 +22,74 @@ export type HostBinding = {
   initiallyParked?: boolean;
   retries?: boolean;
   bindCommands?: (session: AgentSession) => void;
+  retireWriter?: (manager: AgentSession['sessionManager']) => void;
 };
 const scopedSessions = new WeakSet<AgentSession>();
 
 // A settlement hint can veto eviction, never authorize it. Extensions
 // can start servers later, including from a parked command or timer.
+function sourceHost() {
+  return process.env.PI_N_EXECUTION_KIND === 'source' &&
+    (process.env.PI_N_MODE === 'planner' || process.env.PI_N_AGENT_KIND === 'node' || process.env.PI_N_AGENT_KIND === 'serial');
+}
+
 function canEvictAgent() {
-  if (process.env.PI_N_AGENT_KIND !== 'serial') return false;
+  if (!sourceHost()) return false;
   try {
     return !process.getActiveResourcesInfo().some(name =>
       /^(?:TCPServerWrap|PipeServerWrap|UDPWrap|FSEventWrap|StatWatcher)$/.test(name));
+  } catch { return false; }
+}
+
+// Keep the synchronous inspection local: no DNS lookups, environment
+// snapshot or change to the extension's own diagnostic settings.
+function serviceInventory() {
+  const report = process.report as typeof process.report & { excludeNetwork: boolean };
+  const { excludeEnv, excludeNetwork } = report;
+  try {
+    report.excludeEnv = report.excludeNetwork = true;
+    return report.getReport() as {
+      libuv: { type: string; is_active: boolean; is_referenced?: boolean;
+        localEndpoint?: unknown; remoteEndpoint?: unknown }[];
+      workers: unknown[];
+    };
+  } finally {
+    report.excludeNetwork = excludeNetwork;
+    report.excludeEnv = excludeEnv;
+  }
+}
+
+// The lightweight settlement hint omits unref'ed listeners. At an actual
+// eviction or retired-parent probe, inspect libuv and workers as well.
+// Neither the report nor any environment or handle metadata leaves Pi.
+function confirmNoServices() {
+  if (!canEvictAgent()) return false;
+  try {
+    const { libuv, workers } = serviceInventory();
+    if (!Array.isArray(libuv) || !libuv.some(h => h.type === 'loop') ||
+        !Array.isArray(workers) || workers.length) return false;
+    for (const handle of libuv) {
+      if (typeof handle.is_active !== 'boolean') return false;
+      if (!handle.is_active) continue;
+      if (handle.type === 'pipe' && handle.localEndpoint === null) continue; // RPC stdio
+      // An unreferenced HTTP pool connection has a peer. A listening
+      // handle never does, even if the extension called server.unref().
+      if (handle.type === 'tcp' && handle.remoteEndpoint && handle.is_referenced === false) continue;
+      if (!['async', 'timer', 'check', 'idle', 'prepare', 'signal', 'loop'].includes(handle.type)) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
+// Only for a fenced source writer with no descendants. Never close
+// stdin or force exit: referenced timers, jobs and I/O still keep Node alive.
+function releaseRetired() {
+  if (!confirmNoServices()) return false;
+  try {
+    const input = process.stdin;
+    if (!('unref' in input) || typeof input.unref !== 'function') return false;
+    input.unref();
+    return true;
   } catch { return false; }
 }
 
@@ -46,7 +104,17 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
   const queue = bindSessionQueue(session, { bindPiQueue, contentText }, {
     admission: startup.admission,
     initiallyParked: host.initiallyParked,
-    canEvictAgent,
+    residentRole: process.env.PI_N_MODE === 'planner' || process.env.PI_N_AGENT_KIND === 'node'
+      ? 'attempt' : process.env.PI_N_AGENT_KIND === 'serial' ? 'direct' : undefined,
+    canEvictAgent: confirmNoServices,
+    releaseRetired,
+    retireWriter() {
+      if (!host.retireWriter || !sourceHost()) throw new Error('Expected a source host');
+      // Revoke both durable writes and future model admissions synchronously
+      // before the receipt. Do not dispose the extension's running services.
+      host.retireWriter(session.sessionManager);
+      startup.dispose();
+    },
     opening: openingAdmission(process.env.PI_N_MODE, process.env.PI_N_NODE_EXECUTION_ID,
       process.env.PI_N_CONTINUE_INTERRUPTED === 'true'),
     transport: () => host.transport,
@@ -119,10 +187,23 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
     const bindPi = (context = ui || sourceUi) => bindExtensions.call(session, {
       ...bindings, uiContext: context, mode: embedded ? 'tui' : bindings.mode,
     });
+    const started = initialRpc && embedded && host.bindCommands && process.env.PI_N_RUNTIME_TRACE === '1'
+      ? performance.now() : undefined;
     if (initialRpc && ui && !process.stdin.listenerCount('data')) {
       await bindStartupUi(ui, bindPi, active?.terminal, active?.retired);
     } else {
       await bindPi();
+    }
+    if (started !== undefined) {
+      const elapsed = (from: string, to: string) => {
+        const begin = performance.getEntriesByName('pi-n:' + from, 'mark')[0];
+        const end = performance.getEntriesByName('pi-n:' + to, 'mark')[0];
+        return begin && end ? Math.round((end.startTime - begin.startTime) * 1000) : undefined;
+      };
+      writeRawStdout(JSON.stringify({ type: 'pi_n_trace', phase: 'bind_extensions',
+        nodeBeforeBindUs: Math.round(started * 1000), us: Math.round((performance.now() - started) * 1000),
+        verifyUs: elapsed('entry', 'verified'), importsUs: elapsed('import', 'loaded'),
+        prepareUs: elapsed('loaded', 'prepared'), flushUs: elapsed('prepared', 'flushed') }) + '\n');
     }
     if (ui && !active?.retired.aborted) initialRpc = false;
   });
@@ -207,7 +288,7 @@ function projectEvents(session: AgentSession, host: HostBinding, listener: Liste
     }
     // An extension can serve localhost from inside the agent itself. OS job
     // and process-group checks alone cannot distinguish that from an idle host.
-    if (event.type === 'agent_settled' && process.env.PI_N_AGENT_KIND === 'serial') {
+    if (event.type === 'agent_settled' && sourceHost()) {
       return listener({ ...event, piNAllowLru: canEvictAgent() } as typeof event);
     }
     if (event.type === 'message_start' && event.message.role === 'assistant') streamingAssistant = true;

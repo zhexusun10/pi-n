@@ -194,7 +194,7 @@ pub(super) fn session_ui(Request { body, .. }: Request<'_>) -> ApiResult<Value> 
 }
 
 pub(super) fn workbench_session(Request { body, .. }: Request<'_>) -> ApiResult<Value> {
-    if matches!(body["operation"].as_str(), Some("open" | "select")) {
+    if matches!(body["operation"].as_str(), Some("open" | "prepare" | "select")) {
         validate_command_repository(&body)?;
     }
     workbench(&body)

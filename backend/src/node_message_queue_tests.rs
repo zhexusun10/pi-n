@@ -57,7 +57,7 @@ fn existing_input_runtime(mode: &str) -> (TempDir, PathBuf, Runtime) {
 fn consume_input(runtime: &mut Runtime, job: &Job) {
     let mut prepared = job.clone();
     prepare_edit_job(runtime, &mut prepared);
-    assert!(prepared.session_fork.is_none());
+    assert!(prepared.fork_source().is_none());
     record_pi_turn(runtime, &prepared, "model already processed this turn");
 }
 
@@ -146,7 +146,7 @@ fn node_message_queue_unstarted_waits_for_dependencies_and_survives_restart() {
             .collect::<Vec<_>>(),
         ["first", "same", "same"]
     );
-    assert!(child.resume_execution_id.is_none() && child.session_fork.is_none());
+    assert!(child.session_origin().is_none() && child.fork_source().is_none());
     assert_eq!(claimed(&runtime.state, &child.execution.id).len(), 3);
     assert!(runtime.state.nodes["child"].pending_messages.is_empty());
     assert!(runtime.jobs().unwrap().is_empty());
@@ -172,7 +172,7 @@ fn node_message_queue_initial_input_survives_failure_before_pi_session() {
         job = runtime.jobs().unwrap().remove(0);
         assert_eq!(job.task, expected);
         assert_eq!(job.images.as_ref().unwrap()[0].data, "extra");
-        assert!(job.initial_recovery);
+        assert!(job.recovers_initial());
     }
     runtime
         .finish(&job.execution, Err("startup failed again".into()))
@@ -182,7 +182,7 @@ fn node_message_queue_initial_input_survives_failure_before_pi_session() {
         .intervene_with_images("task", "later input", Some(vec![image("later")]))
         .unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
-    assert!(retry.initial_recovery);
+    assert!(retry.recovers_initial());
     assert!(retry.task.starts_with("self-contained task"));
     assert_eq!(retry.task.matches("extra input").count(), 1);
     assert_eq!(retry.task.matches("later input").count(), 1);
@@ -215,10 +215,10 @@ fn node_input_recovery_private_followup_keeps_real_session_anchor_and_pending_in
         // A standalone turn keeps the node's isolation policy. Its history
         // forks from the delivered writer into a fresh private checkout.
         assert!(runtime.state.is_standalone(&failed.execution));
-        assert!(!failed.source_direct && failed.session_fork.is_some());
+        assert!(!failed.in_source() && failed.fork_source().is_some());
         if fork_created {
             prepare_edit_job(&mut runtime, &mut failed);
-            let anchor = failed.session_fork.as_ref().unwrap();
+            let anchor = failed.fork_source().unwrap();
             crate::session_branch::fork_session(
                 &runtime.root.join("sessions").join(&anchor.id),
                 &anchor.session_id,
@@ -246,14 +246,14 @@ fn node_input_recovery_private_followup_keeps_real_session_anchor_and_pending_in
             .unwrap();
         let retry = runtime.jobs().unwrap().remove(0);
         if fork_created {
-            assert!(retry.session_fork.is_none());
+            assert!(retry.fork_source().is_none());
             assert_eq!(
-                retry.resume_execution_id.as_deref(),
+                retry.session_origin(),
                 Some(failed.execution.id.as_str())
             );
         } else {
             assert_eq!(
-                retry.session_fork.as_ref().map(|fork| fork.id.as_str()),
+                retry.fork_source().map(|fork| fork.id.as_str()),
                 Some(first.id.as_str())
             );
         }
@@ -317,7 +317,7 @@ fn node_input_recovery_blocked_preparation_preserves_all_accepted_input() {
     );
     assert_eq!(retry.execution.session_id, first.execution.session_id);
     assert_eq!(
-        retry.resume_execution_id.as_deref(),
+        retry.session_origin(),
         Some(first.execution.id.as_str())
     );
     assert!(!runtime
@@ -498,7 +498,7 @@ fn node_input_recovery_does_not_replay_consumed_bound_input() {
         ["new"]
     );
     assert_eq!(retry.execution.session_id, first.execution.session_id);
-    assert!(!retry.initial_recovery);
+    assert!(!retry.recovers_initial());
 }
 
 #[test]
@@ -507,7 +507,7 @@ fn node_input_recovery_existing_session_keeps_unstarted_passive_turn() {
         for append_followup in [false, true] {
             let (_temp, _source, mut runtime) = existing_input_runtime(mode);
             let first = runtime.jobs().unwrap().remove(0);
-            assert_eq!(first.source_direct, mode != "private");
+            assert_eq!(first.in_source(), mode != "private");
             consume_input(&mut runtime, &first);
             runtime
                 .finish(
@@ -547,7 +547,7 @@ fn node_input_recovery_existing_session_keeps_unstarted_passive_turn() {
                 }
                 let retry = runtime.jobs().unwrap().remove(0);
                 assert!(
-                    !retry.is_continuation() && !retry.initial_recovery,
+                    !retry.is_continuation() && !retry.recovers_initial(),
                     "{mode}: resend only this unread turn"
                 );
                 assert_eq!(retry.execution.session_id, first.execution.session_id);
@@ -603,7 +603,7 @@ fn node_input_recovery_existing_session_does_not_prepend_consumed_directive() {
         for equal_text in [false, true] {
             let (_temp, _source, mut runtime) = existing_input_runtime(mode);
             let mut first = runtime.jobs().unwrap().remove(0);
-            assert_eq!(first.source_direct, mode != "private");
+            assert_eq!(first.in_source(), mode != "private");
             prepare_edit_job(&mut runtime, &mut first);
             finish_retained_turn(&mut runtime, &first);
             runtime
@@ -824,12 +824,12 @@ fn node_message_queue_batches_fifo_text_images_and_identical_turns() {
         runtime.pause(false).unwrap();
         let job = runtime.jobs().unwrap().remove(0);
         assert_eq!(job.execution.session_id, first.session_id);
-        assert_eq!(job.resume_execution_id.as_ref(), Some(&first.id));
-        assert!(job.session_fork.is_none());
+        assert_eq!(job.session_origin(), Some(first.id.as_str()));
+        assert!(job.fork_source().is_none());
         assert_eq!(job.execution.worktree, first.worktree);
         assert_eq!(job.execution.before, head);
-        assert_eq!(job.source_direct, route == "serial");
-        assert_eq!(job.inherit_workspace, route == "graph");
+        assert_eq!(job.in_source(), route == "serial");
+        assert_eq!(job.inherits_workspace(), route == "graph");
         let mut previous_end = 0;
         for text in texts {
             let position = job.task[previous_end..].find(text).unwrap() + previous_end;
@@ -999,7 +999,7 @@ fn node_message_queue_post_publication_keeps_source_direct_mode_across_restart()
     let mut runtime = Runtime::open(&root).unwrap();
     runtime.pause(false).unwrap();
     let job = runtime.jobs().unwrap().remove(0);
-    assert!(job.source_direct);
+    assert!(job.in_source());
     assert_eq!(Path::new(&job.execution.worktree), source);
     assert!(job.task.contains("source first") && job.task.contains("source second"));
     assert_eq!(runtime.state.phase, "followup");

@@ -20,15 +20,13 @@ fn node_edit_reserves_the_marker_before_touching_pi_and_recovers_the_same_writer
              BEGIN SELECT RAISE(ABORT,'edit denied'); END;"
         ).unwrap();
         let interrupt = |rt: &mut Runtime| {
-            rt.edit_node_with_commit(
-                "task", &e.id, &first.task, "replacement", None, None, None,
-                |rt, events| -> Result<(), String> {
+            rt.prepare_node_edit("task", &e.id, &first.task, "replacement", None, None, None)?
+                .apply_exclusive(rt, |rt, events| -> Result<(), String> {
                     assert_eq!(fs::read(&file).unwrap(), before, "marker visible before COMMIT");
                     rt.emit_outputs(events)?;
                     // Simulate loss of the publishing task immediately after COMMIT.
                     Err("publisher stopped".into())
-                },
-            )
+                })
         };
         assert!(interrupt(&mut runtime).unwrap_err().contains("edit denied"));
         assert!(runtime.store.load(&runtime.state.run_id).unwrap().pending_node_edit("task").is_none());
@@ -138,7 +136,7 @@ fn editing_an_earlier_serial_turn_branches_pi_and_supersedes_later_executions() 
     assert_eq!(edited.task, "edited second");
     assert_eq!(edited.execution.session_id, first.execution.session_id);
     assert_eq!(
-        edited.resume_execution_id.as_deref(),
+        edited.session_origin(),
         Some(first.execution.id.as_str())
     );
     assert_eq!(edited.execution.before, second.execution.before);
@@ -635,7 +633,7 @@ fn inherited_edits_cut_the_delivery_log_and_only_move_the_current_writer() {
     assert_eq!(marker["parentId"], "kept");
     let replacement = rt.jobs().unwrap().remove(0);
     assert_eq!(replacement.task, "selected");
-    assert_eq!(replacement.resume_execution_id.as_ref(), Some(&writer.id));
+    assert_eq!(replacement.session_origin(), Some(writer.id.as_str()));
     assert_eq!(replacement.execution.session_id, writer.session_id);
     let view = crate::snapshot_view::snapshot_metadata(&rt.state).unwrap();
     assert_eq!(view["executionHistory"]["prefixes"][0]["editable"], true);
@@ -694,7 +692,7 @@ fn inherited_edits_cut_the_delivery_log_and_only_move_the_current_writer() {
     assert_eq!(marker["data"]["fromId"], "replacement");
     assert_eq!(marker["parentId"], "user");
     let next = rt.jobs().unwrap().remove(0);
-    assert_eq!(next.resume_execution_id.as_ref(), Some(&writer.id));
+    assert_eq!(next.session_origin(), Some(writer.id.as_str()));
     assert_eq!(next.task, "kept");
     assert!(rt
         .store
@@ -1017,11 +1015,10 @@ fn editing_an_execution_opened_by_queued_node_messaged_replaces_that_claimed_eve
         .queue_waiting_node_message("worker", "queued follow-up", None, None, false)
         .unwrap());
     let queued_seq = runtime.state.events.last().unwrap().sequence;
-    runtime
-        .finish(&u1.execution, Ok((u1.execution.before.clone(), "u1".into())))
-        .unwrap();
+    finish_retained_turn(&mut runtime, &u1);
     let w1 = runtime.jobs().unwrap().remove(0);
     assert_eq!(w1.execution.node, "worker");
+    prepare_edit_job(&mut runtime, &w1);
     let session_dir = runtime.root.join("sessions").join(&w1.execution.id);
     fs::create_dir_all(&session_dir).unwrap();
     let file = session_dir.join(format!("test_{}.jsonl", w1.execution.session_id));
@@ -1156,7 +1153,7 @@ fn editing_a_running_node_stops_its_execution_and_branches_from_the_start() {
     assert_eq!(edited.task, "new goal");
     assert_eq!(edited.execution.session_id, first.execution.session_id);
     assert_eq!(
-        edited.resume_execution_id.as_deref(),
+        edited.session_origin(),
         Some(first.execution.id.as_str())
     );
     assert!(!runtime
@@ -1259,24 +1256,27 @@ fn editing_graph_node_uses_earlier_checkpoint_and_propagates_change() {
     runtime.approve().unwrap();
     let mut first = runtime.jobs().unwrap().remove(0);
     prepare_edit_job(&mut runtime, &mut first);
-    record_pi_turn(&mut runtime, &first, "first");
-    runtime
-        .finish(
-            &first.execution,
-            Ok((first.execution.before.clone(), "first".into())),
-        )
-        .unwrap();
+    // Preserve the unchanged checkpoint, including the required private
+    // environment evidence. An unsealed success is a failed worker.
+    let unchanged = |rt: &mut Runtime, job: &Job, answer: &str| {
+        record_pi_turn(rt, job, answer);
+        let e = &job.execution;
+        let input = rt.state.executions.iter().find(|attempt| attempt.id == e.id).unwrap().before.clone();
+        if let Some(store) = rt.environments().unwrap() {
+            let recorded = store.load_record_metadata(&e.id, "before").unwrap();
+            store.seal(Path::new(&e.worktree), &recorded, &input).unwrap();
+        }
+        rt.finish(e, Ok((input, answer.into()))).unwrap();
+        assert_eq!(rt.state.nodes[&e.node].status, "completed");
+    };
+    unchanged(&mut runtime, &first, "first");
     let child = runtime.jobs().unwrap().remove(0);
-    runtime
-        .finish(
-            &child.execution,
-            Ok((first.execution.before.clone(), "child".into())),
-        )
-        .unwrap();
+    prepare_edit_job(&mut runtime, &child);
+    unchanged(&mut runtime, &child, "child");
     runtime.intervene("parent", "later").unwrap();
     let mut later = runtime.jobs().unwrap().remove(0);
     prepare_edit_job(&mut runtime, &mut later);
-    if let Some(source) = &later.session_fork {
+    if let Some(source) = later.fork_source() {
         let dir = runtime.node_session_directory(&later.execution).unwrap();
         if crate::session_branch::find_session_path(&dir, &later.execution.session_id).unwrap().is_none() {
             crate::session_branch::fork_session(
@@ -1285,13 +1285,7 @@ fn editing_graph_node_uses_earlier_checkpoint_and_propagates_change() {
             ).unwrap();
         }
     }
-    record_pi_turn(&mut runtime, &later, "later");
-    runtime
-        .finish(
-            &later.execution,
-            Ok((first.execution.before.clone(), "later".into())),
-        )
-        .unwrap();
+    unchanged(&mut runtime, &later, "later");
     // The follow-up returned the same result, so the descendant stays valid.
     assert_eq!(runtime.state.nodes["child"].status, "completed");
     let placement = runtime.state.graph.nodes[0].isolated_workspace;
@@ -1337,21 +1331,15 @@ fn editing_graph_node_uses_earlier_checkpoint_and_propagates_change() {
         new_job.execution.worktree, first.execution.worktree,
         "a history edit cannot overwrite the unedited descendant's unpublished view"
     );
-    assert!(new_job.session_fork.as_ref().is_some_and(|writer| writer.id == later.execution.id)
+    assert!(new_job.fork_source().is_some_and(|writer| writer.id == later.execution.id)
         || new_job.execution.session_id == later.execution.session_id,
         "the replacement must descend from the active Pi writer");
     assert_eq!(new_job.execution.before, first.execution.before);
     assert_eq!(new_job.task, "edited parent");
     // The edited run changed the result, so the descendant recomputes.
-    runtime
-        .finish(
-            &new_job.execution,
-            Ok(("changed-parent".into(), "edited".into())),
-        )
-        .unwrap();
-    assert_eq!(
-        runtime.state.nodes["parent"].head.as_deref(),
-        Some("changed-parent")
-    );
+    prepare_edit_job(&mut runtime, &new_job);
+    let changed = finish_prepared_turn(&mut runtime, &new_job, "edited");
+    assert_ne!(changed, first.execution.before);
+    assert_eq!(runtime.state.nodes["parent"].head.as_deref(), Some(changed.as_str()));
     assert_eq!(runtime.state.nodes["child"].status, "dirty");
 }

@@ -497,6 +497,7 @@ fn search_scopes_to_workspace_and_searches_user_and_assistant_plain_text_only() 
         .append(
             &mut s1,
             EventKind::Invalidated {
+                prepared_session: None,
                 nodes: vec!["db-opt".into()],
                 target: "db-opt".into(),
                 instruction: "automated_feedback_only_word".into(),

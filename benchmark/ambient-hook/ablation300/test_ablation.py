@@ -30,7 +30,7 @@ class Design(unittest.TestCase):
 
     def test_single_edits_are_reversible_and_render_only_in_guide(self):
         folder='C:/项目甲/$1/ambient-hooks/alpha/one'
-        dest=dict(definitionPath=folder+'/hook.json',statusPath=folder+'/hook-status.json',
+        dest=dict(definitionPath=folder+'/hook.json',checkCommand='pi-n --check-hook 1 TEST',dataRoot=folder,
                   scriptsDirectory=folder+'/scripts',localData=folder+'/localData',referenceDirectory=folder+'/reference',
                   currentRunId='bound',currentMode='direct')
         ask='保留 @@CURRENT@@。\n'+f.life.ANCHOR+'\n'+f.change('example')[0]

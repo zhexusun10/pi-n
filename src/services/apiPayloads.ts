@@ -71,6 +71,7 @@ interface Refined {
   Visibility: Fields["Visibility"] & { changes: ModelVisibilityChange[]; cacheChanges?: CacheKeyChange[] };
   ExtensionSelection: Fields["ExtensionSelection"] & ExtensionOptions;
   SearchSettings: Fields["SearchSettings"] & { change: SearchChange };
+  WorkbenchPreparation: Fields["WorkbenchPreparation"] & { thinkingLevel?: App.ThinkingLevel };
   WorkbenchSelection: Fields["WorkbenchSelection"] & { thinkingLevel?: App.ThinkingLevel };
   FastStatus: Fields["FastStatus"] & (NoWorkbench | (Wire.WorkbenchSessionRef & { runId?: never; sessionId?: never }));
   ExtensionCatalog: Fields["ExtensionCatalog"] & (NoWorkbench | (WorkbenchTarget & NoSavedSession & {

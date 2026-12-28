@@ -14,10 +14,26 @@ const json = path => JSON.parse(readFileSync(path, 'utf8'));
 const hash = path => createHash('sha256').update(readFileSync(path)).digest('hex');
 export const profileDirectory = root => join(root, 'engine/pi-dependencies');
 
-export function dependencyManifest(root, { includeDev = true } = {}) {
+// Use the same trusted bytes for the reviewed profile, the runtime subset
+// and workspace bindings. Never source these from the copy being inspected.
+function readWorkspace(root) {
   const source = join(root, 'pi');
   const upstream = json(join(source, 'package.json'));
-  const packages = corePackages.map(directory => json(join(source, 'packages', directory, 'package.json')));
+  const bindings = new Map();
+  const packages = corePackages.map(directory => {
+    const raw = readFileSync(join(source, 'packages', directory, 'package.json'));
+    const pkg = JSON.parse(raw.toString('utf8'));
+    bindings.set(`node_modules/${pkg.name}`, createHash('sha256').update(raw).digest('hex'));
+    return pkg;
+  });
+  return { upstream, packages, bindings };
+}
+
+export function dependencyManifest(root, { includeDev = true } = {}) {
+  return buildManifest(readWorkspace(root), includeDev);
+}
+
+function buildManifest({ upstream, packages }, includeDev) {
   const version = packages.at(-1).version;
   const internal = new Set(packages.map(pkg => pkg.name));
   const dependencies = {};
@@ -54,7 +70,11 @@ export function dependencyManifest(root, { includeDev = true } = {}) {
 }
 
 export function computeRuntimeDependencyKeys(root, lock) {
-  const runtimeManifest = dependencyManifest(root, { includeDev: false });
+  return runtimeKeys(readWorkspace(root), lock);
+}
+
+function runtimeKeys(workspace, lock) {
+  const runtimeManifest = buildManifest(workspace, false);
   const resolveInLock = (fromKey, depName) => {
     let current = fromKey;
     while (true) {
@@ -65,26 +85,19 @@ export function computeRuntimeDependencyKeys(root, lock) {
       current = idx === -1 ? '' : current.slice(0, idx);
     }
   };
+  // Set iteration visits newly added dependencies once, including cycles.
   const visited = new Set();
-  const queue = [];
   for (const name of Object.keys(runtimeManifest.dependencies)) {
     const resolved = resolveInLock('', name);
     if (!resolved) throw new Error(`Missing runtime Pi dependency in lockfile: ${name}`);
-    if (!visited.has(resolved)) {
-      visited.add(resolved);
-      queue.push(resolved);
-    }
+    visited.add(resolved);
   }
-  while (queue.length > 0) {
-    const key = queue.shift();
+  for (const key of visited) {
     const entry = lock.packages[key];
     const deps = { ...entry.dependencies, ...entry.optionalDependencies, ...entry.peerDependencies };
     for (const depName of Object.keys(deps)) {
       const resolved = resolveInLock(key, depName);
-      if (resolved && !visited.has(resolved)) {
-        visited.add(resolved);
-        queue.push(resolved);
-      }
+      if (resolved) visited.add(resolved);
     }
   }
   return visited;
@@ -112,7 +125,8 @@ export function verifyDependencyProfile(root) {
   const manifestRaw = readFileSync(join(profile, 'package.json'));
   const lockRaw = readFileSync(join(profile, 'package-lock.json'));
   const manifest = JSON.parse(manifestRaw.toString('utf8'));
-  if (JSON.stringify(manifest) !== JSON.stringify(dependencyManifest(root))) throw new Error('Pi dependency profile differs from the reviewed upstream dependencies; regenerate and review it');
+  const workspace = readWorkspace(root);
+  if (JSON.stringify(manifest) !== JSON.stringify(buildManifest(workspace, true))) throw new Error('Pi dependency profile differs from the reviewed upstream dependencies; regenerate and review it');
   const lock = JSON.parse(lockRaw.toString('utf8'));
   if (lock.lockfileVersion !== 3 || lock.name !== manifest.name || lock.version !== manifest.version ||
       JSON.stringify(lock.packages?.['']?.dependencies) !== JSON.stringify(manifest.dependencies)) {
@@ -135,7 +149,7 @@ export function verifyDependencyProfile(root) {
     packageJsonSha256: createHash('sha256').update(manifestRaw).digest('hex'),
     packageLockSha256: createHash('sha256').update(lockRaw).digest('hex'),
   };
-  return { manifest, lock, hashes };
+  return { manifest, lock, hashes, workspace };
 }
 
 export function verifyPiDependencies(root, { installationRoot = root, profileCache } = {}) {
@@ -143,18 +157,17 @@ export function verifyPiDependencies(root, { installationRoot = root, profileCac
   // an inspected cache supplies only the installed dependency metadata.
   const verifiedProfile = profileCache?.profile ?? verifyDependencyProfile(root);
   if (profileCache) profileCache.profile = verifiedProfile;
-  const { manifest, lock } = verifiedProfile;
-  const expectedHashes = verifiedProfile.hashes ?? dependencyProfileHashes(root);
+  const { manifest, lock, hashes: expectedHashes, workspace } = verifiedProfile;
+  const internal = workspace.bindings;
   const runtimeOnly = verifiedProfile.runtimeOnly ?? isTrustedRuntimeOnlyInstallation(root);
   verifiedProfile.runtimeOnly = runtimeOnly;
   const expectedMarker = runtimeOnly
     ? { ...expectedHashes, mode: PI_DEPENDENCIES_MODE_RUNTIME_ONLY }
     : expectedHashes;
   const allowedPackageKeys = runtimeOnly
-    ? (verifiedProfile.runtimeKeys ??= computeRuntimeDependencyKeys(root, lock))
+    ? (verifiedProfile.runtimeKeys ??= runtimeKeys(workspace, lock))
     : null;
   const source = join(installationRoot, 'pi');
-  const expectedSource = join(root, 'pi');
   const modules = join(source, 'node_modules');
   const markerPath = join(modules, '.pi-n-pi-dependencies.json');
   let markerRaw;
@@ -163,12 +176,6 @@ export function verifyPiDependencies(root, { installationRoot = root, profileCac
   if (JSON.stringify(JSON.parse(markerRaw)) !== JSON.stringify(expectedMarker)) {
     throw new Error('Pi dependencies are missing or use an unreviewed install; run npm run pi:setup');
   }
-  const internal = verifiedProfile.internal ?? new Map(corePackages.map(directory => {
-    const raw = readFileSync(join(expectedSource, 'packages', directory, 'package.json'));
-    const pkg = JSON.parse(raw.toString('utf8'));
-    return [`node_modules/${pkg.name}`, createHash('sha256').update(raw).digest('hex')];
-  }));
-  verifiedProfile.internal = internal;
   for (const [path, entry] of Object.entries(lock.packages)) {
     if (!path) continue;
     if (allowedPackageKeys && !allowedPackageKeys.has(path)) continue;

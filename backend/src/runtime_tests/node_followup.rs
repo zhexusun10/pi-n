@@ -110,7 +110,7 @@ fn intervention_continues_the_previous_result_in_place() {
     assert_eq!(followup.execution.worktree, path.to_string_lossy());
     assert_eq!(followup.execution.session_id, session_id);
     assert_eq!(
-        followup.resume_execution_id.as_deref(),
+        followup.session_origin(),
         Some(first_execution_id.as_str())
     );
 }
@@ -153,7 +153,7 @@ fn serial_followup_resumes_completed_pi_session_with_images_after_settlement() {
         serde_json::to_value(&next.images).unwrap(),
         serde_json::to_value(&images).unwrap()
     );
-    assert_eq!(next.resume_execution_id, Some(first.execution.id));
+    assert_eq!(next.session_origin(), Some(first.execution.id.as_str()));
     assert_eq!(next.execution.session_id, first.execution.session_id);
     assert_eq!(next.execution.worktree, first.execution.worktree);
 }
@@ -223,12 +223,12 @@ fn messaging_a_failed_node_resumes_its_session_without_a_successful_result() {
             assert_ne!(next.execution.id, failed.execution.id);
             assert_eq!(next.execution.attempt, 2);
             assert!(
-                !next.initial_recovery,
+                !next.recovers_initial(),
                 "a persisted conversation is resumed instead of restarted"
             );
             assert_eq!(next.execution.session_id, failed.execution.session_id);
             assert_eq!(next.execution.worktree, failed.execution.worktree);
-            assert_eq!(next.resume_execution_id, Some(failed.execution.id.clone()));
+            assert_eq!(next.session_origin(), Some(failed.execution.id.as_str()));
             assert_eq!(runtime.state.executions[0].status, "failed");
             assert!(runtime.state.executions[0].after.is_none());
             runtime
@@ -258,11 +258,11 @@ fn failed_start_followup_restarts_the_task_in_the_retained_session_slot() {
     runtime.intervene("task", "continue your work").unwrap();
     let next = runtime.jobs().unwrap().remove(0);
     assert!(
-        next.initial_recovery,
+        next.recovers_initial(),
         "a missing conversation restarts the first turn in the retained slot"
     );
     assert!(!next.is_continuation());
-    assert_eq!(next.resume_execution_id, Some(failed.execution.id.clone()));
+    assert_eq!(next.session_origin(), Some(failed.execution.id.as_str()));
     assert_eq!(next.execution.session_id, failed.execution.session_id);
     assert_eq!(next.execution.worktree, failed.execution.worktree);
     assert_eq!(
@@ -293,8 +293,8 @@ fn editing_a_failed_start_opening_turn_replaces_the_task_without_branching() {
         .unwrap();
     assert_eq!(runtime.state.graph.nodes[0].task, "edited task");
     let next = runtime.jobs().unwrap().remove(0);
-    assert!(next.initial_recovery);
-    assert_eq!(next.resume_execution_id, Some(failed.execution.id.clone()));
+    assert!(next.recovers_initial());
+    assert_eq!(next.session_origin(), Some(failed.execution.id.as_str()));
     assert_eq!(next.execution.session_id, failed.execution.session_id);
     assert_eq!(
         next.task, "edited task",
@@ -348,18 +348,17 @@ fn failed_preflight_edit_requires_a_genuinely_unwritten_session() {
     let mut jobs = runtime.jobs().unwrap();
     assert_eq!(jobs.len(), 1, "{:?}", runtime.state.nodes["task"].error);
     let mut retry = jobs.remove(0);
-    assert!(retry.initial_recovery);
+    assert!(retry.recovers_initial());
     assert!(!retry.history_edit);
-    assert_eq!(retry.environment_input, first.environment_input);
+    assert_eq!(retry.plan.environment.selected, first.plan.environment.selected);
     assert_eq!(retry.task, "replacement");
     assert_eq!(retry.execution.session_id, e.session_id);
-    assert_eq!(retry.resume_execution_id.as_ref(), Some(&e.id));
+    assert_eq!(retry.session_origin(), Some(e.id.as_str()));
     let root = runtime.root.clone();
     assert_admitted_source(&mut runtime, &mut retry);
     let result = perform(
         &retry,
         &root,
-        &[],
         |_| panic!("unverified writer received input"),
         |head| {
             runtime.emit(EventKind::Prepared { execution_id: retry.execution.id.clone(), head })?;
@@ -418,8 +417,8 @@ fn editing_a_failed_start_followup_keeps_the_node_task() {
         )
         .unwrap();
     let next = runtime.jobs().unwrap().remove(0);
-    assert!(next.initial_recovery);
-    assert_eq!(next.resume_execution_id, Some(first.execution.id.clone()));
+    assert!(next.recovers_initial());
+    assert_eq!(next.session_origin(), Some(first.execution.id.as_str()));
     assert_eq!(next.execution.session_id, first.execution.session_id);
     assert_eq!(next.task, "self-contained task\nkeep going");
 }
@@ -449,7 +448,7 @@ fn messaging_a_failed_followup_keeps_the_original_session_and_last_result() {
     let failed = runtime.jobs().unwrap().remove(0);
     assert_eq!(failed.execution.session_id, first.execution.session_id);
     assert_eq!(failed.execution.worktree, first.execution.worktree);
-    assert_eq!(failed.resume_execution_id.as_ref(), Some(&first.execution.id));
+    assert_eq!(failed.session_origin(), Some(first.execution.id.as_str()));
     runtime
         .finish(&failed.execution, Err("Provider failed".into()))
         .unwrap();
@@ -462,7 +461,7 @@ fn messaging_a_failed_followup_keeps_the_original_session_and_last_result() {
     assert_eq!(next.task, "second turn\n\ntry again");
     assert_eq!(next.execution.session_id, failed.execution.session_id);
     assert_eq!(next.execution.worktree, failed.execution.worktree);
-    assert_eq!(next.resume_execution_id, Some(first.execution.id));
+    assert_eq!(next.session_origin(), Some(first.execution.id.as_str()));
     assert_eq!(runtime.state.executions[1].status, "failed");
 }
 
@@ -507,7 +506,7 @@ fn mid_run_completed_node_message_keeps_worktree_semantics() {
     assert_ne!(runtime.state.phase, "completed");
     runtime.intervene("parent", "again").unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
-    assert!(!retry.source_direct);
+    assert!(!retry.in_source());
     assert_ne!(Path::new(&retry.execution.worktree), source);
 }
 

@@ -42,14 +42,12 @@ def render(draft, arm, description, selected=False):
     return result.stdout
 
 
-def inputs(archived=False):
+def inputs():
     hashes = trace_trial.inputs()
     for p in [HERE / name for name in ("collect.py","astra_profile.py","PROTOCOL.md","baseline.zh.txt","renderer.ts.txt")]:
         hashes[p.relative_to(ROOT).as_posix()] = sample.digest(p)
     for original, frozen in [("ambientHook.zh.txt","baseline.zh.txt"), ("ambientHook.ts","renderer.ts.txt")]:
         key = "src/services/"+original
-        if archived:
-            hashes[key] = sample.digest(HERE / frozen)
         require(hashes[key] == sample.digest(HERE / frozen), "product changed")
     return hashes
 

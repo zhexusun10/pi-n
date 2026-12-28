@@ -10,6 +10,8 @@ pub(crate) const FILE_EVIDENCE: &str = "pi-n:tool-file-evidence:v1";
 pub(crate) const CONTROL_PREFIX: &str = "\0pi-n-v1:";
 pub(crate) const RESERVED: &str = "\0pi-n-";
 pub(crate) const HOME_OPENING: &str = "pi_n_home_opening";
+pub(crate) const BIND_HOME: &str = "pi_n_bind_home";
+pub(crate) const HOME_BOOTSTRAP: &str = "pi_n_home_bootstrap";
 pub(crate) const STARTUP_DISMISS: &str = "pi_n_startup_dismiss";
 pub(crate) const EDITOR_EVENT: &str = "pi_n_editor";
 pub(crate) const TUI_EVENT: &str = "pi_n_tui";
@@ -65,6 +67,9 @@ macro_rules! commands {
 commands! {
     Text => "text" { text: text => "text", literal: flag => "literal" },
     NodeTurn => "nodeTurn" { text: text => "text", literal: flag => "literal", turn_id: uuid => "turnId" },
+    // One frame seals the Direct resident's queue reservation and supplies
+    // the immutable turn. No gate-open interval precedes the real prompt.
+    ReservedNodeTurn => "reservedNodeTurn" { reservation_id: uuid => "reservationId", text: text => "text", literal: flag => "literal", turn_id: uuid => "turnId" },
     PlannerRework => "plannerRework" { text: text => "text", literal: flag => "literal", note: note => "note", request_id: queueId => "requestId" },
     PlannerReview => "plannerReview" { text: note => "text" },
     Feedback => "feedback" { text: text => "text", delivery_id: uuid => "deliveryId", turn_id: uuid => "turnId" },
@@ -75,6 +80,12 @@ commands! {
     Refresh => "refresh" {},
     Park => "park" {},
     CheckEviction => "checkEviction" {},
+    // One-way, idempotent writer fence for a serving source parent. Not a turn.
+    RetireWriter => "retireWriter" { session_id: text => "sessionId" },
+    // Only a consumed, failed launch may discard its own suspended call.
+    DiscardWriter => "discardWriter" { session_id: text => "sessionId" },
+    // Authorize a retired parent to release its RPC keepalive, not to run.
+    ReleaseRetired => "releaseRetired" { session_id: text => "sessionId" },
     Editor => "editor" { id: uuid => "id", request: object => "request" },
     Tui => "tui" { request: object => "request" },
     ResidentCommand => "residentCommand" { text: text => "text" },
@@ -213,7 +224,7 @@ fn descriptor() -> Value {
         "tui": TUI_EVENT,
         "roles": ["node", "planner", "merger"],
         "opening": {"feedback":"nodeExecution", "continue":["node", "planner"], "singleUse":true,
-            "home": HOME_OPENING},
+            "home": HOME_OPENING, "bindHome": BIND_HOME, "bootstrap": HOME_BOOTSTRAP},
         "tool": {"execution":["completed","failed","timed_out"],
             "processing":["unchanged","cleared","rejected","failed"], "verdict":["completed","failed"]},
         "job": {"event":"pi_n_bash_result", "identity":["toolCallId","jobId","toolName"],

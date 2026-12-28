@@ -224,7 +224,7 @@ struct RunBinding {
 
 impl crate::runtime::RunBinding for RunBinding {
     #[cfg(not(feature = "fixture"))]
-    fn retain_first_turn(&self, retain: bool) {
+    fn retain_launches(&self, retain: bool) {
         // The primary already owns these pins. Pinning it would create a cycle.
         if self.owner.ptr_eq(&self.registry.primary) { return; }
         let (Some(pins), Some(owner)) = (self.registry.hot.upgrade(), self.owner.upgrade()) else {
@@ -386,6 +386,19 @@ fn lookup_contention<T>(error: TryLockError<T>) -> ApiError {
     match error {
         TryLockError::WouldBlock => ApiError::lookup_busy(),
         TryLockError::Poisoned(error) => error.into(),
+    }
+}
+
+// Inspect pending launches, not all history. Never enter Runtime with
+// the pin mutex held: taking the binding relinquishes its own pin.
+#[cfg(not(feature = "fixture"))]
+pub(super) fn reap_exited_launches(primary: &Arc<Service>) {
+    let Some(pins) = known_context(primary).and_then(|registry| registry.hot.upgrade()) else { return };
+    let children = pins.launching.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for service in std::iter::once(primary).chain(&children) {
+        if let Ok(mut runtime) = service.runtime.try_lock() {
+            runtime.reap_exited_launches();
+        }
     }
 }
 

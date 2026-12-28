@@ -1,7 +1,7 @@
 //! Pure projection of node turns. Only the journal owns payload bytes.
 //! Execution IDs locate attempts; receipt identity and delivery belong to
 //! the immutable turn. Neither worker failures nor workspace state is input.
-use super::{Event, EventKind, Execution, ImageAttachment, Snapshot};
+use super::{Event, EventKind, Execution, ImageAttachment, Snapshot, WorkbenchInput};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -20,6 +20,13 @@ pub(crate) enum InputDelivery {
     Deferred { decision: usize },
     Delivered,
     Completed,
+}
+
+/// A journal claim is a requirement, never a live launch capability.
+#[derive(Clone, Copy)]
+pub(crate) enum OpeningClaim<'a> {
+    Home(WorkbenchInput),
+    Saved { session: &'a str, ticket: &'a str },
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +58,8 @@ pub struct NodeTurns {
     continuations: BTreeMap<String, String>,
     activity: BTreeSet<String>,
     last_progress: BTreeMap<String, usize>,
+    // Event position, never a second copy of a prompt or a process handle.
+    prepared_calls: BTreeMap<String, usize>,
     pending_binding: Option<usize>,
     error: Option<&'static str>,
 }
@@ -244,6 +253,9 @@ impl NodeTurns {
             return;
         }
         match event {
+            Invalidated { target, prepared_session: Some(_), .. } => {
+                self.prepared_calls.insert(target.clone(), position);
+            }
             NodeInputBound { .. } | NodeInputRetried { .. } => {
                 self.pending_binding = Some(position)
             }
@@ -463,6 +475,44 @@ impl Snapshot {
             images: images.as_deref(),
             literal_slash: *literal_slash,
         })
+    }
+
+    /// The initial Direct input follows retry edges, not the most recent
+    /// execution. Later prepared calls use the original message claim.
+    pub(crate) fn opening_claim(&self, node: &str) -> Option<(OpeningClaim<'_>, Option<&Execution>)> {
+        if let Some((session, ticket, owner)) = self.prepared_call(node) {
+            return Some((OpeningClaim::Saved { session, ticket }, owner));
+        }
+        if node != "task" || self.plan_type.as_deref() != Some("serial") { return None; }
+        let claim = OpeningClaim::Home(self.planning.as_ref()?.workbench_input?);
+        let Some(mut owner) = self.executions.first() else {
+            return Some((claim, None));
+        };
+        while let Some(next) = self.next_input(owner) { owner = next; }
+        match self.node_turns.delivery(&owner.id) {
+            Some(InputDelivery::Delivered | InputDelivery::Completed) => None,
+            _ => Some((claim, Some(owner))),
+        }
+    }
+
+    /// Follow the original queue claim, including retries that reference
+    /// the immutable turn without taking its messages a second time.
+    pub(crate) fn prepared_call(&self, node: &str) -> Option<(&str, &str, Option<&Execution>)> {
+        let event = self.events.get(*self.node_turns.prepared_calls.get(node)?)?;
+        let EventKind::Invalidated {
+            prepared_session: Some(session), request_id: Some(ticket), target, ..
+        } = &event.kind else { return None };
+        let state = self.nodes.get(node)?;
+        if target != node { return None; }
+        if state.pending_messages.iter().any(|m| m.sequence == event.sequence) {
+            return Some((session, ticket, None));
+        }
+        let owner = self.latest_attempt(node)?;
+        let turn = self.node_turns.owned(&owner.id)?;
+        if matches!(turn.delivery, InputDelivery::Completed | InputDelivery::Delivered) { return None; }
+        let EventKind::Started { message_sequences: Some(claims), .. } =
+            &self.events.get(turn.payload + 1)?.kind else { return None };
+        claims.contains(&event.sequence).then_some((session, ticket, Some(owner)))
     }
 
     pub(crate) fn deferred_seal(&self, id: &str) -> Result<Option<&[u8; 20]>, String> {

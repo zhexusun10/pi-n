@@ -16,10 +16,10 @@ fn shared_workspaces_do_not_require_snapshots_or_environments_at_any_width() {
             assert_eq!(jobs.len(), count);
             for job in &jobs {
                 assert_eq!(Path::new(&job.execution.worktree), source);
-                assert!(job.source_direct);
+                assert!(job.in_source());
                 assert!(job.expected_source_head.is_empty());
                 assert!(job.config.environment.is_none());
-                assert!(job.environment_input.is_none());
+                assert!(job.plan.environment.selected.is_none());
             }
             if count >= 2 {
                 assert_ne!(jobs[0].execution.session_id, jobs[1].execution.session_id);
@@ -115,10 +115,10 @@ fn shared_source_dispatches_ready_children_while_unrelated_sibling_runs() {
             assert_eq!(runtime.state.nodes["landing"].status, "running");
             assert_eq!(runtime.state.nodes["integration"].status, "waiting");
             assert_eq!(runtime.state.isolated_workspaces, Some(false));
-            assert!(children.iter().all(|job| job.source_direct
+            assert!(children.iter().all(|job| job.in_source()
                 && Path::new(&job.execution.worktree) == source
                 && job.config.environment.is_none()
-                && job.environment_input.is_none()));
+                && job.plan.environment.selected.is_none()));
             assert!(
                 runtime.jobs().unwrap().is_empty(),
                 "never dispatch a live node twice"
@@ -181,7 +181,7 @@ fn shared_dispatch_reuses_admission_but_revalidates_before_worker_launch() {
                 1,
                 "one source admission per dispatch, not per node or completed ancestor"
             );
-            assert!(jobs.iter().all(|job| job.source_direct
+            assert!(jobs.iter().all(|job| job.in_source()
                 && Path::new(&job.execution.worktree) == source
                 && job.expected_source_head.is_empty()));
             jobs
@@ -217,7 +217,6 @@ fn shared_dispatch_reuses_admission_but_revalidates_before_worker_launch() {
         let result = perform(
             &join,
             &runtime.root,
-            &[],
             |_| {},
             |_| panic!("invalid source reached Prepared"),
         );
@@ -259,9 +258,9 @@ fn shared_dispatch_keeps_historical_environment_evidence_inert_after_replay() {
             .unwrap();
         runtime.state = runtime.store.load(&runtime.state.run_id).unwrap();
         let child = runtime.jobs().unwrap().remove(0);
-        assert!(child.source_direct && child.config.environment.is_none());
-        assert!(child.environment_previous.is_none());
-        assert!(child.environment_input.is_none() && child.environment_sources.is_empty());
+        assert!(child.in_source() && child.config.environment.is_none());
+        assert!(child.plan.environment.previous.is_none());
+        assert!(child.plan.environment.selected.is_none() && child.plan.environment.sources.is_empty());
         assert_eq!(
             runtime
                 .state
@@ -304,7 +303,7 @@ fn shared_replenishment_waits_for_idle_before_isolating_seven_children() {
             let children = runtime.jobs().unwrap();
             assert_eq!(children.len(), if limit == 0 { 7 } else { limit });
             assert!(runtime.state.planner_workspaces());
-            assert!(children.iter().all(|job| !job.source_direct
+            assert!(children.iter().all(|job| !job.in_source()
                 && Path::new(&job.execution.worktree) != source));
         }
     }
@@ -322,7 +321,7 @@ fn shared_replenishment_only_limits_writers_by_worker_capacity() {
     finish_shared(&mut runtime, &roots[0], "done");
     let next = runtime.jobs().unwrap();
     assert_eq!(next.len(), 3);
-    assert!(next.iter().all(|job| job.source_direct));
+    assert!(next.iter().all(|job| job.in_source()));
     assert!(runtime.jobs().unwrap().is_empty());
     finish_shared(&mut runtime, &roots[1], "done");
     assert!(runtime.jobs().unwrap().is_empty());
@@ -362,7 +361,7 @@ fn shared_replenishment_respects_small_limits_and_disabled_isolation() {
         };
         let next = runtime.jobs().unwrap();
         assert_eq!(next.len(), capacity - 1);
-        assert!(next.iter().all(|job| job.source_direct
+        assert!(next.iter().all(|job| job.in_source()
             && Path::new(&job.execution.worktree) == source
             && job.expected_source_head.is_empty()));
         assert_eq!(runtime.state.isolated_workspaces, Some(false));
@@ -379,7 +378,7 @@ fn shared_replenishment_respects_small_limits_and_disabled_isolation() {
         runtime.state = runtime.store.load(&runtime.state.run_id).unwrap();
         let refill = runtime.jobs().unwrap();
         assert_eq!(refill.len(), 1);
-        assert!(refill[0].source_direct);
+        assert!(refill[0].in_source());
         assert_eq!(
             runtime
                 .state
@@ -492,7 +491,7 @@ fn restart_during_invalid_source_wait_keeps_completed_and_unstarted_work_distinc
     // retains the logical attempt number across separate execution records.
     assert_eq!(resumed.attempt, first[1].execution.attempt + 1);
     for job in &recovered {
-        assert!(job.source_direct);
+        assert!(job.in_source());
         finish_shared(&mut runtime, job, "done");
     }
     runtime.jobs().unwrap();
@@ -599,7 +598,7 @@ fn shared_failure_retry_and_feedback_repair_can_refill_beside_unrelated_work() {
         let retry = runtime.jobs().unwrap().remove(0);
         assert_eq!(retry.execution.node, "owner");
         assert_eq!(retry.execution.attempt, 2);
-        assert!(retry.source_direct && Path::new(&retry.execution.worktree) == source);
+        assert!(retry.in_source() && Path::new(&retry.execution.worktree) == source);
         assert_eq!(runtime.state.nodes["other"].status, "running");
         assert_eq!(
             runtime.state.nodes["review"].status,
@@ -701,7 +700,7 @@ fn shared_replenishment_resumes_interrupted_work_before_longer_new_chains() {
     assert_eq!(jobs.len(), 2);
     assert_eq!(jobs[0].execution.node, "a");
     assert_eq!(jobs[0].execution.session_id, first[0].execution.session_id);
-    assert!(jobs[0].source_direct);
+    assert!(jobs[0].in_source());
     assert_eq!(jobs[1].execution.node, "left");
 }
 
@@ -744,7 +743,7 @@ fn shared_replenishment_respects_pause_and_restart_recovery() {
     );
     assert!(recovered
         .iter()
-        .all(|job| job.source_direct && Path::new(&job.execution.worktree) == source));
+        .all(|job| job.in_source() && Path::new(&job.execution.worktree) == source));
     assert_eq!(runtime.state.nodes["d"].status, "waiting");
     for job in &recovered {
         finish_shared(&mut runtime, job, "done");
@@ -768,7 +767,7 @@ fn failed_shared_retry_stays_in_place_and_review_is_claimed_once() {
     let retry = runtime.jobs().unwrap().remove(0);
     assert_eq!(Path::new(&retry.execution.worktree), source);
     assert_eq!(retry.execution.session_id, job.execution.session_id);
-    assert!(retry.source_direct && retry.preserved_workspace.is_none());
+    assert!(retry.in_source() && retry.retained_workspace().is_none());
     assert_eq!(
         fs::read_to_string(source.join("partial.txt")).unwrap(),
         "keep me"

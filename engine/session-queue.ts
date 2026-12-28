@@ -17,7 +17,10 @@ export type Transport = 'rpc' | 'literal-rpc' | 'mailbox';
 interface QueuePolicy {
   admission: InputAdmission;
   initiallyParked?: boolean;
+  residentRole?: 'direct' | 'attempt';
   canEvictAgent(): boolean;
+  retireWriter(): void;
+  releaseRetired(): boolean;
   opening: ReturnType<typeof openingAdmission>;
   transport(): Transport | undefined;
   run(work: () => Promise<void>): Promise<void>;
@@ -96,8 +99,9 @@ function orderRpcInputs(admission: InputAdmission) {
 }
 
 export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: QueuePolicy) {
-  // A restored Direct can run session_start before the first stdin frame.
+  // A restored host can run session_start before the first stdin frame.
   let resident = policy.initiallyParked ? sessionOpening(session) : undefined;
+  let retired = false;
   const tasks = bindTaskCommand(session, markedPrompt);
   // During agent_settled Pi re-enters the public method with the options
   // it received. Give each submission a private copy, even if the caller
@@ -173,7 +177,7 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
     const deferred = options && deferredInputs.get(options);
     const invoke = () => (deferred?.submit ?? admission.submit)(
       () => queueInput.run(undefined, () => sendCustomMessage.call(session, message, handoff(options ?? {}))), () => undefined);
-    return resident && options?.triggerTurn && options.deliverAs !== 'nextTurn'
+    return resident && !resident.native && options?.triggerTurn && options.deliverAs !== 'nextTurn'
       ? resident.input(invoke) : invoke();
   };
   const postPrompt: AgentSession['prompt'] = async (text, options) => {
@@ -189,15 +193,16 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
     }
 
     const transport = policy.transport();
-    if (resident && options?.source === 'extension' && !isExtensionCommand(session, text, options)) {
+    if (resident && !resident.native && options?.source === 'extension' && !isExtensionCommand(session, text, options)) {
       return resident.input(() => admission.submit(() => markedPrompt(text, options), cancelled));
     }
     let input: MailboxInput | undefined;
+    let reserved: ReturnType<typeof sessionOpening> | undefined;
     if (transport === 'literal-rpc' && options?.source === 'rpc') {
       // The host supplies the literal flag. Never decode peer text as a mailbox frame.
       input = { kind: 'text', text, literal: true };
     } else if (transport === 'mailbox' && options?.source === 'rpc') {
-      const frame = decodeMailboxFrame(text);
+      let frame = decodeMailboxFrame(text);
       if (frame?.kind === 'tui') {
         tuiRequest(session, frame.request);
         return cancelled();
@@ -205,6 +210,26 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
       if (frame?.kind === 'editor') {
         editorRequest(session, frame.id, frame.request);
         return cancelled();
+      }
+      // Only Pi can see an input hook that has not published its ticket yet.
+      // A saved Compile writer will retire; Direct consumes this same gate.
+      const direct = policy.residentRole === 'direct';
+      if (resident && (direct || (policy.initiallyParked && policy.residentRole === 'attempt')) &&
+          (frame?.kind === 'rollbackInput' || (frame?.kind === 'reserveInput' && !frame.opening))) {
+        if (!options.preflightResult || options.streamingBehavior || options.images?.length || !session.isIdle) {
+          throw new Error('Expected an idle saved session');
+        }
+        if (frame.kind === 'reserveInput') resident.reserve(frame.reservationId, false);
+        else resident.rollback(frame.reservationId);
+        return cancelled();
+      }
+      if (frame?.kind === 'reservedNodeTurn') {
+        if (!direct || !resident || !options.preflightResult || options.streamingBehavior || !session.isIdle) {
+          throw new Error('Expected the reserved Direct writer');
+        }
+        resident.seal(frame.reservationId);
+        reserved = resident;
+        frame = { kind: 'nodeTurn', turnId: frame.turnId, literal: frame.literal, text: frame.text };
       }
       // Reject misdirected controls before changing an idle writer's inbox.
       if (isHomeControl(frame) || frame?.kind === 'promote') throw new Error('Unexpected Pi session control');
@@ -214,8 +239,32 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
         resident ??= sessionOpening(session);
         return cancelled();
       }
+      if (frame?.kind === 'retireWriter' || frame?.kind === 'discardWriter' || frame?.kind === 'releaseRetired') {
+        if (!session.isIdle || !options.preflightResult || options.streamingBehavior ||
+            options.images?.length || frame.sessionId !== session.sessionManager.getSessionId()) {
+          throw new Error('Expected the idle session writer');
+        }
+        if (frame.kind === 'releaseRetired') {
+          if (!retired || !policy.releaseRetired()) throw new Error('Pi service still in use');
+          return cancelled();
+        }
+        if (!retired) {
+          // A normal handoff must not discard pending input. Only a
+          // committed, undeliverable call has this one-way cancellation.
+          if (frame.kind === 'discardWriter' ? !resident?.pending : !resident?.quiescent) {
+            throw new Error('Expected the idle session writer');
+          }
+          policy.retireWriter();
+          retired = true;
+          // Release callers queued behind a plain reservation without running
+          // them. Later callbacks hit the permanently closed admission gate.
+          resident?.cancel();
+          resident = undefined;
+        }
+        return cancelled();
+      }
       if (frame?.kind === 'checkEviction') {
-        if (!resident?.idle || !session.isIdle || !policy.canEvictAgent()) {
+        if (!resident?.quiescent || !session.isIdle || !policy.canEvictAgent()) {
           throw new Error('Pi session still in use');
         }
         return cancelled();
@@ -235,8 +284,10 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
         opening.seal(null);
         return opening.resume(options, { kind: 'prepared', turnId: frame.turnId ?? undefined });
       }
-      if (resident && !options.streamingBehavior) {
-        // An unrelated new turn cannot adopt a racing extension callback.
+      if (resident && !reserved && !options.streamingBehavior) {
+        // A non-reserved attempt may not cancel an in-flight hook or
+        // steal the slot of a previously accepted Direct batch.
+        if (!resident.available) throw new Error('Pi still owns a pending input');
         resident.cancel();
         resident = undefined;
       }
@@ -279,6 +330,20 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
       } else input = frame;
       policy.opening.prompt(input?.kind === 'feedback' ? input.deliveryId : undefined, queued);
     }
+    if (!reserved) return enqueuePrompt(text, options, input, transport);
+    try {
+      // Turn validation and Pi preflight both belong inside the gate. A
+      // duplicate turn ID must release waiting callbacks as failed, too.
+      return await reserved.resume(options, {
+        kind: 'prompt', submit: current => enqueuePrompt(text, current, input, transport),
+      });
+    } finally {
+      if (resident === reserved) resident = undefined;
+    }
+  };
+
+  async function enqueuePrompt(text: string, options: PromptOptions | undefined,
+    input: MailboxInput | undefined, transport: Transport | undefined) {
     // A command or input hook may start another prompt before it returns.
     // sendUserMessage itself returns before preflight.
     const parent = queueInput.getStore();
@@ -291,7 +356,7 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
     const turn = scope?.turn;
     try {
       await admission.submit(() => submitInput(scope, () =>
-        transport ? dispatch(text, options, input) : markedPrompt(text, options)), cancelled);
+        transport ? dispatch(text, options, input) : markedPrompt(text, options)), () => options?.preflightResult?.('handled'));
     } catch (error) {
       turn?.release();
       throw error;
@@ -299,7 +364,7 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
     // During agent_settled Pi returns before preflight and re-enters
     // postPrompt with the same options. That invocation owns the release.
     if (turn && !turn.deferred) turn.release();
-  };
+  }
 
   function markedPrompt(text: string, options?: PromptOptions, frame?: MailboxInput) {
     const scope = queueInput.getStore();

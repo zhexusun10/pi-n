@@ -280,6 +280,7 @@ fn merger_continuation_stale_or_duplicate_completion_does_not_revive_nodes() {
     };
     runtime
         .emit(EventKind::Invalidated {
+            prepared_session: None,
             nodes: vec!["task".into()],
             target: "task".into(),
             instruction: "new turn".into(),
@@ -2047,7 +2048,7 @@ if (input.trim() === "Resolve merge conflicts") {
     assert_eq!(job.execution.before, right_head);
     assert_eq!(job.task, "Add structured logging");
     assert_eq!(
-        job.session_fork.as_ref().map(|s| s.id.as_str()),
+        job.fork_source().map(|s| s.id.as_str()),
         Some(exec1_id.as_str()),
         "repaired node follow-up must fork prior completed Pi session instead of wiping history"
     );

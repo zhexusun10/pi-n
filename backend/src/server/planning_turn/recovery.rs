@@ -2,9 +2,9 @@
 use super::*;
 
 pub(super) fn record_failure(
-    lifecycle: &mut Lifecycle,
+    lifecycle: &Lifecycle,
     turn: &Turn,
-    error: &ApiError,
+    error: &str,
 ) -> PlanningSummary {
     let mut summary = failure_summary(turn, error);
     summary.stopped_by_user = lifecycle.stop_requested();
@@ -17,39 +17,18 @@ pub(super) fn record_failure(
     summary
 }
 
-fn failure_summary(turn: &Turn, error: &ApiError) -> PlanningSummary {
-    let config = &turn.input.request.config;
+fn failure_summary(turn: &Turn, error: &str) -> PlanningSummary {
     let mut summary = PlanningSummary {
         total_planning_duration: turn.input.started.elapsed().as_secs_f64(),
         roles: Default::default(),
         ..turn.running.clone()
     };
-    summary.fail(error.message.clone());
+    summary.fail(error.to_owned());
     // A failed attempt to continue a real draft still owns that draft.
     // Only a fresh review rejected before dispatch can start from scratch.
     summary.review_unstarted = turn.input.kind == TurnKind::Review
         && !turn.dispatched && !turn.input.continues_context();
-    if let Ok(log) = fs::read_to_string(turn.directory.join("planner.jsonl")) {
-        let model = PiModelConfig::resolve(PiRole::Planner, config).effective_config(config);
-        summary.roles.insert(
-            "planner".into(),
-            parse_planning_role_metrics(&model.model, &log),
-        );
-    }
-    if let Ok(log) = fs::read_to_string(turn.directory.join("merger.jsonl")) {
-        if !log.is_empty() {
-            let model = PiModelConfig::resolve(PiRole::Merger, config);
-            summary.roles.insert(
-                "merger".into(),
-                parse_planning_role_metrics(&model.model, &log),
-            );
-        }
-    }
-    summary.model_duration = summary
-        .roles
-        .values()
-        .map(|role| role.duration_seconds)
-        .sum();
+    progress::replay(turn, &mut summary);
     summary
 }
 
@@ -78,7 +57,7 @@ fn record_terminal_event(
     if kind == TurnKind::Review {
         let prune = runtime.plan_stale_environment_snapshot_prune();
         drop(runtime);
-        lifecycle::prune_snapshots(prune);
+        RunLifecycle::prune_snapshots(prune);
     }
     Ok(())
 }

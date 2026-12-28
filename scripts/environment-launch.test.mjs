@@ -6,6 +6,7 @@ import { dirname, join, resolve, delimiter } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { managedBashCommand } from '../engine/launch-binding.mjs';
+import { HOST_BINDING } from '../engine/contracts/execution.generated.ts';
 
 const shell = process.platform === 'win32'
   ? join(resolve(execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim(), '../../..'), 'bin/bash.exe') : '/bin/bash';
@@ -20,6 +21,41 @@ const run = (launch, code, extra = {}, cwd = undefined) => {
     });
   } finally { rmSync(directory, { recursive: true, force: true }); }
 };
+
+test('result execution verifies the host and launches the bound program without importing the Pi SDK', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-n-result-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const binding = join(dir, 'launch.json');
+  writeFileSync(binding, JSON.stringify(base()));
+  const guard = `
+    import { registerHooks } from 'node:module';
+    registerHooks({ load(url, context, next) {
+      if (url.includes('/pi/packages/') || url.endsWith('/pi-compat.ts') || url.endsWith('/pi-cli-services.ts')) {
+        throw new Error('Unexpected Pi SDK import: ' + url);
+      }
+      return next(url, context);
+    } });
+  `;
+  // Neither an outer Agent's execution ID nor a continuation flag may
+  // accidentally trigger the contract check in the missing-binding case.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^PI_/i.test(key)));
+  const launch = contract => spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(guard),
+    resolve('engine/execution-cli.ts'), '--pi-n-run-result', '-e',
+    'console.log(process.env.LAUNCH_TEST, process.argv[1]); process.exitCode = 17;', '--', '--agent-dir'], {
+    cwd: dir, encoding: 'utf8', timeout: 15_000,
+    env: { ...env, PI_N_MODE: 'result', PI_N_EXECUTION_KIND: 'graph',
+      PI_N_LAUNCH_BINDING: binding, PI_N_EXECUTION_CONTRACT: contract },
+  });
+  for (const contract of [undefined, 'invalid']) {
+    const rejected = launch(contract);
+    assert.equal(rejected.status, 1, rejected.stderr);
+    assert.match(rejected.stderr, /Unsupported Piⁿ execution contract/);
+    assert.equal(rejected.stdout, '');
+  }
+  const result = launch(HOST_BINDING);
+  assert.equal(result.status, 17, result.stderr);
+  assert.equal(result.stdout.trim(), 'configured --agent-dir');
+});
 
 test('declared hook runs before factories and cannot change Pi/Runtime identity or Shell bootstrap', () => {
   const launch = base();

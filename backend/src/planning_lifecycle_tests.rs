@@ -688,13 +688,12 @@ mod turn_lifecycle {
             let mut rt = service.runtime.lock().unwrap();
             rt.approve().unwrap();
             let job = rt.jobs().unwrap().remove(0);
-            assert!(!job.source_direct);
+            assert!(!job.in_source());
             assert_eq!(rt.state.source_branch.as_deref(), Some(old_ref.as_str()));
             let root = rt.root.clone();
             let result = crate::runtime::perform(
                 &job,
                 &root,
-                &[],
                 |_| {},
                 |head| {
                     rt.emit(EventKind::Prepared {
@@ -710,20 +709,16 @@ mod turn_lifecycle {
             rt.finish(&job.execution, Ok(result)).unwrap();
             assert!(rt.jobs().unwrap().is_empty());
             assert_eq!(rt.state.phase, "publishing");
-            (root, rt.state.publication.clone().unwrap())
+            assert_eq!(repo, PathBuf::from(&rt.state.publication.as_ref().unwrap().repository));
+            (root, publication_driver::PublicationTask::capture(&rt, &run).unwrap())
         };
-        assert_eq!(repo, PathBuf::from(&publication.repository));
         // The receipt is durable. Change only the branch before its worker
         // captures the checkout. There is no explicit Retry or re-approval.
         git(&["checkout", "-q", "-b", "other"]);
         assert_ne!(git(&["symbolic-ref", "HEAD"]), old_ref);
         assert_eq!(git(&["rev-parse", "HEAD"]), old_oid);
         assert!(!repo.join("task.md").exists());
-        let publish = |receipt| {
-            publication_driver::publish_batch(
-                &service, &root, &run, config.clone(), String::new(), receipt,
-            )
-        };
+        let publish = |task| publication_driver::publish_batch(&service, &root, &run, task);
         let retry = |error: String| {
             assert!(error.contains("Source branch changed"), "{error}");
             assert!(!repo.join("task.md").exists());
@@ -732,7 +727,7 @@ mod turn_lifecycle {
             rt.state = rt.store.load(&run).unwrap();
             assert_eq!(rt.state.source_branch.as_deref(), Some(old_ref.as_str()));
             rt.retry_publication().unwrap();
-            rt.state.publication.clone().unwrap()
+            publication_driver::PublicationTask::capture(&rt, &run).unwrap()
         };
         // A dispatch refresh must fail before the wrong checkout can
         // advance the shared shadow history, even at the same user commit.
@@ -1224,7 +1219,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         let owner = crate::process_control::planning_owner(&run);
         crate::process_control::with_owner(&owner, || {
             assert!(crate::process_control::check_current_owner_stop().is_err());
-            assert!(turn.finish(Err(("stopped".into(), None))).is_err());
+            assert!(turn.finish(Err(planning_turn::TurnFailure::Rejected("stopped".into()))).is_err());
             crate::process_control::check_current_owner_stop().unwrap();
         });
         let runtime = service.runtime.lock().unwrap();

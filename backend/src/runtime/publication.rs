@@ -74,6 +74,24 @@ impl Runtime {
         Ok(())
     }
 
+    /// A DAG handoff owns only its pinned inputs. Disjoint private
+    /// workers can still be draining when the source writer starts.
+    pub(crate) fn publication_ready(&self, peers_running: bool) -> bool {
+        self.state.phase == RunPhase::Publishing
+            && (!peers_running || self.state.planner_workspaces())
+    }
+
+    /// An error, like success, belongs to a single durable handoff. A
+    /// retry can already own the same Run, repository and set of heads.
+    pub(crate) fn fail_publication_attempt(
+        &mut self, run: &str, start: i64, error: String,
+    ) -> Result<(), String> {
+        if self.state.run_id != run || !self.state.phase.publishing() { return Ok(()); }
+        let publication = self.state.publication.as_ref().ok_or("Missing publication state")?;
+        if self.publication_start(run, publication)? != start { return Ok(()); }
+        self.emit(EventKind::PublicationFailed { error })
+    }
+
     /// The scheduler freezes the exact inputs before launching the worker.
     /// A later attempt can reuse the same heads, but not this completion.
     pub(crate) fn publication_start(

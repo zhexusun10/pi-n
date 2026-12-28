@@ -40,6 +40,20 @@ pub(super) enum RunLifecycle {
 }
 
 impl RunLifecycle {
+    pub(super) fn prune_snapshots(
+        plan: Option<(
+            crate::environment::Environments,
+            BTreeSet<String>,
+            BTreeSet<String>,
+        )>,
+    ) {
+        if let Some((store, env, launches)) = plan {
+            if let Err(error) = store.prune_unreferenced_snapshots(&env, &launches) {
+                eprintln!("Cannot prune stale environment snapshots: {error}");
+            }
+        }
+    }
+
     /// Seal under the Run lock, before a background Planner can replace the
     /// delivery or append to the file used for the Hook's log boundary.
     pub(super) fn seal_turn(runtime: &Runtime) {
@@ -73,6 +87,9 @@ impl RunLifecycle {
         let locked = service.runtime.lock();
         service.driving.store(false, Ordering::SeqCst);
         let Ok(runtime) = locked else { return };
+        // An unconfirmed publication leaves the phase unchanged. A waiting
+        // revision must also observe loss of the driver, not just events.
+        runtime.revision_barrier.notify();
         // Follow-ups or a durable publication may have arrived while the old
         // driver was draining output. Never resume after a writer failure.
         let state = &runtime.state;

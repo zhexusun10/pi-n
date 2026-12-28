@@ -806,7 +806,7 @@ test('Planner admission reserves short request capacity before dispatch', async 
   const pending = controllers.map(c => send(c.signal));
   try {
     await ready.promise;
-    await assert.rejects(send(), error => planningFailureDisposition(error, false) === 'rejected');
+    await assert.rejects(send(), error => planningFailureDisposition(error) === 'rejected');
     assert.equal(posts, 2);
   } finally {
     controllers.forEach(c => c.abort());
@@ -908,8 +908,8 @@ test('browser v1 identifies each generated command and operation without treatin
     }
   }
   // All inherited variants are callable; operation-only commands have no unnamed entry.
-  assert.deepEqual(counts, { read: 57, connectionToken: 58, businessRequestId: 3 });
-  for (const operation of ['open', 'select', 'release', 'abandon'] as const) {
+  assert.deepEqual(counts, { read: 57, connectionToken: 59, businessRequestId: 3 });
+  for (const operation of ['open', 'prepare', 'select', 'release', 'abandon'] as const) {
     assert.equal(requestPolicy('workbench_session', { operation }).identity, 'connectionToken');
     assert.equal(COMMAND_CONTRACTS.workbench_session[operation].retry, 'StatusOnly');
   }
@@ -2272,6 +2272,39 @@ test('cancelling the fresh Run read after a full receipt cannot publish a later 
   } finally { resetApiBaseForTest(); }
 });
 
+test('a lost stream confirms admission exactly once before the receipt projection can be cancelled', async t => {
+  resetApiBaseForTest();
+  t.after(resetApiBaseForTest);
+  const reading = Promise.withResolvers<void>(), controller = new AbortController();
+  let accepted = 0, posts = 0, probes = 0;
+  const events: PlanStreamEvent[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/plan_goal_stream')) { posts++; throw new TypeError('lost reply after commit'); }
+    if (url.endsWith('/operation_status')) {
+      probes++;
+      return response({ state: 'completed', operationId: JSON.parse(String(init.body)).operationId,
+        outcome: { status: 200, runId: 'confirmed', planningId: 'turn', projection: 'planner' } });
+    }
+    assert.ok(url.endsWith('/snapshot'));
+    if (!JSON.parse(String(init.body)).runId) {
+      return response(wireSnapshot(''), { 'x-pi-n-instance': '55555555-5555-4555-8555-555555555555' });
+    }
+    reading.resolve();
+    return new Promise<Response>((_, reject) => {
+      init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+    });
+  });
+  await runQueries.snapshot();
+  const work = plannerApi.planGoalStream({ goal: 'first', mode: 'serial', config: {} as never },
+    event => events.push(event), controller.signal, undefined, () => { accepted++; });
+  await reading.promise;
+  assert.equal(accepted, 1);
+  controller.abort(new Error('left'));
+  await assert.rejects(work, error => error === controller.signal.reason);
+  assert.deepEqual([posts, probes, accepted], [1, 1, 1]);
+  assert.deepEqual(events, [], 'admission is not a view projection or a live attempt');
+});
+
 test('a failed Planner receipt restores the admitted Run even if run_started never arrived', async context => {
   resetApiBaseForTest();
   const runId = 'admitted', planningId = 'attempt';
@@ -2302,7 +2335,7 @@ test('a failed Planner receipt restores the admitted Run even if run_started nev
       { response: null, outcome: { status: 409, runId, planningId, projection: null, errorInfo } },
     ]) {
       // A deleted Run can suppress UI confirmation without undoing admission.
-      await assert.rejects(send(), e => conflict(e) && planningFailureDisposition(e, false) === 'accepted');
+      await assert.rejects(send(), e => conflict(e) && planningFailureDisposition(e) === 'accepted');
       assert.deepEqual(events.splice(0), [runId, 'planning_recovery', 'error:' + planningId]);
       await assert.rejects(send('different'), /Invalid planning receipt Run/);
       assert.deepEqual(events, []);
@@ -2311,12 +2344,12 @@ test('a failed Planner receipt restores the admitted Run even if run_started nev
     await assert.rejects(send(runId), /Invalid planning receipt Run/);
     assert.deepEqual(events, [], 'a revision constraint cannot supply a missing half of the receipt');
     receipt = { response: null, outcome: { status: 409, runId: null, planningId: null, projection: null, errorInfo } };
-    await assert.rejects(send(), e => conflict(e) && planningFailureDisposition(e, false) === 'rejected');
+    await assert.rejects(send(), e => conflict(e) && planningFailureDisposition(e) === 'rejected');
     assert.deepEqual(events, ['error:null'], 'a pre-admission rejection has no Run to restore');
     for (const [code, expected] of [['PLANNING_NOT_ADMITTED', 'rejected'], ['INTERNAL_ERROR', 'unknown']]) {
       receipt = { response: null, outcome: { status: 500, runId: null, planningId: null, projection: null,
         errorInfo: { ...errorInfo, code, message: 'storage failure' } } };
-      await assert.rejects(send(), e => planningFailureDisposition(e, false) === expected);
+      await assert.rejects(send(), e => planningFailureDisposition(e) === expected);
     }
     assert.equal(submissions, 8);
   } finally { resetApiBaseForTest(); }

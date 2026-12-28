@@ -12,7 +12,7 @@ pub(super) fn published_shared_task(git: bool) -> (TempDir, PathBuf, Runtime) {
     let (temp, source, mut runtime) = setup(git, graph);
     runtime.approve().unwrap();
     let shared = runtime.jobs().unwrap().remove(0);
-    assert!(shared.source_direct);
+    assert!(shared.in_source());
     finish_retained_turn(&mut runtime, &shared);
     let mut private = runtime.jobs().unwrap().remove(0);
     prepare_edit_job(&mut runtime, &mut private);
@@ -35,8 +35,8 @@ fn post_publication_node_followup_runs_in_source() {
     runtime.intervene("task", "again").unwrap();
     assert_eq!(runtime.state.phase, "followup");
     let mut followup = runtime.jobs().unwrap().remove(0);
-    assert!(followup.source_direct);
-    assert!(followup.source_direct || !followup.expected_source_head.is_empty());
+    assert!(followup.in_source());
+    assert!(followup.in_source() || !followup.expected_source_head.is_empty());
     assert_eq!(Path::new(&followup.execution.worktree), source);
     assert_eq!(followup.execution.before, "");
     let script = temp.path().join("agent.sh");
@@ -45,7 +45,7 @@ printf '%s\n' '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"c
 ").unwrap();
     followup.config.pi_command = "/bin/sh".into();
     followup.config.pi_args = vec![script.to_string_lossy().into()];
-    let result = perform(&followup, &runtime.root, &[], |_| {}, |_| Ok(()));
+    let result = perform(&followup, &runtime.root, |_| {}, |_| Ok(()));
     runtime.finish(&followup.execution, result).unwrap();
     assert_eq!(
         runtime.state.executions.last().unwrap().after.as_deref(),
@@ -79,12 +79,12 @@ fn post_publication_direct_edit_keeps_downstream_and_publication() {
     assert_eq!(runtime.state.phase, "followup");
     assert_eq!(runtime.state.nodes["child"].status, "completed");
     let mut followup = runtime.jobs().unwrap().remove(0);
-    assert!(followup.source_direct);
+    assert!(followup.in_source());
     let script = temp.path().join("agent.sh");
     fs::write(&script, "cat >/dev/null\nprintf '%s\n' '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Completed\"}]}}'\n").unwrap();
     followup.config.pi_command = "/bin/sh".into();
     followup.config.pi_args = vec![script.to_string_lossy().into()];
-    let result = perform(&followup, &runtime.root, &[], |_| {}, |_| Ok(()));
+    let result = perform(&followup, &runtime.root, |_| {}, |_| Ok(()));
     runtime.finish(&followup.execution, result).unwrap();
     assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.phase, "completed");
@@ -129,7 +129,7 @@ fn standard_git_post_publication_followup_runs_in_source() {
 
     runtime.intervene("task", "again").unwrap();
     let mut followup = runtime.jobs().unwrap().remove(0);
-    assert!(followup.source_direct);
+    assert!(followup.in_source());
     assert_eq!(Path::new(&followup.execution.worktree), source);
     let script = temp.path().join("agent.sh");
     fs::write(&script, "cat >/dev/null
@@ -137,7 +137,7 @@ printf '%s\n' '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"c
 ").unwrap();
     followup.config.pi_command = "/bin/sh".into();
     followup.config.pi_args = vec![script.to_string_lossy().into()];
-    let result = perform(&followup, &runtime.root, &[], |_| {}, |_| Ok(()));
+    let result = perform(&followup, &runtime.root, |_| {}, |_| Ok(()));
     runtime.finish(&followup.execution, result).unwrap();
     assert_eq!(
         workspace::git(&source, &["rev-parse", "HEAD"]).unwrap(),
@@ -192,7 +192,7 @@ fn post_publication_planner_revision_materializes_only_on_dispatch() {
         .unwrap();
     assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_none());
     let mut job = runtime.jobs().unwrap().remove(0);
-    assert!(job.source_direct || !job.expected_source_head.is_empty());
+    assert!(job.in_source() || !job.expected_source_head.is_empty());
     assert_admitted_source(&mut runtime, &mut job);
     assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_some());
     assert!(!job.execution.before.is_empty());
@@ -224,22 +224,10 @@ fn post_publication_revision_with_completed_parent_ignores_stale_commit() {
     workspace::remove_shadow_repo(&source).unwrap();
     runtime.approve().unwrap();
     for name in ["parent", "child"] {
-        let mut job = runtime.jobs().unwrap().remove(0);
-        assert_admitted_source(&mut runtime, &mut job);
-        let path = Path::new(&job.execution.worktree);
-        let parents: Vec<String> = runtime
-            .parents(name)
-            .iter()
-            .filter_map(|parent| runtime.state.nodes[parent].head.clone())
-            .collect();
-        workspace::prepare(&source, path, &job.execution.before, &parents).unwrap();
-        fs::write(path.join(format!("{name}.txt")), name).unwrap();
-        let head =
-            workspace::snapshot_node_for_run(path, &source, name, Some(&runtime.state.run_id))
-                .unwrap();
-        runtime
-            .finish(&job.execution, Ok((head, "completed".into())))
-            .unwrap();
+        let job = runtime.jobs().unwrap().remove(0);
+        assert_eq!(job.execution.node, name);
+        prepare_edit_job(&mut runtime, &job);
+        finish_prepared_turn(&mut runtime, &job, name);
     }
     assert!(runtime.jobs().unwrap().is_empty());
     let publication = runtime.state.publication.clone().unwrap();
@@ -279,7 +267,7 @@ fn post_publication_revision_with_completed_parent_ignores_stale_commit() {
     assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_none());
     let mut job = runtime.jobs().unwrap().remove(0);
     assert_eq!(job.execution.node, "late");
-    assert!(job.source_direct || !job.expected_source_head.is_empty());
+    assert!(job.in_source() || !job.expected_source_head.is_empty());
     assert!(job.parent_heads.is_empty());
     assert!(runtime.state.published_heads.contains(&child_head));
     assert_admitted_source(&mut runtime, &mut job);
@@ -298,7 +286,6 @@ fn post_publication_revision_with_completed_parent_ignores_stale_commit() {
     let result = perform(
         &job,
         &runtime.root,
-        &runtime.parents("late"),
         |_| {},
         |_| Ok(()),
     );

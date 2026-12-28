@@ -2635,9 +2635,10 @@ for (const outcome of ["unknown", "deleted", "malformed", "gateway", "empty-erro
   `Direct ${outcome} receipt after navigation cannot re-arm a submitted draft`, { timeout: 30_000 }, async () => {
   const gate = Promise.withResolvers();
   const { context, page, errors, calls } = await app(async (route, command, body) => {
-    if (command === "bootstrap") {
-      await route.fulfill({ headers: { "x-pi-n-instance": "eeeeeeee-3333-4333-8333-333333333333" }, json: { result: bootstrap } });
-    } else if (command === "write_workspace_attachment") {
+    // Keep the fixture's single backend epoch through attachment upload
+    // and Home selection. A restart here would cancel the send before
+    // the intentionally delayed receipt can exercise navigation.
+    if (command === "write_workspace_attachment") {
       await route.fulfill({ json: { result: { name: "notes.txt",
         path: "/mock/attachment-inputs/00000000-0000-4000-8000-000000000001/notes.txt" } } });
     } else if (command === "plan_goal_stream") {
@@ -3865,6 +3866,43 @@ test("a Home extension opening keeps its role and ticket across the application 
       assert.equal(calls.filter(c => c.command === "extension_command" && c.body.operation === "execute").length, 1);
     } finally { await context.close(); }
   }
+});
+
+test("an accepted plugin opening without a usable Run restores only the unsent Home draft", { timeout: 30_000 }, async () => {
+  const gate = Promise.withResolvers();
+  const { context, page, calls, errors } = await app(async (route, command) => {
+    if (command !== "plan_goal_stream") return false;
+    await gate.promise;
+    await route.fulfill({ contentType: "text/event-stream", body: 'event: complete\ndata: {"snapshot":null}\n\n' });
+    return true;
+  });
+  try {
+    const home = page.locator(".landing-screen textarea");
+    await home.fill("My unsent notes");
+    const ticket = crypto.randomUUID();
+    let offered = false;
+    await routeFixtureApi(page, async route => {
+      const request = route.request();
+      if (!request.url().endsWith("/extension_command") || request.postDataJSON().operation !== "pending_opening" || offered) {
+        return route.fallback();
+      }
+      offered = true;
+      const instance = request.postDataJSON().workbenchSessionId;
+      await route.fulfill({ json: { result: { instance, ticket, goal: "/plugin" } } });
+    }, { pendingOpening: true });
+    await until(() => calls.some(c => c.command === "plan_goal_stream"));
+    const pending = page.locator('[data-run-id^="pending-"]');
+    await pending.waitFor();
+    await page.getByRole("button", { name: "New conversation", exact: true }).click();
+    await home.waitFor();
+    gate.resolve();
+    await pending.waitFor({ state: "detached" });
+    assert.equal(await home.inputValue(), "My unsent notes");
+    assert.equal(await page.locator(".landing-delivery-warning").count(), 0);
+    const sends = calls.filter(c => c.command === "plan_goal_stream");
+    assert.deepEqual(sends.map(c => [c.body.openingTicket, c.body.goal]), [[ticket, "/plugin"]]);
+    assert.deepEqual(errors, []);
+  } finally { gate.resolve(); await context.close(); }
 });
 
 test("a refused Home opening waits for explicit retry on the original binding without rerunning the handler", { timeout: 30_000 }, async () => {

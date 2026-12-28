@@ -2,8 +2,16 @@
 //! sessions use the same catalog, invocation fence, dialogs and receipts.
 use super::*;
 use crate::api_contract::CommandOpening;
+use crate::execution_contract::Command;
 use serde_json::json;
 use uuid::Uuid;
+
+mod transfer;
+pub(crate) use transfer::{reserve_node, reserve_planner, retire_for_replacement, SavedLaunch, SavedReservation};
+pub(super) use transfer::retire_quiet_writer;
+
+#[cfg(test)]
+pub(crate) mod tests;
 
 const EXPIRED: &str = "Pi session ended. Reopen the command menu.";
 
@@ -14,7 +22,8 @@ const READ_PREFIX: &str = "pi-n-idle-read:";
 #[derive(Default)]
 struct Inbox {
     opening: OnceLock<Result<CommandOpening, String>>,
-    reads: Mutex<HashMap<String, mpsc::Sender<Value>>>,
+    // A retired parent's one outstanding probe has no synchronous waiter.
+    reads: Mutex<HashMap<String, Option<mpsc::Sender<Value>>>>,
 }
 
 pub(super) struct ReadReply {
@@ -68,7 +77,7 @@ impl Listener {
         if event["type"] == "response" {
             if let Some(id) = event["id"].as_str().filter(|id| id.starts_with(READ_PREFIX)) {
                 if let Some(inbox) = self.0.lock().unwrap().1.upgrade() {
-                    if let Some(tx) = inbox.reads.lock().unwrap().remove(id) {
+                    if let Some(Some(tx)) = inbox.reads.lock().unwrap().remove(id) {
                         let _ = tx.send(event);
                     }
                 }
@@ -86,6 +95,48 @@ impl Listener {
     }
 }
 
+// Once the writer is fenced there is no command or delivery endpoint.
+// The only remaining request asks Pi to unref its own stdin if safe.
+pub(super) struct RetiredInput {
+    session_id: String,
+    sender: mpsc::Sender<String>,
+    inbox: Arc<Inbox>,
+}
+
+impl RetiredInput {
+    pub(super) fn take(session_id: String, channels: &mut SessionChannels) -> Self {
+        let sender = channels.rpc_sender.take().expect("confirmed RPC owner");
+        let inbox = Arc::new(Inbox::default());
+        channels.opening.bind("", &inbox);
+        Self { session_id, sender, inbox }
+    }
+
+    pub(super) fn probe(&self) {
+        let mut reads = self.inbox.reads.lock().unwrap_or_else(|e| e.into_inner());
+        if !reads.is_empty() { return; }
+        let id = format!("{READ_PREFIX}{}", Uuid::new_v4());
+        let mut request = Command::ReleaseRetired { session_id: &self.session_id }.command();
+        request["id"] = json!(id);
+        reads.insert(id, None);
+        // Never wait for Pi. A stuck or lost reply simply pins the parent.
+        let _ = self.sender.send(request.to_string());
+    }
+}
+
+#[derive(Default)]
+enum WriterState {
+    #[default]
+    Available,
+    Admitted,
+    // The durable Direct queue owns the next ordinary prompt on this pipe.
+    DirectQueue(String),
+    RollingBack(String),
+    Retiring,
+    // Admission consumed this input, but launch failed before enqueue.
+    // Never expose it to a command, rollback, or another attempt.
+    Discarding,
+}
+
 #[derive(Default)]
 pub(super) struct Commands {
     // Planner and graph hosts need fresh attempt credentials before release.
@@ -94,13 +145,14 @@ pub(super) struct Commands {
     job: Option<Job>,
     instance: String,
     inbox: Arc<Inbox>,
-    admitted: Arc<AtomicBool>,
+    writer: WriterState,
 }
 
 struct Attempt {
     role: PiRole,
     directory: PathBuf,
     cwd: PathBuf,
+    source: bool,
 }
 
 struct Job {
@@ -115,11 +167,14 @@ impl Commands {
     /// catalog read. Bind its inbox before announcing idleness on stdin.
     pub(super) fn resident(channels: &SessionChannels) -> Self {
         let instance = format!("resident:{}", Uuid::new_v4());
-        let commands = Self::bound(&instance, &channels.opening);
-        if let Some(sender) = &channels.rpc_sender {
-            let _ = sender.send(crate::execution_contract::Command::Park {}.command().to_string());
-        }
-        commands
+        Self::bound(&instance, &channels.opening)
+    }
+
+    pub(super) fn bind_attempt(&mut self, request: &PiRequest<'_>) {
+        self.attempt = Some(Attempt {
+            role: request.role, directory: request.session_dir.to_owned(), cwd: request.cwd.to_owned(),
+            source: request.role == PiRole::Planner || is_source_native_agent(request),
+        });
     }
 
     fn bound(instance: &str, listener: &Listener) -> Self {
@@ -135,7 +190,7 @@ impl Commands {
         {
             let mut reads = self.inbox.reads.lock().unwrap();
             if reads.len() >= 8 { return Err("Too many pending Pi session reads".into()); }
-            reads.insert(id.clone(), tx);
+            reads.insert(id.clone(), Some(tx));
         }
         request["id"] = json!(id);
         let pending = ReadReply { inbox: Arc::downgrade(&self.inbox), id, reply };
@@ -152,15 +207,51 @@ impl Commands {
     }
 
     pub(super) fn admitted(&self) -> bool {
-        self.admitted.load(Ordering::Acquire)
-    }
-    /// Promotion already owns the Pi-side reservation. Only a prepared
-    /// call uses residentOpening instead of the ordinary initial prompt.
-    pub(super) fn admit_home_opening(&mut self) {
-        self.admitted.store(true, Ordering::Release);
+        matches!(self.writer, WriterState::Admitted)
     }
 
-    pub(super) fn rollback_home(&mut self) {
+    pub(super) fn initial_input(&self) -> Result<host::InitialInput<'_>, String> {
+        match &self.writer {
+            WriterState::DirectQueue(id) => Ok(host::InitialInput::ReservedDirect(id)),
+            WriterState::Admitted => Ok(host::InitialInput::Prepared),
+            WriterState::Available => Ok(host::InitialInput::Prompt),
+            WriterState::RollingBack(_) | WriterState::Retiring | WriterState::Discarding => Err(EXPIRED.into()),
+        }
+    }
+
+    pub(super) fn direct_reserved(&self) -> bool {
+        matches!(self.writer, WriterState::DirectQueue(_))
+    }
+
+    fn source_writer(&self) -> bool {
+        // Only Direct is reusable across attempts. Other roles record
+        // whether they own a source or a private/managed workspace.
+        self.attempt.as_ref().is_none_or(|attempt| attempt.source)
+    }
+
+    pub(super) fn rollback_pending(&self) -> bool {
+        matches!(self.writer, WriterState::RollingBack(_))
+    }
+
+    pub(super) fn retiring(&self) -> bool {
+        matches!(self.writer, WriterState::Retiring | WriterState::Discarding)
+    }
+
+    pub(super) fn discarding(&self) -> bool {
+        matches!(self.writer, WriterState::Discarding)
+    }
+
+    pub(super) fn retire_writer(&mut self) {
+        if !self.discarding() { self.writer = WriterState::Retiring; }
+    }
+
+    /// Only a prepared call uses residentOpening instead of a new prompt.
+    pub(super) fn admit_opening(&mut self) {
+        debug_assert!(matches!(self.writer, WriterState::Available));
+        self.writer = WriterState::Admitted;
+    }
+
+    pub(super) fn rollback_delegation(&mut self) {
         // A completed delegation can now be rediscovered by the listener.
         // Keep the exact inbox and never invoke the slash handler again.
         if let Some(job) = &mut self.job {
@@ -342,6 +433,12 @@ impl Commands {
 // a command targets a particular parking interval, only that instance may
 // receive its invocations, polls, cancellation or dialog responses.
 pub(crate) fn dispatch(body: &Value) -> Result<Option<Value>, String> {
+    dispatch_checked(body, || true)
+}
+
+/// For an execution, validate the Run's writer after pinning the exact
+/// parking interval. The authorization callback must never wait for a lock.
+pub(crate) fn dispatch_checked(body: &Value, authorize: impl FnOnce() -> bool) -> Result<Option<Value>, String> {
     let catalog = body["operation"] == "catalog";
     let instance = body["instance"].as_str().unwrap_or_default();
     let resident = instance.starts_with("resident:");
@@ -350,11 +447,11 @@ pub(crate) fn dispatch(body: &Value) -> Result<Option<Value>, String> {
     let run = body["sessionRunId"].as_str().ok_or(EXPIRED)?;
     let session = body["sessionId"].as_str().unwrap_or(run);
     let repository = Path::new(body["repository"].as_str().ok_or(EXPIRED)?);
-    let key = lingering::SessionKey {
-        repository: crate::path_identity::actual_path(repository)?,
-        session_id: session.into(),
-    };
-    let result = lingering_pool().with_parked(run, &key, |host| {
+    let key = lingering::SessionKey::new(repository, session)?;
+    let dispatch = |host: &mut ParkedHost| {
+        if host.commands.retiring() || host.commands.direct_reserved() {
+            return if listening { Ok(Value::Null) } else { Err(EXPIRED.into()) };
+        }
         if listening {
             if host.run_id != run || !host.alive()
                 || (body["mode"] == "graph") != host.commands.attempt.is_some()
@@ -390,9 +487,10 @@ pub(crate) fn dispatch(body: &Value) -> Result<Option<Value>, String> {
             return Ok(json!({"status":"cancelled"}));
         }
         host.commands.command(&host.channels, body)
-    });
-    match result {
-        Some(reply) => reply.map(Some),
+    };
+    match lingering_pool().with_parked(run, &key, |host| authorize().then(|| dispatch(host))) {
+        Some(Some(reply)) => reply.map(Some),
+        Some(None) => Ok(None),
         None if listening => Ok(Some(Value::Null)),
         None if catalog => Ok(None),
         None => Err(EXPIRED.into()),
@@ -400,26 +498,20 @@ pub(crate) fn dispatch(body: &Value) -> Result<Option<Value>, String> {
 }
 
 pub(crate) fn has_owner(run: &str, repository: &Path, session: &str) -> Result<bool, String> {
-    let key = lingering::SessionKey {
-        repository: crate::path_identity::actual_path(repository)?,
-        session_id: session.to_owned(),
-    };
+    let key = lingering::SessionKey::new(repository, session)?;
     Ok(lingering_pool().with_parked(run, &key, |host| host.alive()) == Some(true))
 }
 
 /// Caller holds the same setup gate as a normal launch. All path and writer
 /// selection comes from the backend's current Run, never from a client path.
-pub(crate) fn restore(request: &PiRequest<'_>, file: &Path) -> Result<(), String> {
+pub(crate) fn restore(request: &PiRequest<'_>, file: &Path) -> Result<impl FnOnce(), String> {
     request.binding.validate(request.role)?;
     let run = request.binding.run_id.as_deref().ok_or(EXPIRED)?;
     let session = request.session_id.ok_or(EXPIRED)?;
-    let key = lingering::SessionKey {
-        repository: crate::path_identity::actual_path(Path::new(&request.config.repository))?,
-        session_id: session.to_owned(),
-    };
+    let key = lingering::SessionKey::new(Path::new(&request.config.repository), session)?;
     let pool = lingering_pool();
-    if pool.with_parked(run, &key, |host| host.alive()) == Some(true) { return Ok(()); }
-    if pool.has_live(&key) { return Err("Another Run owns this Pi session".into()); }
+    pool.prune_exited(&key);
+    if pool.has_live(&key) { return Err("Another writer owns this Pi session".into()); }
     let direct = serial_linger_key(request).is_some();
     let writer = (request.role == PiRole::NodeAgent).then_some(session);
     if let Some(writer) = writer {
@@ -427,13 +519,12 @@ pub(crate) fn restore(request: &PiRequest<'_>, file: &Path) -> Result<(), String
         process_control::drain_session_prewarm(writer, Duration::from_secs(2))?;
     }
     let command = launch::restored(request, file, !direct)?;
-    let owner = format!("linger:{}:{session}", request.config.repository);
+    let owner = key.process_owner();
+    let checkout = pool.begin(key, run.to_owned());
     let mut host = spawn(command, serial_selection(request), cache_usage::Owner::for_request(request),
         run, None, &owner, writer)?;
     if !direct {
-        host.commands.attempt = Some(Attempt {
-            role: request.role, directory: request.session_dir.to_owned(), cwd: request.cwd.to_owned(),
-        });
+        host.commands.bind_attempt(request);
     }
     host.channels.display.bind(run, writer);
     let check = resident::send_parked_rpc(&mut host, json!({"type":"get_state"}), Duration::from_secs(25));
@@ -445,142 +536,52 @@ pub(crate) fn restore(request: &PiRequest<'_>, file: &Path) -> Result<(), String
         host.retire();
         return Err(check.err().unwrap_or_else(|| "Pi did not open the selected session".into()));
     }
-    let waiting = host.commands.pending();
-    pool.park(key, run.to_owned(), host);
-    if waiting { crate::committed::RuntimeNotice::CommandOpening.publish(); }
-    Ok(())
+    // Startup can outlive a Run. The caller must revalidate before making
+    // this process discoverable. Dropping an unused publication retires it.
+    Ok(move || {
+        let waiting = host.commands.pending();
+        checkout.restore(host);
+        if waiting { crate::committed::RuntimeNotice::CommandOpening.publish(); }
+    })
 }
 
-/// Under the same setup gate as cold launch, keep the writer only when
-/// the scheduler is admitting its own suspended Pi input. Ordinary attempts
-/// still get fresh resources, and a stale ticket may never become plain text.
-pub(super) fn prepare_turn(request: &PiRequest<'_>) -> Result<Option<lingering::SessionKey>, String> {
-    let (Some(run), Some(session)) = (&request.binding.run_id, request.session_id) else { return Ok(None) };
-    if request.role == PiRole::Merger || request.config.repository.is_empty() { return Ok(None); }
-    let key = lingering::SessionKey {
-        repository: crate::path_identity::actual_path(Path::new(&request.config.repository))?,
-        session_id: session.to_owned(),
-    };
-    let pool = lingering_pool();
-    match pool.with_parked(run, &key, |host| host.commands.attempt.as_ref().map(|_| host.commands.admitted())).flatten() {
-        Some(true) => Ok(Some(key)),
-        Some(false) => {
-            if let Some(host) = pool.claim(&key) { host.retire(); }
-            Ok(None)
-        }
-        None => Ok(None),
-    }
+pub(super) enum Source {
+    Cold(std::process::Command),
+    Prepared(ReadyProcess, u64),
 }
 
-pub(super) fn claim_attempt(
-    request: &PiRequest<'_>, key: lingering::SessionKey, command: &std::process::Command,
-) -> Result<ParkedSerial, String> {
-    let mut host = lingering_pool().claim(&key).ok_or(EXPIRED)?;
-    let mut promote = || -> Result<(), String> {
-        let attempt = host.commands.attempt.as_ref().ok_or(EXPIRED)?;
-        if request.role != attempt.role || !host.commands.admitted() ||
-            request.binding.run_id.as_deref() != Some(&host.run_id) ||
-            !crate::path_identity::same_path(request.session_dir, &attempt.directory) ||
-            !crate::path_identity::same_path(request.cwd, &attempt.cwd) {
-            return Err("The pending Pi turn belongs to a different session or workspace".into());
-        }
-        host.commands.check_resume(request)?;
-        let binding = match request.role {
-            PiRole::Planner => process_prewarm::binding(request.role, command)?,
-            PiRole::NodeAgent if request.binding.agent_kind == Some(AgentKind::Node) => json!({
-                "run": host.run_id, "session": key.session_id, "execution": request.binding.execution_id,
-                "cwd": crate::native::host_path(request.cwd), "feedbackSource": request.binding.feedback_source,
-            }),
-            _ => return Err(EXPIRED.into()),
-        };
-        process_control::assign_to_current_owner(&host.tree)?;
-        host.channels.parked.store(false, Ordering::Release);
-        let reply = resident::send_parked_rpc(&mut host,
-            crate::execution_contract::Command::Promote { binding: &binding, opening: true }.command(),
-            Duration::from_secs(25))?;
-        if reply["data"]["disposition"] != "handled" {
-            return Err("Saved session did not acknowledge the execution binding".into());
-        }
-        Ok(())
-    };
-    if let Err(error) = promote() {
-        host.retire();
-        return Err(error);
-    }
-    Ok(host)
+impl From<std::process::Command> for Source {
+    fn from(command: std::process::Command) -> Self { Self::Cold(command) }
 }
 
-pub(crate) struct Reservation {
-    accepted: Arc<AtomicBool>,
-    committed: bool,
-}
-
-impl Reservation {
-    pub(crate) fn commit(mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        if !self.committed {
-            self.accepted.store(false, Ordering::Release);
-        }
-    }
-}
-
-pub(crate) fn reserve(
-    state: &crate::model::Snapshot, node: &str, instance: Option<&str>, request_id: &str,
-    text: &str, images: Option<&[crate::model::ImageAttachment]>,
-) -> Result<Option<Reservation>, String> {
-    let absent = || if instance.is_some() { Err(EXPIRED.to_string()) } else { Ok(None) };
-    let Some(execution) = state.node_edit_writer(node) else { return absent() };
-    let Some(config) = &state.config else { return absent() };
-    reserve_session(&state.run_id, Path::new(&config.repository), &execution.session_id, instance, request_id, text, images)
-}
-
-pub(crate) fn reserve_session(
-    run: &str, repository: &Path, session: &str, instance: Option<&str>, request_id: &str,
-    text: &str, images: Option<&[crate::model::ImageAttachment]>,
-) -> Result<Option<Reservation>, String> {
-    let absent = || if instance.is_some() { Err(EXPIRED.to_string()) } else { Ok(None) };
-    let key = lingering::SessionKey {
-        repository: crate::path_identity::actual_path(repository)?,
-        session_id: session.to_owned(),
-    };
-    lingering_pool().with_parked(run, &key, |host| {
-        let alive = host.alive();
-        let commands = &mut host.commands;
-        if !commands.pending() { return absent(); }
-        if !alive { return Err(EXPIRED.into()); }
-        let Some(Ok(turn)) = commands.inbox.opening.get() else {
-            return Err("Another Pi command is running".into());
-        };
-        if instance != Some(commands.instance.as_str()) { return Err(EXPIRED.into()); }
-        if turn.ticket != request_id || turn.goal != text || turn.images.as_deref() != images {
-            return Err("The resident Pi session has a different pending input".into());
-        }
-        if commands.admitted.swap(true, Ordering::AcqRel) {
-            return Err("Pi command input was already admitted".into());
-        }
-        Ok(Some(Reservation { accepted: commands.admitted.clone(), committed: false }))
-    }).unwrap_or_else(absent)
-}
-
-// All idle hosts keep one stdout reader and one UI owner. Only the session
-// selection and launch arguments differ between Home and a saved session.
+// Attach the same one reader and one UI owner in both cases. A prepared
+// process retains the BufReader that consumed its bootstrap acknowledgement.
 pub(super) fn spawn(
-    mut command: std::process::Command,
+    source: impl Into<Source>,
     selection: (String, Option<String>),
     usage: Option<cache_usage::Owner>,
     run: &str,
     home: Option<&str>,
     owner: &str,
     writer: Option<&str>,
-) -> Result<ParkedSerial, String> {
-    let resource_generation = current_resource_generation();
-    let (mut child, tree) =
-        process_control::with_owner(owner, || process_control::spawn_tracked(&mut command, writer))?;
+) -> Result<ParkedHost, String> {
+    let startup = prewarm::imports::SDK.foreground();
+    let (mut child, tree, stdout, stderr, resource_generation) = match source.into() {
+        Source::Cold(mut command) => {
+            let generation = current_resource_generation();
+            let (mut child, tree) =
+                process_control::with_owner(owner, || process_control::spawn_tracked(&mut command, writer))?;
+            let stdout = BufReader::new(child.stdout.take().unwrap());
+            (child, tree, stdout, None, generation)
+        }
+        Source::Prepared(process, generation) => {
+            if home.is_none() || writer.is_some() || !owner.is_empty() {
+                return Err("A prepared Home cannot resume a saved writer".into());
+            }
+            let (child, stdout, stderr, tree, _, _) = process.commit();
+            (child, tree, stdout, stderr, generation)
+        }
+    };
     let parked = Arc::new(AtomicBool::new(false));
     // Keep one reader for the life of the Pi process. An extension's async
     // callback may run after the command ack, even when the pipe is parked.
@@ -591,14 +592,12 @@ pub(super) fn spawn(
     };
     let display = Arc::new(session_ui::Display::default());
     let view = Arc::downgrade(&display);
-    let receiver = process_output_channels(
-        child.stdout.take().unwrap(),
-        child.stderr.take().unwrap(),
-        parked.clone(),
-        true,
-        usage,
-        SessionObserver { display: view.clone(), opening: opening.clone() },
-    );
+    let observer = SessionObserver { display: view, opening: opening.clone() };
+    let receiver = if let Some(forwarder) = stderr {
+        process_output_channels_with_forwarder(stdout, forwarder, parked.clone(), true, usage, observer)
+    } else {
+        process_output_channels(stdout, child.stderr.take().unwrap(), parked.clone(), true, usage, observer)
+    };
     let (sender, input_receiver) = mpsc::channel();
     let (tx, rx) = mpsc::channel::<String>();
     display.attach(tx.clone());
@@ -611,10 +610,11 @@ pub(super) fn spawn(
             }
         }
     });
-    Ok(ParkedSerial {
+    let mut process = ChildReaper::new(child, tree);
+    process.startup = Some(startup);
+    Ok(ParkedHost {
         commands,
-        child,
-        tree,
+        process,
         selection,
         resource_generation,
         allow_lru: false,

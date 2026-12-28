@@ -139,7 +139,7 @@ fn inherited_operations_share_the_policy_but_the_default_is_not_callable() {
     for (name, count, inherited) in [
         ("composer_command", 8, "respond"),
         ("extension_command", 6, "poll"),
-        ("workbench_session", 4, "select"),
+        ("workbench_session", 5, "select"),
         ("pi_extensions", 6, "configure_web_search"),
         ("provider_auth", 15, "configure_acp"),
         ("sync_workspace_branch", 2, "pull"),
@@ -166,7 +166,7 @@ fn workbench_operations_are_writes_and_never_catalog_side_effects() {
     let inventory = command_inventory();
     let session = lookup("workbench_session").unwrap();
     let commands = lookup("extension_command").unwrap();
-    for op in ["open", "select", "release", "abandon"] {
+    for op in ["open", "prepare", "select", "release", "abandon"] {
         let entry = row(&inventory, session.name, op);
         assert_eq!(entry["httpIdentity"], "connectionToken");
         assert_eq!(entry["httpRetention"], "MemoryOnly");
@@ -179,6 +179,10 @@ fn workbench_operations_are_writes_and_never_catalog_side_effects() {
     let valid = |command: &Command, body: Value| command.validate_request(&body, |_| Ok(())).is_ok();
     assert!(valid(session, json!({"operation":"open","leaseId":binding})));
     assert!(valid(session, json!({"operation":"abandon","leaseIds":[binding]})));
+    assert!(valid(session, json!({"operation":"prepare", "workbenchSessionId":id,
+        "sessionBinding":binding, "mode":"graph", "model":"provider/model"})));
+    assert!(!valid(session, json!({"operation":"prepare", "workbenchSessionId":id,
+        "sessionBinding":binding, "mode":"serial", "refresh":true})));
     assert!(valid(session, json!({"operation":"select", "workbenchSessionId":id,
         "sessionBinding":binding, "mode":"graph", "refresh":true, "model":"provider/model"})));
     assert!(valid(session, json!({"operation":"release","workbenchSessionId":id,"sessionBinding":binding})));

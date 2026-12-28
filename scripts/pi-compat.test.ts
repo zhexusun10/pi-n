@@ -17,7 +17,7 @@ import { configureAgentDir } from '../engine/agent-dir.mjs';
 import { assertCurrentPiSettings, resolveToCwd } from '../engine/pi-storage-compat.ts';
 import { createPiNModelRuntime, createProviderRuntime, getModelThinkingCapabilities, getProviderDeviceId } from '../engine/pi-provider-compat.ts';
 import { assertCurrentPiDirectories, createCliSettings, getHostPackageManager } from '../engine/pi-cli-compat.ts';
-import { getHostSessionManager } from '../engine/pi-history-compat.ts';
+import { getHostSessionManager, retireSessionWriter } from '../engine/pi-history-compat.ts';
 import { loadExtensionFromFactory, loadExtensions } from '../pi/packages/coding-agent/src/core/extensions/loader.ts';
 import { bundledTrim, bundledContinuity, bundledSimpleTimeout, bundledWebSearch, bundledFast, fastId, executionResources, prepareHostExtensions, simpleTimeoutName, workspacePolicyName } from '../engine/global-extensions.ts';
 import { createWorkspacePolicy } from '../engine/prompt-extension.ts';
@@ -1249,6 +1249,7 @@ test('a failed Home input cannot hand its admitted turn to a waiting callback', 
 });
 
 test('a parked session admits autonomous extension input once and lets Pi queue the remaining calls', { timeout: 15000 }, async t => {
+  directSource(t);
   const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
   const h = await createHarness({ host: { transport: 'mailbox' } });
@@ -1272,9 +1273,16 @@ test('a parked session admits autonomous extension input once and lets Pi queue 
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(h.eventsOfType('agent_start').length, 0);
   assert.deepEqual(getUserTexts(h), []);
+  // A parked Direct accepts plain reservations, never a forged rollback
+  // or a Home promotion over the already suspended native input.
+  await assert.rejects(h.session.prompt(mailboxFrame({
+    kind: 'rollbackInput', reservationId: turnId,
+  }), options), /No matching Pi input reservation/);
+  await assert.rejects(h.session.prompt(mailboxFrame({
+    kind: 'reserveInput', reservationId: turnId, opening: false,
+  }), options), /Pi input changed during admission/);
   for (const control of [
     { kind: 'reserveInput', reservationId: turnId, opening: true },
-    { kind: 'rollbackInput', reservationId: turnId },
     { kind: 'promoteInput', reservationId: turnId, binding: {} },
   ]) await assert.rejects(h.session.prompt(mailboxFrame(control), options), /Unexpected Pi session control/);
   h.setResponses([fauxAssistantMessage('one'), fauxAssistantMessage('two')]);
@@ -5959,18 +5967,169 @@ for (const behavior of ['steer', 'followUp', 'abort'] as const) test(behavior ==
   } finally { harness.cleanup(); }
 });
 
+function directSource(t: TestContext) {
+  for (const [key, value] of Object.entries({ PI_N_AGENT_KIND: 'serial', PI_N_EXECUTION_KIND: 'source', PI_N_MODE: 'node' })) {
+    const original = process.env[key];
+    t.after(() => {
+      if (original === undefined) delete process.env[key];
+      else process.env[key] = original;
+    });
+    process.env[key] = value;
+  }
+}
+
+test('Direct reservations bind one queue batch, block competing prompts and release waiting callbacks only at start',
+  { timeout: 10000 }, async t => {
+    const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
+    const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
+    directSource(t);
+    const entered = Promise.withResolvers<void>(), ready = Promise.withResolvers<void>();
+    const inputs: string[] = [];
+    const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [pi => {
+      pi.on('input', async event => {
+        inputs.push(event.text);
+        if (event.text === 'opening') { entered.resolve(); await ready.promise; }
+      });
+    }] });
+    t.after(() => { ready.resolve(); h.cleanup(); });
+    const receipts: string[] = [];
+    const options = { source: 'rpc' as const, preflightResult: (kind: string) => receipts.push(kind) };
+    const frame = (data: Record<string, unknown>) => h.session.prompt(mailboxFrame(data), options);
+    const turnId = '11111111-1111-4111-8111-111111111111';
+    const reservationId = '22222222-2222-4222-8222-222222222222';
+    const turn = { kind: 'nodeTurn', turnId, text: 'opening', literal: false };
+    const reserved = { ...turn, kind: 'reservedNodeTurn', reservationId };
+    await frame({ kind: 'park' });
+    const claim = { kind: 'reserveInput', reservationId, opening: false };
+    await frame(claim);
+    await frame(claim);
+    await assert.rejects(frame({ ...reserved, reservationId: turnId }), /reservation/);
+    await assert.rejects(frame(turn), /pending input/);
+    const later = h.session.sendUserMessage('timer', { deliverAs: 'followUp' });
+    assert.equal(h.eventsOfType('agent_start').length, 0);
+    h.setResponses([fauxAssistantMessage('first'), fauxAssistantMessage('second')]);
+    const sent = frame(reserved);
+    await entered.promise;
+    assert.deepEqual(inputs, ['opening']);
+    ready.resolve();
+    await Promise.all([sent, later]);
+    assert.deepEqual(receipts, ['handled', 'handled', 'handled', 'started']);
+    assert.deepEqual(getUserTexts(h), ['opening', 'timer']);
+    await assert.rejects(frame(reserved), /reserved Direct/);
+    await frame({ kind: 'park' });
+    const nextId = '33333333-3333-4333-8333-333333333333';
+    await frame({ ...claim, reservationId: nextId });
+    const callback = h.session.sendUserMessage('not a replacement');
+    await Promise.all([
+      assert.rejects(frame({ ...reserved, reservationId: nextId }), /already delivered/),
+      assert.rejects(callback, /did not start/),
+    ]);
+    assert.deepEqual(getUserTexts(h), ['opening', 'timer']);
+    assert.deepEqual(h.sessionManager.getBranch().flatMap(e =>
+      e.type === 'message' && e.message.role === 'user' ? [Reflect.get(e.message, 'piNTurnId')] : []),
+      [turnId, undefined]);
+  });
+
+test('Compile writer retirement releases inputs waiting behind a plain reservation without delivering them',
+  { timeout: 10000 }, async t => {
+    const { createHarness } = await import('./fixtures/pi-session.ts');
+    const dir = mkdtempSync(join(tmpdir(), 'pi-n-quiet-writer-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    directSource(t);
+    process.env.PI_N_AGENT_KIND = 'node';
+    const manager = SessionManager.create(dir, dir);
+    const h = await createHarness({ sessionManager: manager,
+      host: { initiallyParked: true, transport: 'mailbox', retireWriter: retireSessionWriter } });
+    t.after(h.cleanup);
+    const receipts: string[] = [];
+    const options = { source: 'rpc' as const, preflightResult: (kind: string) => receipts.push(kind) };
+    const reservationId = '11111111-1111-4111-8111-111111111111';
+    await h.session.prompt(mailboxFrame({ kind: 'reserveInput', reservationId, opening: false }), options);
+    const waiting = h.session.sendCustomMessage({ customType: 'timer', content: 'held', display: false }, { triggerTurn: true });
+    const retire = () => h.session.prompt(mailboxFrame({ kind: 'retireWriter', sessionId: manager.getSessionId() }), options);
+    await retire();
+    await waiting;
+    await retire();
+    await h.session.sendUserMessage('late timer');
+    await assert.rejects(h.session.prompt(mailboxFrame({ kind: 'rollbackInput', reservationId }), options));
+    assert.deepEqual(receipts, ['handled', 'handled', 'handled']);
+    assert.equal(h.eventsOfType('agent_start').length, 0);
+  });
+
+test('Direct writer retirement is session-bound, irreversible and independent of the serving process', async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'pi-n-serving-writer-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  directSource(t);
+  const manager = SessionManager.create(dir, dir);
+  const append = manager.appendCustomEntry.bind(manager);
+  manager.appendMessage({ role: 'user', content: 'opening', timestamp: 1 });
+  const file = manager.getSessionFile()!;
+  const h = await createHarness({ sessionManager: manager, host: { transport: 'mailbox', retireWriter: retireSessionWriter } });
+  t.after(h.cleanup);
+  const receipts: string[] = [];
+  const options = { source: 'rpc' as const, preflightResult: (kind: string) => receipts.push(kind) };
+  const retire = (sessionId = manager.getSessionId()) => h.session.prompt(mailboxFrame({ kind: 'retireWriter', sessionId }), options);
+  await assert.rejects(retire(), /idle/);
+  await h.session.prompt(mailboxFrame({ kind: 'park' }), { source: 'rpc' });
+  await assert.rejects(retire('another-session'), /idle/);
+  const discard = () => h.session.prompt(mailboxFrame({ kind: 'discardWriter', sessionId: manager.getSessionId() }), options);
+  const release = (sessionId = manager.getSessionId()) =>
+    h.session.prompt(mailboxFrame({ kind: 'releaseRetired', sessionId }), options);
+  await assert.rejects(discard(), /idle/, 'no suspended input to discard');
+  await assert.rejects(release(), /in use/, 'a parked writer is not a retired service');
+  assert.throws(() => retireSessionWriter(SdkSessionManager.create(dir, dir)), /host session/);
+  append('before', {});
+  const original = readFileSync(file, 'utf8');
+  assert.match(original, /"customType":"before"/);
+  await retire();
+  await retire(); // A lost receipt can only repeat the same fence.
+  await assert.rejects(release('another-session'), /idle/);
+  const report = process.report as typeof process.report & { excludeNetwork: boolean };
+  const { excludeNetwork, excludeEnv } = report;
+  let local = false;
+  const inventory = t.mock.method(report, 'getReport', () => {
+    local = report.excludeEnv && report.excludeNetwork;
+    throw new Error('no service inventory');
+  });
+  await assert.rejects(release(), /in use/, 'a failed inventory cannot authorize release');
+  inventory.mock.restore();
+  assert.ok(local, 'the probe must not snapshot credentials or perform DNS lookups');
+  assert.equal(report.excludeNetwork, excludeNetwork);
+  assert.equal(report.excludeEnv, excludeEnv);
+  const { createServer } = await import('node:http');
+  const listener = createServer();
+  t.after(() => listener.close());
+  await new Promise<void>((resolve, reject) => {
+    listener.once('error', reject);
+    listener.listen(0, '127.0.0.1', resolve);
+  });
+  listener.unref();
+  await assert.rejects(release(), /in use/, 'even an unreferenced HTTP server still serves requests');
+  const { watch } = await import('node:fs');
+  const watcher = watch(dir, () => {}).unref();
+  t.after(() => watcher.close());
+  await new Promise<void>(resolve => listener.close(() => resolve()));
+  await assert.rejects(release(), /in use/, 'closing one listener does not release a file watcher');
+  assert.deepEqual(receipts, ['handled', 'handled']);
+  const next = SessionManager.open(file, dir);
+  next.appendCustomEntry('new-owner', {});
+  const updated = readFileSync(file, 'utf8');
+  assert.notEqual(updated, original);
+  append('stale', {});
+  await h.session.sendUserMessage('late timer');
+  await h.session.sendCustomMessage({ customType: 'late', content: 'callback', display: false }, { triggerTurn: true });
+  assert.equal(h.eventsOfType('agent_start').length, 0);
+  assert.equal(readFileSync(file, 'utf8'), updated);
+});
+
 test('Direct settlement vetoes LRU eviction for an in-process localhost listener', async t => {
   const { createHarness } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
   const { createServer } = await import('node:http');
   const server = createServer();
-  const kind = process.env.PI_N_AGENT_KIND;
-  t.after(() => {
-    server.close();
-    if (kind === undefined) delete process.env.PI_N_AGENT_KIND;
-    else process.env.PI_N_AGENT_KIND = kind;
-  });
-  process.env.PI_N_AGENT_KIND = 'serial';
+  t.after(() => { server.close(); });
+  directSource(t);
   const h = await createHarness({ host: { transport: 'mailbox' } });
   t.after(h.cleanup);
   await h.session.bindExtensions({ mode: 'rpc' });

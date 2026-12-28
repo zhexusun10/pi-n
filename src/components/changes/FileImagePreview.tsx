@@ -3,7 +3,7 @@ import { Loader2 } from "lucide-react";
 import { t } from "../../i18n";
 import { registerImageBlobUrl, unregisterImageBlobUrl } from "../../services/originalImagePreview";
 import { decodeImageUrl, loadImage } from "../WorkspaceImages";
-import { ImagePreviewModal } from "../modals/ImagePreviewModal";
+import { LazyImagePreviewModal } from "../modals/lazyDialogs";
 
 interface FileImagePreviewProps {
   path: string;
@@ -97,7 +97,7 @@ export function FileImagePreview({ path, name, reloadKey, load, runId }: FileIma
     >
       <img src={src} alt={label} onError={() => { setFailedSrc(src); setOpen(false); }} />
     </button>
-    {open && <ImagePreviewModal
+    {open && <LazyImagePreviewModal
       images={[{ src, name: label, alt: label, workspacePath: path, runId }]}
       index={0}
       onClose={() => setOpen(false)}

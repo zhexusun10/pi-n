@@ -6,6 +6,7 @@ import json
 import final_run as f
 import run
 import score
+from archived_inputs import sampled_inputs
 
 EXPECTED = {**f.life.DESTINATIONS, 'packages':[], 'pickup':['selected']}
 
@@ -16,10 +17,7 @@ def load():
 
 
 def verify(rows,plan,strict=False):
-    expected=f.metadata()
-    if strict:
-        # Verify the original renderer for replay. Live sampling still checks the product.
-        expected['inputs']['src/services/ambientHook.ts']=f.life.lab.sha(f.HERE/'renderer.ts.txt')
+    expected=f.registration(sampled_inputs("final") if strict else None)
     if any(plan.get(k)!=v for k,v in expected.items() if k!='inputs' or strict):
         raise ValueError('wrong inputs, profile or schedule')
     jobs=plan['jobs']

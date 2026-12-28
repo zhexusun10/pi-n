@@ -95,12 +95,12 @@ fn paused_private_nodes_resume_in_place_before_delivery_or_new_work() {
                 assert_eq!(job.execution.attempt, previous.attempt);
                 assert_eq!(job.execution.session_id, previous.session_id);
                 assert_eq!(job.execution.worktree, previous.worktree);
-                assert!(!job.source_direct);
-                assert!(job.session_fork.is_none());
+                assert!(!job.in_source());
+                assert!(job.fork_source().is_none());
 
-                assert!(job.preserved_workspace.is_some());
+                assert!(job.retained_workspace().is_some());
                 assert_eq!(job.is_continuation(), has_session);
-                assert_eq!(job.initial_recovery, !has_session);
+                assert_eq!(job.recovers_initial(), !has_session);
                 let path = PathBuf::from(&job.execution.worktree);
                 let head = workspace::git(&path, &["rev-parse", "HEAD"]).unwrap();
                 let staged = workspace::git(&path, &["diff", "--cached"]).unwrap();
@@ -167,7 +167,7 @@ fn paused_private_nodes_resume_in_place_before_delivery_or_new_work() {
         children.extend(runtime.jobs().unwrap());
         assert_eq!(children.len(), 5);
         assert_eq!(children[0].execution.node, "child");
-        assert!(children.iter().all(|job| !job.source_direct));
+        assert!(children.iter().all(|job| !job.in_source()));
         assert!(source.join("partial.txt").is_file());
         assert_eq!(
             fs::read_to_string(source.join("external.txt")).unwrap(),
@@ -291,10 +291,10 @@ fn paused_private_node_stop_holds_delivery_until_followup_finishes() {
             original.attempt + 1,
             "a new human turn still advances the logical attempt"
         );
-        assert!(job.session_fork.is_none());
-        assert!(job.preserved_workspace.is_some());
-        assert!(!job.source_direct && !job.is_continuation());
-        assert_eq!(job.initial_recovery, !has_session);
+        assert!(job.fork_source().is_none());
+        assert!(job.retained_workspace().is_some());
+        assert!(!job.in_source() && !job.is_continuation());
+        assert_eq!(job.recovers_initial(), !has_session);
         assert!(
             job.task.contains("finish the unfinished work")
                 && job.task.contains("keep the staged changes")
@@ -399,7 +399,7 @@ fn private_followup_runs_beside_disjoint_publication_without_changing_its_inputs
         );
         let job = &mut resumed[0];
         assert_eq!(job.execution.worktree, original.worktree);
-        assert!(!job.source_direct);
+        assert!(!job.in_source());
         prepare_private(&mut runtime, job);
         assert_eq!(runtime.state.phase, "publishing");
         assert_eq!(runtime.state.publication.as_ref().unwrap().heads, heads);
@@ -546,10 +546,10 @@ fn failed_private_retries_keep_partial_work_and_successful_siblings_private_acro
             assert_eq!(retry.execution.worktree, original.worktree);
             assert_eq!(retry.execution.session_id, original.session_id);
             assert_eq!(retry.execution.attempt, previous.attempt + 1);
-            assert!(!retry.source_direct);
-            assert!(retry.session_fork.is_none());
-            assert!(retry.preserved_workspace.is_some());
-            assert_eq!(retry.initial_recovery, !has_session);
+            assert!(!retry.in_source());
+            assert!(retry.fork_source().is_none());
+            assert!(retry.retained_workspace().is_some());
+            assert_eq!(retry.recovers_initial(), !has_session);
             prepare_private(&mut runtime, &mut retry);
             assert_eq!(
                 retry.expected_source_head,
@@ -684,7 +684,6 @@ fn failed_private_retry_rejects_missing_or_rewritten_work_without_borrowing_sibl
             let error = perform_with_merger(
                 &retry,
                 &runtime.root,
-                &[],
                 |_| {},
                 |_| Ok(()),
                 |_| Err("unexpected merger".into()),
@@ -746,7 +745,7 @@ fn redirected_private_slot(resolve: bool) {
         runtime.finish(&target.execution, Err("failed".into())).unwrap();
         runtime.resume_node("target").unwrap();
         let retry = runtime.jobs().unwrap().remove(0);
-        assert!(retry.preserved_workspace.is_some());
+        assert!(retry.retained_workspace().is_some());
         assert_eq!(retry.execution.worktree, target.execution.worktree);
         assert_eq!(runtime.state.nodes["peer"].status, "running");
         Some(retry)
@@ -761,7 +760,7 @@ fn redirected_private_slot(resolve: bool) {
     crate::path_safety::directory_link(other, slot);
     let error = if let Some(retry) = retry {
         perform_with_merger(
-            &retry, &runtime.root, &[], |_| {},
+            &retry, &runtime.root, |_| {},
             |_| Err("redirected workspace reached Prepared".into()),
             |_| Err("unexpected merger".into()),
         ).unwrap_err().into_message()
@@ -815,7 +814,7 @@ fn crash_before_private_preparation_holds_successful_siblings_and_retries_in_the
     let mut retry = runtime.jobs().unwrap().remove(0);
     assert_eq!(retry.execution.worktree, original.worktree);
     assert_eq!(retry.execution.session_id, original.session_id);
-    assert!(retry.initial_recovery && !retry.source_direct);
+    assert!(retry.recovers_initial() && !retry.in_source());
     assert!(!source.join("b.txt").exists());
     prepare_private(&mut runtime, &mut retry);
     finish_private(&mut runtime, &retry, "a.txt", "done");
@@ -907,7 +906,7 @@ fn failed_private_batch_runs_independent_forks_and_joins_but_holds_delivery() {
             assert_eq!(runtime.state.nodes["d"].status, "failed");
             let mut z = runtime.jobs().unwrap().remove(0);
             assert_eq!(z.execution.node, "z");
-            assert!(z.inherit_workspace);
+            assert!(z.inherits_workspace());
             prepare_private(&mut runtime, &mut z);
             finish_private(&mut runtime, &z, "z.txt", "done");
         }
@@ -976,7 +975,7 @@ fn retry_of_a_private_standalone_followup_does_not_trigger_graph_review() {
     assert!(runtime.take_shared_workspace_review().unwrap().is_none());
     runtime.resume_node("root").unwrap();
     let mut retry = runtime.jobs().unwrap().remove(0);
-    assert!(!retry.source_direct);
+    assert!(!retry.in_source());
     prepare_private(&mut runtime, &mut retry);
     assert!(runtime.state.is_standalone(&retry.execution));
     assert!(Path::new(&retry.execution.worktree).join("partial-root.txt").is_file());
@@ -1092,11 +1091,11 @@ fn check_completed_edit(private: bool) {
     // ConversationEdited.source_direct is standalone intent, not permission
     // for a private node to write directly into the user's project.
     let mut followup = runtime.jobs().unwrap().remove(0);
-    assert_eq!(followup.source_direct, !private);
+    assert_eq!(followup.in_source(), !private);
     assert_eq!(Path::new(&followup.execution.worktree) == source, !private);
     if private {
         assert_ne!(followup.execution.worktree, exec_a.worktree);
-        assert_eq!(followup.session_fork.as_ref().unwrap().id, exec_a.id);
+        assert_eq!(followup.fork_source().unwrap().id, exec_a.id);
         prepare_private(&mut runtime, &mut followup);
         let path = Path::new(&followup.execution.worktree);
         assert_eq!(fs::read_to_string(path.join("a.txt")).unwrap(), original_a);
@@ -1107,7 +1106,7 @@ fn check_completed_edit(private: bool) {
             &followup.execution.session_id, path, followup.writer_seal.as_ref(),
         ).unwrap();
     } else {
-        assert_eq!(followup.resume_execution_id.as_ref(), Some(&exec_a.id));
+        assert_eq!(followup.session_origin(), Some(exec_a.id.as_str()));
         assert_eq!(followup.execution.session_id, exec_a.session_id);
     }
     assert_eq!(followup.task, "edited a");
@@ -1166,7 +1165,7 @@ fn check_completed_edit(private: bool) {
         .finish(&followup.execution, Err("stopped for edit".into()))
         .unwrap();
     let mut followup2 = runtime.jobs().unwrap().remove(0);
-    assert_eq!(followup2.source_direct, !private);
+    assert_eq!(followup2.in_source(), !private);
     assert_eq!(followup2.task, "edited third time");
     assert!(runtime.state.is_standalone(&followup2.execution));
     if private {

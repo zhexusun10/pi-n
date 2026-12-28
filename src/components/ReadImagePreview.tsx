@@ -4,7 +4,7 @@ import { registerImageBlobUrl, unregisterImageBlobUrl } from "../services/origin
 import { imageApi } from "../services/backend/images";
 import { isSafeInlineImageDataUrl } from "../services/workspaceImages";
 import type { TranscriptItem } from "../types";
-import { ImagePreviewModal } from "./modals/ImagePreviewModal";
+import { LazyImagePreviewModal } from "./modals/lazyDialogs";
 import { decodeImageUrl, loadImage, useWorkspaceFileScope } from "./WorkspaceImages";
 
 type ReadImage = NonNullable<TranscriptItem["readImage"]>;
@@ -71,7 +71,7 @@ function Preview({ image, file, scope }: {
         <button type="button" aria-label={t("图片预览")} onClick={() => setOpen(true)}>
           <img src={src} alt={name} onError={() => setFailedSrc(src)} />
         </button>
-        {open && <ImagePreviewModal images={[{ src, name, alt: name, workspacePath: file }]}
+        {open && <LazyImagePreviewModal images={[{ src, name, alt: name, workspacePath: file }]}
           index={0} onClose={() => setOpen(false)} />}
       </>}
   </div>;

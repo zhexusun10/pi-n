@@ -738,14 +738,17 @@ test("actual App reopens a provisional conversation before the Planner assigns a
 });
 
 test("planner: cached follow-ups stay with their revisions while history pages load", { timeout: 30_000 }, async () => {
-  const user = text => line({ type: "message_end", message: { role: "user", content: [{ type: "text", text }] } });
+  const steerId = crypto.randomUUID();
+  const user = (text, piNPlannerSteerId) => line({ type: "message_end", message: {
+    role: "user", piNPlannerSteerId, content: [{ type: "text", text }],
+  } });
   const outputs = {
     "order-goal": user("ORDER_GOAL") + assistant("GOAL_REPLY"),
     "order-one": user("FOLLOW_1") + assistant("REPLY_1"),
     // An empty/missing user event still needs its local prompt before this reply.
     "order-two": assistant("REPLY_2"),
     "order-three": user("FOLLOW_3") + Array.from({ length: 80 }, (_, i) => assistant(`REPLY_3_${i}`)).join("") +
-      user("RECORDED_FOLLOW_UP") + assistant("RECORDED_REPLY"),
+      user("RECORDED_FOLLOW_UP", steerId) + assistant("RECORDED_REPLY"),
   };
   const requests = [];
   let releaseTwo, releaseOne;
@@ -761,10 +764,9 @@ test("planner: cached follow-ups stay with their revisions while history pages l
       totalBytes: bytes.length, complete: true, running: false } } }); } catch {}
   });
   try {
-    await page.goto(`${ui.origin}/__history?case=plannerHistoryOrder`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${ui.origin}/__history?case=plannerHistoryOrder&steer=${steerId}`, { waitUntil: "domcontentloaded" });
     await page.getByText("REPLY_3_79", { exact: true }).waitFor();
-    // Without a matching revision summary, deduplication falls back to the
-    // replayed text and must survive StrictMode's second render.
+    // The recorded receipt owns the steer, including on StrictMode's second render.
     const recorded = page.getByText("RECORDED_FOLLOW_UP", { exact: true });
     await page.locator(".planning-activity").getByText("RECORDED_FOLLOW_UP", { exact: true }).waitFor();
     assert.equal(await recorded.count(), 1, "do not duplicate the saved follow-up as a local bubble");

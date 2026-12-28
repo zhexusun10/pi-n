@@ -18,6 +18,7 @@ export const connectionApi = {
     return () => current.removeEventListener("abort", rotate);
   },
   get lifetime() { return getBackendInstance().lifetime; },
+  get epoch() { return getBackendInstance().epoch; },
   get started() { return getBackendInstance().started; },
   /** Background work scoped to this backend must stop even on same-port replacement. */
   untilBackendChange: (signal: AbortSignal) => combineAbortSignals(signal, getBackendInstance().lifetime),

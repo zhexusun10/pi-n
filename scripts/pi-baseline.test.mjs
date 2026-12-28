@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -257,6 +257,7 @@ function runtimeFixture(t) {
   for (const name of corePackages) {
     f.write(`pi/packages/${name}/package.json`, JSON.stringify({ name: `@fixture/${name}`, version }));
   }
+  f.write('pi/tsconfig.json', JSON.stringify({ compilerOptions: { paths: { '@earendil-works/probe': ['./source.js'] } } }));
   f.git('add', '.');
   f.git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'workspace-packages');
   f.baseline.forkCommit = f.git('rev-parse', 'HEAD');
@@ -277,6 +278,44 @@ function runtimeFixture(t) {
 
   return f;
 }
+
+test('Pi source resolution does not opt standalone processes into a disk compile cache', t => {
+  const f = runtimeFixture(t);
+  // V8's cache is process-wide and cannot be disabled after activation.
+  const code = `
+    import { getCompileCacheDir } from 'node:module';
+    import { installPiRuntimeResolver, verifyRuntimeBaseline } from ${JSON.stringify(new URL('./pi-baseline.mjs', import.meta.url).href)};
+    const options = ${JSON.stringify({ installationRoot: f.root, baseline: f.baseline })};
+    installPiRuntimeResolver(options);
+    const resolver = getCompileCacheDir() ?? null;
+    const { cached } = verifyRuntimeBaseline(options);
+    await import('@earendil-works/probe');
+    console.log(JSON.stringify({ resolver, cached, runtime: getCompileCacheDir() ?? null }));
+  `;
+  const probe = extra => {
+    const env = { ...process.env, TMPDIR: f.root, TEMP: f.root, TMP: f.root };
+    for (const key of ['NODE_COMPILE_CACHE', 'NODE_DISABLE_COMPILE_CACHE', 'PI_N_RUNTIME_CACHE_DIR',
+      'PI_N_BASELINE_CONTEXT', 'PI_N_VERIFIED_BASELINE']) delete env[key];
+    return JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', code],
+      { env: { ...env, ...extra }, encoding: 'utf8' }));
+  };
+  assert.deepEqual(probe({}), { resolver: null, cached: false, runtime: null });
+  const host = { PI_N_BASELINE_CONTEXT: 'probe' };
+  const cold = probe(host);
+  assert.equal(cold.resolver, null);
+  assert.equal(cold.cached, false);
+  assert.ok(cold.runtime);
+  assert.deepEqual(probe(host), { ...cold, cached: true });
+  const cache = join(f.root, 'private-runtime');
+  const seed = probe({ PI_N_RUNTIME_CACHE_DIR: cache });
+  assert.equal(seed.resolver, null);
+  assert.equal(seed.cached, false);
+  assert.ok(seed.runtime.startsWith(join(cache, 'compile')));
+  assert.equal(probe({ ...host, NODE_DISABLE_COMPILE_CACHE: '1' }).runtime, null);
+  const explicit = probe({ NODE_COMPILE_CACHE: join(f.root, 'caller-cache') });
+  assert.ok(explicit.runtime);
+  assert.equal(explicit.runtime, explicit.resolver);
+});
 
 test('verifyRuntimeBaseline deduplicates Git/dependency scans per backend context and invalidates on context or input drift', t => {
   const f = runtimeFixture(t);
@@ -356,6 +395,12 @@ test('bundled desktop manifest verification replaces .git and rejects drift, mis
   // Clean bundled runtime passes without Git.
   f.verify();
 
+  // Directory entries must reject links before traversing a linked tree.
+  const link = join(f.pi, 'linked');
+  symlinkSync(join(f.pi, 'packages'), link, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(f.verify, /must not contain symbolic links: linked/);
+  rmSync(link);
+
   // Modified file fails integrity check.
   f.write('pi/source.js', 'tampered\n');
   assert.throws(f.verify, /integrity mismatch/);
@@ -398,11 +443,19 @@ test('runtime-only dependency verification is restricted to trusted bundled inst
       integrity: 'sha512-AAAA',
     };
   }
+  // Transitive packages must be visited even when a peer points back to the root.
+  packages['node_modules/runtime-pkg'].dependencies = { nested: '1.0.0' };
+  packages['node_modules/nested'] = {
+    version: '1.0.0', resolved: 'https://registry.npmjs.org/nested', integrity: 'sha512-AAAA',
+    peerDependencies: { 'runtime-pkg': '1.0.0' },
+  };
+  f.write('pi/node_modules/nested/package.json', JSON.stringify({ name: 'nested', version: '1.0.0' }));
   const depLock = { name: manifest.name, version, lockfileVersion: 3, packages };
   f.write('engine/pi-dependencies/package-lock.json', JSON.stringify(depLock));
 
   const runtimeKeys = computeRuntimeDependencyKeys(f.root, depLock);
   assert.equal(runtimeKeys.has('node_modules/runtime-pkg'), true);
+  assert.equal(runtimeKeys.has('node_modules/nested'), true);
   assert.equal(runtimeKeys.has('node_modules/typescript'), false);
   assert.equal(runtimeKeys.has('node_modules/vitest'), false);
   assert.equal(runtimeKeys.has('node_modules/@types/node'), false);

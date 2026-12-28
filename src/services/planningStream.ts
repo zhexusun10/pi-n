@@ -18,16 +18,25 @@ export function createPlanningStream(
 ) {
   return async function planGoalStream(
     request: ApiRequest<"plan_goal_stream">, onEvent: (event: PlanStreamEvent) => void, signal?: AbortSignal, detached?: AbortSignal,
+    onAdmission?: () => void,
   ): Promise<WireSnapshot> {
     const { revisionRunId, mode } = request;
     let owner: PlannerAdmission = { runId: revisionRunId };
     const direct = mode === "serial";
     let following = false;
+    // A checked receipt settles ownership before a cancellable projection
+    // read. It grants neither Pi delivery nor a live queue.
+    const accepted = () => {
+      const notify = onAdmission;
+      onAdmission = undefined;
+      notify?.();
+    };
     const start = (runId?: string, planningId?: string) => {
       if (!wireId(runId) || (planningId != null && !wireId(planningId))) throw new Error("Invalid planning receipt Run or attempt");
       const previous = owner.started;
       owner = admitPlanner(owner, "run_started", { runId, planningId });
       if (owner.started === previous || (direct && previous)) return;
+      accepted();
       onEvent({ type: "run_started", runId, ...(!direct && planningId && { planningId }) });
     };
     const follow = (runId?: string, planningId?: string) => {
@@ -46,6 +55,7 @@ export function createPlanningStream(
       settle();
       const failed = admitPlanner(owner, "error", body);
       const admitted = !!owner.started || (replayed && !!failed.runId && (!revisionRunId || !!failed.planningId));
+      if (admitted) accepted();
       const error = new PlanningRequestError(body, status, requestId, transport.operationId, admitted);
       if (!replayed) throw error; // An HTTP rejection before the stream is not admission.
       // A failed receipt can be the first evidence of an admitted turn.
@@ -104,6 +114,7 @@ export function createPlanningStream(
           if (admission.planningId !== undefined && !wireId(admission.planningId)) throw new Error("Invalid planning receipt attempt");
           completed = admission;
         }
+        accepted();
         if ("event" in frame && original) snapshot = original;
         else {
           // A later revision may have a different attempt, never an earlier cursor.

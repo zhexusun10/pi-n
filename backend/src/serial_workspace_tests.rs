@@ -103,7 +103,6 @@ fn run_agent(runtime: &mut Runtime, temp: &TempDir, fail: bool) -> Job {
     let result = perform(
         &job,
         &runtime.root.clone(),
-        &[],
         |_| {},
         |head| {
             assert!(head.is_empty());
@@ -136,7 +135,7 @@ fn serial_execution_and_followup_never_snapshot_or_commit_the_source() {
         runtime.intervene("task", "continue in the source").unwrap();
         let followup = run_agent(&mut runtime, &temp, false);
         assert_eq!(followup.execution.session_id, first.execution.session_id);
-        assert_eq!(followup.resume_execution_id, Some(first.execution.id));
+        assert_eq!(followup.session_origin(), Some(first.execution.id.as_str()));
         assert!(runtime.jobs().unwrap().is_empty());
         assert_eq!(runtime.state.phase, "completed");
         assert_source_only(&runtime, &source, &git);
@@ -279,7 +278,6 @@ fn graph_source_alias_is_not_treated_as_a_serial_execution() {
         let result = perform(
             &job,
             &runtime.root,
-            &[],
             |_| {},
             |_| {
                 prepared = true;

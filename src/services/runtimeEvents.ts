@@ -11,6 +11,8 @@ export interface OutputAvailableEvent {
   executionId: string;
   totalBytes: number;
   settled?: boolean;
+  /** Prioritize a single read. Never treat this as settlement or delivery. */
+  firstText?: boolean;
 }
 
 /** Bounded re-check of Run state while pushes are nominally connected. A dropped
@@ -194,7 +196,9 @@ function openEventSource(url: string, signal: AbortSignal): void {
         if (
           typeof data?.runId !== "string" || !data.runId ||
           typeof data?.executionId !== "string" || !data.executionId ||
-          typeof data.totalBytes !== "number" || !Number.isFinite(data.totalBytes) || data.totalBytes < 0
+          !Number.isSafeInteger(data.totalBytes) || data.totalBytes < 0 ||
+          (data.firstText !== undefined && typeof data.firstText !== "boolean") ||
+          (data.settled !== undefined && typeof data.settled !== "boolean")
         ) return;
         dispatch(signal, outputListeners.get(`${data.runId}:${data.executionId}`), data);
         if (data.settled) dispatch(signal, settledOutputListeners, data);

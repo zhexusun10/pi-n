@@ -3,21 +3,14 @@ use crate::model::RunPhase;
 use super::*;
 
 pub(super) fn reset_workspace(service: &Arc<Service>) -> ApiResult<Snapshot> {
-    if service.driving.load(Ordering::SeqCst) || service.planning.load(Ordering::SeqCst) {
-        return Err(ApiError::conflict("Wait for the current operation to finish"));
-    }
-    let mut runtime = service.runtime.lock()?;
-    if service.driving.load(Ordering::SeqCst) || service.planning.load(Ordering::SeqCst) {
-        return Err(ApiError::conflict("Wait for the current operation to finish"));
-    }
-    #[cfg(not(feature = "fixture"))]
-    crate::engine::invalidate_warm_node();
+    let mut runtime = lock_for_run_switch(service, "Wait for the current operation to finish")?;
     let root = runtime.root.clone();
     let id = runtime.state.run_id.clone();
     let result = runtime.reset_workspace()?;
-    crate::engine::stop_lingering_for_run(&id);
-    crate::engine::stop_planner_services_for_run(&id);
     drop(runtime);
+    // A resident can be waiting for a command receipt. Cleanup owns the
+    // retired Run ID, not the Runtime mutex.
+    crate::engine::stop_lingering_for_run(&id);
     invalidate_service_cache(&root, Some(&id));
     Ok(result)
 }
@@ -63,7 +56,6 @@ pub(super) fn clear_history(service: &Arc<Service>) -> ApiResult<()> {
     crate::engine::invalidate_warm_node();
     for run_id in &run_ids {
         crate::engine::stop_lingering_for_run(run_id);
-        crate::engine::stop_planner_services_for_run(run_id);
     }
     crate::cleanup::detached::wake_worker();
     Ok(())
@@ -89,7 +81,6 @@ pub(super) fn delete_run(run_id: String, service: &Arc<Service>) -> ApiResult<()
     #[cfg(not(feature = "fixture"))]
     crate::engine::invalidate_warm_node();
     crate::engine::stop_lingering_for_run(&run_id);
-    crate::engine::stop_planner_services_for_run(&run_id);
     crate::cleanup::detached::wake_worker();
     Ok(())
 }
@@ -191,7 +182,6 @@ pub(super) fn delete_workspace(repository: String, service: &Arc<Service>) -> Ap
     crate::engine::invalidate_warm_node();
     for id in &ids {
         crate::engine::stop_lingering_for_run(id);
-        crate::engine::stop_planner_services_for_run(id);
     }
     crate::cleanup::detached::wake_worker();
     Ok(ids)

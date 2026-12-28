@@ -58,7 +58,6 @@ fn run_node(rt: &mut Runtime, job: &Job) {
     let result = perform(
         job,
         &root,
-        &[],
         |chunk| output.push_str(&chunk),
         |head| {
             rt.emit(EventKind::Prepared {
@@ -108,7 +107,7 @@ fn edit_and_run(rt: &mut Runtime, source: &Path, original: &Job) -> Job {
     assert!(branched.starts_with(&original_history));
     let edit = rt.jobs().unwrap().remove(0);
     run_node(rt, &edit);
-    if let Some(owner) = &edit.session_fork {
+    if let Some(owner) = edit.fork_source() {
         // Only the new session gets a different identity and cwd.
         assert_eq!(owner.id, old.id);
         assert_eq!(fs::read_to_string(session).unwrap(), branched);
@@ -156,14 +155,14 @@ fn check_cleaned_edit(git: bool, cleanup: Cleanup) {
     }
 
     let edit = edit_and_run(&mut rt, &source, &original);
-    assert!(!edit.source_direct && !edit.inherit_workspace && edit.preserved_workspace.is_none());
+    assert!(!edit.in_source() && !edit.inherits_workspace() && edit.retained_workspace().is_none());
     assert_eq!(edit.config.environment.is_some(), git);
-    assert_eq!(edit.environment_input, rt.state.environment_baseline);
-    assert!(edit.previous_environment_launch.is_none());
+    assert_eq!(edit.plan.environment.selected, rt.state.environment_baseline);
+    assert!(edit.plan.environment.previous_launch.is_none());
     assert_eq!(edit.execution.before, edit.expected_source_head);
     assert_ne!(edit.execution.worktree, old.worktree);
     assert!(!path.exists() && !source.join("revised.txt").exists());
-    assert!(edit.session_fork.is_some());
+    assert!(edit.fork_source().is_some());
     assert_ne!(edit.execution.session_id, old.session_id);
     assert!(rt.jobs().unwrap().is_empty());
     deliver_batch(&mut rt);
@@ -211,10 +210,10 @@ fn delivered_private_edit_rebuilds_plain_source_after_reclamation() {
 fn delivered_shared_edit_runs_in_source_without_a_private_layout() {
     let (_temp, source, mut rt, original) = delivered_node(true, false);
     let edit = edit_and_run(&mut rt, &source, &original);
-    assert!(edit.source_direct && edit.config.environment.is_none());
+    assert!(edit.in_source() && edit.config.environment.is_none());
     assert_eq!(Path::new(&edit.execution.worktree), source);
     assert_eq!(edit.execution.session_id, original.execution.session_id);
-    assert!(edit.session_fork.is_none());
+    assert!(edit.fork_source().is_none());
     assert_eq!(
         fs::read_to_string(source.join("revised.txt")).unwrap(),
         "delivered|external|later"

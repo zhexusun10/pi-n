@@ -33,13 +33,11 @@ pub(super) fn bound_server_port_value() -> Option<u16> {
     (port != 0).then_some(port)
 }
 
-pub(super) type GraphPreviewCallback = Arc<dyn Fn(&Graph) + Send + Sync>;
-
 #[derive(Default)]
 pub(super) struct PlannerRpcOptions {
     pub feedback_enabled: bool,
     pub isolated_workspaces_enabled: bool,
-    pub background_review: bool,
+    pub preview: DraftPreview,
 }
 
 struct ActivePlannerRpc {
@@ -48,7 +46,6 @@ struct ActivePlannerRpc {
     revision_run_id: Option<String>,
     graph_path: PathBuf,
     options: PlannerRpcOptions,
-    on_graph_preview: Option<GraphPreviewCallback>,
     handled_edit: Arc<AtomicBool>,
     mutation_lock: Arc<RwLock<()>>,
     closed: AtomicBool,
@@ -69,7 +66,6 @@ static PLANNER_RPC_SESSIONS: OnceLock<Mutex<HashMap<String, Arc<ActivePlannerRpc
     OnceLock::new();
 
 pub(super) struct PlannerRpcGuard {
-    pub(super) mutation_lock: Arc<RwLock<()>>,
     token: String,
     url: String,
     handled_edit: Arc<AtomicBool>,
@@ -110,21 +106,19 @@ pub(super) fn register_planner_rpc(
     revision_run_id: Option<String>,
     graph_path: PathBuf,
     options: PlannerRpcOptions,
-    on_graph_preview: Option<GraphPreviewCallback>,
+    mutation_lock: Arc<RwLock<()>>,
 ) -> Result<PlannerRpcGuard, String> {
     // 256 bits of CSPRNG entropy scoped strictly to this Planner turn.
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let handled_edit = Arc::new(AtomicBool::new(false));
-    let mutation_lock = Arc::new(RwLock::new(()));
     let session = Arc::new(ActivePlannerRpc {
         service,
         owner_run_id,
         revision_run_id,
         graph_path,
         options,
-        on_graph_preview,
         handled_edit: handled_edit.clone(),
-        mutation_lock: mutation_lock.clone(),
+        mutation_lock,
         closed: AtomicBool::new(false),
     });
     PLANNER_RPC_SESSIONS
@@ -133,7 +127,6 @@ pub(super) fn register_planner_rpc(
         .map_err(|error| error.to_string())?
         .insert(token.clone(), session);
     Ok(PlannerRpcGuard {
-        mutation_lock,
         token,
         url: format!("http://127.0.0.1:{port}/internal/planner"),
         handled_edit,
@@ -417,36 +410,8 @@ fn execute_edit_graph(
         }));
     }
 
-    // Synchronously persist PlannerPreviewProgress / PlannerReviewProgress so
-    // reloads and snapshot polls see the exact committed candidate immediately.
-    if let Ok(mut runtime) = session.service.runtime.lock() {
-        if runtime.state.run_id == session.owner_run_id {
-            let emitted = if session.options.background_review {
-                if runtime.state.review_graph.as_ref() != Some(&graph) {
-                    runtime.emit(EventKind::PlannerReviewProgress {
-                        graph: graph.clone(),
-                    })
-                } else {
-                    Ok(())
-                }
-            } else if runtime.state.preview_graph.as_ref() != Some(&graph) {
-                runtime.emit(EventKind::PlannerPreviewProgress {
-                    graph: graph.clone(),
-                })
-            } else {
-                Ok(())
-            };
-            if let Err(error) = emitted {
-                // Never publish against a stale preview after accepting a draft.
-                runtime.planner_batch_gate = Default::default();
-                eprintln!("[Pi^n] [Planner] Cannot persist the draft graph preview: {error}");
-            }
-        }
-    }
-
-    if let Some(callback) = &session.on_graph_preview {
-        callback(&graph);
-    }
+    // Complete preview publication before releasing the mutation lock.
+    session.options.preview.publish(&session.service, &session.owner_run_id, Ok(&graph));
     session.handled_edit.store(true, Ordering::SeqCst);
 
     let warnings: Vec<String> = compiled
@@ -672,11 +637,14 @@ mod tests {
             PlannerRpcOptions {
                 feedback_enabled: true,
                 isolated_workspaces_enabled: true,
-                background_review: false,
+                preview: DraftPreview {
+                    review: false,
+                    callback: Some(Arc::new(move |graph: &Graph| {
+                        previews_clone.lock().unwrap().push(graph.clone());
+                    })),
+                },
             },
-            Some(Arc::new(move |graph: &Graph| {
-                previews_clone.lock().unwrap().push(graph.clone());
-            })),
+            Arc::default(),
         )
         .unwrap();
 
@@ -817,7 +785,7 @@ mod tests {
         write_candidate_graph_atomic(&path, &graph).unwrap();
         let register = || {
             register_planner_rpc(
-                1421, service.clone(), run.clone(), None, path.clone(), PlannerRpcOptions::default(), None,
+                1421, service.clone(), run.clone(), None, path.clone(), PlannerRpcOptions::default(), Arc::default(),
             ).unwrap()
         };
         let guard = register();
@@ -874,7 +842,7 @@ mod tests {
             None,
             graph_path.clone(),
             PlannerRpcOptions::default(),
-            None,
+            Arc::default(),
         )
         .unwrap();
         let token = guard.token().to_string();

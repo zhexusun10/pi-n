@@ -1,6 +1,5 @@
 //! Runtime execution operations.
-use super::input::{InputSource, Reconciliation};
-use super::plan::{InputPlan, WorkspacePlan};
+use super::plan::{EnvironmentPlan, InputPlan, SessionPlan, WorkspacePlan};
 use super::*;
 use crate::compiler::DependencyIndex;
 use crate::scheduler::batch::{self, DispatchTarget, Placement};
@@ -8,10 +7,27 @@ use crate::scheduler::{self, DispatchMode};
 
 mod admission;
 mod dag;
+mod recovery;
 mod retry;
-use admission::{
-    Admission, Environment, Location, Recovery, Request, Session, Workspace, WorkspaceInput,
-};
+use admission::{Admission, Location, Request, Workspace, WorkspaceInput};
+use recovery::Recovery;
+
+/// Started transactions in a pass are independent. A failure closes
+/// admission, but never turns the already committed prefix into an error.
+#[derive(Default)]
+pub(crate) struct DispatchPass {
+    pub(crate) jobs: Vec<Job>,
+    pub(crate) baselines: crate::file_changes::DeferredBaselines,
+    pub(crate) next: DispatchNext,
+}
+
+#[derive(Default)]
+pub(crate) enum DispatchNext {
+    #[default]
+    Wait,
+    Refill,
+    Halt(String),
+}
 
 /// Frozen inputs for one admission pass. Per-node choices still observe slots
 /// reserved by the preceding Started transactions in this batch.
@@ -65,6 +81,34 @@ impl Runtime {
             eprintln!("Partial dispatch; remaining nodes not admitted: {error}");
         }
         Ok(jobs)
+    }
+
+    /// Capture the Planner's scheduling hold and the committed jobs under
+    /// the same Run lock. A Planner edit owns the write side and may itself
+    /// need Runtime; never wait here for that edit to finish.
+    pub(crate) fn driver_pass(&mut self, planning: bool, preflight: &mut BatchPreflight) -> DispatchPass {
+        let mut pass = DispatchPass::default();
+        let gate = self.planner_batch_gate.upgrade();
+        let mode = if planning { DispatchMode::PublicationOnly } else { DispatchMode::Normal };
+        let _read = if planning {
+            let Some(guard) = gate.as_ref().and_then(|gate| gate.try_read().ok()) else {
+                return pass;
+            };
+            Some(guard)
+        } else {
+            None
+        };
+        let result = self.collect_dispatch(
+            mode, &[], &mut pass.jobs, Some(&mut pass.baselines), Some(preflight),
+        );
+        pass.next = match result {
+            Err(error) => DispatchNext::Halt(error),
+            // A private launch can release other eligible work. Rerank
+            // once, not on every pass through a busy physical slot.
+            Ok(rerank) if rerank || pass.jobs.iter().any(|job| !job.in_source()) => DispatchNext::Refill,
+            Ok(_) => DispatchNext::Wait,
+        };
+        pass
     }
 
     /// A job is handed to the caller as soon as its Started transaction commits.
@@ -196,6 +240,10 @@ impl Runtime {
                 repository: &resolved_repository,
                 parents,
             };
+            // Observing a dead child can consume a launch pin. Finish
+            // that maintenance before borrowing the Run for admission.
+            #[cfg(not(feature = "fixture"))]
+            self.check_launch_exit(&node.id);
             match self.plan_admission(request)? {
                 Admission::Busy => continue,
                 Admission::Blocked(error) => {
@@ -245,187 +293,69 @@ impl Runtime {
         Ok(blocked)
     }
 
-    fn select_recovery(&self, request: &Request<'_>) -> Result<Recovery<'_>, String> {
-        let node = request.node;
-        let target = request.target;
-        let state = &self.state.nodes[&node.id];
-        let editing = state.edit_execution_id.is_some();
-        let resolved_private = self
-            .retained_private_continuation(&node.id)
-            .is_some_and(|previous| previous.status == "resolved");
-        let feedback_rebase = state
-            .feedback_continuation
-            .as_ref()
-            .is_some_and(|input| !input.dispatched);
-        let pending_followup = self.state.node_has_pending_followup(&node.id);
-        let continuation = !editing
-            && !feedback_rebase
-            && (state.continuation || resolved_private)
-            && !pending_followup;
-        if editing && (!state.human_instruction || state.feedback_continuation.is_some()) {
-            return Err("Conflicting pending edit and recovery directives".into());
-        }
-        // Pi writes the session file when it creates the conversation, before
-        // the first turn. A startup failure (process exit, extension load
-        // error, interrupted preparation) leaves the execution's session
-        // directory empty, so there is no conversation to resume.
-        let resume = if feedback_rebase {
-            let anchor = &state
-                .feedback_continuation
-                .as_ref()
-                .expect("feedback continuation")
-                .anchor_execution_id;
-            Some(
-                self.state
-                    .executions
-                    .iter()
-                    .find(|execution| {
-                        execution.id == *anchor
-                            && execution.node == node.id
-                            && !self.state.superseded_execution_ids.contains(&execution.id)
-                    })
-                    .ok_or("Feedback continuation history is unavailable")?,
-            )
-        } else if continuation || state.feedback_continuation.is_some() {
-            self.state.executions.iter().rev().find(|execution| {
-                execution.node == node.id
-                    && (execution.status == "failed"
-                        || (resolved_private && execution.status == "resolved"))
-                    && execution.completed_at.is_some()
-                    && !self.state.superseded_execution_ids.contains(&execution.id)
-            })
-        } else if state.human_instruction {
-            let previous = self
-                .state
-                .node_edit_writer(&node.id)
-                .filter(|execution| execution.completed_at.is_some())
-                .ok_or("No previous node session to continue")?;
-            if let Some(input) = state
+    /// A preparation-only retry can fail before emitting Prepared. Look back
+    /// through this session's unfinished attempts in the same physical slot,
+    /// never across a completed result, edit, or feedback rebase.
+    fn retained_input(
+        &self,
+        request: &Request<'_>,
+        recovery: &Recovery<'_>,
+    ) -> Option<Execution> {
+        let previous = recovery.workspace_resume()?;
+        let node = &self.state.nodes[&request.node.id];
+        if request.target != DispatchTarget::Private
+            || !matches!(previous.status.as_str(), "failed" | "resolved")
+            || node.edit_execution_id.is_some()
+            || node
                 .feedback_workspace
                 .as_ref()
-                .filter(|_| !editing && self.node_session_missing(previous))
-            {
-                Some(
-                    self.state
-                        .executions
-                        .iter()
-                        .find(|execution| {
-                            execution.id == input.target_execution_id
-                                && execution.node == node.id
-                                && !self.state.superseded_execution_ids.contains(&execution.id)
-                        })
-                        .ok_or("Missing original target session")?,
-                )
-            } else {
-                Some(previous)
-            }
-        } else {
-            None
-        };
-        // A user pause only splits one logical attempt into separate
-        // execution records. Capture this before preparation recovery can
-        // turn continuation into an initial launch without a Pi session.
-        let continued_attempt = resume
-            .filter(|previous| {
-                continuation && self.state.execution_stop_requests.contains(&previous.id)
-            })
-            .map(|previous| previous.attempt);
-        let repaired_merger = (target == DispatchTarget::Private)
-            .then(|| self.repaired_node_merger(&node.id))
-            .flatten();
-        let retry::RetryEvidence {
-            edit_retry,
-            fallback_anchor,
-            input,
-            failed_before_session,
-            initial_recovery,
-        } = resume
-            .map(|previous| {
-                let retry_turn = !editing && !feedback_rebase
-                    && (continuation || pending_followup || repaired_merger.is_some()
-                        || state.feedback_continuation.is_some());
-                self.retry_evidence(request, previous, retry_turn)
-            })
-            .transpose()?
-            .unwrap_or_default();
-        let (replay, late_receipt) = match input {
-            Reconciliation::None => (None, None),
-            Reconciliation::Replay { owner, .. } => (Some(owner), None),
-            Reconciliation::Received { owner, late, .. } => (None, late.then_some(owner)),
-        };
-        let writer_seal = if editing {
-            let writer = resume.ok_or("Missing edited Pi session")?;
-            let seal = self.pending_edit_seal(writer)?;
-            // A preflight edit had no marker to pin. A session appearing
-            // before dispatch cannot turn it into an ordinary resume.
-            if seal.is_none()
-                && !initial_recovery
-                && self.input_deferred(writer)
-                && !self.node_session_has_activity(writer)
-                && !self.node_session_missing(writer)
-            {
-                return Err("Pi session appeared after edit validation".into());
-            }
-            seal
-        } else if let Some((writer, cut)) = edit_retry {
-            let fork = resume.filter(|e| fallback_anchor.is_none() && e.session_id != writer.session_id);
-            let dir = fork.map(|e| self.node_session_directory(e)).transpose()?;
-            Some(crate::session_branch::verify_edit_retry(
-                &self.node_session_directory(writer)?, writer, cut, dir.as_deref().zip(fork),
-            )?)
-        } else if let Reconciliation::Replay { seal, .. } | Reconciliation::Received { seal, .. } = input {
-            // The worker rechecks the writer after workspace preparation.
-            Some(seal)
-        } else {
-            None
-        };
-        if fallback_anchor.is_some_and(|anchor| anchor.node != node.id) {
-            return Err("Recovery session belongs to another node".into());
-        }
-        // A feedback directive only creates a new turn. Once admitted,
-        // either channel recovers the immutable dispatch from the journal.
-        let recover_input = (initial_recovery || fallback_anchor.is_some() || replay.is_some())
-            && !feedback_rebase && !editing;
-        let input_previous = recover_input
-            .then(|| replay.or_else(|| self.state.latest_attempt(&node.id)))
-            .flatten()
-            .filter(|execution| matches!(execution.status.as_str(), "failed" | "resolved"));
-        let input_mode = if initial_recovery {
-            InputPlan::RecoverInitial
-        } else if continuation
-            && fallback_anchor.is_none()
-            && replay.is_none()
-            && state.pending_messages.is_empty()
+                .is_some_and(|input| input.additional_sources.is_empty())
+            || Self::same_workspace_path(Path::new(&previous.worktree), request.repository)
         {
-            InputPlan::Continue
-        } else {
-            InputPlan::Prompt
-        };
-        let source = if let Some(previous) = input_previous {
-            self.replay_node_input(previous, failed_before_session)?
-        } else if feedback_rebase {
-            InputSource::Feedback
-        } else if fallback_anchor.is_some() || replay.is_some() {
-            InputSource::UnstartedFollowup
-        } else if failed_before_session {
-            InputSource::FailedBeforeSession
-        } else if resume.is_none() || initial_recovery {
-            InputSource::NewSession
-        } else {
-            InputSource::ExistingSession
-        };
-        Ok(Recovery {
-            late_receipt,
-            writer_seal,
-            resume,
-            fallback_anchor,
-            repaired_merger,
-            continued_attempt,
-            feedback_rebase,
-            input_mode,
-            source,
-            recover_input,
-        })
+            return None;
+        }
+        // Index the evidence once, not once per interrupted attempt. A manual
+        // resolution supplies the input head, not a publishable node result.
+        let mut prepared = BTreeMap::new();
+        for event in self.state.events.iter().rev() {
+            match &event.kind {
+                EventKind::WorkspaceResolved {
+                    execution_id, head, ..
+                } => {
+                    prepared
+                        .entry(execution_id)
+                        .or_insert(None)
+                        .get_or_insert(head);
+                }
+                EventKind::Prepared { execution_id, .. } => {
+                    prepared.entry(execution_id).or_insert(None);
+                }
+                EventKind::Started { execution, .. }
+                    if execution.id == previous.id
+                        && prepared.contains_key(&previous.id)
+                        && !self.state.superseded_execution_ids.contains(&previous.id) =>
+                {
+                    break
+                }
+                _ => {}
+            }
+        }
+        let attempts = self.state.executions.iter().rev().filter(|e| {
+            e.node == previous.node
+                && e.session_id == previous.session_id
+                && !self.state.superseded_execution_ids.contains(&e.id)
+                && Self::same_workspace_path(Path::new(&e.worktree), Path::new(&previous.worktree))
+        });
+        for attempt in attempts.take_while(|e| matches!(e.status.as_str(), "failed" | "resolved")) {
+            if let Some(resolved) = prepared.get(&attempt.id) {
+                let mut retained = attempt.clone_without_output();
+                if let Some(head) = resolved {
+                    retained.before.clone_from(head);
+                }
+                return Some(retained);
+            }
+        }
+        None
     }
 
     fn unstarted_slot(&self, previous: &Execution) -> bool {
@@ -457,7 +387,7 @@ impl Runtime {
             // while keeping the failed attempt's session identity.
             target == DispatchTarget::Private
                 && !(state.edit_execution_id.is_some()
-                    && recovery.input_mode == InputPlan::RecoverInitial
+                    && matches!(recovery.input, InputPlan::RecoverInitial(_))
                     && previous.input.is_none()
                     && self.unstarted_slot(previous))
         });
@@ -647,7 +577,7 @@ impl Runtime {
         let plan = WorkspacePlan::resolve(
             Path::new(&worktree),
             resolved_repository,
-            target != DispatchTarget::Private,
+            target,
             preserved_workspace,
             inherit_workspace && state.edit_execution_id.is_none(),
         )?;
@@ -697,30 +627,26 @@ impl Runtime {
         recovery: &Recovery<'_>,
         location: Location,
         workspace: &Workspace<'_>,
-    ) -> (Execution, Session, Config) {
+    ) -> (Execution, SessionPlan, Config) {
         let node = request.node;
         let Location {
             worktree,
             before,
             lineage: workspace_lineage,
         } = location;
-        let session = self.bind_session(&node.id, recovery, Path::new(&worktree), workspace);
         // Borrow the reserved identities during scheduling. The host stays
         // with the Run through worker creation, Stop and preparation.
         #[cfg(not(feature = "fixture"))]
         let home = if request.target == DispatchTarget::Serial && self.state.executions.is_empty() {
-            self.first_turn.as_ref().filter(|first| first.run_id() == self.state.run_id)
-                .and_then(|first| first.first_execution()).map(str::to_owned)
+            self.direct_opening().and_then(|first| first.first_execution()).map(str::to_owned)
         } else {
             None
         };
         #[cfg(feature = "fixture")]
         let home: Option<String> = None;
-        let session_id = recovery.resume
-            .filter(|_| matches!(session, Session::Existing(_)))
-            .map(|previous| previous.session_id.clone())
-            .or_else(|| home.as_ref().map(|_| self.state.run_id.clone()))
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let (session, session_id) = recovery.bind_session(
+            &self.state, Path::new(&worktree), workspace, home.as_ref().map(|_| self.state.run_id.as_str()),
+        );
         let mut execution = Execution {
             id: home.unwrap_or_else(|| Uuid::new_v4().to_string()),
             node: node.id.clone(),
@@ -788,7 +714,7 @@ impl Runtime {
         execution: &Execution,
         workspace: &Workspace<'_>,
         node_environment: Option<crate::environment::Environments>,
-    ) -> Result<Environment, ExecutionFailure> {
+    ) -> Result<EnvironmentPlan, ExecutionFailure> {
         let node = request.node;
         let config = request.config;
         let state = &self.state.nodes[&node.id];
@@ -1032,7 +958,7 @@ impl Runtime {
         } else {
             None
         };
-        Ok(Environment {
+        Ok(EnvironmentPlan {
             selected: environment_input,
             sources: environment_sources,
             previous: environment_previous,
@@ -1072,16 +998,6 @@ impl Runtime {
                 );
             }
         }
-    }
-
-    pub fn parents(&self, node: &str) -> Vec<String> {
-        self.state
-            .graph
-            .edges
-            .iter()
-            .filter(|edge| !edge.feedback && edge.to == node)
-            .map(|edge| edge.from.clone())
-            .collect()
     }
 
     pub(super) fn latest_node_execution(&self, node: &str) -> Option<&Execution> {
@@ -1138,6 +1054,15 @@ impl Runtime {
         if live.status != "running" {
             return Ok((None, None));
         }
+        self.commit_node_terminal(execution, result)
+            .inspect_err(|_| self.mark_unconfirmed_writer(&execution.id))
+    }
+
+    fn commit_node_terminal(
+        &mut self,
+        execution: &Execution,
+        result: NodeResult,
+    ) -> Result<(Option<(String, String)>, Option<SlotReclaimPlan>), String> {
         crate::process_control::clear_owner_stop(&crate::process_control::execution_owner(
             &self.state.run_id,
             &execution.node,
@@ -1200,7 +1125,7 @@ impl Runtime {
                     match evidence {
                         Ok(records) => composite = Some(records),
                         Err(error) => {
-                            return self.finish_deferring_slot_reclaim(execution, Err(error))
+                            return self.commit_node_terminal(execution, Err(error))
                         }
                     }
                 }
@@ -1233,7 +1158,7 @@ impl Runtime {
                     match self.followup_receipts(&execution.node, &head) {
                         Ok(receipts) => receipts,
                         Err(error) => {
-                            return self.finish_deferring_slot_reclaim(
+                            return self.commit_node_terminal(
                                 execution,
                                 Err(ExecutionFailure::new(FailureKind::Protocol, error)),
                             );

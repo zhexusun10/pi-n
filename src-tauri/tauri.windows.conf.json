@@ -16,6 +16,7 @@
         "dragDropEnabled": true,
         "decorations": false,
         "noRedirectionBitmap": true,
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI --autoplay-policy=no-user-gesture-required --disable-gpu-rasterization",
         "visible": false,
         "backgroundColor": "#FFFFFF"
       }

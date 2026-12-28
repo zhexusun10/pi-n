@@ -93,7 +93,12 @@ maxParkedAgents: number,
 /**
  * Zero means no automatic expiration by age.
  */
-idleTtlSecs: number, parkedAgents: Array<ParkedAgentStatus>, backgroundServices: Array<BackgroundServiceStatus>, };
+idleTtlSecs: number,
+/**
+ * Unadmitted Homes, including those with an input reserved or rolling back.
+ * A reservation leaves this set exactly when it commits or is relinquished.
+ */
+workbenchSessions: number, parkedAgents: Array<ParkedAgentStatus>, backgroundServices: Array<BackgroundServiceStatus>, };
 export type ResidentReleaseScope = "agents" | "services" | "all";
 export type ResidentReleaseResult = { releasedAgents: number, releasedServices: number, status: ResidentProcessStatus, };
 export type FileChangeItem = { path: string, oldPath?: string, status: 'added' | 'modified' | 'deleted' | 'renamed', additions: number, deletions: number, isRunning?: boolean, nodes?: Array<string>, executionIds?: Array<string>, source?: 'git' | 'untracked' | 'write' | 'write-delta' | 'edit' | 'bash' | 'bash-candidate' | 'bash-verified' | 'workspace-snapshot' | 'operation',
@@ -165,6 +170,7 @@ export type InputFields = {
   WorkbenchOpen: { leaseId: string; repository?: string };
   WorkbenchAbandon: { leaseIds: string[] };
   WorkbenchSession: { workbenchSessionId: string; sessionBinding: string; repository?: string };
+  WorkbenchPreparation: { workbenchSessionId: string; sessionBinding: string; mode: 'serial' | 'graph'; repository?: string; model?: string; thinkingLevel?: string };
   WorkbenchSelection: { workbenchSessionId: string; sessionBinding: string; mode: 'serial' | 'graph'; repository?: string; model?: string; thinkingLevel?: string; refresh?: boolean };
   ExtensionCatalog: { repository?: string; model?: string; nodeScope?: boolean; mode?: 'serial' | 'graph'; sessionRunId?: string; sessionId?: string; sessionNode?: string; workbenchSessionId?: string; sessionBinding?: string };
   ExtensionInvocation: { instance: string; commandId: string; repository?: string; sessionRunId?: string; sessionId?: string; sessionBinding?: string };
@@ -218,8 +224,8 @@ type CheckRunVocabulary = [
 ];
 
 export const API_MAJOR = 1;
-export const API_CONTRACT_ID = "9203a8db939e11e8057f2601e9c35da3167ee153bd72b4fbc1cbff10fb036f17";
-export const BROWSER_API_MEDIA_TYPE = "application/vnd.pi-n.v1.9203a8db939e11e8057f2601e9c35da3167ee153bd72b4fbc1cbff10fb036f17+json";
+export const API_CONTRACT_ID = "de8f91939a98266348f87f44d2f99126a3f9d297107a697a03043cf4875508fe";
+export const BROWSER_API_MEDIA_TYPE = "application/vnd.pi-n.v1.de8f91939a98266348f87f44d2f99126a3f9d297107a697a03043cf4875508fe+json";
 
 export const CONTROL_FORMS = {"approve":[{"optional":[],"required":["draftSequence"]}],"cancel":[{"optional":[],"required":[]}],"continue_merger":[{"optional":["images","literalSlash","streamingBehavior"],"required":["node","executionId","requestId","instruction"]}],"interrupt_steer":[{"optional":["images","literalSlash","streamingBehavior"],"required":["node","executionId","requestId","instruction"]}],"interrupt_steer_planner":[{"optional":["images","literalSlash","streamingBehavior"],"required":["planningId","requestId","instruction"]}],"intervene":[{"optional":["executionId","images","literalSlash","streamingBehavior","commandInstance"],"required":["node","requestId","instruction"]}],"message_node":[{"optional":["images"],"required":["node","instruction"]}],"pause":[{"optional":[],"required":[]}],"reject":[{"optional":[],"required":["draftSequence"]}],"resolve":[{"optional":[],"required":["node","recoverySequence"]}],"resume":[{"optional":[],"required":["recoverySequence"]}],"resume_after_intervention":[{"optional":[],"required":["recoverySequence"]}],"resume_node":[{"optional":[],"required":["node","recoverySequence"]}],"retry_publication":[{"optional":[],"required":["recoverySequence"]}],"steer":[{"optional":["images","literalSlash","streamingBehavior"],"required":["node","executionId","requestId","instruction"]}],"steer_planner":[{"optional":["images","literalSlash","streamingBehavior"],"required":["planningId","requestId","instruction"]}],"stop":[{"optional":[],"required":[]},{"optional":["node"],"required":["executionId"]},{"optional":[],"required":["directStartIndex","directStartSequence"]}],"stop_merger":[{"optional":[],"required":["node","executionId"]}],"stop_planner":[{"optional":[],"required":["planningId"]}]} as const;
 export const COMMAND_CONTRACTS = {
@@ -300,7 +306,7 @@ export const COMMAND_CONTRACTS = {
   "terminal_stream": {"":{"policy":{"identity":"read","bounded":false,"mutatesSnapshot":false},"input":"TerminalStream","result":"TerminalStream","handler":"TerminalStream","view":"None","compactProjection":null,"retry":"ResumeFromCursors"}},
   "terminal_write": {"":{"policy":{"identity":"connectionToken","bounded":false,"mutatesSnapshot":false},"input":"TerminalInput","result":"Null","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"}},
   "update_unstarted_node_task": {"":{"policy":{"identity":"connectionToken","bounded":false,"mutatesSnapshot":true},"input":"UpdateTask","result":"Snapshot","handler":"Json","view":"Run","compactProjection":"snapshot","retry":"StatusOnly"}},
-  "workbench_session": {"abandon":{"policy":{"identity":"connectionToken","bounded":false,"mutatesSnapshot":false},"input":"WorkbenchAbandon","result":"Null","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"},"open":{"policy":{"identity":"connectionToken","bounded":false,"mutatesSnapshot":false},"input":"WorkbenchOpen","result":"WorkbenchSessionRef","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"},"release":{"policy":{"identity":"connectionToken","bounded":false,"mutatesSnapshot":false},"input":"WorkbenchSession","result":"Null","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"},"select":{"policy":{"identity":"connectionToken","bounded":false,"mutatesSnapshot":false},"input":"WorkbenchSelection","result":"WorkbenchSessionRef","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"}},
+  "workbench_session": {"abandon":{"policy":{"identity":"connectionToken","bounded":false,"mutatesSnapshot":false},"input":"WorkbenchAbandon","result":"Null","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"},"open":{"policy":{"identity":"connectionToken","bounded":false,"mutatesSnapshot":false},"input":"WorkbenchOpen","result":"WorkbenchSessionRef","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"},"prepare":{"policy":{"identity":"connectionToken","bounded":false,"mutatesSnapshot":false},"input":"WorkbenchPreparation","result":"Null","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"},"release":{"policy":{"identity":"connectionToken","bounded":false,"mutatesSnapshot":false},"input":"WorkbenchSession","result":"Null","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"},"select":{"policy":{"identity":"connectionToken","bounded":false,"mutatesSnapshot":false},"input":"WorkbenchSelection","result":"WorkbenchSessionRef","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"}},
   "write_workspace_attachment": {"":{"policy":{"identity":"connectionToken","bounded":false,"mutatesSnapshot":false},"input":"WriteAttachment","result":"Attachment","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"}},
 } as const;
 export type ApiCommand = keyof typeof COMMAND_CONTRACTS;

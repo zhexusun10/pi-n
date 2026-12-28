@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 pub(crate) mod conversation;
 mod edit_tree;
-pub(crate) use edit_tree::PlannerEditDelivery;
+pub(crate) use edit_tree::{planner_input_received, PlannerEditDelivery};
 pub(crate) mod files;
 mod lineage;
 mod node_marker;
@@ -1297,6 +1297,27 @@ mod tests {
             }
             value
         }};
+    }
+
+    #[test]
+    fn planner_input_received_requires_an_active_invocation_not_setup_or_an_abandoned_branch() {
+        let custom = json!({"type":"custom_message","customType":"plugin","content":"hidden",
+            "display":false,"id":"call","parentId":null});
+        let reply = json!({"type":"message","id":"reply","parentId":"call","message":{"role":"assistant"}});
+        let other = json!({"type":"custom","customType":"settings","id":"reset","parentId":null});
+        let received = |rows: &[&Value], prepared| {
+            let data: String = rows.iter().map(|row| format!("{row}\n")).collect();
+            planner_input_received(&mut data.as_bytes(), prepared)
+        };
+        assert!(!received(&[], true).unwrap());
+        assert!(!received(&[&custom], true).unwrap());
+        assert!(!received(&[&custom, &reply], false).unwrap());
+        assert!(received(&[&custom, &reply], true).unwrap());
+        assert!(!received(&[&custom, &reply, &other], true).unwrap());
+        assert!(received(&[&custom, &reply, &reply], true).is_err());
+        let mut invalid = custom.clone();
+        invalid.as_object_mut().unwrap().remove("content");
+        assert!(received(&[&invalid, &reply], true).is_err());
     }
 
     #[test]

@@ -337,6 +337,7 @@ impl Runtime {
                 .ok_or("Missing feedback target session")?;
             let scope = downstream(&self.state.graph, &pending.to);
             events.push(EventKind::Invalidated {
+                prepared_session: None,
                 nodes: scope.into_iter().collect(),
                 target: pending.to.clone(),
                 instruction: instructions.join("\n\n"),

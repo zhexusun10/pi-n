@@ -67,6 +67,8 @@ impl FixturePlan {
     ) -> PlanningResult {
         let turn = TurnRequest::try_from(self.request)
             .map_err(|error| (ApiError::invalid(error), None))?;
-        turn.submit(service, callbacks).map(CapturedSnapshot::into_state)
+        turn.submit(service, callbacks)
+            .map(CapturedSnapshot::into_state)
+            .map_err(api_transport::planning_error)
     }
 }

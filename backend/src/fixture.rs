@@ -29,10 +29,11 @@ pub(crate) fn session_worker(script: &Path, body: &str) -> Vec<String> {
 #[cfg(test)]
 pub(crate) fn read_shell_task() -> String {
     let prefix = serde_json::to_string(crate::execution_contract::CONTROL_PREFIX).unwrap();
-    format!(r#"task=$(python3 -c 'import json,sys
-value=sys.stdin.read()
-prefix={prefix}
-print(json.loads(value[len(prefix):])["text"] if value.startswith(prefix) else value)')
+    format!(r#"task=$(node -e '
+const input = require("node:fs").readFileSync(0, "utf8");
+const prefix = {prefix};
+process.stdout.write(input.startsWith(prefix) ? JSON.parse(input.slice(prefix.length)).text : input);
+') || exit $?
 "#)
 }
 

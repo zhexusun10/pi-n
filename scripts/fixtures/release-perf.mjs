@@ -116,12 +116,13 @@ export async function provider({ env }) {
   }
 }
 
-export async function backend({ exe, media, env, source }, action) {
+export async function backend({ exe, media, env, source, onDiagnostic }, action) {
   const start = performance.now();
   const child = spawn(exe, ['--stdin-shutdown'], { env, cwd: source, windowsHide: true });
   const exited = once(child, 'exit');
   let diagnostics = '';
   child.stderr.on('data', chunk => { diagnostics = (diagnostics + chunk).slice(-1500); });
+  if (onDiagnostic) createInterface({ input: child.stderr }).on('line', onDiagnostic);
   const lines = createInterface({ input: child.stdout });
   try {
     const [line] = await Promise.race([once(lines, 'line', { signal: AbortSignal.timeout(20000) }),

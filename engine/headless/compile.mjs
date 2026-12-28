@@ -8,15 +8,11 @@ import { resolveAgentDir } from '../agent-dir.mjs';
 import { cleanEnvironment } from './pi-rpc.mjs';
 import { ref } from './catalog.mjs';
 import { childClosed, scheduleTermination } from '../process-tree.mjs';
+import { compileRuntime } from './native-runtime.mjs';
 
 function executable() {
-  const name = process.platform === 'win32' ? 'pi-n.exe' : 'pi-n';
-  // Never run a command from the client's cwd or PATH, and never install or
-  // build anything on the client's behalf. Both distributions ship at root.
-  for (const dir of [root, join(root, 'backend/target/debug'), join(root, 'backend/target/release')]) {
-    const path = join(dir, name);
-    if (existsSync(path)) return path;
-  }
+  const path = compileRuntime(root, process.env);
+  if (path) return path;
   throw new Error('Piⁿ Compile requires the native runtime. Build it with cargo build --manifest-path backend/Cargo.toml --bin pi-n.');
 }
 

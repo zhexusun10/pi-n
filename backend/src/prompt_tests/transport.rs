@@ -95,9 +95,12 @@ fn desktop_mode_allows_exact_tauri_v2_origins_without_weakening_host_or_loopback
 
 #[test]
 fn dynamic_port_readiness_and_stdin_shutdown_protocol_helpers() {
-    let server = tiny_http::Server::http(("127.0.0.1", 0)).unwrap();
+    assert!(!browser_dynamic_port(5061), "Fetch rejects this Windows ephemeral port");
+    assert!(!browser_dynamic_port(6667));
+    assert!(browser_dynamic_port(1421));
+    let server = bind_http(0).unwrap();
     let port = bound_server_port(&server).unwrap();
-    assert_ne!(port, 0);
+    assert!(browser_dynamic_port(port));
     let data_dir = PathBuf::from("/tmp/pi-n desktop/data");
     let line = format_ready_line(port, &data_dir);
     assert!(!line.contains('\n'));

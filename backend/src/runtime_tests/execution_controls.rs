@@ -79,7 +79,7 @@ fn interrupted_nodes_and_blocked_descendants_resume_from_the_topology_control() 
     assert!(resumed[0].is_continuation());
     assert!(resumed[0].task.is_empty());
     assert_eq!(
-        resumed[0].resume_execution_id.as_deref(),
+        resumed[0].session_origin(),
         Some(interrupted.id.as_str())
     );
     assert_eq!(resumed[0].execution.session_id, interrupted.session_id);
@@ -246,7 +246,7 @@ fn manual_node_pause_is_replayable_and_does_not_disguise_an_unrelated_failure() 
     assert_eq!(continued_left.execution.session_id, left.session_id);
     assert_eq!(continued_left.execution.worktree, left.worktree);
     assert_eq!(
-        continued_left.resume_execution_id.as_deref(),
+        continued_left.session_origin(),
         Some(left.id.as_str())
     );
     assert_eq!(runtime.state.nodes["right"].status, "failed");

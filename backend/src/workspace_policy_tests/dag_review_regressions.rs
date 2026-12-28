@@ -25,7 +25,7 @@ fn next_private(rt: &mut Runtime, name: &str) -> Job {
     assert_eq!(jobs.len(), 1);
     let job = jobs.remove(0);
     assert_eq!(job.execution.node, name);
-    assert!(!job.source_direct);
+    assert!(!job.in_source());
     job
 }
 
@@ -97,7 +97,7 @@ fn dag_delivered_private_followup_after_reopening_graph_uses_fresh_source() {
     let next = prepare_next(&mut rt, "owner");
     assert!(!rt.state.is_standalone(&next.execution));
     assert_eq!(next.task, "continue the delivered work");
-    assert_eq!(next.session_fork.as_ref().unwrap().id, original);
+    assert_eq!(next.fork_source().unwrap().id, original);
     let path = Path::new(&next.execution.worktree);
     assert!(path.join("owner.txt").exists());
     assert_eq!(fs::read_to_string(path.join("peer.txt")).unwrap(), "new source");
@@ -390,7 +390,7 @@ fs.writeFileSync(file, prompt);
 "#).unwrap();
     assert_admitted_source(rt, job);
     job.config.pi_command = crate::native::trusted_node().unwrap().to_string_lossy().into_owned();
-    let new = job.resume_execution_id.is_none() && job.session_fork.is_none();
+    let new = job.session_origin().is_none() && job.fork_source().is_none();
     job.config.pi_args = vec![
         script.to_string_lossy().into_owned(),
         file.into(),
@@ -403,13 +403,12 @@ fs.writeFileSync(file, prompt);
     let result = perform(
         job,
         &root,
-        &[],
         |text| output.push_str(&text),
         |head| rt.emit(EventKind::Prepared { execution_id: e.id.clone(), head }),
     );
     assert_eq!(result.as_ref().unwrap().1, answer, "{output}");
     let dir = rt.node_session_directory(e).unwrap();
-    assert_eq!(dir, rt.root.join("sessions").join(job.resume_execution_id.as_ref().unwrap_or(&e.id)));
+    assert_eq!(dir, rt.root.join("sessions").join(job.session_origin().unwrap_or(&e.id)));
     crate::session_branch::validate_session(&dir, &e.session_id, Path::new(&e.worktree)).unwrap();
     assert_eq!(fs::read_to_string(Path::new(&e.worktree).join(file)).unwrap(), job.task);
     rt.emit(EventKind::Output { execution_id: e.id.clone(), text: output }).unwrap();
@@ -423,7 +422,6 @@ pub(super) fn block_before_prepared(rt: &mut Runtime, job: &mut Job) -> crate::r
     let result = perform_with_merger(
         job,
         &rt.root,
-        &[],
         |_| panic!("blocked before launch"),
         |_| Err(ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition blocked")),
         |_| Err("unexpected merger".into()),
@@ -433,10 +431,10 @@ pub(super) fn block_before_prepared(rt: &mut Runtime, job: &mut Job) -> crate::r
 }
 
 pub(super) fn assert_review_fork(job: &Job, original: &Job) {
-    assert!(job.resume_execution_id.is_none());
+    assert!(job.session_origin().is_none());
     assert_ne!(job.execution.worktree, original.execution.worktree);
     assert_ne!(job.execution.session_id, original.execution.session_id);
-    let origin = job.session_fork.as_ref().unwrap();
+    let origin = job.fork_source().unwrap();
     assert_eq!(origin.node, "review");
     assert_eq!(origin.id, original.execution.id);
     assert_eq!(origin.session_id, original.execution.session_id);
@@ -505,10 +503,10 @@ fn check_manual_resolution(graph: Graph, handoff: bool) {
     let mut question = next_private(&mut rt, "review");
     assert!(!question.feedback_source && rt.state.is_standalone(&question.execution));
     let in_place = |job: &Job| {
-        assert_eq!(job.resume_execution_id.as_ref(), Some(&review.execution.id));
+        assert_eq!(job.session_origin(), Some(review.execution.id.as_str()));
         assert_eq!(job.execution.session_id, review.execution.session_id);
         assert_eq!(job.execution.worktree, review.execution.worktree);
-        assert!(job.session_fork.is_none());
+        assert!(job.fork_source().is_none());
     };
     if handoff {
         assert_review_fork(&question, &review);
@@ -541,7 +539,7 @@ fn check_manual_resolution(graph: Graph, handoff: bool) {
     assert!(!retry.feedback_source && rt.state.is_standalone(&retry.execution));
     assert_eq!(retry.task, "Explain this decision");
     assert_eq!(retry.execution.worktree, question.execution.worktree);
-    assert!(!retry.initial_recovery && !retry.is_continuation());
+    assert!(!retry.recovers_initial() && !retry.is_continuation());
     if handoff {
         assert_review_fork(&retry, &review);
         assert_ne!(retry.execution.session_id, question.execution.session_id);
@@ -718,7 +716,7 @@ fn check_reviewer_removal_delivery(late: bool) {
     rt.drain_feedback().unwrap();
     rt.intervene("owner", "already read").unwrap();
     let repair = prepare_next(&mut rt, "owner");
-    if let Some(source) = &repair.session_fork {
+    if let Some(source) = repair.fork_source() {
         crate::session_branch::fork_session(
             &rt.root.join("sessions").join(&source.id), &source.session_id, Path::new(&source.worktree),
             &rt.root.join("sessions").join(&repair.execution.id), &repair.execution.session_id, Path::new(&repair.execution.worktree),

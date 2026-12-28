@@ -113,7 +113,7 @@ fn private_placement_keeps_independent_work_moving_during_node_stop() {
     runtime.resume_scheduling().unwrap();
     runtime.request_execution_stop(Some("slow")).unwrap();
     let child = prepare_only(&mut runtime, "child");
-    assert!(child.inherit_workspace);
+    assert!(child.inherits_workspace());
     assert_eq!(runtime.state.nodes["slow"].status, "running");
     finish_file(&mut runtime, &child);
     runtime
@@ -161,7 +161,7 @@ fn adaptive_seven_independent_chains_skip_intermediate_delivery() {
             assert_eq!(jobs.len(), 1);
             let mut child = jobs.remove(0);
             assert_eq!(child.execution.node, parent.execution.node.repeat(2));
-            assert!(child.inherit_workspace && child.require_parent_heads);
+            assert!(child.inherits_workspace() && child.require_parent_heads);
             assert_eq!(child.execution.worktree, parent.execution.worktree);
             prepare_private(&mut runtime, &mut child);
             let path = Path::new(&child.execution.worktree);
@@ -208,7 +208,7 @@ fn private_placement_inherits_then_forks_and_joins_before_one_delivery() {
     finish_file(&mut runtime, &root);
     runtime.state = runtime.store.load(&runtime.state.run_id).unwrap();
     let next = prepare_only(&mut runtime, "next");
-    assert!(next.inherit_workspace && next.require_parent_heads);
+    assert!(next.inherits_workspace() && next.require_parent_heads);
     assert_eq!(next.execution.worktree, root.execution.worktree);
     assert!(Path::new(&next.execution.worktree)
         .join("root.txt")

@@ -18,7 +18,7 @@ import { callAgent } from '../engine/a2a/client.mjs';
 import { serve } from '../engine/a2a/server.mjs';
 import { a2aEnabled, saveA2aAccess } from '../engine/a2a/settings.mjs';
 import { childClosed, scheduleTermination } from '../engine/process-tree.mjs';
-import { ask, connect, fixture, launcher } from './fixtures/acp.mjs';
+import { ask, connect, fixture, launcher, nativeCompile } from './fixtures/acp.mjs';
 
 const token = randomBytes(32).toString('hex');
 const message = { role: 'ROLE_USER', messageId: 'test', parts: [{ text: 'hello' }] };
@@ -1018,10 +1018,8 @@ test('A2A Direct launches without ACP, continues context, subscribes and cancels
   assert.equal((await call('cancel', { taskId })).status.state, 'TASK_STATE_CANCELED');
 });
 
-const binary = process.platform === 'win32' ? 'pi-n.exe' : 'pi-n';
-test('A2A Compile retries write-back only for a single explicit part in the failed context', {
-  timeout: 120000, skip: !['debug', 'release'].some(dir => existsSync(join('backend/target', dir, binary))),
-}, async t => {
+const compileOptions = { timeout: 120000, skip: !nativeCompile };
+test('A2A Compile retries write-back only for a single explicit part in the failed context', compileOptions, async t => {
   const f = await fixture();
   const git = (...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=a2a@localhost', ...args],
     { cwd: f.project, env: f.env, stdio: 'pipe' });
@@ -1061,9 +1059,7 @@ test('A2A Compile retries write-back only for a single explicit part in the fail
   assert.equal((await send('follow-up', contextId)).status.state, 'TASK_STATE_COMPLETED');
 });
 
-test('A2A Compile keeps a delivered result and subsequent answers after an interrupted review', {
-  timeout: 120000, skip: !['debug', 'release'].some(dir => existsSync(join('backend/target', dir, binary))),
-}, async t => {
+test('A2A Compile keeps a delivered result and subsequent answers after an interrupted review', compileOptions, async t => {
   const f = await fixture();
   const call = await launch(t, f, '--mode', 'compile');
   const send = async (text, contextId) => (await call('send', { text, contextId })).task;
@@ -1089,9 +1085,7 @@ test('A2A Compile keeps a delivered result and subsequent answers after an inter
   assert.equal(starts, 1);
 });
 
-test('A2A Compile runs the native graph and only publishes Planner text', {
-  timeout: 120000, skip: !['debug', 'release'].some(dir => existsSync(join('backend/target', dir, binary))),
-}, async t => {
+test('A2A Compile runs the native graph and only publishes Planner text', compileOptions, async t => {
   const f = await fixture();
   const git = (...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=a2a@localhost', ...args],
     { cwd: f.project, env: f.env, stdio: 'pipe' });

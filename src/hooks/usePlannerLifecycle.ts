@@ -11,12 +11,12 @@ import type { RunForeground } from "./useRunForeground";
 import type { PlannerSession } from "../features/planner/usePlannerSession";
 import { plannerPreflight } from "../features/planner/application/plannerPreflight";
 import { claimPlannerDraft } from "../features/planner/application/plannerDraft";
+import { openingAdmission } from "../features/planner/application/openingAdmission";
 import { createPlannerEventHandler } from "../features/planner/application/plannerEvents";
 import { appendPlannerError, initialPlannerStream, stopPlannerStream } from "../services/plannerStream";
 import { closeThinkingItems } from "../services/thinkingTranscript";
 import { deduceRouteType } from "../services/executionRoute";
 import type { ProviderCatalog } from "../services/providerAuth";
-import { planningFailureDisposition } from "../services/planningErrors";
 import type { WorkbenchSession } from "./useWorkbenchSession";
 import type { PlanGoalStream } from "../services/planningStream";
 import { dispatchTiming } from "../services/turnTiming";
@@ -40,6 +40,7 @@ export interface PlannerLifecycleOptions extends RunContext {
   setModal: (modal: "settings") => void;
   session: ConversationSession;
   home: WorkbenchSession;
+  onHomeSelection: () => void;
   planner: PlannerSession;
   planning: { planGoalStream: PlanGoalStream };
   getCatalog: () => ProviderCatalog | null | undefined;
@@ -50,7 +51,7 @@ export interface PlannerLifecycleOptions extends RunContext {
 // This hook owns request lifetime and foreground effects. A detached turn can
 // still confirm its identity and publish a durable snapshot, never a preview.
 export function usePlannerLifecycle({
-  state, foreground, session, home, planner, planning, getCatalog, isBootstrapReady, envOverrides,
+  state, foreground, session, home, onHomeSelection, planner, planning, getCatalog, isBootstrapReady, envOverrides,
   config, repositoryStatus, compileError, snapshots, setModal, index, publishRunReceipt, snapshotForRun,
 }: PlannerLifecycleOptions) {
   const { foregroundGeneration, setError, run, runNavigation } = foreground;
@@ -121,6 +122,7 @@ export function usePlannerLifecycle({
     const draft = provisionalId && options.fromHome
       ? claimPlannerDraft(landingComposerDraftsRef.current, targetRepo, landing,
           options.opening ? session.runDrafts.forRun(provisionalId, targetRepo) : undefined) : undefined;
+    const submission = openingAdmission(binding, draft, () => options.rawText ?? stripManagedAttachmentMentions(targetGoal));
     const message: ChatMessage = {
       ...editedMessage, id: editedMessage?.id || `msg-${options.requestId ?? Date.now()}`,
       parentId: isContinuing ? sessionEntries.at(-1)?.id ?? null : null,
@@ -173,11 +175,7 @@ export function usePlannerLifecycle({
       let reportedFailure = false;
       let failureSummary: PlanningSummary | undefined;
       try {
-        if (!current() || !authorized()) {
-          binding?.reject();
-          draft?.restore(options.rawText ?? stripManagedAttachmentMentions(targetGoal));
-          return false;
-        }
+        if (!current() || !authorized()) return false;
         const since = snapshots.capture();
         const signal = admission.attach();
         // Bind the submitted row before any terminal outcome, including a
@@ -205,7 +203,10 @@ export function usePlannerLifecycle({
             if (provisionalId) options.images?.forEach(image => indexOriginalImagePath(image, runId));
             options.onRunStarted?.();
             if (!continuePlanningId && (!isContinuing || !editedMessage)) noteRunMessage(runId, targetRepo, isContinuing);
-            if (provisionalId) replaceProvisionalRunId(provisionalId, runId, targetGoal, repository || targetRepo);
+            if (provisionalId) {
+              replaceProvisionalRunId(provisionalId, runId, targetGoal, repository || targetRepo);
+              draft?.transferred();
+            }
           },
           attemptAdmitted(runId, id) {
             admission.confirm(runId, id);
@@ -247,7 +248,7 @@ export function usePlannerLifecycle({
         const bindTiming = dispatchTiming(effectiveMode === 'serial' ? 'direct' : 'planner', sentAt);
         const snapshot = await planning.planGoalStream(request, event => {
           if (snapshots.connected(since)) onEvent(event);
-        }, signal, admission.detached);
+        }, signal, admission.detached, submission.dispatch());
         if (waitingForPlannerStop()) await admission.settleStop();
         if (signal.aborted || !current() || !snapshots.connected(since) || snapshots.isDeleted(snapshot.runId)) return;
         rememberMode(snapshot.runId, effectiveMode);
@@ -255,13 +256,7 @@ export function usePlannerLifecycle({
           stage: "completed", startedAt: undefined }));
       } catch (cause) {
         const error = cause as { message?: string; name?: string; summary?: PlanningSummary; planningId?: string } | null;
-        // Settle the workspace claim independently of visible error handling.
-        const disposition = planningFailureDisposition(cause, !!confirmedRun);
-        if (disposition === "rejected") {
-          binding?.reject();
-          draft?.restore(options.rawText ?? stripManagedAttachmentMentions(targetGoal));
-        }
-        if (disposition === "unknown") draft?.uncertain();
+        const disposition = submission.fail(cause);
         if (!current()) return;
         const detail = sessionProblem(cause) ?? String(error?.message || cause);
         const errorMessage = draft && disposition === "unknown"
@@ -280,9 +275,8 @@ export function usePlannerLifecycle({
         setPlannerStream(previous => appendPlannerError(previous, errorMessage, true));
         return disposition !== "rejected";
       } finally {
-        binding?.finish(!!confirmedRun);
+        submission.finish();
         admission.finish();
-        draft?.release();
         endLocalWork(scope);
         if (provisionalId && !confirmedRun) {
           removeProvisionalRunId(provisionalId, failureSummary);
@@ -307,7 +301,9 @@ export function usePlannerLifecycle({
       setError(t("正在加载后端设置，请稍后重试；若加载失败，请在侧边栏重试。"));
       return false;
     }
-    const ref = await scope.ready();
+    const selection = scope.ready();
+    onHomeSelection(); // The shell may preload its view; Home still owns the draft.
+    const ref = await selection;
     if (!scope.current(ref) || visit !== foregroundGeneration.current) return false;
     const opening = options?.opening;
     if (opening) {

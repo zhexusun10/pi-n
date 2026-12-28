@@ -105,7 +105,7 @@ class Oracles(unittest.TestCase):
 
     def test_c_is_exactly_the_ablated_candidate(self):
         folder='C:/项目 $1/ambient-hooks/project/one'
-        dest=dict(definitionPath=folder+'/hook.json',statusPath=folder+'/hook-status.json',
+        dest=dict(definitionPath=folder+'/hook.json',checkCommand='pi-n --check-hook 1 TEST',dataRoot=folder,
                   scriptsDirectory=folder+'/scripts',localData=folder+'/localData',
                   referenceDirectory=folder+'/reference',currentRunId='writer',currentMode='direct')
         ask='目录已建好。保留 @@CURRENT@@ 和 $1。'

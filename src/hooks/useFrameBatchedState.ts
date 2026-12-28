@@ -65,7 +65,7 @@ export function useFrameBatchedStore<T>(initial: T) {
     dirtyWhileHidden.current = false;
     store.publish(latest.current);
   }, [cancelTimers, drainPendingIntoLatest, store]);
-  const queueState = useCallback((action: SetStateAction<T>) => {
+  const queueState = useCallback((action: SetStateAction<T>, leading = false) => {
     if (isDocumentHidden()) {
       cancelTimers();
       drainPendingIntoLatest();
@@ -73,12 +73,15 @@ export function useFrameBatchedStore<T>(initial: T) {
       dirtyWhileHidden.current = true;
       return;
     }
+    // A leading update is urgent only for a visible reader. Drain older
+    // changes first, without publishing an intermediate frame.
+    if (leading) return setState(action);
     pending.current.push(action);
     if (frame.current !== null || timeout.current !== null) return;
     frame.current = requestAnimationFrame(flush);
     // Bound latency if RAF is delayed while still visible.
     timeout.current = setTimeout(flush, 50);
-  }, [cancelTimers, drainPendingIntoLatest, flush]);
+  }, [cancelTimers, drainPendingIntoLatest, flush, setState]);
   useEffect(() => {
     if (typeof document === "undefined") {
       return () => { cancelTimers(); pending.current = []; dirtyWhileHidden.current = false; };

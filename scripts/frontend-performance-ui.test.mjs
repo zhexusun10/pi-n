@@ -190,7 +190,7 @@ test("frame batching preserves all 100 updates, drains before terminal/reset act
       document.dispatchEvent(new Event("visibilitychange"));
     });
     const commitsBeforeHiddenBurst = await page.evaluate(() => window.performanceAudit.commits);
-    await page.evaluate(() => window.performanceAudit.queueBurst());
+    await page.evaluate(() => window.performanceAudit.queueBurst(true));
     await page.waitForTimeout(120);
     assert.equal(await page.evaluate(() => window.performanceAudit.commits), commitsBeforeHiddenBurst,
       "hidden document must not commit queued presentation bursts");
@@ -244,6 +244,58 @@ test("log-only snapshots keep graph layout/cards/edges unchanged; selection chan
     await page.waitForFunction(() => document.querySelector("[data-projection]").textContent === "1:b");
     assert.deepEqual(await page.evaluate(() => window.performanceAudit.sharing), { graph: true, nodes: false, edges: true, first: true, second: false });
     assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("first reply bypasses a pending live read timer once and keeps the UTF-8 cursor", { timeout: 20000 }, async () => {
+  const context = await browser.newContext({ reducedMotion: "reduce" });
+  const requests = [];
+  const page = await context.newPage();
+  const delta = text => JSON.stringify({ type: "message_update",
+    assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: text } }) + "\n";
+  let log = JSON.stringify({ type: "message_start", message: { role: "assistant" } }) + "\n";
+  const initial = Buffer.byteLength(log);
+  await routeFixtureApi(page, async route => {
+    const { offset, runId, executionId } = route.request().postDataJSON();
+    requests.push(offset);
+    const totalBytes = Buffer.byteLength(log);
+    await route.fulfill({ json: { result: { runId, executionId, content: Buffer.from(log).subarray(offset).toString(),
+      startOffset: offset, nextOffset: totalBytes, totalBytes, complete: true, status: "running" } } });
+  });
+  try {
+    await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
+    await page.clock.pauseAt(new Date("2026-01-01T00:00:01Z"));
+    await page.goto(origin + "/__performance?case=log");
+    await page.evaluate(async () => {
+      const events = await import("/src/services/runtimeEvents.ts");
+      window.pushLog = (totalBytes, firstText) => events.dispatchOutputAvailableForTest({
+        runId: "log-run", executionId: "log-exec", totalBytes, firstText,
+      });
+    });
+    const pull = async () => {
+      const response = page.waitForResponse(res => res.url().endsWith("/api/get_execution_output"), { timeout: 3000 });
+      await page.clock.runFor(3);
+      await (await response).finished();
+      await page.evaluate(() => new Promise(done => { const ch = new MessageChannel(); ch.port1.onmessage = () => done(); ch.port2.postMessage(0); }));
+    };
+    await pull();
+    log += delta("首句🚀");
+    const first = Buffer.byteLength(log);
+    await page.evaluate(bytes => { window.pushLog(bytes - 1, false); window.pushLog(bytes, true); }, first);
+    await pull(); // only 6ms elapsed, not the normal 48ms coalescing interval
+    assert.deepEqual(requests, [0, initial]);
+    await page.clock.runFor(15);
+    await page.getByText("首句🚀", { exact: true }).waitFor({ timeout: 3000 });
+    log += delta(" later");
+    await page.evaluate(([seen, total]) => {
+      window.pushLog(seen, true);
+      for (let n = 0; n < 100; n++) window.pushLog(total, false);
+    }, [first, Buffer.byteLength(log)]);
+    await page.clock.runFor(10);
+    assert.deepEqual(requests, [0, initial], "covered hints and later bursts must not refetch immediately");
+    const tail = page.waitForRequest(req => req.url().endsWith("/api/get_execution_output"), { timeout: 3000 });
+    await page.clock.runFor(50);
+    assert.equal((await tail).postDataJSON().offset, first);
   } finally { await context.close(); }
 });
 

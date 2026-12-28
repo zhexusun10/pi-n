@@ -79,7 +79,6 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
                 let error = perform_with_merger(
                     &job,
                     &root,
-                    &[],
                     |_| {},
                     |head| {
                         runtime.emit(EventKind::Prepared {

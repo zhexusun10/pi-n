@@ -429,12 +429,19 @@ POST. `planningStream.ts` checks the identities in stream frames, JSON
 replays and compact outcomes. The local prompt belongs to the completed
 operation, even if a refreshed snapshot shows a newer attempt.
 
-Only a Home send claims its workspace draft. A definite refusal before
-admission can restore submitted text, attachments and a still-valid extension
-draft into empty slots. `PLANNING_NOT_ADMITTED` is such evidence; a generic
-5xx is not. Uncertain delivery gets a notice, not a ready-to-resend copy.
-An extension opening does not submit the user's unsent draft, so that draft
-can move with the view or be restored independently.
+[Opening admission](../../src/features/planner/application/openingAdmission.ts)
+settles the original Workbench binding from checked stream or receipt evidence,
+even when the view has detached. Selection and submission are exclusive:
+only a ready binding can be claimed. A definite refusal before admission
+can return that binding for explicit retry. `PLANNING_NOT_ADMITTED` is such
+evidence; a generic 5xx is not. An unknown outcome keeps only a release
+capability. An accepted write retires it even without a usable Run projection.
+
+Only a Home send claims its workspace draft. A refusal can restore submitted
+text and attachments into empty slots. Uncertain delivery gets a notice,
+not a ready-to-resend copy. An extension opening does not submit the user's
+draft. It follows the promoted Run or returns to Home before the provisional
+conversation is removed, without replacing a newer draft.
 
 For live messages, `src/features/conversation/application/submission.ts`
 captures the viewed target, request identity, draft and recovery cursor
@@ -606,10 +613,21 @@ A node edit has three distinct owners:
 3. **Workspace.** Dispatch chooses the next workspace and environment.
    Editing history does not restore the original project's files.
 
-Acquire the writer's session gate, stop and drain that writer, then recheck
-the indexed prefix, appended entries, selected branch and sealed ancestors.
-Commit the edit with its expected writer and marker before publishing the
-marker. `session_branch/node_marker.rs` can finish an interrupted marker
+A [history edit](../../backend/src/server/controls/edit.rs) pins the selected
+branch, takes the writer's setup gate without waiting and records any
+required stop intent. Release Runtime before waiting for Pi or process
+exit. A suspended call or a committed Direct queue is not a quiet writer.
+Use the [source writer handoff](execution.md#resident-direct-processes) for
+both active and parked source hosts. Interrupt active inference first. A
+missing retirement receipt blocks the edit; it never authorizes killing
+a serving host. Private and managed writers must drain before moving the leaf.
+A retired service no longer owns a session and is not an edit target.
+
+After reacquiring Runtime, recheck the Run, writer, branch and workspace
+permission. Only a successfully drained node edit can stage the marker;
+verify the indexed prefix, appended entries, selected branch and sealed
+ancestors again. Keep the setup gate through event and receipt commit
+and marker publication. `session_branch/node_marker.rs` can finish an interrupted marker
 only for the still-pending edit on the verified writer. Admission and
 handoff recheck the seal, including bytes copied into a fork.
 
@@ -620,6 +638,45 @@ local timestamps, attachment labels or rendered Markdown. Direct-to-Compile
 history ends at the recorded import byte count.
 
 ### Planner launch and history edits
+
+The browser resolves its mutually exclusive selectors in
+`server/planning_turn/request.rs`. ACP and Ambient Hooks submit literal
+messages directly, not synthetic browser requests. The Run projection in
+`runtime/planning/target.rs` decides whether an existing target is an initial
+retry, a revision or a review. It checks the exact failed attempt and pins
+the review observation across preflight. A transport does not get to
+reinterpret a failed review as an ordinary revision.
+
+HTTP, ACP, Ambient Hooks and the driver's reserved review converge at
+`planning_turn::run_reserved`. Only HTTP supplies an admission journal
+(`server/api_transport/planner.rs`). Initial attempts commit the receipt
+with `PlanningStarted`; existing graph turns publish the attempt IDs to
+the journal after claiming the turn. A rejected request has no attempt
+to recover. A failure after publication carries the failed summary even
+if the stream disappeared. Only the adapter translates rejection into
+the corresponding wire error.
+
+`planning_turn/session.rs` inspects retained drafts without writing,
+stages the new copy before publication and rechecks Pi history at launch.
+`task.rs` selects the prompt or continuation independently of the files.
+`tools.rs` owns the draft gate and drains RPC edits before the final read.
+Both RPC and file edits use `preview.rs`; a failed projection revokes
+batch delivery rather than trusting an older draft. `output.rs` writes
+the original bytes before recording input consumption. `progress.rs`
+folds each event once for live and final usage, replaying the persisted
+log on failure.
+
+`runtime/planning/revision.rs` owns a normalized, compiled candidate bound
+to the Run and its frozen workspace policy. Structural compilation runs
+once before draining writers. The server coordinates waits and pauses;
+the plan checks published nodes, feedback and affected writers against the
+current Run again at commit. A prior ready result grants no write access.
+Invalidations and the review approval gate use the same final graph delta
+and commit together.
+
+Planner edits use the same setup gate as command discovery and revision
+admission. They recheck the planning attempt, branch and edit permission
+after retiring a saved writer. A failed handoff cannot publish the cut.
 
 A saved user selection includes `planningId`, original UTF-8
 `userTurnOffset` and, when present, Pi timestamp and request ID.
@@ -655,6 +712,9 @@ them. Paths in this section refer to the repository root or `engine/`.
 
 ### Workbench handoff
 
+See the [resource ownership inventory and fault matrix](session-ownership.md)
+for handoff, release and failure responsibilities across the browser, Pi and backend.
+
 The [first-turn reservation](../../backend/src/engine/home/first_turn.rs) owns
 the selected Pi host before the initial planning transaction. On commit it
 removes the workbench entry and yields one non-cloneable binding. Compile
@@ -675,6 +735,13 @@ ticket. An unconsumed workbench input cannot restart on another process.
 A prepared call cannot absorb an unrelated follow-up. Once delivery is
 proven, ordinary transcript recovery applies. Non-workbench Runs keep their
 usual initial-retry behavior.
+
+For saved conversations, [reservation and lock order](session-ownership.md#reservation-and-lock-order)
+apply to command discovery, command execution and input for an inactive node.
+The session setup gate protects the handoff, not the Run lock. A checkout
+survives a rejected transaction only if its original parking interval still
+exists. Run switching and reset also drain prewarmed processes outside the
+Run lock and recheck the selected Run before changing it.
 
 ### Launch and discovery
 
@@ -937,7 +1004,7 @@ operations when they provide the same guarantees.
 | `AgentSession._queueSteer`, `_queueFollowUp`, `_startRun` | Cancel after auth and lane selection but before publication or run start. |
 | `AgentSession._steeringMessages`, `_followUpMessages` | Recall by occurrence while preserving display, images, custom messages and sibling order. |
 | `AgentSession._emit` | Publish child events and bind receipts after edits but before subscriber fan-out and persistence. |
-| `SessionManager._setSessionFile`, `_loadEntries`, `_rewriteFile` | Validate owners before any file repair and supply branch metadata before first flush. |
+| `SessionManager._setSessionFile`, `_loadEntries`, `_rewriteFile` | Validate owners before file repair and supply branch metadata before the first flush. Fence both rewrites and the public `_persist` append path on a retired host manager, including calls captured before rotation. |
 | `DefaultPackageManager.getLegacyGlobalNpmInstallPath` | Resolve managed packages without a global npm fallback on the host constructor. |
 
 `bindPiQueue` publishes the binding only after all hooks install. A failure
@@ -1084,7 +1151,7 @@ not a new scheduling loop.
 
 **Intent and placement.** `model/turn.rs` fixes the turn's intent when
 `Started` claims its messages. A message's `source_direct` records standalone
-intent; `Job.source_direct` describes the actual checkout. A standalone
+intent; `Job::in_source()` describes the actual checkout. A standalone
 turn can therefore use a private workspace. It does not consume graph
 dependencies or reviewer verdicts. A retry retains the original intent.
 
@@ -1127,8 +1194,31 @@ retains its earlier input. A directory left on disk grants no handoff.
 4. `runtime/execution/admission.rs` prepares the job and matching event
    batch. Persist each `Started` before admitting the next sibling.
    Launch already admitted jobs even if a later admission fails, propagate
-   durable blocks and rank again. Workers recheck physical ownership
-   before mutation.
+   durable blocks and rank again. Each job carries the owned
+   [execution plan](../../backend/src/runtime/plan.rs): session origin or
+   fork, prompt or continuation, workspace placement, environment inputs
+   and launch requirement. A clone carries no right to consume a Host.
+   The job's parent heads are authoritative, including an empty list
+   after publication. The driver neither rescans graph edges under the Run
+   lock nor supplies node names as an alternative set of checkout inputs.
+
+**Worker handoff.** The [worker](../../backend/src/runtime/worker.rs) keeps
+the resource limits and device lease through all four stages:
+
+1. `Work` checks the admitted path and inspects the physical slot. A retained
+   checkout must still belong to the original writer. It cannot fall through
+   to composition. [Environment preflight](../../backend/src/runtime/worker/managed.rs)
+   validates the selected input before [checkout](../../backend/src/runtime/worker/checkout.rs)
+   and materializes it against the resulting head.
+2. Only a successful one-shot `Prepared` callback yields the prepared work.
+   The [writer handoff](../../backend/src/runtime/worker/session.rs) then
+   forks or verifies the transcript and records the feedback cursor. Neither
+   step is evidence of delivery.
+3. Only `BoundTurn` can take the Run-owned launch and invoke Pi. It consumes
+   that right once. A rejected preparation or changed writer cannot take it.
+4. An `Answer` is not a completed node. [Settlement](../../backend/src/runtime/worker/settlement.rs)
+   verifies ancestry, discovers live scopes, snapshots private files and
+   seals managed results. Only then can the driver commit success.
 
 **Node turns and delivery.** A conversation owns the Pi file. A turn owns
 one immutable input batch and a generated UUID, independent of the worker
@@ -1140,6 +1230,9 @@ attempt for editing and provenance; it never determines the turn ID.
 
 `model/node_turns.rs` folds the same events on live commits and replay.
 The projection stores journal positions rather than copies of messages.
+`Snapshot::opening_claim` follows the original message claim or the Direct
+opening's retry chain. Recovery and dispatch use the same claim, separately
+checking the live capability and any late receipt from that exact writer.
 Checkpoint restoration folds the retained prefix as well as the suffix.
 The database enforces one payload per turn and one binding per dispatch.
 The journal pairs each binding with the matching `Started` in the same
@@ -1159,6 +1252,15 @@ delivery, and recovery does not parse worker logs.
 | Delivered | `NodeInputDelivered` records a matching Pi user receipt, including late delivery. |
 | Completed | `Finished` closes the turn, including a successful continuation. |
 
+A saved Pi invocation is not a replayable user prompt. Its `Invalidated`
+event records `prepared_session` with the submission's request ID, not the
+native payload. The queue sequence links that event to the original
+`Started`; retries follow the immutable turn's payload. The Run keeps one
+non-cloneable launch per affected node, pinning the service until the last
+launch leaves it. Only the matching prepared worker may take the host.
+Do not merge a suspended call into a batch or move it to a fork. Without
+the live host or delivery evidence, refuse replay rather than use the title.
+
 The adapter rejects duplicate in-flight and persisted openings, including
 deferred prompts during `agent_settled`. An extension can rewrite content
 but cannot transfer the private identifier. User and feedback receipts
@@ -1167,7 +1269,25 @@ and display projection. Feedback also pins its post-fork file boundary
 to the current execution; that launch ID is not a turn ID. Planner and
 steer admissions have separate identities.
 
-Recovery checks the receipt at the correct writer cursor even after
+**Recovery decisions.** A request to continue is not proof that Pi
+received a prompt. [Recovery](../../backend/src/runtime/execution/recovery.rs)
+selects a writer for the requested node. [Writer evidence](../../backend/src/runtime/execution/retry.rs)
+distinguishes an existing history, an opening that never created a writer,
+and a fork that must be rebuilt from its original anchor. Keep these
+questions independent:
+
+- The session follows its verified history. A recheck can fork a reviewer's
+  conversation without inheriting its directory.
+- The workspace follows its own prepared attempt. If a fork failed after
+  preparation, a retry can preserve that attempt's dirty files while
+  forking the original conversation again.
+- The input follows the immutable turn owner. Keep a borrowed reference
+  until placement succeeds. An empty continuation cannot consume queued
+  messages. If an old receipt arrives before the next admission, commit
+  that receipt before binding only the remaining new input.
+
+[Delivery reconciliation](../../backend/src/runtime/input/delivery.rs)
+checks the receipt at the correct writer cursor even after
 delivery. The same suffix reader checks both channels: exactly one
 opening receipt must remain on the active path to Pi's current leaf.
 Steers may follow it without acquiring a second opening identity.
@@ -1268,6 +1388,49 @@ checkout and project-view validation still apply. A rejected allocation
 drops provisional files without destroying a recycled slot's ready marker.
 
 ### Worker and Hook settlement
+
+The [driver](../../backend/src/server/driver.rs) reserves a single Run
+under its mutex, but launches and waits outside it. Runtime returns a
+`DispatchPass` containing the committed jobs, their baselines and a separate
+decision to wait, refill or halt. A later admission failure cannot discard
+the committed prefix. Only the scheduler assigns node slots. The driver
+tracks node executions, outstanding private probes and the publication
+attempt separately until it accepts their completions.
+
+A preflight worker receives an immutable request, not the driver's slot.
+Only the requesting slot can accept the result. Runtime still rechecks
+the Run, epoch, graph and physical inputs before using it. An unclaimed
+version owns its temporary manifest until a matching baseline commits;
+replacement or cancellation can discard that manifest, not shared blobs.
+
+Completions enter the queue before the wakeup. The driver checks the
+queue, the work generation and the Planner hold under the signal mutex,
+then releases it before entering Runtime. Planner release notifies the
+waiter even if no work was scheduled. It does not create another scheduling
+request. Review and final cleanup require an empty pass with no outstanding
+workers and no newer wakeup.
+
+A Planner revision waits on the Run mutex and a separate condition
+variable, not the driver's work queue. A worker receipt is too early:
+the writer still owns its inputs until the terminal batch commits.
+Non-output commits, projection replacement, Planner cancellation and
+driver retirement wake the revision. Each wake rechecks the Run, Stop
+and `RevisionPlan::gate` before taking the source lock. Commit rechecks
+the gate again under both locks. Neither waiting nor notification
+requests another dispatch.
+
+If a terminal cannot be saved, the live Runtime marks only that writer
+ID as unconfirmed. An affected revision fails without resuming its
+scheduling pause; unrelated graph changes can still pass the gate.
+A durable terminal or replacement projection retires the hint. A driver
+that retires with publication still pending cannot authorize a retry:
+the Planner returns a verification error and leaves the delivery intact.
+
+A publication worker carries its `PublicationStarted` sequence from capture
+through completion. A later attempt can reuse the same repository and
+heads, but cannot inherit its predecessor's success or failure. If files
+were installed and the commit is uncertain, drain peers without emitting
+a failure for that delivery or automatically restarting the driver.
 
 Transcript writers batch bounded work and flush before completion. On
 persistence failure the driver stops admissions and drains outstanding

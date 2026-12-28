@@ -7,29 +7,7 @@ pub(super) struct Turn {
     pub running: PlanningSummary,
     pub dispatched: bool,
     #[cfg(not(feature = "fixture"))]
-    pub first_turn: Option<crate::engine::home::FirstTurnBinding>,
-}
-
-/// Decide the source once, while the Run still owns admission. Only user
-/// turns have editable text and a possible literal-slash preference.
-pub(super) enum PlannerTask {
-    Continue,
-    Review(String),
-    User { text: String, literal_slash: bool, rework: Option<&'static str> },
-}
-
-impl PlannerTask {
-    pub(super) fn input(&self) -> crate::engine::ExecutionInput<'_> {
-        use crate::engine::ExecutionInput;
-        match self {
-            Self::Continue => ExecutionInput::Continue,
-            Self::Review(text) => ExecutionInput::PlannerReview { text },
-            Self::User { text, literal_slash, rework } => match rework {
-                Some(note) => ExecutionInput::PlannerRework { text, literal_slash: *literal_slash, note },
-                None => ExecutionInput::Text { text, literal_slash: *literal_slash },
-            },
-        }
-    }
+    pub launch: Option<crate::engine::LaunchBinding>,
 }
 
 #[cfg(all(test, feature = "fixture"))]
@@ -67,17 +45,9 @@ pub(super) fn prepare_turn(
     let directory = input.root.join("planning").join(&planning_id);
     reserve_files(lifecycle, &input, &planning_id)?;
     fs::create_dir_all(&directory).map_err(ApiError::internal)?;
-    // A crash after PlanningStarted must still leave a retryable draft.
+    // A crash immediately after publication must leave the draft retryable.
     if let Some(draft) = &input.continuation {
-        if !input.continues_context() {
-            // Preflight may have failed before Pi created its first session.
-            fs::create_dir_all(&draft.session_dir).map_err(ApiError::internal)?;
-        }
-        fs::write(
-            draft.session_dir.join(format!("graph-{planning_id}.json")),
-            &draft.graph,
-        )
-        .map_err(ApiError::internal)?;
+        draft.stage(&planning_id)?;
     }
     let record = serde_json::json!({
         "formatVersion": 1,
@@ -142,7 +112,7 @@ pub(super) fn prepare_turn(
         running,
         dispatched: false,
         #[cfg(not(feature = "fixture"))]
-        first_turn: pending.first_turn,
+        launch: pending.first_turn.map(crate::engine::LaunchBinding::Home),
     })
 }
 
@@ -214,12 +184,6 @@ fn publish(
     Ok(())
 }
 
-pub(super) struct PlannerSession {
-    pub directory: PathBuf,
-    pub id: String,
-    pub graph_path: PathBuf,
-}
-
 impl Turn {
     pub fn select_workspace(&self, lifecycle: &Lifecycle) -> ApiResult<()> {
         lifecycle.check_cancelled()?;
@@ -236,95 +200,5 @@ impl Turn {
             planning: self.running.clone(),
         })?;
         Ok(())
-    }
-
-    pub fn task(&self, lifecycle: &Lifecycle) -> ApiResult<PlannerTask> {
-        let request = &self.input.request;
-        if self.input.continues_context() {
-            return Ok(PlannerTask::Continue);
-        }
-        let owner = &lifecycle.owner;
-        let mut goal = request.goal.clone();
-        let prepared = self.running.workbench_input == Some(WorkbenchInput::Prepared)
-            || matches!(request.target, TurnTarget::CommandRevision { .. });
-        if let Some(images) = request
-            .images
-            .as_deref()
-            .filter(|images| !images.is_empty() && self.input.kind != TurnKind::Review)
-        {
-            if Uuid::parse_str(owner).is_ok() {
-                lifecycle
-                    .service
-                    .runtime
-                    .lock()?
-                    .store
-                    .remember_cleanup_targets(
-                        owner,
-                        &BTreeSet::from([crate::cleanup::Target::data(
-                            crate::attachment_inputs::BUCKET,
-                            owner,
-                        )]),
-                    )?;
-            }
-            let stored =
-                crate::attachment_inputs::store_run_images(&self.input.root, owner, images)?;
-            // Pi has already prepared the extension's exact input, including
-            // images. Only a new prompt needs filesystem mentions.
-            if !prepared {
-                goal = crate::attachment_inputs::prepend_mentions(&stored, &goal);
-            }
-        }
-        let mut runtime = lifecycle.service.runtime.lock()?;
-        // A suspended Pi call cannot consume an extra rework message. Keep
-        // the one-shot note for the next host-authored Planner prompt.
-        let note = if prepared { None } else { pending_rework_note(&runtime.state, request.target.run_id()) };
-        // Reviews and follow-ups share the one-shot marker.
-        if note.is_some() {
-            runtime.emit(EventKind::PlannerReworkNoteInjected)?;
-        }
-        if self.input.kind == TurnKind::Review {
-            return Ok(PlannerTask::Review(post_task_review_task(note)));
-        }
-        Ok(PlannerTask::User { text: goal, literal_slash: request.literal_slash, rework: note })
-    }
-
-    pub fn session(&self, lifecycle: &Lifecycle) -> ApiResult<PlannerSession> {
-        let repository = &self.input.repository;
-        let id = lifecycle.owner.clone();
-        let (directory, session) = {
-            let runtime = lifecycle.service.runtime.lock()?;
-            if runtime.state.run_id != id {
-                return Err(ApiError::conflict("Run changed during Planner preparation"));
-            }
-            planner_session_for_workspace(&self.input.root, repository, &runtime.state)?
-        };
-        // Admission and launch straddle a published attempt. Do not reuse
-        // an earlier path check, or silently replace a lost continuation.
-        let edit = self.input.continuation.as_ref().and_then(|draft| draft.edit.as_ref());
-        if let Some(edit) = edit {
-            edit.recheck(&directory, &id, repository).map_err(admission::uncertain_edit)?;
-        }
-        if let Some(mut session) = session {
-            if self.input.kind == TurnKind::Review || (self.input.continues_context() && edit.is_none()) {
-                validate_planner_continuation_history(&mut session)
-                    .map_err(|error| format!("Cannot resume Planner session: {error}"))?;
-            }
-        } else if self.input.continues_context() {
-            return Err("Cannot continue: the Planner session is missing".into());
-        }
-        fs::create_dir_all(&directory).map_err(ApiError::internal)?;
-        let graph_path = directory.join(format!("graph-{}.json", self.running.planning_id));
-        // A continuation's draft was already copied before publishing the turn.
-        if self.input.continuation.is_none() {
-            let graph = self.input.original_graph.as_ref();
-            let empty = Graph::default();
-            let bytes = serde_json::to_vec(graph.unwrap_or(&empty)).map_err(ApiError::internal)?;
-            fs::write(&graph_path, bytes).map_err(ApiError::internal)?;
-        }
-        Ok(PlannerSession {
-            directory,
-            id,
-            graph_path,
-        })
     }
 }

@@ -12,7 +12,7 @@ import { useSmoothStreamText } from "../../hooks/useSmoothStreamText";
 import { markTextPaint, type TurnTiming } from "../../services/turnTiming";
 import { parseMessageAttachmentsAndText } from "../../utils/messageAttachments";
 import { AttachmentCard } from "../../utils/attachmentUtils";
-import { ImagePreviewModal, type PreviewImageItem } from "../modals/ImagePreviewModal";
+import { LazyImagePreviewModal, type PreviewImageItem } from "../modals/lazyDialogs";
 import { ImageContextMenu } from "../ui/ImageContextMenu";
 import { useWorkspaceImageRunId } from "../WorkspaceImages";
 import type { ContextMenuAnchor } from "../ui/context-menu";
@@ -763,7 +763,7 @@ export function EditableUserBubble({
           onClose={() => setImageMenu(null)}
         />
       )}
-      <ImagePreviewModal
+      <LazyImagePreviewModal
         images={previewImages}
         index={previewIndex}
         onChangeIndex={setPreviewIndex}

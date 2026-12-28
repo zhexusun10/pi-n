@@ -5,12 +5,7 @@ import { TerminalSessionSidebar } from "./TerminalSessionSidebar";
 import { t } from "../../i18n";
 import { selectedTerminal, type WorkspaceTerminalDock, type WorkspaceTerminalEntry } from "../../hooks/useWorkspaceTerminals";
 import { TerminalSurfaceBoundary } from "./TerminalSurfaceBoundary";
-import xtermCss from "@xterm/xterm/css/xterm.css?inline";
 import dockCss from "./workspace-terminal.css?inline";
-
-// Keep styles in the same lazy chunk as the host. A failed Vite stylesheet
-// preload would otherwise be skipped on retry. React deduplicates by href.
-const terminalCss = `${xtermCss}\n${dockCss}`;
 
 const TERMINAL_EASE = "cubic-bezier(0.2, 0.8, 0.2, 1)";
 const OPEN_DURATION_MS = 240;
@@ -513,7 +508,7 @@ export const WorkspaceTerminalHost: React.FC<WorkspaceTerminalHostProps> = React
 
     return (
       <>
-        <style href="pi-n-terminal" precedence="terminal">{terminalCss}</style>
+        <style href="pi-n-terminal" precedence="terminal">{dockCss}</style>
         <WorkspaceTerminalItem
           dock={dock}
           onCreate={onCreate}

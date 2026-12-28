@@ -1,11 +1,9 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import type { Terminal } from "@xterm/xterm";
-import xtermCss from "@xterm/xterm/css/xterm.css?inline";
+import type { Terminal as XtermTerminal } from "@xterm/xterm";
 import { t } from "../../i18n";
 import { useDarkMode } from "../../services/displayPreferences";
 import { conversationApi } from "../../services/backend/conversation";
 import { watchScreen, type Paint } from "../../services/sessionTui";
-import { loadXterm } from "../terminal/loadXterm";
 import { terminalKey } from "./prompt-input/usePiEditor";
 
 function palette(dark: boolean) {
@@ -14,18 +12,18 @@ function palette(dark: boolean) {
     cursorAccent: dark ? "#1c1c1e" : "#ffffff", selectionBackground: "#558de766" };
 }
 
+export type SessionTuiProps = { screen: string; focus?: string | null; inline?: boolean };
+
 // Only the focused component can receive input. A focus change revokes even
 // keys buffered behind a slow request. Pi owns the contents of each frame.
-export function SessionTui({ screen, focus, inline = false }: {
-  screen: string; focus?: string | null; inline?: boolean;
-}) {
+export default function SessionTui({ screen, focus, inline = false, Terminal }:
+  SessionTuiProps & { Terminal: typeof XtermTerminal }) {
   const host = useRef<HTMLDivElement>(null);
-  const terminal = useRef<Terminal | null>(null);
+  const terminal = useRef<XtermTerminal | null>(null);
   const active = useRef<string | null>(null);
   const dark = useDarkMode();
   const colors = useRef(palette(dark));
-  const [error, setError] = useState<"load" | "input">();
-  const [attempt, retry] = useState(0);
+  const [inputError, setInputError] = useState(false);
   useLayoutEffect(() => {
     colors.current = palette(dark);
     if (terminal.current) terminal.current.options.theme = colors.current;
@@ -44,23 +42,27 @@ export function SessionTui({ screen, focus, inline = false }: {
         if (disposed || token !== active.current || document.hidden) return;
         try {
           await conversationApi.sessionTui(screen, { focus: token, data });
-          if (!disposed) setError(undefined);
-        } catch { if (!disposed && token === active.current) setError("input"); }
+          if (!disposed) setInputError(false);
+        } catch { if (!disposed && token === active.current) setInputError(true); }
       });
     };
 
-    void loadXterm().then(({ Terminal }) => {
-      if (disposed) return;
+    const dispose = () => {
+      disposed = true;
+      cleanup?.();
+      terminal.current?.dispose();
+      terminal.current = null;
+      node.replaceChildren();
+    };
+    try {
       const term = terminal.current = new Terminal({
         cols: 80, rows: 1, scrollback: 0, minimumContrastRatio: 4.5,
-        disableStdin: !active.current, cursorInactiveStyle: "none", cursorBlink: false,
+        disableStdin: true, cursorInactiveStyle: "none", cursorBlink: false,
         fontFamily: 'ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace',
         fontSize: 13, lineHeight: 1.2, theme: colors.current,
       });
       term.open(node);
       term.textarea?.setAttribute("aria-label", t("扩展"));
-      if (term.textarea) term.textarea.tabIndex = active.current ? 0 : -1;
-      if (active.current) term.focus();
       term.onData(send);
       // xterm supplies normal keys, composition and bracketed paste. Preserve
       // modified keys that would otherwise collapse into the same byte.
@@ -94,6 +96,12 @@ export function SessionTui({ screen, focus, inline = false }: {
         }, () => { sizing = false; });
       };
       const observer = new ResizeObserver(fit);
+      let unwatch: (() => void) | undefined;
+      cleanup = () => {
+        observer.disconnect();
+        window.removeEventListener("resize", fit);
+        unwatch?.();
+      };
       observer.observe(slot);
       window.addEventListener("resize", fit);
       fit();
@@ -123,22 +131,13 @@ export function SessionTui({ screen, focus, inline = false }: {
           }
         });
       }
-      const unwatch = watchScreen(screen, paint);
-      cleanup = () => {
-        observer.disconnect();
-        window.removeEventListener("resize", fit);
-        unwatch();
-      };
-    }).catch(() => { if (!disposed) setError("load"); });
-
-    return () => {
-      disposed = true;
-      cleanup?.();
-      terminal.current?.dispose();
-      terminal.current = null;
-      node.replaceChildren();
-    };
-  }, [screen, inline, attempt]);
+      unwatch = watchScreen(screen, paint);
+    } catch (error) {
+      dispose();
+      throw error;
+    }
+    return dispose;
+  }, [screen, inline, Terminal]);
 
   useLayoutEffect(() => {
     active.current = focus ?? null;
@@ -150,15 +149,12 @@ export function SessionTui({ screen, focus, inline = false }: {
       else term.blur();
     }
     return () => { active.current = null; };
-  }, [focus, screen]);
+  }, [focus, screen, inline, Terminal]);
 
   return <>
-    <style href="pi-session-xterm" precedence="default">{xtermCss}</style>
     <div ref={host} className="prompt-session-tui" data-focused={focus ? true : undefined}
       onClick={event => event.stopPropagation()} onKeyDown={event => event.stopPropagation()}
       onPaste={event => event.stopPropagation()} />
-    {error === "input" && <span role="alert" className="prompt-session-stale">{t("无法确认扩展是否收到按键。")}</span>}
-    {error === "load" && <button type="button" className="prompt-session-stale"
-      onClick={() => { setError(undefined); retry(n => n + 1); }}>{t("重新加载扩展界面")}</button>}
+    {inputError && <span role="alert" className="prompt-session-stale">{t("无法确认扩展是否收到按键。")}</span>}
   </>;
 }

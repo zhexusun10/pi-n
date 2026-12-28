@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { createAssistantMessageEventStream, fauxAssistantMessage, fauxProvider, fauxToolCall } from '../pi/packages/ai/src/index.ts';
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from '../pi/packages/coding-agent/src/index.ts';
@@ -190,7 +190,7 @@ test('optional Pi search tools follow the selected workspace without activating 
 });
 
 test('Home Planner registration refreshes the Run prompt without replaying active tools', async t => {
-  const { loadPlannerFactory } = await import('../engine/pi-compat.ts');
+  const { loadEmbeddedPlanner } = await import('../engine/pi-compat.ts');
   const { getCurrentSystemPrompt, getCurrentTools } = await import('../pi/packages/ai/src/index.ts');
   let api!: ExtensionAPI;
   const h = await createHarness({
@@ -205,7 +205,17 @@ test('Home Planner registration refreshes the Run prompt without replaying activ
   // with the Run's system prompt in place before registering either tool.
   const writes = t.mock.method(session, 'setActiveToolsByName');
   session.resourceLoader.getSystemPrompt = () => 'HOME PLANNER POLICY';
-  const planner = await loadPlannerFactory(fileURLToPath(new URL('../backend/resources/planner.ts', import.meta.url)));
+  // Production extracts the Rust-owned file outside the module tree.
+  // A package next to user data must never replace the pinned TypeBox.
+  const data = mkdtempSync(join(tmpdir(), 'pi-n-planner # 中文-'));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const shadow = join(data, 'node_modules/typebox');
+  mkdirSync(shadow, { recursive: true });
+  writeFileSync(join(shadow, 'package.json'), JSON.stringify({ type: 'module', main: './index.js' }));
+  writeFileSync(join(shadow, 'index.js'), "throw Error('data directory must not supply TypeBox');");
+  const extracted = join(data, 'pi-n-planner.ts');
+  writeFileSync(extracted, readFileSync(new URL('../backend/resources/planner.ts', import.meta.url)));
+  const planner = await loadEmbeddedPlanner(extracted);
   await planner(api);
   let prompt = '';
   let names: string[] = [];

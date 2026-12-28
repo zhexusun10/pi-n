@@ -1527,6 +1527,67 @@ test("a same-address restart retires the old Home opening, not the text or files
   } finally { reply.resolve(); await page.close(); }
 });
 
+test("an immediate mode choice skips speculative startup and sending does not wait for a timer", async () => {
+  const page = await browser.newPage();
+  const modes = [];
+  try {
+    await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
+    await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'));
+    page.on("request", request => {
+      if (!request.url().endsWith('/workbench_session')) return;
+      const body = request.postDataJSON();
+      if (body.operation === 'select') modes.push(body.mode);
+    });
+    await routeFixtureApi(page, route => route.fulfill({ json: { result: { providers: [], models: [] } } }));
+    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?ready`);
+    await page.getByText("Switch mode", { exact: true }).evaluate(button => button.click());
+    const input = page.locator('textarea').first();
+    await input.fill('send in Direct');
+    await input.press('Enter');
+    await expect.poll(async () => JSON.parse(await page.locator('output').textContent()).calls.length).toBe(1);
+    await page.clock.runFor(500);
+    assert.deepEqual(modes, ['serial']);
+  } finally { await page.close(); }
+});
+
+test("a mode switch can submit on one Home before the previous cold role answers", { timeout: 15000 }, async () => {
+  const page = await browser.newPage();
+  const pending = Promise.withResolvers(), release = Promise.withResolvers();
+  const home = { workbenchSessionId: 'home:' + crypto.randomUUID(), sessionBinding: crypto.randomUUID() };
+  const selected = { ...home, sessionBinding: crypto.randomUUID() };
+  const writes = [];
+  try {
+    await routeFixtureApi(page, async route => {
+      if (!route.request().url().endsWith('/workbench_session')) {
+        return route.fulfill({ json: { result: { providers: [], models: [] } } });
+      }
+      const body = route.request().postDataJSON();
+      writes.push(body);
+      if (body.operation === 'prepare' && body.mode === 'graph') {
+        pending.resolve();
+        await release.promise;
+      }
+      const result = body.operation === 'open' ? home : body.operation === 'select' ? selected : null;
+      await route.fulfill({ json: { result } });
+    }, { workbenchSession: true });
+    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?ready`);
+    await pending.promise;
+    await page.getByText('Switch mode', { exact: true }).click();
+    const input = page.locator('textarea').first();
+    await input.fill('do not wait for Planner');
+    await input.press('Enter');
+    await expect.poll(async () => JSON.parse(await page.locator('output').textContent()).calls)
+      .toEqual([{ prompt: 'do not wait for Planner', ...selected }]);
+    const finished = page.waitForResponse(response => response.url().endsWith('/workbench_session') &&
+      response.request().postDataJSON().mode === 'graph');
+    release.resolve();
+    await finished;
+    assert.equal(writes.filter(w => w.operation === 'open').length, 1);
+    assert.deepEqual(writes.filter(w => w.operation === 'select').map(w => [w.mode, w.sessionBinding]),
+      [['serial', home.sessionBinding]]);
+  } finally { release.resolve(); await page.close(); }
+});
+
 test("a transient workbench selection refusal retries only select on the same Home", { timeout: 15000 }, async () => {
   const page = await browser.newPage({ locale: 'en-US' });
   const writes = [];
@@ -1551,7 +1612,7 @@ test("a transient workbench selection refusal retries only select on the same Ho
     const retry = page.locator('.landing-delivery-warning').getByRole('button', { name: 'Retry', exact: true });
     await expect(retry).toBeVisible({ timeout: 2500 });
     await retry.click();
-    await expect.poll(() => writes.map(w => w.operation)).toEqual(['open', 'select', 'select']);
+    await expect.poll(() => writes.map(w => w.operation)).toEqual(['open', 'prepare', 'select']);
     assert.equal(writes[2].sessionBinding, opened.sessionBinding);
     assert.equal(writes[2].refresh, undefined);
     await expect(page.locator('.landing-delivery-warning')).toHaveCount(0);
@@ -1583,6 +1644,74 @@ test("a leaving page relinquishes its own workbench references but a cached page
     assert.deepEqual(writes.find(w => w.operation === 'abandon').leaseIds,
       writes.filter(w => w.operation === 'open').map(w => w.leaseId));
   } finally { await page.close(); }
+});
+
+test("a replacement backend never receives an orphan lease from the previous epoch", async () => {
+  const page = await browser.newPage();
+  const marker = "pi-n:workbench:" + crypto.randomUUID();
+  const lease = crypto.randomUUID();
+  const abandoned = [];
+  try {
+    page.on("request", request => {
+      if (request.url().endsWith("/workbench_session") && request.postDataJSON().operation === "abandon")
+        abandoned.push(...request.postDataJSON().leaseIds);
+    });
+    await routeFixtureApi(page, route => route.fulfill({ json: { result: { providers: [], models: [] } } }));
+    await page.addInitScript(({ marker, lease }) => localStorage.setItem(marker, crypto.randomUUID() + "," + lease),
+      { marker, lease });
+    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?ready`);
+    await expect.poll(() => page.evaluate(key => localStorage.getItem(key), marker)).toBeNull();
+    assert.deepEqual(abandoned, []);
+  } finally { await page.close(); }
+});
+
+test("only a destroyed document's Home is reclaimed by a sibling, not a quiet or cached tab", { timeout: 30000 }, async () => {
+  const context = await browser.newContext();
+  const url = `http://127.0.0.1:${server.httpServer.address().port}/__commands?ready`;
+  const writes = [];
+  context.on("request", request => {
+    if (request.url().endsWith("/workbench_session")) writes.push(request.postDataJSON());
+  });
+  await routeFixtureApi(context, route => route.fulfill({ json: { result: { providers: [], models: [] } } }));
+  const open = async () => {
+    const count = writes.filter(w => w.operation === "open").length + 1;
+    const page = await context.newPage();
+    await page.goto(url);
+    await expect.poll(() => writes.filter(w => w.operation === "select").length).toBe(count);
+    const id = writes.filter(w => w.operation === "open")[count - 1].leaseId;
+    await page.waitForFunction(id => Object.keys(localStorage).some(key =>
+      key.startsWith("pi-n:workbench:") && localStorage.getItem(key).includes(id)), id, { timeout: 4000 });
+    return page;
+  };
+  const abandoned = () => writes.filter(w => w.operation === "abandon").flatMap(w => w.leaseIds);
+  try {
+    const quiet = await open();
+    const cached = await open();
+    await cached.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
+    const crashed = await open();
+    await crashed.getByText("Switch project", { exact: true }).click();
+    await expect.poll(() => writes.filter(w => w.operation === "select").length).toBe(4);
+    const leases = writes.filter(w => w.operation === "open").map(w => w.leaseId);
+    await expect.poll(() => crashed.evaluate(() => Object.keys(localStorage)
+      .filter(key => key.startsWith("pi-n:workbench:")).length)).toBe(2);
+    // A renderer crash dispatches neither pagehide nor a cleanup POST.
+    const cdp = await context.newCDPSession(crashed);
+    const stopped = crashed.waitForEvent("crash");
+    void cdp.send("Page.crash").catch(() => {});
+    await stopped;
+    await expect.poll(() => quiet.evaluate(async () => {
+      const { held } = await navigator.locks.query();
+      return held.filter(lock => lock.name.startsWith("pi-n:workbench:")).length;
+    })).toBe(1);
+
+    await quiet.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect.poll(abandoned).toEqual(leases.slice(2));
+    await cached.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+    await expect.poll(() => quiet.evaluate(() => Object.keys(localStorage)
+      .filter(key => key.startsWith("pi-n:workbench:")).length)).toBe(2);
+    await quiet.evaluate(() => window.dispatchEvent(new Event("focus")));
+    assert.deepEqual(abandoned(), leases.slice(2));
+  } finally { await context.close(); }
 });
 
 test("Home shares one identity across modes and keeps each project separate", async () => {
@@ -2283,7 +2412,7 @@ test('Home exists before a command and an ordinary first message adopts its sess
     });
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?ready`);
     const composer = page.locator('textarea').first();
-    await expect.poll(() => selections.map(s => s.operation)).toEqual(["open", "select"]);
+    await expect.poll(() => selections.map(s => s.operation)).toEqual(["open", "prepare", "select"]);
     assert.equal(catalogs.length, 0);
     await expect(page.locator('output')).toContainText('"calls":[]');
     await composer.fill('/');

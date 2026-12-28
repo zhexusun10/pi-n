@@ -164,6 +164,26 @@ impl InlineText {
         });
     }
 
+    // The renderer, timing probe and live wakeup must agree on the
+    // first readable text, even when a provider splits a reasoning tag.
+    pub(crate) fn classify_delta(&mut self, text: &str) -> (bool, bool) {
+        let mut visible = false;
+        let mut thinking = false;
+        self.visit(text, |part, hidden| {
+            if !part.trim().is_empty() {
+                if hidden { thinking = true; } else { visible = true; }
+            }
+        });
+        (visible, thinking)
+    }
+
+    pub(crate) fn visible_end(&self, message: &Value) -> bool {
+        message["role"] == "assistant" && Self::visible_message(message).map_or_else(
+            || !self.pending_visible().is_empty(),
+            |text| !text.trim().is_empty(),
+        )
+    }
+
     /// At a message boundary a partial tag prefix was literal text.
     pub(crate) fn pending_visible(&self) -> &'static str {
         if self.thinking { "" } else { self.pending_tag }

@@ -10,6 +10,7 @@ import ballots
 import results_flex as legacy
 import trace_events
 from sample import digest, load, save, infrastructure
+from archived_inputs import sampled_inputs
 
 ROWS = HERE/"rows.jsonl"
 VOTES = HERE/"votes.jsonl"
@@ -53,13 +54,13 @@ def check_success(r):
     if case=="relay":require(all(f"readings-{i}" in dict(r["timeline"]) for i in range(2)),"missing shift")
 
 
-def verify(rows, meta, strict=False, partial=False):
+def verify(rows, meta, strict=False, partial=False, *, input_source=study.inputs):
     require(meta["profile"]==PROFILE and meta["baseline"]==BASELINE and meta["seconds"]==300
             and meta["observeSeconds"]==420 and meta["seed"]==study.SEED,"registration")
     require(meta["variants"]=={a:study.fingerprint(study.guide(a)) for a in ARMS},"guide mismatch")
     require(study.schedule()==(meta["jobs"],meta["firstBase"]),"schedule")
     if strict:
-        require(meta["inputs"]==study.inputs(archived=True),"changed inputs")
+        require(meta["inputs"]==input_source(),"changed inputs")
         require(meta["controls"]==suite.calibrate(),"changed controls")
     expected={(n,a) for n in CASES for a in ARMS}
     keys={(r["case"],r["arm"]) for r in rows}
@@ -163,9 +164,9 @@ def results(strict=True):
     meta, index = load(META),load(INDEX)
     require(all(digest(p)==index["hashes"][p.name] for p in (ROWS,META,VOTES)), "archive drift")
     require(index["judge"]["profile"]==PROFILE and index["judge"]["firstBase"]==meta["firstBase"],"judge schedule")
-    if strict: require(index["judge"]["inputs"]==ballots.inputs(archived=True),"judge drift")
+    if strict: require(index["judge"]["inputs"]==sampled_inputs("adaptive_round:judge"),"judge drift")
     rows,votes=legacy.read_lines(ROWS),legacy.read_lines(VOTES)
-    verify(rows,meta,strict)
+    verify(rows, meta, strict, input_source=lambda: sampled_inputs("adaptive_round"))
     sem=ballots.ballots(rows,meta,votes)
     report=summarize(rows,sem)
     attempts=[t for v in votes for t in v["attempts"]]

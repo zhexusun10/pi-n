@@ -4,7 +4,7 @@ import { ChevronLeft, ChevronRight, Maximize2 } from "lucide-react";
 import { t } from "../i18n";
 import { markdownImageSize } from "../services/markdownImageSize";
 import type { StackedMarkdownImage } from "../services/markdownImageStack";
-import { ImagePreviewModal, type PreviewImageItem } from "./modals/ImagePreviewModal";
+import { LazyImagePreviewModal, type PreviewImageItem } from "./modals/lazyDialogs";
 
 interface MarkdownImageStackProps {
   images: readonly StackedMarkdownImage[];
@@ -579,7 +579,7 @@ export const MarkdownImageStack: React.FC<MarkdownImageStackProps> = React.memo(
       </div>
       {trailingCursor ? <span className="thinking-streaming-cursor" /> : null}
 
-      <ImagePreviewModal
+      <LazyImagePreviewModal
         images={previewState?.items ?? []}
         index={previewState ? previewState.index : null}
         onChangeIndex={(nextIndex) => setPreviewState(prev => (prev ? { ...prev, index: nextIndex } : null))}

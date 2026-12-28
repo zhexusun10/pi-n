@@ -44,7 +44,7 @@ fn dag_admission_does_not_publish_an_unselected_consumers_inputs() {
     let critical = rt.jobs().unwrap();
     assert_eq!(critical.len(), 1);
     assert_eq!(critical[0].execution.node, "critical");
-    assert!(critical[0].source_direct);
+    assert!(critical[0].in_source());
     assert!(rt.jobs().unwrap().is_empty());
     assert_eq!(rt.state.phase, "running");
     assert_eq!(rt.state.nodes["short"].status, "waiting");
@@ -89,7 +89,7 @@ fn dag_admission_an_unselected_snapshot_does_not_drain_active_source_writers() {
     finish_shared(&mut rt, root, "");
     let next = rt.jobs().unwrap();
     assert_eq!(next.len(), 1, "only the private sibling needs a snapshot");
-    assert!(next[0].source_direct);
+    assert!(next[0].in_source());
     assert_eq!(next[0].execution.node, "shared");
     assert_eq!(rt.state.nodes["slow"].status, "running");
     assert!(rt.latest_source_head().is_empty());
@@ -99,7 +99,7 @@ fn dag_admission_an_unselected_snapshot_does_not_drain_active_source_writers() {
     assert!(rt.jobs().unwrap().is_empty());
     finish_shared(&mut rt, slow, "");
     let mut next = rt.jobs().unwrap();
-    let private = next.iter_mut().find(|j| !j.source_direct).unwrap();
+    let private = next.iter_mut().find(|j| !j.in_source()).unwrap();
     prepare_private(&mut rt, private);
     assert!(Path::new(&private.execution.worktree)
         .join("root.txt")
@@ -138,7 +138,7 @@ fn dag_admission_backfills_shared_work_when_private_storage_is_full() {
         assert!(!blocked, "an independent source job needs no checkout");
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].execution.node, "shared");
-        assert!(jobs[0].source_direct);
+        assert!(jobs[0].in_source());
         assert_eq!(rt.state.nodes["private"].status, "waiting");
         assert!(rt.latest_source_head().is_empty());
         fs::write(source.join("shared.txt"), "shared").unwrap();
@@ -150,7 +150,7 @@ fn dag_admission_backfills_shared_work_when_private_storage_is_full() {
         rt.pause(false).unwrap();
         let mut private = rt.jobs().unwrap().remove(0);
         assert_eq!(private.execution.node, "private");
-        assert!(!private.source_direct);
+        assert!(!private.in_source());
         prepare_private(&mut rt, &mut private);
         assert!(Path::new(&private.execution.worktree)
             .join("shared.txt")

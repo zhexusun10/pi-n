@@ -26,6 +26,7 @@ enum RuntimeSignal {
         execution_id: String,
         total_bytes: usize,
         settled: bool,
+        first_text: bool,
     },
 }
 
@@ -37,12 +38,19 @@ static NEXT_SSE_SUBSCRIBER_ID: AtomicU64 = AtomicU64::new(1);
 static SSE_SUBSCRIBERS: OnceLock<Mutex<Vec<SseSubscriber>>> = OnceLock::new();
 // One key per changed Run / execution / Planner, not one allocation per chunk.
 const MAX_PENDING_KEYS: usize = 1024;
+#[derive(Default, Debug, PartialEq)]
+struct OutputWake {
+    bytes: usize,
+    settled: bool,
+    first_text: bool,
+}
+
 #[derive(Default)]
 struct Pending {
     display_scopes: BTreeSet<Option<uuid::Uuid>>,
     command_opening: bool,
     snapshots: BTreeMap<String, String>,
-    outputs: BTreeMap<(String, String), (usize, bool)>,
+    outputs: BTreeMap<(String, String), OutputWake>,
     planning_outputs: BTreeSet<(String, String)>,
     urgent: bool,
     overflow: bool,
@@ -75,11 +83,12 @@ impl Pending {
             RuntimeSignal::PlanningOutputAvailable { run_id, planning_id } => {
                 self.planning_outputs.insert((run_id, planning_id));
             }
-            RuntimeSignal::OutputAvailable { run_id, execution_id, total_bytes, settled } => {
+            RuntimeSignal::OutputAvailable { run_id, execution_id, total_bytes, settled, first_text } => {
                 let entry = self.outputs.entry((run_id, execution_id)).or_default();
-                entry.0 = entry.0.max(total_bytes);
-                entry.1 |= settled;
-                self.urgent |= settled;
+                entry.bytes = entry.bytes.max(total_bytes);
+                entry.settled |= settled;
+                entry.first_text |= first_text;
+                self.urgent |= settled || first_text;
             }
         }
         if self.len() >= MAX_PENDING_KEYS { self.urgent = true; }
@@ -165,12 +174,13 @@ fn run_sse_coalescer(inbox: Arc<SignalInbox>) {
             payload
                 .extend_from_slice(format!("event: snapshot_changed\ndata: {data}\n\n").as_bytes());
         }
-        for ((run_id, execution_id), (total_bytes, settled)) in outputs {
+        for ((run_id, execution_id), wake) in outputs {
             let data = serde_json::json!({
                 "runId": run_id,
                 "executionId": execution_id,
-                "totalBytes": total_bytes,
-                "settled": settled,
+                "totalBytes": wake.bytes,
+                "settled": wake.settled,
+                "firstText": wake.first_text,
             });
             payload
                 .extend_from_slice(format!("event: output_available\ndata: {data}\n\n").as_bytes());
@@ -235,16 +245,35 @@ fn sse_inbox_dispatches_immediately_after_idle_and_limits_bursts() {
 
 #[cfg(test)]
 #[test]
+fn first_reply_wakes_a_batch_without_reporting_settlement_or_accelerating_the_tail() {
+    let output = |total_bytes, first_text| RuntimeSignal::OutputAvailable {
+        run_id: "r".into(), execution_id: "e".into(), total_bytes, settled: false, first_text,
+    };
+    let mut batch = Pending::default();
+    batch.merge(output(100, false));
+    assert!(!batch.urgent);
+    batch.merge(output(150, true));
+    batch.merge(output(200, false));
+    assert!(batch.urgent);
+    assert_eq!(batch.outputs.values().next(), Some(&OutputWake { bytes: 200, settled: false, first_text: true }));
+    let mut tail = Pending::default();
+    tail.merge(output(250, false));
+    assert!(!tail.urgent);
+}
+
+#[cfg(test)]
+#[test]
 fn sse_inbox_bounds_distinct_keys_and_keeps_terminal_high_water() {
     let inbox = SignalInbox::default();
     for n in 0..10_000 {
         inbox.push(RuntimeSignal::OutputAvailable {
-            run_id: "run".into(), execution_id: "exec".into(), total_bytes: 10_000 - n, settled: n == 1,
+            run_id: "run".into(), execution_id: "exec".into(), total_bytes: 10_000 - n,
+            settled: n == 1, first_text: n == 2,
         });
     }
     let batch = inbox.take(Some(Instant::now()));
     assert_eq!(batch.len(), 1);
-    assert_eq!(batch.outputs.values().next(), Some(&(10_000, true)));
+    assert_eq!(batch.outputs.values().next(), Some(&OutputWake { bytes: 10_000, settled: true, first_text: true }));
     for n in 0..MAX_PENDING_KEYS * 2 {
         inbox.push(RuntimeSignal::SnapshotChanged { run_id: n.to_string(), version: "1".into() });
     }
@@ -356,6 +385,7 @@ pub(crate) fn notify_output_available(
     execution_id: &str,
     total_bytes: usize,
     settled: bool,
+    first_text: bool,
 ) {
     if ACTIVE_SSE_CLIENTS.load(Ordering::Acquire) == 0 {
         return;
@@ -365,6 +395,7 @@ pub(crate) fn notify_output_available(
         execution_id: execution_id.to_owned(),
         total_bytes,
         settled,
+        first_text,
     });
 }
 
@@ -383,8 +414,8 @@ pub(super) fn subscribe_runtime_events() -> SseStreamReceiver {
             }
         }
         RuntimeNotice::Snapshot(run, version) => notify_snapshot_changed(run, version),
-        RuntimeNotice::Output(run, id, bytes, settled) => {
-            notify_output_available(run, id, bytes, settled)
+        RuntimeNotice::Output { run, execution, bytes, settled, first_text } => {
+            notify_output_available(run, execution, bytes, settled, first_text)
         }
     });
     let id = NEXT_SSE_SUBSCRIBER_ID.fetch_add(1, Ordering::Relaxed);

@@ -46,7 +46,22 @@ fn quiet_home_survives_until_release_and_old_handles_cannot_recreate_it() {
     home["sessionBinding"] = binding;
     dispatch(&home).unwrap();
     assert_eq!(dispatch(&home).unwrap_err().code, ErrorCode::SessionNotFound);
-    assert!(matches!(slot.inner.lock().unwrap().phase, Phase::Closed));
+    assert!(matches!(slot.lock(home["sessionBinding"].as_str().unwrap()),
+        Err(error) if error.code == ErrorCode::SessionNotFound));
+}
+
+#[test]
+fn an_unconfirmed_spawn_cannot_authorize_a_second_initialization() {
+    let temp = tempfile::tempdir().unwrap();
+    let slot = Slot::new(temp.path().into(), temp.path().into(), Uuid::new_v4());
+    let mut role = RoleSession::Cold;
+    let launch_once = |role: &mut RoleSession| launch(role, &slot, PiRole::NodeAgent,
+        Default::default(), std::process::Command::new(temp.path().join("missing-executable")), None);
+    assert!(launch_once(&mut role).is_err());
+    assert!(matches!(role, RoleSession::Lost));
+    assert_eq!(launch_once(&mut role).unwrap_err(), lost().message);
+    assert!(matches!(role.current(), Err(error) if error.code == ErrorCode::SessionContinuityLost));
+    assert!(matches!(slot.inner.lock().unwrap().compile, RoleSession::Cold));
 }
 
 #[test]
@@ -60,7 +75,36 @@ fn a_lost_open_response_can_leave_only_a_bounded_empty_allocation() {
     slot.inner.lock().unwrap().allocated = Instant::now() - UNATTACHED;
     reap();
     assert!(!slots().lock().unwrap().contains_key(id));
-    assert!(matches!(slot.inner.lock().unwrap().phase, Phase::Closed));
+    assert!(matches!(slot.lock(home["sessionBinding"].as_str().unwrap()),
+        Err(error) if error.code == ErrorCode::SessionNotFound));
+}
+
+#[test]
+fn one_sweep_releases_an_old_home_after_its_last_host_exits() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    let slot = Arc::new(Slot::new(repo.into(), repo.into(), Uuid::new_v4()));
+    let mut child = std::process::Command::new(crate::native::trusted_node().unwrap());
+    child.args(["-e", "process.exit(0)"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    process_control::configure_command(&mut child);
+    let mut host = idle::spawn(child, Default::default(), None, &slot.identity.session, Some(&slot.id), "", None).unwrap();
+    host.process.as_mut().wait().unwrap();
+    let view = Arc::downgrade(&host.channels.display);
+    {
+        let mut state = slot.inner.lock().unwrap();
+        state.allocated = Instant::now() - UNATTACHED;
+        state.direct = RoleSession::Ready(Box::new(host));
+        state.compile = RoleSession::Lost;
+    }
+    slots().lock().unwrap().insert(slot.id.clone(), slot.clone());
+    reap();
+    assert!(!slots().lock().unwrap().contains_key(&slot.id));
+    // The stdout observer may still be clearing the display after EOF.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while view.strong_count() != 0 {
+        assert!(Instant::now() < deadline, "released Home retained its display");
+        thread::yield_now();
+    }
 }
 
 #[test]
@@ -79,12 +123,12 @@ fn abandonment_during_a_reservation_retires_only_an_uncommitted_host() {
         "#]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         process_control::configure_command(&mut child);
         let host = idle::spawn(child, Default::default(), None, &slot.identity.session, Some(&slot.id), "", None).unwrap();
-        let tree = host.tree.clone();
+        let tree = host.tree().clone();
         host.channels.parked.store(true, Ordering::Release);
         let session = {
             let mut state = slot.inner.lock().unwrap();
             state.selected = Some(PiRole::NodeAgent);
-            state.direct = RoleSession::Ready(Host::new(host));
+            state.direct = RoleSession::Ready(Box::new(host));
             state.allocated = Instant::now() - UNATTACHED;
             slot.reference(&state)
         };
@@ -154,7 +198,7 @@ fn a_stalled_catalog_does_not_own_admission_or_receive_the_next_binding() {
     let reference = {
         let mut state = slot.inner.lock().unwrap();
         state.selected = Some(PiRole::NodeAgent);
-        state.direct = RoleSession::Ready(Host::new(host));
+        state.direct = RoleSession::Ready(Box::new(host));
         slot.reference(&state)
     };
     slots().lock().unwrap().insert(slot.id.clone(), slot.clone());
@@ -363,14 +407,16 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
         let session_dir = slot.identity.directory(role).unwrap();
         fs::create_dir_all(&session_dir).unwrap();
         let unused = std::process::Command::new("must-not-launch");
-        assert!(matches!(launch(&slot, role, selection(&selected).unwrap(), unused),
+        let mut candidate = RoleSession::Cold;
+        assert!(matches!(launch(&mut candidate, &slot, role, selection(&selected).unwrap(), unused, None),
             Err(error) if error.contains("unused home session directory")));
+        assert!(matches!(candidate, RoleSession::Cold), "preflight did not cross spawn");
         fs::remove_dir(&session_dir).unwrap();
         let mut initial = make_command(role);
         if retry { initial.env("PI_N_TEST_STARTUP_UI", "yes"); }
-        let host = launch(&slot, role, selection(&selected).unwrap(), initial).unwrap();
-        let pid = host.child.id();
-        *slot.inner.lock().unwrap().role_mut(role) = RoleSession::Ready(Host::new(host));
+        launch(&mut candidate, &slot, role, selection(&selected).unwrap(), initial, None).unwrap();
+        let pid = candidate.current().unwrap().pid();
+        *slot.inner.lock().unwrap().role_mut(role) = candidate;
         slots().lock().unwrap().insert(id.clone(), slot.clone());
         if retry {
             // get_state can be buffered on the same pipe as the answer.
@@ -540,10 +586,11 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             if index == 0 && retry {
                 let mut other = selected.clone();
                 other["mode"] = json!("graph");
-                let alternate = launch(&slot, PiRole::Planner, selection(&other).unwrap(), make_command(PiRole::Planner)).unwrap();
-                let other_pid = alternate.child.id();
+                let mut alternate = RoleSession::Cold;
+                launch(&mut alternate, &slot, PiRole::Planner, selection(&other).unwrap(), make_command(PiRole::Planner), None).unwrap();
+                let other_pid = alternate.current().unwrap().pid();
                 assert_ne!(pid, other_pid);
-                slot.inner.lock().unwrap().compile = RoleSession::Ready(Host::new(alternate));
+                slot.inner.lock().unwrap().compile = alternate;
                 select(&mut other);
                 let ui = json!(display(&id, &repository).unwrap());
                 assert_eq!(ui["serial"][1]["lines"][0], "ready 1");
@@ -565,7 +612,7 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
                 assert_eq!(dispatch(&stale).unwrap_err().code, ErrorCode::SessionBindingStale);
                 assert!(matches!(reserve(&first, &config, mode, "Hello", None),
                     Err(error) if error.code == ErrorCode::SessionBindingStale));
-                assert_eq!(slot.inner.lock().unwrap().direct.current().unwrap().child.id(), pid);
+                assert_eq!(slot.inner.lock().unwrap().direct.current().unwrap().pid(), pid);
                 assert_eq!(catalog(&selected)["instance"], id);
             }
         }
@@ -796,7 +843,7 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
                 Some(Duration::from_secs(20)),
                 None,
                 planner.then_some(attempt.as_str()),
-                Some(first),
+                Some(LaunchBinding::Home(first)),
             )
         });
         assert!(planner_registration(&session).unwrap().is_none());
@@ -805,6 +852,13 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
         if !planner {
             let parked = json!(session_ui::for_run(&session, Some(&session)));
             assert_eq!(parked[1]["lines"][0], "ready 2");
+            let key = lingering::SessionKey {
+                repository: crate::path_identity::actual_path(&repository).unwrap(), session_id: session.clone(),
+            };
+            let resident = lingering_pool().with_parked(&session, &key, |host| {
+                (host.pid(), host.alive(), host.commands.retiring(), host.resource_generation)
+            }).expect("the original Direct writer must be registered to this Run");
+            assert_eq!(resident, (pid, true, false, current_resource_generation()), "Direct writer after promotion (retry={retry})");
             // No command, catalog or browser subscription has run since parking.
             let mut probe = json!({"operation":"pending_opening","repository":repository,"mode":"serial",
                 "sessionRunId":session,"sessionId":session});
@@ -813,7 +867,7 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             let turn = loop {
                 let pending = idle::dispatch(&probe).unwrap().unwrap();
                 if !pending.is_null() { break pending; }
-                assert!(Instant::now() < deadline, "external event did not reach the idle Pi session");
+                assert!(Instant::now() < deadline, "external event did not reach the idle Pi session (retry={retry})");
                 thread::sleep(Duration::from_millis(10));
             };
             assert_eq!(turn["goal"], "external input");
@@ -872,8 +926,9 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             let mut wrong = read.clone();
             wrong["sessionRunId"] = json!(Uuid::new_v4());
             assert_eq!(idle::dispatch(&wrong).unwrap(), Some(Value::Null));
-            let reserve = |instance, goal| idle::reserve(&state, "task", instance,
-                opening["ticket"].as_str().unwrap(), goal, None);
+            let reserve = |instance: Option<&str>, goal: &str| idle::reserve_node(
+                &session, &repository, &session, AgentKind::Serial,
+                instance.map(|id| (id, opening["ticket"].as_str().unwrap())), goal, None);
             let owner = opening["instance"].as_str();
             assert!(reserve(None, "delayed follow-up").is_err());
             assert!(reserve(Some("resident:other"), "delayed follow-up").is_err());

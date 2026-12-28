@@ -147,19 +147,18 @@ fn single() -> Graph {
 /// Private dispatch must already have a sealed source; tests must not
 /// compensate for a missing preflight by collecting a second snapshot.
 fn assert_admitted_source(runtime: &Runtime, job: &Job) {
-    if !runtime.is_serial() && !job.source_direct {
+    if !runtime.is_serial() && !job.in_source() {
         assert!(!job.expected_source_head.is_empty());
     }
 }
 
 fn prepare_edit_job(runtime: &mut Runtime, job: &Job) {
     assert_admitted_source(runtime, job);
-    if !runtime.is_serial() && !job.source_direct {
+    if !runtime.is_serial() && !job.in_source() {
         let root = runtime.root.clone();
         let result = perform_with_merger(
             job,
             &root,
-            &[],
             |_| {},
             |head| {
                 runtime.emit(EventKind::Prepared {
@@ -192,7 +191,7 @@ pub(crate) fn record_session(runtime: &Runtime, execution: &Execution) {
 fn record_pi_turn(runtime: &mut Runtime, job: &Job, answer: &str) {
     let e = &job.execution;
     let path = Path::new(&e.worktree);
-    if job.source_direct {
+    if job.in_source() {
         assert_eq!(path, Path::new(&job.config.repository));
         runtime
             .emit(EventKind::Prepared {
@@ -214,7 +213,7 @@ impl Runtime {
     /// Simulate Pi for tests that dispatch jobs without running the worker.
     /// A resumed turn appends to its original writer; a fork first inherits history.
     pub(crate) fn simulate_pi_turn(&self, job: &Job, answer: &str) {
-        if let Some(source) = &job.session_fork {
+        if let Some(source) = job.fork_source() {
             crate::session_branch::fork_session(
                 &self.root.join("sessions").join(&source.id),
                 &source.session_id,
@@ -256,13 +255,13 @@ fn append_pi_turn(runtime: &Runtime, job: &Job, answer: &str) -> String {
     let e = &job.execution;
     let path = Path::new(&e.worktree);
     let dir = runtime.node_session_directory(e).unwrap();
-    let owner = job.resume_execution_id.as_ref().unwrap_or(&e.id);
+    let owner = job.session_origin().unwrap_or(&e.id);
     assert_eq!(dir, runtime.root.join("sessions").join(owner));
     let session = crate::session_branch::find_session_path(&dir, &e.session_id)
         .unwrap()
         .unwrap_or_else(|| {
-            assert!(job.session_fork.is_none());
-            assert!(job.resume_execution_id.is_none() || job.initial_recovery);
+            assert!(job.fork_source().is_none());
+            assert!(job.session_origin().is_none() || job.recovers_initial());
             fs::create_dir_all(&dir).unwrap();
             let file = dir.join(format!("test_{}.jsonl", e.session_id));
             let header = json!({"type":"session", "version":3, "piNFormat":1,
@@ -277,7 +276,7 @@ fn append_pi_turn(runtime: &Runtime, job: &Job, answer: &str) -> String {
         let entry: Value = serde_json::from_str(line).unwrap();
         entry["id"].as_str().unwrap().to_owned()
     });
-    if job.resume_execution_id.is_some() && !job.initial_recovery {
+    if job.session_origin().is_some() && !job.recovers_initial() {
         assert!(parent.is_some(), "expected a prior Pi turn");
     }
     let mut input = vec![json!({"type":"text", "text":job.task})];
@@ -289,10 +288,10 @@ fn append_pi_turn(runtime: &Runtime, job: &Job, answer: &str) -> String {
         let id = Uuid::new_v4().to_string();
         let mut message = json!({"role":role, "content":content, "timestamp":now()});
         if role == "user" {
-            match &job.dispatch {
-                input::Dispatch::User(id) => message[crate::session_metadata::TURN_ID] = json!(id),
-                input::Dispatch::Feedback(id) => message[crate::session_metadata::FEEDBACK_ID] = json!(id),
-                input::Dispatch::Continue => continue,
+            match job.plan.input.turn() {
+                Some(input::Dispatch::User(id)) => message[crate::session_metadata::TURN_ID] = json!(id),
+                Some(input::Dispatch::Feedback(id)) => message[crate::session_metadata::FEEDBACK_ID] = json!(id),
+                None => continue,
             }
         }
         let entry = json!({"type":"message", "id":id, "parentId":parent, "message":message});
@@ -315,7 +314,7 @@ fn seal_test_result(runtime: &Runtime, job: &Job, value: &str) -> String {
     let execution = &job.execution;
     let path = Path::new(&execution.worktree);
     let source = Path::new(&job.config.repository);
-    if job.source_direct {
+    if job.in_source() {
         String::new()
     } else {
         fs::write(path.join(format!("{}.txt", execution.node)), value).unwrap();

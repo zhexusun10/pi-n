@@ -327,7 +327,7 @@ test("unidentified transport refuses JSON and Planner before admission and can r
   assert.ok(one.status === "rejected" && two.status === "rejected" && stream.status === "rejected");
   assert.equal(hasUnknownOutcome(one.reason), false);
   assert.notEqual(one.reason.requestId, two.reason.requestId);
-  assert.equal(planningFailureDisposition(stream.reason, false), "rejected");
+  assert.equal(planningFailureDisposition(stream.reason), "rejected");
   assert.deepEqual(calls, ["operation_epoch"]);
   healthy = true;
   await jsonRequest("save_graph");

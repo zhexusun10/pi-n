@@ -4,12 +4,13 @@ import { join } from 'node:path';
 import { sessionOpening, isExtensionCommand } from './command-opening.ts';
 import { resolveAgentDir } from './agent-dir.mjs';
 import {
-  createAgentSessionFromServices as createSession, getAgentDir, SettingsManager as PiSettings, type AgentSession, type InlineExtension,
+  createAgentSessionFromServices as createSession, getAgentDir, prepareSelectedTransport, SettingsManager as PiSettings,
+  type AgentSession, type InlineExtension,
   type MainOptions, type AgentSessionServices, type CreateAgentSessionServicesOptions,
   type CreateAgentSessionFromServicesOptions,
 } from './pi-compat.ts';
 import { assertCurrentPiDirectories, createCliSettings, linkPiCli, resolvePiCliInput } from './pi-cli-compat.ts';
-import { claimDraft, getHostSessionManager } from './pi-history-compat.ts';
+import { claimDraft, getHostSessionManager, retireSessionWriter } from './pi-history-compat.ts';
 import { createPiNModelRuntime, createProviderRuntime } from './pi-provider-compat.ts';
 import { withCodemodeFreeform } from './codemode-freeform.ts';
 import { CodexBranchAffinity } from './codex-branch-affinity.ts';
@@ -148,7 +149,8 @@ export async function runPiCli(args: string[], {
   const [{ setupCli }, { main }] = await preparePiCli();
   setupCli();
   const policy = { ...executionRetryPolicy };
-  const host: CliOwner = { transport, retries: true, bindCommands, draftDirectory, initiallyParked };
+  const host: CliOwner = { transport, retries: true, bindCommands, draftDirectory, initiallyParked,
+    retireWriter: transport === 'mailbox' ? retireSessionWriter : undefined };
   launches.set(policy, { discover, host });
   try {
     await main(args, { ...options, extensionFactories: [policy, ...(options.extensionFactories ?? [])] });
@@ -175,6 +177,12 @@ export async function runPiCommandCli(args: string[], discover: CliDiscovery,
   const release = () => { for (const reset of restore.splice(0)) reset(); };
   let detachInputs: (() => void) | undefined;
   const guard: InlineExtension = { name: 'pi-n-command-session', hidden: true, factory(pi) {
+    if (home) {
+      // A claimed bootstrap skips idle preloading. Import only the selected
+      // transport while the composer is open, never await it on get_state.
+      pi.on('session_start', (_, ctx) => { if (!live) prepareSelectedTransport(ctx.model?.api); });
+      pi.on('model_select', ({ model }) => { if (!live) prepareSelectedTransport(model.api); });
+    }
     pi.on('session_before_switch', cancel);
     pi.on('session_before_fork', cancel);
     pi.on('session_before_tree', cancel);

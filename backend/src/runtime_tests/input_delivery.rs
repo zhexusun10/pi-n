@@ -89,6 +89,30 @@ fn resume(rt: &mut Runtime) -> Job {
 }
 
 #[test]
+fn saved_opening_claim_survives_checkpoints_but_never_restores_a_launch() {
+    let (_temp, mut rt, _) = direct();
+    let session_id = rt.state.latest_attempt("task").unwrap().session_id.clone();
+    let request_id = Uuid::new_v4().to_string();
+    rt.emit(EventKind::Invalidated {
+        target: "task".into(), nodes: vec!["task".into()], instruction: "/native".into(),
+        request_id: Some(request_id.clone()), prepared_session: Some(session_id.clone()),
+        literal_slash: true, source_direct: true, human: true, images: None, workspace: None,
+    }).unwrap();
+    rt.store.check_replay_cuts(&rt.state, |cut, snapshot| {
+        let Some((OpeningClaim::Saved { session, ticket }, None)) = snapshot.opening_claim("task") else {
+            panic!("missing original pending claim at cut {cut}");
+        };
+        assert_eq!(session, session_id);
+        assert_eq!(ticket, request_id);
+        assert!(snapshot.opening_claim("sibling").is_none());
+    });
+    let mut reopened = rt.open_run(&rt.state.run_id).unwrap();
+    let cursor = reopened.state.event_cursor();
+    assert!(reopened.check_opening_recovery("task", false).unwrap_err().contains("original Pi host"));
+    assert_eq!(reopened.state.event_cursor(), cursor);
+}
+
+#[test]
 fn prepared_direct_followup_survives_repeated_failures_before_prompt_dispatch() {
     let (_temp, mut rt, file) = direct();
     let history = fs::read_to_string(&file).unwrap();
@@ -331,6 +355,48 @@ fn missing_pi_receipt_despite_recorded_model_activity_cannot_repeat_a_turn() {
 }
 
 #[test]
+fn late_receipt_before_admission_leaves_only_the_queued_suffix_to_dispatch() {
+    let (_tmp, mut rt, file) = direct();
+    let prior = rejection(&mut rt, "old question");
+    rt.intervene("task", "only the new question").unwrap();
+    let history = fs::read_to_string(&file).unwrap();
+    let tip: serde_json::Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+    let receipt = json!({"type":"message","id":"late","parentId":tip["id"],
+        "message":{"role":"user","content":"transformed","piNTurnId":prior.turn_id()}});
+    fs::write(&file, format!("{history}{receipt}\n")).unwrap();
+    let cursor = rt.state.events.len();
+    let next = rt.jobs().unwrap().remove(0);
+    assert_eq!(next.task, "only the new question");
+    assert_ne!(next.turn_id(), prior.turn_id());
+    assert_eq!(next.execution.session_id, prior.execution.session_id);
+    assert!(next.writer_seal.is_some());
+    let committed = rt.store.load(&rt.state.run_id).unwrap();
+    let events = &committed.events[cursor..];
+    let delivered = events.iter().position(|event| matches!(&event.kind,
+        EventKind::NodeInputDelivered { execution_id } if execution_id == &prior.execution.id)).unwrap();
+    let bound = events.iter().position(|event| matches!(&event.kind,
+        EventKind::NodeInputBound { execution_id, replay_of: None, .. }
+            if execution_id == &next.execution.id)).unwrap();
+    assert!(delivered < bound);
+    assert_eq!(committed.node_turns.delivery(&prior.execution.id), Some(&InputDelivery::Delivered));
+    assert!(committed.nodes["task"].pending_messages.is_empty());
+}
+
+#[test]
+fn continuation_without_a_payload_cannot_take_a_waiting_message() {
+    let (_tmp, mut rt, _) = direct();
+    rt.intervene("task", "belongs to a new turn").unwrap();
+    let before = rt.state.event_cursor();
+    let node = &rt.state.graph.nodes[0];
+    let result = rt.bind_node_input(node, plan::InputPlan::Continue);
+    assert!(matches!(result, Err(reason) if reason.contains("queued messages")));
+    assert_eq!(rt.state.event_cursor(), before);
+    let next = rt.jobs().unwrap().remove(0);
+    assert_eq!(next.task, "belongs to a new turn");
+    assert!(next.turn_id().is_some());
+}
+
+#[test]
 fn a_late_receipt_for_the_original_does_not_acknowledge_a_new_queue_suffix() {
     let (_tmp, mut rt, file) = direct();
     let original = rejection(&mut rt, "first");
@@ -539,7 +605,7 @@ fn provider_switch_replays_unread_input_and_edits_the_original_claim() {
     let last = resume(&mut rt);
     assert_eq!(last.config.node_agent_settings().model, NEW);
     assert_eq!(last.task, text);
-    assert!(last.literal_slash && !last.is_continuation() && !last.initial_recovery);
+    assert!(last.literal_slash && !last.is_continuation() && !last.recovers_initial());
     assert_eq!(last.images, first.images);
     assert_eq!(last.execution.session_id, first.execution.session_id);
     finish_retained_turn(&mut rt, &last);
@@ -626,6 +692,42 @@ fn an_unread_opening_can_be_edited_with_only_a_pi_header() {
     assert!(edited.writer_seal.is_some());
 }
 
+#[cfg(not(feature = "fixture"))]
+#[test]
+fn launch_handoff_requires_both_prepared_commit_and_writer_recheck() {
+    for refuse_commit in [true, false] {
+        let (_tmp, mut rt, file) = direct();
+        rejection(&mut rt, "followup");
+        let mut job = resume(&mut rt);
+        assert!(job.writer_seal.is_some());
+        job.plan.launch = plan::LaunchRequirement::Saved;
+        let prior = fs::read_to_string(&file).unwrap();
+        let result = perform_dispatched(
+            &job, &rt.root,
+            |_| panic!("worker reached Pi"),
+            |_| {
+                if refuse_commit {
+                    return Err(ExecutionFailure::new(FailureKind::Persistence, "Prepared rejected"));
+                }
+                let tip: serde_json::Value = serde_json::from_str(prior.lines().last().unwrap()).unwrap();
+                let late = json!({"type":"message","id":"late","parentId":tip["id"],
+                    "message":{"role":"user","content":"late"}});
+                fs::write(&file, format!("{prior}{late}\n")).unwrap();
+                Ok(())
+            },
+            |_| panic!("unexpected merger"),
+            || panic!("worker took the launch before both barriers passed"),
+        );
+        let error = result.unwrap_err();
+        if refuse_commit {
+            assert_eq!(error.kind(), FailureKind::Persistence);
+            assert_eq!(fs::read_to_string(file).unwrap(), prior);
+        } else {
+            assert!(error.as_str().contains("Pi session history changed"), "{error}");
+        }
+    }
+}
+
 #[test]
 fn replay_rechecks_the_writer_after_workspace_preparation() {
     let (_tmp, mut rt, file) = direct();
@@ -639,7 +741,6 @@ fn replay_rechecks_the_writer_after_workspace_preparation() {
     let result = perform(
         &job,
         &rt.root,
-        &[],
         |_| panic!("replay reached Pi"),
         |_| {
             fs::write(&file, format!("{old}{user}\n")).unwrap();

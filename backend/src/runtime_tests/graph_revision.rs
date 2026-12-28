@@ -73,10 +73,7 @@ fn planner_revision_keeps_held_inputs_and_running_workspaces_stable() {
         runtime.edit_draft_graph(graph.clone(), config).unwrap();
         runtime.approve().unwrap();
         let approval = runtime.state.base.clone();
-        let mut roots = runtime.jobs().unwrap();
-        for job in roots.iter_mut() {
-            assert_admitted_source(&mut runtime, job);
-        }
+        let roots = runtime.jobs().unwrap();
         let parent = roots
             .iter()
             .find(|job| job.execution.node == "parent")
@@ -85,21 +82,10 @@ fn planner_revision_keeps_held_inputs_and_running_workspaces_stable() {
             .iter()
             .find(|job| job.execution.node == "running")
             .unwrap();
-        let parent_path = Path::new(&parent.execution.worktree);
-        workspace::prepare(&source, parent_path, &parent.execution.before, &[]).unwrap();
-        fs::write(parent_path.join("parent.txt"), "parent result").unwrap();
-        let head = workspace::snapshot_node_for_run(
-            parent_path,
-            &source,
-            "parent",
-            Some(&runtime.state.run_id),
-        )
-        .unwrap();
-        runtime
-            .finish(&parent.execution, Ok((head, "completed".into())))
-            .unwrap();
+        prepare_edit_job(&mut runtime, parent);
+        finish_prepared_turn(&mut runtime, parent, "parent result");
+        prepare_edit_job(&mut runtime, running);
         let running_path = Path::new(&running.execution.worktree);
-        workspace::prepare(&source, running_path, &running.execution.before, &[]).unwrap();
         fs::write(running_path.join("in-flight.txt"), "do not overwrite").unwrap();
 
         // Planner's next turn writes directly into the source after approval.
@@ -214,7 +200,7 @@ fn retained_private_followup_combines_its_input_with_new_planner_source_writes()
         fs::write(&script, "cat >/dev/null\nprintf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Completed\"}]}}'\n").unwrap();
         job.config.pi_command = "/bin/sh".into();
         job.config.pi_args = vec![script.to_string_lossy().into()];
-        perform(&job, &runtime.root, &[], |_| {}, |_| Ok(())).unwrap();
+        perform(&job, &runtime.root, |_| {}, |_| Ok(())).unwrap();
         assert_eq!(
             fs::read_to_string(path.join("node.txt")).unwrap(),
             "retained node result"
@@ -247,24 +233,14 @@ fn planner_revision_keeps_approval_and_unaffected_node_results() {
             feedback: false,
         }],
     };
-    let (_temp, source, mut runtime) = setup(true, graph.clone());
+    let (_temp, _source, mut runtime) = setup(true, graph.clone());
     runtime.approve().unwrap();
     let run_id = runtime.state.run_id.clone();
     let base = runtime.state.base.clone();
     let roots = runtime.jobs().unwrap();
     assert_eq!(roots.len(), 2);
-    for mut job in roots {
-        prepare_edit_job(&mut runtime, &mut job);
-        let name = &job.execution.node;
-        let path = Path::new(&job.execution.worktree);
-        workspace::prepare(&source, path, &job.execution.before, &runtime.parents(name)).unwrap();
-        fs::write(path.join(format!("{name}.txt")), name).unwrap();
-        let head =
-            workspace::snapshot_node_for_run(path, &source, name, Some(&runtime.state.run_id))
-                .unwrap();
-        runtime
-            .finish(&job.execution, Ok((head, "completed".into())))
-            .unwrap();
+    for job in roots {
+        runtime.finish_test_turn(&job, "completed");
     }
     // Both roots finished while child has not started.
     let keep_head = runtime.state.nodes["keep"].head.clone();
@@ -320,27 +296,10 @@ fn reworked_node_discards_its_previous_session_while_unaffected_nodes_keep_their
             feedback: false,
         }],
     };
-    let (_temp, source, mut runtime) = setup(true, graph.clone());
+    let (_temp, _source, mut runtime) = setup(true, graph.clone());
     runtime.approve().unwrap();
-    let roots = runtime.jobs().unwrap();
-    for mut job in roots {
-        prepare_edit_job(&mut runtime, &mut job);
-        let name = job.execution.node.clone();
-        let path = Path::new(&job.execution.worktree);
-        workspace::prepare(
-            &source,
-            path,
-            &job.execution.before,
-            &runtime.parents(&name),
-        )
-        .unwrap();
-        fs::write(path.join(format!("{name}.txt")), name.clone()).unwrap();
-        let head =
-            workspace::snapshot_node_for_run(path, &source, &name, Some(&runtime.state.run_id))
-                .unwrap();
-        runtime
-            .finish(&job.execution, Ok((head, "completed".into())))
-            .unwrap();
+    for job in runtime.jobs().unwrap() {
+        runtime.finish_test_turn(&job, "completed");
     }
     let changed = runtime
         .state
@@ -405,19 +364,35 @@ fn planning_revision_defers_publication_but_not_ready_jobs() {
     };
     let (_temp, _source, mut runtime) = setup(true, graph);
     runtime.approve().unwrap();
-    let mut jobs = runtime.jobs_with_publication(false).unwrap();
+    let jobs = runtime.jobs_with_publication(false).unwrap();
     assert_eq!(jobs.len(), 1);
-    prepare_edit_job(&mut runtime, &mut jobs[0]);
-    runtime
-        .finish(
-            &jobs[0].execution,
-            Ok((jobs[0].execution.before.clone(), "completed".into())),
-        )
-        .unwrap();
+    runtime.finish_test_turn(&jobs[0], "completed");
     assert!(runtime.jobs_with_publication(false).unwrap().is_empty());
     assert_ne!(runtime.state.phase, "publishing");
     assert!(runtime.jobs_with_publication(true).unwrap().is_empty());
     assert_eq!(runtime.state.phase, "publishing");
+}
+
+#[test]
+fn revision_plan_rechecks_writers_and_run_identity_at_commit() {
+    let (_temp, _source, mut runtime) = setup(true, single());
+    runtime.approve().unwrap();
+    let mut changed = runtime.state.graph.clone();
+    changed.nodes[0].task = "replacement".into();
+    let plan = RevisionPlan::prepare(
+        changed, &runtime.state.run_id, runtime.state.config.as_ref().unwrap(),
+    ).unwrap();
+    assert!(matches!(plan.gate(&runtime).unwrap(), RevisionGate::Ready(_)));
+    // A stale ready result must not authorize a commit after another writer started.
+    let job = runtime.jobs().unwrap().remove(0);
+    assert!(matches!(plan.gate(&runtime).unwrap(), RevisionGate::DrainWriters));
+    let cursor = runtime.state.event_cursor();
+    assert!(plan.commit(&mut runtime, PlanningSummary::default(), RevisionPolicy::Edit)
+        .unwrap_err().contains("affected running"));
+    assert_eq!(runtime.state.event_cursor(), cursor);
+    assert_eq!(runtime.state.latest_attempt("task").unwrap().id, job.execution.id);
+    let foreign = RevisionPlan::prepare(single(), "other", runtime.state.config.as_ref().unwrap()).unwrap();
+    assert!(foreign.gate(&runtime).is_err());
 }
 
 #[test]
@@ -552,27 +527,9 @@ fn planner_revision_warning_matches_runtime_invalidation() {
             runtime.state.phase,
             runtime.state.nodes
         );
-        for mut job in jobs {
-            prepare_edit_job(&mut runtime, &mut job);
-            let head = if job.source_direct {
-                String::new()
-            } else {
-                workspace::snapshot_node_for_run(
-                    Path::new(&job.execution.worktree),
-                    Path::new(&job.config.repository),
-                    &job.execution.node,
-                    Some(&runtime.state.run_id),
-                )
-                .unwrap()
-            };
-            let output = if job.feedback_source {
-                "<ACCEPT>"
-            } else {
-                "completed"
-            };
-            runtime
-                .finish(&job.execution, Ok((head, output.into())))
-                .unwrap();
+        for job in jobs {
+            let output = if job.feedback_source { "<ACCEPT>" } else { "completed" };
+            runtime.finish_test_turn(&job, output);
         }
     }
     let context = runtime.planner_revision_context();
@@ -657,16 +614,11 @@ fn removed_node_executions_stay_superseded_and_published_nodes_stay_unremovable_
     runtime.approve().unwrap();
     let jobs = runtime.jobs().unwrap();
     let mut alpha_exec = None;
-    for mut job in jobs {
-        assert_admitted_source(&mut runtime, &mut job);
-        let path = Path::new(&job.execution.worktree);
-        workspace::prepare(&source, path, &job.execution.before, &[]).unwrap();
-        fs::write(path.join(format!("{}.txt", job.execution.node)), &job.execution.node).unwrap();
-        let head = workspace::snapshot_node(path, &source, &job.execution.node).unwrap();
+    for job in jobs {
         if job.execution.node == "alpha" {
             alpha_exec = Some(job.execution.clone());
         }
-        runtime.finish(&job.execution, Ok((head, "ok".into()))).unwrap();
+        runtime.finish_test_turn(&job, "ok");
     }
     let alpha_exec = alpha_exec.unwrap();
 
@@ -726,23 +678,12 @@ fn graph_revision_invalidates_only_nodes_with_new_inputs() {
     };
     let (_temp, _source, mut runtime) = setup(true, graph.clone());
     runtime.approve().unwrap();
-    let jobs = runtime.jobs().unwrap();
-    for job in jobs {
-        runtime
-            .finish(
-                &job.execution,
-                Ok((runtime.state.base.clone(), "completed".into())),
-            )
-            .unwrap();
+    for job in runtime.jobs().unwrap() {
+        runtime.finish_test_turn(&job, "completed");
     }
     // The consumer has actually executed, so changing its input invalidates its result.
     for job in runtime.jobs().unwrap() {
-        runtime
-            .finish(
-                &job.execution,
-                Ok((runtime.state.base.clone(), "completed".into())),
-            )
-            .unwrap();
+        runtime.finish_test_turn(&job, "completed");
     }
     let mut revised = graph;
     revised.edges.push(Edge {

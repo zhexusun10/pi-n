@@ -14,8 +14,15 @@ import { PromptSuggestions, type PromptSuggestionProps } from "./prompt-input/Pr
 import { pluginText, type PluginLabel } from "./prompt-input/pluginText";
 import { copyPluginText, PluginText } from "./prompt-input/PluginLabel";
 import { SessionInteraction, type SessionEditor } from "./SessionInteraction";
-import { SessionTui } from "./SessionTui";
+import { loadXtermSurface } from "../terminal/loadXterm";
+import { loadableSurface } from "./lazySurface";
+import type { SessionTuiProps } from "./SessionTui";
 import { interactionKind, type InteractionKind, type ExtensionUIRequest } from "../../services/composerCommands";
+
+const SessionTui = loadableSurface(
+  loadXtermSurface<SessionTuiProps>("SessionTui", () => import("./SessionTui")),
+  (_, retry) => <button type="button" className="prompt-session-stale" onClick={retry}>{t("重新加载扩展界面")}</button>,
+);
 
 type Props = {
   onBinding: (binding?: EditorBinding) => void;

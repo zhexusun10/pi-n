@@ -31,7 +31,7 @@ fn ready_rechecks_with_images(
 
 /// Mirror perform's boundary, without running a model or delivering a user turn.
 pub(super) fn bind(runtime: &Runtime, job: &Job) {
-    if let Some(original) = &job.session_fork {
+    if let Some(original) = job.fork_source() {
         crate::session_branch::fork_session(
             &runtime.root.join("sessions").join(&original.id),
             &original.session_id,
@@ -51,10 +51,7 @@ pub(super) fn deliver(runtime: &Runtime, job: &Job) {
 
 fn deliver_text(runtime: &Runtime, job: &Job, text: &str, delivery: Option<&str>, conflicting: bool) {
     bind(runtime, job);
-    let origin = job
-        .resume_execution_id
-        .as_deref()
-        .unwrap_or(&job.execution.id);
+    let origin = job.session_origin().unwrap_or(&job.execution.id);
     let directory = runtime.root.join("sessions").join(origin);
     let suffix = format!("_{}.jsonl", job.execution.session_id);
     let path = fs::read_dir(directory)
@@ -161,6 +158,23 @@ fn feedback_delivery_rejects_missing_or_ambiguous_identity_without_resending() {
 }
 
 #[test]
+fn rejected_prepared_commit_cannot_fork_or_record_a_feedback_cursor() {
+    let (_temp, runtime, _, job) = ready_rechecks();
+    assert!(job.fork_source().is_some());
+    assert!(matches!(job.plan.input.turn(), Some(input::Dispatch::Feedback(_))));
+    let destination = runtime.node_session_directory(&job.execution).unwrap();
+    assert!(!destination.exists());
+    let result = perform_with_merger(
+        &job, &runtime.root,
+        |_| panic!("rejected preparation reached Pi"),
+        |_| Err(ExecutionFailure::new(FailureKind::Persistence, "Prepared rejected")),
+        |_| panic!("unexpected merger"),
+    );
+    assert_eq!(result.unwrap_err().kind(), FailureKind::Persistence);
+    assert!(!destination.exists(), "no fork or feedback-input.json before Prepared");
+}
+
+#[test]
 fn feedback_delivery_prepared_fork_is_not_a_consumed_notice() {
     for restart in [false, true] {
         let (_temp, mut runtime, _review, recheck) = ready_rechecks();
@@ -192,7 +206,7 @@ fn feedback_delivery_prepared_fork_is_not_a_consumed_notice() {
         assert_ne!(retry.execution.id, recheck.execution.id);
         assert!(!retry.is_continuation());
         assert_eq!(
-            retry.resume_execution_id.as_deref(),
+            retry.session_origin(),
             Some(recheck.execution.id.as_str())
         );
     }
@@ -207,7 +221,7 @@ fn feedback_delivery_restart_after_fork_before_receipt_keeps_the_notice() {
     }).unwrap();
     // Fork succeeded; the process stopped before record_feedback_input.
     let mut fork_only = recheck.clone();
-    fork_only.dispatch = input::Dispatch::Continue;
+    fork_only.plan.input = plan::InputPlan::Continue;
     bind(&runtime, &fork_only);
     let root = runtime.root.clone();
     drop(runtime);
@@ -242,11 +256,11 @@ fn feedback_delivery_user_followup_after_failed_fork_retains_notice_and_anchor()
         let next = runtime.jobs().unwrap().remove(0);
         if fork_created {
             assert_eq!(
-                next.resume_execution_id.as_deref(),
+                next.session_origin(),
                 Some(recheck.execution.id.as_str())
             );
         } else {
-            assert_eq!(next.session_fork.as_ref().unwrap().id, review.execution.id);
+            assert_eq!(next.fork_source().unwrap().id, review.execution.id);
         }
         assert_eq!(next.task.matches(&recheck.task).count(), 1);
         assert!(next.task.contains("also check the error case"));
@@ -406,7 +420,7 @@ fn feedback_delivery_session_receipt_survives_crash_without_output_and_prevents_
         .unwrap();
     let followup = runtime.jobs().unwrap().remove(0);
     assert_eq!(followup.task, "new human instruction");
-    assert!(matches!(followup.dispatch, input::Dispatch::User(_)));
+    assert!(matches!(followup.plan.input.turn(), Some(input::Dispatch::User(_))));
     assert!(!followup.task.contains(&recheck.task));
     // Losing a later unstarted human turn must not resend the already-delivered
     // notice, or treat earlier activity in the same session as its own launch.

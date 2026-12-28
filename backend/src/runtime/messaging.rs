@@ -85,7 +85,7 @@ impl Runtime {
         self.emit_outputs(events)
     }
 
-    pub(crate) fn resume_node_events(&self, node: &str) -> Result<Vec<EventKind>, String> {
+    pub(crate) fn resume_node_events(&mut self, node: &str) -> Result<Vec<EventKind>, String> {
         if !self.state.can_resume_node(node) || !self.state.retry_workspace_available(node) {
             return Err("This node cannot be continued while it is running, blocked by another node, or the Run is paused".into());
         }
@@ -93,7 +93,7 @@ impl Runtime {
             // The turn is already queued. Preserve its original input and session.
             return self.scheduling_events(false, None);
         }
-        self.check_opening_recovery(false)?;
+        self.check_opening_recovery(node, false)?;
         resolve_repository(
             &self.root,
             self.state.config.as_ref().ok_or("Missing config")?,
@@ -138,7 +138,7 @@ impl Runtime {
         self.emit_outputs(events)
     }
 
-    pub(crate) fn pause_events(&self, paused: bool) -> Result<Vec<EventKind>, String> {
+    pub(crate) fn pause_events(&mut self, paused: bool) -> Result<Vec<EventKind>, String> {
         // Resuming interrupted or queued work must not silently retry an
         // unrelated failure. Once that work settles, Continue remains
         // available for an explicit retry of the failed nodes.
@@ -170,12 +170,12 @@ impl Runtime {
         self.emit_outputs(events)
     }
 
-    pub(crate) fn intervention_resume_events(&self) -> Result<Vec<EventKind>, String> {
+    pub(crate) fn intervention_resume_events(&mut self) -> Result<Vec<EventKind>, String> {
         self.scheduling_events(false, Some(RecoveryScope::InterruptedOnly))
     }
 
     fn scheduling_events(
-        &self,
+        &mut self,
         paused: bool,
         recovery: Option<RecoveryScope>,
     ) -> Result<Vec<EventKind>, String> {
@@ -184,14 +184,24 @@ impl Runtime {
         }
         let mut events = Vec::new();
         if !paused {
-            self.check_opening_recovery(false)?;
+            if let Some(scope) = recovery {
+                events = self.node_recovery_events(scope);
+            }
+            // A scheduling-only resume must not retry or depend on a failed
+            // sibling. Check just the work this decision will make eligible.
+            for event in &events {
+                if let EventKind::RecoveryQueued { nodes, .. } = event {
+                    for node in nodes { self.check_opening_recovery(node, false)?; }
+                }
+            }
+            let scheduled: Vec<_> = self.state.nodes.iter()
+                .filter(|(_, state)| matches!(state.status.as_str(), "waiting" | "dirty"))
+                .map(|(name, _)| name.clone()).collect();
+            for name in scheduled { self.check_opening_recovery(&name, false)?; }
             resolve_repository(
                 &self.root,
                 self.state.config.as_ref().ok_or("Missing config")?,
             )?;
-            if let Some(scope) = recovery {
-                events = self.node_recovery_events(scope);
-            }
         }
         events.push(EventKind::Paused { paused });
         Ok(events)
@@ -240,7 +250,7 @@ impl Runtime {
         request_id: Option<String>,
         literal_slash: bool,
     ) -> Result<bool, String> {
-        self.check_opening_recovery(true)?;
+        self.check_opening_recovery(node, true)?;
         let state = self.state.nodes.get(node).ok_or("Select a node")?;
         if !matches!(state.status.as_str(), "waiting" | "dirty" | "blocked") {
             return Ok(false);
@@ -289,14 +299,53 @@ impl Runtime {
         if self.queue_waiting_node_message(node, instruction, images.clone(), request_id.clone(), literal_slash)? {
             return Ok(());
         }
+        let events = self.intervention_events(node, instruction, images, request_id, literal_slash, None)?;
+        self.emit_outputs(events)
+    }
+
+    /// An already prepared invocation cannot be batched with queued text,
+    /// redirected to an edited writer or recovered by replaying its title.
+    #[cfg(not(feature = "fixture"))]
+    pub(crate) fn admit_prepared_call(
+        &mut self, node: &str, instruction: &str, images: Option<Vec<ImageAttachment>>,
+        request: String, literal_slash: bool, reservation: &mut Option<engine::idle::SavedReservation>,
+    ) -> Result<(), String> {
+        self.check_opening_recovery(node, true)?;
+        let session = reservation.as_ref().and_then(|held| held.prepared_session())
+            .ok_or("Missing prepared Pi input")?;
+        let state = self.state.nodes.get(node).ok_or("Select a node")?;
+        if !matches!(state.status.as_str(), "completed" | "failed")
+            || !state.pending_messages.is_empty() || state.edit_execution_id.is_some()
+            || state.feedback_continuation.is_some() || self.launches.contains_key(node)
+            || self.state.latest_attempt(node).is_none_or(|writer| writer.session_id != session)
+        {
+            return Err("The node is not ready for a prepared Pi input".into());
+        }
+        let events = self.intervention_events(node, instruction, images, Some(request), literal_slash, Some(session.into()))?;
+        let mut admitted = None;
+        let transfer = || {
+            admitted = reservation.take().and_then(|held| held.commit());
+        };
+        self.commit_batch_with_options(events, None, crate::store::CommitOptions {
+            after_commit: Some(Box::new(transfer)), ..Default::default()
+        })?;
+        self.adopt_launch(node, engine::LaunchBinding::Saved(admitted.expect("committed prepared call")));
+        Ok(())
+    }
+
+    fn intervention_events(
+        &self, node: &str, instruction: &str, images: Option<Vec<ImageAttachment>>,
+        request_id: Option<String>, literal_slash: bool, prepared_session: Option<String>,
+    ) -> Result<Vec<EventKind>, String> {
         if !self.state.executions.iter().any(|execution| {
             execution.node == node && (execution.after.is_some() || execution.status == "failed")
         }) {
             return Err("No previous node session to continue; revise the plan instead".into());
         }
         let standalone = self.validate_node_turn(node, NodeUpdate::Followup)? == TurnIntent::Standalone;
-        self.sync_failed_node_models(Some(&[node.to_string()]))?;
-        self.emit(EventKind::Invalidated {
+        let mut events: Vec<_> = self.failed_node_models_event(Some(&[node.to_string()])).into_iter().collect();
+        events.push(EventKind::Invalidated {
+            prepared_session,
             nodes: vec![node.into()],
             target: node.into(),
             instruction: instruction.trim().into(),
@@ -306,7 +355,8 @@ impl Runtime {
             images,
             workspace: None,
             source_direct: standalone,
-        })
+        });
+        Ok(events)
     }
 
     /// Re-edit a settled Pi user turn, keeping the abandoned conversation as
@@ -340,53 +390,6 @@ impl Runtime {
             selected_version,
             None,
         )
-    }
-
-    /// A node's instruction slot outlives the turn that used it. Once dispatched,
-    /// it belongs to that attempt, not every later passive message. Dispatch is
-    /// not consumption: a proven unstarted retry restores its bound input below.
-    /// Return (include instruction, literal slash) from the same durable event.
-    pub(super) fn instruction_delivery(
-        &self,
-        node: &str,
-        messages: &[PendingNodeMessage],
-        recover: bool,
-    ) -> (bool, bool) {
-        let repairing = !self.state.nodes[node].feedback_inputs.is_empty();
-        let Some(directive) = self
-            .state
-            .events
-            .iter()
-            .rev()
-            .find(|event| match &event.kind {
-                EventKind::Invalidated {
-                    target,
-                    instruction,
-                    images,
-                    human,
-                    ..
-                } => target == node && (!repairing || !human)
-                    && has_message_content(instruction, images.as_deref()),
-                // Direct's opening images live on Routed, not Invalidated.
-                // They belong to that dispatch, not a later empty Continue.
-                EventKind::Routed { plan_type, images: Some(_) } => plan_type == "serial" && node == "task",
-                EventKind::ConversationEdited { target, .. } => target == node,
-                EventKind::FeedbackContinuationQueued { node: target, .. } => target == node,
-                _ => false,
-            })
-        else {
-            return (true, false);
-        };
-        let queued = messages
-            .iter()
-            .any(|message| message.sequence == directive.sequence);
-        let dispatched = self.state.events.iter().any(|event| event.sequence > directive.sequence
-            && matches!(&event.kind, EventKind::Started { execution, .. }
-                if execution.node == node && !self.state.superseded_execution_ids.contains(&execution.id)));
-        let literal = matches!(&directive.kind,
-            EventKind::ConversationEdited { literal_slash: true, .. }
-            | EventKind::Invalidated { literal_slash: true, .. });
-        (!queued && (!dispatched || recover), literal)
     }
 
     /// All turns respect publication and writer ownership. Only an in-graph

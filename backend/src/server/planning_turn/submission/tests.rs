@@ -1,5 +1,6 @@
 //! Inject failures at the actual SQLite and stream boundaries, without Pi.
 use super::*;
+use api_transport::ReceiptGuard;
 use crate::server::service_responsiveness_tests::primary;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -40,10 +41,12 @@ fn rejected_selection_or_receipt_rolls_back_the_entire_admission() {
             BEGIN SELECT RAISE(ABORT,'reject admission'); END;")).unwrap();
         let (token, mut guard, turn) = operation(&service, &request(root));
         let child = turn.service.clone();
-        let (error, summary) = turn.submit(Some(&mut guard), Callbacks {
+        let failure = turn.submit(Some(&mut guard), Callbacks {
             started: &mut |_, _| panic!("announced an uncommitted Run"),
             route: &mut |_| {}, line: &mut |_| {}, preview: None,
         }).unwrap_err();
+        assert!(matches!(failure, TurnFailure::Rejected(_)));
+        let (error, summary) = api_transport::planning_error(failure);
         assert!(error.message.contains("reject admission"), "{error:?}");
         assert_eq!(error.code, ErrorCode::PlanningNotAdmitted);
         assert!(summary.is_none());
@@ -68,7 +71,7 @@ fn admission_survives_a_lost_stream_and_restart_before_run_started() {
     let lifecycle = Lifecycle::acquire(&turn.service, false).unwrap();
     let input = admission::admit(&lifecycle, turn.request).unwrap();
     let prepared = preparation::prepare_turn(&lifecycle, input, PendingAdmission {
-        receipt: Some(&mut guard),
+        journal: Some(&mut guard),
     }).unwrap();
     // No started callback, no SSE writer and no Pi process.
     let pending = owner.status(&token);
@@ -106,16 +109,19 @@ fn post_admission_failure_finishes_the_same_receipt_without_reselecting_on_retry
     let service = primary(root);
     let body = request(root);
     let (token, mut guard, turn) = operation(&service, &body);
-    let (error, summary) = turn.submit(Some(&mut guard), Callbacks {
+    let failure = turn.submit(Some(&mut guard), Callbacks {
         started: &mut |_, planning| {
             // Make route.json unwritable even when the process is privileged.
             fs::create_dir(root.join("planning").join(planning).join("route.json")).unwrap();
         },
         route: &mut |_| panic!("route failed"), line: &mut |_| {}, preview: None,
     }).unwrap_err();
-    let summary = summary.unwrap();
+    let TurnFailure::Failed { ref summary, .. } = failure else { panic!("admitted turn rejected") };
+    let summary = summary.clone();
     let run = summary.run_id.as_ref().unwrap();
-    let (status, response) = api_transport::error_response(error, "first");
+    let (status, response) = api_transport::planning_error_response(failure, "first");
+    assert_eq!(response["planningId"], summary.planning_id);
+    assert_eq!(response["summary"]["planningId"], summary.planning_id);
     guard.finish(status, &response);
     let reopened = api_transport::ReceiptOwner::new(root.to_owned()).status(&token);
     assert_eq!(reopened["state"], "completed");
@@ -135,7 +141,7 @@ fn post_admission_failure_finishes_the_same_receipt_without_reselecting_on_retry
     let input = admission::admit(&lifecycle, retry.request).unwrap();
     assert!(input.kind == TurnKind::InitialRetry);
     let prepared = preparation::prepare_turn(&lifecycle, input, PendingAdmission {
-        receipt: Some(&mut receipt),
+        journal: Some(&mut receipt),
     }).unwrap();
     let pending = receipt_owner(&service).unwrap().status(&retry_token);
     assert_eq!(pending["pendingRunId"], *run);

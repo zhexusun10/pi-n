@@ -129,7 +129,7 @@ impl<'a> RunCommand<'a> {
             // Hold the Run lock through signalling: a resume must not hand
             // ownership to another writer. COMMIT, not signal delivery, is
             // the acceptance boundary; no error below can reverse it.
-            AfterCommit::Stop(signals) => signals.send(self.service, &runtime.state.run_id),
+            AfterCommit::Stop(signals) => signals.send(self.service, &runtime),
             AfterCommit::Drive => {
                 let snapshot = runtime.capture_snapshot();
                 drive_locked(self.service, runtime);

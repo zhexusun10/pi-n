@@ -32,7 +32,7 @@ function request(expectedRunId?: string, initial: Snapshot = emptySnapshot) {
     fail(summary, id) { failures.push([summary, id]); effects.push("failed"); },
     setRoute: route => effects.push(route),
     updateStream(update) { flush(); stream = update(stream); },
-    queueStream(update) { queue.push(update); },
+    queueStream(update, leading) { queue.push(update); if (leading) flush(); },
     preview(update) { state = update(state); },
   }, expectedRunId);
   const agent = (event: PlannerAgentEvent) => send({ type: "planner", event });
@@ -71,7 +71,7 @@ test("sending a project draft leaves unrelated unbound files and previews intact
   drafts.setAttachment(unbound, { attachmentId: "waiting", file, imagePreview: url, previewIsObjectUrl: true });
   drafts.setAttachment(landingDraftKey("/repo"), { attachmentId: "sent", file, imagePreview: null });
   try {
-    claimPlannerDraft(drafts, "/repo", new LandingGoal("/repo")).release();
+    claimPlannerDraft(drafts, "/repo", new LandingGoal("/repo")).settle("accepted");
     assert.equal(drafts.attachment(landingDraftKey("/repo")), null);
     assert.equal(drafts.attachment(unbound)?.attachmentId, "waiting");
     assert.equal(getRegisteredImageBlob(url), file);
@@ -90,14 +90,12 @@ test("rejected Planner drafts recover attachments once without displacing a newe
   const landing = new LandingGoal("/repo");
   const first = claimPlannerDraft(drafts, "/repo", landing);
   assert.equal(drafts.attachment(key), null);
-  first.restore();
-  first.release();
+  first.settle("rejected");
   assert.equal(getRegisteredImageBlob(url), image);
   assert.equal(drafts.attachment(key), attachment);
   const second = claimPlannerDraft(drafts, "/repo", landing);
   drafts.setAttachments(key, [{ attachmentId: "new", file: image, imagePreview: null }]);
-  second.restore();
-  second.release();
+  second.settle("rejected");
   assert.equal(getRegisteredImageBlob(url), null);
   assert.equal(drafts.attachment(key)?.attachmentId, "new");
 });
@@ -152,6 +150,23 @@ test("Planner preserves wire order for coalesced and fragmented tags and backfil
   }
 });
 
+test("Planner publishes the first visible phrase immediately and batches the rest in order", () => {
+  const run = request();
+  run.text(" <thi");
+  run.text("nk>private</think>");
+  assert.equal(run.stream(), initialPlannerStream);
+  run.text("answer");
+  assert.equal(run.stream().plannerThinking, "private");
+  assert.equal(run.stream().plannerText.trim(), "answer");
+  run.text(" later");
+  assert.equal(run.stream().plannerText.trim(), "answer");
+  run.flush();
+  assert.equal(run.stream().plannerText.trim(), "answer later");
+  run.agent({ type: "message_start", message: { role: "assistant" } });
+  run.text("next");
+  assert.ok(run.stream().plannerText.endsWith("next"));
+});
+
 test("Planner never appends a new reply to an aborted message with a partial tag", () => {
   const run = request();
   run.text("before <th");
@@ -166,7 +181,8 @@ test("each Planner request owns its tool arguments and text cursor, including de
   const a = request(), b = request();
   a.text("<think>private");
   b.text("visible");
-  assert.equal(b.stream(), initialPlannerStream);
+  assert.equal(b.stream().plannerText, "visible");
+  assert.equal(a.stream(), initialPlannerStream);
   a.start("same", "A");
   b.start("same", "B");
   assert.equal(a.stream().plannerThinking, "private");

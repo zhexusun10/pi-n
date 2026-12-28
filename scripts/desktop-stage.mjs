@@ -2,6 +2,7 @@
 // and matching pinned Node.js runtime into `src-tauri/resources/` for Tauri v2
 // desktop bundling (macOS arm64/x64 and Windows x64).
 import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { BROWSER_API_MEDIA_TYPE } from '../src/services/apiContract.generated.ts';
 import { declarations, privatePackages } from '../engine/extension-manifest.mjs';
 import { checkMember, compareInventory, inventory, under, verifyFrontend } from './desktop-payload.mjs';
@@ -421,6 +422,27 @@ const RUNTIME_SCRIPTS = [
   'prepare-native-runtime.mjs',
 ];
 
+// Preserve each public TypeBox URL and share a single module graph across
+// Pi, its virtual modules and plugins. Only the staged dependency is built;
+// the Pi checkout, package manifest, license and user packages are untouched.
+function stageTypeBox(source, destination) {
+  // The release verifier imports this module on a clean checkout without
+  // build dependencies. Only the packaging host needs esbuild.
+  const { buildSync } = createRequire(import.meta.url)('esbuild');
+  const manifest = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'));
+  const entries = Object.values(manifest.exports).map(entry => {
+    if (entry.import !== entry.default || !/^\.\/build\/(?:[a-z]+\/)?index\.mjs$/.test(entry.import)) {
+      throw new Error('Review the TypeBox desktop entry points before staging this dependency');
+    }
+    return entry.import;
+  });
+  buildSync({
+    absWorkingDir: resolve(source), entryPoints: entries, outbase: 'build', outdir: resolve(destination, 'build'),
+    outExtension: { '.js': '.mjs' }, chunkNames: 'shared/[hash]', platform: 'node', target: 'node22',
+    bundle: true, splitting: true, format: 'esm', keepNames: true, treeShaking: false, tsconfigRaw: {},
+  });
+}
+
 // Use Node's portable walker for Unicode paths on Windows.
 const portableCopyOptions = { recursive: true, dereference: true, filter: () => true };
 
@@ -555,6 +577,16 @@ export function stageLeanPiRuntime({
     }
     const destPkg = join(destinationPiDir, pkgKey);
     mkdirSync(dirname(destPkg), { recursive: true });
+    if (pkgKey === 'node_modules/typebox') {
+      // Hundreds of tiny ESM files on the critical path of every SDK
+      // import, including the offline credential host.
+      const include = runtimeDependencyFilter(srcPkg, pkgKey);
+      const buildDir = resolve(srcPkg, 'build');
+      cpSync(srcPkg, destPkg, { recursive: true, dereference: true,
+        filter: path => resolve(path) !== buildDir && include(path) });
+      stageTypeBox(srcPkg, destPkg);
+      continue;
+    }
     cpSync(srcPkg, destPkg, {
       recursive: true,
       dereference: true,

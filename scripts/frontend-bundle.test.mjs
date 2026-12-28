@@ -63,9 +63,10 @@ test("production entry keeps the graph and Markdown engines out of the initial J
     "the workbench is reachable through a dynamic import");
   for (const name of startup) {
     const modules = chunks.get(name).modules.map(id => id.replaceAll("\\", "/"));
-    assert.ok(!modules.some(id => !/\.css(?:\?|$)/.test(id) && /\/node_modules\/(?:@xyflow\/|@xterm\/|katex\/|marked\/)/.test(id)),
+    assert.ok(!modules.some(id => id.includes("/node_modules/@xterm/") ||
+      (!/\.css(?:\?|$)/.test(id) && /\/node_modules\/(?:@xyflow\/|katex\/|marked\/)/.test(id))),
       `${name} must not eagerly import the graph, terminal or Markdown engines`);
-    const deferred = /\/src\/(?:hooks\/useGraphElements|lib\/(?:graphLayout|pendingSteers)|services\/(?:transcriptParser|codeModeGroups|ambientHook|plannerSteers)|utils\/imageCompress|components\/ambient-hook\/AmbientHookDialog|components\/terminal\/WorkspaceTerminalHost)\.tsx?$/;
+    const deferred = /\/src\/(?:hooks\/useGraphElements|lib\/(?:graphLayout|pendingSteers)|services\/(?:transcriptParser|codeModeGroups|ambientHook|plannerSteers|sessionTui)|utils\/imageCompress|components\/ambient-hook\/AmbientHookDialog|components\/modals\/(?:ImagePreviewModal|useImagePreviewZoom)|components\/ui\/SessionTui|components\/terminal\/(?:WorkspaceTerminalHost|XtermSurface))\.tsx?$/;
     for (const id of modules) assert.doesNotMatch(id, deferred, `${name} should defer ${id} until the feature is used`);
   }
   for (const name of startup) assert.doesNotMatch(name, /\/i18n-en-/);
@@ -74,7 +75,7 @@ test("production entry keeps the graph and Markdown engines out of the initial J
     assert.ok(!modules.some(id => !/\.css(?:\?|$)/.test(id) && /\/node_modules\/(?:@xyflow|katex)\//.test(id)), name);
   }
   for (const chunk of chunks.values()) {
-    if (!/(?:Modal|WorkspaceTerminalHost|XtermSurface)-[\w-]+\.js$/.test(chunk.fileName)) continue;
+    if (!/(?:Modal|WorkspaceTerminalHost|XtermSurface|SessionTui|xterm)-[\w-]+\.js$/.test(chunk.fileName)) continue;
     for (const dependency of chunk.imports) assert.ok(startup.has(dependency),
       `${chunk.fileName} cannot retry a cached failure of static dependency ${dependency}`);
   }
@@ -320,6 +321,40 @@ test("failed KaTeX download recovers in place after reconnect, without reloading
   } finally { await context.close(); }
 });
 
+test("a thumbnail loads no image viewer until opened and a failed preview retries without losing the draft", { timeout: 20_000 }, async t => {
+  const { context, page, errors } = await setupPage();
+  t.after(() => context.close());
+  let offline = true, requests = 0;
+  await page.route("**/assets/ImagePreviewModal-*.js", route => {
+    requests++;
+    return offline ? route.fulfill({ status: 503, body: "offline" }) : route.continue();
+  });
+  await page.goto(origin, { waitUntil: "domcontentloaded" });
+  const draft = page.locator(".landing-screen textarea");
+  await draft.fill("Keep the attachment");
+  await page.locator(".landing-screen input[type=file]").setInputFiles({
+    name: "preview.png", mimeType: "image/png",
+    buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64"),
+  });
+  const opener = page.locator(".prompt-box-image-open-btn");
+  await opener.locator("img").evaluate(image => image.decode());
+  assert.equal(requests, 0);
+  await opener.press("Enter");
+  const retry = page.getByRole("alertdialog").getByRole("button", { name: "Retry" });
+  await retry.waitFor({ timeout: 5000 });
+  assert.ok(requests > 0);
+  offline = false;
+  await retry.click();
+  await page.locator(".image-preview-full-img").evaluate(image => image.decode());
+  await page.keyboard.press("Escape");
+  await page.locator(".image-preview-dialog").waitFor({ state: "detached" });
+  // The prompt box focuses its editor on a thumbnail click before the dialog opens.
+  assert.equal(await draft.evaluate(el => el === document.activeElement), true);
+  assert.equal(await opener.locator("img").getAttribute("alt"), "preview.png");
+  assert.equal(await draft.inputValue(), "Keep the attachment");
+  assert.deepEqual(errors, []);
+});
+
 test("Escape cancels a slow language confirmation without stranding Settings", { timeout: 20_000 }, async () => {
   const { context, page, errors } = await setupPage();
   const gate = Promise.withResolvers();
@@ -545,16 +580,24 @@ function terminalChunk(name) {
     // Inline styles also live under @xterm/xterm. Break the JS renderer,
     // never the shell that creates the terminal and initiates the download.
     return name === "@xterm/xterm" ? file.includes("/node_modules/@xterm/xterm/") && !/\.css(?:\?|$)/.test(file)
-      : file.endsWith(`/terminal/${name}.tsx`);
+      : file.endsWith(`/${name === "SessionTui" ? "ui" : "terminal"}/${name}.tsx`);
   }));
   assert.ok(chunk, `${name} must be part of the build`);
   return chunk.fileName;
 }
 
-test("Pi text stays lightweight and native plugin UI can retry xterm without the workspace terminal", { timeout: 25_000 }, async () => {
+for (const failed of ["@xterm/xterm", "SessionTui"]) {
+  test(`Pi text stays lightweight and native plugin UI can retry ${failed} without the workspace terminal`,
+    { timeout: 25_000 }, () => verifySessionTuiRetry(failed));
+}
+
+async function verifySessionTuiRetry(failed) {
   const renderer = terminalChunk("@xterm/xterm");
+  const adapter = terminalChunk("SessionTui");
   const surface = terminalChunk("XtermSurface");
-  assert.notEqual(renderer, surface);
+  assert.equal(new Set([renderer, adapter, surface]).size, 3);
+  assert.ok(chunks.get(renderer).modules.some(id => id.replaceAll("\\", "/").endsWith("/xterm.css?inline")),
+    "xterm styles must travel with the renderer");
   const { context, page, errors } = await setupPage();
   const status = { kind: "status", key: "status", text: "\x1b[32mReady\x1b[0m" };
   const screen = { kind: "tui", area: "above", key: "screen", focus: null, multiline: false };
@@ -562,7 +605,7 @@ test("Pi text stays lightweight and native plugin UI can retry xterm without the
   let native = false, unavailable = true;
   try {
     page.on("request", request => requests.add(new URL(request.url()).pathname.slice(1)));
-    await page.route("**/" + renderer, route => unavailable
+    await page.route("**/" + terminalChunk(failed), route => unavailable
       ? route.fulfill({ contentType: "application/javascript", body: "export const truncated =" })
       : route.continue());
     await routeFixtureApi(page, async route => {
@@ -586,20 +629,21 @@ test("Pi text stays lightweight and native plugin UI can retry xterm without the
     await page.goto(origin);
     const input = page.locator(".landing-screen .prompt-box-textarea");
     await page.locator(".prompt-session-status span").filter({ hasText: "Ready" }).waitFor({ timeout: 6000 });
-    assert.ok(!requests.has(renderer));
+    assert.ok(!requests.has(renderer) && !requests.has(adapter));
     await input.fill("Keep this draft");
     native = true;
     const retry = page.getByRole("button", { name: "Reload extension UI" });
     await retry.waitFor({ timeout: 6000 });
-    assert.ok(requests.has(renderer));
+    assert.ok(requests.has(renderer) && requests.has(adapter));
     unavailable = false;
     await retry.click();
     await page.locator(".prompt-session-tui .xterm-rows").filter({ hasText: "Connected" }).waitFor({ timeout: 6000 });
+    assert.equal(await page.locator(".prompt-session-tui .xterm-helper-textarea").evaluate(el => getComputedStyle(el).opacity), "0");
     assert.ok(!requests.has(surface));
     assert.equal(await input.inputValue(), "Keep this draft");
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
-});
+}
 
 async function verifyTerminalRetry(name) {
   const fileName = terminalChunk(name);
@@ -649,6 +693,37 @@ async function verifyTerminalRetry(name) {
     assert.deepEqual(errors, []);
   } finally { created.resolve(); await context.close(); }
 }
+
+test("a Home send downloads the workbench during selection without admitting a Run", { timeout: 30000 }, async () => {
+  const { context, page, errors } = await setupPage();
+  const release = Promise.withResolvers();
+  const select = Promise.withResolvers();
+  const requests = [];
+  const asset = "/" + workbenchChunk().fileName;
+  page.on("request", request => requests.push(new URL(request.url()).pathname));
+  await page.route("**/api/workbench_session", async route => {
+    if (route.request().postDataJSON().operation !== "select") return route.fallback();
+    select.resolve();
+    await release.promise;
+    await route.fulfill({ status: 409, json: { errorInfo: {
+      code: "SESSION_IN_USE", status: 409, message: "still in use", retryable: false,
+    } } }).catch(() => {});
+  });
+  try {
+    await page.goto(origin, { waitUntil: "domcontentloaded" });
+    const input = page.locator(".landing-screen textarea");
+    await input.fill("preserve this draft");
+    await select.promise;
+    assert.ok(!requests.includes(asset), "no eager download for editing or speculative selection");
+    await Promise.all([page.waitForRequest("**" + asset, { timeout: 5000 }), input.press("Enter")]);
+    assert.equal(await page.locator(".workbench").count(), 0);
+    release.resolve();
+    await page.locator(".landing-delivery-warning").waitFor({ timeout: 5000 });
+    assert.ok(!requests.includes("/api/plan_goal_stream"));
+    assert.equal(await input.inputValue(), "preserve this draft");
+    assert.deepEqual(errors, []);
+  } finally { release.resolve(); await context.close(); }
+});
 
 test("navigation downloads the workbench while its snapshot is pending without adopting a late Run", { timeout: 30_000 }, async () => {
   const { context, page, errors } = await setupPage();

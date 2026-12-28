@@ -14,7 +14,6 @@ fn prepare(rt: &mut Runtime, job: &Job) -> ExecutionFailure {
     perform(
         job,
         &root,
-        &[],
         |_| {},
         |head| {
             rt.emit(EventKind::Prepared {
@@ -114,7 +113,6 @@ fn disappearing_seed_requires_top_up_and_preserves_other_workers() {
     let result = perform(
         &sibling,
         &root,
-        &[],
         |_| {},
         |before| {
             assert!(RESERVED.lock().unwrap()[&volume] >= 32 * MIB);
@@ -143,7 +141,7 @@ fn disappearing_seed_requires_top_up_and_preserves_other_workers() {
     let retry = rt.jobs().unwrap();
     assert_eq!(retry.len(), 1);
     assert_eq!(retry[0].execution.node, "n0");
-    assert!(!retry[0].source_direct && retry[0].initial_recovery);
+    assert!(!retry[0].in_source() && retry[0].recovers_initial());
     assert_eq!(retry[0].task, jobs[0].task);
     assert_eq!(prepare(&mut rt, &retry[0]).as_str(), "reached Prepared");
     assert_eq!(rt.state.nodes["n1"].status, "completed");

@@ -31,15 +31,7 @@ pub(in crate::server) enum TurnTarget {
 
 impl TurnTarget {
     pub(in crate::server) fn run_id(&self) -> Option<&str> {
-        match self {
-            Self::New { .. } => None,
-            Self::Revision(run)
-            | Self::CommandRevision { run, .. }
-            | Self::Review(run)
-            | Self::Continue { run, .. }
-            | Self::ContinueReview { run, .. }
-            | Self::Replacement { run, .. } => Some(run),
-        }
+        self.revision().map(|(run, _)| run)
     }
 
     pub(in crate::server) fn mode(&self) -> &'static str {
@@ -75,8 +67,17 @@ impl TurnTarget {
         }
     }
 
-    pub(super) fn is_automatic_review(&self) -> bool {
-        matches!(self, Self::Review(_))
+    pub(super) fn revision(&self) -> Option<(&str, crate::runtime::PlannerIntent<'_>)> {
+        use crate::runtime::PlannerIntent;
+        Some(match self {
+            Self::New { .. } => return None,
+            Self::Review(run) => (run, PlannerIntent::Review),
+            Self::Continue { run, planning } => (run, PlannerIntent::Continue { planning, review_at: None }),
+            Self::ContinueReview { run, planning, seen } =>
+                (run, PlannerIntent::Continue { planning, review_at: Some(*seen) }),
+            Self::Revision(run) | Self::CommandRevision { run, .. } | Self::Replacement { run, .. } =>
+                (run, PlannerIntent::Revision),
+        })
     }
 }
 
@@ -175,22 +176,43 @@ impl TryFrom<PlannerRequest> for TurnRequest {
                 TurnTarget::CommandRevision { run, instance, ticket },
             _ => return Err("A suspended Planner command requires its own revision and ticket".into()),
         };
+        Self::for_target(goal, config, images, literal_slash.unwrap_or_default(), target)
+    }
+}
+
+impl TurnRequest {
+    /// Headless integrations can send a literal message to a new Run or
+    /// an existing Compile Run. Neither needs browser-only selectors.
+    pub(in crate::server) fn literal_message(
+        goal: String, config: Config, images: Option<Vec<ImageAttachment>>,
+        mode: &'static str, revision: Option<String>,
+    ) -> Result<Self, String> {
+        let target = match (mode, revision) {
+            ("graph", Some(run)) if is_valid_planning_id(&run) => TurnTarget::Revision(run),
+            ("graph" | "serial", None) => TurnTarget::New { mode, workbench: None },
+            _ => return Err("Select exactly one Planner target and use graph mode for revisions".into()),
+        };
+        Self::for_target(goal, config, images, true, target)
+    }
+
+    fn for_target(
+        goal: String, config: Config, images: Option<Vec<ImageAttachment>>,
+        literal_slash: bool, target: TurnTarget,
+    ) -> Result<Self, String> {
         if matches!(target, TurnTarget::New { .. } | TurnTarget::Revision(_) | TurnTarget::CommandRevision { .. })
             && !crate::model::has_message_content(&goal, images.as_deref())
         {
             return Err("Enter a goal".into());
         }
         Ok(Self {
-            literal_slash: literal_slash.unwrap_or_default() && goal.starts_with('/'),
+            literal_slash: literal_slash && goal.starts_with('/'),
             goal,
             config: bounded_config(config),
             images,
             target,
         })
     }
-}
 
-impl TurnRequest {
     pub(in crate::server) fn decode(body: &Value) -> Result<Self, String> {
         commands::decode_request::<PlannerRequest>(body)
             .map_err(|err| {
@@ -204,41 +226,6 @@ impl TurnRequest {
             })?
             .try_into()
     }
-
-    pub(in crate::server) fn submit(
-        self,
-        service: &Arc<Service>,
-        callbacks: Callbacks<'_>,
-    ) -> PlanningResult<CapturedSnapshot> {
-        #[cfg(feature = "fixture")]
-        if self.config.engine != "pi" {
-            return Err((
-                "Automatic planning requires the Execution Instance Engine".into(),
-                None,
-            ));
-        }
-        run(service, self, callbacks)
-    }
-}
-
-pub(in crate::server) fn plan_opening(body: &Value, service: &Arc<Service>) -> ApiResult<CapturedSnapshot> {
-    let input = TurnRequest::decode(body).map_err(ApiError::invalid)?;
-    if !matches!(input.target, TurnTarget::New { workbench: None, .. }) {
-        return Err(ApiError::invalid(
-            "Use plan_goal_stream for a targeted Planner turn",
-        ));
-    }
-    input
-        .submit(
-            service,
-            Callbacks {
-                started: &mut |_, _| {},
-                route: &mut |_| {},
-                line: &mut |_| {},
-                preview: None,
-            },
-        )
-        .map_err(|(error, _)| error)
 }
 
 #[cfg(test)]
@@ -279,8 +266,25 @@ mod tests {
             assert_eq!(target.run_id(), run);
             assert_eq!(target.continuation(), attempt);
             assert_eq!(target.edit_sequence(), sequence);
-            assert!(!target.is_automatic_review());
+            assert!(!matches!(target, TurnTarget::Review(_)));
         }
+    }
+
+    #[test]
+    fn literal_turns_share_message_checks_without_browser_selectors() {
+        let config = || TurnRequest::decode(&input(json!({}))).unwrap().config;
+        let message = |goal: &str, mode, run: Option<&str>| TurnRequest::literal_message(
+            goal.into(), config(), None, mode, run.map(str::to_owned),
+        );
+        let direct = message("/build", "serial", None).unwrap();
+        assert!(direct.literal_slash);
+        assert!(matches!(direct.target, TurnTarget::New { workbench: None, .. }));
+        let revision = message("more", "graph", Some("run")).unwrap();
+        assert!(!revision.literal_slash);
+        assert_eq!(revision.target.run_id(), Some("run"));
+        assert!(message("more", "serial", Some("run")).is_err());
+        assert!(message("more", "graph", Some("../foreign")).is_err());
+        assert!(message("", "graph", None).is_err());
     }
 
     #[test]

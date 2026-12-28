@@ -31,6 +31,7 @@ fn empty_feedback_verdict_is_rejected_and_uses_rule_prompt() {
 fn cold_and_resumed_hosts_drop_parent_state_before_binding_a_task() {
     let mut command = std::process::Command::new("pi");
     command
+        .env("PI_N_EXECUTION_CONTRACT", "outer-contract")
         .env("PI_N_ACTIVE_RUN_ID", "outer")
         .env("PI_N_PLANNER_RPC_TOKEN", "outer-token")
         .env("PI_N_COMMAND_PROJECT", "1")
@@ -686,9 +687,16 @@ fn finish_turn_parks_a_settled_serial_shell() {
     let child = command.spawn().unwrap();
     let tree =
         process_control::with_owner("linger-run", || process_control::track(&child).unwrap());
-    let (_line_tx, receiver) = host::pipe();
+    let (line_tx, receiver) = host::pipe();
     let (_input_tx, input_receiver) = mpsc::channel::<Result<(), std::io::Error>>();
     let (rpc_tx, rpc_rx) = mpsc::channel::<String>();
+    let parked = thread::spawn(move || {
+        let frame: Value = serde_json::from_str(&rpc_rx.recv().unwrap()).unwrap();
+        assert_eq!(frame["message"], crate::execution_contract::Command::Park {}.encode());
+        let reply = serde_json::json!({"type":"response","command":"prompt","id":frame["id"],
+            "success":true,"data":{"disposition":"handled"}});
+        line_tx.send((false, reply.to_string())).unwrap();
+    });
     let channels = SessionChannels {
         receiver,
         input_receiver,
@@ -755,6 +763,7 @@ fn finish_turn_parks_a_settled_serial_shell() {
     };
     let mut output = String::new();
     let result = process_control::with_owner("linger-run", || {
+        let source = resident::SourceTurn::begin(&request, &tree);
         finish_turn(
             &request,
             &mut |line| output.push_str(&line),
@@ -766,7 +775,7 @@ fn finish_turn_parks_a_settled_serial_shell() {
             None,
             outcome,
             false,
-            true,
+            source,
             current_resource_generation(),
             None,
         )
@@ -777,26 +786,29 @@ fn finish_turn_parks_a_settled_serial_shell() {
     let key = serial_linger_key(&request).expect("a parked Serial shell has a session key");
     assert!(lingering_pool().has_live(&key), "a settled Serial shell must be parked");
     let claimed =
-        claim_matching_serial(&request).expect("the same selection must reuse the parked shell");
+        claim_matching_serial(&request).unwrap().expect("the same selection must reuse the parked shell");
     request.thinking = Some("high");
     assert_ne!(
-        claimed.selection,
+        claimed.host().selection,
         serial_selection(&request),
         "thinking-only changes must be detected by selection comparison"
     );
     request.thinking = Some("medium");
-    lingering_pool().park(key.clone(), "linger-run".into(), claimed);
+    claimed.restore();
     let mut replacement = config.clone();
     replacement.model = "replacement/model".into();
     let changed = PiRequest {
         config: &replacement,
         ..request
     };
-    drop(rpc_rx);
+    parked.join().unwrap();
     assert!(
-        claim_matching_serial(&changed).is_none(),
-        "when in-place RPC switch fails, a changed model must fall back to cold launch"
+        claim_matching_serial(&changed).is_err(),
+        "a lost pipe cannot prove that the old writer retired"
     );
+    assert!(lingering_pool().has_live(&key));
+    let reverted = PiRequest { config: &config, ..changed };
+    assert!(claim_matching_serial(&reverted).is_err(), "an unconfirmed writer cannot be reused");
     stop_lingering_for_run("linger-run");
     assert!(!lingering_pool().has_live(&key));
 }
@@ -839,6 +851,9 @@ fn parked_serial_switches_model_and_thinking_in_place_via_rpc() {
             let id = cmd["id"].as_str().unwrap_or_default();
             let kind = cmd["type"].as_str().unwrap_or_default();
             let reply = match kind {
+                "prompt" if cmd["message"].as_str().is_some_and(|s| s.contains("retireWriter")) =>
+                    serde_json::json!({"id":id, "type":"response", "command":"prompt",
+                        "success":true, "data":{"disposition":"handled"}}),
                 "get_available_models" => serde_json::json!({
                     "id": id,
                     "type": "response",
@@ -938,10 +953,9 @@ fn parked_serial_switches_model_and_thinking_in_place_via_rpc() {
     lingering_pool().park(
         key.clone(),
         run_id.clone(),
-        ParkedSerial {
+        ParkedHost {
             commands: Default::default(),
-            child,
-            tree,
+            process: ChildReaper::new(child, tree),
             channels: SessionChannels {
                 receiver: out_rx,
                 input_receiver: in_rx,
@@ -961,38 +975,38 @@ fn parked_serial_switches_model_and_thinking_in_place_via_rpc() {
     );
 
     // 1. Thinking-only change: reuses the exact same PID via `set_thinking_level`.
-    let host = claim_matching_serial(&build_request(
+    let writer = claim_matching_serial(&build_request(
         &config,
         temp.path(),
         &session_dir,
         &session_id,
         "high",
     ))
-    .expect("thinking change must switch in-place without killing the parked process");
-    assert_eq!(host.child.id(), pid);
-    assert_eq!(host.selection, ("openai/gpt-5".into(), Some("high".into())));
+    .unwrap().expect("thinking change must switch in-place without killing the parked process");
+    assert_eq!(writer.host().pid(), pid);
+    assert_eq!(writer.host().selection, ("openai/gpt-5".into(), Some("high".into())));
     {
         let cmds = seen_commands.lock().unwrap();
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0]["type"], "set_thinking_level");
         assert_eq!(cmds[0]["level"], "high");
     }
-    lingering_pool().park(key.clone(), run_id.clone(), host);
+    writer.restore();
 
     // 2. Standard `provider/model` change: sends `set_model` then `set_thinking_level`.
     let mut next_config = config.clone();
     next_config.model = "anthropic/claude-sonnet-4-5".into();
-    let host = claim_matching_serial(&build_request(
+    let writer = claim_matching_serial(&build_request(
         &next_config,
         temp.path(),
         &session_dir,
         &session_id,
         "low",
     ))
-    .expect("model change must switch in-place without killing the parked process");
-    assert_eq!(host.child.id(), pid);
+    .unwrap().expect("model change must switch in-place without killing the parked process");
+    assert_eq!(writer.host().pid(), pid);
     assert_eq!(
-        host.selection,
+        writer.host().selection,
         ("anthropic/claude-sonnet-4-5".into(), Some("low".into()))
     );
     {
@@ -1004,22 +1018,22 @@ fn parked_serial_switches_model_and_thinking_in_place_via_rpc() {
         assert_eq!(cmds[2]["type"], "set_thinking_level");
         assert_eq!(cmds[2]["level"], "low");
     }
-    lingering_pool().park(key.clone(), run_id.clone(), host);
+    writer.restore();
 
     // 3. Provider ID containing slashes: queries `get_available_models` then `set_model`.
     let mut slash_config = config.clone();
     slash_config.model = "http://127.0.0.1:8080/v1/local-model".into();
-    let host = claim_matching_serial(&build_request(
+    let writer = claim_matching_serial(&build_request(
         &slash_config,
         temp.path(),
         &session_dir,
         &session_id,
         "off",
     ))
-    .expect("slash-containing provider ID must resolve via get_available_models");
-    assert_eq!(host.child.id(), pid);
+    .unwrap().expect("slash-containing provider ID must resolve via get_available_models");
+    assert_eq!(writer.host().pid(), pid);
     assert_eq!(
-        host.selection,
+        writer.host().selection,
         (
             "http://127.0.0.1:8080/v1/local-model".into(),
             Some("off".into())
@@ -1035,7 +1049,7 @@ fn parked_serial_switches_model_and_thinking_in_place_via_rpc() {
         assert_eq!(cmds[5]["type"], "set_thinking_level");
         assert_eq!(cmds[5]["level"], "off");
     }
-    lingering_pool().park(key, run_id.clone(), host);
+    writer.restore();
 
     // 4. Failed `set_model` cleanly retires the parked shell and falls back to cold launch.
     let mut bad_config = config.clone();
@@ -1048,12 +1062,13 @@ fn parked_serial_switches_model_and_thinking_in_place_via_rpc() {
             &session_id,
             "medium",
         ))
-        .is_none(),
-        "rejected set_model must retire the parked shell and fall back to cold launch"
+        .unwrap().is_none(),
+        "a confirmed writer handoff permits a cold launch after a rejected model switch"
     );
-    drop(seen_commands);
-    let _ = responder.join();
+    assert_eq!(planner_service_count_for_run(&run_id), 1);
+    stop_planner_services_for_run(&run_id);
     stop_lingering_for_run(&run_id);
+    responder.join().unwrap();
 }
 
 #[cfg(all(not(feature = "fixture"), any(windows, target_os = "macos", target_os = "linux")))]
@@ -1129,9 +1144,9 @@ fn direct_lru_keeps_a_dependent_localhost_server_and_its_in_memory_state() {
     assert!(pool.has_live(&key(0)), "agents-only release must keep a server's parent");
     assert_eq!(read_counter(), 3);
     // Even an unexpected parent exit must not drop the last Job/group owner.
-    let mut host = pool.claim(&key(0)).unwrap();
-    host.child.kill().unwrap();
-    host.child.wait().unwrap();
+    let mut host = pool.claim(&key(0)).unwrap().unwrap();
+    host.process.as_mut().kill().unwrap();
+    host.process.as_mut().wait().unwrap();
     pool.park(key(0), run_id.clone(), host);
     pool.reap_idle();
     assert_eq!(planner_service_count_for_run(&run_id), 1);
@@ -1273,6 +1288,7 @@ fn assert_settled_service_handoff(role: PiRole) {
     };
     let mut output = String::new();
     let result = process_control::with_owner(&owner, || {
+        let source = resident::SourceTurn::begin(&request, &tree);
         finish_turn(
             &request,
             &mut |line| output.push_str(&line),
@@ -1284,7 +1300,7 @@ fn assert_settled_service_handoff(role: PiRole) {
             None,
             outcome,
             false,
-            true,
+            source,
             current_resource_generation(),
             None,
         )
@@ -1349,56 +1365,34 @@ fn stale_resource_generation_rotates_parked_serial_agent_while_preserving_backgr
     // Spawn a parent agent shell that starts a continuously logging
     // background child sharing stdout/stderr, then blocks on stdin EOF like
     // a parked Pi RPC host.
-    let mut command = if cfg!(windows) {
-        // Avoid cmd's nested quote rules and the one-second ping granularity:
-        // this probe must observe several writes in the 200 ms handoff window.
-        let mut command = std::process::Command::new("node");
-        command.args(["-e", r#"
-            const { spawn } = require('node:child_process');
-            const child = spawn(process.execPath, ['-e', `
-                setInterval(() => {
-                    process.stdout.write('tick\\n');
-                    require('node:fs').appendFileSync('serial-service.log', 'tick');
-                }, 25);
-            `], { stdio: ['ignore', 'inherit', 'inherit'], detached: true });
-            child.unref();
-            process.stdin.resume();
-        "#]);
-        command
-    } else {
-        let mut command = std::process::Command::new("sh");
-        command.args([
-            "-c",
-            "(while :; do echo tick; echo tick >> \"$1\"; sleep 0.05; done) & cat >/dev/null",
-            "sh",
-            marker.to_str().unwrap(),
-        ]);
-        command
-    };
+    let mut command = std::process::Command::new(crate::native::trusted_node().unwrap());
+    command.args(["-e", r#"
+        const { spawn } = require('node:child_process');
+        const child = spawn(process.execPath, ['-e', `
+            setInterval(() => {
+                process.stdout.write('tick\\n');
+                require('node:fs').appendFileSync('serial-service.log', 'tick');
+            }, 25);
+        `], { stdio: ['ignore', 'inherit', 'inherit'], detached: process.platform === 'win32' });
+        child.unref();
+        require('node:readline').createInterface({input:process.stdin}).on('line', raw => {
+            const {id, message} = JSON.parse(raw);
+            if (message.includes('retireWriter')) console.log(JSON.stringify({
+                type:'response', command:'prompt', id, success:true, data:{disposition:'handled'}
+            }));
+        });
+    "#]);
     process_control::configure_command(&mut command);
     command
         .current_dir(temp.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().unwrap();
-    let stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let tree = process_control::with_owner(&run_id, || process_control::track(&child).unwrap());
-    let (rpc_tx, rpc_rx) = mpsc::channel::<String>();
-    let (_in_tx, in_rx) = mpsc::channel::<Result<(), std::io::Error>>();
-    thread::spawn(move || {
-        let mut stdin = stdin;
-        while let Ok(line) = rpc_rx.recv() {
-            if std::io::Write::write_all(&mut stdin, line.as_bytes()).is_err() {
-                break;
-            }
-        }
-        drop(stdin);
-    });
-    let parked = Arc::new(AtomicBool::new(true));
-    let out_rx = process_output_channels(stdout, stderr, parked.clone(), true, None, Default::default());
+    let mut host = idle::spawn(command, ("openai/gpt-5".into(), None), None,
+        &run_id, None, &run_id, Some(&session_id)).unwrap();
+    host.channels.parked.store(true, Ordering::Release);
+    host.allow_lru = true;
+    let tree = host.tree().clone();
 
     let config: Config = serde_json::from_value(serde_json::json!({
         "repository": temp.path().to_string_lossy(),
@@ -1420,31 +1414,8 @@ fn stale_resource_generation_rotates_parked_serial_agent_while_preserving_backgr
         images: None,
     };
     let key = serial_linger_key(&request).unwrap();
-    let initial_gen = current_resource_generation();
-    lingering_pool().park(
-        key,
-        run_id.clone(),
-        ParkedSerial {
-            commands: Default::default(),
-            child,
-            tree: tree.clone(),
-            channels: SessionChannels {
-                receiver: out_rx,
-                input_receiver: in_rx,
-                rpc_sender: Some(rpc_tx),
-                rpc_pending: Some(Arc::new(Mutex::new(HashMap::new()))),
-                rpc_ui: Arc::new(Mutex::new(composer::CommandUi::default())),
-                display: Default::default(),
-                #[cfg(not(feature = "fixture"))]
-                opening: Default::default(),
-                parked,
-            },
-            selection: ("openai/gpt-5".into(), None),
-            resource_generation: initial_gen,
-            allow_lru: true,
-            run_id: run_id.clone(),
-        },
-    );
+    let initial_gen = host.resource_generation;
+    lingering_pool().park(key, run_id.clone(), host);
 
     let before = resident_process_status();
     assert!(
@@ -1469,7 +1440,7 @@ fn stale_resource_generation_rotates_parked_serial_agent_while_preserving_backgr
     // (returning None to trigger cold launch with updated extensions) while
     // preserving the surviving logging background service tree.
     assert!(
-        claim_matching_serial(&request).is_none(),
+        claim_matching_serial(&request).unwrap().is_none(),
         "stale resource generation must not reuse the parked Serial agent"
     );
     assert_eq!(
@@ -2902,7 +2873,7 @@ pub(super) fn register_test_rpc(
     };
     let (sender, receiver) = mpsc::channel();
     let guard = host::start(
-        &request, planning_id, sender, pending.clone(), Default::default(), "initial", false,
+        &request, planning_id, sender, pending.clone(), Default::default(), "initial", host::InitialInput::Prompt,
     ).unwrap();
     let opening: Value = serde_json::from_str(&receiver.try_recv().unwrap()).unwrap();
     assert_eq!(opening, serde_json::json!({"id":"initial","type":"prompt","message":"open"}));

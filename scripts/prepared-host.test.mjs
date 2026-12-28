@@ -11,12 +11,13 @@ import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { root } from './pi-baseline.mjs';
-import { HOST_BINDING } from '../engine/contracts/execution.generated.ts';
+import { EXECUTION, HOST_BINDING } from '../engine/contracts/execution.generated.ts';
 
 const delay = ms => new Promise(completed => setTimeout(completed, ms));
-function host(role, cwd, env, nodeArgs = [], installation = root) {
+function host(role, cwd, env, nodeArgs = [], installation = root, contract = HOST_BINDING) {
   const child = spawn(process.execPath, [...nodeArgs, join(installation, 'engine/entrypoint.mjs'), '--pi-n-prewarm', role], {
-    cwd, env: { PI_N_EXECUTION_CONTRACT: HOST_BINDING, ...env }, stdio: ['pipe', 'pipe', 'pipe'],
+    // A test run inside another Pi instance must use this build's binding.
+    cwd, env: { ...env, PI_N_EXECUTION_CONTRACT: contract ?? undefined }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   const events = [];
   let diagnostics = '';
@@ -58,7 +59,7 @@ function host(role, cwd, env, nodeArgs = [], installation = root) {
 for (const binding of [undefined, 'wrong']) test(`execution binding mismatch stops a spare before preparation or session creation (${binding})`, async t => {
   const cwd = await mkdtemp(join(tmpdir(), 'pi-n-contract-'));
   const value = host('node', cwd, { ...process.env, PI_N_MODE: 'node', PI_OFFLINE: '1',
-    PI_CODING_AGENT_DIR: join(cwd, 'agent'), PI_N_EXECUTION_CONTRACT: binding });
+    PI_CODING_AGENT_DIR: join(cwd, 'agent') }, [], root, binding ?? null);
   t.after(async () => { await value.stop(); await rm(cwd, { recursive: true, force: true }); });
   await assert.rejects(value.request({ type: 'pi_n_prepare', role: 'node' }), /Unsupported Piⁿ execution contract/);
   assert.deepEqual(value.events, []);
@@ -76,7 +77,7 @@ test('runtime cache priming creates no session and a new private temp can consum
   for (const path of [source, agent, temp]) await mkdir(path);
   const env = { ...process.env, HOME: directory, USERPROFILE: directory, PI_CODING_AGENT_DIR: agent,
     PI_N_ISOLATED_PI_MODELS: '1', PI_OFFLINE: '1', PI_N_BASELINE_CONTEXT: `seed:${randomUUID()}`,
-    PI_N_RUNTIME_CACHE_DIR: cache };
+    PI_N_RUNTIME_CACHE_DIR: cache, PI_N_EXECUTION_CONTRACT: HOST_BINDING };
   delete env.PI_N_VERIFIED_BASELINE;
   const entries = [];
   let value;
@@ -241,6 +242,98 @@ test('relocated extension manifest: cold and prepared /probe use only the pinned
   t.diagnostic(`/probe effects=IRCIRC (import/register/call), cache keys=${[first, upgraded, changed].map(k => k.slice(0, 12))}`);
 });
 
+async function homeGrantFixture(t) {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'pi-n-home-grants-')));
+  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 5 }));
+  const project = join(directory, 'project'), agent = join(directory, 'agent');
+  const marker = join(directory, 'started');
+  await mkdir(project);
+  await mkdir(join(agent, 'extensions'), { recursive: true });
+  await writeFile(join(agent, 'extensions/test.ts'), `import { writeFileSync } from 'node:fs';
+    export default function() { writeFileSync(${JSON.stringify(marker)}, 'started'); }`);
+  const env = { ...process.env, HOME: directory, USERPROFILE: directory, PI_OFFLINE: '1',
+    PI_CODING_AGENT_DIR: agent, PI_N_GLOBAL_PI_AGENT_DIR: join(directory, 'global'),
+    PI_N_ISOLATED_PI_MODELS: '1', PI_N_BASELINE_CONTEXT: 'test:' + randomUUID(), PI_N_RUNTIME_CACHE_DIR: undefined };
+  return { directory, project, marker, env };
+}
+
+test('prepared Home rejects a foreign role or private runtime at bootstrap', { timeout: 100000 }, async t => {
+  const { directory, project, marker, env } = await homeGrantFixture(t);
+  for (const [role, requested, cache] of [
+    ['node', 'node'], ['planner', 'direct'], ['planner', 'planner', join(directory, 'private-cache')],
+  ]) {
+    const worker = host(role, project, { ...env, PI_N_RUNTIME_CACHE_DIR: cache });
+    try {
+      const reply = await worker.request({ type: EXECUTION.opening.bootstrap, role: requested });
+      assert.equal(reply.success, false, JSON.stringify(reply));
+      assert.match(reply.error, /Invalid Home bootstrap/);
+      await assert.rejects(readFile(marker), { code: 'ENOENT' });
+    } finally { await worker.stop(); }
+  }
+});
+
+test('prepared Home rejects foreign roles, projects and task grants before extension startup', { timeout: 120000 }, async t => {
+  const { directory, project, marker, env } = await homeGrantFixture(t);
+  const base = ['--mode', 'rpc', '--no-session', '--session-id', randomUUID(), '--no-prompt-templates',
+    '--no-themes', '--offline', '--session-dir', join(directory, 'sessions')];
+  for (const [role, change] of [
+    ['node', { role: 'direct' }],
+    ['direct', { args: [...base, '--approve', '--extension', 'unexpected'] }],
+    ['direct', { environment: { PI_N_ACTIVE_RUN_ID: randomUUID() } }],
+    ['planner', { cwd: directory }],
+    ['planner', { args: [...base, '--approve', '--no-context-files'] }],
+  ]) {
+    const worker = host(role, project, env);
+    try {
+      // Exercise the same grant validation for early and fully warmed bindings.
+      const type = change.environment || change.cwd ? EXECUTION.opening.bootstrap : 'pi_n_prepare';
+      assert.equal((await worker.request({ type, role })).success, true);
+      const args = role === 'planner' ? [...base, '--no-approve', '--no-context-files'] : [...base, '--approve'];
+      const reply = await worker.request({ type: EXECUTION.opening.bindHome, role, cwd: project,
+        caseInsensitive: process.platform === 'win32', args, ...change });
+      assert.equal(reply.success, false, JSON.stringify(reply));
+      assert.match(reply.error, /prepared Home/);
+      await assert.rejects(readFile(marker), { code: 'ENOENT' });
+    } finally { await worker.stop(); }
+  }
+});
+
+test('an early Home imports only its chosen transport before any turn', { timeout: 60000 }, async t => {
+  const { directory, project, env } = await homeGrantFixture(t);
+  const imports = join(directory, 'imports.txt');
+  await writeFile(join(env.PI_CODING_AGENT_DIR, 'models.json'), JSON.stringify({ providers: { fixture: {
+    baseUrl: 'http://127.0.0.1:1/v1', api: 'openai-completions', apiKey: 'unused', models: [{ id: 'first' }],
+  } } }));
+  const observe = `data:text/javascript,${encodeURIComponent(`
+    import { registerHooks } from 'node:module';
+    import { appendFileSync } from 'node:fs';
+    registerHooks({ load(url, ctx, next) {
+      const result = next(url, ctx);
+      if (url.includes('/ai/src/api/') && ['openai-completions.ts', 'openai-responses.ts',
+        'openai-codex-responses.ts', 'anthropic-messages.ts'].includes(url.split('/').at(-1))) {
+        appendFileSync(${JSON.stringify(imports)}, url.split('/').at(-1) + '\\n');
+      }
+      return result;
+    }});
+  `)}`;
+  const worker = host('direct', project, env, ['--import', observe]);
+  try {
+    assert.equal((await worker.request({ type: EXECUTION.opening.bootstrap, role: 'direct' })).success, true);
+    await assert.rejects(readFile(imports), { code: 'ENOENT' });
+    const id = randomUUID();
+    const args = ['--mode', 'rpc', '--no-session', '--session-id', id, '--no-prompt-templates',
+      '--no-themes', '--offline', '--session-dir', join(directory, 'sessions'), '--approve', '--model', 'fixture/first'];
+    const bind = await worker.request({ type: EXECUTION.opening.bindHome, role: 'direct', cwd: project,
+      caseInsensitive: process.platform === 'win32', args });
+    assert.equal(bind.success, true, bind.error);
+    const state = await worker.request({ type: 'get_state' });
+    assert.equal(state.data.model.id, 'first');
+    await t.waitFor(async () => assert.equal((await readFile(imports, 'utf8')).trim(), 'openai-completions.ts'),
+      { timeout: 10000 });
+    assert.ok(!worker.events.some(event => event.type === 'agent_start'));
+  } finally { await worker.stop(); }
+});
+
 test('Direct prepares transport code before binding without requiring a model or running extensions', { timeout: 45000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), 'pi-n-direct-imports-'));
   const neutral = join(directory, 'neutral');
@@ -265,7 +358,11 @@ test('Direct prepares transport code before binding without requiring a model or
     await mkdir(join(agent, 'extensions'), { recursive: true });
     await writeFile(join(agent, 'extensions/probe.ts'), `export default () => process.exit(42);`);
     value = host('direct', neutral, { ...process.env, HOME: directory, USERPROFILE: directory,
-      PI_CODING_AGENT_DIR: agent, PI_N_ISOLATED_PI_MODELS: '1', PI_OFFLINE: '1' }, ['--import', observe]);
+      PI_CODING_AGENT_DIR: agent, PI_N_ISOLATED_PI_MODELS: '1', PI_OFFLINE: '1',
+      PI_N_RUNTIME_CACHE_DIR: undefined }, ['--import', observe]);
+    const boot = await value.request({ type: EXECUTION.opening.bootstrap, role: 'direct' });
+    assert.equal(boot.success, true);
+    await assert.rejects(readFile(imports), { code: 'ENOENT' }, 'bootstrap must not import optional transports');
     const prepared = await value.request({ type: 'pi_n_prepare', role: 'direct' });
     assert.equal(prepared.success, true, value.diagnostics);
     assert.deepEqual((await readFile(imports, 'utf8')).trim().split('\n').sort(), ['completions', 'responses']);

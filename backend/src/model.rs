@@ -48,7 +48,7 @@ mod reducer;
 mod turn;
 mod node_turns;
 pub use node_turns::{NodeChannel, NodeTurns};
-pub(crate) use node_turns::{DispatchInput, InputDelivery};
+pub(crate) use node_turns::{DispatchInput, InputDelivery, OpeningClaim};
 mod workspace;
 pub(crate) use workspace::WorkspaceCheck;
 pub(crate) use turn::TurnIntent;
@@ -1300,6 +1300,10 @@ pub enum EventKind {
         target: String,
         instruction: String,
         human: bool,
+        /// A saved Pi invocation is not a replayable prompt. Its request_id
+        /// identifies the call; this identifies the only eligible writer.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prepared_session: Option<String>,
         /// Idempotency receipt for an accepted human follow-up, before dispatch.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
@@ -1498,6 +1502,11 @@ impl EventKind {
                 if !execution.output.is_empty() {
                     return Err("Executions must start without inline output".into());
                 }
+            }
+            Self::Invalidated { prepared_session: Some(session), request_id, human, .. }
+                if !human || session.is_empty() || request_id.as_deref().is_none_or(str::is_empty) =>
+            {
+                return Err("Invalid prepared node input owner".into());
             }
             Self::FeedbackQueued { feedback } => {
                 require_revision(feedback.target_revision)?;

@@ -93,7 +93,7 @@ for (const [mode, language] of [["graph", "en"], ["serial", "zh-CN"], ["planner"
           await details.getByText("Workspace: /mock", { exact: true }).waitFor();
         }
         await details.getByText("Model: test/model", { exact: true }).waitFor();
-        await details.getByText(`Thinking Level: ${mode === "planner" ? "high" : "low"}`, { exact: true }).waitFor();
+        await details.getByText(`Thinking Level: ${mode === "planner" ? "max" : "low"}`, { exact: true }).waitFor();
         if (mode === "graph") {
           await details.getByText("Session ID: session", { exact: true }).waitFor();
           await details.getByText("Commit: not snapshotted → direct modification (no snapshot)", { exact: true }).waitFor();

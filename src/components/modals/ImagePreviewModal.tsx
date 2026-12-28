@@ -29,39 +29,35 @@ export interface PreviewImageItem {
   name?: string;
 }
 
-interface ImagePreviewModalProps {
+export interface ImagePreviewModalProps {
   images: readonly PreviewImageItem[];
-  index: number | null;
+  index: number;
   onChangeIndex?: (index: number) => void;
   onClose: () => void;
 }
 
-export function ImagePreviewModal({
+export default function ImagePreviewModal({
   images,
   index,
   onChangeIndex,
   onClose,
 }: ImagePreviewModalProps) {
-  const open = index !== null && index >= 0 && index < images.length;
-  const current = open ? images[index] : null;
+  const current = images[index];
   const total = images.length;
-  const canNavigate = open && total > 1 && !!onChangeIndex;
+  const canNavigate = total > 1 && !!onChangeIndex;
 
-  const originalPath = current?.originalPath;
-  const runId = current?.runId;
-  const sessionOriginalKey = current?.sessionOriginalKey;
-  const targetKey = current ? `${runId ?? ""}::${originalPath ?? ""}::${sessionOriginalKey ?? ""}::${current.src}` : "";
+  const { originalPath, runId, sessionOriginalKey } = current;
+  const targetKey = `${runId ?? ""}::${originalPath ?? ""}::${sessionOriginalKey ?? ""}::${current.src}`;
   const [resolvedOriginal, setResolvedOriginal] = useState<{ key: string; url: string } | null>(null);
   const [failedOriginalKey, setFailedOriginalKey] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuAnchor | null>(null);
 
   useEffect(() => {
     setContextMenu(null);
-    if (!open) setFailedOriginalKey(null);
-  }, [open, index]);
+  }, [index]);
 
   useEffect(() => {
-    if (!open || (!originalPath && !sessionOriginalKey)) return;
+    if (!originalPath && !sessionOriginalKey) return;
     let cancelled = false;
     let url: string | undefined;
     void readOriginalImage({ originalPath, runId, sessionOriginalKey }, imageApi.getAttachmentImage)
@@ -78,23 +74,23 @@ export function ImagePreviewModal({
       URL.revokeObjectURL(url);
       setResolvedOriginal(null);
     };
-  }, [open, originalPath, runId, sessionOriginalKey, targetKey]);
+  }, [originalPath, runId, sessionOriginalKey, targetKey]);
 
   const upgradedSrc = failedOriginalKey !== targetKey && resolvedOriginal?.key === targetKey
     ? resolvedOriginal.url : null;
-  const displayedSrc = upgradedSrc ?? current?.src ?? "";
+  const displayedSrc = upgradedSrc ?? current.src;
 
   const reduceMotion = useReducedMotion();
   const veilMotion = dialogVeilMotion(reduceMotion);
   const dialogRef = useDialogFocus<HTMLDivElement>({
-    open,
+    open: true,
     onClose,
     initialFocus: null,
   });
   const imageRef = useImagePreviewZoom(dialogRef, index, targetKey);
 
   useEffect(() => {
-    if (!canNavigate || index === null || !onChangeIndex || contextMenu) return;
+    if (!canNavigate || !onChangeIndex || contextMenu) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       if (event.key === "ArrowLeft") {
@@ -108,8 +104,6 @@ export function ImagePreviewModal({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [canNavigate, index, total, onChangeIndex, contextMenu]);
-
-  if (!open || !current || typeof document === "undefined") return null;
 
   return createPortal(
     <div
@@ -137,7 +131,7 @@ export function ImagePreviewModal({
           <X size={18} />
         </button>
 
-        {canNavigate && index !== null && onChangeIndex && (
+        {canNavigate && onChangeIndex && (
           <>
             <button
               type="button"
@@ -206,7 +200,7 @@ export function ImagePreviewModal({
         {(current.name || total > 1) && (
           <div className="image-preview-caption">
             {current.name ? <span className="image-preview-name">{current.name}</span> : null}
-            {total > 1 && index !== null ? (
+            {total > 1 ? (
               <span className="image-preview-counter">
                 {index + 1} / {total}
               </span>

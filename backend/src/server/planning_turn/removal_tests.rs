@@ -1,39 +1,10 @@
 //! Exercise the boundary at the point where deletion owns the project gate
 //! but has not yet checked all live owners. No sleeps or real Pi processes.
 use super::*;
+use api_transport::plan_opening;
+use super::tests::{config, graph, start};
+use crate::server::service_responsiveness_tests::primary;
 use std::path::Path;
-
-fn primary(root: &Path) -> Arc<Service> {
-    let service = Arc::new(Service {
-        runtime: Mutex::new(Runtime::open_lazy(root).unwrap()),
-        driving: AtomicBool::new(false),
-        drive_signal: (Mutex::new(0), Condvar::new()),
-        planning: AtomicBool::new(false),
-        extension: root.join("unused"),
-    });
-    register_primary(&service).unwrap();
-    service
-}
-
-fn config(root: &Path) -> Config {
-    let repo = root.join("project");
-    fs::create_dir_all(&repo).unwrap();
-    serde_json::from_value(serde_json::json!({
-        "repository":repo, "model":"mock/model", "engine":"pi", "autoApprove":false
-    }))
-    .unwrap()
-}
-
-fn graph() -> Graph {
-    Graph {
-        nodes: vec![Node {
-            isolated_workspace: None,
-            id: "task".into(),
-            task: "work".into(),
-        }],
-        edges: Vec::new(),
-    }
-}
 
 #[test]
 fn dag_removing_last_explicit_workspace_preserves_shared_peer_as_previewed() {
@@ -55,7 +26,7 @@ fn dag_removing_last_explicit_workspace_preserves_shared_peer_as_previewed() {
         let jobs = rt.jobs().unwrap();
         assert_eq!(jobs.len(), 2);
         for job in jobs {
-            assert!(job.source_direct);
+            assert!(job.in_source());
             if job.execution.node == "task" {
                 rt.finish(&job.execution, Err("failed".into())).unwrap();
             } else {
@@ -172,23 +143,6 @@ fn workspace_deletion_prepared_files_without_planning_started_are_not_imported()
     assert!(rt.store.cleanup_task(&id).unwrap().is_some());
 }
 
-fn start(service: &Arc<Service>, config: &Config) -> (Lifecycle, Turn) {
-    let lifecycle = Lifecycle::acquire(service, false).unwrap();
-    let request = TurnRequest {
-        goal: "work".into(),
-        literal_slash: false,
-        config: config.clone(),
-        images: None,
-        target: TurnTarget::New {
-            mode: "graph",
-            workbench: None,
-        },
-    };
-    let admitted = admission::admit(&lifecycle, request).unwrap();
-    let turn = preparation::prepare(&lifecycle, admitted).unwrap();
-    (lifecycle, turn)
-}
-
 #[test]
 fn planner_workspace_option_is_frozen_and_wide_graphs_default_to_source() {
     for enabled in [false, true] {
@@ -225,7 +179,7 @@ fn planner_workspace_option_is_frozen_and_wide_graphs_default_to_source() {
         assert_eq!(jobs.len(), 4);
         for job in jobs {
             let shared = !enabled || job.execution.node != "n0";
-            assert_eq!(job.source_direct, shared);
+            assert_eq!(job.in_source(), shared);
             assert_eq!(Path::new(&job.execution.worktree) == Path::new(&cfg.repository), shared);
         }
     }

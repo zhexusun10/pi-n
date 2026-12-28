@@ -108,7 +108,7 @@ pub fn parse_planning_role_metrics(model: &str, log: &str) -> PlanningRoleMetric
         model: model.to_string(),
         ..Default::default()
     };
-    for line in log.lines() {
+    for line in crate::transcript::record_lines(log) {
         accumulate_planning_role_line(&mut metrics, line);
     }
     finalize_planning_role_metrics(&mut metrics);

@@ -1,127 +1,208 @@
-//! A Direct opening belongs to the Run, not a particular worker attempt.
-//! A Stop or failed spawn can leave it here across several Started records.
-//! After handoff only Pi's delivery evidence can authorize normal recovery.
+//! Direct starts and native Pi inputs belong to the Run, not one worker.
+//! A failed spawn or preparation may leave a live binding across multiple
+//! Started events. Recovery must never substitute display text for a call.
+use super::plan::LaunchRequirement;
 use super::*;
 
 const LOST: &str = "The original Pi host for this opening is unavailable. Cannot replay the first input; start a new conversation.";
+const LOST_CALL: &str = "The original Pi host for this prepared input is unavailable. Cannot resend its display text.";
+
+/// Loss of the primary Home prevents a Run start. A missing saved writer
+/// blocks only its own attempt; independent graph branches remain eligible.
+pub(super) enum LaunchDenied {
+    Run(&'static str),
+    Node(&'static str),
+}
+
+impl From<LaunchDenied> for String {
+    fn from(denied: LaunchDenied) -> Self {
+        match denied {
+            LaunchDenied::Run(message) | LaunchDenied::Node(message) => message.into(),
+        }
+    }
+}
 
 impl Runtime {
-    /// Follow retry edges, not the latest execution (which can be a follow-up).
-    /// Only a delivery decision or successful turn retires the requirement.
-    fn pending_opening(&self) -> Option<(WorkbenchInput, Option<&Execution>)> {
-        if self.state.plan_type.as_deref() != Some("serial") { return None; }
-        let kind = self.state.planning.as_ref()?.workbench_input?;
-        let Some(mut owner) = self.state.executions.first() else {
-            return Some((kind, None));
-        };
-        while let Some(next) = self.state.next_input(owner) {
-            owner = next;
-        }
-        match self.state.node_turns.delivery(&owner.id) {
-            Some(InputDelivery::Delivered | InputDelivery::Completed) => None,
-            _ => Some((kind, Some(owner))),
-        }
-    }
-
-    fn has_first_turn(&self, kind: WorkbenchInput) -> bool {
+    fn require_live(&self, node: &str, claim: OpeningClaim<'_>) -> Result<LaunchRequirement, LaunchDenied> {
         #[cfg(not(feature = "fixture"))]
-        { self.first_turn.as_ref().is_some_and(|first| {
-            first.run_id() == self.state.run_id && first.input() == kind && first.first_execution().is_some()
-        }) }
+        let live = match (claim, self.launches.get(node)) {
+            (OpeningClaim::Home(kind), Some(engine::LaunchBinding::Home(first))) =>
+                first.run_id() == self.state.run_id && first.input() == kind,
+            (OpeningClaim::Saved { session, ticket }, Some(engine::LaunchBinding::Saved(call))) =>
+                call.matches(session, ticket),
+            _ => false,
+        };
         #[cfg(feature = "fixture")]
-        { let _ = kind; false }
+        let live = { let _ = node; false };
+        match claim {
+            OpeningClaim::Home(_) => live.then_some(LaunchRequirement::Home).ok_or(LaunchDenied::Run(LOST)),
+            OpeningClaim::Saved { .. } => live.then_some(LaunchRequirement::Saved).ok_or(LaunchDenied::Node(LOST_CALL)),
+        }
     }
 
-    /// Refuse before changing the queue, not after a successful Resume.
-    /// A late append can still prove receipt; dispatch rechecks that writer.
-    pub(super) fn check_opening_recovery(&self, adding_message: bool) -> Result<(), String> {
-        let Some((kind, previous)) = self.pending_opening() else { return Ok(()); };
+    /// Recovery reads the current writer. Admission below uses the receipt
+    /// reconciled by the same pass that builds the Started transaction.
+    pub(crate) fn check_opening_recovery(&mut self, node: &str, adding_message: bool) -> Result<(), String> {
+        #[cfg(not(feature = "fixture"))]
+        self.check_launch_exit(node);
+        let Some((claim, previous)) = self.state.opening_claim(node) else { return Ok(()) };
         if let Some(owner) = previous {
-            if self.input_deferred(owner) && !self.turn_pending_at_writer(owner)? {
-                return Ok(());
-            }
+            if self.input_deferred(owner) && !self.turn_pending_at_writer(owner)? { return Ok(()); }
         }
-        if !self.has_first_turn(kind) { return Err(LOST.into()); }
-        if adding_message && kind == WorkbenchInput::Prepared {
+        self.require_live(node, claim)?;
+        if adding_message && !matches!(claim, OpeningClaim::Home(WorkbenchInput::Prompt)) {
             return Err("Resume the prepared Pi input before adding another message".into());
         }
         Ok(())
     }
 
-    /// Admission may borrow the capability but must not take it until the
-    /// worker is prepared. A recovered Run has facts, never a new capability.
-    pub(super) fn requires_first_turn(&self, late: Option<&Execution>) -> Result<bool, String> {
-        let Some((kind, previous)) = self.pending_opening() else { return Ok(false); };
-        if let Some(received) = late {
-            if previous.is_some_and(|owner| owner.id == received.id) { return Ok(false); }
+    pub(super) fn launch_requirement(
+        &self, node: &str, late: Option<&Execution>,
+    ) -> Result<LaunchRequirement, LaunchDenied> {
+        let Some((claim, owner)) = self.state.opening_claim(node) else {
+            return Ok(LaunchRequirement::Standard);
+        };
+        if owner.zip(late).is_some_and(|(a, b)| a.id == b.id) {
+            return Ok(LaunchRequirement::Standard);
         }
-        if !self.has_first_turn(kind) { return Err(LOST.into()); }
-        if kind == WorkbenchInput::Prepared && self.state.nodes.get("task")
+        let requirement = self.require_live(node, claim)?;
+        if matches!(claim, OpeningClaim::Home(WorkbenchInput::Prepared)) && self.state.nodes.get(node)
             .is_some_and(|node| !node.pending_messages.is_empty() || node.edit_execution_id.is_some())
         {
-            return Err("Cannot replace a prepared Pi input with a different message".into());
+            return Err(LaunchDenied::Run("Cannot replace a prepared Pi input with a different message"));
         }
-        Ok(true)
+        Ok(requirement)
+    }
+
+    #[cfg(not(feature = "fixture"))]
+    pub(super) fn validate_saved_input(
+        &self, execution: &Execution, text: &str, images: Option<&[ImageAttachment]>,
+    ) -> Result<(), &'static str> {
+        let Some(engine::LaunchBinding::Saved(call)) = self.launches.get(&execution.node) else {
+            return Err(LOST_CALL);
+        };
+        if self.state.prepared_call(&execution.node).is_none_or(|(session, _, _)| session != execution.session_id)
+            || !call.matches_input(text, images, Path::new(&execution.worktree))
+        {
+            return Err("Cannot move a prepared Pi input to another session, workspace or message batch");
+        }
+        Ok(())
     }
 }
 
 #[cfg(not(feature = "fixture"))]
 impl Runtime {
-    pub(crate) fn adopt_direct(&mut self, first: engine::home::FirstTurnBinding) {
-        debug_assert_eq!(first.run_id(), self.state.run_id);
-        debug_assert!(first.first_execution().is_some() && self.first_turn.is_none());
-        self.first_turn = Some(first);
-        if let Some(binding) = &self.run_binding { binding.retain_first_turn(true); }
+    pub(crate) fn has_pending_launch(&self, node: &str) -> bool {
+        self.launches.contains_key(node)
     }
 
-    fn detach_first_turn(&mut self) -> Option<engine::home::FirstTurnBinding> {
-        let first = self.first_turn.take()?;
-        if let Some(binding) = &self.run_binding { binding.retain_first_turn(false); }
-        Some(first)
-    }
-
-    pub(super) fn retire_first_turn(&mut self) {
-        if let Some(first) = self.detach_first_turn() {
-            // Retiring a Pi tree waits for the child. Do not stall a Run
-            // lock, deletion gate or HTTP publication on that wait.
-            let _ = std::thread::Builder::new().name("pi-n-retire-opening".into())
-                .spawn(move || drop(first));
+    pub(super) fn direct_opening(&self) -> Option<&engine::home::FirstTurnBinding> {
+        match self.launches.get("task") {
+            Some(engine::LaunchBinding::Home(first)) if first.run_id() == self.state.run_id => Some(first),
+            _ => None,
         }
     }
 
-    /// Caller holds the Run lock. Check the live worker, its immutable turn
-    /// and the original writer directory together before consuming the host.
-    pub(crate) fn take_direct_first_turn(
-        &mut self, job: &Job,
-    ) -> Result<engine::home::FirstTurnBinding, ExecutionFailure> {
+    pub(crate) fn adopt_direct(&mut self, first: engine::home::FirstTurnBinding) {
+        debug_assert_eq!(first.run_id(), self.state.run_id);
+        debug_assert!(first.first_execution().is_some());
+        self.adopt_launch("task", engine::LaunchBinding::Home(first));
+    }
+
+    pub(super) fn adopt_launch(&mut self, node: &str, launch: engine::LaunchBinding) {
+        debug_assert!(!self.launches.contains_key(node));
+        self.launches.insert(node.to_owned(), launch);
+        if self.launches.len() == 1 {
+            if let Some(binding) = &self.run_binding { binding.retain_launches(true); }
+        }
+    }
+
+    fn release_launch_pin_if_empty(&self) {
+        if self.launches.is_empty() {
+            if let Some(binding) = &self.run_binding { binding.retain_launches(false); }
+        }
+    }
+
+    fn detach_launch(&mut self, node: &str) -> Option<engine::LaunchBinding> {
+        let launch = self.launches.remove(node)?;
+        self.release_launch_pin_if_empty();
+        Some(launch)
+    }
+
+    // Maintenance is not an admission barrier. A stored capability can
+    // outlive its process between sweeps, including while a sibling runs.
+    pub(super) fn check_launch_exit(&mut self, node: &str) {
+        if self.launches.get_mut(node).is_some_and(engine::LaunchBinding::reap_exited) {
+            self.detach_launch(node);
+        }
+    }
+
+    pub(crate) fn reap_exited_launches(&mut self) {
+        if self.launches.is_empty() { return; }
+        self.launches.retain(|_, binding| !binding.reap_exited());
+        self.release_launch_pin_if_empty();
+    }
+
+    fn retire_launch(&mut self, node: &str) {
+        if let Some(launch) = self.detach_launch(node) {
+            // Retiring a Pi tree waits for the child. Do not stall a Run lock.
+            let _ = std::thread::Builder::new().name("pi-n-retire-opening".into())
+                .spawn(move || drop(launch));
+        }
+    }
+
+    pub(super) fn retire_launches(&mut self) {
+        while let Some(node) = self.launches.keys().next().cloned() { self.retire_launch(&node); }
+    }
+
+    pub(super) fn prune_launches(&mut self) {
+        if self.launches.is_empty() { return; }
+        let retired: Vec<_> = self.launches.iter().filter_map(|(node, binding)| {
+            let keep = match binding {
+                engine::LaunchBinding::Home(_) => !matches!(self.state.phase,
+                    RunPhase::Rejected | RunPhase::Completed | RunPhase::PlanningFailed),
+                engine::LaunchBinding::Saved(call) => self.state.phase != RunPhase::Rejected
+                    && self.state.prepared_call(node).is_some_and(|(session, ticket, _)| call.matches(session, ticket)),
+            };
+            (!keep).then(|| node.clone())
+        }).collect();
+        for node in retired { self.retire_launch(&node); }
+    }
+
+    /// Check ownership after Prepared, before the worker takes the only
+    /// launch capability. A cloned job cannot extend or duplicate that right.
+    pub(crate) fn take_launch(&mut self, job: &Job) -> Result<engine::LaunchBinding, ExecutionFailure> {
         use crate::process_control;
         process_control::check_current_owner_stop_typed()?;
         let e = &job.execution;
-        // Stop records intent under this lock, but sends the OS signal
-        // afterwards. Do not consume the only host in between the two.
         if self.state.execution_stop_requests.contains(&e.id) {
             return Err(ExecutionFailure::new(FailureKind::UserStopped, "Stopped before Pi startup"));
         }
-        let first = self.first_turn.as_ref().ok_or(LOST)?;
-        let origin = job.resume_execution_id.as_deref().unwrap_or(&e.id);
+        let origin = job.session_origin().unwrap_or(&e.id);
         let worker = process_control::execution_owner(&job.run_id, &e.node, &e.id);
-        if !job.requires_first_turn || job.agent_kind != engine::AgentKind::Serial
-            || self.state.planning.as_ref().and_then(|plan| plan.workbench_input) != Some(first.input())
-            || job.run_id != self.state.run_id || first.run_id() != job.run_id
-            || first.run_id() != e.session_id || e.node != "task"
+        let authorized = match (job.plan.launch, self.launches.get(&e.node)) {
+            (LaunchRequirement::Home, Some(engine::LaunchBinding::Home(first))) => job.agent_kind() == engine::AgentKind::Serial
+                && self.state.planning.as_ref().and_then(|plan| plan.workbench_input) == Some(first.input())
+                && first.run_id() == job.run_id && first.run_id() == e.session_id && e.node == "task"
+                && first.first_execution() == Some(origin),
+            (LaunchRequirement::Saved, Some(engine::LaunchBinding::Saved(call))) => self.state.prepared_call(&e.node)
+                .is_some_and(|(session, ticket, owner)| session == e.session_id
+                    && owner.is_some_and(|owner| owner.id == e.id) && call.matches(session, ticket)),
+            _ => false,
+        };
+        if !authorized || job.run_id != self.state.run_id
             || process_control::current_owner().as_deref() != Some(worker.as_str())
-            || first.first_execution() != Some(origin)
             || !self.state.latest_attempt(&e.node).is_some_and(|live| {
                 live.id == e.id && live.session_id == e.session_id && live.status == "running"
-                    && self.state.node_session_origin(live).id == origin
+                    && !self.state.stale_node_attempt(live) && self.state.node_session_origin(live).id == origin
             })
             || !self.state.turn_input(&e.id).is_some_and(|input| {
                 input.prepared && job.turn_id().and_then(|id| Uuid::parse_str(id).ok()) == Some(input.turn_id)
                     && input.matches(&job.task, job.images.as_deref(), job.literal_slash)
             })
         {
-            return Err("First turn belongs to a different worker or input".into());
+            return Err("Pi launch belongs to a different worker or input".into());
         }
-        self.detach_first_turn().ok_or_else(|| LOST.into())
+        self.detach_launch(&e.node).ok_or_else(|| LOST_CALL.into())
     }
 }

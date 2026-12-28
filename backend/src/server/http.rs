@@ -484,7 +484,9 @@ pub(super) fn handle_http_request_with_options(
                 Ok(turn) => turn,
                 Err(error) => {
                     let busy = error.code == ErrorCode::RunLookupBusy;
-                    let (status, body) = api_transport::error_response(error.before_planning_admission(), &request_id);
+                    let (status, body) = api_transport::planning_error_response(
+                        planning_turn::TurnFailure::Rejected(error), &request_id,
+                    );
                     if let Some(receipt) = stream_receipt {
                         if busy {
                             receipt.not_dispatched();
@@ -513,7 +515,8 @@ pub(super) fn handle_http_request_with_options(
                 let tx_route = tx.clone();
                 let tx_plan = tx.clone();
                 let tx_preview = tx.clone();
-                let result = turn.submit(stream_receipt.as_mut(), PlannerCallbacks {
+                let journal = stream_receipt.as_mut().map(|guard| guard as &mut dyn planning_turn::AdmissionJournal);
+                let result = turn.submit(journal, PlannerCallbacks {
                     preview: Some(Arc::new(move |graph: &Graph| {
                         send_sse_event(
                             &tx_preview,
@@ -570,12 +573,8 @@ pub(super) fn handle_http_request_with_options(
                             send_sse_event(&tx, "error", &body, false);
                         }
                     },
-                    Err((err, summary)) => {
-                        let (status, mut body) = api_transport::error_response(err, &request_id);
-                        if let Some(summary) = summary {
-                            body["planningId"] = serde_json::json!(summary.planning_id);
-                            body["summary"] = serde_json::json!(crate::snapshot_view::planner_summary(&summary));
-                        }
+                    Err(failure) => {
+                        let (status, body) = api_transport::planning_error_response(failure, &request_id);
                         if let Some(receipt) = stream_receipt {
                             receipt.finish(status, &body);
                         }

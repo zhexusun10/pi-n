@@ -47,13 +47,7 @@ fn events_and_checkpoints_share_bytes_without_changing_replay_or_image_metadata(
             nodes: vec![crate::model::Node { id: "task".into(), task: "test".into(), isolated_workspace: None }],
             edges: vec![],
         },
-        // The default fixture command embeds the checkout's absolute
-        // path in both records. Keep the projection size test portable.
-        config: crate::model::Config {
-            #[cfg(feature = "fixture")]
-            pi_args: vec![],
-            ..Default::default()
-        },
+        config: crate::model::Config::default(),
         planning_id: None,
         planning: None,
     }).unwrap();
@@ -97,11 +91,13 @@ fn events_and_checkpoints_share_bytes_without_changing_replay_or_image_metadata(
         .unwrap();
     store.save_checkpoint(&live, true);
     assert_eq!(count(&store), 1);
-    let bytes: usize = store.connection.query_row(
-        "SELECT (SELECT sum(length(payload)) FROM events) + (SELECT length(payload) FROM checkpoints)",
-        [], |row| row.get(0),
+    // The inline limit applies to an image, not to the combined Run metadata.
+    let leaked: bool = store.connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE instr(payload, ?1)
+                       UNION ALL SELECT 1 FROM checkpoints WHERE instr(payload, ?1))",
+        [image("first").data], |row| row.get(0),
     ).unwrap();
-    assert!(bytes < 4096, "image body leaked into projection: {bytes}");
+    assert!(!leaked, "image body leaked into an event or checkpoint");
     let raw: String = store
         .connection
         .query_row(

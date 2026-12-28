@@ -4,9 +4,9 @@ import { readFileSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { bindBashOutputDirectory } from './bash-output-path.mjs';
 import { resolveAgentDir } from './agent-dir.mjs';
-import { executionResources, workspacePolicyName, type ResourcePaths } from './global-extensions.ts';
+import { executionResources, workspacePolicyName, type PreparedExtensions, type ResourcePaths } from './global-extensions.ts';
 import { applySourceBinding } from './prepared-host.ts';
-import { loadPlannerFactory, parsePiArgs, type ExtensionAPI } from './pi-compat.ts';
+import { loadEmbeddedPlanner, parsePiArgs, type ExtensionAPI } from './pi-compat.ts';
 import { runPiCli, runPiCommandCli } from './pi-cli-services.ts';
 import type { AgentSession } from './pi-compat.ts';
 import { decodeMailboxFrame } from './rpc-prompt.ts';
@@ -23,7 +23,7 @@ function catalogStamp({ extensions, skills }: ResourcePaths) {
   return JSON.stringify([extensions.map(fingerprint), skills.map(fingerprint)]);
 }
 
-export async function runHomeSession(args: string[]) {
+export async function runHomeSession(args: string[], prepared?: PreparedExtensions) {
   const cwd = process.cwd();
   const offline = process.env.PI_OFFLINE;
   const role = process.env.PI_N_MODE;
@@ -38,7 +38,8 @@ export async function runHomeSession(args: string[]) {
   if (!planner) process.env.PI_N_AGENT_KIND = 'serial';
   process.env.PI_N_EXECUTION_KIND = 'source';
   process.env.PI_N_ORIGINAL_ROOT = process.env.PI_N_WORKSPACE_ROOT = process.env.PI_N_SOURCE_ALIAS = cwd;
-  const resources = await executionResources(args, resolveAgentDir(), role);
+  const resources = await executionResources(args, resolveAgentDir(), role, prepared);
+  prepared = undefined;
   const mountPlanner = planner ? deferPlanner(resources, initial) : undefined;
   let stamp = catalogStamp(resources);
   let pending: ResourcePaths | undefined;
@@ -95,7 +96,7 @@ function deferPlanner(resources: Awaited<ReturnType<typeof executionResources>>,
   if (!policy || typeof policy === 'function') throw new Error('Missing Planner workspace policy');
   const factory: (pi: ExtensionAPI, phase?: 'bound') => void = policy.factory;
   const install = async (pi: ExtensionAPI, phase?: 'bound') => {
-    const graph = await loadPlannerFactory(plannerPath!);
+    const graph = await loadEmbeddedPlanner(plannerPath!);
     await graph(pi);
     await factory(pi, phase);
   };

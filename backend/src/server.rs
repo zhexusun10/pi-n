@@ -61,6 +61,7 @@ mod resident;
 mod run_services;
 use run_services::record_cache_warming;
 mod search;
+mod saved_session;
 mod session_export;
 mod snapshot_delta;
 mod sse;
@@ -480,18 +481,28 @@ fn history(run_id: String, service: &Arc<Service>) -> ApiResult<Snapshot> {
     run_queries::load(&store, &run_id)
 }
 
-fn load_run(run_id: String, service: &Arc<Service>) -> ApiResult<CapturedSnapshot> {
-    let busy = || ApiError::conflict("Wait for the current operation to finish before switching runs");
-    if service.driving.load(Ordering::SeqCst) || service.planning.load(Ordering::SeqCst) {
-        return Err(busy());
-    }
-    let (snapshot, root, fence) = {
-        let mut runtime = service.runtime.lock()?;
-        if service.driving.load(Ordering::SeqCst) || service.planning.load(Ordering::SeqCst) {
-            return Err(busy());
-        }
-        #[cfg(not(feature = "fixture"))]
+// A prewarmed writer can require a process-tree drain. Neither switching
+// the selected Run nor resetting it may wait for that child under Runtime.
+fn lock_for_run_switch<'a>(service: &'a Service, message: &'static str) -> ApiResult<std::sync::MutexGuard<'a, Runtime>> {
+    let busy = || service.driving.load(Ordering::SeqCst) || service.planning.load(Ordering::SeqCst);
+    if busy() { return Err(ApiError::conflict(message)); }
+    let runtime = service.runtime.lock()?;
+    if busy() { return Err(ApiError::conflict(message)); }
+    #[cfg(not(feature = "fixture"))]
+    let runtime = {
+        let run = runtime.state.run_id.clone();
+        drop(runtime);
         crate::engine::invalidate_warm_node();
+        let current = service.runtime.lock()?;
+        if busy() || current.state.run_id != run { return Err(ApiError::conflict(message)); }
+        current
+    };
+    Ok(runtime)
+}
+
+fn load_run(run_id: String, service: &Arc<Service>) -> ApiResult<CapturedSnapshot> {
+    let (snapshot, root, fence) = {
+        let mut runtime = lock_for_run_switch(service, "Wait for the current operation to finish before switching runs")?;
         let snapshot = runtime.load_captured_run(&run_id).map_err(ApiError::internal)?;
         #[cfg(not(feature = "fixture"))]
         runtime.warm_completed_serial_node();
@@ -514,7 +525,8 @@ pub(crate) fn decode_base64(input: &str) -> Option<Vec<u8>> {
     crate::codec::decode_base64(input, false, usize::MAX).ok()
 }
 
-pub(crate) type PlanningResult<T = Snapshot> = Result<T, (ApiError, Option<Box<PlanningSummary>>)>;
+#[cfg(all(test, feature = "fixture"))]
+pub(crate) type PlanningResult = Result<Snapshot, (ApiError, Option<Box<PlanningSummary>>)>;
 
 /// Reclaim a Run's temporary source snapshot once nothing needs it. Takes the
 /// per-source lock and re-checks under it: a concurrent dispatch may have
@@ -757,6 +769,24 @@ fn env_flag(name: &str) -> bool {
     })
 }
 
+// A customized OS ephemeral range may include Fetch-blocked ports. Check
+// the actual bound socket before publishing readiness; never probe then
+// rebind a number that another process could have taken.
+fn browser_dynamic_port(port: u16) -> bool {
+    !matches!(port, 0..=1023 | 1719 | 1720 | 1723 | 2049 | 3659 | 4045 | 4190 |
+        5060 | 5061 | 6000 | 6566 | 6665..=6669 | 6697 | 10080)
+}
+
+fn bind_http(requested: u16) -> Result<tiny_http::Server, String> {
+    for _ in 0..16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", requested)).map_err(|e| e.to_string())?;
+        if requested != 0 || browser_dynamic_port(listener.local_addr().map_err(|e| e.to_string())?.port()) {
+            return tiny_http::Server::from_listener(listener, None).map_err(|e| e.to_string());
+        }
+    }
+    Err("Could not allocate a browser-accessible loopback port".into())
+}
+
 fn bound_server_port(server: &tiny_http::Server) -> Result<u16, String> {
     server
         .server_addr()
@@ -881,7 +911,6 @@ pub fn run() -> Result<(), String> {
 }
 
 pub fn run_with_options(options: ServerOptions) -> Result<(), String> {
-    use tiny_http::Server;
     protocol::verify_binding()?;
     load_env_file();
     let configured_root = crate::workspace::data_root();
@@ -919,8 +948,7 @@ pub fn run_with_options(options: ServerOptions) -> Result<(), String> {
         .unwrap_or_else(|_| "1421".into())
         .parse()
         .map_err(|_| "Invalid PI_N_PORT")?;
-    let server =
-        Arc::new(Server::http(("127.0.0.1", requested_port)).map_err(|error| error.to_string())?);
+    let server = Arc::new(bind_http(requested_port)?);
     let bound_port = bound_server_port(&server)?;
     let _bound_port_guard = BoundPortGuard::set(bound_port);
     if root.join("ambient-hooks.sqlite").is_file() {
@@ -977,6 +1005,8 @@ pub fn run_with_options(options: ServerOptions) -> Result<(), String> {
             }
             delay = std::time::Duration::from_secs(30);
             if let Some(service) = cleanup_service.upgrade() {
+                #[cfg(not(feature = "fixture"))]
+                reap_exited_launches(&service);
                 crate::engine::reap_idle_lingering();
                 crate::process_control::reap_session_writers();
                 let run_orphan_sweep = last_orphan_sweep

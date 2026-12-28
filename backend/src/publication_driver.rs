@@ -71,6 +71,28 @@ pub(super) fn merger_query_at_start(state: &Snapshot, execution_id: &str) -> Str
     merger_query(&historical)
 }
 
+/// Capture attempt identity before spawning. A later retry may use exactly
+/// the same heads and even the same timestamp, never the same event sequence.
+pub(super) struct PublicationTask {
+    pub(super) start: i64,
+    config: Config,
+    query: String,
+    publication: crate::model::Publication,
+}
+
+impl PublicationTask {
+    pub(super) fn capture(runtime: &Runtime, run: &str) -> Result<Self, String> {
+        let state = &runtime.state;
+        let publication = state.publication.as_ref().ok_or("Missing publication state")?;
+        Ok(Self {
+            start: runtime.publication_start(run, publication)?,
+            config: state.effective_config().ok_or("Missing config")?,
+            query: merger_query(state),
+            publication: publication.clone(),
+        })
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum PublicationCommit {
     Saved,
@@ -103,14 +125,15 @@ pub(super) fn publish_batch(
     service: &Arc<Service>,
     root: &Path,
     run_id: &str,
-    config: Config,
-    query: String,
-    publication: crate::model::Publication,
+    task: PublicationTask,
 ) -> Result<PublicationCommit, String> {
+    let PublicationTask { start, config, query, publication } = task;
     let repository = PathBuf::from(&publication.repository);
-    let (start, preflight, base_commit, fallback_base, source_binding) = {
+    let (preflight, base_commit, fallback_base, source_binding) = {
         let runtime = service.runtime.lock().map_err(|e| e.to_string())?;
-        let start = runtime.publication_start(run_id, &publication)?;
+        if runtime.publication_start(run_id, &publication)? != start {
+            return Err("Stale publication worker cannot start another receipt".into());
+        }
         // Recovery captures belonged to an older scheduler. New handoffs publish
         // completed inputs only and retain unfinished writers in their own slots.
         if runtime
@@ -133,7 +156,6 @@ pub(super) fn publish_batch(
             runtime.state.publication_base().to_owned()
         };
         (
-            start,
             runtime.publication_environment_input(),
             base,
             latest,
@@ -251,13 +273,7 @@ pub(super) fn publish_batch(
         None
     };
     drop(runtime);
-    if let Some((store, retained_env_refs, retained_launch_refs)) = env_prune_plan {
-        if let Err(error) =
-            store.prune_unreferenced_snapshots(&retained_env_refs, &retained_launch_refs)
-        {
-            eprintln!("Cannot prune stale environment snapshots: {error}");
-        }
-    }
+    RunLifecycle::prune_snapshots(env_prune_plan);
     reclaim_source_snapshot(service, &repository);
     Ok(PublicationCommit::Saved)
 }

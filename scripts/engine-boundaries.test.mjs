@@ -53,14 +53,15 @@ test('temporary method guards restore only their own changes, including after pa
   assert.throws(() => overrideMethods(instance, { missing: () => 0 }), /Unsupported host method/);
 });
 
-test('computed engine imports stay limited to the isolated Pi CLI and manager URLs', async () => {
-  // The literal graph cannot follow computed imports. Only these reviewed
-  // links need a separate module identity from the extension's native SDK.
+test('computed engine imports stay limited to isolated Pi links and the extracted Planner', async () => {
+  // The literal graph cannot follow isolated CLI URLs or Rust's extracted
+  // Planner. User extensions still go through Pi's virtual module loader.
   assert.deepEqual([...engine().computedImports].sort(), [
     ['engine/pi-cli-compat.ts', 'entry'],
     ['engine/pi-cli-compat.ts', 'serviceEntry'],
     ['engine/pi-cli-compat.ts', 'hostPackages'],
     ['engine/pi-history-compat.ts', 'hostSessions'],
+    ['engine/pi-compat.ts', 'entry'],
   ].sort());
   const { cliLinks, hostSessions, hostPackages } = await import('../engine/pi-host-urls.ts');
   const { deriveCliLinks } = await import('./pi-cli-graph.mjs');

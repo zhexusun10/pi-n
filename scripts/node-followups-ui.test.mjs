@@ -504,10 +504,14 @@ async function stopFixture(t, { direct = false, nodes = ["task"], merger, behavi
   const page = await context.newPage(); page.setDefaultTimeout(10_000);
   page.on("pageerror", error => errors.push(String(error)));
   const composer = page.locator(".pane-bottom-chat textarea");
-  const open = () => page.locator('[data-run-id="pause-steer-run"]').click();
+  const card = page.locator('[data-run-id="pause-steer-run"]');
+  const open = () => card.click();
   const interrupt = () => page.getByRole("button", { name: "Click to interrupt execution", exact: true }).click();
   const draft = value => page.waitForFunction(value => document.querySelector(".pane-bottom-chat textarea")?.value === value, value);
-  await page.goto(ui.origin, { waitUntil: "networkidle" });
+  // The active Run is polled in the background. Its card, not a gap in traffic,
+  // marks the point at which the fixture can navigate or change the Run.
+  await page.goto(ui.origin, { waitUntil: "domcontentloaded" });
+  await card.waitFor();
   return { current, page, open, interrupt, composer, draft, event, steer, receipt, stopped, withdraw, controls, recoveries, errors };
 }
 
@@ -739,7 +743,9 @@ test("a named planner task rechecks live slash input and retires its catalog on 
     await stopFixture(t, { nodes: ["planner"] });
   const standalone = [];
   await page.route("**/api/extension_command", route => {
-    standalone.push(route.request().postDataJSON());
+    const body = route.request().postDataJSON();
+    if (body.operation === "pending_opening") return route.fallback();
+    standalone.push(body);
     return route.fulfill({ json: { result: { instance: "standalone", commands: [] } } });
   });
   await watchAttempts(page, current);
@@ -794,6 +800,12 @@ test("a rejected queued send reports the error outside the composer", { timeout:
 test("a lost steer response returns only a proven rejection to the exact submitted draft", async t => {
   const { current, page, open, composer, steer, controls, recoveries, errors } =
     await stopFixture(t, { nodes: ["planner"] });
+  const lookups = [];
+  await page.route("**/api/operation_status", route => {
+    const { operationId } = route.request().postDataJSON();
+    lookups.push(operationId);
+    return route.fulfill({ json: { result: { operationId, state: "unknown", response: null } } });
+  });
   await open();
   await page.locator('[data-node-id="planner"]').click();
   const original = "  preserve\nthis draft  ";
@@ -825,6 +837,7 @@ test("a lost steer response returns only a proven rejection to the exact submitt
   assert.equal(await composer.inputValue(), "");
   assert.equal(await preview.count(), 0);
   assert.equal(controls.length, 2);
+  assert.deepEqual(lookups, controls.map(({ route }) => route.request().headers()["x-pi-n-operation"]));
   assert.equal(recoveries.length, 0);
   assert.deepEqual(errors, []);
 });

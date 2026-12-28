@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { enableCompileCache, flushCompileCache, registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -19,18 +19,18 @@ const json = (path) => JSON.parse(readFileSync(path, "utf8"));
 function collectBundledPiFiles(piDir) {
   const files = [];
   const walk = (dir, relPrefix) => {
-    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    for (const entry of entries) {
+    // Dirent already supplies the entry type without following links.
+    // Only the complete relative path list needs deterministic ordering.
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (!relPrefix && (entry.name === "node_modules" || entry.name === BUNDLED_PI_MANIFEST_FILE)) continue;
       const fullPath = join(dir, entry.name);
       const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-      const meta = lstatSync(fullPath);
-      if (meta.isSymbolicLink()) {
+      if (entry.isSymbolicLink()) {
         throw new Error(`Bundled Pi runtime must not contain symbolic links: ${relPath}`);
       }
-      if (meta.isDirectory()) {
+      if (entry.isDirectory()) {
         walk(fullPath, relPath);
-      } else if (meta.isFile()) {
+      } else if (entry.isFile()) {
         files.push({ relPath, fullPath });
       } else {
         throw new Error(`Bundled Pi runtime contains unsupported filesystem entry: ${relPath}`);
@@ -118,11 +118,11 @@ export function verifyBaseline({ installationRoot = root, baseline = lock } = {}
   if (!existsSync(join(pi, ".git")) && existsSync(join(pi, BUNDLED_PI_MANIFEST_FILE))) {
     verifyBundledPiManifest(pi, baseline);
   } else {
+    const env = toolchainEnv(Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_"))));
     const git = (...args) => {
       try {
         return execFileSync(process.env.PI_N_TRUSTED_GIT || "git", ["--no-optional-locks", "-C", pi, ...args], {
-          encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
-          env: toolchainEnv(Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))),
+          encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env,
         }).trim();
       } catch (error) {
         throw new Error(`Cannot inspect Pi checkout: ${error.stderr?.toString().trim() || error.message}. Initialize the Pi submodule and ensure Git is available.`);
@@ -185,22 +185,18 @@ function resolvePiSourcePath(piRoot, replacement) {
       ? [basePath]
       : [basePath, `${basePath}.ts`, resolve(basePath, "index.ts")];
   for (const candidate of candidates) {
-    if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
+    if (statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
   }
   return undefined;
 }
 
 let activeResolverState = null;
 
-// Register a cached Pi workspace source resolver and enable V8's compile cache.
+// Register the Pi workspace source resolver. Its alias cache is in-memory only.
 // Pi's extension loader relies on `import.meta.url` ending in `.ts` to enable
 // source-runtime `jiti` resolution (avoiding dist alias collisions and dual
 // module instances), so workspace aliases always resolve to `pi/packages/*/src`.
 export function installPiRuntimeResolver({ installationRoot = root } = {}) {
-  // Private launches retain session-local temp paths. The host primes this
-  // runtime-owned directory before exposing it read-only inside their sandbox.
-  const cacheRoot = process.env.PI_N_RUNTIME_CACHE_DIR;
-  try { enableCompileCache(cacheRoot ? join(cacheRoot, "compile") : undefined); } catch {}
   if (activeResolverState?.key === installationRoot) return;
   const piRoot = join(installationRoot, "pi");
   const tsconfigPath = resolve(piRoot, "tsconfig.json");
@@ -378,28 +374,38 @@ function fastBaselineFingerprint(installationRoot = root, baseline = lock) {
 const waitBuffer = new Int32Array(new SharedArrayBuffer(4));
 const sleepSync = ms => { try { Atomics.wait(waitBuffer, 0, 0, ms); } catch {} };
 
-// Verify baseline and Pi dependencies once per explicit backend lifecycle
-// context (`PI_N_BASELINE_CONTEXT`), reusing the verified stamp across
-// Provider/Auth, Planner, and NodeAgent prewarm workers while
-// installing the cached source-runtime resolver. Standalone CLI runs without an
-// explicit backend context always perform full verification.
 export function verifyRuntimeBaseline({ installationRoot = root, baseline = lock } = {}) {
   const contextKey = process.env.PI_N_BASELINE_CONTEXT?.trim();
+  const cacheRoot = process.env.PI_N_RUNTIME_CACHE_DIR;
+  const result = verifyRuntimeInputs(installationRoot, baseline, contextKey, cacheRoot);
+  installPiRuntimeResolver({ installationRoot });
+
+  // Only a backend worker pool or a host-primed runtime owns a shared cache.
+  // Cold standalone processes (including ACP and its worker) otherwise each
+  // flush the SDK to temporary storage on exit, delaying EOF shutdown.
+  // Node still honors an explicit NODE_COMPILE_CACHE supplied by the caller.
+  if (cacheRoot || contextKey) {
+    try { enableCompileCache(cacheRoot ? join(cacheRoot, "compile") : undefined); } catch {}
+  }
+  return result;
+}
+
+// Only an explicit backend lifecycle may reuse verification. A cache directory
+// alone can seed code, never grant permission to skip the checks.
+function verifyRuntimeInputs(installationRoot, baseline, contextKey, cacheRoot) {
   const fingerprint = contextKey ? fastBaselineFingerprint(installationRoot, baseline) : null;
   if (!contextKey || !fingerprint) {
     verifyBaseline({ installationRoot, baseline });
     verifyPiDependencies(installationRoot, { installationRoot });
-    installPiRuntimeResolver({ installationRoot });
     return { verified: true, cached: false };
   }
   const verifiedEnvValue = `${contextKey}:${fingerprint}`;
   if (process.env.PI_N_VERIFIED_BASELINE === verifiedEnvValue) {
-    installPiRuntimeResolver({ installationRoot });
     return { verified: true, cached: true };
   }
 
-  const cacheDir = process.env.PI_N_RUNTIME_CACHE_DIR
-    ? join(process.env.PI_N_RUNTIME_CACHE_DIR, "baseline")
+  const cacheDir = cacheRoot
+    ? join(cacheRoot, "baseline")
     : join(tmpdir(), "pi-n-pi-baseline-cache");
   const stampKey = createHash("sha256")
     .update(`v1\0${contextKey}\0${installationRoot}\0${fingerprint}`)
@@ -412,7 +418,6 @@ export function verifyRuntimeBaseline({ installationRoot = root, baseline = lock
       const parsed = json(stampFile);
       if (parsed && parsed.verified === true) {
         process.env.PI_N_VERIFIED_BASELINE = verifiedEnvValue;
-        installPiRuntimeResolver({ installationRoot });
         return { verified: true, cached: true };
       }
     } catch {}
@@ -457,7 +462,7 @@ export function verifyRuntimeBaseline({ installationRoot = root, baseline = lock
       // Other live backends may still consume their host-primed stamps through
       // a read-only engine mount. Reclaim these with the leased runtime, not
       // an age-based sweep performed by a newer backend.
-      for (const name of process.env.PI_N_RUNTIME_CACHE_DIR ? [] : readdirSync(cacheDir)) {
+      for (const name of cacheRoot ? [] : readdirSync(cacheDir)) {
         if (name === `${stampKey}.json` || name === `${stampKey}.lock`) continue;
         try {
           const candidate = join(cacheDir, name);
@@ -466,7 +471,6 @@ export function verifyRuntimeBaseline({ installationRoot = root, baseline = lock
       }
     } catch {}
     process.env.PI_N_VERIFIED_BASELINE = verifiedEnvValue;
-    installPiRuntimeResolver({ installationRoot });
     return { verified: true, cached: false };
   } finally {
     if (lockFd !== undefined) {

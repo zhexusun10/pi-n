@@ -676,8 +676,7 @@ fn graph_creation_selects_a_routed_draft_only_on_commit_and_edits_share_the_rece
     }
 }
 
-#[test]
-fn node_marker_and_receipt_share_a_commit_and_keep_storage_failures_typed() {
+fn editable_node() -> (tempfile::TempDir, Arc<Service>, String, Value, PathBuf, String) {
     let (root, service, run) = draft();
     let mut runtime = service.runtime.lock().unwrap();
     runtime.set_route("serial").unwrap();
@@ -714,6 +713,44 @@ fn node_marker_and_receipt_share_a_commit_and_keep_storage_failures_typed() {
     drop(runtime);
     // Keep the post-commit driver from consuming the pending edit.
     service.driving.store(true, Ordering::SeqCst);
+    (root, service, run, body, path, prior)
+}
+
+#[cfg(not(feature = "fixture"))]
+#[test]
+fn a_stalled_history_edit_releases_runtime_and_rechecks_the_branch_before_commit() {
+    use crate::engine::idle::tests::{park_for_edit, wait_for_pipe};
+    let (root, service, run, body, path, prior) = editable_node();
+    let session = service.runtime.lock().unwrap().state.node_edit_writer("task").unwrap().session_id.clone();
+    park_for_edit(&run, &session, root.path());
+    let result = thread::scope(|scope| {
+        let pending = scope.spawn(|| {
+            let (_, mut guard) = admit(&service, "edit_node", &body);
+            dispatch(&service, "edit_node", body.clone(), &mut guard)
+        });
+        wait_for_pipe(root.path());
+        let access = crate::process_control::session_access(&session).unwrap();
+        assert!(access.try_lock().is_err(), "the setup gate must still exclude competing writers");
+        let mut runtime = service.runtime.try_lock().expect("the Pi receipt cannot own Runtime");
+        let mut changed = runtime.state.clone();
+        changed.nodes.get_mut("task").unwrap().revision += 1;
+        runtime.replace_state(changed).unwrap();
+        drop(runtime);
+        fs::write(root.path().join("resume"), "").unwrap();
+        pending.join().unwrap()
+    });
+    let services = crate::engine::planner_service_count_for_run(&run);
+    crate::engine::stop_lingering_for_run(&run);
+    crate::engine::stop_planner_services_for_run(&run);
+    assert_eq!(services, 1, "editing must not kill a serving parent");
+    assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(fs::read_to_string(path).unwrap(), prior);
+    assert!(service.runtime.lock().unwrap().state.pending_node_edit("task").is_none());
+}
+
+#[test]
+fn node_marker_and_receipt_share_a_commit_and_keep_storage_failures_typed() {
+    let (root, service, run, body, path, prior) = editable_node();
     let db = rusqlite::Connection::open(root.path().join("events.sqlite")).unwrap();
     db.execute_batch(
         "CREATE TRIGGER abort_edit_receipt BEFORE INSERT ON operation_receipts WHEN NEW.sealed=1

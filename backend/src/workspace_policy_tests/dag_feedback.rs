@@ -57,7 +57,7 @@ fn dag_review_discards_a_queued_retry_of_an_obsolete_input() {
     let owner = rt.jobs().unwrap().remove(0);
     finish_shared(&mut rt, &owner, "");
     let mut jobs = rt.jobs().unwrap();
-    let mut worker = jobs.remove(jobs.iter().position(|j| !j.source_direct).unwrap());
+    let mut worker = jobs.remove(jobs.iter().position(|j| !j.in_source()).unwrap());
     prepare_private(&mut rt, &mut worker);
     fs::write(
         Path::new(&worker.execution.worktree).join("stale.txt"),
@@ -76,9 +76,9 @@ fn dag_review_discards_a_queued_retry_of_an_obsolete_input() {
         .jobs()
         .unwrap()
         .into_iter()
-        .find(|j| !j.source_direct)
+        .find(|j| !j.in_source())
         .unwrap();
-    assert!(rerun.preserved_workspace.is_none());
+    assert!(rerun.retained_workspace().is_none());
     prepare_private(&mut rt, &mut rerun);
     let path = Path::new(&rerun.execution.worktree);
     assert!(path.join("updated.txt").exists());

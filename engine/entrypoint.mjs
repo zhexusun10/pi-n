@@ -29,9 +29,12 @@ if (acp) {
   }
 }
 
+const trace = process.env.PI_N_RUNTIME_TRACE === '1';
+if (trace) performance.mark('pi-n:entry');
 let verified = false;
 try {
   verifyRuntimeBaseline({ installationRoot: root });
+  if (trace) performance.mark('pi-n:verified');
   // Pi removes --agent-dir before parsing any other flags. Do it before
   // initializing models, filtering providers or discovering extensions too.
   // Host control messages and result-program arguments are not Pi CLI flags.
@@ -76,6 +79,7 @@ if (verified) {
     await import("./acp/agent.mjs");
   } else {
     if (acp) process.argv.splice(2, loginIndex - 2, "auth");
+    if (trace) performance.mark('pi-n:import');
     await import("./execution-cli.ts");
   }
 }

@@ -22,6 +22,7 @@ type PreviewEvent = Extract<PlanStreamEvent, { type: "planner" | "graph_preview"
 interface TurnEffects {
   stream?: Update<PlannerStreamState>;
   immediate?: boolean;
+  firstText?: boolean;
   preview?: Update<Snapshot>;
 }
 
@@ -36,6 +37,7 @@ export function createPlannerTurn() {
   const edits = new PlannerGraphEditQueue();
   const tags: ThinkingTagState = { inTagThinking: false };
   let authoritative = false;
+  let firstReply = true;
 
   function afterText(update: Update<PlannerStreamState>, terminalContent?: unknown): TurnEffects {
     let stream = update;
@@ -59,6 +61,7 @@ export function createPlannerTurn() {
           return afterText(prev => applyPlannerUserMessageStart(prev, message.content, id, message.timestamp));
         }
         if (message?.role === "assistant") {
+          firstReply = true;
           pending.clear();
           edits.clear();
           return afterText(prev => ({ ...prev, items: closeThinkingItems(prev.items), plannerMessageStart: prev.items.length }));
@@ -86,7 +89,9 @@ export function createPlannerTurn() {
             visitThinkingTagDelta(update.delta || "", tags, (chunk, thinking, ended) => {
               parts.push({ chunk, thinking, active: ended ? !thinking : thinking });
             });
-            return { stream: prev => {
+            const firstText = firstReply && parts.some(part => !part.thinking && part.chunk.trim());
+            if (firstText) firstReply = false;
+            return { firstText, stream: prev => {
               let timing = event.piNTiming;
               for (const { chunk, thinking, active } of parts) {
                 const visible = !thinking && chunk.trim();

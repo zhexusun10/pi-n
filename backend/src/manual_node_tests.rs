@@ -73,7 +73,7 @@ fn completed_chain() -> (tempfile::TempDir, PathBuf, Runtime) {
         let jobs = runtime.jobs().unwrap();
         assert!(!jobs.is_empty());
         for job in jobs {
-            assert!(job.source_direct);
+            assert!(job.in_source());
             let name = &job.execution.node;
             fs::write(source.join(format!("{name}.txt")), name).unwrap();
             runtime
@@ -440,7 +440,7 @@ fn manual_node_after_plain_folder_publication_uses_fresh_source_when_shadow_was_
     assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_none());
     let mut job = runtime.jobs().unwrap().remove(0);
     assert_eq!(job.execution.node, "new");
-    assert!(job.source_direct);
+    assert!(job.in_source());
     assert_eq!(Path::new(&job.execution.worktree), source);
     assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_none());
     assert_admitted_source(&mut runtime, &mut job);
@@ -451,7 +451,6 @@ fn manual_node_after_plain_folder_publication_uses_fresh_source_when_shadow_was_
     let result = perform(
         &job,
         &runtime.root,
-        &runtime.parents("new"),
         |_| {},
         |_| Ok(()),
     );

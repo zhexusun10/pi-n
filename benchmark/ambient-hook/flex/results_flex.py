@@ -9,6 +9,7 @@ from challenges import CASES, REGRESSION, OPEN, CLARIFY, SOURCES, CREATIVE
 from test_controls import calibrate
 from judge import LOCK, JOBS, AXES, choose, verdict, pairs, payload, key, validate
 import cross
+from archived_inputs import sampled_inputs
 
 ROWS=HERE/"luna.jsonl"
 VOTES=HERE/"votes.jsonl"
@@ -42,16 +43,17 @@ def categorized(r):
     return flags
 
 
-def validate_rows(rows,meta,strict=True,partial=False):
-    require(meta["profile"]==PROFILE and meta["seconds"]==300,"wrong model or timeout")
+def validate_rows(rows, meta, strict=True, partial=False, *, input_source=files,
+                  profile=PROFILE, arms=ARMS, schedule=schedule):
+    require(meta["profile"]==profile and meta["seconds"]==300,"wrong model or timeout")
     require((meta["jobs"],meta["firstBase"])==schedule(),"schedule")
     if strict:
-        require(meta["inputs"]==files(),"different frozen inputs")
+        require(meta["inputs"]==input_source(),"different frozen inputs")
         require(meta["controls"]==calibrate(),"calibration drift")
     keys=[(r["case"],r["arm"]) for r in rows]
-    expected={(c,a) for c in CASES for a in ARMS}
+    expected={(c,a) for c in CASES for a in arms}
     require(len(keys)==len(set(keys)) and (set(keys)<=expected if partial else set(keys)==expected),"incomplete or duplicate")
-    require(all(sum(r["case"]==c for r in rows) in (0,len(ARMS)) for c in CASES),"partial block")
+    require(all(sum(r["case"]==c for r in rows) in (0,len(arms)) for c in CASES),"partial block")
     for r in rows:
         c,t=r["case"],r["trace"]
         require(r["rep"]==1 and not infrastructure(r),"unverified sample")
@@ -227,10 +229,13 @@ def package():
 
 def report(strict=False):
     index=load(INDEX)
-    require(all(digest(HERE/name)==sig for name,sig in index["hashes"].items()),"archive digest")
+    # Flex's index records the judge sources alongside the result files.
+    hashes = {name.rsplit("/", 1)[-1]: value for name, value in sampled_inputs("flex:judge").items()}
+    hashes.update({p.name: digest(p) for p in (META, ROWS, VOTES, SUPPLEMENT)})
+    require(hashes == index["hashes"], "archive digest")
     meta=load(META)
     rows,votes=read_lines(ROWS),read_lines(VOTES)
-    validate_rows(rows,meta,strict)
+    validate_rows(rows, meta, strict, input_source=lambda: sampled_inputs("flex"))
     sem=ballots(rows,meta,votes)
     extra=read_lines(SUPPLEMENT)
     supplement=ballots(rows,meta,extra,True)
@@ -246,7 +251,7 @@ def report(strict=False):
     audit["judgeRequests"]=sum(t["requests"] for v in votes+extra for t in v["attempts"])
     proofs=[t.get("proof") for v in votes+extra for t in v["attempts"] if t.get("verified")]
     require(len(set(proofs))==len(proofs),"duplicate judge response")
-    require(index["supplement"]["seed"]==cross.SEED and index["supplement"]["script"]==digest(HERE/"cross.py"),
+    require(index["supplement"]["seed"]==cross.SEED and index["supplement"]["script"]==hashes["cross.py"],
             "supplemental allocation changed")
     return dict(scores=summarize(rows,sem),audit=audit,supplement=supplement,excluded=index["excluded"])
 

@@ -180,38 +180,80 @@ impl Input {
         receipts::submit(service, &mut runtime, vec![event], reservation)
     }
 
-    fn passive(
+    fn passive<'a>(
+        self,
+        service: &'a Arc<Service>,
+        mut runtime: MutexGuard<'a, Runtime>,
+        node: &str,
+    ) -> ApiResult<CapturedSnapshot> {
+        // Reject an occupied input slot as a conflict before touching Pi.
+        // Runtime checks again at commit after any unlocked handshake.
+        runtime.check_opening_recovery(node, true).map_err(ApiError::conflict)?;
+        #[cfg(not(feature = "fixture"))]
+        if let Some(writer) = runtime.state.node_edit_writer(node) {
+            use crate::engine::{idle, AgentKind};
+            let session = writer.session_id.clone();
+            let repository = PathBuf::from(&runtime.state.config.as_ref().ok_or("Missing configuration")?.repository);
+            let kind = if runtime.is_serial() { AgentKind::Serial } else { AgentKind::Node };
+            return saved_session::Access::with(service, runtime, &session, Some(node), |access| {
+                // Reserve directly. A separate presence probe would race the
+                // writer, and could wait for a parked RPC under the Run lock.
+                let opening = self.command_instance.as_deref().map(|id| (id, self.request_id.as_str()));
+                let held = idle::reserve_node(&self.run_id, &repository, &session, kind, opening,
+                    &self.instruction, self.images.as_deref()).map_err(ApiError::conflict)?;
+                let mut current = access.runtime()?;
+                current.check_opening_recovery(node, true).map_err(ApiError::conflict)?;
+                self.commit_passive(service, current, node, held)
+            });
+        }
+        if self.command_instance.is_some() { return Err(changed()); }
+        self.commit_passive(service, runtime, node, #[cfg(not(feature = "fixture"))] None)
+    }
+
+    fn commit_passive(
         self,
         service: &Arc<Service>,
         mut runtime: MutexGuard<'_, Runtime>,
         node: &str,
+        #[cfg(not(feature = "fixture"))] mut reservation: Option<crate::engine::idle::SavedReservation>,
     ) -> ApiResult<CapturedSnapshot> {
-        #[cfg(not(feature = "fixture"))]
-        let opening = if runtime.is_serial() || self.command_instance.is_some() {
-            crate::engine::idle::reserve(&runtime.state, node, self.command_instance.as_deref(),
-                &self.request_id, &self.instruction, self.images.as_deref())
-                .map_err(ApiError::conflict)?
-        } else { None };
-        if runtime.queue_waiting_node_message(
-            node, &self.instruction, self.images.clone(),
-            Some(self.request_id.clone()), self.literal_slash,
-        )? {
-            // No drive/unpause: this belongs to the next normal dispatch,
-            // including while a Planner revision holds the Run.
+        let accepted = (|| -> ApiResult<bool> {
             #[cfg(not(feature = "fixture"))]
-            if let Some(opening) = opening { opening.commit(); }
-            return Ok(runtime.capture_snapshot());
-        }
-        if service.planning.load(Ordering::SeqCst) {
-            return Err(ApiError::conflict("Wait for planning to finish"));
-        }
-        runtime.intervene_with_request_id(
-            node, &self.instruction, self.images, Some(self.request_id), self.literal_slash,
-        )?;
-        #[cfg(not(feature = "fixture"))]
-        if let Some(opening) = opening { opening.commit(); }
+            if self.command_instance.is_some() {
+                if service.planning.load(Ordering::SeqCst) {
+                    return Err(ApiError::conflict("Wait for planning to finish"));
+                }
+                runtime.admit_prepared_call(node, &self.instruction, self.images,
+                    self.request_id, self.literal_slash, &mut reservation).map_err(ApiError::conflict)?;
+                return Ok(true);
+            }
+            if runtime.queue_waiting_node_message(
+                node, &self.instruction, self.images.clone(),
+                Some(self.request_id.clone()), self.literal_slash,
+            )? {
+                // Append to the next normal dispatch. Never unpause a Run.
+                return Ok(false);
+            }
+            if service.planning.load(Ordering::SeqCst) {
+                return Err(ApiError::conflict("Wait for planning to finish"));
+            }
+            runtime.intervene_with_request_id(
+                node, &self.instruction, self.images, Some(self.request_id), self.literal_slash,
+            )?;
+            Ok(true)
+        })();
+        let drive = match accepted {
+            Ok(drive) => drive,
+            Err(error) => {
+                drop(runtime);
+                return Err(error);
+            }
+        };
         let snapshot = runtime.capture_snapshot();
-        drive_locked(service, runtime);
+        if drive { drive_locked(service, runtime); } else { drop(runtime); }
+        // Prepared calls were already moved by the message transaction.
+        #[cfg(not(feature = "fixture"))]
+        if let Some(quiet) = reservation { drop(quiet.commit()); }
         Ok(snapshot)
     }
 }

@@ -1,0 +1,157 @@
+//! Exercise the Planner application with real attempts, no HTTP or Pi.
+use super::*;
+use crate::server::service_responsiveness_tests::primary;
+use serde_json::json;
+use std::path::Path;
+
+pub(super) fn config(root: &Path) -> Config {
+    let repo = root.join("project");
+    fs::create_dir_all(&repo).unwrap();
+    serde_json::from_value(serde_json::json!({
+        "repository":repo, "model":"mock/model", "engine":"pi", "autoApprove":false
+    }))
+    .unwrap()
+}
+
+pub(super) fn graph() -> Graph {
+    Graph {
+        nodes: vec![Node {
+            isolated_workspace: None,
+            id: "task".into(),
+            task: "work".into(),
+        }],
+        edges: Vec::new(),
+    }
+}
+
+pub(super) fn start(service: &Arc<Service>, config: &Config) -> (Lifecycle, Turn) {
+    let lifecycle = Lifecycle::acquire(service, false).unwrap();
+    let request =
+        TurnRequest::literal_message("work".into(), config.clone(), None, "graph", None).unwrap();
+    let turn = submission::publish_turn(&lifecycle, request, PendingAdmission::default()).unwrap();
+    (lifecycle, turn)
+}
+
+#[test]
+fn batched_output_preserves_delivery_offsets_and_one_metrics_fold() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = primary(&temp.path().join("data"));
+    let (owner, turn) = start(&service, &config(temp.path()));
+    let request = Uuid::new_v4().to_string();
+    service
+        .runtime
+        .lock()
+        .unwrap()
+        .emit(EventKind::PlannerSteerSubmitted {
+            receipt_in_metadata: true,
+            planning_id: turn.running.planning_id.clone(),
+            request_id: request.clone(),
+            instruction: "follow up".into(),
+            images: None,
+        })
+        .unwrap();
+
+    let mut log = output::PlannerOutput::open(&turn).unwrap();
+    let mut progress = progress::PlannerProgress::new(&turn.running, "mock/model");
+    let first = "[stderr] 中文\r\n";
+    let tools = "{\"type\":\"tool_execution_start\",\"toolName\":\"bash\",\"timestamp\":100}\r\n";
+    let user = json!({"type":"message_start","piNRequestId":request,
+        "message":{"role":"user","piNPlannerSteerId":request,"content":"follow up"}});
+    let answer = json!({"type":"message_end","timestamp":1100,
+        "message":{"role":"assistant","usage":{"input":7,"totalTokens":7}}});
+    let rows = format!("{tools}{user}\n{answer}\n");
+    let suffix = format!("{}\n{answer}\n", crate::transcript::FINAL_RESPONSE_MARKER);
+    let mut observed = Vec::new();
+    for chunk in [first, &rows, &suffix] {
+        log.capture(&owner, chunk, |event| {
+            observed.push(event["type"].as_str().unwrap().to_owned());
+            progress.observe(&owner, event);
+        });
+    }
+    log.finish().unwrap();
+    assert_eq!(
+        observed,
+        ["tool_execution_start", "message_start", "message_end"]
+    );
+    let metrics = progress.finish(88.0);
+    let bytes = fs::read_to_string(turn.directory.join("planner.jsonl")).unwrap();
+    assert_eq!(bytes, format!("{first}{rows}{suffix}"));
+    assert_eq!(metrics, parse_planning_role_metrics("mock/model", &bytes));
+    assert_eq!(metrics.duration_seconds, 1.0);
+    assert_eq!((metrics.tools, metrics.usage.total_tokens), (1, 7));
+
+    let state = service
+        .runtime
+        .lock()
+        .unwrap()
+        .store
+        .load(&owner.owner)
+        .unwrap();
+    let offset = state.events.iter().find_map(|event| match &event.kind {
+        EventKind::PlannerSteerStatus {
+            request_id,
+            user_turn_offset,
+            ..
+        } if request_id == &request => *user_turn_offset,
+        _ => None,
+    });
+    assert_eq!(offset, Some((first.len() + tools.len()) as u64));
+    let live = &state.planning.as_ref().unwrap().roles["planner"];
+    assert_eq!(live.usage, metrics.usage);
+    assert_eq!(live.tools, metrics.tools);
+}
+
+#[test]
+fn file_and_rpc_previews_share_deduplication_and_revoke_unsafe_delivery() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = primary(&temp.path().join("data"));
+    let (owner, turn) = start(&service, &config(temp.path()));
+    let path = turn.directory.join("draft.json");
+    let draft = graph();
+    fs::write(&path, serde_json::to_vec(&draft).unwrap()).unwrap();
+    let preview = DraftPreview::default();
+    let gate = Arc::default();
+    service.runtime.lock().unwrap().planner_batch_gate = Arc::downgrade(&gate);
+
+    assert!(preview.project_file(&service, &owner.owner, &path));
+    assert!(preview.publish(&service, &owner.owner, Ok(&draft)));
+    assert!(!preview.publish(&service, "another-run", Err("stale")));
+    {
+        let runtime = service.runtime.lock().unwrap();
+        assert!(runtime.planner_batch_gate.upgrade().is_some());
+        assert_eq!(
+            runtime
+                .state
+                .events
+                .iter()
+                .filter(|event| matches!(event.kind, EventKind::PlannerPreviewProgress { .. }))
+                .count(),
+            1
+        );
+        assert!(runtime.state.graph.nodes.is_empty());
+    }
+
+    let db = rusqlite::Connection::open(turn.input.root.join("events.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_preview BEFORE INSERT ON events
+        WHEN NEW.kind='planner_preview_progress'
+        BEGIN SELECT RAISE(ABORT, 'reject preview'); END;",
+    )
+    .unwrap();
+    assert!(!preview.publish(&service, &owner.owner, Ok(&Graph::default())));
+    {
+        let mut runtime = service.runtime.lock().unwrap();
+        assert_eq!(runtime.state.preview_graph.as_ref(), Some(&draft));
+        assert!(runtime.planner_batch_gate.upgrade().is_none());
+        runtime.planner_batch_gate = Arc::downgrade(&gate);
+    }
+    fs::write(&path, b"{").unwrap();
+    assert!(!preview.project_file(&service, &owner.owner, &path));
+    assert!(service
+        .runtime
+        .lock()
+        .unwrap()
+        .planner_batch_gate
+        .upgrade()
+        .is_none());
+}

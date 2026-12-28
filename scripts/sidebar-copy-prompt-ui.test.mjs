@@ -1,5 +1,5 @@
 import { fixtureFileChanges } from "./fixtures/current-api.mjs";
-import { homeFixture, runFixture, settledFixture } from "./fixtures/run-snapshot.ts";
+import { homeFixture, runFixture, settledFixture, workerActivity } from "./fixtures/run-snapshot.ts";
 import { fixturePoll, completeFrame, fixtureTrace, missingRun, routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import test, { before, after } from "node:test";
@@ -56,7 +56,7 @@ async function openApp(handler, language = "en", reducedMotion = "reduce", testB
     if (await handler(route, command, body)) return;
     // Home startup and local slash aliases both consult the Pi command catalog.
     if (command === "extension_command" && body.operation === "catalog") {
-      return route.fulfill({ json: { result: { instance: "worker", commands: [] } } });
+      return route.fulfill({ json: { result: { instance: body.workbenchSessionId ?? "worker", commands: [] } } });
     }
     const summaries = ["a", "b"].map(runId => ({ runId, repository, title: `Old summary ${runId}`, phase: "completed", planType: "serial" }));
     const defaults = {
@@ -1413,7 +1413,8 @@ test("sidebar titles truncate on one line while composer CJK prose wraps cleanly
       textarea.className = "prompt-box-textarea";
       textarea.rows = 1;
       Object.assign(textarea.style, { position: "fixed", left: "-10000px", top: "0", width: "400px", height: "0px" });
-      document.body.append(textarea);
+      // The composer container owns the textarea's line-height variable.
+      document.querySelector(".prompt-box-container").append(textarea);
       const lineCount = () => {
         const style = getComputedStyle(textarea);
         const contentHeight = textarea.scrollHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
@@ -1607,7 +1608,7 @@ test("sidebar cards have 11px corners and sent bubbles match the conversation in
     await expect(page.locator(".sidebar-bottom-btn")).toHaveCSS("height", "35px");
     await expect(page.locator(".sidebar-bottom-btn")).toHaveCSS("font-size", "13px");
     await expect(page.locator(".sidebar-theme-btn")).toHaveCSS("height", "26px");
-    await expect(page.locator(".sidebar-bottom svg[width='15'][height='15']")).toHaveCount(2);
+    await expect(page.locator(".sidebar-bottom svg[width='16'][height='16']")).toHaveCount(2);
     const other = page.locator('.run-item[data-run-id="b"]');
     await conversation.hover();
     await expect(conversation.locator(".run-title-text")).toHaveCSS("color", "rgb(44, 44, 44)");
@@ -1623,7 +1624,7 @@ test("sidebar cards have 11px corners and sent bubbles match the conversation in
         rect(".runs-list").top - rect(".runs-label .sidebar-section-title").bottom];
     });
     assert.deepEqual(headingGaps, [8, 8], "Workspace and Conversation have the same gap below their labels");
-    await expect(page.locator(".sidebar-add-btn svg[width='16'][height='16']")).toHaveCount(2);
+    await expect(page.locator(".sidebar-add-btn svg[width='17'][height='17']")).toHaveCount(2);
     const iconMetrics = svg => {
       const stroke = parseFloat(getComputedStyle(svg.firstElementChild).strokeWidth);
       // getBBox includes the drawing's scale but excludes its round caps.
@@ -1631,7 +1632,7 @@ test("sidebar cards have 11px corners and sent bubbles match the conversation in
       return { width: Number(width.toFixed(1)), stroke };
     };
     assert.deepEqual(await page.locator(".projects-label .sidebar-add-btn svg").evaluate(iconMetrics),
-      { width: 11.3, stroke: 1.4 }, "the slightly larger plus fits the same 16px slot");
+      { width: 11.9, stroke: 1.4 }, "the plus fits the 17px slot");
     assert.deepEqual(await composer.locator(".prompt-box-send-btn .lucide-arrow-up").evaluate(iconMetrics),
       { width: 11.9, stroke: 1.4 }, "the send arrow matches the plus stroke without scaling up");
     const add = await page.locator(".projects-label .sidebar-add-btn").boundingBox();
@@ -3305,7 +3306,12 @@ test("unpinning the last conversation glides both cards up when only the heading
 });
 
 test("pinning the top running conversation keeps its title steady and remembers the selected pin color", { timeout: 30_000 }, async () => {
-  const { context, page, errors } = await openApp(async (route, command) => {
+  const running = { ...snapshot("a", "Running conversation"), ...runFixture("a", 1, workerActivity), phase: "running" };
+  const { context, page, errors } = await openApp(async (route, command, body) => {
+    if (command === "snapshot_if_changed" && body.runId === running.runId) {
+      await route.fulfill({ json: { result: fixturePoll(body, running) } });
+      return true;
+    }
     if (command !== "bootstrap") return false;
     await route.fulfill({ json: { result: {
       config, snapshot: empty, runs: ["a", "b"], dataPath: "/mock", repositoryInfo: null,
@@ -3346,8 +3352,9 @@ test("pinning the top running conversation keeps its title steady and remembers 
         }),
       };
     });
-    assert.equal(alignment.addInset, 19);
-    assert.ok(alignment.titles.every(x => Math.abs(x - alignment.addInset) < 0.5), JSON.stringify(alignment));
+    // The 17px plus extends half a pixel past the 19px title inset.
+    assert.equal(alignment.addInset, 18.5);
+    assert.ok(alignment.titles.every(x => Math.abs(x - 19) < 0.5), JSON.stringify(alignment));
     for (const [left, right] of alignment.insets) {
       assert.ok(Math.abs(left - 9) < 0.5 && Math.abs(right - left) < 0.01, JSON.stringify(alignment.insets));
     }
@@ -3553,6 +3560,9 @@ test("conversations can be pinned with customizable dot colors, stay above new c
 
     // 3b. When a pinned conversation is actively running, the pin dot itself breathes and no extra blue dot is added.
     const c2Summary = summaries.find(s => s.runId === "c2");
+    // The first poll must agree with the sidebar index, not immediately settle the Run.
+    const completedC2 = snapshots.c2;
+    snapshots.c2 = { ...completedC2, ...runFixture("c2", 2, workerActivity), phase: "running", events: [] };
     c2Summary.phase = "running";
     c2Summary.hasActiveExecutions = true;
     await page.reload({ waitUntil: "domcontentloaded" });
@@ -3563,6 +3573,7 @@ test("conversations can be pinned with customizable dot colors, stay above new c
       await page.locator('.run-item[data-run-id="c2"] .run-pin-dot.is-working').evaluate(el => getComputedStyle(el).animationName),
       "pin-pulse-glow",
     );
+    snapshots.c2 = { ...completedC2, ...settledFixture("c2", 3) };
     c2Summary.phase = "completed";
     c2Summary.hasActiveExecutions = false;
     await page.reload({ waitUntil: "domcontentloaded" });
@@ -4856,7 +4867,7 @@ test("ambienthook home completion keeps typing inline and sends only the request
       return true;
     }
     const results = { bootstrap: hookBootstrap, ambient_hook_runs: { runs: [], hasHooks: false }, ambient_hook_draft: hookDraft(),
-      ambient_hook_artifacts: [], extension_command: { instance: "home", commands: [] } };
+      ambient_hook_artifacts: [] };
     if (!Object.hasOwn(results, command)) return false;
     await route.fulfill({ json: { result: results[command] } });
     return true;

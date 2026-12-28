@@ -45,7 +45,7 @@ fn history(runtime: &Runtime, job: &Job) {
 }
 
 fn finish(runtime: &mut Runtime, job: &Job, output: &str) {
-    let head = if job.source_direct {
+    let head = if job.in_source() {
         String::new()
     } else {
         runtime.state.base.clone()
@@ -123,10 +123,9 @@ fn feedback_continuation_keeps_memory_but_rebuilds_inputs_in_dependency_order() 
             assert_eq!(repair.execution.node, "owner");
             assert_eq!(repair.task, "Feedback:\nfix the issue");
             assert!(
-                repair.resume_execution_id.as_deref() == Some(&owner.execution.id)
+                repair.session_origin() == Some(owner.execution.id.as_str())
                     || repair
-                        .session_fork
-                        .as_ref()
+                        .fork_source()
                         .is_some_and(|fork| fork.id == owner.execution.id)
             );
             assert!(runtime.jobs().unwrap().is_empty());
@@ -139,7 +138,7 @@ fn feedback_continuation_keeps_memory_but_rebuilds_inputs_in_dependency_order() 
                 } else {
                     &related
                 };
-                assert_eq!(job.session_fork.as_ref().unwrap().id, previous.execution.id);
+                assert_eq!(job.fork_source().unwrap().id, previous.execution.id);
                 assert_ne!(job.execution.session_id, previous.execution.session_id);
                 assert!(!job.task.contains("ORIGINAL"));
                 assert!(job.task.contains("fixture:"));
@@ -148,14 +147,14 @@ fn feedback_continuation_keeps_memory_but_rebuilds_inputs_in_dependency_order() 
                     "append a new turn, not an interrupted old turn"
                 );
                 assert!(
-                    job.preserved_workspace.is_none(),
+                    job.retained_workspace().is_none(),
                     "old partial files are invalidated"
                 );
-                assert!(!job.preserve_failed_environment);
+                assert!(!job.plan.environment.preserve_failed);
                 assert_eq!(job.feedback_source, job.execution.node == "review");
                 assert_eq!(job.parent_heads,
                     runtime.state.nodes["owner"].head.iter()
-                        .filter(|head| !job.source_direct && !head.is_empty()
+                        .filter(|head| !job.in_source() && !head.is_empty()
                             && !runtime.state.published_heads.contains(head))
                         .cloned().collect::<Vec<_>>(),
                     "shared or already-delivered inputs are carried by source, never an empty Git ref");
@@ -176,7 +175,7 @@ fn feedback_continuation_keeps_memory_but_rebuilds_inputs_in_dependency_order() 
             let later = runtime.jobs().unwrap().remove(0);
             assert_eq!(later.execution.node, "later");
             assert_eq!(later.task, "ORIGINAL later");
-            assert!(later.session_fork.is_none() && later.resume_execution_id.is_none());
+            assert!(later.fork_source().is_none() && later.session_origin().is_none());
         }
     }
 }
@@ -221,9 +220,9 @@ fn feedback_continuation_pending_and_bound_message_survive_restart_and_retry() {
             .find(|job| job.execution.node == selected)
             .unwrap();
         assert_eq!(retry.task, expected, "the already bound message is durable");
-        assert!(!retry.initial_recovery && !retry.is_continuation());
+        assert!(!retry.recovers_initial() && !retry.is_continuation());
         let anchor = if stopped { &related } else { &review };
-        assert_eq!(retry.session_fork.as_ref().unwrap().id, anchor.execution.id);
+        assert_eq!(retry.fork_source().unwrap().id, anchor.execution.id);
         // Once the new session actually ran, retry continues it without another
         // notice and without replaying the original node task.
         delivery::deliver(&runtime, retry);
@@ -257,7 +256,7 @@ fn feedback_continuation_pending_and_bound_message_survive_restart_and_retry() {
         assert!(resumed.is_continuation());
         assert!(resumed.task.is_empty());
         assert_eq!(
-            resumed.resume_execution_id.as_deref(),
+            resumed.session_origin(),
             Some(retry.execution.id.as_str())
         );
     }
@@ -352,9 +351,9 @@ fn feedback_continuation_queued_input_does_not_wake_or_reconfigure_dirty_nodes()
             assert!(job.task.contains("fixture:"));
             assert!(job.task.contains(&format!("extra {}", job.execution.node)));
             assert_eq!(job.images.as_ref().unwrap()[0].data, job.execution.node);
-            assert!(job.preserved_workspace.is_none());
+            assert!(job.retained_workspace().is_none());
             if job.execution.node == "review" {
-                assert_eq!(job.session_fork.as_ref().unwrap().id, review.execution.id);
+                assert_eq!(job.fork_source().unwrap().id, review.execution.id);
             }
             finish(
                 &mut runtime,
@@ -369,7 +368,7 @@ fn feedback_continuation_queued_input_does_not_wake_or_reconfigure_dirty_nodes()
         let later = runtime.jobs().unwrap().remove(0);
         assert_eq!(later.execution.node, "later");
         assert!(later.task.starts_with("ORIGINAL later") && later.task.contains("extra later"));
-        assert!(later.resume_execution_id.is_none() && later.session_fork.is_none());
+        assert!(later.session_origin().is_none() && later.fork_source().is_none());
     }
 }
 

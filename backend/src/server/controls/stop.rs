@@ -216,7 +216,7 @@ impl RunCommand<'_> {
                 // Only the Planner lifecycle can commit its own terminal.
                 // Lost replies in this window recover as unknown, not success.
                 self.planner_stop_intent(&runtime, id)?;
-                cancel_planning(self.service, run, StopScope::Planner)?;
+                cancel_planning(self.service, &runtime, StopScope::Planner)?;
                 Ok(runtime.capture_snapshot())
             }
             Decision::Commit(plan) => plan.apply(self, runtime),
@@ -250,7 +250,8 @@ thread_local! {
 }
 
 impl Signals {
-    pub(super) fn send(self, service: &Service, run: &str) {
+    pub(super) fn send(self, service: &Service, runtime: &MutexGuard<'_, Runtime>) {
+        let run = runtime.state.run_id.as_str();
         #[cfg(test)]
         if INTERRUPT_BEFORE_SIGNALS.replace(false) {
             return;
@@ -261,7 +262,7 @@ impl Signals {
             }
         };
         if self.whole_run {
-            report("planner", cancel_planning(service, run, StopScope::Run).map_err(Into::into));
+            report("planner", cancel_planning(service, runtime, StopScope::Run).map_err(Into::into));
         }
         for (node, id) in self.workers {
             report(&id, process::stop_attempt(&process::execution_owner(run, &node, &id)));

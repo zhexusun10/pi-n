@@ -356,7 +356,7 @@ fn dag_turn_partial_revision_keeps_other_verdict_but_not_failed_repair_files() {
         "Feedback:\n保留\n\nFeedback:\nquoted\n\nqueued user input"
     );
     assert_eq!(next.parent_heads.len(), 1);
-    assert!(next.preserved_workspace.is_none());
+    assert!(next.retained_workspace().is_none());
     assert_ne!(next.execution.worktree, repair.execution.worktree);
     prepare_private(&mut rt, &mut next);
     let path = Path::new(&next.execution.worktree);
@@ -487,7 +487,7 @@ fn dag_turn_revised_opening_pause_requires_evidence_from_the_new_session() {
         rt.resume_node("worker").unwrap();
         let retry = rt.jobs().unwrap().remove(0);
         assert_eq!(retry.execution.session_id, revised.execution.session_id);
-        assert_eq!(retry.initial_recovery, !active);
+        assert_eq!(retry.recovers_initial(), !active);
         assert_eq!(retry.is_continuation(), active);
         if active {
             assert!(retry.task.is_empty());
@@ -510,7 +510,7 @@ fn opening_image() -> ImageAttachment {
 
 fn persist_shared_opening(rt: &mut Runtime, job: &Job) -> PathBuf {
     let e = &job.execution;
-    let origin = job.resume_execution_id.as_ref().unwrap_or(&e.id);
+    let origin = job.session_origin().unwrap_or(&e.id);
     let dir = rt.root.join("sessions").join(origin);
     fs::create_dir_all(&dir).unwrap();
     let file = dir.join(format!("test_{}.jsonl", e.session_id));
@@ -572,7 +572,7 @@ fn compile_audit_interrupted_opening_before_pi_creates_the_session() {
     rt.state = rt.store.load(&rt.state.run_id).unwrap();
     rt.resume_node("worker").unwrap();
     let retry = rt.jobs().unwrap().remove(0);
-    assert!(retry.initial_recovery && !retry.is_continuation());
+    assert!(retry.recovers_initial() && !retry.is_continuation());
     assert_eq!(retry.task, first.task);
     assert_eq!(retry.images, first.images);
 }
@@ -762,7 +762,7 @@ fn check_feedback_interruption(has_file: bool, delivered: bool, late: bool) {
     if delivered {
         assert!(!retried.task.contains("use blue"));
         assert!(retried.images.is_none());
-        assert!(retried.session_fork.is_some());
+        assert!(retried.fork_source().is_some());
     } else {
         assert_eq!(retried.task, child.task);
         assert_eq!(retried.images, child.images);
@@ -952,7 +952,7 @@ fn dag_turn_recovery_after_prepared_replays_only_an_unstarted_task() {
         let retry = rt.jobs().unwrap().remove(0);
         assert_eq!(retry.execution.worktree, job.execution.worktree);
         assert_eq!(retry.execution.session_id, job.execution.session_id);
-        assert_eq!(retry.initial_recovery, !active);
+        assert_eq!(retry.recovers_initial(), !active);
         assert_eq!(retry.is_continuation(), active);
         if active {
             assert!(retry.task.is_empty(), "do not repeat a consumed task");
@@ -1129,7 +1129,7 @@ fn dag_turn_standalone_reviewer_and_its_retry_never_reopen_feedback() {
             rt.jobs().unwrap();
             rt.resume_node("review").unwrap();
             let mut retry = rt.jobs().unwrap().remove(0);
-            assert!(!retry.feedback_source && !retry.source_direct);
+            assert!(!retry.feedback_source && !retry.in_source());
             prepare_private(&mut rt, &mut retry);
             finish_private(&mut rt, &retry, "details.txt", "ordinary answer");
             assert!(rt.jobs().unwrap().is_empty());
@@ -1163,7 +1163,7 @@ fn dag_turn_private_history_edit_after_delivery_uses_current_source() {
     rt.edit_node_message("a", &a.execution.id, &a.task, "do something else", None)
         .unwrap();
     let mut edit = rt.jobs().unwrap().remove(0);
-    assert!(edit.history_edit && !edit.source_direct);
+    assert!(edit.history_edit && !edit.in_source());
     prepare_private(&mut rt, &mut edit);
     assert!(rt.state.is_standalone(&edit.execution));
     let path = Path::new(&edit.execution.worktree);
@@ -1175,10 +1175,10 @@ const QUESTION: &str = "Explain this decision";
 fn delivered_review(repeat: bool) -> (TempDir, PathBuf, Runtime, Job, PathBuf) {
     let (temp, source, mut rt) = adaptive(false, reviewed(&["review"]), true, 1);
     let mut owner = rt.jobs().unwrap().remove(0);
-    assert!(owner.source_direct);
+    assert!(owner.in_source());
     run_turn(&mut rt, &mut owner, "owner.txt", "done");
     let mut review = rt.jobs().unwrap().remove(0);
-    assert!(review.feedback_source && !review.source_direct);
+    assert!(review.feedback_source && !review.in_source());
     let file = run_turn(&mut rt, &mut review, "review.txt", "<ACCEPT>");
     assert!(rt.jobs().unwrap().is_empty());
     deliver_batch(&mut rt);
@@ -1190,8 +1190,8 @@ fn delivered_review(repeat: bool) -> (TempDir, PathBuf, Runtime, Job, PathBuf) {
         rt.intervene("review", QUESTION).unwrap();
         let mut previous = rt.jobs().unwrap().remove(0);
         assert_eq!(previous.task, QUESTION);
-        assert_eq!(previous.resume_execution_id.as_ref(), Some(&review.execution.id));
-        assert!(!previous.feedback_source && previous.session_fork.is_none());
+        assert_eq!(previous.session_origin(), Some(review.execution.id.as_str()));
+        assert!(!previous.feedback_source && previous.fork_source().is_none());
         assert_eq!(run_turn(&mut rt, &mut previous, "previous.txt", "earlier answer"), file);
         assert!(rt.jobs().unwrap().is_empty());
         deliver_batch(&mut rt);
@@ -1204,10 +1204,10 @@ fn delivered_review(repeat: bool) -> (TempDir, PathBuf, Runtime, Job, PathBuf) {
 fn blocked_question(rt: &mut Runtime, review: &Job) -> Job {
     rt.intervene("review", QUESTION).unwrap();
     let mut question = rt.jobs().unwrap().remove(0);
-    assert_eq!(question.resume_execution_id.as_ref(), Some(&review.execution.id));
+    assert_eq!(question.session_origin(), Some(review.execution.id.as_str()));
     assert_eq!(question.execution.worktree, review.execution.worktree);
     assert_eq!(question.execution.session_id, review.execution.session_id);
-    assert!(question.session_fork.is_none() && !question.feedback_source);
+    assert!(question.fork_source().is_none() && !question.feedback_source);
     assert!(rt.state.is_standalone(&question.execution));
     let result = block_before_prepared(rt, &mut question);
     rt.finish(&question.execution, result).unwrap();
@@ -1260,8 +1260,8 @@ fn dag_turn_edit_of_blocked_standalone_reviewer_stays_standalone() {
         let mut edited = rt.jobs().unwrap().remove(0);
         assert_eq!(edited.task, "Explain briefly");
         assert!(rt.state.is_standalone(&edited.execution));
-        assert!(!edited.feedback_source && !edited.source_direct);
-        assert!(edited.history_edit && !edited.initial_recovery && !edited.is_continuation());
+        assert!(!edited.feedback_source && !edited.in_source());
+        assert!(edited.history_edit && !edited.recovers_initial() && !edited.is_continuation());
         assert!(edited.writer_seal.is_some());
         assert_review_fork(&edited, &review);
         if repeat {
@@ -1279,7 +1279,7 @@ fn dag_turn_edit_of_blocked_standalone_reviewer_stays_standalone() {
             assert_eq!(retry.execution.worktree, edited.execution.worktree);
             assert_eq!(retry.task, edited.task);
             assert!(rt.state.is_standalone(&retry.execution));
-            assert!(!retry.feedback_source && !retry.initial_recovery && !retry.is_continuation());
+            assert!(!retry.feedback_source && !retry.recovers_initial() && !retry.is_continuation());
             assert_eq!(retry.writer_seal, edited.writer_seal);
             edited = retry;
         }
@@ -1430,7 +1430,7 @@ fn dag_turn_blocked_edit_refuses_prepared_or_unlogged_pi_input() {
         let (_temp, _source, mut rt, review, file) = delivered_review(true);
         rt.intervene("review", QUESTION).unwrap();
         let mut question = rt.jobs().unwrap().remove(0);
-        assert_eq!(question.resume_execution_id.as_ref(), Some(&review.execution.id));
+        assert_eq!(question.session_origin(), Some(review.execution.id.as_str()));
         let result = if prepared {
             prepare_private(&mut rt, &mut question);
             Err(ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition blocked"))
@@ -1554,7 +1554,7 @@ fn dag_turn_overlapping_private_and_shared_followups_stay_standalone() {
     );
     let (_temp, source, mut rt) = adaptive(false, plan, true, 2);
     let mut roots = rt.jobs().unwrap();
-    let mut other = roots.remove(roots.iter().position(|j| !j.source_direct).unwrap());
+    let mut other = roots.remove(roots.iter().position(|j| !j.in_source()).unwrap());
     prepare_private(&mut rt, &mut other);
     finish_shared(&mut rt, &roots[0], "");
     let child = rt.jobs().unwrap().remove(0);

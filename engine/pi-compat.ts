@@ -1,5 +1,8 @@
 // SDK surface shared by extension adapters. No host-only constructors,
 // session patches, CLI linking or provider policy are installed here.
+import { realpathSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { pathToFileURL } from 'node:url';
 import type { BeforeAgentStartEvent, ExtensionFactory } from '../pi/packages/coding-agent/src/index.ts';
 export {
   CONFIG_DIR_NAME, getAgentDir, SettingsManager,
@@ -69,18 +72,51 @@ export function extensionLoaderModules() {
 // Source spares and the read-only Graph cache can pay the SDK import cost early.
 // Only import code: no client, model selection, credentials or extension factories.
 // A broken optional transport must not prevent a different provider from binding.
+const idleTransports = [
+  ['openai-completions', () => import('../pi/packages/ai/src/api/openai-completions.ts')],
+  ['openai-responses', () => import('../pi/packages/ai/src/api/openai-responses.ts')],
+  ['openai-codex-responses', () => import('../pi/packages/ai/src/api/openai-codex-responses.ts')],
+] as const;
+const transports = new Map<string, () => Promise<unknown>>([
+  ...idleTransports,
+  ['anthropic-messages', () => import('../pi/packages/ai/src/api/anthropic-messages.ts')],
+]);
+
+export function prepareSelectedTransport(api: string | undefined) {
+  // No dynamic paths from models.json. Share only Node's module cache;
+  // the live runtime still resolves credentials and starts the real request.
+  if (api) void transports.get(api)?.().catch(() => {});
+}
+
 export async function prepareHostImports() {
   await Promise.allSettled([
     extensionLoaderModules(),
-    import('../pi/packages/ai/src/api/openai-completions.ts'),
-    import('../pi/packages/ai/src/api/openai-responses.ts'),
-    import('../pi/packages/ai/src/api/openai-codex-responses.ts'),
+    ...idleTransports.map(([, load]) => load()),
   ]);
 }
 
+// The embedded Planner is a self-contained, erasable TypeScript module.
+// Load only that host-selected file natively, not user extensions. Its copy
+// lives outside the installation; resolve TypeBox from the same SDK as Pi's
+// virtual modules, not from a node_modules directory beside the data root.
+export async function loadEmbeddedPlanner(path: string): Promise<ExtensionFactory> {
+  const entry = pathToFileURL(realpathSync.native(path)).href;
+  const sdk = import.meta.resolve('@earendil-works/pi-coding-agent');
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      if (context.parentURL === entry && specifier === 'typebox') {
+        return next(specifier, { ...context, parentURL: sdk });
+      }
+      return next(specifier, context);
+    },
+  });
+  try { return (await import(entry)).default; }
+  finally { hook.deregister(); }
+}
+
 export async function loadPlannerFactory(path: string) {
-  // Use the same Pi virtual modules even when the embedded Planner is
-  // materialized in the Run directory outside the installation tree.
+  // Packaged third-party extensions still require Pi's virtual modules
+  // and Jiti, including TS sources installed beneath node_modules.
   const [{ createJiti }, { VIRTUAL_MODULES }] = await extensionLoaderModules();
   return createJiti(import.meta.url, { moduleCache: false, virtualModules: VIRTUAL_MODULES, tsconfigPaths: true })
     .import<ExtensionFactory>(path, { default: true });

@@ -1,3 +1,4 @@
+import type { PlanningDisposition } from "../../../lib/plannerAdmission";
 import { ComposerDrafts, revokePreview } from "../../../services/composerDrafts";
 import { landingDraftKey, type LandingGoal } from "../../../services/landingDraft";
 
@@ -31,12 +32,22 @@ export function claimPlannerDraft(drafts: ComposerDrafts, repository: string, la
     }
     if (attachments.length) drafts.setAttachments(key, attachments.splice(0), { revokeReplaced: false });
   }
+  let transferred = false;
   return {
-    uncertain: carry ? () => restore() : claim.uncertain,
-    restore,
-    release() {
-      claim.release();
-      for (const item of attachments.splice(0)) revokePreview(item);
+    // Only the composer transfer, not a transport receipt, owns these files.
+    transferred() { transferred = true; },
+    settle(outcome: PlanningDisposition, fallback?: string) {
+      try {
+        if (carry) {
+          // Even an accepted plugin call can lose its Run projection. Never
+          // discard the user's unsent input with the provisional conversation.
+          if (!transferred) restore();
+        } else if (outcome === "rejected") restore(fallback);
+        else if (outcome === "unknown") claim.uncertain();
+      } finally {
+        claim.release();
+        for (const item of attachments.splice(0)) revokePreview(item);
+      }
     },
   };
 }

@@ -44,13 +44,12 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
                 &job.execution.worktree, path,
                 "a dependency must take over its parent's directory"
             );
-            assert!(job.inherit_workspace);
+            assert!(job.inherits_workspace());
         }
         let root_dir = runtime.root.clone();
         let result = perform(
             &job,
             &root_dir,
-            &[],
             |_| {},
             |head| {
                 runtime.emit(EventKind::Prepared {
@@ -96,13 +95,12 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     assert_ne!(reply.execution.worktree, path.to_string_lossy());
     assert_ne!(Some(reply.execution.before.clone()), terminal_head);
     assert_ne!(reply.execution.session_id, old_session);
-    assert_eq!(reply.session_fork.as_ref().unwrap().session_id, old_session);
-    assert!(!reply.inherit_workspace);
+    assert_eq!(reply.fork_source().unwrap().session_id, old_session);
+    assert!(!reply.inherits_workspace());
     let root_dir = runtime.root.clone();
     let result = perform(
         &reply,
         &root_dir,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {
@@ -266,9 +264,9 @@ fn graph_followup_forks_the_producer_and_invalidates_only_its_descendants() {
     let mut child = runtime.jobs().unwrap().remove(0);
     assert_eq!(child.execution.node, "child");
     assert_eq!(child.execution.worktree, parent.worktree);
-    assert!(child.inherit_workspace);
+    assert!(child.inherits_workspace());
     assert_ne!(child.execution.session_id, parent.session_id);
-    assert!(child.resume_execution_id.is_none() && child.session_fork.is_none());
+    assert!(child.session_origin().is_none() && child.fork_source().is_none());
     prepare_edit_job(&mut runtime, &mut child);
     let child_head = finish_retained_turn(&mut runtime, &child);
     // The child owns the checkout, not the parent's conversation.
@@ -284,11 +282,11 @@ fn graph_followup_forks_the_producer_and_invalidates_only_its_descendants() {
     let mut next = runtime.jobs().unwrap().remove(0);
     assert_eq!(next.execution.node, "parent");
     assert_eq!(next.task, "continue parent");
-    assert!(next.resume_execution_id.is_none());
+    assert!(next.session_origin().is_none());
     assert_ne!(next.execution.session_id, parent.session_id);
-    assert_eq!(next.session_fork.as_ref().unwrap().id, parent.id);
+    assert_eq!(next.fork_source().unwrap().id, parent.id);
     assert_ne!(next.execution.worktree, child.execution.worktree);
-    assert!(!next.inherit_workspace);
+    assert!(!next.inherits_workspace());
     assert_eq!(Some(&next.execution.before), parent.after.as_ref());
     prepare_edit_job(&mut runtime, &mut next);
     let changed_parent = finish_prepared_turn(&mut runtime, &next, "updated");
@@ -330,10 +328,10 @@ fn graph_followup_on_missing_terminal_forks_its_own_history_from_the_sealed_resu
     assert_eq!(next.task, "continue task");
     assert_eq!(next.execution.before, head);
     assert_ne!(next.execution.worktree, previous.worktree);
-    assert!(!next.source_direct && !next.inherit_workspace && next.preserved_workspace.is_none());
+    assert!(!next.in_source() && !next.inherits_workspace() && next.retained_workspace().is_none());
     assert_ne!(next.execution.session_id, previous.session_id);
-    assert!(next.resume_execution_id.is_none());
-    let fork = next.session_fork.as_ref().unwrap();
+    assert!(next.session_origin().is_none());
+    let fork = next.fork_source().unwrap();
     assert_eq!(fork.node, previous.node);
     assert_eq!(fork.id, previous.id);
     assert_eq!(fork.session_id, previous.session_id);
@@ -604,9 +602,9 @@ fn feedback_delivers_review_bytes_to_source_and_resumes_only_owner_history() {
         .find(|job| job.execution.node == "owner")
         .unwrap();
     assert_eq!(rework.execution.session_id, owner_session);
-    assert_eq!(rework.resume_execution_id.as_ref(), Some(&owner_id));
-    assert!(rework.session_fork.is_none());
-    assert!(rework.source_direct);
+    assert_eq!(rework.session_origin(), Some(owner_id.as_str()));
+    assert!(rework.fork_source().is_none());
+    assert!(rework.in_source());
     assert_eq!(Path::new(&rework.execution.worktree), source.as_path());
     assert_eq!(rework.task, "Feedback:\nplease adjust");
     assert!(!rework.task.contains("<FEEDBACK>"));
@@ -653,17 +651,10 @@ fn completed_shadow_graph_intervention_accepts_source_changes() {
     runtime.approve().unwrap();
     let base = runtime.state.base.clone();
     for name in ["parent", "child"] {
-        let mut job = runtime.jobs().unwrap().remove(0);
-        assert_admitted_source(&mut runtime, &mut job);
-        let path = Path::new(&job.execution.worktree);
-        workspace::prepare(&source, path, &job.execution.before, &runtime.parents(name)).unwrap();
-        fs::write(path.join(format!("{name}.txt")), name).unwrap();
-        let head =
-            workspace::snapshot_node_for_run(path, &source, name, Some(&runtime.state.run_id))
-                .unwrap();
-        runtime
-            .finish(&job.execution, Ok((head, "completed".into())))
-            .unwrap();
+        let job = runtime.jobs().unwrap().remove(0);
+        assert_eq!(job.execution.node, name);
+        prepare_edit_job(&mut runtime, &job);
+        finish_prepared_turn(&mut runtime, &job, name);
     }
     runtime.jobs().unwrap();
     let publication = runtime.state.publication.clone().unwrap();
@@ -711,32 +702,18 @@ fn child_inherits_parent_files_with_a_fresh_task_and_session() {
     };
     let (_temp, source, mut runtime) = setup(true, graph);
     runtime.approve().unwrap();
-    let mut parent = runtime.jobs().unwrap().remove(0);
-    assert_admitted_source(&mut runtime, &mut parent);
+    let parent = runtime.jobs().unwrap().remove(0);
+    prepare_edit_job(&mut runtime, &parent);
     let path = Path::new(&parent.execution.worktree);
-    workspace::prepare(&source, path, &parent.execution.before, &[]).unwrap();
     fs::write(path.join("from-parent.txt"), "parent result").unwrap();
-    let head =
-        workspace::snapshot_node_for_run(path, &source, "parent", Some(&runtime.state.run_id))
-            .unwrap();
-    runtime
-        .finish(
-            &parent.execution,
-            Ok((head, "PRIVATE PARENT CONVERSATION".into())),
-        )
-        .unwrap();
+    let head = seal_test_result(&runtime, &parent, "parent");
+    runtime.finish(&parent.execution, Ok((head, "PRIVATE PARENT CONVERSATION".into()))).unwrap();
     let child = runtime.jobs().unwrap().remove(0);
     assert_ne!(child.execution.session_id, parent.execution.session_id);
     assert_eq!(child.execution.worktree, parent.execution.worktree);
     assert_eq!(child.task.trim(), "child task");
     let path = Path::new(&child.execution.worktree);
-    workspace::prepare(
-        &source,
-        path,
-        &child.execution.before,
-        &runtime.parents("child"),
-    )
-    .unwrap();
+    prepare_edit_job(&mut runtime, &child);
     assert_eq!(
         fs::read_to_string(path.join("from-parent.txt")).unwrap(),
         "parent result"

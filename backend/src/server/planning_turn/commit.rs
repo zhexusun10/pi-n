@@ -1,19 +1,23 @@
 //! Drain affected writers, then commit under the source and Run locks, in that order.
 use crate::model::RunPhase;
+use crate::runtime::{RevisionGate, RevisionPlan, RevisionPolicy};
 use super::*;
 use execution::Candidate;
+
+#[cfg(all(test, feature = "fixture"))]
+mod tests;
+
+enum PendingGraph {
+    Initial(Graph),
+    Revision(RevisionPlan),
+}
 
 pub(super) fn commit(
     lifecycle: &mut Lifecycle,
     turn: &Turn,
     candidate: Candidate,
 ) -> ApiResult<CapturedSnapshot> {
-    let Candidate { mut graph, metrics } = candidate;
-    // Resolve placement before revision analysis, including plans in which
-    // every node omitted the optional workspace field.
-    if turn.input.request.target.mode() == "graph" {
-        graph.normalize_workspaces(turn.input.request.config.isolated_workspaces_enabled);
-    }
+    let Candidate { graph, metrics } = candidate;
     let mut summary = PlanningSummary {
         status: Some("success".into()),
         total_planning_duration: turn.input.started.elapsed().as_secs_f64(),
@@ -34,9 +38,14 @@ pub(super) fn commit(
         summary.roles.insert("planner".into(), m);
     }
 
-    if !turn.input.kind.initial() {
-        drain_revision(lifecycle, &graph)?;
-    }
+    let change = if turn.input.kind.initial() {
+        PendingGraph::Initial(graph)
+    } else {
+        let plan = RevisionPlan::prepare(graph, &lifecycle.owner, &turn.input.request.config)?;
+        let service = lifecycle.service.clone();
+        drain_revision(lifecycle, &plan, service.runtime.lock()?)?;
+        PendingGraph::Revision(plan)
+    };
     let (snapshot, prune, repository) = {
         let _source = turn.input.source.lock()?;
         let mut runtime = lifecycle.service.runtime.lock()?;
@@ -48,7 +57,7 @@ pub(super) fn commit(
                 "Delivery changed while the Planner was reviewing it.",
             ));
         }
-        apply(&mut runtime, &turn.input, graph, &summary)?;
+        apply(&mut runtime, &turn.input, change, &summary)?;
         let repository = if runtime.state.phase == RunPhase::Completed
             && !runtime.is_serial()
             && !lifecycle.service.driving.load(Ordering::SeqCst)
@@ -63,7 +72,7 @@ pub(super) fn commit(
             repository,
         )
     };
-    lifecycle::prune_snapshots(prune);
+    RunLifecycle::prune_snapshots(prune);
     if let Some(repository) = repository {
         reclaim_source_snapshot(&lifecycle.service, &repository);
     }
@@ -78,78 +87,80 @@ fn check_owner(runtime: &Runtime, lifecycle: &Lifecycle) -> ApiResult<()> {
     lifecycle.check_cancelled()
 }
 
-fn drain_revision(lifecycle: &mut Lifecycle, graph: &Graph) -> ApiResult<()> {
-    let service = lifecycle.service.clone();
-    let mut validated = false;
+fn drain_revision(
+    lifecycle: &mut Lifecycle,
+    plan: &RevisionPlan,
+    mut runtime: std::sync::MutexGuard<'_, Runtime>,
+) -> ApiResult<()> {
+    let changed = runtime.revision_barrier.changed.clone();
     loop {
-        let mut runtime = service.runtime.lock()?;
         check_owner(&runtime, lifecycle)?;
-        if !runtime.state.approved {
-            return Ok(());
-        }
-        match runtime.state.phase {
-            // An admitted handoff owns this phase. Never pause the publication
-            // merger, and never hold either lock across the wait.
-            RunPhase::Publishing | RunPhase::Merging => validated = false,
-            RunPhase::PublicationFailed => {
+        match plan.gate(&runtime)? {
+            RevisionGate::Ready(_) => return Ok(()),
+            RevisionGate::WaitForPublication => {
+                // Files may already be installed even though the final
+                // SQLite commit is unconfirmed. No worker remains to wake us.
+                if !lifecycle.service.driving.load(Ordering::SeqCst) {
+                    return Err(ApiError::conflict(
+                        "Publication outcome is unconfirmed; restart to verify it before revising the graph",
+                    ));
+                }
+            }
+            RevisionGate::PublicationFailed => return Err(ApiError::conflict(
+                "Batch publication failed during planning; retry publication before revising the graph",
+            )),
+            RevisionGate::UnconfirmedWriter => {
+                // Do not undo a scheduling hold when the writer's terminal
+                // could not be persisted. Recovery must decide its outcome.
+                lifecycle.pause_for_revision(&mut runtime)?;
+                lifecycle.retain_revision_pause();
                 return Err(ApiError::conflict(
-                    "Batch publication failed during planning; retry publication before revising the graph",
+                    "Cannot confirm an affected writer's result; restart to recover before revising the graph",
                 ));
             }
-            _ => {
-                if !validated {
-                    // An invalid edit must not interrupt workers on the committed graph.
-                    runtime.validate_feedback_revision(graph)?;
-                    runtime.validate_published_nodes(graph)?;
-                    compiler::compile(graph, true)
-                        .map_err(|errors| serde_json::to_string(&errors).unwrap_or_default())?;
-                    validated = true;
-                }
-                if !runtime.revision_writers_active(&runtime.revision_affected(graph)) {
-                    return Ok(());
-                }
-                lifecycle.pause_for_revision(&mut runtime)?;
-            }
+            RevisionGate::DrainWriters => lifecycle.pause_for_revision(&mut runtime)?,
         }
-        drop(runtime);
-        thread::sleep(std::time::Duration::from_millis(50));
+        // Checking the gate and entering wait share one Run lock with
+        // commits, Stop and driver retirement. No source lock is held.
+        runtime = changed.wait(runtime)?;
     }
 }
 
 fn apply(
     runtime: &mut Runtime,
     input: &Admitted,
-    graph: Graph,
+    change: PendingGraph,
     summary: &PlanningSummary,
 ) -> ApiResult<()> {
     let request = &input.request;
     // A settings save during Pi execution must decide this draft's approval.
     let auto_approve = saved_auto_approve(runtime).unwrap_or(request.config.auto_approve);
-    let id = summary.planning_id.clone();
-    if input.kind.initial() {
-        let mut config = request.config.clone();
-        config.auto_approve = auto_approve;
-        runtime.create_with_planning(
-            runtime.state.original_goal.clone(),
-            graph,
-            config,
-            Some(id),
-            Some(summary.clone()),
-        )?;
-        let images = if request.target.mode() == "serial" {
-            request.images.clone()
-        } else {
-            None
-        };
-        runtime.set_route_with_images(request.target.mode(), images)?;
-    } else if runtime.state.approved {
-        runtime.commit_graph_revision(
-            graph,
-            summary,
-            (input.kind == TurnKind::Review).then_some(auto_approve),
-        )?;
-    } else {
-        runtime.update_draft_graph(graph, id, summary.clone())?;
+    match change {
+        PendingGraph::Initial(graph) => {
+            let mut config = request.config.clone();
+            config.auto_approve = auto_approve;
+            runtime.create_with_planning(
+                runtime.state.original_goal.clone(),
+                graph,
+                config,
+                Some(summary.planning_id.clone()),
+                Some(summary.clone()),
+            )?;
+            let images = if request.target.mode() == "serial" {
+                request.images.clone()
+            } else {
+                None
+            };
+            runtime.set_route_with_images(request.target.mode(), images)?;
+        }
+        PendingGraph::Revision(plan) => {
+            let policy = if input.kind == TurnKind::Review {
+                RevisionPolicy::Review { auto_approve }
+            } else {
+                RevisionPolicy::Edit
+            };
+            plan.commit(runtime, summary.clone(), policy)?;
+        }
     }
     lifecycle::approve_committed(runtime, request.target.mode(), auto_approve)
 }

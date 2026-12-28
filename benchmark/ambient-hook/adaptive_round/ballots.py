@@ -21,14 +21,10 @@ CACHE = ROOT / ".tmp/ambient-adapt/ballots"
 META, ROWS, VOTES = (HERE / name for name in ("meta.json", "rows.jsonl", "votes.jsonl"))
 
 
-def inputs(archived=False):
+def inputs():
     """Bind the original scoring protocol, model guard and the new case rubrics."""
     paths = [Path(__file__).resolve(), *(ADAPTIVE / name for name in ("suite.py", "relay.py", "authority.py"))]
-    def source(p):
-        if archived and p.name in ("suite.py","ballots.py"):
-            return HERE/"frozen"/(p.name+".txt")
-        return p
-    return {**astra_inputs(), **{p.relative_to(ROOT).as_posix(): digest(source(p)) for p in paths}}
+    return {**astra_inputs(), **{p.relative_to(ROOT).as_posix(): digest(p) for p in paths}}
 
 
 def read_rows(path):

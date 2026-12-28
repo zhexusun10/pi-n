@@ -13,24 +13,18 @@ import judge_astra
 import results_flex as flex
 from challenges import CLARIFY, OPEN
 from sample import digest, load
+from archived_inputs import sampled_inputs
 
 ROWS = HERE / "rows.jsonl"
 VOTES = HERE / "votes.jsonl"
 INDEX = HERE / "archive.json"
 
 
-def archived_inputs():
-    hashes = inputs(archived=True)
-    for name in ("en.ts", "index.ts"):
-        hashes["src/i18n/"+name] = digest(HERE.parent/"frozen"/(name+".txt"))
-    return hashes
-
-
 # Compare only compatible arms. Use all the original receiver, response,
 # timing, job completeness and authorization checks in validate_rows.
-def verify(rows, meta, strict=True, partial=False):
-    with patch.multiple(flex, ARMS=ARMS, PROFILE=PROFILE, schedule=schedule, files=archived_inputs):
-        flex.validate_rows(rows, meta, strict, partial)
+def verify(rows, meta, strict=True, partial=False, *, input_source=inputs):
+    flex.validate_rows(rows, meta, strict, partial, input_source=input_source,
+                       arms=ARMS, profile=PROFILE, schedule=schedule)
     require(meta["variants"]=={a:hashlib.sha256(guide(a).encode()).hexdigest() for a in ARMS},"variant mismatch")
     require(meta["observeSeconds"]==420,"observation limit")
     for r in rows:
@@ -117,9 +111,9 @@ def results(strict=False):
     require(all(index["hashes"][f.name]==digest(f) for f in (META,ROWS,VOTES)), "archive changed")
     require(index["judge"]["profile"]==meta["profile"] and index["judge"]["firstBase"]==meta["firstBase"],
             "judge registration")
-    if strict: require(judge_astra.inputs()==index["judge"]["inputs"], "judge changed")
+    if strict: require(sampled_inputs("astra_low:judge")==index["judge"]["inputs"], "judge changed")
     rows, votes = flex.read_lines(ROWS), flex.read_lines(VOTES)
-    verify(rows, meta, strict)
+    verify(rows, meta, strict, input_source=lambda: sampled_inputs("astra_low"))
     scores = judge_astra.ballots(rows, meta, votes)
     report = summarize(rows,scores)
     attempts = [t for v in votes for t in v["attempts"]]

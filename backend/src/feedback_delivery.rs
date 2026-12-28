@@ -28,7 +28,7 @@ fn receipt(root: &Path, id: &str) -> Result<(PathBuf, Option<fs::File>), String>
 }
 
 pub(in crate::runtime) fn record_feedback_input(root: &Path, job: &Job) -> Result<(), String> {
-    let input::Dispatch::Feedback(turn_id) = &job.dispatch else { return Ok(()) };
+    let Some(input::Dispatch::Feedback(turn_id)) = job.plan.input.turn() else { return Ok(()) };
     let id = &job.execution.id;
     let access = crate::process_control::session_access(&job.execution.session_id)?;
     let _gate = access.lock().map_err(|error| error.to_string())?;
@@ -46,10 +46,7 @@ pub(in crate::runtime) fn record_feedback_input(root: &Path, job: &Job) -> Resul
         std::time::Duration::from_secs(2),
     )?;
     crate::process_control::check_session_writer_stop(&job.execution.session_id)?;
-    let origin = job
-        .resume_execution_id
-        .as_deref()
-        .unwrap_or(&job.execution.id);
+    let origin = job.session_origin().unwrap_or(&job.execution.id);
     let directory = files::node_directory(root, origin)?;
     let cursor = match session_branch::find_session_file(&directory, &job.execution.session_id)? {
         Some(session) => {
@@ -208,9 +205,9 @@ mod tests {
             .unwrap();
         runtime.intervene("task", "Again").unwrap();
         let mut job = runtime.jobs().unwrap().remove(0);
-        assert_eq!(job.resume_execution_id.as_ref(), Some(&first.id));
+        assert_eq!(job.session_origin(), Some(first.id.as_str()));
         let id = &job.execution.id;
-        job.dispatch = input::Dispatch::Feedback(job.turn_id().unwrap().to_owned());
+        job.plan.input = plan::InputPlan::Prompt(input::Dispatch::Feedback(job.turn_id().unwrap().to_owned()));
         let evidence = runtime
             .root
             .join("sessions")

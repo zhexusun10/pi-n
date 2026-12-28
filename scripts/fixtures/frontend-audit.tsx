@@ -1,4 +1,4 @@
-import { fixtureConfig, runFixture, workerActivity } from "./run-snapshot.ts";
+import { fixtureConfig, planningActivity, runFixture, workerActivity } from "./run-snapshot.ts";
 import React, { useCallback, useState } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
@@ -322,7 +322,7 @@ function LatestScrollFixture() {
     if (layout === "thinking-card") return history + JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "thinking", thinking: content }] } }) + "\n";
     if (layout === "tool-card") return history + [
       { type: "tool_execution_start", toolCallId: "bottom-tool", toolName: "bash", args: { command: "echo bottom-card" } },
-      { type: "tool_execution_end", toolCallId: "bottom-tool", toolName: "bash", result: { content: [{ type: "text", text: content }], details: { exitCode: 0 } } },
+      { type: "tool_execution_end", toolCallId: "bottom-tool", toolName: "bash", isError: false, result: { content: [{ type: "text", text: content }], details: { exitCode: 0 } } },
     ].map(event => JSON.stringify(event) + "\n").join("");
     // Leave short replies in the middle so an upward fling can outrun the
     // estimated window even after the first measured rows seed its heights.
@@ -378,7 +378,8 @@ function PlannerRouteFixture() {
   audit.setPlannerRows = setItems;
   const [recoveringPlanningId, setRecoveringPlanningId] = React.useState<string>();
   audit.recoverPlanner = setRecoveringPlanningId;
-  const state: Snapshot = { ...emptySnapshot, runId: "planner-route", config, phase: "planning", paused: false, approved: true,
+  const state: Snapshot = { ...emptySnapshot, ...runFixture("planner-route", 1, planningActivity),
+    planningId: "route-plan", config, phase: "planning", paused: false, approved: true,
     planning: { planningId: "route-plan", status: "running", createdAt: 1, repository: "/mock", runId: "planner-route",
       ...plannerMetrics("route-session", 0) },
     originalGoal: "ROUTE_FLIP_GOAL", graph: { nodes: [], edges: [] },
@@ -386,7 +387,8 @@ function PlannerRouteFixture() {
       planning: { planningId: "route-plan", status: "running", createdAt: 1, roles: {}, totalPlanningDuration: 0, modelDuration: 0 } }] };
   return <div style={{ height: 800, display: "flex" }}>
     <GraphWorkbench {...workbenchDefaults} state={state} routeType={route}
-      effectiveMessages={messages} isPlanning plannerStream={{ ...workbenchDefaults.plannerStream, runId: "planner-route", stage: "planning", items, recoveringPlanningId }}
+      effectiveMessages={messages} isPlanning streamingPlanner plannerBase={state}
+      plannerStream={{ ...workbenchDefaults.plannerStream, runId: state.runId, planningId: state.planningId, stage: "planning", items, recoveringPlanningId }}
       config={config} active locked={false} pendingRequest={false}
       publishing={false} publicationFailed={false} nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
   </div>;
@@ -429,17 +431,23 @@ function PlannerHistoryOrderFixture() {
     planningId: `order-${name}`, status: "success", createdAt: (index + 1) * 100 + 10,
     goal: index ? `FOLLOW_${index}` : "ORDER_GOAL", roles: {}, totalPlanningDuration: 0, modelDuration: 0,
   }));
-  const state: Snapshot = { ...emptySnapshot, runId: "order-run", config, planType: "graph", phase: "completed", approved: true,
+  const state: Snapshot = { ...emptySnapshot, ...runFixture("order-run", turns.length), config, planType: "graph", phase: "completed", approved: true,
     planningId: turns.at(-1)!.planningId, planning: turns.at(-1),
     originalGoal: "ORDER_GOAL", graph: { nodes: [], edges: [] },
     events: turns.map((planning, index) => ({ type: index ? "graph_revised" : "created",
       sequence: index + 1, timestamp: planning.createdAt, planning_id: planning.planningId, planning })) };
-  const messages = ["ORDER_GOAL", "FOLLOW_1", "FOLLOW_2", "FOLLOW_3", "RECORDED_FOLLOW_UP", "UNSAVED_FOLLOW_UP"].map((text, index) => ({
-    id: `order-message-${index}`, role: "user" as const, text, timestamp: (index + 1) * 100, runId: state.runId,
+  const messages = turns.map(({ goal, planningId }, index) => ({
+    id: `order-message-${index}`, role: "user" as const, text: goal, timestamp: (index + 1) * 100,
+    runId: state.runId, plannerAttemptId: planningId,
   }));
+  const plannerSteerId = new URLSearchParams(location.search).get("steer")!;
   return <React.StrictMode><div style={{ height: "calc(100vh - 64px)", display: "flex" }}>
     <GraphWorkbench {...workbenchDefaults} state={state} routeType="graph"
-      effectiveMessages={messages} isPlanning={false}
+      effectiveMessages={[...messages,
+        { id: `msg-${plannerSteerId}`, role: "user", text: "RECORDED_FOLLOW_UP", runId: state.runId,
+          plannerAttemptId: state.planningId, plannerSteerId, plannerSteerStatus: "accepted" },
+        { id: "unsaved", role: "user", text: "UNSAVED_FOLLOW_UP", runId: state.runId },
+      ]} isPlanning={false}
       onAddManualNode={async () => true}
       config={config} active={false} locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
       nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
@@ -581,7 +589,7 @@ function CardPresentationFixture() {
       ? line({ type: "tool_execution_start", toolCallId: id, toolName: "bash", args: { command: "echo presentation" } })
       : line({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "Already generated reasoning" } });
     const completed = type === "tool"
-      ? line({ type: "tool_execution_end", toolCallId: id, toolName: "bash", result: { content: "completed" } })
+      ? line({ type: "tool_execution_end", toolCallId: id, toolName: "bash", isError: false, result: { content: "completed" } })
       : line({ type: "message_update", assistantMessageEvent: { type: "thinking_end", contentIndex: 0 } });
     setOutput(initial + (historical ? completed : ""));
     setVisible(true);
@@ -591,14 +599,14 @@ function CardPresentationFixture() {
       content: previous.content + " updated", args: { command: "echo updated" }, timestamp: Date.now() });
     setOutput(previous => previous + (type === "tool"
       ? line(settle
-        ? { type: "tool_execution_end", toolCallId: "presentation-tool", toolName: "bash", result: { content: "completed" } }
+        ? { type: "tool_execution_end", toolCallId: "presentation-tool", toolName: "bash", isError: false, result: { content: "completed" } }
         : { type: "tool_execution_start", toolCallId: "presentation-tool", toolName: "bash", args: { command: "echo updated" } })
       : line({ type: "message_update", assistantMessageEvent: { type: settle ? "thinking_end" : "thinking_delta", contentIndex: 0, delta: " updated" } })));
   };
   // A fast operation can start and finish inside the same polled JSONL chunk.
   audit.appendCompletedCard = () => setOutput(previous => previous + (type === "tool" ? [
     { type: "tool_execution_start", toolCallId: "next-tool", toolName: "bash", args: { command: "echo next" } },
-    { type: "tool_execution_end", toolCallId: "next-tool", toolName: "bash", result: { content: "completed" } },
+    { type: "tool_execution_end", toolCallId: "next-tool", toolName: "bash", isError: false, result: { content: "completed" } },
   ] : [
     { type: "message_start", message: { role: "assistant", content: [] } },
     { type: "message_update", assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "New reasoning" } },

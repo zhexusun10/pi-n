@@ -8,7 +8,7 @@ import { useWorkspaceFileScope, useWorkspaceImages } from "./WorkspaceImages";
 import { decorateFileLinks, FilePreviewContext } from "./markdownFileLinks";
 import { MarkdownImageStack } from "./MarkdownImageStack";
 import { decorateStatusIcons } from "./markdownStatusIcons";
-import { ImagePreviewModal, type PreviewImageItem } from "./modals/ImagePreviewModal";
+import { LazyImagePreviewModal, type PreviewImageItem } from "./modals/lazyDialogs";
 import { ImageContextMenu } from "./ui/ImageContextMenu";
 import type { ContextMenuAnchor } from "./ui/context-menu";
 import type { ImageActionTarget } from "../services/imageActions";
@@ -686,7 +686,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
             onClose={() => setImageMenu(null)}
           />
         )}
-        <ImagePreviewModal
+        <LazyImagePreviewModal
           images={previewState?.items ?? []}
           index={previewState?.index ?? null}
           onChangeIndex={(next) => setPreviewState((prev) => (prev ? { ...prev, index: next } : null))}

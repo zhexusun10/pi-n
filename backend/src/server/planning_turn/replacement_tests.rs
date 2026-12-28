@@ -270,7 +270,7 @@ fn planner_replacement_survives_unclaimed_and_claimed_restarts() {
         assert_eq!(input.request.images.as_ref().unwrap()[0].data, data);
         assert_eq!(input.request.literal_slash, compiled);
         let replay = preparation::prepare(&turn, input).unwrap();
-        let preparation::PlannerTask::User { text: task, literal_slash, .. } = replay.task(&turn).unwrap()
+        let task::PlannerTask::User { text: task, literal_slash, .. } = replay.task(&turn).unwrap()
             else { panic!("undelivered edit must prepare user input") };
         assert_eq!(literal_slash, compiled);
         assert!(task.contains("attachment-inputs") && task.ends_with(goal));
@@ -287,8 +287,7 @@ fn planner_replacement_survives_unclaimed_and_claimed_restarts() {
         // This retry stops after Pi persisted its user. A second retry must
         // continue that turn rather than sending its text/images twice.
         after(&[startup, delivered]);
-        let mut turn = turn;
-        recovery::record_failure(&mut turn, &replay, &ApiError::internal("interrupted"));
+        recovery::record_failure(&turn, &replay, "interrupted");
         drop(turn);
         drop(owner);
         let owner = reopen();
@@ -297,7 +296,7 @@ fn planner_replacement_survives_unclaimed_and_claimed_restarts() {
         assert!(resumed.continues_context());
         assert!(resumed.request.images.is_none());
         let resumed = preparation::prepare(&turn, resumed).unwrap();
-        assert!(matches!(resumed.task(&turn).unwrap(), preparation::PlannerTask::Continue));
+        assert!(matches!(resumed.task(&turn).unwrap(), task::PlannerTask::Continue));
         resumed.session(&turn).unwrap();
     }
 }
@@ -418,8 +417,8 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
                     line: &mut |_| {},
                 },
             )
-            .err()
-            .unwrap()
+            .map_err(api_transport::planning_error)
+            .unwrap_err()
             .1
             .unwrap();
         let retry = |id: &str| {

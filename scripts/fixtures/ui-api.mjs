@@ -112,7 +112,7 @@ export function routeFixtureApi(target, handler, { sessionUi = false, pendingOpe
         return fulfill({ json: { result: { workbenchSessionId: "home:" + randomUUID(), sessionBinding: randomUUID() } } });
       }
       assert.ok(workbenchSessionId?.startsWith("home:") && sessionBinding);
-      if (operation === "release") return fulfill({ json: { result: null } });
+      if (operation === "release" || operation === "prepare") return fulfill({ json: { result: null } });
       assert.equal(operation, "select");
       assert.ok(mode === "serial" || mode === "graph");
       return fulfill({ json: { result: { workbenchSessionId, sessionBinding: randomUUID() } } });

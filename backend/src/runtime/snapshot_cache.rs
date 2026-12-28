@@ -18,6 +18,56 @@ pub(super) struct ProjectionCache {
     full: RefCell<Option<Arc<Full>>>,
     base: Option<(String, Arc<BrowserBase>)>,
     output: Option<OutputCursor>,
+    // Only the unshown prefix of live executions needs a text cursor.
+    // This owns no log bytes or transport handles and is never replayed.
+    pub(super) replies: ReplyWakes,
+}
+
+#[derive(Default)]
+pub(super) struct ReplyWakes(std::collections::BTreeMap<String, crate::compact_transcript::InlineText>);
+
+impl ReplyWakes {
+    // Observe only committed output. This is a scheduling hint, not
+    // delivery evidence; partial or malformed records use normal batching.
+    pub(super) fn observe(&mut self, id: &str, bytes: usize, text: &str) -> bool {
+        if text.is_empty() { return false; }
+        if bytes == text.len() {
+            self.0.insert(id.to_owned(), Default::default());
+        }
+        let Some(cursor) = self.0.get_mut(id) else { return false };
+        for line in crate::transcript::record_lines(text) {
+            // Never deserialize tool payloads or large bodies just to
+            // prioritize a wake. Pi writes a complete JSONL frame at a time.
+            if line.len() > 128 * 1024 || !line.starts_with('{')
+                || !(line.contains("\"text_delta\"") || line.contains("\"message_end\""))
+            {
+                continue;
+            }
+            let Ok(event) = serde_json::from_str::<Value>(line) else { continue };
+            let visible = match crate::transcript::kind(&event) {
+                crate::transcript::Kind::MessageDelta => {
+                    let update = &event["assistantMessageEvent"];
+                    update["type"] == "text_delta" && update["delta"].as_str()
+                        .is_some_and(|delta| cursor.classify_delta(delta).0)
+                }
+                crate::transcript::Kind::MessageEnd => {
+                    let visible = cursor.visible_end(&event["message"]);
+                    *cursor = Default::default();
+                    visible
+                }
+                _ => false,
+            };
+            if visible {
+                self.finish(id);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn finish(&mut self, id: &str) {
+        self.0.remove(id);
+    }
 }
 
 // A command can serialize its captured state after releasing the Run lock.
@@ -236,6 +286,26 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_first_visible_committed_reply_bypasses_batching_per_execution() {
+        let mut wakes = ReplyWakes::default();
+        let delta = |text: &str| serde_json::json!({"type":"message_update",
+            "assistantMessageEvent":{"type":"text_delta","delta":text}}).to_string() + "\n";
+        let first = delta("<thi");
+        assert!(!wakes.observe("a", first.len(), &first));
+        let other = delta("other");
+        assert!(wakes.observe("b", other.len(), &other));
+        assert!(!wakes.observe("b", 2 * other.len(), &other));
+        assert!(!wakes.observe("a", 1024, &delta("nk>hidden</think>   ")));
+        assert!(wakes.observe("a", 2048, &delta("answer")));
+        assert!(!wakes.observe("a", 4096, &delta("more")));
+        let end = r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"only at end"}]}}"#;
+        assert!(wakes.observe("c", end.len(), end));
+        assert!(!wakes.observe("d", first.len(), &first));
+        wakes.finish("d");
+        assert!(wakes.0.is_empty());
+    }
 
     #[test]
     fn late_projection_cannot_seed_a_replacement_revision() {

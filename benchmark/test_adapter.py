@@ -39,6 +39,29 @@ class ProtocolHandler(BaseHTTPRequestHandler):
 '''
 
 
+def adapter_command(root, backend):
+    script = root / "backend.py"
+    script.write_text(backend, encoding="utf-8")
+    runner = Path(__file__).with_name("run.py")
+    if os.name == "nt":
+        # CreateProcess does not honor shebangs. Prefix only the Python fixture
+        # with its interpreter, keeping both inventory and HTTP as real children.
+        return [sys.executable, "-c", """
+import runpy, subprocess, sys
+sys.argv.pop(0)
+backend = sys.argv[2]
+spawn = subprocess.Popen
+def launch(args, *rest, **kwargs):
+    if args[0] == backend:
+        args = [sys.executable, *args]
+    return spawn(args, *rest, **kwargs)
+subprocess.Popen = launch
+runpy.run_path(sys.argv[0], run_name="__main__")
+""", str(runner), "--binary", str(script)]
+    script.chmod(0o755)
+    return [sys.executable, str(runner), "--binary", str(script)]
+
+
 class FakeClient:
     def __init__(self, initial, following=()):
         self.initial = initial
@@ -256,12 +279,8 @@ HTTPServer(('127.0.0.1',int(os.environ['PI_N_PORT'])),Handler).serve_forever()
 '''
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            binary = root / "backend.py"
-            binary.write_text(backend)
-            binary.chmod(0o755)
             (root / "instruction.txt").write_text("Build both features")
-            command = [sys.executable, str(Path(__file__).with_name("run.py")),
-                       "--binary", str(binary), "--repository", str(root),
+            command = [*adapter_command(root, backend), "--repository", str(root),
                        "--instruction-file", str(root / "instruction.txt"),
                        "--model", "openai/gpt-test", "--logs", str(root / "logs"),
                        "--timeout", "10"]
@@ -283,6 +302,7 @@ HTTPServer(('127.0.0.1',int(os.environ['PI_N_PORT'])),Handler).serve_forever()
             self.assertEqual(json.loads((root / "logs/snapshot.json").read_text())["runId"], "graph-run")
             self.assertTrue((root / "logs/trace-manifest.json").exists())
 
+    @unittest.skipUnless(os.name == "posix", "SIGTERM is uncatchable on Windows")
     def test_cancel_terminates_backend_without_detached_work(self):
         backend = FAKE_BACKEND + '''
 import time
@@ -302,13 +322,9 @@ HTTPServer(('127.0.0.1',int(os.environ['PI_N_PORT'])),Handler).serve_forever()
 '''
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            binary = root / 'backend.py'
-            binary.write_text(backend)
-            binary.chmod(0o755)
             (root / 'instruction.txt').write_text('task')
             process = subprocess.Popen([
-                sys.executable, str(Path(__file__).with_name('run.py')),
-                '--binary', str(binary), '--repository', str(root),
+                *adapter_command(root, backend), '--repository', str(root),
                 '--instruction-file', str(root / 'instruction.txt'),
                 '--model', 'openai/test', '--logs', str(root / 'logs'),
                 '--timeout', '80',
@@ -400,13 +416,9 @@ HTTPServer(('127.0.0.1',int(os.environ['PI_N_PORT'])),Handler).serve_forever()
 '''
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            binary = root / "backend.py"
-            binary.write_text(backend)
-            binary.chmod(0o755)
             (root / "instruction.txt").write_text("Actual Harbor instruction\n")
             result = subprocess.run([
-                sys.executable, str(Path(__file__).with_name("run.py")),
-                "--binary", str(binary), "--repository", str(root),
+                *adapter_command(root, backend), "--repository", str(root),
                 "--instruction-file", str(root / "instruction.txt"),
                 "--model", "openai/gpt-test", "--logs", str(root / "logs"),
                 "--timeout", "10",

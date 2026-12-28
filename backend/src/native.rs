@@ -3,7 +3,7 @@
 //! ordinary host processes (no per-agent sandbox). Bash keeps Pi's semantics.
 use crate::engine::PiRole;
 #[cfg(any(not(feature = "fixture"), test))]
-use std::thread;
+use std::{sync::Arc, thread};
 use std::{
     cell::RefCell,
     fs,
@@ -19,6 +19,9 @@ use std::{
 
 static RUNTIME: OnceLock<Mutex<Option<crate::native_runtime_storage::NativeRuntime>>> =
     OnceLock::new();
+// One verified lease per backend, never replaced before shutdown. A real
+// launch can prime that lease while background cache seeding is queued.
+static RUNTIME_PRIMED: std::sync::Once = std::sync::Once::new();
 static RUNTIME_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn begin_shutdown() {
@@ -34,7 +37,13 @@ pub(crate) fn shutdown_runtime() {
     }
 }
 #[cfg(not(feature = "fixture"))]
-static RUNTIME_PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
+static RUNTIME_PREWARM: RuntimePrewarm = RuntimePrewarm::new();
+
+#[cfg(not(feature = "fixture"))]
+pub(crate) fn cancel_graph_prewarm() {
+    RUNTIME_PREWARM.cancel();
+    crate::engine::prewarm::imports::SDK.wake();
+}
 
 /// Prepare Graph's shared, verified engine copy before a Planner needs it.
 /// No project snapshots, sessions, tools or model calls are started here.
@@ -44,34 +53,67 @@ pub(crate) fn warm_graph_runtime(repository: PathBuf) {
         return;
     }
     crate::engine::with_compile_prewarm(|| {
-        schedule_runtime_prewarm(&RUNTIME_PREWARM_STARTED, move || {
+        RUNTIME_PREWARM.schedule(move |cancelled| {
+            use crate::engine::prewarm::imports::SDK;
+            let stopping = || cancelled.load(Ordering::Acquire)
+                || RUNTIME_SHUTTING_DOWN.load(Ordering::SeqCst) || RUNTIME_PRIMED.is_completed();
+            // Defer even the copy until roles have had first use of the CPU,
+            // but never reserve SDK capacity while waiting for another
+            // backend's filesystem lock or copying the installation.
+            let Some(start) = SDK.seed("GraphCopy", stopping) else { return Ok(()) };
+            drop(start);
             crate::workspace::validate_binding(&repository)?;
             require_graph_execution()?;
-            prepared_runtime().map(|_| ())
+            if stopping() { return Ok(()) }
+            with_verified_runtime(|_| ())?;
+            // Neither RUNTIME nor the filesystem lock is held while queued.
+            // A foreground caller can prime the same verified copy first.
+            let Some(_import) = SDK.seed("GraphRuntime", stopping) else { return Ok(()) };
+            with_verified_runtime(|root| {
+                if !stopping() { prime_once(root); }
+            })
         });
     });
 }
 
 #[cfg(any(not(feature = "fixture"), test))]
-fn schedule_runtime_prewarm(
-    started: &'static AtomicBool,
-    prepare: impl FnOnce() -> Result<(), String> + Send + 'static,
-) -> Option<thread::JoinHandle<()>> {
-    // Saving configuration and starting concurrent runs must not queue threads
-    // behind RUNTIME's expensive copy. A failure remains retryable; successful
-    // preparation is shared by all Graph executions in this backend process.
-    if started
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return None;
-    }
-    Some(thread::spawn(move || {
-        if let Err(error) = prepare() {
-            started.store(false, Ordering::SeqCst);
-            eprintln!("[Pi^n] Graph runtime prewarm unavailable: {error}");
+struct RuntimePrewarm(Mutex<Option<Arc<AtomicBool>>>);
+
+#[cfg(any(not(feature = "fixture"), test))]
+impl RuntimePrewarm {
+    const fn new() -> Self { Self(Mutex::new(None)) }
+
+    // Cancel queued work only. A real Graph owns its own demand and the
+    // verified lease belongs to the backend, not this scheduling token.
+    #[cfg(not(feature = "fixture"))]
+    fn cancel(&self) {
+        if let Some(cancelled) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            cancelled.store(true, Ordering::Release);
         }
-    }))
+    }
+
+    fn schedule(
+        &'static self,
+        prepare: impl FnOnce(&AtomicBool) -> Result<(), String> + Send + 'static,
+    ) -> Option<thread::JoinHandle<()>> {
+        let cancelled = {
+            let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if active.is_some() { return None; }
+            active.insert(Arc::new(AtomicBool::new(false))).clone()
+        };
+        Some(thread::spawn(move || {
+            if let Err(error) = prepare(&cancelled) {
+                // A previous generation must not clear a new one after
+                // Compile is hidden and immediately enabled again.
+                let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                if active.as_ref().is_some_and(|token| Arc::ptr_eq(token, &cancelled)) {
+                    *active = None;
+                    drop(active);
+                    eprintln!("[Pi^n] Graph runtime prewarm unavailable: {error}");
+                }
+            }
+        }))
+    }
 }
 
 pub fn require_graph_execution() -> Result<(), String> {
@@ -226,6 +268,28 @@ impl Drop for RuntimeKeySession {
 }
 
 pub(crate) fn prepared_runtime() -> Result<PathBuf, String> {
+    with_verified_runtime(|root| {
+        if !RUNTIME_PRIMED.is_completed() {
+            #[cfg(not(feature = "fixture"))]
+            let _startup = crate::engine::prewarm::imports::SDK.foreground();
+            prime_once(root);
+        }
+        root.to_owned()
+    })
+}
+
+// Only the verified lease is required. A failed or timed-out cache seed
+// must neither invalidate it nor be retried on each actual Graph launch.
+fn prime_once(root: &Path) {
+    RUNTIME_PRIMED.call_once(|| {
+        if let Err(error) = prime_runtime_cache(root) {
+            eprintln!("[Pi^n] Native runtime cache preparation unavailable: {error}");
+        }
+        eprintln!("[Pi^n] Shared Graph runtime ready: {}", host_path(root).display());
+    });
+}
+
+fn with_verified_runtime<T>(use_runtime: impl FnOnce(&Path) -> T) -> Result<T, String> {
     let mut cached = RUNTIME
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -242,7 +306,7 @@ pub(crate) fn prepared_runtime() -> Result<PathBuf, String> {
         {
             return Err("Pi runtime changed; restart Piⁿ before launching another Graph".into());
         }
-        return Ok(runtime.directory.clone());
+        return Ok(use_runtime(&runtime.directory));
     }
     let installation = installation_root()
         .canonicalize()
@@ -274,51 +338,35 @@ pub(crate) fn prepared_runtime() -> Result<PathBuf, String> {
         },
     )?;
     drop(session);
-    let root = runtime.directory.clone();
-    // Cache population is host-owned. Private processes can read these files
-    // through the existing read-only engine mount/profile without sharing
-    // writable temp directories or trusting a session's verification stamp.
-    if let Err(error) = prime_runtime_cache(&root) {
-        eprintln!("[Pi^n] Native runtime cache preparation unavailable: {error}");
-    }
-    eprintln!(
-        "[Pi^n] Shared Graph runtime ready: {}",
-        host_path(&root).display()
-    );
-    *cached = Some(runtime);
-    Ok(root)
+    Ok(use_runtime(&cached.insert(runtime).directory))
 }
 
 fn prime_runtime_cache(engine: &Path) -> Result<(), String> {
     let mut command = Command::new(trusted_node()?);
+    // Like a spare, the cache writer belongs to this installation, not
+    // the session or execution contract of a parent Pi process.
+    crate::engine::bind_session_environment(&mut command, &[]);
     command
         .arg(host_path(&engine.join("engine/entrypoint.mjs")))
         .arg("--pi-n-prepare-runtime-cache")
         .current_dir(host_path(engine))
-        .env("PI_CODING_AGENT_DIR", host_path(&agent_dir()?))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .env("PI_CODING_AGENT_DIR", host_path(&agent_dir()?));
     clear_git_environment(&mut command);
     bind_trusted_git(&mut command)?;
     bind_baseline_context(&mut command);
     bind_runtime_cache(&mut command, engine);
-    crate::process_control::configure_command(&mut command);
-    let output = crate::process_control::with_owner("native-runtime", || {
-        let mut child = command.spawn().map_err(|error| error.to_string())?;
-        let tree = crate::process_control::track(&child).inspect_err(|_| {
-            let _ = child.kill();
-            let _ = child.wait();
-        })?;
-        if RUNTIME_SHUTTING_DOWN.load(Ordering::SeqCst) {
-            tree.terminate();
-        }
-        child.wait_with_output().map_err(|error| error.to_string())
-    })?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    run_cache_writer(command, Duration::from_secs(30))
+}
+
+fn run_cache_writer(command: Command, timeout: Duration) -> Result<(), String> {
+    if RUNTIME_SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return Err("Backend is shutting down".into());
     }
-    Ok(())
+    // Only the host's cache writer is a disposable probe. Bound both the
+    // process tree and inherited pipes while holding RUNTIME and SDK capacity.
+    crate::process_control::with_owner("native-runtime", || {
+        crate::environment::controlled_probe_output(command, Instant::now() + timeout).map(|_| ())
+    })
 }
 
 fn bind_runtime_cache(command: &mut Command, engine: &Path) {
@@ -1180,6 +1228,17 @@ pub(crate) fn bind_trusted_git(command: &mut Command) -> Result<(), String> {
     Ok(())
 }
 
+// Both a published result and the accelerator proof launch a bound result
+// program, not a Pi session. Install the contract before environment binding.
+pub(crate) fn bind_result_program(command: &mut Command, repository: &Path, cwd: &Path) {
+    crate::engine::bind_session_environment(command, &[]);
+    command.arg("--pi-n-run-result")
+        .env("PI_N_MODE", "result")
+        .env("PI_N_EXECUTION_KIND", "graph")
+        .env("PI_N_WORKSPACE_ROOT", host_path(cwd))
+        .env("PI_N_ORIGINAL_ROOT", host_path(repository));
+}
+
 pub fn execution_command(
     role: PiRole,
     repository: &Path,
@@ -1509,10 +1568,10 @@ mod tests {
     #[test]
     fn graph_prewarm_is_async_single_flight_and_retries_after_failure() {
         use std::{sync::mpsc, time::Duration};
-        static STARTED: AtomicBool = AtomicBool::new(false);
+        static PREWARM: RuntimePrewarm = RuntimePrewarm::new();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let worker = schedule_runtime_prewarm(&STARTED, move || {
+        let worker = PREWARM.schedule(move |_| {
             entered_tx.send(()).unwrap();
             release_rx.recv().unwrap();
             Err("test preparation failure".into())
@@ -1521,17 +1580,72 @@ mod tests {
         // Scheduling returned while preparation is still blocked. Repeated
         // config saves/requests neither wait nor launch another copy.
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(schedule_runtime_prewarm(&STARTED, || panic!("duplicate preparation")).is_none());
+        assert!(PREWARM.schedule(|_| panic!("duplicate preparation")).is_none());
         release_tx.send(()).unwrap();
         worker.join().unwrap();
-        assert!(!STARTED.load(Ordering::SeqCst));
+        PREWARM.schedule(|_| Ok(())).unwrap().join().unwrap();
+        assert!(PREWARM.schedule(|_| panic!("already prepared")).is_none());
+    }
 
-        schedule_runtime_prewarm(&STARTED, || Ok(()))
-            .unwrap()
-            .join()
-            .unwrap();
-        assert!(STARTED.load(Ordering::SeqCst));
-        assert!(schedule_runtime_prewarm(&STARTED, || panic!("already prepared")).is_none());
+    #[cfg(not(feature = "fixture"))]
+    #[test]
+    fn graph_prewarm_cancels_queued_import_without_disarming_replacement() {
+        use crate::engine::prewarm::imports::SDK;
+        use std::sync::mpsc;
+        static PREWARM: RuntimePrewarm = RuntimePrewarm::new();
+        let busy = SDK.foreground();
+        let (entered, queued) = mpsc::channel();
+        let (done, cancelled) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let old = PREWARM.schedule(move |token| {
+            let permit = SDK.seed("GraphRuntime", || {
+                let _ = entered.send(());
+                token.load(Ordering::Acquire)
+            });
+            assert!(permit.is_none(), "cancelled cache writer was admitted");
+            done.send(()).unwrap();
+            wait.recv_timeout(timeout).unwrap();
+            Err("old preparation failed".into())
+        }).unwrap();
+        queued.recv_timeout(timeout).unwrap();
+        PREWARM.cancel();
+        SDK.wake();
+        cancelled.recv_timeout(timeout).unwrap();
+        PREWARM.schedule(|_| Ok(())).unwrap().join().unwrap();
+        resume.send(()).unwrap();
+        old.join().unwrap();
+        assert!(PREWARM.schedule(|_| panic!("replacement was lost")).is_none());
+        drop(busy);
+    }
+
+    #[test]
+    fn cache_writer_deadline_bounds_a_wedged_process() {
+        const CHILD: &str = "PI_N_TEST_WEDGED_CACHE_WRITER";
+        if std::env::var_os(CHILD).is_some() {
+            thread::sleep(Duration::from_secs(10));
+            return;
+        }
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "native::tests::cache_writer_deadline_bounds_a_wedged_process"])
+            .env(CHILD, "1");
+        let start = Instant::now();
+        let error = run_cache_writer(command, Duration::from_millis(250)).unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn result_launch_sets_current_contract_and_clears_parent_identity() {
+        let mut command = Command::new("node");
+        command.env("PI_N_EXECUTION_CONTRACT", "outer").env("PI_N_ACTIVE_RUN_ID", "outer");
+        bind_result_program(&mut command, Path::new("repo"), Path::new("work"));
+        assert_eq!(command.get_args().next().unwrap(), "--pi-n-run-result");
+        let env = command.get_envs().collect::<std::collections::HashMap<_, _>>();
+        let get = |key: &str| env[std::ffi::OsStr::new(key)].and_then(|value| value.to_str());
+        assert_eq!(get("PI_N_EXECUTION_CONTRACT"), Some(crate::execution_contract::binding()));
+        assert_eq!(get("PI_N_MODE"), Some("result"));
+        assert_eq!(get("PI_N_ACTIVE_RUN_ID"), None);
     }
 
     #[test]

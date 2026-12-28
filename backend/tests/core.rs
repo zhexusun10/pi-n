@@ -1165,8 +1165,8 @@ fn pause_drains_and_intervention_preserves_history() {
     // The new private workspace forks the original conversation.
     assert_ne!(follow_up.execution.session_id, job.execution.session_id);
     assert_ne!(follow_up.execution.worktree, job.execution.worktree);
-    assert!(follow_up.resume_execution_id.is_none());
-    let source = follow_up.session_fork.as_ref().unwrap();
+    assert!(follow_up.session_origin().is_none());
+    let source = follow_up.fork_source().unwrap();
     assert_eq!(source.id, job.execution.id);
     assert_eq!(source.session_id, job.execution.session_id);
     assert_eq!(runtime.state.nodes["frontend"].pending_messages.len(), 1);
@@ -1189,7 +1189,7 @@ fn pause_drains_and_intervention_preserves_history() {
     assert!(frontend.task.starts_with("Implement frontend"));
     assert!(frontend.task.contains("Use Svelte"));
     assert!(!frontend.task.contains("Switch to React"));
-    assert!(frontend.resume_execution_id.is_none());
+    assert!(frontend.session_origin().is_none());
     assert!(runtime.state.nodes["frontend"].pending_messages.is_empty());
 }
 
@@ -1338,9 +1338,8 @@ fn actual_shared_source_parallel_and_feedback_fixture_complete() {
             .into_iter()
             .map(|job| {
                 let root = runtime.root.clone();
-                let parents = runtime.parents(&job.execution.node);
                 thread::spawn(move || {
-                    let result = perform(&job, &root, &parents, |_| {}, |_| Ok(()));
+                    let result = perform(&job, &root, |_| {}, |_| Ok(()));
                     (job.execution, result)
                 })
             })
@@ -1574,7 +1573,6 @@ fn human_resolved_workspace_is_imported_before_fresh_execution() {
     let result = perform(
         &job,
         &root,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {

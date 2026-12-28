@@ -1,14 +1,17 @@
 // Provider/Auth host: load the pinned Pi model runtime without the general SDK.
 import { createInterface } from "node:readline";
 import { ProviderAuthAdapter } from "./provider-auth-adapter.mjs";
-import { root, verifyRuntimeBaseline, flushRuntimeCompileCache } from "../scripts/pi-baseline.mjs";
+import { root, verifyRuntimeBaseline } from "../scripts/pi-baseline.mjs";
 import { configureAgentDir } from "./agent-dir.mjs";
 import type { ExtensionCommands } from "./extension-commands.ts";
 
 configureAgentDir();
 verifyRuntimeBaseline({ installationRoot: root });
 const { createProviderRuntime, getProviderDeviceId, getModelThinkingCapabilities } = await import("./pi-provider-compat.ts");
-flushRuntimeCompileCache();
+// The credential bridge is on the critical path for the first model
+// selection. Do not synchronously write hundreds of V8 files before it
+// can read stdin. The idle execution spare publishes shared SDK code;
+// this process still uses Node's normal compile cache on clean exit.
 
 let commandHost: ExtensionCommands | undefined;
 let commandHostLoading: Promise<ExtensionCommands> | undefined;

@@ -426,7 +426,7 @@ pub(in crate::engine) fn bind_session(
 // The backend can itself be started by a Pi tool or an idle command worker.
 // Never let that parent's session, command target or Planner endpoint select
 // the new execution. Install this request's bindings after clearing the old ones.
-pub(in crate::engine) fn bind_session_environment(
+pub(crate) fn bind_session_environment(
     command: &mut std::process::Command,
     environment: &[(&str, String)],
 ) {

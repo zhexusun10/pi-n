@@ -131,7 +131,7 @@ Designed for all-day engineering, Pi<sup>n</sup> lets **deep execution inspectio
 These improvements work with any model that supports Pi’s built-in Code Mode:
 
 - **Background execution.** The model can start scripts in the background. When you add instructions with Steer, Pi<sup>n</sup> can also move a running script to the background without stopping or restarting it. Pi<sup>n</sup> delivers the result automatically and wakes the model if it’s idle.
-- **On-demand tool discovery.** Pi’s prompt can make a lookup sound mandatory before a tool’s first use. Pi<sup>n</sup> tells the model to call familiar tools directly and look up only the information it needs. This can save unnecessary model requests.
+- **On-demand tool discovery.** With Pi’s original wording, `Before first use`, we repeatedly saw agents call `api()` to look up non-deferred tools even when the prompt already included their full declarations. The duplicate declarations took up space in the agent’s context window. Pi<sup>n</sup> changes the wording to `To discover tools` so agents can call tools directly and look up only what’s missing.
 
 #### OpenAI Responses: Smaller Tool Declarations
 

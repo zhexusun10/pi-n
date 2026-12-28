@@ -59,7 +59,7 @@ fn user_pause_resume_keeps_attempt_number_across_restarts() {
                     assert_eq!(next.execution.session_id, first.execution.session_id);
                     assert_eq!(next.execution.worktree, first.execution.worktree);
                     assert_eq!(next.is_continuation(), has_session);
-                    assert_eq!(next.initial_recovery, !has_session);
+                    assert_eq!(next.recovers_initial(), !has_session);
                     assert_eq!(next.task.is_empty(), has_session);
                     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
                     let mut checkpoint: Snapshot = serde_json::from_value(
@@ -316,7 +316,7 @@ fn direct_restart_after_prepared_only_reissues_an_unstarted_opening() {
             continue;
         }
         let retry = runtime.jobs().unwrap().remove(0);
-        assert!(retry.initial_recovery && !retry.is_continuation());
+        assert!(retry.recovers_initial() && !retry.is_continuation());
         assert_eq!(retry.execution.session_id, first.session_id);
         assert_eq!(retry.task, single().nodes[0].task);
         assert_eq!(retry.images, Some(images));
@@ -465,17 +465,17 @@ fn unknown_failure_continue_replays_and_retains_session_and_partial_work() {
         runtime.pause(false).unwrap();
         let retry = runtime.jobs().unwrap().remove(0);
         assert!(retry.is_continuation());
-        assert!(!retry.initial_recovery);
+        assert!(!retry.recovers_initial());
         assert!(retry.task.is_empty(), "do not invent or resend a user turn");
         assert_eq!(retry.execution.session_id, failed.execution.session_id);
         assert_eq!(retry.execution.worktree, failed.execution.worktree);
         assert_eq!(
-            retry.resume_execution_id.as_deref(),
+            retry.session_origin(),
             Some(failed.execution.id.as_str())
         );
         assert_ne!(retry.execution.id, failed.execution.id);
         if route == "graph" {
-            assert!(retry.preserved_workspace.is_some());
+            assert!(retry.retained_workspace().is_some());
         }
         assert_eq!(fs::read_to_string(partial).unwrap(), "do not discard");
         assert_eq!(runtime.state.executions[0].status, "failed");
@@ -591,17 +591,17 @@ fn unknown_startup_failure_without_a_session_restarts_the_initial_task() {
         assert!(runtime.state.can_resume());
         runtime.pause(false).unwrap();
         let retry = runtime.jobs().unwrap().remove(0);
-        assert!(retry.initial_recovery);
+        assert!(retry.recovers_initial());
         assert!(!retry.is_continuation());
         assert_eq!(retry.task, "self-contained task");
         assert_eq!(retry.execution.session_id, failed.execution.session_id);
         assert_eq!(retry.execution.worktree, failed.execution.worktree);
         assert_eq!(
-            retry.resume_execution_id.as_deref(),
+            retry.session_origin(),
             Some(failed.execution.id.as_str())
         );
         if route == "graph" {
-            assert!(retry.preserved_workspace.is_some());
+            assert!(retry.retained_workspace().is_some());
         }
         assert_eq!(fs::read_to_string(partial).unwrap(), "preserve");
     }
@@ -639,8 +639,8 @@ fn check_unstarted_private_followup(fork_created: bool) {
     runtime.cleanup_worktrees().unwrap();
     runtime.intervene("task", "the original follow-up").unwrap();
     let failed = runtime.jobs().unwrap().remove(0);
-    assert!(!failed.source_direct);
-    let first_anchor = failed.session_fork.as_ref().unwrap();
+    assert!(!failed.in_source());
+    let first_anchor = failed.fork_source().unwrap();
     let root = runtime.root.clone();
     if fork_created {
         crate::session_branch::fork_session(
@@ -674,24 +674,24 @@ fn check_unstarted_private_followup(fork_created: bool) {
         fs::rename(&parked, &file).unwrap();
     }
     let retry = runtime.jobs().unwrap().remove(0);
-    assert!(!retry.source_direct);
-    assert!(!retry.initial_recovery);
+    assert!(!retry.in_source());
+    assert!(!retry.recovers_initial());
     assert!(!retry.is_continuation());
     assert_eq!(retry.turn_id(), failed.turn_id());
     assert_eq!(retry.task, "the original follow-up");
     assert_eq!(retry.execution.worktree, failed.execution.worktree);
     assert_ne!(Path::new(&retry.execution.worktree), source.as_path());
     let fork = if fork_created {
-        assert!(retry.session_fork.is_none());
+        assert!(retry.fork_source().is_none());
         assert_eq!(
-            retry.resume_execution_id.as_deref(),
+            retry.session_origin(),
             Some(failed.execution.id.as_str())
         );
         root.join("sessions")
             .join(&failed.execution.id)
             .join(format!("pi_n_{}.jsonl", failed.execution.session_id))
     } else {
-        let anchor = retry.session_fork.as_ref().unwrap();
+        let anchor = retry.fork_source().unwrap();
         assert_eq!(anchor.id, original_id);
         crate::session_branch::fork_session(
             &root.join("sessions").join(&anchor.id),
@@ -753,12 +753,12 @@ fn unstarted_followup_in_an_existing_session_replays_only_its_original_instructi
         let mut runtime = Runtime::open(&root).unwrap();
         runtime.pause(false).unwrap();
         let retry = runtime.jobs().unwrap().remove(0);
-        assert!(!retry.initial_recovery);
+        assert!(!retry.recovers_initial());
         assert!(!retry.is_continuation());
         assert_eq!(retry.task, "the original follow-up");
         assert_eq!(retry.execution.session_id, first.execution.session_id);
         assert_eq!(
-            retry.resume_execution_id.as_deref(),
+            retry.session_origin(),
             Some(first.execution.id.as_str())
         );
     }
@@ -806,6 +806,7 @@ fn missing_feedback_fork_uses_the_target_session_and_original_instruction() {
     fs::remove_dir_all(&owner.worktree).unwrap();
     runtime
         .emit(EventKind::Invalidated {
+            prepared_session: None,
             nodes: vec!["owner".into()],
             target: "owner".into(),
             instruction: "apply the review".into(),
@@ -825,7 +826,7 @@ fn missing_feedback_fork_uses_the_target_session_and_original_instruction() {
         })
         .unwrap();
     let failed = runtime.jobs().unwrap().remove(0);
-    assert!(failed.session_fork.is_some());
+    assert!(failed.fork_source().is_some());
     runtime
         .finish(&failed.execution, Err("unknown startup failure".into()))
         .unwrap();
@@ -835,7 +836,7 @@ fn missing_feedback_fork_uses_the_target_session_and_original_instruction() {
     let mut runtime = Runtime::open(&root).unwrap();
     runtime.pause(false).unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
-    assert!(!retry.initial_recovery);
+    assert!(!retry.recovers_initial());
     assert!(!retry.is_continuation());
     assert_eq!(retry.task, "apply the review");
     assert!(
@@ -843,7 +844,7 @@ fn missing_feedback_fork_uses_the_target_session_and_original_instruction() {
         "current batches retain their own workspace"
     );
     assert_eq!(retry.execution.worktree, failed.execution.worktree);
-    let anchor = retry.session_fork.as_ref().unwrap();
+    let anchor = retry.fork_source().unwrap();
     assert_eq!(anchor.id, owner.id);
     crate::session_branch::fork_session(
         &root.join("sessions").join(&anchor.id),
@@ -978,7 +979,7 @@ fn pause_before_session_persisted_recovers_initial_task_despite_startup_output()
             }
             let next = runtime.jobs().unwrap().remove(0);
             assert!(
-                next.initial_recovery,
+                next.recovers_initial(),
                 "{route} (run_wide={run_wide}): startup-only output without a session file must recover the initial task"
             );
             assert!(!next.is_continuation());
@@ -1043,13 +1044,13 @@ fn unmanaged_composition_failure_can_retry_without_forking_a_missing_session() {
     assert_eq!(runtime.state.nodes["after"].status, "waiting");
     let mut retry = runtime.jobs().unwrap().remove(0);
     assert_eq!(retry.execution.node, "first");
-    assert!(retry.initial_recovery);
+    assert!(retry.recovers_initial());
     assert!(
-        retry.session_fork.is_none(),
+        retry.fork_source().is_none(),
         "a missing session cannot be forked"
     );
     assert_eq!(
-        retry.resume_execution_id.as_deref(),
+        retry.session_origin(),
         Some(first.id.as_str())
     );
     assert_eq!(retry.execution.session_id, first.session_id);
@@ -1067,7 +1068,6 @@ fn unmanaged_composition_failure_can_retry_without_forking_a_missing_session() {
     let result = perform(
         &retry,
         &root,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {

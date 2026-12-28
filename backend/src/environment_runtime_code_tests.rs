@@ -56,15 +56,14 @@ fn rooted_project_native_mismatch_is_rejected_before_missing_w_descriptor_recons
     let mut rewind = execution.clone();
     rewind.history_edit = true;
     rewind.execution.before = descriptor.result.code_ref.clone();
-    rewind.environment_input = Some(CompositeResult {
+    rewind.plan.environment.selected = Some(CompositeResult {
         launch_ref: stale.clone(),
         ..descriptor.result.clone()
     });
-    rewind.previous_environment_launch = Some(descriptor.result.launch_ref.clone());
+    rewind.plan.environment.previous_launch = Some(descriptor.result.launch_ref.clone());
     let error = perform(
         &rewind,
         &runtime.root,
-        &[],
         |_| {},
         |_| panic!("bad history input cannot prepare a writer"),
     )

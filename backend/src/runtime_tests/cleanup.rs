@@ -30,6 +30,25 @@ fn fixture_runs_remain_unmanaged_on_replay_and_approval() {
 
 #[cfg(not(feature = "fixture"))]
 #[test]
+fn missing_environment_input_is_rejected_before_private_checkout() {
+    let (_temp, _, mut runtime) = setup(true, single());
+    runtime.approve().unwrap();
+    let mut job = runtime.jobs().unwrap().remove(0);
+    assert!(job.config.environment.is_some() && !job.in_source());
+    assert!(job.plan.environment.selected.take().is_some());
+    let checkout = Path::new(&job.execution.worktree);
+    assert!(!checkout.exists());
+    let failure = perform(
+        &job, &runtime.root,
+        |_| panic!("missing environment reached Pi"),
+        |_| panic!("missing environment reached Prepared"),
+    ).unwrap_err();
+    assert!(failure.as_str().contains("Missing managed environment input"), "{failure}");
+    assert!(!checkout.exists(), "preflight must not compose an unusable checkout");
+}
+
+#[cfg(not(feature = "fixture"))]
+#[test]
 fn new_graph_runs_require_composite_evidence_and_retain_managed_workspaces() {
     let (_temp, source, mut runtime) = setup(true, single());
     let mut config = runtime.state.config.clone().unwrap();
@@ -58,7 +77,7 @@ fn new_graph_runs_require_composite_evidence_and_retain_managed_workspaces() {
     );
     assert!(runtime.state.environment_baseline.is_some());
     assert_eq!(jobs.len(), 4);
-    assert!(jobs.iter().all(|job| !job.source_direct && job.environment_input.is_some()));
+    assert!(jobs.iter().all(|job| !job.in_source() && job.plan.environment.selected.is_some()));
     let mut job = jobs.remove(0);
     assert_admitted_source(&mut runtime, &mut job);
     for other in jobs {

@@ -84,7 +84,6 @@ fn run_created_at_with(
     let result = perform(
         job,
         &root,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {
@@ -248,7 +247,6 @@ if (fs.readFileSync('working-env/marker', 'utf8') !== 'partial work') throw Erro
     let outcome = perform(
         &first,
         &root,
-        &[],
         |_| {},
         |head| runtime.emit(EventKind::Prepared {
             execution_id: first.execution.id.clone(),
@@ -262,7 +260,7 @@ if (fs.readFileSync('working-env/marker', 'utf8') !== 'partial work') throw Erro
     assert_eq!(fs::read_to_string(work.join("working-env/marker")).unwrap(), "partial work");
     runtime.intervene("A", "continue the partial work").unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
-    assert!(retry.preserve_failed_environment);
+    assert!(retry.plan.environment.preserve_failed);
     assert_eq!(retry.execution.worktree, first.execution.worktree);
     run(&mut runtime, &retry);
 
@@ -614,7 +612,7 @@ fn best_effort_bound_fanout_is_parallel_and_custom_prefixes_never_enter_git() {
         "parallel children retain independent slots while the parent is unpublished"
     );
     for branch in &branches {
-        let input = branch.environment_input.as_ref().unwrap();
+        let input = branch.plan.environment.selected.as_ref().unwrap();
         let bound = store(&runtime)
             .load_launch(&input.launch_ref)
             .unwrap()
@@ -636,7 +634,7 @@ fn best_effort_bound_fanout_is_parallel_and_custom_prefixes_never_enter_git() {
     assert!(branches.iter().all(|job| d.execution.worktree != job.execution.worktree),
         "a join must not overwrite a producer's private checkout");
     assert_eq!(
-        d.environment_input.as_ref().unwrap().selected_from,
+        d.plan.environment.selected.as_ref().unwrap().selected_from,
         vec!["B", "C"]
     );
     run(&mut runtime, &d);
@@ -668,7 +666,7 @@ fn best_effort_bound_fanout_is_parallel_and_custom_prefixes_never_enter_git() {
     );
     runtime.intervene("A", "A").unwrap();
     let followup = runtime.jobs().unwrap().remove(0);
-    assert!(!followup.source_direct && followup.config.environment.is_some());
+    assert!(!followup.in_source() && followup.config.environment.is_some());
     assert_ne!(Path::new(&followup.execution.worktree), source);
     run(&mut runtime, &followup);
     publish(&mut runtime, &source);
@@ -724,7 +722,7 @@ if(name!=='A') {
             Path::new(&job.execution.worktree),
             path
         ));
-        let input = job.environment_input.as_ref().unwrap();
+        let input = job.plan.environment.selected.as_ref().unwrap();
         assert_eq!(
             input.environment_ref, previous.environment_ref,
             "inherit the latest parent bytes, not the initial baseline"
@@ -1102,7 +1100,6 @@ if(name==='C') {
     let outcome = perform(
         &b,
         &data,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {
@@ -1162,7 +1159,7 @@ if(name==='C') {
     );
     let c = runtime.jobs().unwrap().remove(0);
     assert_eq!(
-        c.environment_input.as_ref().unwrap().launch_ref,
+        c.plan.environment.selected.as_ref().unwrap().launch_ref,
         second.launch_ref
     );
     run(&mut runtime, &c);
@@ -1444,7 +1441,6 @@ fn best_effort_ignored_input_corruption_fails_before_a_writer_or_reset() {
     let result = perform(
         &c,
         &runtime.root,
-        &[],
         |_| panic!("Agent must not run"),
         |_| panic!("view must not prepare"),
     );

@@ -2,6 +2,11 @@
 use super::*;
 use crate::compiler::RevisionDelta;
 
+mod revision;
+mod target;
+pub(crate) use target::{PlannerIntent, PlannerTargetError, PlannerTurnKind};
+pub(crate) use revision::{RevisionBarrier, RevisionGate, RevisionPlan, RevisionPolicy};
+
 impl Runtime {
     /// The first durable attempt selects a new Run. A retry is another
     /// attempt on the same Run and must leave workspace selection alone.
@@ -127,34 +132,6 @@ impl Runtime {
         }
         let invalidated = Some(self.draft_revision_invalidations(&graph)?);
         Ok(EventKind::DraftEdited { graph, config, invalidated })
-    }
-
-    pub fn update_draft_graph(
-        &mut self,
-        mut graph: Graph,
-        planning_id: String,
-        planning: PlanningSummary,
-    ) -> Result<(), String> {
-        if self.state.approved {
-            return self.revise_graph(graph, planning);
-        }
-        self.normalize_revision_workspaces(&mut graph);
-        self.validate_feedback_revision(&graph)?;
-        resolve_repository(
-            &self.root,
-            self.state.config.as_ref().ok_or("Missing config")?,
-        )?;
-        compile(&graph, true)
-            .map_err(|errors| serde_json::to_string(&errors).unwrap_or_default())?;
-        let invalidated = self.draft_revision_invalidations(&graph)?;
-        let graph = (graph != self.state.graph).then_some(graph);
-        self.emit(EventKind::GraphRevised {
-            graph,
-            planning_id,
-            planning,
-            invalidated,
-            source_head: None,
-        })
     }
 
     /// Replace only an unstarted node's task, without resetting the Run or its state.
@@ -296,7 +273,7 @@ impl Runtime {
             }
         }
         self.validate_manual_confirmations(&confirmation_scope, &request.confirmed_completed)?;
-        if self.revision_writers_active(&delta.affected) {
+        if self.revision_writers(&delta.affected).next().is_some() {
             return Err("Pause or wait for affected running nodes before adding this node".into());
         }
         if !self.state.approved {
@@ -573,92 +550,19 @@ impl Runtime {
     }
 
     /// Use the same writer set when draining a revision and when committing it.
-    pub(crate) fn revision_writers_active(&self, affected: &BTreeSet<String>) -> bool {
-        self.state
-            .executions
-            .iter()
-            .any(|execution| {
-                execution.status == "running" && self.affected_writer(&execution.node, affected)
-            })
-            || self.state.mergers.iter().any(|merger| {
-                merger.status == "running"
-                    && merger
-                        .node
-                        .strip_prefix("merge:")
-                        .is_none_or(|node| self.affected_writer(node, affected))
-            })
+    fn revision_writers<'a>(
+        &'a self, affected: &'a BTreeSet<String>,
+    ) -> impl Iterator<Item = &'a Execution> {
+        let nodes = self.state.executions.iter().filter(move |execution| {
+            execution.status == "running" && self.affected_writer(&execution.node, affected)
+        });
+        let mergers = self.state.mergers.iter().filter(move |merger| {
+            merger.status == "running" && merger.node.strip_prefix("merge:")
+                .is_none_or(|node| self.affected_writer(node, affected))
+        });
+        nodes.chain(mergers)
     }
 
-    /// Apply a planner revision without discarding unrelated work. The caller
-    /// must wait for any affected in-flight execution before replacing the graph.
-    pub fn revise_graph(&mut self, graph: Graph, planning: PlanningSummary) -> Result<(), String> {
-        self.commit_graph_revision(graph, &planning, None)
-    }
-
-    pub(crate) fn commit_graph_revision(
-        &mut self,
-        mut graph: Graph,
-        planning: &PlanningSummary,
-        review_auto_approve: Option<bool>,
-    ) -> Result<(), String> {
-        if self.result_writer_active() {
-            return Err("Wait for the published result to finish before revising the graph".into());
-        }
-        if !self.state.approved
-            || self.is_serial()
-            || self.state.phase.owns_publication()
-        {
-            return Err(
-                "Wait for active executions/publication before revising the approved graph".into(),
-            );
-        }
-        resolve_repository(
-            &self.root,
-            self.state.config.as_ref().ok_or("Missing config")?,
-        )?;
-        self.normalize_revision_workspaces(&mut graph);
-        self.validate_feedback_revision(&graph)?;
-        compile(&graph, true)
-            .map_err(|errors| serde_json::to_string(&errors).unwrap_or_default())?;
-        self.validate_published_nodes(&graph)?;
-        let delta = RevisionDelta::between(&self.state.graph, &graph);
-        if self.revision_writers_active(&delta.affected) {
-            return Err("Wait for affected running nodes or mergers before revising the graph".into());
-        }
-        // Commit the review's approval gate with its graph. If persisting the
-        // gate fails, the driver must never see new work under the old approval.
-        let review = if let Some(auto_approve) = review_auto_approve {
-            // The exact same graph delta determines rework and its approval.
-            let rework = graph.nodes.iter().any(|node| {
-                delta.affected.contains(&node.id)
-                    || self.state.nodes.get(&node.id).is_none_or(|state| state.status != "completed")
-            });
-            Some(EventKind::PlannerReviewFinished {
-                planning: planning.clone(),
-                approval_required: !auto_approve && rework,
-            })
-        } else {
-            None
-        };
-        // Retained workspaces keep their prepared inputs. Fresh snapshots
-        // capture the current source at dispatch, including Planner writes.
-        let mut events = vec![EventKind::GraphRevised {
-            graph: (graph != self.state.graph).then_some(graph),
-            planning_id: planning.planning_id.clone(),
-            planning: planning.clone(),
-            invalidated: delta.into_invalidated().into_iter().collect(),
-            source_head: None,
-        }];
-        events.extend(review);
-        self.emit_outputs(events)?;
-        if self.state.approved && !self.active() {
-            let _ = self.retire_idle_workspace_slots();
-        }
-        Ok(())
-    }
-
-    /// Synchronize this conversation's model selection to unstarted and failed
-    /// nodes. Never dispatch jobs, rewrite history, or touch another Run's settings.
     pub fn update_node_models(&mut self, config: &Config) -> Result<(), String> {
         if let Some(event) = self.model_update_event(config)? {
             self.emit(event)?;

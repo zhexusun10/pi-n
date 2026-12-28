@@ -18,6 +18,7 @@ pub(super) fn provider_failure(message: &str) -> ExecutionFailure {
     ExecutionFailure::provider(clean_model_error(message))
 }
 
+#[derive(Default)]
 pub(super) struct TurnOutcome {
     pub(super) final_text: String,
     pub(super) agent_error: Option<ExecutionFailure>,
@@ -63,8 +64,9 @@ pub(super) fn run_turn(
     let trace = crate::trace_enabled();
     let mut timing = trace.then(|| timing::Timing::new(request, binding));
     let channels = &mut host.channels;
-    let process_tree = &host.tree;
-    let child = host.child.as_mut();
+    #[cfg(not(feature = "fixture"))]
+    let mut startup = host.child.startup.take();
+    let (child, process_tree) = host.child.parts();
     let rpc_guard = &mut binding.guard;
     let rpc_agent = rpc_guard.is_some();
     let report_context = rpc_agent && !cfg!(feature = "fixture");
@@ -105,6 +107,21 @@ pub(super) fn run_turn(
                     ui.expire(sender);
                 }
             }
+        }
+        #[cfg(not(feature = "fixture"))]
+        if startup.is_some()
+            && (started.elapsed() >= prewarm::READINESS || channels.display.waiting_for_user())
+        {
+            // A turn can have no timeout. A silent extension must not
+            // prevent unrelated spares from being prepared indefinitely.
+            drop(startup.take());
+        }
+        #[cfg(not(feature = "fixture"))]
+        if host.source.as_ref().is_some_and(resident::SourceTurn::interrupted) {
+            // Hand the only RPC reader to settlement. It aborts inference
+            // and obtains a separate, correlated writer-retirement receipt.
+            agent_error = Some(ExecutionFailure::new(FailureKind::UserPaused, "Editing session history"));
+            break;
         }
         output_buffer.flush_due(&mut *on_output)?;
         let failed = delivery_failed || agent_error.is_some();
@@ -155,6 +172,10 @@ pub(super) fn run_turn(
                     raw_stdout.push(&line);
                 }
                 if let Some(current) = event.as_ref() {
+                    // The first RPC frame ends import priority, not the
+                    // model response, the attempt or the resident lifetime.
+                    #[cfg(not(feature = "fixture"))]
+                    drop(startup.take());
                     if current["type"] == "pi_n_bash_jobs" {
                         if allow_background {
                             if let Some((id, tool)) = background.update(current) {
@@ -492,8 +513,10 @@ pub(super) fn run_turn(
     })
 }
 
-/// Commit a finished turn: park a warm Serial shell, retain source Planner
-/// services after its worker exits, or reclaim the process boundary.
+const EMPTY_REPLY: &str = "Pi returned no final assistant text; check model authentication and CLI compatibility";
+
+/// Commit a finished turn: reuse a successful Direct writer, retire a
+/// failed or Compile source writer, or drain a workspace-bound process tree.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn finish_turn(
     request: &PiRequest<'_>,
@@ -506,93 +529,61 @@ pub(super) fn finish_turn(
     rpc_guard: Option<NodeRpcGuard>,
     outcome: TurnOutcome,
     managed: bool,
-    source_role: bool,
+    #[cfg(not(feature = "fixture"))] source: Option<resident::SourceTurn>,
     resource_generation: u64,
     operation: Option<&process_control::OperationControl>,
 ) -> Result<String, ExecutionFailure> {
     let phase = request.role.name();
-    let config = request.config;
-    let _ = config;
     let _ = resource_generation;
     drop(rpc_guard);
     let settled_response =
         outcome.settled && outcome.agent_error.is_none() && !outcome.final_text.trim().is_empty();
-    // A Serial (source-native) conversation stays resident: park the whole shell
-    // instead of terminating it, so the next turn reuses it and any service it
-    // started survives. Graph node agents are reclaimed below as before.
+    // A later failure cannot revoke a service started by an earlier turn.
+    // Only successful Direct turns may reuse their writer. Failed writers
+    // take the same one-way retirement path as replaced source writers.
+    #[cfg(feature = "fixture")]
+    let retain_services = false;
     #[cfg(not(feature = "fixture"))]
-    if source_role
-        && request.role == PiRole::NodeAgent
-        && request.session_id.is_some()
-        && settled_response
-        && process_control::check_current_owner_stop().is_ok()
-        && matches!(child.try_wait(), Ok(None))
-    {
-        let stale_resources = resource_generation != current_resource_generation()
-            || host::requires_fresh_binding(request);
-        if let Some(key) = serial_linger_key(request).filter(|key| {
-            if stale_resources {
-                return true;
+    let retain_services = source.as_ref().is_some_and(|turn| {
+        !outcome.timed_out && turn.take_back(&process_tree)
+    });
+    #[cfg(not(feature = "fixture"))]
+    if let Some(turn) = source.as_ref().filter(|_| retain_services && channels.rpc_sender.is_some()) {
+        if process_control::child_state(&mut child) != process_control::ChildState::Exited {
+            let run_id = turn.run();
+            let direct = request.binding.agent_kind == Some(AgentKind::Serial);
+            let pid = child.id();
+            let mut commands = idle::Commands::resident(&channels);
+            if !direct || !settled_response || resource_generation != current_resource_generation()
+                || host::requires_fresh_binding(request)
+            {
+                commands.retire_writer();
             }
-            let linger_owner = format!("linger:{}:{}", config.repository, key.session_id);
-            process_control::reassign_owner(&process_tree, &linger_owner).is_ok()
-        }) {
-            let owner = process_control::current_owner().unwrap_or_default();
-            let run_id = owner.split(":node:").next().unwrap_or(&owner).to_string();
-            // If extensions or auth changed while this turn was running, do not
-            // park the stale agent shell: close only the agent while preserving
-            // any background services it started.
-            if stale_resources {
-                on_output(format!(
-                    "{}\n",
-                    serde_json::json!({"type":"pi_n_process_exited", "pid":child.id(), "code":null, "exitObserved":false, "success":true, "timedOut":false, "parked":false, "phase":phase, "elapsedMs":started.elapsed().as_millis(), "firstOutputMs":outcome.first_output_ms, "timestamp":crate::model::now()})
-                ));
-                process_prewarm::warm_direct();
-                reclaim_agent_preserving_services(child, process_tree, channels, &run_id);
-                return Ok(outcome.final_text);
-            }
-            // Drain stdout/stderr directly into the void while parked so long-
-            // lived background dev servers cannot grow the channel unboundedly.
+            if !direct { commands.bind_attempt(request); }
             channels.parked.store(true, Ordering::Release);
             while channels.receiver.try_recv().is_ok() {}
+            let reusable = turn.settle(ParkedHost {
+                commands, process: ChildReaper::new(child, process_tree), channels, selection: serial_selection(request),
+                resource_generation, allow_lru: outcome.allow_lru, run_id: run_id.to_owned(),
+            });
+            if reusable { process_prewarm::warm_direct(); }
+            else { process_prewarm::request_for_turn(request, true); }
             on_output(format!(
                 "{}\n",
-                serde_json::json!({"type":"pi_n_process_exited", "pid":child.id(), "code":null, "exitObserved":false, "success":true, "timedOut":false, "parked":true, "phase":phase, "elapsedMs":started.elapsed().as_millis(), "firstOutputMs":outcome.first_output_ms, "timestamp":crate::model::now()})
+                serde_json::json!({"type":"pi_n_process_exited", "pid":pid, "code":null, "exitObserved":false, "success":settled_response, "timedOut":false, "parked":reusable, "phase":phase, "elapsedMs":started.elapsed().as_millis(), "firstOutputMs":outcome.first_output_ms, "timestamp":crate::model::now()})
             ));
-            on_output(format!(
-                "{}\n",
-                serde_json::json!({"type":"pi_n_session_parked", "pid":child.id(), "sessionId":request.session_id, "cwd":request.cwd, "runId":run_id, "timestamp":crate::model::now()})
-            ));
-            // Keep the unbound prewarm slot warm for the next *different* session.
-            process_prewarm::warm_direct();
-            lingering_pool().park(
-                key,
-                run_id.clone(),
-                ParkedSerial {
-                    commands: idle::Commands::resident(&channels),
-                    child,
-                    tree: process_tree.clone(),
-                    channels,
-                    selection: serial_selection(request),
-                    resource_generation,
-                    allow_lru: outcome.allow_lru,
-                    run_id,
-                },
-            );
+            if reusable {
+                on_output(format!(
+                    "{}\n",
+                    serde_json::json!({"type":"pi_n_session_parked", "pid":pid, "sessionId":request.session_id, "cwd":request.cwd, "runId":run_id, "timestamp":crate::model::now()})
+                ));
+            }
+            if let Some(error) = outcome.agent_error { return Err(error); }
+            if !settled_response { return Err(EMPTY_REPLY.into()); }
             return Ok(outcome.final_text);
         }
     }
-    // A source Planner has a per-turn RPC binding. A settled Direct agent can
-    // also exit on its own before parking. Neither should take a server with it.
-    let retain_services = source_role
-        && !managed
-        && settled_response
-        && request.session_id.is_some()
-        && (request.role == PiRole::Planner
-            || (request.role == PiRole::NodeAgent
-                && request.binding.agent_kind == Some(AgentKind::Serial)));
     // Close input and bound the wait for an extension/MCP ignoring stdin EOF.
-    let _ = source_role;
     // No more events can be consumed. Unblock a saturated pipe reader before
     // waiting for EOF, including a retained Planner service's inherited pipe.
     channels.parked.store(true, Ordering::Release);
@@ -622,7 +613,7 @@ pub(super) fn finish_turn(
         }
     }
     #[cfg(not(feature = "fixture"))]
-    if source_role {
+    if source.is_some() {
         process_prewarm::request_for_turn(request, true);
     }
     let input_broken_pipe_on_success = input_error.as_ref().is_some_and(|error| {
@@ -642,6 +633,13 @@ pub(super) fn finish_turn(
         process_tree.drain_for_handoff(drain_grace)?;
     }
     process_tree.mark_reaped_if_empty();
+    // An exited writer can leave a server holding either output pipe.
+    // Transfer it before any error return drops the last process boundary.
+    #[cfg(not(feature = "fixture"))]
+    if retain_services && source.as_ref().is_some_and(|turn| turn.retain_descendants(&process_tree))
+    {
+        eprintln!("[Pi^n] Retaining source {phase} background processes");
+    }
     on_output(format!(
         "{}\n",
         serde_json::json!({"type":"pi_n_process_exited", "pid":child.id(), "code":status.code(), "exitObserved":true, "stopSignalSent":process_tree.stop_signal_sent(), "success":status.success() && !outcome.timed_out && (input_error.is_none() || input_broken_pipe_on_success), "timedOut":outcome.timed_out, "phase":phase, "elapsedMs":started.elapsed().as_millis(), "firstOutputMs":outcome.first_output_ms, "timestamp":crate::model::now()})
@@ -682,14 +680,7 @@ pub(super) fn finish_turn(
         }
     }
     if outcome.final_text.trim().is_empty() {
-        return Err(
-            "Pi returned no final assistant text; check model authentication and CLI compatibility"
-                .into(),
-        );
-    }
-    #[cfg(not(feature = "fixture"))]
-    if retain_services && retain_source_services(request, &process_tree) {
-        eprintln!("[Pi^n] Retaining source {phase} background processes");
+        return Err(EMPTY_REPLY.into());
     }
     Ok(outcome.final_text)
 }

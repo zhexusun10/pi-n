@@ -55,13 +55,17 @@ def render(draft, arm, case):
 
 
 def metadata(binary):
-    import run
-    digest = lambda s: hashlib.sha256(s.encode()).hexdigest()
     inputs = life.inputs()
     del inputs['src/services/ambientHook.zh.txt']  # candidates below are independent of later product edits
     for path in [HERE/'PROTOCOL.md', Path(__file__), FINAL/'final_run.py', FINAL/'listeners.py', FINAL/'render.mjs',
                  frozen.PREVIOUS/'trials.py', frozen.PREVIOUS/'factors.py', ROOT/'backend/resources/ambient-hook/zh/history.md']:
-        inputs[path.relative_to(ROOT).as_posix()] = digest(path.read_text(encoding='utf8'))
+        inputs[path.relative_to(ROOT).as_posix()] = hashlib.sha256(path.read_text(encoding='utf8').encode()).hexdigest()
+    return registration(binary, inputs)
+
+
+def registration(binary, inputs):
+    import run
+    digest = lambda s: hashlib.sha256(s.encode()).hexdigest()
     return dict(profile=life.PROFILE, binary=binary, inputs=inputs, directSeconds=frozen.factors.LIMIT,
                 workers=len(ARMS), jobs=[list(j) for j in run.schedule(PAIRED, ARMS, 1)]
                 + [['read', case, 1] for case in EXTRA],

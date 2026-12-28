@@ -2,6 +2,11 @@
 use super::*;
 use crate::byte_channel;
 
+#[cfg(not(feature = "fixture"))]
+mod parked;
+#[cfg(not(feature = "fixture"))]
+pub(super) use parked::ParkedHost;
+
 type Frame = (bool, String);
 pub(super) type Pipe = byte_channel::Receiver<Frame>;
 
@@ -19,10 +24,10 @@ pub(super) fn requires_fresh_binding(request: &PiRequest<'_>) -> bool {
 /// teardown path. ChildReaper owns even a resumed process until settlement.
 pub(super) struct AgentHost {
     pub(super) child: ChildReaper,
-    pub(super) tree: process_control::ProcessTree,
     pub(super) channels: SessionChannels,
     pub(super) resource_generation: u64,
-    pub(super) source_role: bool,
+    #[cfg(not(feature = "fixture"))]
+    pub(super) source: Option<resident::SourceTurn>,
     pub(super) managed: bool,
 }
 
@@ -55,23 +60,37 @@ impl AgentHost {
         if let (Some(run), Some(session)) = (&request.binding.run_id, request.session_id) {
             self.channels.display.bind(run, (request.role != PiRole::Planner).then_some(session));
         }
-        let outcome = run_turn(request, &mut self, &mut turn, output)?;
+        // Local output/adapter failures must use the same ownership
+        // settlement as model failures. Do not unwind through ChildReaper.
+        let outcome = run_turn(request, &mut self, &mut turn, output)
+            .unwrap_or_else(|error| turn::TurnOutcome {
+                agent_error: Some(error.into()), ..Default::default()
+            });
+        let (child, tree) = self.child.into_parts();
         finish_turn(
             request,
             output,
             turn.timeout,
             turn.started,
-            self.child.into_inner(),
-            self.tree,
+            child,
+            tree,
             self.channels,
             turn.guard,
             outcome,
             self.managed,
-            self.source_role,
+            #[cfg(not(feature = "fixture"))]
+            self.source,
             self.resource_generation,
             operation,
         )
     }
+}
+
+#[cfg_attr(feature = "fixture", allow(dead_code))]
+pub(super) enum InitialInput<'a> {
+    Prompt,
+    ReservedDirect(&'a str),
+    Prepared,
 }
 
 /// Bind every launch strategy to this turn, never to a previous assignment
@@ -83,7 +102,7 @@ pub(super) fn start(
     pending: PendingRpcReplies,
     ui: Arc<Mutex<composer::CommandUi>>,
     initial_id: &str,
-    resume_command: bool,
+    initial: InitialInput<'_>,
 ) -> Result<NodeRpcGuard, String> {
     let (identity, run_id, revision_run_id) = if request.role == PiRole::Planner {
         let run = request.binding.run_id.as_deref();
@@ -124,17 +143,28 @@ pub(super) fn start(
 
     // Build large image payloads before locking. Never publish the handle
     // before its opening prompt is in the FIFO.
-    let mut prompt = if resume_command {
-        let turn_id = match request.task {
-            ExecutionInput::NodeTurn { turn_id, .. } => Some(turn_id),
-            _ => None,
-        };
-        crate::execution_contract::Command::ResidentOpening { accept: true, turn_id }.command()
-    } else {
-        serde_json::json!({"type":"prompt","message":mailbox::rpc_prompt(request.task)})
+    use crate::execution_contract::Command;
+    let mut prompt = match initial {
+        InitialInput::Prompt => serde_json::json!({"type":"prompt","message":mailbox::rpc_prompt(request.task)}),
+        InitialInput::ReservedDirect(reservation_id) => {
+            let ExecutionInput::NodeTurn { text, literal_slash, turn_id } = request.task else {
+                return Err("A reserved Direct input requires a node turn".into());
+            };
+            if request.binding.agent_kind != Some(AgentKind::Serial) {
+                return Err("A Direct reservation cannot be moved to another role".into());
+            }
+            Command::ReservedNodeTurn { reservation_id, text, literal: literal_slash, turn_id }.command()
+        }
+        InitialInput::Prepared => {
+            let turn_id = match request.task {
+                ExecutionInput::NodeTurn { turn_id, .. } => Some(turn_id),
+                _ => None,
+            };
+            Command::ResidentOpening { accept: true, turn_id }.command()
+        }
     };
     prompt["id"] = initial_id.into();
-    if let Some(images) = request.images.filter(|items| !resume_command && !items.is_empty()) {
+    if let Some(images) = request.images.filter(|items| !matches!(initial, InitialInput::Prepared) && !items.is_empty()) {
         prompt["images"] = crate::model::ImageAttachment::rpc_payload(images);
     }
     let command = prompt.to_string();
@@ -418,7 +448,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         let pending = PendingRpcReplies::default();
         let open = |initial| start(
-            &request, None, sender.clone(), pending.clone(), Default::default(), initial, false,
+            &request, None, sender.clone(), pending.clone(), Default::default(), initial, InitialInput::Prompt,
         );
         let guard = open("opening").unwrap();
         assert!(open("duplicate").is_err());
@@ -471,7 +501,7 @@ mod tests {
         request.session_dir = Path::new(&run);
         let (sender, receiver) = mpsc::channel();
         let open = |req: &PiRequest<'_>| start(
-            req, None, sender.clone(), Default::default(), Default::default(), "opening", false,
+            req, None, sender.clone(), Default::default(), Default::default(), "opening", InitialInput::Prompt,
         );
         assert!(open(&request).is_err());
         assert!(receiver.try_recv().is_err());

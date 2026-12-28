@@ -8,6 +8,7 @@ import { PassThrough } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { watchLibtestProgress } from './cargo.mjs';
+import { compileRuntime } from '../engine/headless/native-runtime.mjs';
 import { checkInventory, root, runSteps, sanitizedTestEnv } from './test.mjs';
 import { browserGate, suiteSteps } from './test-suites.mjs';
 
@@ -75,6 +76,31 @@ test('production acceptance suites share one Cargo build without fixture feature
     assert.ok(titles.length, `No native Compile tests found in ${file}`);
     if (pattern) for (const title of titles) assert.match(title, new RegExp(pattern), file);
   }
+});
+
+test('headless Compile uses only the selected source build or the installed runtime', t => {
+  const root = fixture(t);
+  const binary = process.platform === 'win32' ? 'pi-n.exe' : 'pi-n';
+  const add = dir => {
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, binary);
+    writeFileSync(path, '');
+    return path;
+  };
+  const stale = add(join(root, 'backend/target/debug'));
+  const isolated = add(join(root, 'isolated build/debug'));
+  const env = { CARGO_TARGET_DIR: 'isolated build' };
+  assert.equal(compileRuntime(root, env), undefined, 'a package without its binary must fail closed');
+  const bundled = add(root);
+  assert.equal(compileRuntime(root, env), bundled, 'a distribution never uses Cargo output');
+  writeFileSync(join(root, 'backend/Cargo.toml'), '');
+  rmSync(bundled);
+  assert.equal(compileRuntime(root, {}), stale);
+  assert.equal(compileRuntime(root, env), isolated);
+  assert.equal(compileRuntime(root, { CARGO_TARGET_DIR: join(root, 'missing') }), undefined);
+  const triple = add(join(root, 'other', 'target-triple', 'debug'));
+  assert.equal(compileRuntime(root, { CARGO_BUILD_TARGET_DIR: 'other', CARGO_BUILD_TARGET: 'target-triple' }), triple);
+  assert.throws(() => compileRuntime(root, { CARGO_BUILD_TARGET: '../project' }), /target triple/);
 });
 
 test('libtest progress survives a slow build and a suite longer than ten minutes', t => {

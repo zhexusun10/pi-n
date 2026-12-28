@@ -546,7 +546,7 @@ fn topology_pause_and_node_stop_recover_unlaunched_workers_without_a_phantom_ses
                 !job.is_continuation(),
                 "these workers were paused before Pi launched"
             );
-            assert!(job.initial_recovery);
+            assert!(job.recovers_initial());
             assert_eq!(job.task, job.execution.node);
             assert_eq!(job.execution.session_id, prior.execution.session_id);
             assert_eq!(job.execution.worktree, prior.execution.worktree);

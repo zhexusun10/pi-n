@@ -21,6 +21,39 @@ use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 
+#[cfg(not(feature = "fixture"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChildState { Running, Exited, Unknown }
+
+#[cfg(not(feature = "fixture"))]
+impl ChildState {
+    pub(crate) fn observed(result: std::io::Result<Option<std::process::ExitStatus>>) -> Self {
+        match result {
+            Ok(Some(_)) => Self::Exited,
+            Ok(None) => Self::Running,
+            Err(_) => Self::Unknown,
+        }
+    }
+}
+
+/// Evidence that the original child can no longer accept work. This is
+/// not a drain witness: cleanup must still wait for the leader and its tree.
+#[cfg(not(feature = "fixture"))]
+pub(crate) fn child_state(child: &mut Child) -> ChildState {
+    #[cfg(windows)]
+    {
+        // Windows publishes the exit status before it signals the handle
+        // observed by Child::try_wait. Query the owned handle, never a PID
+        // that might have been reused. 259 is also a possible real exit code.
+        const STILL_ACTIVE: u32 = 259;
+        let mut code = STILL_ACTIVE;
+        if unsafe { GetExitCodeProcess(child.as_raw_handle(), &mut code) } != 0 && code != STILL_ACTIVE {
+            return ChildState::Exited;
+        }
+    }
+    ChildState::observed(child.try_wait())
+}
+
 struct ProcessBoundary {
     #[cfg(unix)]
     pid: u32,
@@ -55,6 +88,23 @@ struct RegisteredProcess {
     worker: Weak<ProcessTreeInner>,
     boundary: Weak<ProcessBoundary>,
     session: Option<(String, Arc<ProcessBoundary>)>,
+    // The writer can relinquish authority without killing its process tree.
+    // A weak interrupt addresses only one admission, never the next turn.
+    source: Option<SourceWriter>,
+}
+
+struct SourceWriter {
+    resident_owner: String,
+    interrupt: Weak<AtomicBool>,
+}
+
+#[cfg(not(feature = "fixture"))]
+pub(crate) fn bind_source_turn(tree: &ProcessTree, resident_owner: String) -> Arc<AtomicBool> {
+    let interrupt = Arc::new(AtomicBool::new(false));
+    let mut entries = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = registered_process(&mut entries, tree).expect("owned source process");
+    entry.source = Some(SourceWriter { resident_owner, interrupt: Arc::downgrade(&interrupt) });
+    interrupt
 }
 type ProcessRegistry = OnceLock<Mutex<Vec<RegisteredProcess>>>;
 static PROCESSES: ProcessRegistry = OnceLock::new();
@@ -174,6 +224,12 @@ fn prune_registry(processes: &mut Vec<RegisteredProcess>) {
     });
 }
 
+impl RegisteredProcess {
+    fn active_source(&self) -> bool {
+        self.source.as_ref().is_some_and(|source| source.interrupt.strong_count() > 0)
+    }
+}
+
 /// Do not resume or rebind a session whose last stop is still draining. An
 /// explicit retry may proceed once termination has actually settled.
 pub(crate) fn check_session_writer_stop(session: &str) -> Result<(), String> {
@@ -184,7 +240,7 @@ pub(crate) fn check_session_writer_stop(session: &str) -> Result<(), String> {
         .filter_map(|entry| {
             let (id, boundary) = entry.session.as_ref()?;
             (id == session
-                && (entry.worker.strong_count() == 0 || boundary.stopping.load(Ordering::SeqCst)))
+                && (entry.active_source() || entry.worker.strong_count() == 0 || boundary.stopping.load(Ordering::SeqCst)))
                 .then(|| boundary.clone())
         })
         .collect();
@@ -198,11 +254,23 @@ pub(crate) fn check_session_writer_stop(session: &str) -> Result<(), String> {
 
 pub(crate) const SESSION_PREWARM_OWNER: &str = "node-session-prewarm";
 
+/// A retired writer keeps its Run-scoped process boundary for explicit
+/// cleanup, but no longer competes with the next session writer.
+#[cfg(not(feature = "fixture"))]
+pub(crate) fn reassign_to_service(tree: &ProcessTree, run: &str) -> Result<(), String> {
+    // Only called after a confirmed writer fence or observed leader exit.
+    // Transfer both identities under the registry lock. A session edit must
+    // never select a service just because it once shared the writer's tree.
+    transfer_owner(tree, &format!("source-service:{run}:{}", uuid::Uuid::new_v4()), |entry| {
+        entry.session = None;
+        entry.source = None;
+    })
+}
+
 #[cfg(not(feature = "fixture"))]
 pub(crate) fn check_session_prewarm_start(session: &str) -> Result<(), String> {
-    let boundaries = session_boundaries(|entry| {
-        !entry.owner.starts_with("serial-service:")
-            && entry.session.as_ref().is_some_and(|(id, _)| id == session)
+    let boundaries = session_boundaries(BoundaryUse::Observe, |entry| {
+        entry.session.as_ref().is_some_and(|(id, _)| id == session)
     })?;
     for (_, boundary) in boundaries {
         if !boundary.observe_drain()? {
@@ -216,7 +284,7 @@ pub(crate) fn check_session_prewarm_start(session: &str) -> Result<(), String> {
 /// have a live child, even if the pool never published it as ready.
 pub(crate) fn drain_session_prewarm(session: &str, timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
-    let boundaries = session_boundaries(|entry| {
+    let boundaries = session_boundaries(BoundaryUse::Stop, |entry| {
         entry.owner == SESSION_PREWARM_OWNER
             && entry.session.as_ref().is_some_and(|(id, _)| id == session)
     })?;
@@ -279,38 +347,99 @@ pub(crate) fn stop_owner(owner: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Stop active attempts and drain the session's writers, including idle or
-/// retiring hosts. The caller holds the session setup gate through its edit.
-pub(crate) fn stop_owner_and_drain(
-    owners: &[String],
-    session: &str,
-    timeout: Duration,
-) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
-    let matches = |owner: &str| owners.iter().any(|scope| owner_matches_scope(owner, scope));
-    stopped_owners()
-        .lock()
-        .map_err(|e| e.to_string())?
-        .scopes.extend(owners.iter().cloned());
-    cancel_operations(matches);
-    let boundaries = session_boundaries(|entry| {
-        matches(&entry.owner) || entry.session.as_ref().is_some_and(|(id, _)| id == session)
-    })?;
-    terminate_and_drain(boundaries, deadline)
-        .map_err(|error| format!("Cannot edit the session until its writers stop: {error}"))
+/// Fence active attempts before releasing Runtime. A worker can finish
+/// during the Pi handshake and clear its own stop; late drain must not
+/// recreate that stop. The session gate stays held through the edit.
+pub(crate) struct WriterDrain(Vec<String>);
+
+impl WriterDrain {
+    pub(crate) fn request(owners: Vec<String>) -> Result<Self, String> {
+        let drain = Self(owners);
+        {
+            // Detach only these live source writers before fencing the attempt.
+            // Serialize with transfer_owner: either settlement has already moved
+            // the tree, or the edit leaves it under its resident identity.
+            let mut stopped = stopped_owners().lock().map_err(|e| e.to_string())?;
+            let mut entries = registry().lock().map_err(|e| e.to_string())?;
+            for entry in entries.iter_mut().filter(|e| drain.matches(&e.owner)) {
+                let Some(source) = &entry.source else { continue };
+                let Some(interrupt) = source.interrupt.upgrade() else { continue };
+                if check_paused(&entry.owner, &stopped).is_err() { continue; }
+                entry.owner.clone_from(&source.resident_owner);
+                interrupt.store(true, Ordering::Release);
+            }
+            stopped.scopes.extend(drain.0.iter().cloned());
+        }
+        cancel_operations(|owner| drain.matches(owner));
+        Ok(drain)
+    }
+
+    fn matches(&self, owner: &str) -> bool {
+        self.0.iter().any(|scope| owner_matches_scope(owner, scope))
+    }
+
+    /// The session gate excludes a new admission. Wait outside Runtime for
+    /// the active owner to hand off its pipes before borrowing the old writer.
+    #[cfg(not(feature = "fixture"))]
+    pub(crate) fn wait_for_source(&self, session: &str, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let active = registry().lock().map_err(|e| e.to_string())?.iter().any(|entry| {
+                entry.session.as_ref().is_some_and(|(id, _)| id == session)
+                    && entry.active_source()
+            });
+            if !active { return Ok(()); }
+            if Instant::now() >= deadline {
+                return Err("Cannot confirm the active Pi writer stopped; keeping its services".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Physical revocation comes after saved hosts have had the chance
+    /// to relinquish just the writer. Never wait here under Runtime.
+    pub(crate) fn drain(self, session: &str, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        let boundaries = session_boundaries(BoundaryUse::Edit, |entry| {
+            self.matches(&entry.owner) || entry.session.as_ref().is_some_and(|(id, _)| id == session)
+        })?;
+        terminate_and_drain(boundaries, deadline)
+            .map_err(|error| format!("Cannot edit the session until its writers stop: {error}"))
+    }
 }
 
 type DrainBoundary = (Weak<ProcessTreeInner>, Arc<ProcessBoundary>);
 
+enum BoundaryUse {
+    #[cfg(not(feature = "fixture"))]
+    Observe,
+    Edit,
+    Stop,
+}
+
 fn session_boundaries(
-    matches: impl Fn(&RegisteredProcess) -> bool,
+    purpose: BoundaryUse, matches: impl Fn(&RegisteredProcess) -> bool,
 ) -> Result<Vec<DrainBoundary>, String> {
     let mut processes = registry().lock().map_err(|error| error.to_string())?;
     prune_registry(&mut processes);
+    if matches!(purpose, BoundaryUse::Edit) && processes.iter().any(|entry| {
+        matches(entry) && entry.source.is_some() && entry.worker.strong_count() > 0
+    }) {
+        return Err("Cannot edit before the source writer confirms retirement".into());
+    }
     Ok(processes
         .iter()
         .filter(|entry| matches(entry))
-        .filter_map(|entry| Some((entry.worker.clone(), entry.boundary.upgrade()?)))
+        .filter_map(|entry| {
+            let boundary = entry.boundary.upgrade()?;
+            // Linearize revocation with transfer_owner. Otherwise an edit
+            // could capture a writer, let it become a retained service,
+            // then signal the service using that stale selection.
+            if matches!(purpose, BoundaryUse::Stop | BoundaryUse::Edit) {
+                boundary.stopping.store(true, Ordering::SeqCst);
+            }
+            Some((entry.worker.clone(), boundary))
+        })
         .collect())
 }
 
@@ -679,6 +808,7 @@ fn track_process(child: &Child, session: Option<&str>) -> Result<ProcessTree, Ex
             worker: Arc::downgrade(&tree.0),
             boundary: Arc::downgrade(&boundary),
             session: session.map(|id| (id.into(), boundary)),
+            source: None,
         });
     }
     if let Err(error) = check_owner_stop(&owner) {
@@ -721,6 +851,12 @@ pub fn assign_to_current_owner(tree: &ProcessTree) -> Result<(), String> {
 /// them; backend shutdown and explicit Run cleanup still reclaim them.
 /// Claiming a parked Serial tree re-keys it back to the new execution owner.
 pub fn reassign_owner(tree: &ProcessTree, owner: &str) -> Result<(), String> {
+    transfer_owner(tree, owner, |_| {})
+}
+
+fn transfer_owner(
+    tree: &ProcessTree, owner: &str, transfer: impl FnOnce(&mut RegisteredProcess),
+) -> Result<(), String> {
     // Keep the stop flag and ownership transition ordered in both directions:
     // a parking worker cannot leave a stopped attempt and a resident worker
     // cannot enter one. Never wait for a process with either lock held.
@@ -733,6 +869,7 @@ pub fn reassign_owner(tree: &ProcessTree, owner: &str) -> Result<(), String> {
         return Err("Cannot transfer a stopping process tree".into());
     }
     entry.owner = owner.to_owned();
+    transfer(entry);
     Ok(())
 }
 
@@ -1442,6 +1579,8 @@ extern "system" {
     fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
     fn CloseHandle(handle: RawHandle) -> i32;
     fn CreateJobObjectW(attributes: *const std::ffi::c_void, name: *const u16) -> RawHandle;
+    #[cfg(not(feature = "fixture"))]
+    fn GetExitCodeProcess(process: RawHandle, exit_code: *mut u32) -> i32;
     fn GetLastError() -> u32;
     fn SetInformationJobObject(
         job: RawHandle,
@@ -2036,6 +2175,61 @@ int main(void) { pthread_t thread; if (pthread_create(&thread, 0, writer, 0)) re
         other.wait().unwrap();
     }
 
+    #[cfg(not(feature = "fixture"))]
+    #[test]
+    fn session_edit_and_service_transfer_have_one_winner() {
+        let session = "session-edit-service-handoff";
+        let launch = || {
+            let mut command = Command::new(crate::native::trusted_node().unwrap());
+            command.args(["-e", "setTimeout(()=>{}, 30000)"]);
+            configure_command(&mut command);
+            spawn_tracked(&mut command, Some(session)).unwrap()
+        };
+        let (mut parent, service) = launch();
+        reassign_to_service(&service, "service-test").unwrap();
+        check_session_prewarm_start(session).unwrap();
+        let (mut writer, current) = launch();
+        let selected = session_boundaries(BoundaryUse::Stop, |entry| {
+            entry.session.as_ref().is_some_and(|(id, _)| id == session)
+        }).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert!(reassign_to_service(&current, "service-test").is_err());
+        terminate_and_drain(selected, Instant::now() + Duration::from_secs(2)).unwrap();
+        assert!(!writer.wait().unwrap().success());
+        assert!(parent.try_wait().unwrap().is_none());
+        service.terminate();
+        parent.wait().unwrap();
+    }
+
+    #[cfg(not(feature = "fixture"))]
+    #[test]
+    fn session_edit_timeout_cannot_terminate_a_source_or_authorize_a_second_writer() {
+        let session = "edit-timeout-live-source";
+        let owner = "edit-timeout-attempt";
+        let mut command = Command::new(crate::native::trusted_node().unwrap());
+        command.args(["-e", "setTimeout(()=>{}, 30000)"]);
+        configure_command(&mut command);
+        let (mut child, tree) = with_owner(owner, || spawn_tracked(&mut command, Some(session)).unwrap());
+        let interrupt = bind_source_turn(&tree, format!("linger:{session}"));
+        let drain = WriterDrain::request(vec![owner.into()]).unwrap();
+        assert!(interrupt.load(Ordering::Acquire));
+        assert!(drain.wait_for_source(session, Duration::ZERO).is_err());
+        assert!(check_session_writer_stop(session).is_err());
+        assert!(drain.drain(session, Duration::ZERO).is_err());
+        clear_owner_stop(owner);
+        drop(interrupt);
+        // Even losing the active channel is not evidence of retirement.
+        let retry = WriterDrain::request(vec![]).unwrap();
+        retry.wait_for_source(session, Duration::ZERO).unwrap();
+        assert!(retry.drain(session, Duration::ZERO).is_err());
+        assert!(!tree.is_stopping());
+        assert!(child.try_wait().unwrap().is_none());
+        reassign_to_service(&tree, "edit-timeout-run").unwrap();
+        WriterDrain::request(vec![]).unwrap().drain(session, Duration::ZERO).unwrap();
+        tree.terminate();
+        child.wait().unwrap();
+    }
+
     #[test]
     fn session_edit_requires_confirmed_owner_drain() {
         let owner = "session-edit-drain-test";
@@ -2050,13 +2244,17 @@ int main(void) { pthread_t thread; if (pthread_create(&thread, 0, writer, 0)) re
         });
         // Model a successful termination request without completed exit yet.
         tree.0.boundary.terminated.store(true, Ordering::SeqCst);
-        let pending = stop_owner_and_drain(&[owner.into()], session, Duration::ZERO);
+        let drain = WriterDrain::request(vec![owner.into()]).unwrap();
+        assert!(check_owner_stop(owner).is_err());
+        // An attempt can settle during the unlocked writer handoff.
+        clear_owner_stop(owner);
+        let pending = drain.drain(session, Duration::ZERO);
+        check_owner_stop(owner).unwrap();
         let park = reassign_owner(&tree, "session-edit-drain-test-parked");
         // The driver can settle the attempt before the operator retries. The
         // remaining OS boundary must still be polled without a worker lease.
         drop(tree);
-        clear_owner_stop(owner);
-        let retry = stop_owner_and_drain(&[], session, Duration::ZERO);
+        let retry = WriterDrain::request(vec![]).unwrap().drain(session, Duration::ZERO);
         let resume = check_session_writer_stop(session);
         child.kill().unwrap();
         child.wait().unwrap();
@@ -2064,7 +2262,7 @@ int main(void) { pthread_t thread; if (pthread_create(&thread, 0, writer, 0)) re
         assert!(park.is_err());
         assert!(retry.unwrap_err().contains("writers have not drained"));
         assert!(resume.is_err());
-        stop_owner_and_drain(&[], session, Duration::from_secs(2)).unwrap();
+        WriterDrain::request(vec![]).unwrap().drain(session, Duration::from_secs(2)).unwrap();
         check_session_writer_stop(session).unwrap();
     }
 

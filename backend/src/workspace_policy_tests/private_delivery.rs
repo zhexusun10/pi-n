@@ -230,7 +230,7 @@ fn private_parent_handoff_requires_the_current_physical_owner() {
         let mut child = runtime.jobs().unwrap().remove(0);
         assert_eq!(child.execution.node, "child");
         assert_eq!(child.execution.worktree == parent.worktree, !reassigned);
-        assert_eq!(child.inherit_workspace, !reassigned);
+        assert_eq!(child.inherits_workspace(), !reassigned);
         assert_eq!(child.parent_heads, [runtime.state.nodes["a"].head.clone().unwrap()]);
         assert!(child.require_parent_heads);
         assert!(runtime.state.publication.is_none());
@@ -303,7 +303,7 @@ fn private_topology_batch_refills_slots_and_delivers_all_peers_together_across_r
         assert!(runtime.state.publication.is_none());
         assert_eq!(runtime.state.nodes["child"].status, if restart { "running" } else { "waiting" });
         for job in &mut next {
-            assert!(!job.source_direct);
+            assert!(!job.in_source());
             assert_eq!(job.expected_source_head, baseline);
             assert!(
                 first
@@ -329,7 +329,7 @@ fn private_topology_batch_refills_slots_and_delivers_all_peers_together_across_r
         }
         let mut child = child.unwrap_or_else(|| runtime.jobs().unwrap().remove(0));
         assert_eq!(child.execution.node, "child");
-        assert!(child.inherit_workspace);
+        assert!(child.inherits_workspace());
         assert_eq!(child.execution.worktree, first[0].execution.worktree);
         prepare_private(&mut runtime, &mut child);
         assert!(!Path::new(&child.execution.worktree).join("external.txt").exists());
@@ -528,8 +528,8 @@ fn resolved_private_inputs_wait_for_task_success_before_batch_delivery_across_re
         );
         assert_eq!(retry.execution.worktree, previous.worktree);
         assert_eq!(retry.execution.session_id, previous.session_id);
-        assert!(!retry.source_direct);
-        assert!(retry.preserved_workspace.is_some());
+        assert!(!retry.in_source());
+        assert!(retry.retained_workspace().is_some());
         assert_eq!(retry.execution.before, resolved_head);
         prepare_private(&mut runtime, &mut retry);
         assert_eq!(
@@ -728,7 +728,6 @@ fn private_pipeline_keeps_unpublished_input_required_on_preparation_retry() {
     let error = perform(
         &child,
         &runtime.root,
-        &[],
         |_| {},
         |_| Err("unexpected fallback to source".into()),
     )
@@ -779,7 +778,7 @@ fn private_pipeline_forks_ready_children_and_joins_before_unrelated_writer_drain
     assert_eq!(runtime.state.nodes["later"].status, "waiting");
     for child in &mut children {
         assert_eq!(child.parent_heads, [head.clone()]);
-        assert!(child.require_parent_heads && !child.source_direct);
+        assert!(child.require_parent_heads && !child.in_source());
         assert_eq!(child.expected_source_head, baseline);
         assert_ne!(child.execution.worktree, first[0].execution.worktree);
         prepare_private(&mut runtime, child);
@@ -813,7 +812,7 @@ fn private_pipeline_forks_ready_children_and_joins_before_unrelated_writer_drain
     }
     let mut child = runtime.jobs().unwrap().remove(0);
     assert_eq!(child.execution.node, "later");
-    assert!(child.inherit_workspace);
+    assert!(child.inherits_workspace());
     prepare_private(&mut runtime, &mut child);
     assert!(!Path::new(&child.execution.worktree).join("join.txt").exists());
     finish_private(&mut runtime, &child, "later.txt", "done");
@@ -931,7 +930,7 @@ fn batch_conflict_blocks_next_batch_until_publication_retry_resolves_it() {
         .unwrap();
     let join = runtime.jobs().unwrap().remove(0);
     assert_eq!(join.execution.node, "join");
-    assert!(join.source_direct);
+    assert!(join.in_source());
     assert_eq!(planner_statuses(&runtime)["a"], "completed");
     assert_eq!(
         fs::read_to_string(source.join("conflict.txt")).unwrap(),
@@ -1011,7 +1010,7 @@ fn private_feedback_drains_affected_writers_but_not_unrelated_failed_peers() {
     let mut jobs = runtime.jobs().unwrap();
     assert_eq!(jobs.len(), 2);
     let repair = jobs.remove(jobs.iter().position(|job| job.execution.node == "owner").unwrap());
-    assert!(repair.source_direct && repair.task.contains("read review.txt"));
+    assert!(repair.in_source() && repair.task.contains("read review.txt"));
     assert_eq!(runtime.state.feedback_counts["review->owner"], 1);
     let retry = &mut jobs[0];
     assert_eq!(retry.execution.node, "peer");
@@ -1079,7 +1078,7 @@ fn private_feedback_is_delivered_before_the_single_source_repair() {
     assert_delivery(&runtime, &["r1"], &["owner"]);
     deliver_batch(&mut runtime);
     let repair = runtime.jobs().unwrap().remove(0);
-    assert!(repair.source_direct);
+    assert!(repair.in_source());
     assert_eq!(repair.execution.session_id, owner.execution.session_id);
     assert!(repair.task.contains("Feedback:\nfix it"));
     assert!(source.join("r1.txt").exists());
@@ -1092,9 +1091,9 @@ fn private_feedback_is_delivered_before_the_single_source_repair() {
     let rechecks = runtime.jobs().unwrap();
     assert_eq!(rechecks.len(), 4);
     for mut job in rechecks {
-        let anchor = job.session_fork.as_ref().unwrap();
+        let anchor = job.fork_source().unwrap();
         assert_eq!(anchor.node, job.execution.node);
-        assert!(!job.preserve_failed_environment && job.preserved_workspace.is_none());
+        assert!(!job.plan.environment.preserve_failed && job.retained_workspace().is_none());
         assert!(job.task.contains(if job.execution.node == "r1" {
             "feedback returned"
         } else {

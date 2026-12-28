@@ -44,24 +44,13 @@ def schedule():
     return jobs,{"state":first,"intent":[c for c in OPEN if c not in first]}
 
 
-def inputs(archived=False):
+def inputs():
     result = driver.inputs()
     for name in ("baseline.zh.txt","renderer.ts.txt","PROTOCOL.md","collect_round.py"):
         result[(HERE/name).relative_to(ROOT).as_posix()] = sample.digest(HERE/name)
     for live,frozen in (("ambientHook.zh.txt","baseline.zh.txt"),("ambientHook.ts","renderer.ts.txt")):
         k = "src/services/"+live
-        if archived: result[k]=sample.digest(HERE/frozen)
         require(result[k]==sample.digest(HERE/frozen),"product drift")
-    if archived:
-        for name in ("en.ts", "index.ts"):
-            result["src/i18n/"+name] = sample.digest(suite.BENCH/"frozen"/(name+".txt"))
-        # This study used the preceding run's registration and its own versions
-        # of the collection scripts.
-        result.pop(suite.REGISTER.relative_to(ROOT).as_posix())
-        previous = suite.BENCH/"astra_low/meta.json"
-        result[previous.relative_to(ROOT).as_posix()] = sample.digest(previous)
-        for p in (suite.HERE/"suite.py",suite.HERE/"run_suite.py",HERE/"collect_round.py"):
-            result[p.relative_to(ROOT).as_posix()] = sample.digest(HERE/"frozen"/(p.name+".txt"))
     return result
 
 

@@ -1674,16 +1674,8 @@ impl Environments {
             data,
             &session,
         )?;
-        command.arg("--pi-n-run-result").args([
-            "-I",
-            "-c",
-            crate::environment_resources::CUDA_PROOF,
-        ]);
-        command
-            .env("PI_N_MODE", "result")
-            .env("PI_N_EXECUTION_KIND", "graph")
-            .env("PI_N_WORKSPACE_ROOT", native::host_path(path))
-            .env("PI_N_ORIGINAL_ROOT", native::host_path(repository));
+        native::bind_result_program(&mut command, repository, path);
+        command.args(["-I", "-c", crate::environment_resources::CUDA_PROOF]);
         bind_live_command(&mut command, self, live, path, &session)?;
         let output = controlled_output(command)?;
         let proof: serde_json::Value = serde_json::from_slice(&output)

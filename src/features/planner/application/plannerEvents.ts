@@ -13,7 +13,7 @@ interface PlannerEventTarget {
   started(runId: string, foreground: boolean): void;
   setRoute(mode: PlanMode): void;
   updateStream(update: StreamUpdate): void;
-  queueStream(update: StreamUpdate): void;
+  queueStream(update: StreamUpdate, leading?: boolean): void;
   preview(update: (previous: Snapshot) => Snapshot): void;
   complete(snapshot: Snapshot, foreground: boolean, completedPlanningId?: string): void;
   fail(summary?: PlanningSummary, planningId?: string): void;
@@ -81,7 +81,7 @@ export function createPlannerEventHandler(target: PlannerEventTarget, revisionId
         if (effects.preview) target.preview(effects.preview);
         if (effects.stream) {
           if (effects.immediate) target.updateStream(effects.stream);
-          else target.queueStream(effects.stream);
+          else target.queueStream(effects.stream, effects.firstText);
         }
         break;
       }

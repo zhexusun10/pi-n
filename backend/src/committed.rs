@@ -58,7 +58,7 @@ pub(crate) enum RuntimeNotice<'a> {
     #[cfg(not(feature = "fixture"))]
     CommandOpening,
     Snapshot(&'a str, &'a str),
-    Output(&'a str, &'a str, usize, bool),
+    Output { run: &'a str, execution: &'a str, bytes: usize, settled: bool, first_text: bool },
 }
 
 static TRANSPORT: OnceLock<fn(RuntimeNotice<'_>)> = OnceLock::new();

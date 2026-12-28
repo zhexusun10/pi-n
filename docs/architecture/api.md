@@ -134,7 +134,7 @@ approval or prewarming. To change only a conversation or node model, use
 Before the first Run, use `workbench_session`. Every operation takes an
 HTTP write token and has process-local receipts. After a lost response
 look up that operation; never repeat a plugin startup as a read retry.
-Use the same `repository` for open, select and release, or omit it for a
+Use the same `repository` for open, prepare, select and release, or omit it for a
 global Home (global commands only, no Run). An open or select reply is a
 `WorkbenchSessionRef`:
 
@@ -146,20 +146,33 @@ global Home (global commands only, no Run). An open or select reply is a
 ```
 
 1. `open` takes a fresh client-generated UUID (`leaseId`) and allocates a
-   logical identity only. Keep the lease private to the opening page.
+   logical identity only. The lease only authorizes release. Never expose
+   it in displays, event broadcasts, URLs, transcripts or diagnostics.
    Subscribe to `session_ui.home` using `workbenchSessionId` **before**
-   selecting a host. A plugin may require an answer during startup.
-2. `select` takes both reference fields and `mode` (`serial` or `graph`).
+   preparing or selecting a host. A plugin may require an answer during startup.
+2. Optional `prepare` takes both reference fields, `mode` (`serial` or `graph`)
+   and optional `model` and `thinkingLevel`. Only an unselected Home can
+   start this operation. It initializes one role, returns null, and cannot
+   rotate the binding, authorize input or refresh an existing role. Join an
+   outstanding preparation for the **same** role, not for the other role.
+   A delayed result does not select the role or override a newer binding.
+3. `select` takes both reference fields and `mode` (`serial` or `graph`).
    It prepares the selected role, optionally with `model`, `thinkingLevel`
    and an explicit `refresh: true`. A successful selection returns the same
    ID and a new binding. Serialize selections using the last returned pair.
    Do not route input through an unselected reference or an earlier binding,
    even after switching back to the same mode.
-3. `release` takes both fields and returns null. Never release a Run-owned host.
-4. `abandon` takes only `leaseIds` (1–256 UUIDs) and returns null. Use it on
+4. `release` takes both fields and returns null. Never release a Run-owned host.
+5. `abandon` takes only `leaseIds` (1–256 UUIDs) and returns null. Use it on
    permanent page departure, not for a cached page or a project switch.
    A lease can relinquish a Home even during selection, but cannot authorize
    a message, revoke a reservation or terminate a host transferred to a Run.
+
+The browser uses [exclusive page ownership](extension-commands.md#home-ownership-and-loss)
+for best-effort crash recovery. `get_resident_processes.workbenchSessions`
+counts registered pre-admission Homes, not operating-system processes.
+One Home may own zero, one or two roles. An input reserved for admission
+can outlive its removed Home. Do not add this count to `parkedAgents`.
 
 Treat the ID and binding as opaque. A binding is neither an operation
 token nor the `sessionId` of a saved Pi transcript. The display reads

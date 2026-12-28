@@ -12,8 +12,11 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { childClosed, scheduleTermination } from '../../engine/process-tree.mjs';
 import { removeSandboxMasks } from './sandbox-masks.mjs';
+import { compileRuntime } from '../../engine/headless/native-runtime.mjs';
 
-export const launcher = fileURLToPath(new URL('../../engine/entrypoint.mjs', import.meta.url));
+const root = fileURLToPath(new URL('../../', import.meta.url));
+export const launcher = join(root, 'engine/entrypoint.mjs');
+export const nativeCompile = compileRuntime(root, process.env);
 
 export async function connect(f, version = 1) {
   const path = join(f.agent, 'acp.json');
@@ -102,7 +105,8 @@ export async function fixture() {
   const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, TMPDIR: home, TEMP: home, TMP: home,
     PI_CODING_AGENT_DIR: agent, PI_N_ISOLATED_PI_MODELS: '1', PI_OFFLINE: '1', DO_NOT_TRACK: '1',
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(home, '.gitconfig') };
-  for (const key of ['SystemRoot', 'WINDIR', 'PATHEXT', 'ComSpec', 'LANG']) {
+  for (const key of ['SystemRoot', 'WINDIR', 'PATHEXT', 'ComSpec', 'LANG',
+    'CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR', 'CARGO_BUILD_TARGET']) {
     if (process.env[key]) env[key] = process.env[key];
   }
   const requests = [];

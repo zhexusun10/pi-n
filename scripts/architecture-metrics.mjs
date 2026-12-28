@@ -482,7 +482,7 @@ const reviewedOverrides = {
     'SessionManager.getSessionDir', 'ModelRuntime.stream', 'ModelRuntime.streamSimple', 'ModelRuntime.classify',
     'ModelRuntime.generateImages', 'AgentSession.sendCustomMessage', 'AgentSession.prompt'],
   'engine/pi-history-compat.ts#bindSessionFiles': ['SessionManager.open', 'SessionManager.newSession',
-    'SessionManager.createBranchedSession', 'SessionManager.forkFrom'],
+    'SessionManager.createBranchedSession', 'SessionManager.forkFrom', 'SessionManager._persist'],
   'engine/retry-policy.ts#install': ['SettingsManager.getRetryEnabled', 'SettingsManager.getRetrySettings',
     'SettingsManager.getProviderRetrySettings', 'SettingsManager.getSettings'],
   'engine/pi-provider-compat.ts#createPiNModelRuntime': ['ModelRuntime.streamSimple', 'ModelRuntime.getModel',

@@ -315,12 +315,12 @@ fs.mkdirSync('reports',{recursive:true});fs.writeFileSync('reports/'+name+'.txt'
         "parallel branches keep the unpublished parent's slot reserved"
     );
     assert_eq!(
-        c.environment_input.as_ref().unwrap().environment_ref,
+        c.plan.environment.selected.as_ref().unwrap().environment_ref,
         original.environment_ref,
         "fresh unbound branches must receive the parent's latest E, not the initial empty E"
     );
     assert_eq!(
-        c.environment_input
+        c.plan.environment.selected
             .as_ref()
             .unwrap()
             .inheritance
@@ -334,7 +334,6 @@ fs.mkdirSync('reports',{recursive:true});fs.writeFileSync('reports/'+name+'.txt'
     let outcome = perform(
         c,
         &root,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {
@@ -367,7 +366,7 @@ fs.mkdirSync('reports',{recursive:true});fs.writeFileSync('reports/'+name+'.txt'
         .intervene("C", "retry without resetting private state")
         .unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
-    assert!(retry.preserve_failed_environment);
+    assert!(retry.plan.environment.preserve_failed);
     assert_eq!(retry.execution.worktree, c.execution.worktree);
     run(&mut runtime, &retry);
     let latest = runtime.state.nodes["C"].result.clone().unwrap();
@@ -379,7 +378,7 @@ fs.mkdirSync('reports',{recursive:true});fs.writeFileSync('reports/'+name+'.txt'
     );
     for child in &children {
         assert_eq!(
-            child.environment_input.as_ref().unwrap().environment_ref,
+            child.plan.environment.selected.as_ref().unwrap().environment_ref,
             latest.environment_ref
         );
         run(&mut runtime, child);

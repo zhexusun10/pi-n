@@ -127,12 +127,12 @@ test("Codex quota defaults on, follows the login, and shows a weekly or split ri
   const toggle = page.getByRole("checkbox", { name: "Show remaining Codex quota" });
   const ring = page.getByRole("img", { name: "Remaining Codex quota" });
   const panel = page.locator(".provider-usage-card");
-  async function checkIconAlignment() {
+  async function checkIconAlignment(themeIconWidth) {
     const icons = await page.locator(".sidebar-bottom svg").evaluateAll(icons => icons.map(icon => {
       const { width, top, height } = icon.getBoundingClientRect();
       return { width, center: top + height / 2 };
     }));
-    assert.deepEqual(icons.map(icon => icon.width), [15, 18, 15]);
+    assert.deepEqual(icons.map(icon => icon.width), [16, 19, themeIconWidth]);
     assert.ok(icons.every(icon => Math.abs(icon.center - icons[0].center) < 0.5), JSON.stringify(icons));
   }
   try {
@@ -140,7 +140,7 @@ test("Codex quota defaults on, follows the login, and shows a weekly or split ri
     await ring.locator('circle[stroke-dasharray="80 100"]').waitFor();
     assert.equal(await ring.locator("rect").count(), 1);
     assert.equal(await page.locator(".provider-usage + .sidebar-theme-btn").count(), 1);
-    await checkIconAlignment();
+    await checkIconAlignment(16); // Sun
     assert.equal(await panel.count(), 0);
     await ring.hover();
     await panel.getByText("Usage from your Pro plan").waitFor();
@@ -200,7 +200,7 @@ test("Codex quota defaults on, follows the login, and shows a weekly or split ri
       [neutral, neutral]);
     assert.equal(await weekly.evaluate(el => getComputedStyle(el).stroke), neutral);
     assert.equal(await ring.locator("rect").evaluate(el => getComputedStyle(el).fill), neutral);
-    await checkIconAlignment();
+    await checkIconAlignment(17); // Moon
     await ring.hover();
     await panel.getByText("5-hour limit").waitFor();
     assert.equal(await panel.locator(".provider-usage-low").innerText(), "9% left");
@@ -379,7 +379,7 @@ test("Claude quota is independent of Codex and only appears for an Anthropic OAu
     assert.equal(await claude.locator('circle[r="10"]').evaluate(el => getComputedStyle(el).stroke), orange,
       "an exhausted weekly limit leaves only the original track");
     assert.equal(await claude.locator("rect").count(), 0);
-    assert.equal(await claude.locator("svg").getAttribute("width"), "18");
+    assert.equal(await claude.locator("svg").getAttribute("width"), "19");
     assert.notEqual(await claude.evaluate(el => getComputedStyle(el).color), await codex.evaluate(el => getComputedStyle(el).color));
     const themeHover = await hoverStyle(page.locator(".sidebar-theme-btn"));
     assert.notEqual(themeHover.background, "rgba(0, 0, 0, 0)");

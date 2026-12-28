@@ -116,13 +116,34 @@ export async function openAcpTranscriptWriter(file: string | undefined, { cwd, i
   };
 }
 
+// A retired source process can still be the server. Fence its original
+// writer, including appendEntry functions captured before rotation. Only
+// managers from the isolated CLI constructor can acknowledge this handoff.
+const retiredWriters = new WeakSet<SdkSessionManager>();
+let hostConstructor: typeof SdkSessionManager | undefined;
+export function retireSessionWriter(manager: SdkSessionManager) {
+  if (!hostConstructor || !(manager instanceof hostConstructor) || !manager.isPersisted()) {
+    throw new Error('Expected a persisted host session');
+  }
+  retiredWriters.add(manager);
+}
+
 function bindSessionFiles(SessionManager: typeof SdkSessionManager) {
   const sessionPrototype = SessionManager.prototype;
   const setSessionFile = sessionPrototype['_setSessionFile'];
   const loadEntries = sessionPrototype['_loadEntries'];
-  if (![setSessionFile, loadEntries, sessionPrototype['_rewriteFile']].every(method => typeof method === 'function')) {
+  const persist = sessionPrototype._persist;
+  const rewriteFile = sessionPrototype['_rewriteFile'];
+  if (![setSessionFile, loadEntries, persist, rewriteFile].every(method => typeof method === 'function')) {
     throw new Error('Unsupported Pi session file boundary');
   }
+  hostConstructor = SessionManager;
+  sessionPrototype._persist = function (entry) {
+    if (!retiredWriters.has(this)) persist.call(this, entry);
+  };
+  sessionPrototype['_rewriteFile'] = function () {
+    if (!retiredWriters.has(this)) rewriteFile.call(this);
+  };
   // open() may read and repair a file before constructing its manager when
   // the header exceeds Pi's scan limit. Check ownership before that first read.
   const openSession = SessionManager.open;

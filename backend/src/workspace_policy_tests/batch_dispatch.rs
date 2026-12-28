@@ -188,7 +188,7 @@ fn disabled_isolation_and_worker_limit_apply_to_every_batch_including_revisions(
         assert_eq!(jobs.len(), expected);
         assert!(jobs
             .iter()
-            .all(|job| job.source_direct && Path::new(&job.execution.worktree) == source));
+            .all(|job| job.in_source() && Path::new(&job.execution.worktree) == source));
         assert_eq!(
             runtime
                 .store
@@ -286,7 +286,7 @@ fn batches_switch_shared_private_shared_private_and_deliver_before_dependents_ru
             "intermediate delivery must not render graph completion"
         );
         let join = runtime.jobs().unwrap().remove(0);
-        assert!(join.source_direct);
+        assert!(join.in_source());
         for name in ["a", "b", "c", "d"] {
             assert!(source.join(format!("{name}.txt")).is_file());
         }
@@ -402,7 +402,7 @@ fn queued_and_recovered_source_followups_obey_explicit_placement() {
         assert_eq!(runtime.state.phase, "running");
         assert!(jobs
             .iter()
-            .all(|job| !job.source_direct && Path::new(&job.execution.worktree) != source));
+            .all(|job| !job.in_source() && Path::new(&job.execution.worktree) != source));
         // Projection-only completion tests that followup cannot bypass handoff.
         for job in jobs {
             runtime
@@ -436,8 +436,8 @@ fn approval_is_filesystem_only_and_native_admission_waits_for_a_private_batch() 
     assert!(runtime.state.environment_baseline.is_some());
     assert!(jobs
         .iter()
-        .all(|job| job.config.environment.is_some() && job.environment_input.is_some()));
-    assert!(jobs.iter().all(|job| job.environment_sources.is_empty()));
+        .all(|job| job.config.environment.is_some() && job.plan.environment.selected.is_some()));
+    assert!(jobs.iter().all(|job| job.plan.environment.sources.is_empty()));
 }
 
 #[test]
@@ -452,9 +452,9 @@ fn restored_private_selection_initializes_native_inputs_before_dispatch() {
     let mut restored = Runtime::open(&root).unwrap();
     restored.resume_scheduling().unwrap();
     let job = restored.jobs().unwrap().remove(0);
-    assert!(!job.source_direct);
+    assert!(!job.in_source());
     assert!(job.config.environment.is_some());
-    assert!(job.environment_input.is_some());
+    assert!(job.plan.environment.selected.is_some());
     assert!(restored.state.environment_baseline.is_some());
     let initialized = restored
         .state

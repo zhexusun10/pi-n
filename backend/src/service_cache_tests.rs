@@ -51,6 +51,39 @@ fn deleting_and_clearing_runs_invalidates_cached_services() {
 
 #[cfg(not(feature = "fixture"))]
 #[test]
+fn a_pending_direct_launch_pins_its_service_only_while_the_exact_pi_survives() {
+    use std::time::Duration;
+    let (temp, _, primary, ids) = workspace_deletion_fixture();
+    let run = &ids[0];
+    let exit = temp.path().join("exit");
+    let target = service_for_run(&primary, run, false).unwrap();
+    let first = crate::engine::home::FirstTurnBinding::test_pending(run, &exit);
+    target.runtime.lock().unwrap().adopt_direct(first);
+    let weak = Arc::downgrade(&target);
+    drop(target);
+    // Remove all ordinary strong owners. Maintenance cannot evict a quiet
+    // launch even when the hot cache no longer remembers this Service.
+    let root = primary.runtime.lock().unwrap().root.clone();
+    invalidate_service_cache(&root, None);
+    reap_exited_launches(&primary);
+    let alive = weak.upgrade().expect("launch pin lost");
+    let busy = alive.runtime.lock().unwrap();
+    fs::write(exit, "").unwrap();
+    reap_exited_launches(&primary); // busy owners never block the sweep
+    drop(busy);
+    drop(alive);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while weak.strong_count() != 0 {
+        assert!(std::time::Instant::now() < deadline, "dead launch leaked its Run pin");
+        reap_exited_launches(&primary);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let reopened = service_for_run(&primary, run, false).unwrap();
+    assert_eq!(&reopened.runtime.lock().unwrap().state.run_id, run);
+}
+
+#[cfg(not(feature = "fixture"))]
+#[test]
 fn rejected_run_deletion_preserves_its_parked_services() {
     struct Cleanup(String);
     impl Drop for Cleanup {
@@ -153,6 +186,65 @@ fn workspace_deletion_fixture() -> (tempfile::TempDir, PathBuf, Arc<Service>, Ve
         extension: temp.path().join("unused"),
     });
     (temp, source, primary, ids)
+}
+
+#[cfg(not(feature = "fixture"))]
+#[test]
+fn a_stalled_saved_command_cannot_hold_runtime_or_authorize_a_stale_writer() {
+    use std::time::Duration;
+    for action in ["catalog", "execute", "intervene"] {
+        let (_temp, repo, primary, ids) = workspace_deletion_fixture();
+        let run = &ids[0];
+        let target = service_for_run(&primary, run, false).unwrap();
+        let direct = action == "intervene";
+        if direct {
+            let mut runtime = target.runtime.lock().unwrap();
+            let mut state = runtime.state.clone();
+            state.plan_type = Some("serial".into());
+            state.nodes.insert("task".into(), NodeState { status: "completed".into(), ..Default::default() });
+            state.executions.push(serde_json::from_value(serde_json::json!({
+                "id":Uuid::new_v4(), "node":"task", "sessionId":run, "status":"completed",
+                "revision":1, "attempt":1, "startedAt":1, "worktree":repo, "before":"", "after":"done"
+            })).unwrap());
+            runtime.replace_state(state).unwrap();
+        }
+        let (request, responsive) = crate::engine::idle::tests::during_cancel(run, &repo, direct, |instance| {
+            let body = serde_json::json!({"operation":action, "repository":repo, "mode":"graph",
+                "instance":instance,"sessionRunId":run,"commandId":Uuid::new_v4(),"text":"/test"});
+            let owner = target.clone();
+            let id = run.clone();
+            let (tx, unlocked) = std::sync::mpsc::channel();
+            let request = thread::spawn(move || {
+                crate::engine::BEFORE_HOST_LOCK.with(|slot| slot.replace(Some(tx)));
+                if direct {
+                    control_with_request_id(action.into(), Some("task".into()), Some("new input".into()),
+                        Some(id), None, None, Some(Uuid::new_v4().to_string()), &owner).map(|_| ())
+                } else {
+                    composer::idle_command(&primary, &body).map(|_| ())
+                }
+            });
+            // No observer can steal the setup gate. Pi remains stalled until
+            // this closure returns, including when an assertion would fail.
+            if unlocked.recv_timeout(Duration::from_secs(3)).is_err() || request.is_finished() {
+                return (request, false);
+            }
+            let Ok(mut runtime) = target.runtime.try_lock() else { return (request, false) };
+            if direct {
+                let mut next = runtime.state.clone();
+                next.nodes.get_mut("task").unwrap().revision += 1;
+                runtime.replace_state(next).unwrap();
+            } else {
+                target.planning.store(true, Ordering::SeqCst);
+            }
+            (request, true)
+        });
+        let result = request.join().unwrap();
+        target.planning.store(false, Ordering::SeqCst);
+        crate::engine::stop_lingering_for_run(run);
+        assert!(responsive, "{action} did not release Runtime under the session gate: {result:?}");
+        assert_eq!(result.unwrap_err().code, ErrorCode::Conflict, "{action}");
+        assert!(!target.driving.load(Ordering::SeqCst));
+    }
 }
 
 #[test]

@@ -87,18 +87,18 @@ impl RecoveryAction<'_> {
         owner: &str,
         seen: i64,
     ) -> ApiResult<()> {
-        let events = self.prepare(runtime, service, owner, seen, || Ok(()))?;
+        let events = self.prepare(runtime, service, owner, seen, |_| Ok(()))?;
         runtime.emit_outputs(events)?;
         Ok(())
     }
 
     fn prepare(
         self,
-        runtime: &Runtime,
+        runtime: &mut Runtime,
         service: &Service,
         owner: &str,
         seen: i64,
-        before_resolution: impl FnOnce() -> ApiResult<()>,
+        before_resolution: impl FnOnce(&Runtime) -> ApiResult<()>,
     ) -> ApiResult<Vec<EventKind>> {
         if !runtime.state.observed(owner, seen)
             || !RunDecision::Recovery(self).is_current(&runtime.state, seen)
@@ -129,7 +129,7 @@ impl RecoveryAction<'_> {
             Self::ResumeNode(node) => runtime.resume_node_events(node).map_err(ApiError::conflict)?,
             Self::Resolve(node) => {
                 let resolve = runtime.prepare_resolution(node).map_err(ApiError::conflict)?;
-                before_resolution()?;
+                before_resolution(runtime)?;
                 resolve()?
             }
             Self::Publication => {
@@ -150,7 +150,7 @@ impl RecoveryAction<'_> {
 impl RunCommand<'_> {
     pub(super) fn transition(mut self, request: &ControlRequest) -> ApiResult<CapturedSnapshot> {
         let (owner, action) = Transition::decode(request)?;
-        let runtime = self.acquire(Some(owner), |service| action.check_busy(service))?;
+        let mut runtime = self.acquire(Some(owner), |service| action.check_busy(service))?;
         match action {
             Transition::Approve(seen) => {
                 // Approval releases the Run while waiting for the source lock.
@@ -184,7 +184,8 @@ impl RunCommand<'_> {
                 self.stop_workers(runtime, events, None, false)
             }
             Transition::Recover(action, seen) => {
-                let events = action.prepare(&runtime, self.service, owner, seen, || self.intent(&runtime, ExternalEffect::ResolveWorkspace))?;
+                let events = action.prepare(&mut runtime, self.service, owner, seen,
+                    |runtime| self.intent(runtime, ExternalEffect::ResolveWorkspace))?;
                 self.publish(runtime, events, AfterCommit::Drive)
             }
         }
@@ -237,18 +238,18 @@ mod tests {
         rt.emit(EventKind::Paused { paused: true }).unwrap();
         let seen = rt.state.event_cursor();
         rt.emit(EventKind::ConversationRenamed { title: "still paused".into() }).unwrap();
-        let prepare = |rt: &Runtime, run: &str, version| {
-            RecoveryAction::Run.prepare(rt, &service, run, version, || panic!("unexpected Git intent"))
+        let prepare = |rt: &mut Runtime, run: &str, version| {
+            RecoveryAction::Run.prepare(rt, &service, run, version, |_| panic!("unexpected Git intent"))
         };
-        assert!(prepare(&rt, "other", seen).is_err());
-        assert!(prepare(&rt, &owner, seen + 99).is_err());
-        let resume = prepare(&rt, &owner, seen).unwrap();
+        assert!(prepare(&mut rt, "other", seen).is_err());
+        assert!(prepare(&mut rt, &owner, seen + 99).is_err());
+        let resume = prepare(&mut rt, &owner, seen).unwrap();
         rt.emit_outputs(resume).unwrap();
         let committed = rt.state.event_cursor();
-        assert!(prepare(&rt, &owner, seen).is_err());
-        assert!(prepare(&rt, &owner, committed).is_err(), "no recovery root");
+        assert!(prepare(&mut rt, &owner, seen).is_err());
+        assert!(prepare(&mut rt, &owner, committed).is_err(), "no recovery root");
         rt.emit(EventKind::Paused { paused: true }).unwrap();
-        assert!(prepare(&rt, &owner, seen).is_err());
+        assert!(prepare(&mut rt, &owner, seen).is_err());
         let replay = rt.store.load(&owner).unwrap();
         assert!(replay.paused);
         assert_eq!(replay.event_cursor(), rt.state.event_cursor());
@@ -292,15 +293,15 @@ mod tests {
             },
         }).unwrap();
         let seen = rt.state.event_cursor();
-        let prepare = |rt: &Runtime, version| {
-            RecoveryAction::Run.prepare(rt, &service, &owner, version, || panic!("unexpected Git intent"))
+        let prepare = |rt: &mut Runtime, version| {
+            RecoveryAction::Run.prepare(rt, &service, &owner, version, |_| panic!("unexpected Git intent"))
         };
-        assert!(prepare(&rt, pending).is_err());
+        assert!(prepare(&mut rt, pending).is_err());
         service.planning.store(true, Ordering::SeqCst);
-        assert!(prepare(&rt, seen).is_err());
+        assert!(prepare(&mut rt, seen).is_err());
         service.planning.store(false, Ordering::SeqCst);
         assert_eq!(rt.state.event_cursor(), seen);
-        assert!(prepare(&rt, seen).is_err());
+        assert!(prepare(&mut rt, seen).is_err());
         assert!(rt.pending_review().is_none());
         assert_eq!(rt.state.event_cursor(), seen);
     }

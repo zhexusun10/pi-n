@@ -499,7 +499,7 @@ for (const [view, completion] of [["serial", "during"], ["node", "after"]]) {
                 const shouldSettle = executionStarted && (completion === "after" ? entrance?.playState === "finished" : progress >= 0.6);
                 if (settledAt === null && shouldSettle) {
                   settledAt = performance.now();
-                  window.audit.appendToolEvents([{ type: "tool_execution_end", toolCallId: id, toolName: "bash",
+                  window.audit.appendToolEvents([{ type: "tool_execution_end", toolCallId: id, toolName: "bash", isError: false,
                     result: { content: "completed", details: { exitCode: 0, truncated: true } } }]);
                 }
               }

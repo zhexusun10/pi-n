@@ -102,7 +102,6 @@ fn complete(runtime: &mut Runtime, job: Job) -> Execution {
     let result = perform_with_merger(
         &job,
         &runtime.root,
-        &runtime.parents(&job.execution.node),
         |_| {},
         |head| {
             prepared = Some(head);

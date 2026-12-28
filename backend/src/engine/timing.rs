@@ -63,22 +63,13 @@ impl Timing {
             let mut visible = false;
             let mut thinking = false;
             if event["type"] == "message_start" || event["type"] == "message_end" {
-                visible = event["type"] == "message_end"
-                    && event["message"]["role"] == "assistant"
-                    && InlineText::visible_message(&event["message"]).map_or_else(
-                        || !self.inline_text.pending_visible().is_empty(),
-                        |text| !text.trim().is_empty(),
-                    );
+                visible = event["type"] == "message_end" && self.inline_text.visible_end(&event["message"]);
                 self.inline_text = InlineText::default();
             } else if let Some(delta) = output_buffer::delta(event) {
                 if event["assistantMessageEvent"]["type"] == "thinking_delta" {
                     thinking = !delta.trim().is_empty();
                 } else {
-                    self.inline_text.visit(delta, |part, hidden| {
-                        if !part.trim().is_empty() {
-                            if hidden { thinking = true; } else { visible = true; }
-                        }
-                    });
+                    (visible, thinking) = self.inline_text.classify_delta(delta);
                 }
             } else {
                 return;

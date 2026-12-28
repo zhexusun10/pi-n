@@ -45,9 +45,10 @@ export default defineConfig({
           if (path.endsWith("/src/i18n/en.ts")) return "i18n-en";
           if (/\/node_modules\/(?:react|react-dom|scheduler)\//.test(path)) return "react";
           // The shell and lazy views share one transport and ordered Run store.
-          // Keep the wire contract and its validation in that same static chunk.
-          if (/\/src\/services\/(?:apiBase|apiClient|apiContract\.generated|runtimeEvents|snapshotDelta|runSnapshotStore|backend\/(?:metadata|request|privateStream))\.ts$/.test(path) ||
-              /\/src\/services\/(?:desktopTerminal|webTerminal|terminalSession|sessionTui)\.ts$/.test(path)) {
+          // Keep the wire contract and its connection-scoped Home leases
+          // in that same static chunk.
+          if (/\/src\/services\/(?:apiBase|apiClient|apiContract\.generated|runtimeEvents|snapshotDelta|runSnapshotStore|workbenchPage|backend\/(?:connection|metadata|request|privateStream))\.ts$/.test(path) ||
+              /\/src\/services\/(?:desktopTerminal|webTerminal|terminalSession)\.ts$/.test(path)) {
             return "run-client";
           }
           // Settings, the shell and the transcript share these UI primitives
@@ -72,6 +73,9 @@ export default defineConfig({
     },
   },
   server: {
+    // Transform the lazy conversation tree on the dev server, not on the
+    // first reply's critical path. No browser import or production preload.
+    warmup: { clientFiles: ["./src/components/views/AppGraphWorkbench.tsx"] },
     host: process.env.TAURI_DEV_HOST || "127.0.0.1",
     port: 1420,
     open: !isDesktopDev,

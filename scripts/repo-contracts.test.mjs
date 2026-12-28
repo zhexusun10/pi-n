@@ -364,7 +364,7 @@ function assertHostCapabilities(files) {
       'engine/acp/agent.mjs': ['forkAcpTranscript'],
       'engine/acp/compile.mjs': ['openAcpTranscriptWriter'],
       'engine/pi-cli-compat.ts': ['getHostSessionManager'],
-      'engine/pi-cli-services.ts': ['claimDraft', 'getHostSessionManager'],
+      'engine/pi-cli-services.ts': ['claimDraft', 'getHostSessionManager', 'retireSessionWriter'],
     },
     'engine/pi-host-urls': {
       'engine/pi-history-compat.ts': ['hostSessions'],

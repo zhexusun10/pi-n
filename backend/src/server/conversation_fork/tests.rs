@@ -137,7 +137,7 @@ fn compile_transfer_keeps_the_selected_history_without_importing_a_worker() {
         .unwrap();
     assert_eq!(session, run);
     let dir = file.parent().unwrap();
-    validate_planner_continuation_history(&mut crate::session_branch::session_file(dir, run).unwrap()).unwrap();
+    validate_planner_continuation_history(&mut crate::session_branch::session_file(dir, run).unwrap(), None).unwrap();
     let saved = fs::read_to_string(&file).unwrap();
     assert!(saved.contains("Opening") && saved.contains("AAAA") && saved.contains("same"));
     assert!(!saved.contains("Follow-up") && !saved.contains("abandoned"));
@@ -218,7 +218,7 @@ fn compile_transfer_keeps_dependency_scheduling_on_first_manual_edit() {
     reopened.approve().unwrap();
     let jobs = reopened.jobs().unwrap();
     assert_eq!(jobs.len(), 4);
-    assert!(jobs.iter().all(|job| job.source_direct));
+    assert!(jobs.iter().all(|job| job.in_source()));
 }
 
 #[test]
@@ -400,7 +400,7 @@ fn checkpoint_import_replays_only_the_selected_path_and_resumes_independently() 
     .unwrap();
     child.intervene("task", "New direction").unwrap();
     let job = child.jobs().unwrap().remove(0);
-    assert_eq!(job.resume_execution_id, Some(execution.id));
+    assert_eq!(job.session_origin(), Some(execution.id.as_str()));
     assert_eq!(job.execution.session_id, session);
     assert_eq!(job.task, "New direction");
     assert_eq!(fs::read(path).unwrap(), original);
@@ -1001,7 +1001,7 @@ fn api_branch_keeps_followups_searchable_and_attachments_independent() {
     child.intervene("task", "Continue in the branch").unwrap();
     let next = child.jobs().unwrap().remove(0);
     assert_eq!(
-        next.resume_execution_id.as_deref(),
+        next.session_origin(),
         Some(child.state.executions[0].id.as_str())
     );
 }

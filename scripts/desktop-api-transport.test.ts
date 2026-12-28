@@ -214,7 +214,7 @@ test("browser protocol prevents legacy JSON-only admission, including edits and 
   await assert.rejects(settingsApi.bootstrap(), mismatch);
   await assert.rejects(conversationApi.editNode(branch), mismatch);
   await assert.rejects(plannerApi.planGoalStream({ goal: "Plan", config: defaultConfig }, () => {}),
-    error => mismatch(error) && planningFailureDisposition(error, false) === "rejected");
+    error => mismatch(error) && planningFailureDisposition(error) === "rejected");
   await assert.rejects(imageApi.getWorkspaceImage("run", "image.png"), mismatch);
   assert.deepEqual(admitted, []);
   assert.deepEqual(requests, ["/api/bootstrap", "/api/bootstrap", "/api/edit_node", "/api/plan_goal_stream",

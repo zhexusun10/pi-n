@@ -4,7 +4,7 @@
 use super::*;
 use crate::execution_contract::Command;
 use crate::model::WorkbenchInput;
-use resident::{parked_exchange, ParkedRpcError};
+use resident::ParkedRpcError;
 
 pub(crate) struct Reservation {
     slot: Arc<Slot>,
@@ -15,39 +15,14 @@ pub(crate) struct Reservation {
 pub(crate) struct FirstTurnBinding {
     identity: Arc<Identity>,
     role: PiRole,
-    host: Host,
+    pub(in crate::engine) host: Box<ParkedHost>,
+    pub(in crate::engine) checkout: resident::HostCheckout,
     reservation_id: String,
     input: WorkbenchInput,
 }
 
 fn changed() -> ApiError {
     ApiError::new(ErrorCode::SessionInputChanged, "The workbench session has a different pending input")
-}
-
-// Only reserve/rollback are idempotent. Retry a lost reply with the same
-// reservation on the same pipe, never with a fresh reservation or host.
-fn control(host: &mut ParkedSerial, command: Command<'_>) -> Result<(), ParkedRpcError> {
-    let reversible = matches!(command, Command::ReserveInput { .. } | Command::RollbackInput { .. });
-    let timeout = if reversible { Duration::from_secs(5) } else { TIMEOUT };
-    let request = command.command();
-    host.channels.parked.store(false, Ordering::Release);
-    let exchange = |host: &mut ParkedSerial| {
-        let reply = parked_exchange(host, request.clone(), timeout, None)?;
-        if crate::transcript::prompt_reply(&reply) == Some(Ok(crate::transcript::Disposition::Handled)) {
-            Ok(())
-        } else {
-            Err(ParkedRpcError::Unconfirmed("Pi did not acknowledge the input control".into()))
-        }
-    };
-    let result = match exchange(host) {
-        Err(unknown @ ParkedRpcError::Unconfirmed(_)) if reversible && host.alive() => {
-            // A later rejection cannot disprove an earlier successful write.
-            exchange(host).map_err(|_| unknown)
-        }
-        other => other,
-    };
-    host.channels.parked.store(true, Ordering::Release);
-    result
 }
 
 pub(crate) fn reserve(
@@ -57,11 +32,14 @@ pub(crate) fn reserve(
     goal: &str,
     images: Option<&[crate::model::ImageAttachment]>,
 ) -> ApiResult<Reservation> {
+    let started = Instant::now();
     let reference = &workbench.session;
     let slot = Slot::lookup(&reference.workbench_session_id, Path::new(&config.repository))?;
     if slot.identity.repository.as_os_str().is_empty() { return Err(stale()); }
+    let key = lingering::SessionKey::new(&slot.identity.repository, &slot.identity.session)?;
     let mut state = slot.lock(&reference.session_binding)?;
     state.ensure_open()?;
+    trace_stage(&slot.identity.session, "reservation_wait", started.elapsed());
     let role = state.selected(Some(mode))?;
     let candidate = state.role_mut(role);
     let host = candidate.current()?;
@@ -76,7 +54,8 @@ pub(crate) fn reserve(
     let request = Command::ReserveInput {
         reservation_id: &reservation_id, opening: input == WorkbenchInput::Prepared,
     };
-    match control(host, request) {
+    let started = Instant::now();
+    match host.control(request) {
         Ok(()) if fresh(host) => {}
         Err(ParkedRpcError::Rejected(_)) if fresh(host) => return Err(changed()),
         _ => {
@@ -87,7 +66,9 @@ pub(crate) fn reserve(
     let RoleSession::Ready(host) = std::mem::take(candidate) else { unreachable!() };
     state.phase = Phase::Reserved;
     drop(state);
+    trace_stage(&slot.identity.session, "reserve_input", started.elapsed());
     let first = FirstTurnBinding {
+        checkout: lingering_pool().begin(key, slot.identity.session.clone()),
         identity: slot.identity.clone(), role, host, reservation_id, input,
     };
     Ok(Reservation { slot, first: Some(first) })
@@ -100,14 +81,14 @@ impl Reservation {
     }
 
     pub(crate) fn commit(mut self) -> FirstTurnBinding {
-        let mut first = self.first.take().expect("single-use workbench reservation");
+        let first = self.first.take().expect("single-use workbench reservation");
         let mut state = self.slot.inner.lock().unwrap_or_else(|e| e.into_inner());
-        self.slot.close(&mut state);
+        self.slot.close();
         let other = if first.role == PiRole::Planner { &mut state.direct } else { &mut state.compile };
         let unused = std::mem::take(other);
         drop(state);
         let run = &first.identity.session;
-        first.host.get().channels.display.bind(run, (first.role == PiRole::NodeAgent).then_some(run));
+        first.host.channels.display.bind(run, (first.role == PiRole::NodeAgent).then_some(run));
         // Do not wait for the unused child under the Run's commit lock.
         if let RoleSession::Ready(host) = unused {
             let _ = thread::Builder::new().name("pi-n-unused-role".into()).spawn(move || drop(host));
@@ -132,23 +113,17 @@ impl Drop for Reservation {
 impl WorkbenchSession {
     pub(super) fn ensure_open(&mut self) -> ApiResult<()> {
         self.finish_rollback();
-        match self.phase {
-            Phase::Open => Ok(()),
-            Phase::Closed => Err(missing()),
-            _ => Err(busy()),
-        }
+        if matches!(self.phase, Phase::Open) { Ok(()) } else { Err(busy()) }
     }
 
     fn finish_rollback(&mut self) {
         if !matches!(self.phase, Phase::RollingBack(_)) { return; }
         let Phase::RollingBack(mut first) = std::mem::replace(&mut self.phase, Phase::Open)
             else { unreachable!() };
-        let host = first.host.get();
-        let rollback = Command::RollbackInput { reservation_id: &first.reservation_id };
-        // Stop belongs to the rejected attempt, not the returned Home.
-        let confirmed = process_control::with_owner("", || control(host, rollback)).is_ok();
+        let host = &mut *first.host;
+        let confirmed = host.rollback_input(&first.reservation_id).is_ok();
         *self.role_mut(first.role) = if confirmed && fresh(host) {
-            host.commands.rollback_home();
+            host.commands.rollback_delegation();
             RoleSession::Ready(first.host)
         } else {
             RoleSession::Lost
@@ -165,7 +140,7 @@ impl FirstTurnBinding {
     }
 
     pub(in crate::engine) fn validate(&self, request: &PiRequest<'_>) -> Result<(), String> {
-        if self.role() != request.role || !self.identity.owns_request(request)?
+        if !self.checkout.current() || self.role() != request.role || !self.identity.owns_request(request)?
             || host::requires_fresh_binding(request)
         {
             return Err("Home session does not belong to this execution".into());
@@ -177,33 +152,58 @@ impl FirstTurnBinding {
     /// and retires the original host; it cannot fall through to a cold launch.
     pub(in crate::engine) fn promote(
         mut self, request: &PiRequest<'_>, command: &std::process::Command,
-    ) -> Result<ParkedSerial, String> {
+    ) -> Result<Self, String> {
         self.validate(request)?;
         let session = &self.identity.session;
-        let host = self.host.get();
+        let host = &mut *self.host;
         if !fresh(host) { return Err(lost().message); }
         // A prepared call must remain the exact selected input through
         // scheduling. A queued follow-up must never replace that call.
-        if self.input == WorkbenchInput::Prepared { host.commands.admit_home_opening(); }
+        if self.input == WorkbenchInput::Prepared { host.commands.admit_opening(); }
         host.commands.check_resume(request)?;
-        process_control::assign_to_current_owner(&host.tree)?;
+        process_control::assign_to_current_owner(host.tree())?;
         if request.role == PiRole::NodeAgent {
             process_control::drain_session_prewarm(session, Duration::from_secs(2))?;
-            process_control::bind_session_writer(&host.tree, session)?;
+            process_control::bind_session_writer(host.tree(), session)?;
         }
         host.channels.parked.store(false, Ordering::Release);
         sync_selection(host, &serial_selection(request), None)?;
         let binding = process_prewarm::binding(request.role, command)?;
         if !fresh(host) { return Err(lost().message); }
-        control(host, Command::PromoteInput {
+        let started = Instant::now();
+        host.control(Command::PromoteInput {
             reservation_id: &self.reservation_id, binding: &binding,
         }).map_err(|error| match error {
             ParkedRpcError::Rejected(message) | ParkedRpcError::Unconfirmed(message) => message,
         })?;
         if !fresh(host) { return Err(lost().message); }
+        trace_stage(session, "promote_input", started.elapsed());
         // After promotion the Fast extension owns the persisted Run mode.
         host.channels.display.clear_home_fast_mode();
-        Ok(self.host.into_inner())
+        Ok(self)
+    }
+}
+
+#[cfg(test)]
+impl FirstTurnBinding {
+    pub(crate) fn test_pending(run: &str, exit: &Path) -> Self {
+        let mut command = std::process::Command::new(crate::native::trusted_node().unwrap());
+        command.args(["-e", "setInterval(() => { if (require('fs').existsSync(process.env.EXIT)) process.exit(0) }, 15)"])
+            .env("EXIT", exit).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        process_control::configure_command(&mut command);
+        Self {
+            identity: Arc::new(Identity {
+                root: PathBuf::new(), repository: PathBuf::new(), session: run.into(),
+                first_execution: Uuid::new_v4().to_string(),
+            }),
+            role: PiRole::NodeAgent,
+            checkout: lingering_pool().begin(lingering::SessionKey {
+                repository: PathBuf::new(), session_id: run.into(),
+            }, run.into()),
+            host: Box::new(idle::spawn(command, Default::default(), None, run, Some("home:pending"), "", None).unwrap()),
+            reservation_id: Uuid::new_v4().to_string(),
+            input: WorkbenchInput::Prepared,
+        }
     }
 }
 
@@ -226,17 +226,16 @@ fn control_retries_only_reversible_unconfirmed_frames_on_the_same_pipe() {
     "#]).env("RECEIVED_CONTROLS", &path)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     process_control::configure_command(&mut child);
-    let mut held = Host::new(idle::spawn(child, Default::default(), None, "run",
-        Some("home:test"), "", None).unwrap());
-    let host = held.get();
+    let mut host = idle::spawn(child, Default::default(), None, "run",
+        Some("home:test"), "", None).unwrap();
     host.channels.parked.store(true, Ordering::Release);
     let reservation = Uuid::new_v4().to_string();
     let id = reservation.as_str();
     let reserve = || Command::ReserveInput { reservation_id: id, opening: true };
-    assert!(control(host, reserve()).is_ok());
-    assert!(control(host, Command::RollbackInput { reservation_id: id }).is_ok());
-    assert!(matches!(control(host, reserve()), Err(ParkedRpcError::Rejected(_))));
-    assert!(matches!(control(host, Command::PromoteInput {
+    assert!(host.control(reserve()).is_ok());
+    assert!(host.rollback_input(id).is_ok());
+    assert!(matches!(host.control(reserve()), Err(ParkedRpcError::Rejected(_))));
+    assert!(matches!(host.control(Command::PromoteInput {
         reservation_id: id, binding: &json!({}),
     }), Err(ParkedRpcError::Unconfirmed(_))));
     assert!(host.channels.parked.load(Ordering::Acquire));

@@ -9,27 +9,6 @@ const SENDER_TEMPLATE: &str = "feedback-returned.md";
 const AFFECTED_TEMPLATE: &str = "feedback-updated.md";
 
 impl Runtime {
-    pub(super) fn node_session_directory(&self, previous: &Execution) -> Result<PathBuf, String> {
-        let origin = self.state.node_session_origin(previous);
-        crate::session_branch::files::node_directory(&self.root, &origin.id)
-    }
-
-    pub(super) fn node_session_missing(&self, previous: &Execution) -> bool {
-        // Errors (including a redirected or ambiguous file) are not proof
-        // of pre-session failure. The strict resume/fork path reports them.
-        matches!(
-            self.node_session_directory(previous)
-                .and_then(|dir| crate::session_branch::find_session_path(&dir, &previous.session_id)),
-            Ok(None)
-        )
-    }
-
-    /// A missing file can only prove failed preflight if *no* attempt in
-    /// this session reached Pi, including superseded delivery attempts.
-    pub(super) fn node_session_has_activity(&self, previous: &Execution) -> bool {
-        self.state.node_turns.session_used(&previous.session_id)
-    }
-
     /// Queue alongside invalidation, before any repair can dispatch. Never copy
     /// a parent's/sender's conversation into another node, or revive a lineage
     /// superseded by an edit. Nodes without an attempt still start normally.

@@ -115,18 +115,17 @@ fn pause_after_preparation_before_pi_launch_restarts_the_task_without_resetting_
         .unwrap();
     runtime.pause(false).unwrap();
     let mut retry = runtime.jobs().unwrap().remove(0);
-    assert!(retry.initial_recovery);
+    assert!(retry.recovers_initial());
     assert!(!retry.is_continuation());
     assert_eq!(retry.task, "worker");
     assert_eq!(retry.execution.session_id, worker.execution.session_id);
     assert_eq!(retry.execution.worktree, worker.execution.worktree);
-    assert!(retry.preserved_workspace.is_some());
+    assert!(retry.retained_workspace().is_some());
     local_agent(&mut retry, &temp);
     let root = runtime.root.clone();
     let result = perform(
         &retry,
         &root,
-        &[],
         |_| {},
         |head| {
             assert_partial_work(&path);
@@ -173,7 +172,6 @@ fn interrupted_resume_preserves_dirty_files_index_and_agent_commits_after_restar
             let result = perform(
                 &retry,
                 &root,
-                &[],
                 |_| {},
                 |prepared| {
                     assert_eq!(prepared, head, "the existing HEAD must not be recomposed");
@@ -224,7 +222,7 @@ fn check_unknown_failure_in_source_direct_followup(standard_git: bool) {
     let (temp, source, mut runtime) = post_publication::published_shared_task(standard_git);
     runtime.intervene("task", "follow up").unwrap();
     let failed = runtime.jobs().unwrap().remove(0);
-    assert!(failed.source_direct);
+    assert!(failed.in_source());
     assert_eq!(Path::new(&failed.execution.worktree), source.as_path());
     let partial = source.join("direct-partial.txt");
     fs::write(&partial, "keep source work").unwrap();
@@ -266,8 +264,8 @@ fn check_unknown_failure_in_source_direct_followup(standard_git: bool) {
         .count();
     let mut retry = runtime.jobs().unwrap().remove(0);
     assert!(retry.is_continuation());
-    assert!(retry.source_direct);
-    assert!(retry.preserved_workspace.is_none());
+    assert!(retry.in_source());
+    assert!(retry.retained_workspace().is_none());
     assert_eq!(Path::new(&retry.execution.worktree), source.as_path());
     assert_eq!(runtime.state.phase, "followup");
     // A second failure has no new human message claim; its source ownership
@@ -278,10 +276,10 @@ fn check_unknown_failure_in_source_direct_followup(standard_git: bool) {
     runtime.jobs().unwrap();
     runtime.pause(false).unwrap();
     retry = runtime.jobs().unwrap().remove(0);
-    assert!(retry.source_direct);
+    assert!(retry.in_source());
     assert_eq!(runtime.state.phase, "followup");
     local_agent(&mut retry, &temp);
-    let result = perform(&retry, &root, &[], |_| {}, |_| Ok(()));
+    let result = perform(&retry, &root, |_| {}, |_| Ok(()));
     runtime.finish(&retry.execution, result.clone()).unwrap();
     result.expect("source-direct recovery must be able to continue in the original workspace");
     assert_eq!(fs::read_to_string(partial).unwrap(), "keep source work");
@@ -326,12 +324,11 @@ fn unknown_failure_continue_preserves_and_commits_partial_workspace_after_restar
     runtime.pause(false).unwrap();
     let mut retry = runtime.jobs().unwrap().remove(0);
     assert!(retry.is_continuation());
-    assert!(retry.preserved_workspace.is_some());
+    assert!(retry.retained_workspace().is_some());
     local_agent(&mut retry, &temp);
     let result = perform(
         &retry,
         &root,
-        &[],
         |_| {},
         |prepared| {
             assert_eq!(prepared, head);
@@ -392,7 +389,6 @@ fn retry_after_failed_snapshot_fetch_restores_readiness_before_launch() {
     let result = perform(
         &retry,
         &root,
-        &[],
         |_| {},
         |prepared| {
             // Fixture agents skip the native launch check, so exercise it here.
@@ -454,7 +450,6 @@ fn failed_preparation_retry_recovers_the_last_prepared_attempt_in_the_same_sessi
     let result = perform(
         &retry,
         &root,
-        &[],
         |_| {},
         |prepared| {
             assert_eq!(prepared, head);
@@ -496,7 +491,6 @@ fn recovery_refuses_changed_inputs_without_resetting_partial_work() {
         let error = perform(
             &retry,
             &runtime.root,
-            &[],
             |_| {},
             |_| panic!("must fail before Prepared"),
         )
@@ -543,7 +537,6 @@ fn recovery_ignores_a_reclaimed_parent_head_instead_of_calling_it_a_changed_inpu
     let result = perform(
         &retry,
         &root,
-        &[],
         |_| {},
         |prepared| {
             assert_eq!(
@@ -583,7 +576,6 @@ fn recovery_still_refuses_an_unresolvable_parent_head_for_standard_git() {
     let error = perform(
         &retry,
         &runtime.root,
-        &[],
         |_| {},
         |_| panic!("must fail before Prepared"),
     )
@@ -615,7 +607,6 @@ fn recovery_refuses_missing_workspace_without_creating_a_replacement() {
     let error = perform(
         &retry,
         &runtime.root,
-        &[],
         |_| {},
         |_| panic!("must fail before Prepared"),
     )
@@ -666,7 +657,6 @@ fn recovery_refuses_rewritten_history_without_touching_dirty_files() {
     let error = perform(
         &retry,
         &runtime.root,
-        &[],
         |_| {},
         |_| panic!("must fail before Prepared"),
     )
@@ -798,7 +788,7 @@ fn interrupted_fan_in_merger_handoff_continues_and_resolves_after_restart() {
     runtime.pause(false).unwrap();
     let mut retry = runtime.jobs().unwrap().remove(0);
     assert_eq!(retry.execution.node, "join");
-    assert!(retry.initial_recovery);
+    assert!(retry.recovers_initial());
     assert!(!retry.is_continuation());
     assert_eq!(retry.task, "join");
     assert_eq!(retry.execution.worktree, join.execution.worktree);
@@ -807,7 +797,6 @@ fn interrupted_fan_in_merger_handoff_continues_and_resolves_after_restart() {
     let result = perform_with_merger(
         &retry,
         &root,
-        &[],
         |_| {},
         |prepared| {
             runtime.emit(EventKind::Prepared {
@@ -911,7 +900,7 @@ fn interrupted_mid_view_handoff_before_prepared_recovers_on_continue_after_resta
 
     let mut retry = runtime.jobs().unwrap().remove(0);
     assert!(
-        retry.initial_recovery,
+        retry.recovers_initial(),
         "an unmanaged node that crashed before Prepared must use initial_recovery"
     );
     assert!(!retry.is_continuation());
@@ -922,7 +911,6 @@ fn interrupted_mid_view_handoff_before_prepared_recovers_on_continue_after_resta
     let result = perform(
         &retry,
         &root,
-        &[],
         |_| {},
         |prepared| {
             runtime.emit(EventKind::Prepared {
@@ -1041,7 +1029,7 @@ fn interrupted_followup_before_session_fork_recovers_after_restart() {
         .unwrap();
     let followup = runtime.jobs().unwrap().remove(0);
     assert!(
-        followup.session_fork.is_some(),
+        followup.fork_source().is_some(),
         "moving to the terminal workspace requires a session fork"
     );
     // Simulate backend exit before `Prepared` and before `fork_session` wrote
@@ -1056,7 +1044,7 @@ fn interrupted_followup_before_session_fork_recovers_after_restart() {
     assert!(!retry.is_continuation());
     assert_eq!(retry.task, "follow up in shared terminal");
     assert_eq!(
-        retry.session_fork.as_ref().unwrap().id,
+        retry.fork_source().unwrap().id,
         first.execution.id,
         "Continue must fall back to the last completed session when the previous fork was never written"
     );
@@ -1064,7 +1052,6 @@ fn interrupted_followup_before_session_fork_recovers_after_restart() {
     let result = perform(
         &retry,
         &root,
-        &[],
         |_| {},
         |prepared| {
             runtime.emit(EventKind::Prepared {

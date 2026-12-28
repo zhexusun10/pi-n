@@ -14,7 +14,6 @@ fn rooted_runtime_external_selector_retarget_is_caught_before_restore() {
     let outcome = perform(
         &job,
         &data,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {

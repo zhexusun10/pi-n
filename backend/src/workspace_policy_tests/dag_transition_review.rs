@@ -554,7 +554,7 @@ fn sealed_branch_can_finish_preflight_while_another_probe_is_outstanding() {
         let (_tmp, source, mut rt) = adaptive(false, plan, true, 2);
         let mut roots = rt.jobs().unwrap();
         for job in &mut roots {
-            if !job.source_direct {
+            if !job.in_source() {
                 prepare_private(&mut rt, job);
             }
         }
@@ -825,7 +825,7 @@ fn clearing_and_refilling_a_dag_draft_keeps_the_shared_default() {
     let jobs = rt.jobs().unwrap();
     assert_eq!(jobs.len(), 4);
     assert!(
-        jobs.iter().all(|j| j.source_direct),
+        jobs.iter().all(|j| j.in_source()),
         "dag = {}, isolated = {:?}",
         rt.state.planner_workspaces(),
         rt.state.isolated_workspaces

@@ -118,6 +118,10 @@ export function sessionOpening(session: AgentSession) {
     for (const release of waiting.splice(0)) release(failed ? 'failed' : 'cancel');
   }
 
+  function idle() {
+    return !busy && !activeCommands && !refreshing && !pending;
+  }
+
   function checkOpen() {
     if (phase !== 'open' || refreshing) throw new Error('Pi input is already reserved');
   }
@@ -154,7 +158,12 @@ export function sessionOpening(session: AgentSession) {
       });
     },
     get pending() { return !!pending; },
-    get idle() { return phase === 'open' && !busy && !activeCommands && !refreshing && !pending; },
+    get available() { return phase === 'open' && idle(); },
+    // A plain reservation also fences new inputs. A prepared call, even
+    // reserved, must never be mistaken for a superseded quiet writer.
+    get quiescent() {
+      return (phase === 'open' || typeof phase === 'object') && idle();
+    },
     get native() { return phase === 'native' || (phase === 'starting' && !!delivering.getStore()); },
     cancel,
     reserve(id: string, adopting: boolean) {

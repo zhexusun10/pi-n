@@ -104,11 +104,11 @@ fn failed_node_model_change_is_durable_and_continue_keeps_the_session_and_worksp
             assert!(next.task.is_empty(), "do not add a synthetic user message");
             assert_eq!(next.execution.session_id, failed.execution.session_id);
             assert_eq!(next.execution.worktree, failed.execution.worktree);
-            assert_eq!(next.resume_execution_id, Some(failed.execution.id.clone()));
+            assert_eq!(next.session_origin(), Some(failed.execution.id.as_str()));
             assert_ne!(next.execution.id, failed.execution.id);
             assert_eq!(next.execution.attempt, 2);
             if route == "graph" {
-                assert!(next.preserved_workspace.is_some());
+                assert!(next.retained_workspace().is_some());
             }
             assert_eq!(fs::read_to_string(partial).unwrap(), "keep unfinished work");
             assert_eq!(runtime.state.executions[0].status, "failed");
@@ -320,12 +320,12 @@ fn successful_node_followups_use_the_latest_selection_without_rewriting_history(
                 Some("low")
             );
             assert_eq!(followup.execution.session_id, first.execution.session_id);
-            assert_eq!(followup.resume_execution_id.as_ref(), Some(&first.execution.id));
-            assert!(followup.session_fork.is_none());
+            assert_eq!(followup.session_origin(), Some(first.execution.id.as_str()));
+            assert!(followup.fork_source().is_none());
             assert_eq!(followup.execution.worktree, first.execution.worktree);
             assert_eq!(followup.execution.before, head);
-            assert_eq!(followup.source_direct, route == "serial");
-            assert_eq!(followup.inherit_workspace, route == "graph");
+            assert_eq!(followup.in_source(), route == "serial");
+            assert_eq!(followup.inherits_workspace(), route == "graph");
             assert_eq!(runtime.state.executions[0].metrics, original_metrics);
         }
     }
@@ -468,7 +468,7 @@ fn serial_followup_after_a_failure_uses_the_updated_model() {
     assert_eq!(retry.task, "continue the task");
     assert_eq!(retry.execution.session_id, failed.execution.session_id);
     assert_eq!(retry.execution.worktree, failed.execution.worktree);
-    assert_eq!(retry.resume_execution_id, Some(failed.execution.id));
+    assert_eq!(retry.session_origin(), Some(failed.execution.id.as_str()));
     assert_eq!(runtime.state.executions[0].status, "failed");
 }
 
@@ -1306,12 +1306,12 @@ fn credential_failure_is_continued_without_a_synthetic_message() {
     assert_eq!(resumed[0].execution.session_id, failed.execution.session_id);
     assert_eq!(resumed[0].execution.worktree, failed.execution.worktree);
     assert_eq!(
-        resumed[0].resume_execution_id.as_deref(),
+        resumed[0].session_origin(),
         Some(failed.execution.id.as_str())
     );
     assert_ne!(resumed[0].execution.id, failed.execution.id);
     assert!(
-        resumed[0].preserved_workspace.is_some(),
+        resumed[0].retained_workspace().is_some(),
         "Continue keeps the partial work"
     );
     assert_eq!(fs::read_to_string(partial).unwrap(), "keep unfinished work");
@@ -1390,7 +1390,7 @@ fn provider_transport_failure_enables_continue_without_a_synthetic_message() {
     assert_eq!(resumed[0].execution.session_id, failed.execution.session_id);
     assert_eq!(resumed[0].execution.worktree, failed.execution.worktree);
     assert_eq!(
-        resumed[0].resume_execution_id.as_deref(),
+        resumed[0].session_origin(),
         Some(failed.execution.id.as_str())
     );
     assert!(

@@ -16,7 +16,9 @@ import { graphDraft } from '../engine/contracts/run-decision.ts';
 
 const delay = ms => new Promise(completed => setTimeout(completed, ms));
 
-test('NodeAgent refills during execution and model changes retain the unbound ready worker', { timeout: 180000 }, async t => {
+const firstTextOnly = process.env.PI_N_FIRST_TEXT_ONLY === '1';
+test(firstTextOnly ? 'First visible text with a local provider'
+  : 'NodeAgent refills during execution and model changes retain the unbound ready worker', { timeout: 180000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'pi-n-prewarm-http-'));
   let backend, vite, origin;
   let diagnostics = '';
@@ -29,6 +31,7 @@ test('NodeAgent refills during execution and model changes retain the unbound re
   let enteredTurn;
   const turnEntered = new Promise(completed => { enteredTurn = completed; });
   const followUp = Promise.withResolvers();
+  let visibleReply;
   const heldPrompt = 'Hold this Direct follow-up for the startup Stop test';
   const errors = [];
   const requests = [];
@@ -70,7 +73,15 @@ test('NodeAgent refills during execution and model changes retain the unbound re
         function: { name: 'edit_graph', arguments: JSON.stringify({ nodes }) } }] }
         : { role: 'assistant', content: 'Completed' };
       response.writeHead(200, { 'content-type': 'text/event-stream' });
-      response.end(`data: ${JSON.stringify(chunk(delta, null))}\n\ndata: ${JSON.stringify(chunk({}, createGraph ? 'tool_calls' : 'stop'))}\n\ndata: [DONE]\n\n`);
+      const first = `data: ${JSON.stringify(chunk(delta, null))}\n\n`;
+      const end = `data: ${JSON.stringify(chunk({}, createGraph ? 'tool_calls' : 'stop'))}\n\ndata: [DONE]\n\n`;
+      if (visibleReply && !createGraph && JSON.stringify(value.messages).includes('Browser synthetic probe')) {
+        // No message_end or Run settlement can rescue a stalled first delta.
+        visibleReply.held = true;
+        response.write(first);
+        await visibleReply.promise;
+        response.end(end);
+      } else response.end(first + end);
     } catch (error) {
       errors.push(error);
       response.writeHead(500);
@@ -107,13 +118,22 @@ test('NodeAgent refills during execution and model changes retain the unbound re
     await new Promise(completed => listener.listen(0, '127.0.0.1', completed));
     const port = listener.address().port;
     await new Promise(completed => listener.close(completed));
-    if (process.env.PI_N_PROBE_UI === '1') {
-      const { createServer: createViteServer } = await import('vite');
-      vite = await createViteServer({ cacheDir: join(directory, 'vite-cache'), server: {
-        host: '127.0.0.1', port: 0, strictPort: false, open: false, hmr: false, watch: null,
+    if (['1', 'production'].includes(process.env.PI_N_PROBE_UI)) {
+      const { createServer: createViteServer, build, preview } = await import('vite');
+      const options = {
+        host: '127.0.0.1', port: 0, strictPort: false, open: false,
         proxy: { '/api': { target: `http://127.0.0.1:${port}`, changeOrigin: true } },
-      } });
-      await vite.listen();
+      };
+      if (process.env.PI_N_PROBE_UI === 'production') {
+        const outDir = join(directory, 'web');
+        await build({ logLevel: 'error', build: { outDir, reportCompressedSize: false } });
+        vite = await preview({ logLevel: 'error', build: { outDir }, preview: options });
+      } else {
+        vite = await createViteServer({ cacheDir: join(directory, 'vite-cache'), server: {
+          ...options, hmr: false, watch: null,
+        } });
+        await vite.listen();
+      }
       origin = `http://127.0.0.1:${vite.httpServer.address().port}`;
     }
     const target = process.env.CARGO_TARGET_DIR ? resolve(process.env.CARGO_TARGET_DIR) : join(root, 'backend/target');
@@ -173,6 +193,14 @@ test('NodeAgent refills during execution and model changes retain the unbound re
       autoApprove: false, postTaskReview: false };
     await api('save_config', { config });
     await until(() => diagnostics.includes('Planner prewarm ready in '), 'Planner not prepared');
+    const nextConfig = { ...config, model: 'prewarm-test/node-next' };
+    // Measure a fresh browser against the initial spares without first running
+    // Graph execution, refill, cache warming and extension acceptance scenarios.
+    if (firstTextOnly) {
+      assert.ok(origin, 'Set PI_N_PROBE_UI=1 or PI_N_PROBE_UI=production');
+      await browserProbe(t);
+      return;
+    }
     assert.equal(readyCount(), 1, 'selecting a project should retain the original Direct spare');
     assert.deepEqual(requests, [], 'preloading must not make model calls');
     const catalog = await api('provider_auth', { version: 1, operation: 'catalog', refresh: false });
@@ -183,7 +211,6 @@ test('NodeAgent refills during execution and model changes retain the unbound re
     await turnEntered;
     await until(() => readyCount() >= 2, 'Replacement was not prepared during the held Serial turn');
     assert.deepEqual(requests, ['node'], 'the replacement must remain idle');
-    const nextConfig = { ...config, model: 'prewarm-test/node-next' };
     await api('save_config', { config: nextConfig });
     assert.equal(readyCount(), 2, 'model changes must retain the unbound replacement; no model is loaded yet');
     assert.deepEqual(requests, ['node'], 'configuration warming must also remain idle');
@@ -274,7 +301,7 @@ test('NodeAgent refills during execution and model changes retain the unbound re
         t.diagnostic(`Compile isolated keys, identical tools, common serialized messages prefix: ${Buffer.byteLength(left.slice(0, common))} bytes`);
       }
     }
-    await t.test('home commands survive plan_goal_stream admission instead of claiming an unbound prewarm', async () => {
+    await t.test('Home commands survive plan_goal_stream admission without replacing the selected Pi', async () => {
       // This extension has no persistent state. A new worker, replayed command
       // or copied transcript cannot reproduce the identity on the wire.
       await mkdir(join(agent, 'extensions'), { recursive: true });
@@ -440,13 +467,38 @@ test('NodeAgent refills during execution and model changes retain the unbound re
       assert.equal(metered[3].prompt_cache_key, undefined);
       assert.equal((await snapshot()).runMetrics.totalUsage.warming.requests, 1);
     });
-    if (origin) await t.test('browser submit through first Markdown paint with a local provider', async t => {
+    if (origin) await t.test('browser submit through first Markdown paint with a local provider', browserProbe);
+    async function browserProbe(t) {
       const { connectOrLaunchBrowser } = await import('./fixtures/ui-browser.mjs');
       const browser = await connectOrLaunchBrowser({ shared: false });
       try {
         await api('save_config', { config: nextConfig });
         const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, locale: 'en-US', reducedMotion: 'reduce' });
         await page.addInitScript(({ source }) => {
+          performance.setResourceTimingBufferSize(4000);
+          const trace = window.firstTextProbe = { reads: [], snapshots: [], pushes: [], paints: {} };
+          const json = Response.prototype.json;
+          Response.prototype.json = async function (...args) {
+            const result = await json.apply(this, args);
+            const at = performance.now();
+            if (this.url.endsWith('/get_execution_output')) {
+              trace.reads.push([at, !!result?.result?.content?.includes('piNTiming')]);
+            }
+            if (this.url.endsWith('/snapshot_if_changed')) trace.snapshots.push(at);
+            return result;
+          };
+          const listen = EventSource.prototype.addEventListener;
+          EventSource.prototype.addEventListener = function (type, ...rest) {
+            if (type === 'output_available') listen.call(this, type, event => {
+              trace.pushes.push([performance.now(), JSON.parse(event.data).firstText === true]);
+            });
+            return listen.call(this, type, ...rest);
+          };
+          const log = console.info;
+          console.info = function (label, sample, ...rest) {
+            if (label === '[Pi^n] [TTFT]') trace.paints[sample.turn] = performance.now() - sample.paintEstimateMs;
+            return log.call(this, label, sample, ...rest);
+          };
           localStorage.setItem('pi_n_language_v1', 'en');
           localStorage.setItem('pi_n_projects', JSON.stringify([{ id: source, path: source, name: 'Latency probe', lastOpened: 1 }]));
         }, { source });
@@ -455,22 +507,49 @@ test('NodeAgent refills during execution and model changes retain the unbound re
           if (entry.text().startsWith('[Pi^n] [TTFT]')) samples.push(await entry.args()[1].jsonValue());
         });
         await page.goto(origin, { waitUntil: 'domcontentloaded' });
-        for (const mode of ['Direct', 'Compile']) {
+        for (const mode of ['Direct', 'Compile', 'Direct']) {
+          const diagnosticStart = diagnostics.length;
           await page.getByRole('button', { name: 'New conversation', exact: true }).click();
           await page.getByRole('button', { name: mode, exact: true }).click();
           const input = page.locator('.landing-screen textarea');
           await input.fill('Browser synthetic probe');
           const count = samples.length;
-          await input.press('Enter');
-          await page.waitForFunction(() => document.querySelector('.chat-bubble-assistant')?.textContent?.includes('Completed'), undefined, { timeout: 15000 });
+          visibleReply = Promise.withResolvers();
+          try {
+            await input.press('Enter');
+            await page.waitForFunction(() => document.querySelector('.chat-bubble-assistant')?.textContent?.includes('Completed'), undefined, { timeout: 15000 });
+            await until(() => samples.length > count, 'No first text timing while provider was held');
+            assert.equal(visibleReply.held, true, `${mode} must paint before the provider finishes`);
+          } finally { visibleReply.resolve(); visibleReply = undefined; }
           await delay(350);
           assert.equal(samples.length, count + 1, `${mode} must report exactly one paint`);
           const sample = samples.at(-1);
           assert.equal(sample.mode, mode === 'Direct' ? 'direct' : 'planner');
           assert.ok(sample.paintEstimateMs >= sample.domMs);
           assert.doesNotMatch(JSON.stringify(sample), /synthetic|Completed|prewarm-test/);
+          const stages = await page.evaluate(({ turn, textMs, domMs }) => {
+            const trace = window.firstTextProbe;
+            const base = trace.paints[turn] + textMs;
+            const relative = at => Math.round(at - base);
+            const inWindow = n => n >= -textMs && n <= domMs - textMs + 2;
+            const loads = performance.getEntriesByType('resource').filter(r => r.startTime >= base - textMs - 5);
+            const scripts = loads.filter(r => r.initiatorType === 'script' && inWindow(relative(r.responseEnd)));
+            return {
+              pushes: trace.pushes.map(([at, first]) => [relative(at), first]).filter(([at]) => inWindow(at)),
+              outputResponses: trace.reads.map(([at, timed]) => [relative(at), timed]).filter(([at]) => inWindow(at)),
+              snapshotResponses: trace.snapshots.map(relative).filter(inWindow),
+              outputRequests: loads.filter(r => r.name.endsWith('/get_execution_output')).map(r => relative(r.startTime)).filter(inWindow),
+              scripts: scripts.length, lastScript: scripts.length ? Math.max(...scripts.map(r => relative(r.responseEnd))) : null,
+            };
+          }, sample);
+          t.diagnostic(`${mode} after backend text (ms): ${JSON.stringify(stages)} DOM=${sample.textToDomMs} paint=${sample.textToPaintMs}`);
+          const preparation = [...diagnostics.slice(diagnosticStart).matchAll(
+            /\[Workbench\] run=[\da-f-]+ stage=(take_spare|spawn|bind_spare|join_spare|select_cold|select_ready|promote_input) us=(\d+)/g,
+          )].map(([, stage, us]) => `${stage}=${Math.round(Number(us) / 1000)}ms`);
+          t.diagnostic(`${mode} Home: ${preparation.join(', ')}`);
           t.diagnostic(`${mode} (${sample.stage}) submit → dispatch ${sample.dispatchMs}ms → engine ${sample.engineMs}ms → provider hook ${sample.requestMs}ms → backend text ${sample.textMs}ms → DOM ${sample.domMs}ms → estimated paint ${sample.paintEstimateMs}ms`);
         }
+        if (firstTextOnly) return;
         await t.test('a delayed Direct startup Stop cannot interrupt the next turn', async () => {
           const plan = Promise.withResolvers(), stop = Promise.withResolvers();
           await page.route('**/api/plan_goal_stream', async route => { await plan.promise; await route.continue(); });
@@ -508,7 +587,7 @@ test('NodeAgent refills during execution and model changes retain the unbound re
           } finally { plan.resolve(); stop.resolve(); followUp.resolve(); }
         });
       } finally { await browser.close(); }
-    });
+    }
     await t.test('changing Fast scope preserves a workbench session with Fast manually turned off', async () => {
       const setScope = fastScope => api('pi_extensions', {
         version: 1, operation: 'set_enabled', id: 'pi-n:fast', enabled: true, fastScope,

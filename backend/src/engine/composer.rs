@@ -303,7 +303,7 @@ mod tests {
                 extension: None, tools: None, thinking: None, system_prompt: None, images: None,
                 binding: crate::engine::ExecutionBinding { execution_id: Some(id.into()), ..Default::default() },
             };
-            let guard = host::start(&request, None, sender.clone(), pending.clone(), ui.clone(), "open", false).unwrap();
+            let guard = host::start(&request, None, sender.clone(), pending.clone(), ui.clone(), "open", host::InitialInput::Prompt).unwrap();
             assert_eq!(serde_json::from_str::<Value>(&pipe.try_recv().unwrap()).unwrap()["id"], "open");
             guard
         };

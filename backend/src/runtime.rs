@@ -31,14 +31,18 @@ mod disk;
 pub(crate) use context::{startup_settings, AppContext};
 mod retention;
 mod execution;
+pub(crate) use execution::{DispatchNext, DispatchPass};
 mod first_turn;
 mod feedback;
 mod input;
 mod messaging;
 mod planning;
+pub(crate) use planning::{
+    PlannerIntent, PlannerTargetError, PlannerTurnKind, RevisionGate, RevisionPlan, RevisionPolicy,
+};
 mod plan;
 mod preflight;
-pub(crate) use preflight::BatchPreflight;
+pub(crate) use preflight::{BatchPreflight, PreflightResult};
 mod publication;
 mod result;
 mod review;
@@ -80,36 +84,22 @@ pub struct ManualNodeRequest {
 pub struct Job {
     // Cloning a Job must not extend its reservation past Prepared/Failed.
     checkout_ticket: Option<disk::Ticket>,
-    // A clone carries a requirement, never the right to consume a Pi host.
-    requires_first_turn: bool,
+    pub(crate) plan: plan::ExecutionPlan,
     pub execution: Execution,
-    pub agent_kind: engine::AgentKind,
-    /// Batch inputs are fully resolved by the scheduler, including an empty
-    /// parent set when those results were already delivered into source.
-    pub batch_workspaces: bool,
     pub run_id: String,
     pub parent_heads: Vec<String>,
     /// Same-batch inputs are not in source, including on preparation retries.
     pub require_parent_heads: bool,
     pub config: Config,
     pub task: String,
-    /// Authoritative prompt/continuation choice. No overlapping flags.
-    dispatch: input::Dispatch,
     pub literal_slash: bool,
     pub images: Option<Vec<ImageAttachment>>,
-    pub resume_execution_id: Option<String>,
-    pub session_fork: Option<Execution>,
     pub feedback_workspace: Option<FeedbackWorkspace>,
     /// A previous attempt of this node already failed inside the pinned
     /// feedback source directory. Its residue (unrecorded snapshot commit or
     /// interrupted writes) belongs to this node's repair, not to a foreign
     /// mutation, so the cleanliness check may adopt it as the retry base.
     pub feedback_repair_retry: bool,
-    /// The selected worktree already contains the inherited commit; do not rebuild it from refs.
-    pub inherit_workspace: bool,
-    /// A failed attempt with durable Prepared evidence. Its own working tree,
-    /// including uncommitted files and agent commits, must not be recomposed.
-    pub preserved_workspace: Option<Execution>,
     /// Physical baseline for one-time copies of files that are outside the
     /// recorded Git commit; normal project outputs are inherited through Git.
     pub copy_from_workspace: Option<String>,
@@ -117,19 +107,9 @@ pub struct Job {
     /// A replacement or replay must still see the writer whose tip was verified.
     writer_seal: Option<[u8; 20]>,
     pub feedback_source: bool,
-    pub source_direct: bool,
     /// Source input for new work, or the retained prepared input when resuming
     /// a paused private writer after other branches advanced the Run baseline.
     pub expected_source_head: String,
-    pub environment_input: Option<crate::environment::CompositeResult>,
-    pub environment_sources: Vec<crate::environment::CompositeResult>,
-    pub environment_previous: Option<crate::environment::CompositeResult>,
-    pub previous_environment_launch: Option<String>,
-    pub preserve_failed_environment: bool,
-    /// The previous attempt never persisted a Pi conversation (an explicitly
-    /// paused preparation, or a startup failure before Pi created its session).
-    /// Send the initial task, but retain the selected workspace and session slot.
-    pub initial_recovery: bool,
 }
 
 /// Admission checks apply to the current machine. Replaying a Run must
@@ -212,7 +192,7 @@ pub struct RuntimeProjection {
 /// need neither a service registry nor an HTTP server.
 pub(crate) trait RunBinding: Send {
     #[cfg(not(feature = "fixture"))]
-    fn retain_first_turn(&self, retain: bool);
+    fn retain_launches(&self, retain: bool);
     fn rebind_after(
         &mut self,
         root: &Path,
@@ -223,10 +203,10 @@ pub(crate) trait RunBinding: Send {
 
 pub struct Runtime {
     pub store: Store,
-    // Only the pending Direct launch owns this capability. It is not
-    // cloneable job metadata or part of any snapshot.
+    // An admitted Pi call belongs to this Run until its worker takes it.
+    // Multiple graph nodes may be preparing independently.
     #[cfg(not(feature = "fixture"))]
-    first_turn: Option<engine::home::FirstTurnBinding>,
+    launches: BTreeMap<String, engine::LaunchBinding>,
     projection: RuntimeProjection,
     run_binding: Option<Box<dyn RunBinding>>,
     deferred_sidecar: Option<crate::file_changes::DeferredSidecar>,
@@ -235,6 +215,9 @@ pub struct Runtime {
     /// Only the active foreground Planner owns this gate. Never persist an
     /// admission permit or hold it while workers execute or publish files.
     pub(crate) planner_batch_gate: std::sync::Weak<std::sync::RwLock<()>>,
+    /// Paired with the owning Run mutex, not the driver's completion queue.
+    /// A revision waits for projected state, never for raw worker receipts.
+    pub(crate) revision_barrier: planning::RevisionBarrier,
     /// Optional live subscriber for the driver's post-task Planner turns.
     pub(crate) review_output: Option<fn(&str)>,
     // Changes whenever the in-memory snapshot changes. The epoch prevents a
@@ -310,7 +293,7 @@ impl Runtime {
         let mut runtime = Self {
             store,
             #[cfg(not(feature = "fixture"))]
-            first_turn: None,
+            launches: BTreeMap::new(),
             projection: RuntimeProjection { state },
             epoch: Uuid::new_v4(),
             cache: Default::default(),
@@ -318,6 +301,7 @@ impl Runtime {
             deferred_sidecar: None,
             disk_permits: BTreeMap::new(),
             planner_batch_gate: Default::default(),
+            revision_barrier: Default::default(),
             review_output: None,
             root: app.root.clone(),
             app,
@@ -348,10 +332,12 @@ impl Runtime {
     fn install_projection(&mut self, next: Snapshot) {
         if next.run_id != self.state.run_id {
             #[cfg(not(feature = "fixture"))]
-            self.retire_first_turn();
+            self.retire_launches();
+            self.cache.replies = Default::default();
             self.disk_permits.clear();
         }
         self.projection.state = next;
+        self.revision_barrier.replaced();
     }
 
     /// Initialize a detached projection, never a registered Service.
@@ -472,7 +458,20 @@ impl Runtime {
         Self::validate_feedback_additions(graph, Some(&self.state.graph), enabled)
     }
 
-    pub fn emit(&mut self, mut kind: EventKind) -> Result<(), String> {
+    pub fn emit(&mut self, kind: EventKind) -> Result<(), String> {
+        // Both inline and independent Mergers return their terminal through
+        // this boundary. A failed write must not strand a draining revision.
+        match &kind {
+            EventKind::MergerFinished { execution_id, .. }
+            | EventKind::MergerFailed { execution_id, .. } => {
+                let id = execution_id.clone();
+                self.emit_one(kind).inspect_err(|_| self.mark_unconfirmed_writer(&id))
+            }
+            _ => self.emit_one(kind),
+        }
+    }
+
+    fn emit_one(&mut self, mut kind: EventKind) -> Result<(), String> {
         kind.validate_current_format()?;
         if matches!(kind, EventKind::Output { .. }) || kind.repository_binding().is_some() {
             return self.commit_batch(vec![kind], None);
@@ -710,17 +709,27 @@ impl Runtime {
             }
         }
         let prior = self.state.events.len();
+        let mut observe = crate::committed::observer(baselines);
+        let mut first_text = Vec::new();
         let metrics_changed = self.store.commit_command(
             &mut self.projection.state,
             events,
-            crate::committed::observer(baselines),
+            |event| {
+                if let crate::committed::CommittedEvent::Output { execution, text, .. } = &event {
+                    if self.cache.replies.observe(&execution.id, execution.output_bytes, text) {
+                        first_text.push(execution.id.clone());
+                    }
+                }
+                observe(event);
+            },
             options,
         )?;
         if has_non_output {
+            // COMMIT and reduction succeeded. A single batch may settle
+            // writers and start publication; never wake on a partial view.
+            self.revision_barrier.notify();
             #[cfg(not(feature = "fixture"))]
-            if self.first_turn.is_some() && matches!(self.state.phase, RunPhase::Rejected | RunPhase::Completed | RunPhase::PlanningFailed) {
-                self.retire_first_turn();
-            }
+            self.prune_launches();
             let events = &self.projection.state.events[prior..];
             if !self.disk_permits.is_empty() {
                 for event in events {
@@ -765,9 +774,14 @@ impl Runtime {
             }
         });
         for (execution_id, after_bytes, settled) in notifications {
-            crate::committed::RuntimeNotice::Output(
-                &self.state.run_id, &execution_id, after_bytes, settled,
-            ).publish();
+            if settled {
+                self.revision_barrier.confirmed(&execution_id);
+                self.cache.replies.finish(&execution_id);
+            }
+            crate::committed::RuntimeNotice::Output {
+                run: &self.state.run_id, execution: &execution_id, bytes: after_bytes, settled,
+                first_text: first_text.contains(&execution_id),
+            }.publish();
         }
         Ok(())
     }

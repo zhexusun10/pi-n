@@ -2,6 +2,7 @@
 // factories until Rust supplies the actual Run's binding.
 import { isAbsolute } from 'node:path';
 import { verifyHostBinding } from './execution-host.ts';
+import { EXECUTION } from './contracts/execution.generated.ts';
 import sessionEnvironment from './session-environment.json' with { type: 'json' };
 import { applyDisabledProviders, resolveAgentDir } from './agent-dir.mjs';
 import { prepareHostExtensions } from './global-extensions.ts';
@@ -135,6 +136,45 @@ export function applySourceBinding(binding: unknown, role: string, cwd: string):
   return binding.args;
 }
 
+// A Home binds a project and a fresh session, never a Run, an attempt or
+// credentials. Do not accept an arbitrary task environment or extension path.
+// Rust sends the same argv used by a cold launch, minus its private marker.
+function bindHome(binding: any, role: string, cwd: string): string[] {
+  if ((role !== 'direct' && role !== 'planner') || binding.role !== role ||
+      typeof binding.cwd !== 'string' || !isAbsolute(binding.cwd) ||
+      (role === 'planner' && !samePath(binding.cwd, cwd)) ||
+      typeof binding.caseInsensitive !== 'boolean' ||
+      Object.keys(binding).some(key => !['type', 'id', 'role', 'cwd', 'args', 'caseInsensitive'].includes(key))) {
+    throw new Error('Invalid prepared Home owner');
+  }
+  const args: string[] = binding.args;
+  const required = new Set(['--mode', '--session-id', '--session-dir', '--no-session',
+    '--no-prompt-templates', '--no-themes', '--offline',
+    ...(role === 'planner' ? ['--no-approve', '--no-context-files'] : ['--approve'])]);
+  const allowed = new Set([...required, '--model', '--thinking']);
+  if (!Array.isArray(args)) throw new Error('Invalid prepared Home arguments');
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i];
+    if (!allowed.delete(flag)) throw new Error('Unexpected prepared Home argument');
+    required.delete(flag);
+    if (!valueArguments.has(flag)) continue;
+    const value = args[++i];
+    if (typeof value !== 'string' || !value || value.startsWith('-') || value.includes('\0') ||
+        (flag === '--session-dir' && !isAbsolute(value)) || (flag === '--mode' && value !== 'rpc')) {
+      throw new Error('Invalid prepared Home parameter');
+    }
+  }
+  if (required.size) throw new Error('Incomplete prepared Home binding');
+  process.chdir(binding.cwd);
+  process.env.PI_N_MODE = role === 'planner' ? 'planner' : 'node';
+  process.env.PI_N_SOURCE_CASE_INSENSITIVE = binding.caseInsensitive ? '1' : '0';
+  if (role === 'planner') process.env.PI_N_PLANNER_MCP_ROOT = binding.cwd;
+  applyDisabledProviders(process.env);
+  const home = ['--pi-n-home', ...args];
+  process.argv = [process.argv[0], process.argv[1], ...home];
+  return home;
+}
+
 // Do not inherit an outer Run's identity into a new source process.
 function clearRunBinding() {
   for (const key of parentSessionEnvironment) delete process.env[key];
@@ -145,6 +185,28 @@ export async function bindPreparedHost(role: string) {
   if (!direct && !roles.has(role)) throw new Error('Unsupported prepared role');
   const cwd = process.cwd();
   clearRunBinding();
+  const first = await controlLine();
+  if (first === null) return null;
+  let prepare = JSON.parse(first);
+  if (prepare?.type === EXECUTION.opening.bootstrap) {
+    // A verified CLI is already sufficient for ordinary cold Home
+    // discovery. Only a full prepare may publish a ready task spare.
+    if (prepare.role !== role || (!direct && role !== 'planner') || process.env.PI_N_RUNTIME_CACHE_DIR) {
+      await respond(prepare, false, 'Invalid Home bootstrap');
+      throw new Error('Invalid Home bootstrap');
+    }
+    await respond(prepare, true);
+    const next = await controlLine();
+    if (next === null) return null;
+    prepare = JSON.parse(next);
+    if (prepare?.type === EXECUTION.opening.bindHome) {
+      return acceptBinding(prepare, role, cwd, undefined);
+    }
+  }
+  if (prepare?.type !== 'pi_n_prepare' || prepare?.role !== role) {
+    await respond(prepare, false, 'Expected matching pi_n_prepare');
+    throw new Error('Invalid preparation handshake');
+  }
   const [extensions] = await Promise.all([
     // A private runtime may consume the read-only code seed, but must not
     // populate Jiti caches in its task-local temp directory before binding.
@@ -152,21 +214,22 @@ export async function bindPreparedHost(role: string) {
     preparePiCli(),
     prepareHostImports(),
   ]);
+  const trace = process.env.PI_N_RUNTIME_TRACE === '1';
+  if (trace) performance.mark('pi-n:prepared');
   flushRuntimeCompileCache();
-  const first = await controlLine();
-  if (first === null) return null;
-  const prepare = JSON.parse(first);
-  if (prepare?.type !== 'pi_n_prepare' || prepare?.role !== role) {
-    await respond(prepare, false, 'Expected matching pi_n_prepare');
-    throw new Error('Invalid preparation handshake');
-  }
+  if (trace) performance.mark('pi-n:flushed');
   await respond(prepare, true);
   const line = await controlLine();
-  if (line === null) return null;
-  const binding = JSON.parse(line);
+  return line === null ? null : acceptBinding(JSON.parse(line), role, cwd, extensions);
+}
+
+async function acceptBinding(binding: any, role: string, cwd: string,
+  extensions: Awaited<ReturnType<typeof prepareHostExtensions>>) {
   let args: string[];
   try {
-    if (direct) {
+    if (binding?.type === EXECUTION.opening.bindHome) {
+      args = bindHome(binding, role, cwd);
+    } else if (role === 'direct') {
       // The dedicated Direct spare has never loaded a project. Accept exactly
       // one validated source binding, never a Graph node or private workspace.
       const root = binding?.environment?.PI_N_ORIGINAL_ROOT;
@@ -181,6 +244,6 @@ export async function bindPreparedHost(role: string) {
   } catch (error) { await respond(binding, false, String(error)); throw error; }
   await respond(binding, true);
   // One binding only. No control reader remains; execution-cli now builds the
-  // exact ordinary Pi session and Rust must verify get_state before prompting.
+  // exact Pi session. Home attaches its UI reader before probing get_state.
   return { args, extensions };
 }

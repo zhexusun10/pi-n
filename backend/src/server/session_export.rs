@@ -172,7 +172,7 @@ mod tests {
             assert!(lookup().is_err());
             assert!(export_source(&root, &state).is_err());
             assert!(session_branch::session_file(&dir, &run)
-                .and_then(|mut file| validate_planner_continuation_history(&mut file)).is_err());
+                .and_then(|mut file| validate_planner_continuation_history(&mut file, None)).is_err());
             assert!(session_branch::session_file(&dir, &run)
                 .and_then(|file| session_branch::rebind_header(file, &root.join("new"))).is_err());
         };
@@ -199,7 +199,7 @@ mod tests {
         rejected();
         fs::write(&file, format!("{history}{{}}\n")).unwrap();
         let mut session = lookup().unwrap().1.unwrap();
-        assert!(validate_planner_continuation_history(&mut session).is_err());
+        assert!(validate_planner_continuation_history(&mut session, None).is_err());
     }
 
     #[test]

@@ -2,6 +2,10 @@
 //! Tokens include this backend's epoch: a restart can never re-execute an old token.
 mod journal;
 mod owner;
+mod planner;
+pub(super) use planner::{plan_opening, planning_error_response};
+#[cfg(all(test, feature = "fixture"))]
+pub(super) use planner::planning_error;
 pub(super) use journal::ExternalEffect;
 pub(super) use owner::{Begin, ReceiptGuard, ReceiptOwner};
 use super::commands::ReceiptPolicy;

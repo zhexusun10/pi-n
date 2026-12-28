@@ -64,19 +64,26 @@ pub use resident::{
     ParkedAgentStatus, ResidentProcessStatus, ResidentReleaseResult, ResidentReleaseScope,
 };
 #[cfg(all(test, not(feature = "fixture")))]
+pub(crate) use lingering::BEFORE_HOST_LOCK;
+#[cfg(all(test, not(feature = "fixture")))]
 pub(crate) use resident::{park_test_shell, planner_service_count_for_run};
 #[cfg(not(feature = "fixture"))]
 use resident::{
-    claim_matching_serial, lingering_pool, reclaim_agent_preserving_services,
-    retain_source_services, serial_linger_key, serial_selection, ParkedSerial,
+    claim_matching_serial, lingering_pool,
+    serial_linger_key, serial_selection,
 };
+#[cfg(not(feature = "fixture"))]
+use host::ParkedHost;
 mod request;
 pub use request::{AgentKind, ExecutionBinding, PiModelConfig, PiRequest, PiRole, PlannerBinding};
 mod launch;
 pub use launch::run_pi;
 pub(crate) use launch::{run_pi_scoped, run_planner_turn};
+#[cfg(not(feature = "fixture"))]
+pub(crate) use launch::LaunchBinding;
+pub(crate) use launch::bind_session_environment;
 #[cfg(test)]
-use launch::{bind_session_environment, remove_stray_blank_sessions, run_pi_inner};
+use launch::{remove_stray_blank_sessions, run_pi_inner};
 #[cfg(all(test, feature = "fixture"))]
 use launch::run_pi_with_timeout;
 mod turn;
@@ -453,6 +460,10 @@ impl Drop for NodeRpcGuard {
 struct ChildReaper {
     child: Option<std::process::Child>,
     tree: process_control::ProcessTree,
+    // Only a new RPC host holds priority. The first handshake/turn takes
+    // this guard. A reader thread cannot pin it via an inherited pipe.
+    #[cfg(not(feature = "fixture"))]
+    startup: Option<prewarm::imports::Import<'static>>,
 }
 
 impl ChildReaper {
@@ -460,6 +471,8 @@ impl ChildReaper {
         Self {
             child: Some(child),
             tree,
+            #[cfg(not(feature = "fixture"))]
+            startup: None,
         }
     }
 
@@ -467,8 +480,12 @@ impl ChildReaper {
         self.child.as_mut().expect("child still owned")
     }
 
-    fn into_inner(mut self) -> std::process::Child {
-        self.child.take().expect("child still owned")
+    fn parts(&mut self) -> (&mut std::process::Child, &process_control::ProcessTree) {
+        (self.child.as_mut().expect("child still owned"), &self.tree)
+    }
+
+    fn into_parts(mut self) -> (std::process::Child, process_control::ProcessTree) {
+        (self.child.take().expect("child still owned"), self.tree.clone())
     }
 }
 
@@ -704,7 +721,7 @@ pub fn execute(
     root: &Path,
     on_output: impl FnMut(String),
 ) -> Result<String, ExecutionFailure> {
-    execute_with_first_turn(
+    execute_bound(
         run_id, config, execution, task, feedback_source, agent_kind, resume_execution_id,
         initial_recovery, images, root, on_output,
         #[cfg(not(feature = "fixture"))] None,
@@ -712,7 +729,7 @@ pub fn execute(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_with_first_turn(
+pub(crate) fn execute_bound(
     run_id: &str,
     config: &Config,
     execution: &Execution,
@@ -724,7 +741,7 @@ pub(crate) fn execute_with_first_turn(
     images: Option<&[crate::model::ImageAttachment]>,
     root: &Path,
     on_output: impl FnMut(String),
-    #[cfg(not(feature = "fixture"))] first_turn: Option<home::FirstTurnBinding>,
+    #[cfg(not(feature = "fixture"))] launch: Option<LaunchBinding>,
 ) -> Result<String, ExecutionFailure> {
     #[cfg(feature = "fixture")]
     if config.engine == crate::fixture::ENGINE {
@@ -804,7 +821,7 @@ pub(crate) fn execute_with_first_turn(
         None,
         None,
         None,
-        #[cfg(not(feature = "fixture"))] first_turn,
+        #[cfg(not(feature = "fixture"))] launch,
     )
 }
 

@@ -3,6 +3,7 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 import unittest
+from unittest.mock import patch
 
 import final_run as f
 import results_final as results
@@ -15,6 +16,16 @@ class Final(unittest.TestCase):
         self.assertEqual(guide.replace(f.life.SENTENCE,''),f.guide('example'))
         historical=json.loads((f.PREVIOUS/'luna.meta.json').read_text(encoding='utf8'))
         self.assertEqual(f.metadata()['candidates']['example'],historical['candidates']['example'])
+
+    def test_archive_does_not_fingerprint_the_live_sampler(self):
+        rows,plan=results.load()
+        with patch.object(f.life, 'inputs', side_effect=AssertionError("live inputs")):
+            results.verify(rows,plan,strict=True)
+            with self.assertRaisesRegex(AssertionError,'live inputs'):
+                f.metadata()
+        del plan['inputs']['benchmark/ambient-hook/sidecar.py']
+        with self.assertRaisesRegex(ValueError,'wrong inputs'):
+            results.verify(rows,plan,strict=True)
 
     def test_verified_pairs(self):
         rows,plan=results.load()
@@ -49,7 +60,7 @@ class Final(unittest.TestCase):
         self.assertEqual(sha256(candidate.encode()).hexdigest(),history['candidates']['read'])
         folder='C:\\项目 甲\\$1\\ambient-hooks\\owner\\hook-123'
         dest=dict(definitionPath=folder+'\\hook.json',scriptsDirectory=folder+'\\scripts',
-                  statusPath=folder+'\\hook-status.json',localData=folder+'\\localData',referenceDirectory=folder+'\\reference')
+                  checkCommand='pi-n --check-hook 1 TEST',dataRoot=folder,localData=folder+'\\localData',referenceDirectory=folder+'\\reference')
         for mode,separate in [(None,False),('direct',False),('direct',True),('compile',False)]:
             context=dest if not mode else dict(dest,currentRunId='original',currentMode=mode)
             form=(winner,'任务 $1 和 @@CURRENT@@。\n保持字面值。')+((True,) if separate else ())

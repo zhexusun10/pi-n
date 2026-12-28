@@ -217,7 +217,7 @@ fn exhausted_sender_does_not_forward_instructions_or_consume_another_budget() {
         .unwrap();
     let repair = runtime.jobs().unwrap().remove(0);
     assert!(repair.feedback_workspace.is_none());
-    assert!(repair.source_direct);
+    assert!(repair.in_source());
     assert_eq!(repair.task.matches("Feedback:").count(), 1);
     assert!(repair.task.contains("Feedback:\nRead reports/audit.json."));
     assert_eq!(runtime.state.feedback_counts["review_two->owner"], 1);
@@ -386,7 +386,7 @@ fn batch_conflict_blocks_repair_preserves_sources_and_can_retry_with_merger() {
         .emit(EventKind::PublicationCompleted { head })
         .unwrap();
     let repair = runtime.jobs().unwrap().remove(0);
-    assert!(repair.source_direct);
+    assert!(repair.in_source());
     execute(&mut runtime, &repair);
     for file in ["review_one.txt", "review_two.txt", "conflict.txt"] {
         assert!(source.join("reports").join(file).is_file());
@@ -432,7 +432,7 @@ fn publication_keeps_additional_senders_unrecorded_edits_out_of_source() {
     let late = Path::new(&reviews[1].execution.worktree).join("late.txt");
     fs::write(&late, "unrecorded").unwrap();
     let repair = runtime.jobs().unwrap().remove(0);
-    assert!(repair.source_direct);
+    assert!(repair.in_source());
     assert!(!source.join("late.txt").exists());
     assert_eq!(fs::read_to_string(late).unwrap(), "unrecorded");
     execute(&mut runtime, &repair);
@@ -464,7 +464,6 @@ fn failed_batch_agent_keeps_its_prepared_workspace_and_partial_edits_on_retry() 
     let result = perform(
         &repair,
         &root,
-        &[],
         |_| {},
         |head| {
             runtime.emit(EventKind::Prepared {
@@ -485,8 +484,8 @@ fn failed_batch_agent_keeps_its_prepared_workspace_and_partial_edits_on_retry() 
         .unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
     assert_eq!(retry.execution.worktree, repair.execution.worktree);
-    assert!(retry.source_direct);
-    assert!(retry.preserved_workspace.is_none());
+    assert!(retry.in_source());
+    assert!(retry.retained_workspace().is_none());
     execute(&mut runtime, &retry);
     let path = Path::new(&retry.execution.worktree);
     assert_eq!(

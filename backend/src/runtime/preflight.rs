@@ -76,6 +76,59 @@ struct ProvisionalVersion {
     id: String,
 }
 
+/// A preparation can be superseded before admission or dropped in transit.
+/// Only a matching committed baseline disarms cleanup of its private version.
+#[derive(Default)]
+struct Unclaimed(Option<ProvisionalVersion>);
+
+impl Drop for Unclaimed {
+    fn drop(&mut self) {
+        // A panic after SQLite COMMIT but before projection is ambiguous.
+        if std::thread::panicking() { return; }
+        let Some(version) = self.0.take() else {
+            return;
+        };
+        let result = crate::path_safety::real_child_path(&version.root, &version.path, true)
+            .and_then(|path| match path {
+                Some(path) => fs::remove_file(path).map_err(|e| e.to_string()),
+                None => Ok(()),
+            });
+        if let Err(error) = result {
+            eprintln!(
+                "Cannot discard provisional environment version {}: {error}",
+                version.id
+            );
+        }
+    }
+}
+
+pub(crate) struct PreflightWork(Arc<Request>);
+
+pub(crate) struct PreflightResult {
+    request: Arc<Request>,
+    result: Events,
+    provisional: Unclaimed,
+}
+
+impl PreflightWork {
+    pub(crate) fn run_background(self) -> PreflightResult {
+        self.execute(true)
+    }
+
+    fn execute(self, background: bool) -> PreflightResult {
+        let mut provisional = Unclaimed::default();
+        let started = std::time::Instant::now();
+        let result = self.0.execute(&mut provisional.0, background);
+        if trace_enabled() {
+            eprintln!(
+                "[Pi^n] [Dispatch] run={} preflight_us={} ok={}",
+                self.0.run, started.elapsed().as_micros(), result.is_ok()
+            );
+        }
+        PreflightResult { request: self.0, result, provisional }
+    }
+}
+
 impl Request {
     fn initializes_environment(&self) -> bool {
         !self.has_baseline && ((self.automatic && self.git_marker) || self.policy.is_some())
@@ -182,7 +235,7 @@ pub(crate) struct BatchPreflight {
     active: Vec<Arc<Request>>,
     pub(super) budget: Option<disk::Budget>,
     pub(super) pinned_source: Option<workspace::RunSource>,
-    provisional: Option<ProvisionalVersion>,
+    provisional: Unclaimed,
 }
 
 impl BatchPreflight {
@@ -192,14 +245,14 @@ impl BatchPreflight {
             active: Vec::new(),
             budget: None,
             pinned_source: None,
-            provisional: None,
+            provisional: Unclaimed::default(),
         }
     }
 
     pub(super) fn confirm_baseline(&mut self, state: &Snapshot) {
-        if let (Some(pending), Some(baseline)) = (&self.provisional, &state.environment_baseline) {
+        if let (Some(pending), Some(baseline)) = (&self.provisional.0, &state.environment_baseline) {
             if pending.id == baseline.environment_ref {
-                self.provisional = None;
+                self.provisional.0 = None;
             }
         }
     }
@@ -207,20 +260,7 @@ impl BatchPreflight {
     fn discard_unclaimed(&mut self) {
         self.budget = None;
         self.pinned_source = None;
-        let Some(version) = self.provisional.take() else {
-            return;
-        };
-        let result = crate::path_safety::real_child_path(&version.root, &version.path, true)
-            .and_then(|path| match path {
-                Some(path) => fs::remove_file(path).map_err(|e| e.to_string()),
-                None => Ok(()),
-            });
-        if let Err(error) = result {
-            eprintln!(
-                "Cannot discard provisional environment version {}: {error}",
-                version.id
-            );
-        }
+        self.provisional = Unclaimed::default();
     }
 
     pub(super) fn capturing(&self) -> bool {
@@ -314,66 +354,36 @@ impl BatchPreflight {
         }
     }
 
-    /// Only immutable requests cross threads. The reservation and any
-    /// provisional manifest move back to the driver with the completion.
-    pub(crate) fn take_background(&mut self) -> Option<Self> {
-        let Stage::Requested(request) = &self.stage else {
-            return None;
-        };
+    /// Only the immutable request crosses to a worker. The slot stays
+    /// with the driver and tracks physical ownership until completion.
+    pub(crate) fn take_background(&mut self) -> Option<PreflightWork> {
+        let Stage::Requested(request) = &self.stage else { return None };
+        let work = PreflightWork(Arc::clone(request));
         self.active.push(Arc::clone(request));
+        self.stage = Stage::Idle;
         self.discard_unclaimed();
-        let mut work = Self::default();
-        work.stage = std::mem::take(&mut self.stage);
         Some(work)
     }
 
-    pub(crate) fn run_background(mut self) -> Self {
-        self.execute_pending(true);
-        self
-    }
-
-    pub(crate) fn receive(&mut self, mut completed: Self) {
-        let Stage::Prepared(request, _) = &completed.stage else {
-            unreachable!()
+    pub(crate) fn receive(&mut self, completed: PreflightResult) {
+        let Some(index) = self.active.iter().position(|active| Arc::ptr_eq(active, &completed.request)) else {
+            // A result from another dispatch loop has no reservation here.
+            return;
         };
-        self.active.retain(|active| !Arc::ptr_eq(active, request));
-        self.stage = std::mem::take(&mut completed.stage);
-        self.provisional = completed.provisional.take();
-    }
-
-    /// A result not claimed on the next pass (e.g. after pause) is discarded.
-    #[cfg(test)]
-    pub(crate) fn run_pending(&mut self) -> bool {
-        self.execute_pending(false)
-    }
-
-    fn execute_pending(&mut self, background: bool) -> bool {
+        self.active.swap_remove(index);
+        // A pause, Planner hold or drain may have skipped consumption of
+        // the previous result. Its unclaimed version drops on replacement.
         self.discard_unclaimed();
-        let Stage::Requested(request) = std::mem::take(&mut self.stage) else {
-            return false;
-        };
-        let started = std::time::Instant::now();
-        let result = request.execute(&mut self.provisional, background);
-        if trace_enabled() {
-            eprintln!(
-                "[Pi^n] [Dispatch] run={} preflight_us={} ok={}",
-                request.run,
-                started.elapsed().as_micros(),
-                result.is_ok()
-            );
-        }
-        self.stage = Stage::Prepared(request, result);
-        true
+        self.stage = Stage::Prepared(completed.request, completed.result);
+        self.provisional = completed.provisional;
     }
-}
 
-impl Drop for BatchPreflight {
-    fn drop(&mut self) {
-        // A panic after SQLite COMMIT but before projection is ambiguous.
-        // Leave those files to ordinary reachability-based cleanup.
-        if !std::thread::panicking() {
-            self.discard_unclaimed();
-        }
+    #[cfg(all(test, feature = "fixture"))]
+    pub(crate) fn run_pending(&mut self) -> bool {
+        self.discard_unclaimed();
+        let Some(work) = self.take_background() else { return false };
+        self.receive(work.execute(false));
+        true
     }
 }
 
@@ -442,7 +452,7 @@ impl Runtime {
             has_baseline,
         };
         let result = match std::mem::take(&mut slot.stage) {
-            Stage::Inline => request.execute(&mut slot.provisional, false),
+            Stage::Inline => request.execute(&mut slot.provisional.0, false),
             Stage::Prepared(previous, result) if request == *previous => result,
             _ => {
                 slot.stage = Stage::Requested(Arc::new(request));
@@ -496,8 +506,7 @@ impl Runtime {
 mod ownership_tests {
     use super::*;
 
-    #[test]
-    fn dag_quote_and_rank_follow_the_request_while_capture_keeps_physical_ownership() {
+    fn queued() -> (tempfile::TempDir, Runtime, Vec<Node>, BatchPreflight) {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");
         fs::create_dir(&source).unwrap();
@@ -537,6 +546,47 @@ mod ownership_tests {
         )
         .unwrap();
         assert!(jobs.is_empty());
+        (temp, rt, nodes, probes)
+    }
+
+    #[test]
+    fn only_the_original_probe_can_replace_an_unclaimed_baseline() {
+        let (temp, mut rt, _, mut probes) = queued();
+        let active = probes.take_background().unwrap();
+        // Same Run, mode and inputs, but another coordinator's request.
+        let mut other = BatchPreflight::default();
+        assert!(rt.driver_pass(false, &mut other).jobs.is_empty());
+        let foreign = other.take_background().unwrap();
+        assert!(active.0 == foreign.0);
+        assert!(!Arc::ptr_eq(&active.0, &foreign.0));
+        let version = |name: &str| {
+            let path = temp.path().join(name);
+            fs::write(&path, name).unwrap();
+            Unclaimed(Some(ProvisionalVersion {
+                root: temp.path().to_owned(), path, id: name.into(),
+            }))
+        };
+        // The last pass was interrupted before it consumed this version.
+        probes.provisional = version("previous");
+        probes.receive(PreflightResult {
+            request: foreign.0, result: Err("foreign".into()), provisional: version("foreign"),
+        });
+        assert!(probes.busy());
+        assert!(temp.path().join("previous").exists());
+        assert!(!temp.path().join("foreign").exists());
+        probes.receive(PreflightResult {
+            request: active.0, result: Err("current".into()), provisional: version("current"),
+        });
+        assert!(!probes.busy());
+        assert!(!temp.path().join("previous").exists());
+        assert!(temp.path().join("current").exists());
+        drop(probes);
+        assert!(!temp.path().join("current").exists());
+    }
+
+    #[test]
+    fn dag_quote_and_rank_follow_the_request_while_capture_keeps_physical_ownership() {
+        let (_temp, mut rt, nodes, mut probes) = queued();
         let task = probes.take_background().unwrap();
         let normal = DispatchMode::Normal;
         let current = probes.dag_probes(&rt.state, rt.epoch, normal, &nodes);

@@ -5,12 +5,12 @@ import { apiPost } from './fixtures/api-post.ts';
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { join, resolve, extname } from 'node:path';
 import { once } from 'node:events';
 import http from 'node:http';
 import net from 'node:net';
-import os from 'node:os';
+import { createInterface } from 'node:readline';
 import { chromium } from '@playwright/test';
 import { workerBody } from './fixtures/conversation-acceptance-worker.mjs';
 import { privateGraph } from './fixtures/current-run.mjs';
@@ -58,12 +58,23 @@ async function stop(child) {
   children.delete(child);
 }
 async function backend() {
-  const apiPort = await port();
-  const log = fs.createWriteStream(join(root, `backend-${apiPort}.log`));
   const child = spawn(executable, [], { detached: process.platform !== 'win32', env: { ...env,
-    PI_N_DATA_DIR: data, PI_N_PORT: String(apiPort), PI_N_DEV_LAZY_PRIMARY: '1',
+    PI_N_DATA_DIR: data, PI_N_PORT: '0', PI_N_DEV_LAZY_PRIMARY: '1',
   }, stdio: ['ignore', 'pipe', 'pipe'] });
-  children.add(child); child.stdout.pipe(log); child.stderr.pipe(log); child.on('exit', () => log.end());
+  children.add(child);
+  const logPath = join(root, `backend-${child.pid}.log`);
+  child.stderr.pipe(fs.createWriteStream(logPath));
+  // Readiness belongs to this process. A rejected bootstrap is a real test
+  // failure, not a reason to poll a possibly incompatible server for two minutes.
+  const lines = createInterface({ input: child.stdout });
+  const [line] = await Promise.race([
+    once(lines, 'line', { signal: AbortSignal.timeout(20_000) }),
+    once(child, 'exit').then(() => { throw new Error(`Backend exited before ready: ${logPath}`); }),
+  ]);
+  const ready = JSON.parse(line);
+  assert.equal(ready.type, 'pi_n_ready');
+  assert.equal(await realpath(ready.dataDir), await realpath(data));
+  const apiPort = ready.port;
   const api = async (name, body = {}) => {
     const response = await apiPost(apiPort, name, { ...body, detail: 'metadata', compact: true }, AbortSignal.timeout(120_000));
     const value = await response.json();
@@ -71,11 +82,7 @@ async function backend() {
     if (value.error) throw new Error(value.error);
     return value.result;
   };
-  await until(async () => {
-    assert.equal(child.exitCode, null, 'backend exited during startup');
-    assert.equal(child.signalCode, null, 'backend was killed during startup');
-    try { await api('bootstrap'); return true; } catch { return false; }
-  }, 'backend startup failed');
+  await api('bootstrap');
   return { child, api, apiPort };
 }
 async function startWorker(server, mode) {

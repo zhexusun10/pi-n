@@ -44,12 +44,35 @@ pub fn run_pi(request: PiRequest<'_>, on_output: impl FnMut(String)) -> Result<S
     run_pi_with_timeout(request, on_output, None)
 }
 
+/// Both forms are exclusive launch capabilities, never lookup hints.
+#[cfg(not(feature = "fixture"))]
+pub(crate) enum LaunchBinding {
+    Home(home::FirstTurnBinding),
+    Saved(idle::SavedLaunch),
+}
+
+#[cfg(not(feature = "fixture"))]
+impl LaunchBinding {
+    /// Called while retaining only live launch pins. A successful reap
+    /// consumes the host; the caller must remove this binding immediately.
+    pub(crate) fn reap_exited(&mut self) -> bool {
+        match self {
+            Self::Home(first) => {
+                if !first.host.exited() { return false; }
+                first.host.release_exited(&first.checkout);
+                true
+            }
+            Self::Saved(call) => call.reap_exited(),
+        }
+    }
+}
+
 /// Attempt identity stays in Rust; it is not part of Pi's session or prompt.
 pub(crate) fn run_planner_turn(
     request: PiRequest<'_>,
     planning_id: &str,
     on_output: impl FnMut(String),
-    #[cfg(not(feature = "fixture"))] first_turn: Option<home::FirstTurnBinding>,
+    #[cfg(not(feature = "fixture"))] launch: Option<LaunchBinding>,
 ) -> Result<String, ExecutionFailure> {
     if request.role != PiRole::Planner
         || planning_id.trim().is_empty()
@@ -58,15 +81,14 @@ pub(crate) fn run_planner_turn(
         return Err("Expected an admitted Planner turn with a Run and planning ID".into());
     }
     run_pi_inner(request, on_output, None, None, Some(planning_id),
-        #[cfg(not(feature = "fixture"))] first_turn,
+        #[cfg(not(feature = "fixture"))] launch,
     )
 }
 
 mod command;
 #[cfg(not(feature = "fixture"))]
 pub(super) use command::{bind_session, restored};
-#[cfg(test)]
-pub(super) use command::bind_session_environment;
+pub(crate) use command::bind_session_environment;
 
 pub(super) fn run_pi_with_timeout(
     request: PiRequest<'_>,
@@ -95,7 +117,7 @@ pub(super) fn run_pi_inner(
     timeout: Option<Duration>,
     operation: Option<&process_control::OperationControl>,
     planning_id: Option<&str>,
-    #[cfg(not(feature = "fixture"))] first_turn: Option<home::FirstTurnBinding>,
+    #[cfg(not(feature = "fixture"))] launch: Option<LaunchBinding>,
 ) -> Result<String, ExecutionFailure> {
     crate::execution_contract::verify_binding()?;
     request.binding.validate(request.role)
@@ -166,7 +188,7 @@ pub(super) fn run_pi_inner(
         .transpose()?;
     process_control::check_current_owner_stop_typed()?;
     #[cfg(not(feature = "fixture"))]
-    let pending_attempt = if first_turn.is_some() { None } else { idle::prepare_turn(&request)? };
+    if launch.is_none() { idle::retire_quiet_writer(&request)?; }
     if let Some(session) = writer_session {
         process_control::check_session_writer_stop(session)?;
     }
@@ -207,59 +229,48 @@ pub(super) fn run_pi_inner(
     // A conflicting transcript or failed promotion can never fall through
     // to a resident, prewarm or cold launch.
     #[cfg(not(feature = "fixture"))]
-    if let Some(first) = first_turn {
-        if resuming_existing_session {
-            return Err("Workbench session already has a transcript".into());
-        }
-        first.validate(&request)?;
-        fs::create_dir_all(request.session_dir).map_err(|error| error.to_string())?;
-        let bound = command::BoundCommand::build(&request)?;
-        let host = first.promote(&request, &bound.command)?;
-        drop(gate);
-        return run_resumed(host, &request, planning_id, on_output, timeout, launch_started, true);
+    if let Some(binding) = launch {
+        let promoted = match binding {
+            LaunchBinding::Home(first) => {
+                if resuming_existing_session {
+                    return Err("Workbench session already has a transcript".into());
+                }
+                first.validate(&request)?;
+                fs::create_dir_all(request.session_dir).map_err(|error| error.to_string())?;
+                let bound = command::BoundCommand::build(&request)?;
+                LaunchBinding::Home(first.promote(&request, &bound.command)?)
+            }
+            LaunchBinding::Saved(opening) => {
+                if !resuming_existing_session { return Err("Pending Pi session is missing".into()); }
+                let bound = command::BoundCommand::build(&request)?;
+                LaunchBinding::Saved(opening.promote(&request, &bound.command)?)
+            }
+        };
+        return run_resumed(gate, promoted, &request, planning_id, on_output, timeout, launch_started);
     }
     fs::create_dir_all(request.session_dir).map_err(|error| error.to_string())?;
-    // Source-native conversations stay resident: reuse a parked shell for this
-    // session before any cold launch. Graph node agents are never parked, so
-    // this is a miss for them.
+    // Only Direct supports reuse for an ordinary subsequent turn.
     #[cfg(not(feature = "fixture"))]
-    if let Some(host) = claim_matching_serial(&request) {
-        if let Err(error) = host.commands.check_resume(&request) {
-            let key = serial_linger_key(&request).expect("claimed serial session");
-            lingering_pool().park(key, host.run_id.clone(), host);
+    if let Some(writer) = claim_matching_serial(&request)? {
+        if let Err(error) = writer.host().commands.check_resume(&request) {
+            writer.restore();
             return Err(error.into());
         }
         if let Some(session) = writer_session {
             if let Err(error) =
                 process_control::drain_session_prewarm(session, Duration::from_secs(2))
             {
-                host.retire();
+                writer.restore();
                 return Err(error.into());
             }
         }
-        drop(gate); // This host remains registered to the session across both owners.
-        return run_resumed(
-            host,
-            &request,
-            planning_id,
-            on_output,
-            timeout,
-            launch_started,
-            false,
-        );
+        return run_resumed(gate, LaunchBinding::Saved(writer), &request, planning_id, on_output, timeout, launch_started);
     }
     let command::BoundCommand {
         mut command,
         rpc_agent,
         managed,
     } = command::BoundCommand::build(&request)?;
-    #[cfg(not(feature = "fixture"))]
-    if let Some(key) = pending_attempt {
-        if !resuming_existing_session { return Err("Pending Pi session is missing".into()); }
-        let host = idle::claim_attempt(&request, key, &command)?;
-        drop(gate);
-        return run_resumed(host, &request, planning_id, on_output, timeout, launch_started, false);
-    }
     let started = Instant::now();
     let launch_resource_generation = current_resource_generation();
     #[cfg(not(feature = "fixture"))]
@@ -305,8 +316,11 @@ pub(super) fn run_pi_inner(
         None
     };
     #[cfg(not(feature = "fixture"))]
+    let startup = rpc_agent.then(|| prewarm::imports::SDK.foreground());
+    #[cfg(not(feature = "fixture"))]
     if source_role {
-        // Start the replacement before binding the claimed worker or sending a prompt.
+        // Queue the refill now. Its imports yield until foreground startup
+        // completes, but do not wait for inference or turn settlement.
         process_prewarm::request_for_turn(&request, false);
     }
     let launch_preparation_ms = launch_started.elapsed().as_millis();
@@ -373,6 +387,8 @@ pub(super) fn run_pi_inner(
         let stdout = BufReader::new(child.stdout.take().ok_or("Pi stdout unavailable")?);
         (child, stdout, None::<()>, tree)
     };
+    #[cfg(not(feature = "fixture"))]
+    let source = if source_role { resident::SourceTurn::begin(&request, &process_tree) } else { None };
     drop(gate);
     let _guard = ProcessGuard(process_tree.clone());
     let mut child = ChildReaper::new(child, process_tree.clone());
@@ -384,6 +400,8 @@ pub(super) fn run_pi_inner(
     ));
     let usage_owner = cache_usage::Owner::for_request(&request);
     let display = Arc::new(session_ui::Display::default());
+    #[cfg(not(feature = "fixture"))]
+    { child.startup = startup.filter(|_| !prewarmed); }
     let observer = SessionObserver { display: Arc::downgrade(&display), ..Default::default() };
     #[cfg(not(feature = "fixture"))]
     for line in warm_startup_output {
@@ -418,7 +436,7 @@ pub(super) fn run_pi_inner(
             pending.clone(),
             rpc_ui.clone(),
             &initial_rpc_id,
-            false,
+            host::InitialInput::Prompt,
         )?);
         rpc_pending = Some(pending);
         display.attach(tx.clone());
@@ -443,11 +461,8 @@ pub(super) fn run_pi_inner(
         });
     }
     let parked = Arc::new(AtomicBool::new(false));
-    #[cfg(not(feature = "fixture"))]
-    let keep_draining =
-        source_role && (request.role == PiRole::Planner || serial_linger_key(&request).is_some());
-    #[cfg(feature = "fixture")]
-    let keep_draining = source_role && request.role == PiRole::Planner;
+    // Even a non-reusable source writer can leave a service with inherited pipes.
+    let keep_draining = source_role;
     #[cfg(not(feature = "fixture"))]
     let receiver = if let Some(forwarder) = prewarmed_stderr {
         process_output_channels_with_forwarder(
@@ -492,9 +507,9 @@ pub(super) fn run_pi_inner(
     };
     let host = host::AgentHost {
         child,
-        tree: process_tree,
         managed,
-        source_role,
+        #[cfg(not(feature = "fixture"))]
+        source,
         resource_generation: launch_resource_generation,
         channels: SessionChannels {
             receiver,
@@ -528,7 +543,7 @@ pub(super) fn run_pi_inner(
 
 #[cfg(not(feature = "fixture"))]
 fn begin_resumed_turn(
-    host: &mut ParkedSerial,
+    host: &mut ParkedHost,
     request: &PiRequest<'_>,
     planning_id: Option<&str>,
 ) -> Result<(NodeRpcGuard, String), String> {
@@ -556,58 +571,59 @@ fn begin_resumed_turn(
         pending,
         host.channels.rpc_ui.clone(),
         &initial_rpc_id,
-        host.commands.admitted(),
+        host.commands.initial_input()?,
     )?;
     Ok((rpc_guard, initial_rpc_id))
 }
 
-/// Resume the selected Pi writer after its current attempt is bound.
+// A never-run Home may be disposed on failure. A historical source
+// writer must keep its revocable checkout until the first RPC is queued.
 #[cfg(not(feature = "fixture"))]
 fn run_resumed(
-    mut host: ParkedSerial,
+    gate: Option<std::sync::MutexGuard<'_, ()>>,
+    mut resume: LaunchBinding,
     request: &PiRequest<'_>,
     planning_id: Option<&str>,
     mut on_output: impl FnMut(String),
     timeout: Option<Duration>,
     launch_started: Instant,
-    from_home: bool,
 ) -> Result<String, ExecutionFailure> {
+    let host = match &mut resume {
+        LaunchBinding::Home(first) => &mut *first.host,
+        LaunchBinding::Saved(writer) => writer.for_enqueue()?,
+    };
     if request.role == PiRole::NodeAgent {
         invalidate_warm_node();
     }
-    let owner = match process_control::current_owner() {
-        Some(owner) => owner,
-        None => {
-            host.retire();
-            return Err("A resumed session requires an owning execution".into());
-        }
-    };
-    if let Err(error) = process_control::check_current_owner_stop_typed() {
-        host.retire();
-        return Err(error);
-    }
-    if let Err(error) = process_control::reassign_owner(&host.tree, &owner) {
-        host.retire();
-        return Err(error.into());
-    }
+    let owner = process_control::current_owner().ok_or("A resumed session requires an owning execution")?;
+    process_control::check_current_owner_stop_typed()?;
+    process_control::reassign_owner(host.tree(), &owner)?;
     // Drop anything the settled turn left buffered and resume forwarding before
     // sending the new prompt.
     while host.channels.receiver.try_recv().is_ok() {}
     while host.channels.input_receiver.try_recv().is_ok() {}
     host.channels.parked.store(false, Ordering::Release);
-    let (rpc_guard, initial_rpc_id) = match begin_resumed_turn(&mut host, request, planning_id) {
-        Ok(pair) => pair,
-        Err(error) => {
-            host.retire();
-            return Err(error.into());
-        }
+    let enqueue = Instant::now();
+    let (rpc_guard, initial_rpc_id) = begin_resumed_turn(host, request, planning_id)?;
+    let from_home = matches!(resume, LaunchBinding::Home(_));
+    let (host, checkout) = match resume {
+        LaunchBinding::Home(first) => (*first.host, first.checkout),
+        LaunchBinding::Saved(writer) => writer.enqueued(),
     };
+    let managed = request.role == PiRole::NodeAgent && request.config.environment.is_some();
+    let source = if !managed && crate::path_identity::same_path(request.cwd, Path::new(&request.config.repository)) {
+        Some(resident::SourceTurn::resume(host.tree(), checkout))
+    } else { None };
+    // Neither the old checkout nor the active interrupt can be missing
+    // when an edit acquires the session gate.
+    drop(gate);
     let mut event = serde_json::json!({
         "type": if from_home { "pi_n_process_started" } else { "pi_n_session_resumed" },
-        "pid": host.child.id(), "sessionId":request.session_id, "cwd":request.cwd,
+        "pid": host.pid(), "sessionId":request.session_id, "cwd":request.cwd,
         "launchPreparationMs":launch_started.elapsed().as_millis(), "timestamp":crate::model::now()
     });
     if from_home {
+        home::trace_stage(&host.run_id, "enqueue_input", enqueue.elapsed());
         event["prewarmed"] = true.into();
         event["prewarmStage"] = "home".into();
     }
@@ -622,11 +638,10 @@ fn run_resumed(
         stage: if from_home { "home" } else { "resident" },
     };
     host::AgentHost {
-        child: ChildReaper::new(host.child, host.tree.clone()),
-        tree: host.tree,
+        child: host.process,
         channels: host.channels,
-        managed: request.role == PiRole::NodeAgent && request.config.environment.is_some(),
-        source_role: crate::path_identity::same_path(request.cwd, Path::new(&request.config.repository)),
+        managed,
+        source,
         resource_generation: host.resource_generation,
     }
     .drive(request, binding, &mut on_output, None)

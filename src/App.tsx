@@ -33,6 +33,7 @@ import { usePlannerLifecycle } from "./hooks/usePlannerLifecycle";
 import { useStableCallback } from "./hooks/useStableCallback";
 import { useWorkspaceRunIndex } from "./hooks/useWorkspaceRunIndex";
 import { useWorkbenchLoading } from "./hooks/useWorkbenchLoading";
+import { preloadWorkbench } from "./hooks/workbenchLoader";
 import { useAmbientHookAuthor } from "./features/ambientHooks/useAmbientHooks";
 import { useConversationActions } from "./features/conversation/useConversationActions";
 import { useConversationSession } from "./features/conversation/useConversationSession";
@@ -164,7 +165,7 @@ export default function App() {
   const home = useWorkbenchSession(session.workbenchRefs, config, envOverrides, planner.planMode,
     isLandingView && isBootstrapReady && !repositoryBlocked);
   const { startPlanGoal, handlePlanGoal, continuePlanner } = usePlannerLifecycle({
-    home,
+    home, onHomeSelection: preloadWorkbench,
     ...runs, state, foreground, planner, session, isBootstrapReady, envOverrides, repositoryStatus,
     compileError, setModal, publishRunReceipt, snapshotForRun: runQueries.snapshotForRun,
     planning: plannerApi, getCatalog: providerAuth.getCachedCatalog,

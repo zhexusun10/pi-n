@@ -164,7 +164,7 @@ fn watch_input(
         // Stopping a question about an already completed graph must not
         // pause that graph. Once dispatch starts, stop the entire Run.
         if !target.driving.load(Ordering::Acquire) && !runtime.state.graph_scheduling() {
-            let _ = cancel_planning(&target, &owner, StopScope::Run);
+            let _ = cancel_planning(&target, &runtime, StopScope::Run);
             return;
         }
         drop(runtime);
@@ -271,13 +271,10 @@ fn bind_turn(
     })
 }
 
-fn planner_failure(
-    service: &Service,
-    plan: Option<&PlanningSummary>,
-    reason: String,
-) -> CompileError {
-    let Some(plan) = plan else {
-        return reason.into();
+fn planner_failure(service: &Service, failure: planning_turn::TurnFailure) -> CompileError {
+    let plan = match failure {
+        planning_turn::TurnFailure::Rejected(error) => return error.message.into(),
+        planning_turn::TurnFailure::Failed { summary, .. } => summary,
     };
     let failed = CompileError::from("Piⁿ Compile Planner failed");
     let Ok(runtime) = service.runtime.lock() else {
@@ -350,28 +347,18 @@ fn execute(
         drive_locked(service, runtime);
         return finish_run(service, &owner, cancelled);
     }
-    let turn = TurnRequest::try_from(crate::api_contract::PlannerRequest {
-        goal,
-        config,
-        mode: Some("graph".into()),
-        images,
-        revision_run_id: revision,
-        continue_planning_id: None,
-        edit_sequence: None,
-        workbench_session_id: None,
-        session_binding: None,
-        opening_ticket: None,
-        command_instance: None,
-        request_id: None,
-        literal_slash: Some(true),
-    })?;
+    let turn = TurnRequest::literal_message(goal, config, images, "graph", revision)?;
     let state = turn
         .submit(
             service,
             PlannerCallbacks {
                 started: &mut |id, _| {
                     if cancelled.load(Ordering::SeqCst) {
-                        let _ = cancel_planning(service, id, StopScope::Run);
+                        if let Ok(runtime) = service.runtime.lock() {
+                            if runtime.state.run_id == id {
+                                let _ = cancel_planning(service, &runtime, StopScope::Run);
+                            }
+                        }
                     } else {
                         send(json!({"type":"started"}));
                     }
@@ -381,9 +368,7 @@ fn execute(
                 line: &mut |text| planner_output(text),
             },
         )
-        .map_err(|(error, admitted)| {
-            planner_failure(service, admitted.as_deref(), error.to_string())
-        })?;
+        .map_err(|failure| planner_failure(service, failure))?;
     // A stopped Run has no separate Resume button in ACP. A newly authorized,
     // validated change can schedule work again; a question alone cannot.
     if let Some(previous) = stopped_graph.filter(|_| state.paused) {

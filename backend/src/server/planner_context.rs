@@ -82,22 +82,32 @@ pub(super) fn validate_planner_cwd(
     Ok(())
 }
 
-/// A header alone does not prove Pi received the task. Preserve the reader's position.
+/// A retry or review replaces state.planning. Only the original admission
+/// can establish that this Planner was opened by a prepared Pi invocation.
+pub(super) fn planner_opening(state: &Snapshot) -> Option<WorkbenchInput> {
+    let first = state.events.iter().find_map(|event| match &event.kind {
+        EventKind::PlanningStarted { planning, .. } => Some(planning),
+        _ => None,
+    })?;
+    if first.run_id.as_deref() != Some(&state.run_id) || first.plan_type.as_deref() != Some("graph") {
+        return None;
+    }
+    first.workbench_input
+}
+
+/// A header or admission alone does not prove Pi received the task.
 pub(super) fn validate_planner_continuation_history(
     session: &mut session_branch::Session,
+    opening: Option<WorkbenchInput>,
 ) -> Result<(), String> {
     use std::io::Seek;
     let reader = &mut session.1;
     let start = reader.stream_position().map_err(|e| e.to_string())?;
-    let mut has_user = false;
-    let mut line = String::new();
-    while let Some(entry) = session_branch::read_session_entry(reader, &mut line)? {
-        has_user |= entry.role() == Some("user");
-    }
-    if !has_user {
+    let input = session_branch::planner_input_received(reader, opening == Some(WorkbenchInput::Prepared));
+    reader.seek(std::io::SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+    if !input? {
         return Err("Planner session is missing its original user turn or is ambiguous".into());
     }
-    reader.seek(std::io::SeekFrom::Start(start)).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -199,57 +209,4 @@ fn write_planner_tool_snapshot(
         return Err(error.to_string());
     }
     Ok(path)
-}
-
-/// Project the Planner's current graph file as a display-only candidate. The
-/// extension writes that file only after an edit validated, so an accepted
-/// tool end publishes the whole draft topology; storing it durably lets a
-/// reload keep building the same preview while the committed graph stays
-/// authoritative for execution. A missing preview defers batch delivery until
-/// commit, which reads the same file and reports a real read/parse failure.
-pub(super) fn project_planner_graph_preview(
-    service: &Arc<Service>,
-    owner: &str,
-    graph_path: &std::path::Path,
-    background_review: bool,
-) {
-    let candidate = fs::read(graph_path)
-        .map_err(|error| error.to_string())
-        .and_then(|bytes| {
-            serde_json::from_slice::<Graph>(&bytes).map_err(|error| error.to_string())
-        });
-    let mut runtime = match service.runtime.lock() {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("[Pi^n] [Planner] Cannot project the draft graph: {error}");
-            return;
-        }
-    };
-    // A switched-away Planner must never project its draft into another conversation.
-    if runtime.state.run_id != owner {
-        return;
-    }
-    let graph = match candidate {
-        Ok(graph) => graph,
-        Err(error) => {
-            runtime.planner_batch_gate = Default::default();
-            eprintln!("[Pi^n] [Planner] Cannot read the draft graph for preview: {error}");
-            return;
-        }
-    };
-    let emitted = if background_review {
-        if runtime.state.review_graph.as_ref() == Some(&graph) {
-            return;
-        }
-        runtime.emit(EventKind::PlannerReviewProgress { graph })
-    } else {
-        if runtime.state.preview_graph.as_ref() == Some(&graph) {
-            return;
-        }
-        runtime.emit(EventKind::PlannerPreviewProgress { graph })
-    };
-    if let Err(error) = emitted {
-        runtime.planner_batch_gate = Default::default();
-        eprintln!("[Pi^n] [Planner] Cannot persist the draft graph preview: {error}");
-    }
 }

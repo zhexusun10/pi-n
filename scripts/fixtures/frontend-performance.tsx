@@ -77,7 +77,7 @@ function FrameFixture() {
   const [text, setText, queue] = useFrameBatchedState("");
   const [factor, setFactor] = useState(1);
   const callback = useStableCallback(() => factor);
-  audit.queueBurst = () => { for (let i = 0; i < 100; i++) queue(previous => previous + `${i},`); };
+  audit.queueBurst = (leading = false) => { for (let i = 0; i < 100; i++) queue(previous => previous + `${i},`, leading && i === 0); };
   audit.finish = () => setText(previous => previous + "completed");
   audit.reset = () => setText("");
   audit.setFactor = setFactor;

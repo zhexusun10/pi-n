@@ -50,6 +50,7 @@ pub(crate) fn set_compile_prewarm_enabled(enabled: bool) {
         .unwrap_or_else(|e| e.into_inner());
     *current = enabled;
     if !enabled {
+        crate::native::cancel_graph_prewarm();
         process_prewarm::invalidate_project();
     }
 }
@@ -91,8 +92,10 @@ pub fn warm_planning_engines(config: Config) {
         return;
     }
     PLANNING_PREWARM_SELECTION.dispatch(ticket, || {
-        crate::native::warm_graph_runtime(PathBuf::from(&config.repository));
+        // Match port-bind ordering: the Planner can serve a Home before
+        // the first Graph node needs its private runtime.
         process_prewarm::request_project(&config, PiRole::Planner, false);
+        crate::native::warm_graph_runtime(PathBuf::from(&config.repository));
     });
 }
 
@@ -312,18 +315,19 @@ fn prepare_warm_node(
         .stderr(Stdio::piped());
     let session = key.session_id.as_str();
     let access = process_control::session_access(session)?;
-    let gate = access.lock().map_err(|error| error.to_string())?;
-    process_control::check_session_prewarm_start(session)?;
-    if ticket.cancelled()
-        || session_stamp(&key.session_dir, &key.session_id, &key.cwd, None)?.0 != initial_hash
-    {
-        return Err("Node session changed before prewarm".into());
-    }
     let process = ReadyProcess::start_with_spawn(
         ticket,
-        Duration::from_secs(30),
+        super::prewarm::READINESS,
         serde_json::json!({"type":"get_state"}),
-        move || {
+        None,
+        || {
+            let gate = access.lock().map_err(|error| error.to_string())?;
+            process_control::check_session_prewarm_start(session)?;
+            if ticket.cancelled()
+                || session_stamp(&key.session_dir, &key.session_id, &key.cwd, None)?.0 != initial_hash
+            {
+                return Err("Node session changed before prewarm".into());
+            }
             process_control::configure_command(&mut command);
             let spawned =
                 process_control::with_owner(process_control::SESSION_PREWARM_OWNER, || {

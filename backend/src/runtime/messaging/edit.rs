@@ -36,7 +36,7 @@ struct Cut {
     first_turn: bool,
 }
 
-struct EditPlan<'a> {
+pub(crate) struct EditPlan<'a> {
     request: EditRequest<'a>,
     intent: TurnIntent,
     cut: Cut,
@@ -58,25 +58,23 @@ impl Runtime {
         selected_version: Option<usize>,
         user_turn_offset: Option<usize>,
     ) -> Result<(), String> {
-        self.edit_node_with_commit(
-            node, execution_id, old_text, instruction, images, selected_version,
-            user_turn_offset, Runtime::emit_outputs,
-        )
+        self.prepare_node_edit(
+            node, execution_id, old_text, instruction, images, selected_version, user_turn_offset,
+        )?.apply_exclusive(self, Runtime::emit_outputs)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn edit_node_with_commit<E: From<String>>(
+    pub(crate) fn prepare_node_edit<'a>(
         &mut self,
-        node: &str,
-        execution_id: &str,
-        old_text: &str,
-        instruction: &str,
+        node: &'a str,
+        execution_id: &'a str,
+        old_text: &'a str,
+        instruction: &'a str,
         images: Option<Vec<ImageAttachment>>,
         selected_version: Option<usize>,
         user_turn_offset: Option<usize>,
-        commit: impl FnOnce(&mut Runtime, Vec<EventKind>) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let plan = self.plan_node_edit(EditRequest {
+    ) -> Result<EditPlan<'a>, String> {
+        let request = EditRequest {
             node,
             execution_id,
             old_text,
@@ -84,15 +82,11 @@ impl Runtime {
             images,
             selected_version,
             offset: user_turn_offset,
-        })?;
-        plan.commit(self, commit)
-    }
-
-    fn plan_node_edit<'a>(&self, request: EditRequest<'a>) -> Result<EditPlan<'a>, String> {
+        };
         if !has_message_content(request.instruction, request.images.as_deref()) {
             return Err("Enter a replacement message".into());
         }
-        self.check_opening_recovery(true)?;
+        self.check_opening_recovery(request.node, true)?;
         let intent = self.validate_node_turn(request.node, NodeUpdate::HistoryEdit)?;
         let saved = self.saved_cut(&request);
         // A version is a prior side of an edit, not a text-only lookup.
@@ -743,7 +737,7 @@ impl TurnEvidence<'_> {
     }
 }
 
-impl EditPlan<'_> {
+impl<'a> EditPlan<'a> {
     fn check_writer(&self, runtime: &Runtime) -> Result<(), String> {
         // A stop can settle as Failed. Compare the authorization, not status.
         let writer = runtime
@@ -757,58 +751,99 @@ impl EditPlan<'_> {
         Ok(())
     }
 
-    fn commit<E: From<String>>(
+    pub(crate) fn session(&self) -> &str { &self.session_id }
+
+    // Standalone runtimes have no shared Run guard. The server takes
+    // the same session gate through Access and unlocks Runtime for drain.
+    pub(crate) fn apply_exclusive<E: From<String>>(
+        self, runtime: &mut Runtime, commit: impl FnOnce(&mut Runtime, Vec<EventKind>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let access = process_control::session_access(self.session())?;
+        let _gate = access.try_lock().map_err(|_| {
+            "Cannot edit while this session is starting; retry after setup finishes".to_string()
+        })?;
+        let drain = self.request_stop(runtime)?;
+        drain()?.commit(runtime, commit)
+    }
+
+    /// Only the durable decision needs Runtime. The returned work owns
+    /// the pinned edit, never the Run guard, and runs under the setup gate.
+    pub(crate) fn request_stop(
+        self, runtime: &mut Runtime,
+    ) -> Result<impl FnOnce() -> Result<DrainedEdit<'a>, String> + 'a, String> {
+        self.check_writer(runtime)?;
+        let node = self.request.node;
+        let run = runtime.state.run_id.clone();
+        #[cfg(not(feature = "fixture"))]
+        let (repository, kind) = (
+            PathBuf::from(&runtime.state.config.as_ref().ok_or("Missing config")?.repository),
+            if runtime.is_serial() { engine::AgentKind::Serial } else { engine::AgentKind::Node },
+        );
+        let owners = runtime
+            .request_stop_where(|e| e.node == node && e.session_id == self.session_id)?
+            .into_iter()
+            .map(|(_, id)| process_control::execution_owner(&run, node, &id))
+            .collect();
+        let writers = process_control::WriterDrain::request(owners)?;
+        Ok(move || {
+            #[cfg(not(feature = "fixture"))]
+            {
+                writers.wait_for_source(&self.session_id, std::time::Duration::from_secs(5))?;
+                engine::idle::retire_for_replacement(&run, &repository, &self.session_id, Some(kind))?;
+            }
+            writers.drain(&self.session_id, std::time::Duration::from_secs(2))?;
+            Ok(DrainedEdit(self))
+        })
+    }
+}
+
+// Only a successful retirement and physical drain can issue this value.
+pub(crate) struct DrainedEdit<'a>(EditPlan<'a>);
+
+impl DrainedEdit<'_> {
+    pub(crate) fn commit<E: From<String>>(
         self,
         runtime: &mut Runtime,
         commit: impl FnOnce(&mut Runtime, Vec<EventKind>) -> Result<(), E>,
     ) -> Result<(), E> {
-        // Never wait for setup while holding the Run mutex. Keep the writer
-        // gate through the SQLite commit and marker publication.
-        let access = process_control::session_access(&self.session_id)?;
-        let _gate = access.try_lock().map_err(|_| {
-            "Cannot edit while this session is starting; retry after setup finishes".to_string()
-        })?;
-        self.check_writer(runtime)?;
-        let node = self.request.node;
-        let owners = runtime
-            .request_stop_where(|e| e.node == node && e.session_id == self.session_id)?
-            .into_iter()
-            .map(|(_, id)| process_control::execution_owner(&runtime.state.run_id, node, &id))
-            .collect::<Vec<_>>();
-        // A settled execution can still have an idle or retiring host.
-        process_control::stop_owner_and_drain(&owners, &self.session_id, std::time::Duration::from_secs(2))?;
-        self.check_writer(runtime)?;
+        let plan = self.0;
+        let node = plan.request.node;
+        plan.check_writer(runtime)?;
+        runtime.check_opening_recovery(node, true)?;
+        if runtime.validate_node_turn(node, NodeUpdate::HistoryEdit)? != plan.intent {
+            return Err("The node's workspace changed during the edit".to_string().into());
+        }
         let model = runtime.failed_node_models_event(Some(&[node.to_string()]));
-        let branch = self.branch.map(UserBranch::stage).transpose()?;
+        let branch = plan.branch.map(UserBranch::stage).transpose()?;
         let literal_slash = session_branch::literal_slash_for_edit(
             branch.as_ref(),
-            self.request.instruction,
-            self.request.images.as_ref().is_some_and(|items| !items.is_empty()),
+            plan.request.instruction,
+            plan.request.images.as_ref().is_some_and(|items| !items.is_empty()),
         );
         let edit = EventKind::ConversationEdited {
             nodes: vec![node.into()],
             target: node.into(),
-            instruction: self.request.instruction.trim().into(),
-            images: self.request.images,
+            instruction: plan.request.instruction.trim().into(),
+            images: plan.request.images,
             literal_slash,
-            writer_execution_id: self.forked.then_some(self.writer_id),
+            writer_execution_id: plan.forked.then_some(plan.writer_id),
             session_cut: branch.map(|branch| branch.session_cut),
-            from_execution_id: self.cut.from_execution_id,
-            from_event_sequence: self.cut.from_event_sequence,
-            from_output_offset: self.cut.from_output_offset,
-            retained_steer_sequences: self.cut.retained_steer_sequences,
-            old_instruction: self.request.old_text.into(),
-            first_turn: self.cut.first_turn,
-            selected_version: self.request.selected_version,
+            from_execution_id: plan.cut.from_execution_id,
+            from_event_sequence: plan.cut.from_event_sequence,
+            from_output_offset: plan.cut.from_output_offset,
+            retained_steer_sequences: plan.cut.retained_steer_sequences,
+            old_instruction: plan.request.old_text.into(),
+            first_turn: plan.cut.first_turn,
+            selected_version: plan.request.selected_version,
             // This field records turn intent, not physical placement.
-            source_direct: self.intent == TurnIntent::Standalone,
+            source_direct: plan.intent == TurnIntent::Standalone,
         };
         commit(runtime, model.into_iter().chain([edit]).collect())?;
         // The durable cut and receipt now own the edit. A failed publication
         // must not invite another submission. Every consumer verifies and
         // repairs this exact marker before using the new leaf.
         if let Err(error) = session_branch::NodeMarker::publish(
-            &runtime.root, &runtime.state, node, &self.session_id,
+            &runtime.root, &runtime.state, node, &plan.session_id,
         ) {
             eprintln!("Node edit saved; marker pending: {error}");
         }

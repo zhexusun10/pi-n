@@ -13,21 +13,29 @@ export function lazySurface<P extends object>(
   loading?: (props: P) => ReactNode,
 ) {
   let attempt = 0;
+  return loadableSurface<P>(async () => {
+    const url = retryModuleUrl(name, attempt++);
+    if (!url) return load();
+    const module = await import(/* @vite-ignore */ url);
+    return { default: module.default ?? module[name] };
+  }, failure, loading);
+}
+
+// A composite surface can retry each of its imports independently. Share
+// the resolved view, not a particular module URL, across mounted instances.
+export function loadableSurface<P extends object>(
+  load: () => Promise<{ default: ComponentType<P> }>,
+  failure: (props: P, retry: () => void) => ReactNode,
+  loading?: (props: P) => ReactNode,
+) {
   let loaded: ComponentType<P> | undefined;
   let pending: Promise<ComponentType<P>> | undefined;
-  async function resolveView(): Promise<ComponentType<P>> {
-    const url = retryModuleUrl(name, attempt);
-    if (!url) return (await load()).default;
-    const module = await import(/* @vite-ignore */ url);
-    return module.default ?? module[name];
-  }
   function request() {
-    return pending ??= resolveView().then(view => {
+    return pending ??= load().then(({ default: view }) => {
       loaded = view;
       return view;
     }, error => {
       pending = undefined;
-      attempt++;
       throw error;
     });
   }

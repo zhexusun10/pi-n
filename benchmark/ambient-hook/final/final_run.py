@@ -41,7 +41,6 @@ def render(destination,form,*,product=False):
 
 
 def metadata():
-    import run
     # zh is replaced by the measured candidates; the shipped file intentionally
     # changes after selection. Hash the actual injected text instead.
     inputs=life.inputs()
@@ -49,6 +48,11 @@ def metadata():
     for path in (PREVIOUS/'factors.py',PREVIOUS/'trials.py',PREVIOUS/'score.py',HERE/'final_run.py',
                  HERE/'listeners.py',HERE/'render.mjs',HERE/'PROTOCOL.md'):
         inputs[path.relative_to(life.lab.ROOT).as_posix()]=life.lab.sha(path)
+    return registration(inputs)
+
+
+def registration(inputs):
+    import run
     return dict(profile=life.PROFILE,binary=BINARY,directSeconds=factors.LIMIT,workers=2,
                 jobs=[list(j) for j in run.schedule(CASES,ARMS,1)],inputs=inputs,
                 candidates={a:hashlib.sha256(guide(a).encode()).hexdigest() for a in ARMS})

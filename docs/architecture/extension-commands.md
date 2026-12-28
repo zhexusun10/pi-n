@@ -45,7 +45,18 @@ After a definite refusal, the workbench offers an explicit retry for the same su
 
 The user's unsent text, images and files do not become the plugin's input. They follow the provisional conversation and can be edited independently. A refusal must not overwrite newer Home input. If admission is unknown, consult the original operation receipt, never the most recently selected Run. Neither a missing session nor a replacement backend authorizes replay.
 
-A quiet role can hold extension state even without a slash command. Do not infer replaceability from inactivity, an empty catalog or an empty transcript. Opening another project does not evict the session. A departing page can relinquish its own Homes by lease. A cached page retains them. A lease is a release capability, not a heartbeat. Ten minutes after allocation, maintenance may discard an open slot only if neither role has a host. A crashed client that never sends its departure notice may therefore leave a live Home until explicit cleanup or backend shutdown. A reservation owns its host independently until rollback or commit.
+### Home ownership and loss
+
+| Owner | What releases it |
+| --- | --- |
+| Page | Release a specific binding or relinquish its release-only lease. Switching projects, losing focus and missing SSE frames do not count as departure. |
+| Home | Release both unclaimed candidates on departure. Periodic maintenance only prunes dead hosts and open allocations at least ten minutes old with **no** role host. |
+| Reservation | A page can remove the lookup while Pi is reserved, but cannot revoke the reservation. Rollback returns the same host only to the original Home; a detached owner cannot be looked up again. Commit moves just the selected host. |
+| Run | Pin the service independently of the hot cache until the last Direct or node launch leaves it. Check for confirmed child exit at recovery and dispatch, not only during maintenance. Remove only that node’s launch and preserve surviving services. Failure to inspect a process is not exit. Never replay a missing launch. |
+
+[Page cleanup](../../src/services/workbenchPage.ts) holds one exclusive Web Lock. Only while holding it may the page publish a release marker in local storage: backend epoch and lease UUIDs, never a submission handle, path or input. On ordinary departure send one bounded batch per 256 leases. A cached page retracts its marker before yielding its lock, then republishes after restoration. After a renderer crash another document in the same storage partition can claim the marker **only by acquiring its lock**. Check the epoch before dispatch. Do not use a timer, lock inventory or an inactive window as evidence of death. Without another visit or focus, Web Locks, usable storage or successful delivery, a live Home may remain until explicit cleanup or backend shutdown.
+
+**Transparent reconstruction is not safe for an initialized Home.** A quiet extension can have an in-memory counter, an external subscription, a suspended callback or a service inside the process. Neither a clean transcript nor the resident eviction probe proves that these are reproducible. Before attempting process creation a failed preflight can leave the role cold. A spawn/tracking error may follow execution of third-party code, so the role loses cold eligibility before that boundary. Recreating an initialized role would require proof of the exact extension/resource set, restorable private state and external effects, drained writers, and no pending or uncertain delivery. The current Pi contract supplies no such proof. Preserve the draft and require an explicit new session instead.
 
 ### Commands between turns
 
@@ -54,6 +65,12 @@ Pi calls extension handlers on the current AgentSession, including while idle. A
 For saved conversations, the [command owner](../../backend/src/server/composer/idle_catalog.rs) resolves the current writer under the Run lock. It follows the same session origin and history validation as export. Under the session setup gate it reuses a resident Pi, or opens the exact file and checks the ID and file Pi reports. A missing, unsupported or mismatched transcript fails explicitly. The browser never chooses a transcript path. Reopening restores the entries Pi persisted. Process-local extension variables start afresh.
 
 Direct can reuse the restored process for its next ordinary turn. Planner and graph nodes need a fresh execution binding for each attempt. While idle they use Pi's normal command and input queue on the selected transcript. When a plugin requests a turn, the scheduler admits that input, checks the original writer and attaches the new attempt to the waiting process. Only then can Pi resume the prepared call. An unrelated ordinary attempt starts with fresh resources.
+
+Before publishing a saved Planner revision, continuation or review, or admitting a graph node follow-up, Rust checks out the exact parked writer. An ordinary attempt can replace it only after Pi confirms there is no input in preparation. A suspended invocation requires its own instance, ticket and input. On refusal the original writer returns to the pool; after admission a prepared call moves to launch and cannot fall through to a cold prompt.
+
+A prepared Home opening may persist as Pi's `custom_message` rather than a user row. For review and continuation, require the prepared admission plus a custom message followed by an assistant response on the active branch when there is no user turn. A header, setup metadata or the display title is not evidence of a conversation.
+
+A prepared node call moves to the Run at the message commit, not when the worker starts. A preparation failure can retry on the original host. Losing that host never authorizes text replay. While a launch is pending the catalog cannot restore a competing writer.
 
 A private node can reopen a released checkout after publication if it still owns that slot. The runtime uses the Run's source binding and exclusions to prepare a fresh private view. Existing checkouts stay intact. The host rejects a different writer or workspace.
 

@@ -11,12 +11,13 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { BROWSER_API_MEDIA_TYPE as media } from '../src/services/apiContract.generated.ts';
-import { recoveryTarget } from '../engine/contracts/run-decision.ts';
+import { graphDraft, recoveryTarget } from '../engine/contracts/run-decision.ts';
 import { apiPost } from './fixtures/api-post.ts';
 import { gitFixture } from './fixtures/git-fixture.mjs';
 import { backend, completed } from './fixtures/release-perf.mjs';
 import { requireRunStore } from './fixtures/run-store.mjs';
 import { removeSandboxMasks } from './fixtures/sandbox-masks.mjs';
+import { measureFirstTurns, stressHomes, coldStarts, startupBursts } from './fixtures/workbench-probes.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const target = resolve(process.env.CARGO_TARGET_DIR || process.env.CARGO_BUILD_TARGET_DIR || 'backend/target',
@@ -27,8 +28,8 @@ const hidden = 'private Pi payload not present in the display title';
 const image = { type: 'image', mimeType: 'image/png',
   data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' };
 
-function scenario(name, run, afterRestart) {
-  test(name, { timeout: 120_000 }, async t => {
+function scenario(name, run, afterRestart, { timeout = 120_000, trace = false, createGraph = false } = {}) {
+  test(name, { timeout }, async t => {
     const home = await realpath(await mkdtemp(join(tmpdir(), 'pi-n-first-turn-')));
     const source = join(home, 'source'), agent = join(home, 'agent');
     const env = Object.fromEntries(['PATH', 'PATHEXT', 'SystemRoot', 'WINDIR', 'ComSpec', 'ProgramFiles', 'LANG']
@@ -45,14 +46,40 @@ function scenario(name, run, afterRestart) {
       PLANNER_MODEL: model, NODE_AGENT_MODEL: model, MERGER_MODEL: model,
       PLANNER_THINKING: 'off', NODE_AGENT_THINKING: 'off', MERGER_THINKING: 'off',
     });
+    const stages = new Map(), received = [], launches = [], spares = [], imports = [];
+    if (trace) env.PI_N_RUNTIME_TRACE = '1';
+    const onDiagnostic = trace ? line => {
+      const gate = /^\[Pi\^n\] \[SdkImport\] role=(.+?) claimed=(\w+) wait_ms=(\d+)$/.exec(line);
+      if (gate) imports.push({ role: gate[1], claimed: gate[2] === 'true', wait: Number(gate[3]) });
+      const failed = /^\[Pi\^n\] (NodeAgent|Planner) prewarm unavailable:/.exec(line);
+      if (failed) imports.push({ role: failed[1], failed: true, timedOut: line.includes('timed out') });
+      const spare = /^\[Pi\^n\] (NodeAgent|Planner) prewarm ready in /.exec(line);
+      if (spare) spares.push(spare[1]);
+      const launch = /^\[Pi\^n\] \[Launch\] role=\w+ stage=(\w+) /.exec(line);
+      if (launch) launches.push(launch[1]);
+      const match = /^\[Pi\^n\] \[Workbench\] run=([\da-f-]+) stage=([a-z_]+) us=(\d+)$/.exec(line);
+      if (!match) return;
+      const [, run, stage, us] = match;
+      if (!stages.has(run)) stages.set(run, {});
+      const sample = stages.get(run);
+      // The first state read waits on cold Pi startup; keep warm reselection separate.
+      const label = Object.hasOwn(sample, stage) ? 'ready_' + stage : stage;
+      sample[label] = Number(us) / 1000;
+    } : undefined;
     const requests = [], release = Promise.withResolvers(), entered = Promise.withResolvers();
     const server = createServer(async (req, res) => {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const body = JSON.parse(Buffer.concat(chunks).toString());
+      received.push(performance.now());
       requests.push(body);
-      if (JSON.stringify(body.messages).includes('hold-planner')) {
-        entered.resolve();
+      if (JSON.stringify(body.messages.at(-1)).includes('refuse-direct-follow-up')) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: 'explicit validation failure' } }));
+        return;
+      }
+      if (JSON.stringify(body.messages).includes('hold-provider')) {
+        entered.resolve(res);
         await release.promise;
       }
       const frame = (delta, finish_reason) => 'data: ' + JSON.stringify({
@@ -60,7 +87,15 @@ function scenario(name, run, afterRestart) {
         choices: [{ index: 0, delta, finish_reason }],
       }) + '\n\n';
       res.writeHead(200, { 'content-type': 'text/event-stream' });
-      res.end(frame({ role: 'assistant', content: 'Done' }, null) + frame({}, 'stop') + 'data: [DONE]\n\n');
+      if (createGraph && requests.length === 1) {
+        const ids = Array.isArray(createGraph) ? createGraph : ['worker'];
+        const edit = { nodes: ids.map(id => ({ id, task: 'Return Completed' })) };
+        const delta = { role: 'assistant', tool_calls: [{ index: 0, id: 'create', type: 'function',
+          function: { name: 'edit_graph', arguments: JSON.stringify(edit) } }] };
+        res.end(frame(delta, null) + frame({}, 'tool_calls') + 'data: [DONE]\n\n');
+      } else {
+        res.end(frame({ role: 'assistant', content: 'Done' }, null) + frame({}, 'stop') + 'data: [DONE]\n\n');
+      }
     });
     const calls = join(home, 'handler.log');
     try {
@@ -87,14 +122,37 @@ function scenario(name, run, afterRestart) {
           const nonce = randomUUID();
           pi.on('session_start', async (_, ctx) => {
             ctx.ui.setStatus('admission', nonce);
+            if (existsSync('test-stall')) {
+              const stall = setInterval(() => {
+                if (!existsSync('stall-' + nonce)) return;
+                clearInterval(stall);
+                writeFileSync('stalled', nonce);
+                const start = Date.now();
+                const word = new Int32Array(new SharedArrayBuffer(4));
+                while (!existsSync('resume') && Date.now() - start < 7000) Atomics.wait(word, 0, 0, 10);
+              }, 20);
+              stall.unref();
+            }
             if (existsSync('record-pids')) ctx.ui.setStatus('pid', String(process.pid));
             const watch = setInterval(() => {
               if (existsSync('exit-' + nonce)) process.exit(0);
               if (existsSync('serve-' + nonce)) {
                 clearInterval(watch);
                 let requests = 0;
-                const service = createServer((req, res) => res.end(nonce + ':' + ++requests));
-                service.listen(0, '127.0.0.1', () => writeFileSync('port-' + nonce, String(service.address().port)));
+                const service = createServer((req, res) => {
+                  if (existsSync('test-writer-' + nonce)) {
+                    pi.appendEntry('server-probe', { count: requests + 1 });
+                    writeFileSync('writer-' + nonce, ctx.sessionManager.getSessionFile());
+                  }
+                  const closing = existsSync('request-close-' + nonce);
+                  if (closing) res.setHeader('Connection', 'close');
+                  res.end(nonce + ':' + ++requests);
+                  if (closing) service.close(() => writeFileSync('closed-' + nonce, String(process.pid)));
+                });
+                service.listen(0, '127.0.0.1', () => {
+                  if (existsSync('unref-' + nonce)) service.unref();
+                  writeFileSync('port-' + nonce, String(service.address().port));
+                });
               }
               if (existsSync('trigger-' + nonce)) {
                 clearInterval(watch);
@@ -103,12 +161,25 @@ function scenario(name, run, afterRestart) {
                   : 'autonomous opening');
               }
             }, 50);
-            watch.unref();
+            if (existsSync('hold-planner-exit')) {
+              // A referenced timer keeps this host alive without an existing
+              // listener. In the old EOF-based handoff, stall shutdown until
+              // the test releases it, rather than relying on a slow machine.
+              process.stdin.prependOnceListener('end', () => {
+                const word = new Int32Array(new SharedArrayBuffer(4));
+                const deadline = Date.now() + 30000;
+                while (existsSync('hold-planner-exit') && Date.now() < deadline) Atomics.wait(word, 0, 0, 10);
+              });
+            } else watch.unref();
             if (existsSync('ask-startup') && !await ctx.ui.confirm('First turn?', 'Continue')) {
               throw new Error('startup declined');
             }
           });
           pi.on('input', async ({ text }, ctx) => {
+            if (text === 'autonomous opening' && existsSync('delay-hook')) {
+              writeFileSync('inside-hook', nonce);
+              while (!existsSync('release-hook')) await new Promise(resolve => setTimeout(resolve, 20));
+            }
             if (text === 'autonomous opening' && existsSync('pause-hook')) {
               const accepted = await ctx.ui.confirm('Finish input hook?', 'Continue');
               return accepted ? { action: 'transform', text: 'approved by hook' } : { action: 'handled' };
@@ -118,12 +189,24 @@ function scenario(name, run, afterRestart) {
             appendFileSync(${JSON.stringify(calls)}, nonce + '\\n');
             pi.sendMessage({ customType: 'native', display: false, content: ${JSON.stringify(hidden)} }, { triggerTurn: true });
           } });
+          function startChild() {
+            const child = spawn(process.execPath, ['server.cjs'], {
+              stdio: 'ignore', detached: process.platform === 'win32',
+            });
+            child.unref();
+          }
           pi.on('before_provider_request', (event, ctx) => {
-            if (existsSync('spawn-' + nonce)) {
-              const child = spawn(process.execPath, ['server.cjs'], {
-                stdio: 'ignore', detached: process.platform === 'win32',
+            if (existsSync('spawn-' + nonce)) startChild();
+            if (existsSync('spawn-on-eviction-' + nonce)) {
+              // No child exists during the eviction probe. Hold the leader
+              // between stdin EOF and exit until deletion has committed.
+              process.stdin.prependOnceListener('end', () => {
+                startChild();
+                const word = new Int32Array(new SharedArrayBuffer(4));
+                const deadline = Date.now() + 5000;
+                while (!existsSync('finish-eviction') && Date.now() < deadline) Atomics.wait(word, 0, 0, 10);
+                if (existsSync('finish-eviction')) writeFileSync('eviction-resumed', nonce);
               });
-              child.unref();
             }
             if (existsSync('fail-' + nonce)) {
               appendFileSync(${JSON.stringify(calls)}, 'exit:' + nonce + '\\n');
@@ -133,7 +216,7 @@ function scenario(name, run, afterRestart) {
           });
         }`);
       const config = { repository: source, model, thinkingLevel: 'off', autoApprove: false, postTaskReview: false };
-      const launch = check => backend({ exe, media, env, source }, async ({ api, origin }) => {
+      const launch = check => backend({ exe, media, env, source, onDiagnostic }, async ({ api, origin, pid, start }) => {
         const port = new URL(origin).port;
         const post = (name, body) => apiPost(port, name, body, AbortSignal.any([t.signal, AbortSignal.timeout(45_000)]));
         const read = async (name, body) => {
@@ -157,7 +240,7 @@ function scenario(name, run, afterRestart) {
             .all().map(row => row.run_id);
           const plan = (ref, goal, fields) => post('plan_goal_stream', { ...ref, goal, mode: 'serial', config, ...fields });
           return await check({ t, api, read, post, open, select, display, plan, db, starts, source, agent, requests, calls,
-            config, origin, entered: entered.promise, release: release.resolve });
+            config, origin, pid, start, stages, received, launches, spares, imports, entered: entered.promise, release: release.resolve });
         } finally {
           release.resolve();
           db.close();
@@ -178,6 +261,28 @@ function scenario(name, run, afterRestart) {
   });
 }
 
+if (process.env.PI_N_STARTUP_BURSTS !== undefined) {
+  startupBursts(scenario, frames, completed, Number(process.env.PI_N_STARTUP_BURSTS));
+}
+
+// Each cold sample owns its own backend, user directory and empty caches.
+if (process.env.PI_N_COLD_SAMPLES !== undefined) {
+  coldStarts(scenario, frames, completed, Number(process.env.PI_N_COLD_SAMPLES));
+}
+
+// Real-process soak and repeated latency distributions are explicitly opt-in.
+for (const [variable, name, probe] of [
+  ['PI_N_WORKBENCH_ROUNDS', 'Workbench lifecycle soak', stressHomes],
+  ['PI_N_WORKBENCH_SAMPLES', 'Workbench first-turn timing', measureFirstTurns],
+]) {
+  if (process.env[variable] === undefined) continue;
+  const count = Number(process.env[variable]);
+  assert.ok(Number.isInteger(count) && count > 0 && count <= 1000, variable);
+  scenario(name, fixture => probe({ ...fixture, frames, completed, deleteSettled }, count), undefined,
+    { timeout: (count + 1) * (process.env.PI_N_WORKBENCH_READY === '1' ? 210_000 : 90_000),
+      trace: probe === measureFirstTurns });
+}
+
 async function frames(reply) {
   const text = await reply.text();
   assert.equal(reply.status, 200, text);
@@ -185,6 +290,129 @@ async function frames(reply) {
   assert.match(text, /\nevent: complete\n/);
   return JSON.parse(text.split('\n')[1].slice('data: '.length));
 }
+
+scenario('An unanswered Direct preparation cannot block Compile or publish a binding on completion',
+  async ({ t, read, post, open, select, display, plan, starts, source, requests }) => {
+    const base = await open();
+    await writeFile(join(source, 'ask-startup'), '');
+    const prepare = mode => post('workbench_session', {
+      operation: 'prepare', repository: source, ...base, mode, model, thinkingLevel: 'off',
+    });
+    const direct = prepare('serial');
+    let question, nonce;
+    await t.waitFor(async () => {
+      const { serial } = await display(base);
+      question = serial.find(row => row.request?.title === 'First turn?');
+      assert.ok(question);
+      nonce = serial.find(row => row.key === 'admission').text;
+    }, { timeout: 25_000 });
+    assert.equal((await (await prepare('serial')).json()).errorInfo.code, 'SESSION_IN_USE');
+    await rm(join(source, 'ask-startup'));
+    assert.equal((await prepare('graph')).ok, true);
+    const planner = await select(base, 'graph');
+    assert.notEqual(planner.sessionBinding, base.sessionBinding);
+    const graph = (await display(base)).graph.find(row => row.key === 'admission').text;
+    assert.notEqual(graph, nonce);
+    assert.deepEqual(starts(), []);
+    await read('session_ui', { operation: 'respond', key: question.key, response: { confirmed: true } });
+    assert.equal((await direct).ok, true);
+    const selected = await select(planner, 'serial');
+    assert.equal((await display(base)).serial.find(row => row.key === 'admission').text, nonce);
+    const final = await select(selected, 'graph');
+    const { runId } = await frames(await plan(final, 'Only the Planner', { mode: 'graph' }));
+    assert.deepEqual(starts(), [runId]);
+    assert.deepEqual(requests.map(r => r.probe), [{ nonce: graph, session: runId }]);
+  });
+
+scenario('Admitting Compile detaches late Direct preparation without touching the admitted Pi',
+  async ({ t, post, open, select, display, plan, starts, source, requests }) => {
+    const base = await open();
+    await writeFile(join(source, 'ask-startup'), '');
+    await writeFile(join(source, 'record-pids'), '');
+    const preparing = post('workbench_session', {
+      operation: 'prepare', repository: source, ...base, mode: 'serial', model,
+    });
+    let pid;
+    await t.waitFor(async () => {
+      const { serial } = await display(base);
+      assert.ok(serial.some(row => row.request?.title === 'First turn?'));
+      pid = Number(serial.find(row => row.key === 'pid').text);
+      assert.ok(pid > 0);
+    }, { timeout: 25_000 });
+    await rm(join(source, 'ask-startup'));
+    const planner = await select(base, 'graph');
+    const nonce = (await display(base)).graph.find(row => row.key === 'admission').text;
+    const { runId } = await frames(await plan(planner, 'Admit only Compile', { mode: 'graph' }));
+    assert.equal((await (await preparing).json()).errorInfo.code, 'SESSION_NOT_FOUND');
+    await t.waitFor(() => assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }), { timeout: 8000 });
+    assert.deepEqual(starts(), [runId]);
+    assert.deepEqual(requests.map(r => r.probe), [{ nonce, session: runId }]);
+  });
+
+// Isolate the dialog from unrelated work: do not start Planner or
+// Graph cache preparation while checking Direct's refill.
+scenario('An unanswered Direct startup question lets the next spare finish',
+  async ({ t, read, open, select, display, source, requests, starts, spares }) => {
+    const ready = () => spares.filter(role => role === 'NodeAgent').length;
+    await t.waitFor(() => assert.equal(ready(), 1), { timeout: 35_000 });
+    await writeFile(join(source, 'ask-startup'), '');
+    const base = await open();
+    const [selected] = await Promise.all([select(base), (async () => {
+      let prompt;
+      await t.waitFor(async () => {
+        prompt = (await display(base)).serial.find(row => row.request?.title === 'First turn?');
+        assert.ok(prompt);
+      }, { timeout: 10_000 });
+      // Holding foreground priority until select returns deadlocks here.
+      await t.waitFor(() => assert.equal(ready(), 2), { timeout: 30_000 });
+      assert.deepEqual(starts(), []);
+      assert.equal(requests.length, 0);
+      await read('session_ui', { operation: 'respond', key: prompt.key, response: { confirmed: true } });
+    })()]);
+    await read('workbench_session', { operation: 'release', ...selected, repository: source });
+  }, undefined, { trace: true });
+
+scenario('Prepared Home keeps startup UI, role isolation and the same Pi through admission',
+  async ({ t, api, read, open, select, display, plan, source, config, requests, starts, stages, spares }) => {
+    await read('save_config', { config: { ...config, maxParallel: 1, maxFeedback: 0 } });
+    await t.waitFor(() => assert.ok(spares.includes('NodeAgent') && spares.includes('Planner')), { timeout: 45_000 });
+    assert.deepEqual(starts(), []);
+    assert.deepEqual(requests, []);
+    // Both discoveries must run the global startup hook, but only Direct
+    // can grant trust to a project extension installed after prepare.
+    await mkdir(join(source, '.pi/extensions'), { recursive: true });
+    await writeFile(join(source, '.pi/extensions/trust.ts'), `
+      export default function(pi) {
+        pi.on('session_start', (_, ctx) => ctx.ui.setStatus('project', 'trusted'));
+      }`);
+    await writeFile(join(source, 'ask-startup'), '');
+    for (const mode of ['serial', 'graph']) {
+      const base = await open();
+      const loading = select(base, mode);
+      let nonce;
+      const [ref] = await Promise.all([loading, (async () => {
+        let prompt;
+        await t.waitFor(async () => {
+          const rows = (await display(base))[mode];
+          prompt = rows.find(row => row.request?.title === 'First turn?');
+          assert.ok(prompt);
+          nonce = rows.find(row => row.key === 'admission').text;
+        }, { timeout: 12_000 });
+        await read('session_ui', { operation: 'respond', key: prompt.key, response: { confirmed: true } });
+      })()]);
+      assert.equal((await display(ref))[mode].some(row => row.key === 'project'), mode === 'serial');
+      const { runId } = await frames(await plan(ref, 'prepared ' + mode, { mode }));
+      if (mode === 'serial') await completed(api, runId, 1);
+      assert.deepEqual(requests.at(-1).probe, { nonce, session: runId });
+      const trace = stages.get(runId);
+      assert.ok(Number.isFinite(trace?.bind_spare), JSON.stringify(trace));
+      assert.ok(Number.isFinite(trace.prepare_imports) && Number.isFinite(trace.compile_flush),
+        'an idle spare must finish transport and cache preparation before publication');
+      assert.equal(trace.spawn, undefined);
+    }
+    assert.equal(requests.length, 2);
+    assert.equal(starts().length, 2);
+  }, undefined, { trace: true });
 
 scenario('Direct fences stale bindings after Direct → Compile → Direct and accepts one of two independent writes',
   async ({ open, select, display, read, plan, api, starts, requests }) => {
@@ -228,6 +456,19 @@ async function visitService(t, file) {
     url = 'http://127.0.0.1:' + port;
   }, { timeout: 10_000 });
   return async () => (await fetch(url, { signal: AbortSignal.timeout(3000) })).text();
+}
+
+// An acknowledged handoff revokes writing before the replacement process
+// finishes exiting. Check the final count and identify the surviving parent
+// by PID *and* by its uninterrupted request counter, not just a pool entry.
+async function onlyServingParent(t, api, runId, pid, visit, nonce) {
+  await t.waitFor(async () => {
+    const resident = await api('get_resident_processes');
+    assert.equal(resident.workbenchSessions, 0);
+    assert.equal(resident.backgroundServices.find(item => item.runId === runId)?.count, 1);
+  }, { timeout: 10_000 });
+  process.kill(pid, 0);
+  assert.equal(await visit(), nonce + ':3');
 }
 
 async function deleteSettled(t, post, runId) {
@@ -279,18 +520,187 @@ scenario('Direct protects a localhost service started AFTER settlement under rea
     await t.waitFor(() => assert.rejects(visit()), { timeout: 10_000 });
   });
 
+scenario('Direct rotation keeps the serving parent alive but fences its original transcript and input',
+  async ({ t, api, open, select, display, plan, source, read, post, requests, starts }) => {
+    await writeFile(join(source, 'record-pids'), '');
+    const lease = randomUUID();
+    const ref = await select(await open(lease));
+    const status = (await display(ref)).serial;
+    const pid = Number(status.find(item => item.key === 'pid').text);
+    const nonce = status.find(item => item.key === 'admission').text;
+    const { runId } = await frames(await plan(ref, 'start the serving parent'));
+    await completed(api, runId, 1);
+    await writeFile(join(source, 'test-writer-' + nonce), '');
+    await writeFile(join(source, 'serve-' + nonce), '');
+    const visit = await visitService(t, join(source, 'port-' + nonce));
+    assert.equal(await visit(), nonce + ':1');
+    const transcript = await readFile(join(source, 'writer-' + nonce), 'utf8');
+    const writes = async () => (await readFile(transcript, 'utf8')).split('\n')
+      .filter(line => line.includes('"customType":"server-probe"')).length;
+    assert.equal(await writes(), 1, 'the extension originally has write access');
+    await read('provider_auth', { version: 1, operation: 'logout', provider: 'spare' });
+    await read('control', { action: 'intervene', runId, node: 'task', requestId: randomUUID(), instruction: 'fresh turn' });
+    await completed(api, runId, 2);
+    assert.equal(requests.length, 2);
+    assert.notEqual(requests[1].probe.nonce, nonce, 'the stale parent cannot execute the next turn');
+    assert.deepEqual(starts(), [runId]);
+    await read('workbench_session', { operation: 'abandon', leaseIds: [lease] });
+    await read('release_resident_processes', { runId, scope: 'agents' });
+    assert.equal(await visit(), nonce + ':2');
+    process.kill(pid, 0);
+    assert.equal(await writes(), 1, 'a late service callback cannot append to the new writer');
+    await onlyServingParent(t, api, runId, pid, visit, nonce);
+    assert.equal(await writes(), 1, 'the surviving parent stays fenced after cleanup');
+    await deleteSettled(t, post, runId);
+    await t.waitFor(() => assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }), { timeout: 10_000 });
+  });
+
+for (const state of ['currently parked', 'already retired', 'active', 'active with child']) {
+  scenario('Direct history edit preserves the ' + state + ' serving parent',
+    async ({ t, api, open, select, plan, display, source, read, post, requests, entered, release }) => {
+      const active = state.startsWith('active');
+      const child = state === 'active with child';
+      const rotated = state === 'already retired';
+      await writeFile(join(source, 'record-pids'), '');
+      const ref = await select(await open());
+      const rows = (await display(ref)).serial;
+      const nonce = rows.find(row => row.key === 'admission').text;
+      const pid = Number(rows.find(row => row.key === 'pid').text);
+      const oldText = 'start a service before editing history';
+      if (child) await spawnChildServer(source, nonce);
+      const { runId } = await frames(await plan(ref, oldText));
+      await completed(api, runId, 1);
+      if (child) await rm(join(source, 'spawn-' + nonce));
+      else await writeFile(join(source, 'serve-' + nonce), '');
+      const visit = await visitService(t, join(source, child ? 'service-port' : 'port-' + nonce));
+      const prefix = child ? 'count:' : nonce + ':';
+      assert.equal(await visit(), prefix + '1');
+      if (active) {
+        await read('control', { action: 'intervene', runId, node: 'task', requestId: randomUUID(), instruction: 'hold-provider' });
+        await entered;
+        assert.equal(requests[1].probe.nonce, nonce);
+        assert.equal(await visit(), prefix + '2');
+      }
+      if (rotated) {
+        await read('provider_auth', { version: 1, operation: 'logout', provider: 'spare' });
+        await read('control', { action: 'intervene', runId, node: 'task', requestId: randomUUID(), instruction: 'rotate' });
+        await completed(api, runId, 2);
+        assert.notEqual(requests[1].probe.nonce, nonce);
+        assert.ok((await api('get_resident_processes')).backgroundServices.some(s => s.runId === runId));
+      }
+      const snapshot = await api('snapshot', { runId });
+      if (active) assert.deepEqual(snapshot.executions.map(e => e.status), ['completed', 'running']);
+      await read('edit_node', { runId, branchSequence: snapshot.eventCursor, node: 'task',
+        executionId: snapshot.executions[0].id, oldText, instruction: 'replace the opening' });
+      // Do not release the old provider response to make the edit succeed.
+      await completed(api, runId, rotated || active ? 3 : 2);
+      if (active) {
+        const provider = await entered;
+        await t.waitFor(() => assert.ok(provider.destroyed), { timeout: 5000 });
+        release();
+      }
+      assert.notEqual(requests.at(-1).probe.nonce, nonce);
+      assert.ok(JSON.stringify(requests.at(-1).messages).includes('replace the opening'));
+      assert.ok(!JSON.stringify(requests.at(-1).messages).includes(oldText));
+      process.kill(pid, 0);
+      assert.equal(await visit(), prefix + (active ? '3' : '2'));
+      await deleteSettled(t, post, runId);
+      await t.waitFor(() => assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }), { timeout: 10000 });
+      await t.waitFor(() => assert.rejects(visit()), { timeout: 10000 });
+    });
+}
+
+scenario('LRU cannot publish a late child after Run deletion',
+  async ({ t, api, open, select, display, plan, source, post }) => {
+    const start = async ref => {
+      const { runId } = await frames(await plan(ref ?? await select(await open()), 'park ' + randomUUID()));
+      await completed(api, runId, 1);
+      return runId;
+    };
+    const ref = await select(await open());
+    const nonce = (await display(ref)).serial.find(row => row.key === 'admission').text;
+    await spawnChildServer(source, nonce, 'spawn-on-eviction-');
+    const runId = await start(ref);
+    const { maxParkedAgents } = await api('get_resident_processes');
+    for (let i = 1; i < maxParkedAgents; i++) await start();
+    const deleteDuringExit = async () => {
+      const visit = await visitService(t, join(source, 'service-port'));
+      assert.equal(await visit(), 'count:1');
+      await deleteSettled(t, post, runId);
+      await writeFile(join(source, 'finish-eviction'), '');
+      return visit;
+    };
+    const [, visit] = await Promise.all([start(), deleteDuringExit()]);
+    assert.equal(await readFile(join(source, 'eviction-resumed'), 'utf8'), nonce);
+    assert.ok(!(await api('get_resident_processes')).backgroundServices.some(s => s.runId === runId));
+    await t.waitFor(() => assert.rejects(visit()), { timeout: 5000 });
+  });
+
+async function spawnChildServer(source, nonce, trigger = 'spawn-') {
+  await writeFile(join(source, 'server.cjs'), `
+    let n = 0;
+    const server = require('node:http').createServer((req, res) => res.end('count:' + ++n));
+    server.listen(0, '127.0.0.1', () => require('node:fs').writeFileSync('service-port', String(server.address().port)));
+    setTimeout(() => process.exit(1), 90000);
+  `);
+  await writeFile(join(source, trigger + nonce), '');
+}
+
+for (const kind of ['in-process listener', 'child server', 'child after Pi exit']) {
+  scenario('Direct failed follow-up preserves an earlier ' + kind,
+    async ({ t, api, open, select, display, plan, source, read, post, requests }) => {
+      const ref = await select(await open());
+      const nonce = (await display(ref)).serial.find(item => item.key === 'admission').text;
+      const child = kind !== 'in-process listener';
+      const exit = kind === 'child after Pi exit';
+      if (child) await spawnChildServer(source, nonce);
+      const { runId } = await frames(await plan(ref, 'start the server'));
+      await completed(api, runId, 1);
+      if (child) await rm(join(source, 'spawn-' + nonce));
+      else {
+        await writeFile(join(source, 'test-writer-' + nonce), '');
+        await writeFile(join(source, 'serve-' + nonce), '');
+      }
+      const visit = await visitService(t, join(source, child ? 'service-port' : 'port-' + nonce));
+      const prefix = child ? 'count:' : nonce + ':';
+      assert.equal(await visit(), prefix + '1');
+      if (exit) await writeFile(join(source, 'fail-' + nonce), '');
+      await read('control', { action: 'intervene', runId, node: 'task', requestId: randomUUID(),
+        instruction: 'refuse-direct-follow-up' });
+      await t.waitFor(async () => {
+        const state = await api('snapshot', { runId });
+        assert.deepEqual(state.executions.map(e => e.status), ['completed', 'failed']);
+      }, { timeout: 25_000 });
+      assert.equal(requests.length, exit ? 1 : 2);
+      assert.equal(requests.at(-1).probe.nonce, nonce, 'the original host received the follow-up');
+      const resident = await read('release_resident_processes', { runId, scope: 'agents' });
+      assert.equal(await visit(), prefix + '2');
+      assert.ok(resident.status.backgroundServices.some(owner => owner.runId === runId));
+      assert.ok(!resident.status.parkedAgents.some(owner => owner.runId === runId));
+      if (!child) {
+        // The failed attempt is not a reusable writer. A new request may
+        // run, but the former Pi must remain a service, not a second writer.
+        await read('control', { action: 'intervene', runId, node: 'task', requestId: randomUUID(),
+          instruction: 'send a fresh question' });
+        await completed(api, runId, 3);
+        assert.equal(requests.length, 3);
+        assert.notEqual(requests[2].probe.nonce, nonce);
+        assert.equal(await visit(), prefix + '3');
+        const file = await readFile(join(source, 'writer-' + nonce), 'utf8');
+        const writes = (await readFile(file, 'utf8')).split('\n').filter(row => row.includes('"customType":"server-probe"'));
+        assert.equal(writes.length, 1, 'the serving parent no longer has transcript authority');
+      }
+      await deleteSettled(t, post, runId);
+      await t.waitFor(() => assert.rejects(visit()), { timeout: 10_000 });
+    });
+}
+
 scenario('A Direct child server keeps its state across page departure, another project and agent rotation',
   async ({ t, api, open, select, display, plan, source, read, post, requests }) => {
     const lease = randomUUID();
     const ref = await select(await open(lease));
     const nonce = (await display(ref)).serial.find(item => item.key === 'admission').text;
-    await writeFile(join(source, 'server.cjs'), `
-      let n = 0;
-      const server = require('node:http').createServer((req, res) => res.end('count:' + ++n));
-      server.listen(0, '127.0.0.1', () => require('node:fs').writeFileSync('service-port', String(server.address().port)));
-      setTimeout(() => process.exit(1), 90000);
-    `);
-    await writeFile(join(source, 'spawn-' + nonce), '');
+    await spawnChildServer(source, nonce);
     const { runId } = await frames(await plan(ref, 'start the server'));
     await completed(api, runId, 1);
     const visit = await visitService(t, join(source, 'service-port'));
@@ -343,7 +753,8 @@ scenario('A page can leave during startup without retiring another window or lea
 async function prepareOpening({ read, source, t }, ref, mode = 'serial') {
   const command = body => read('extension_command', { repository: source, ...body });
   const { instance } = await command({ operation: 'catalog', ...ref, mode });
-  const address = { instance, sessionBinding: ref.sessionBinding, commandId: randomUUID() };
+  const address = { instance, commandId: randomUUID(), ...(ref.sessionRunId
+    ? { sessionRunId: ref.sessionRunId } : { sessionBinding: ref.sessionBinding }) };
   await command({ ...address, operation: 'execute', mode, text: '/first-turn' });
   let reply;
   await t.waitFor(async () => {
@@ -411,6 +822,636 @@ scenario('Compile consumes its own native opening through the Planner, not a gra
   assert.equal(requests[0].probe.session, runId);
   assert.ok(JSON.stringify(requests[0].messages).includes(hidden));
   assert.equal(await readFile(calls, 'utf8'), requests[0].probe.nonce + '\n');
+});
+
+for (const stage of ['settled', 'saved']) {
+  scenario('Compile protects a ' + stage + ' Planner service across writer replacement',
+    async ({ t, api, open, select, display, plan, source, read, post, requests, starts }) => {
+      await writeFile(join(source, 'record-pids'), '');
+      const lease = randomUUID();
+      const home = await select(await open(lease), 'graph');
+      const initial = () => plan(home, 'initial', { mode: 'graph' }).then(frames);
+      let runId, rows;
+      if (stage === 'saved') {
+        ({ runId } = await initial());
+        await read('extension_command', { sessionRunId: runId, repository: source, operation: 'catalog', mode: 'graph' });
+        rows = (await read('session_ui', { operation: 'run', runId })).display;
+      } else {
+        rows = (await display(home)).graph;
+      }
+      const pid = Number(rows.find(item => item.key === 'pid').text);
+      const nonce = rows.find(item => item.key === 'admission').text;
+      await writeFile(join(source, 'serve-' + nonce), '');
+      const visit = await visitService(t, join(source, 'port-' + nonce));
+      assert.equal(await visit(), nonce + ':1');
+      if (!runId) ({ runId } = await initial());
+      await read('workbench_session', { operation: 'abandon', leaseIds: [lease] });
+      await read('provider_auth', { version: 1, operation: 'logout', provider: 'spare' });
+      await frames(await plan({}, 'revision', { mode: 'graph', revisionRunId: runId }));
+      await read('release_resident_processes', { runId, scope: 'agents' });
+      assert.deepEqual(starts(), [runId]);
+      assert.equal(requests.length, 2);
+      assert.notEqual(requests[1].probe.nonce, nonce);
+      assert.equal(requests[1].probe.session, runId);
+      process.kill(pid, 0);
+      await writeFile(join(source, 'test-writer-' + nonce), '');
+      assert.equal(await visit(), nonce + ':2');
+      const transcript = await readFile(join(source, 'writer-' + nonce), 'utf8');
+      assert.doesNotMatch(await readFile(transcript, 'utf8'), /"customType":"server-probe"/);
+      await onlyServingParent(t, api, runId, pid, visit, nonce);
+      assert.doesNotMatch(await readFile(transcript, 'utf8'), /"customType":"server-probe"/);
+      await deleteSettled(t, post, runId);
+      await t.waitFor(() => assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }), { timeout: 10_000 });
+    });
+}
+
+scenario('Compile reviews a delivered graph after a custom opening and restart without rerunning the extension',
+  async fixture => {
+    const { open, select, plan, config, api, requests, starts, calls } = fixture;
+    const ref = await select(await open(), 'graph');
+    const { ticket, goal } = await prepareOpening(fixture, ref, 'graph');
+    const { runId } = await frames(await plan(ref, goal, { mode: 'graph', openingTicket: ticket, literalSlash: true,
+      config: { ...config, postTaskReview: true } }));
+    const draft = await api('snapshot', { runId });
+    assert.equal(draft.phase, 'awaiting_approval');
+    assert.equal(draft.executions.length, 0);
+    assert.deepEqual(draft.graph.nodes.map(node => node.id), ['worker']);
+    assert.deepEqual(starts(), [runId]);
+    assert.equal(requests.length, 2); // edit_graph, then finish planning
+    assert.equal(await readFile(calls, 'utf8'), requests[0].probe.nonce + '\n');
+    return runId;
+  }, async ({ api, read, requests, calls, starts, t }, runId) => {
+    const draft = await api('snapshot', { runId });
+    await read('control', { action: 'approve', ...graphDraft(draft) });
+    const worker = await completed(api, runId, 1);
+    let result;
+    await t.waitFor(async () => {
+      result = await api('snapshot', { runId });
+      assert.equal(result.events.filter(e => e.type === 'planner_review_finished').length, 1);
+    }, { timeout: 25000 });
+    assert.equal(result.planning.status, 'success', result.planning.error);
+    assert.equal(result.phase, 'completed');
+    assert.equal(result.executions.length, 1);
+    assert.deepEqual(starts(), [runId]);
+    assert.equal(requests.length, 4);
+    assert.notEqual(worker.sessionId, runId);
+    assert.equal(requests[2].probe.session, worker.sessionId);
+    assert.ok(!JSON.stringify(requests[2].messages).includes(hidden));
+    assert.equal(requests[3].probe.session, runId);
+    assert.equal(requests[3].messages.filter(row => JSON.stringify(row).includes(hidden)).length, 1);
+    assert.equal(await readFile(calls, 'utf8'), requests[0].probe.nonce + '\n');
+  }, { createGraph: true });
+
+scenario('Saved Planner catalog opens once while the retired writer is still alive',
+  async ({ t, open, select, plan, display, source, read, post, requests }) => {
+    await writeFile(join(source, 'record-pids'), '');
+    await writeFile(join(source, 'hold-planner-exit'), '');
+    const home = await select(await open(), 'graph');
+    const rows = (await display(home)).graph;
+    const nonce = rows.find(row => row.key === 'admission').text;
+    const pid = Number(rows.find(row => row.key === 'pid').text);
+    const { runId } = await frames(await plan(home, 'initial', { mode: 'graph' }));
+    assert.equal(requests[0].probe.nonce, nonce);
+    // No retries: a slow process exit must not occupy the saved writer slot.
+    const menu = await read('extension_command', {
+      sessionRunId: runId, repository: source, operation: 'catalog', mode: 'graph',
+    });
+    assert.ok(menu.commands.some(command => command.name === 'first-turn'));
+    const next = (await read('session_ui', { operation: 'run', runId })).display;
+    assert.notEqual(next.find(row => row.key === 'admission').text, nonce);
+    process.kill(pid, 0);
+    await rm(join(source, 'hold-planner-exit'));
+    await writeFile(join(source, 'test-writer-' + nonce), '');
+    await writeFile(join(source, 'serve-' + nonce), '');
+    const visit = await visitService(t, join(source, 'port-' + nonce));
+    assert.equal(await visit(), nonce + ':1');
+    const transcript = await readFile(join(source, 'writer-' + nonce), 'utf8');
+    assert.doesNotMatch(await readFile(transcript, 'utf8'), /"customType":"server-probe"/);
+    assert.equal(requests.length, 1);
+    await deleteSettled(t, post, runId);
+    await t.waitFor(() => assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }), { timeout: 10000 });
+  });
+
+scenario('Compile revisions cannot replace a saved Planner opening or consume its ticket twice', async fixture => {
+  const { api, open, select, read, source, plan, calls, requests, starts, db } = fixture;
+  const { runId } = await frames(await plan(await select(await open(), 'graph'), 'initial', { mode: 'graph' }));
+  const ref = { sessionRunId: runId };
+  const fields = { mode: 'graph', revisionRunId: runId };
+  // A quiet saved host can yield to a new revision.
+  await read('extension_command', { ...ref, repository: source, operation: 'catalog', mode: 'graph' });
+  await frames(await plan({}, 'ordinary follow-up', fields));
+  const turn = await prepareOpening(fixture, ref, 'graph');
+  const submit = () => plan({}, turn.goal, { ...fields, commandInstance: turn.instance, requestId: turn.ticket, literalSlash: true });
+  const before = await api('snapshot', { runId });
+  const conflict = await (await plan({}, 'competing text', fields)).text();
+  assert.doesNotMatch(conflict, /event: run_started/);
+  assert.match(conflict, /event: error/);
+  assert.equal((await api('snapshot', { runId })).planningId, before.planningId);
+  assert.equal(requests.length, 2);
+  // Failure after taking the saved host but before admission must return
+  // the same suspended call, not a fresh process or a replayed command.
+  db.exec(`CREATE TRIGGER reject_revision BEFORE INSERT ON run_owned_directories
+    BEGIN SELECT RAISE(ABORT,'cannot prepare revision'); END`);
+  try {
+    const refusal = await (await submit()).text();
+    assert.match(refusal, /cannot prepare revision/);
+    assert.doesNotMatch(refusal, /event: run_started/);
+  } finally { db.exec('DROP TRIGGER reject_revision'); }
+  assert.deepEqual(await read('extension_command', { operation: 'pending_opening', ...ref,
+    repository: source, mode: 'graph' }), turn);
+  const resumed = await frames(await submit());
+  assert.equal(resumed.runId, runId);
+  assert.equal(requests.length, 3);
+  assert.equal(await readFile(calls, 'utf8'), requests[2].probe.nonce + '\n');
+  assert.ok(JSON.stringify(requests[2].messages).includes(hidden));
+  const replay = await (await submit()).text();
+  assert.doesNotMatch(replay, /event: run_started/);
+  assert.match(replay, /event: error/);
+  assert.deepEqual(starts(), [runId]);
+  assert.equal(requests.length, 3);
+});
+
+scenario('Planner history edit rejects a suspended call and then retires only the writer', async fixture => {
+  const { api, open, select, plan, read, post, source, t, requests } = fixture;
+  const { runId } = await frames(await plan(await select(await open(), 'graph'), 'initial', { mode: 'graph' }));
+  const turn = await prepareOpening(fixture, { sessionRunId: runId }, 'graph');
+  const address = { sessionRunId: runId, repository: source };
+  const before = await api('snapshot', { runId });
+  const cut = { runId, branchSequence: before.eventCursor, oldText: 'initial', instruction: 'edit the plan',
+    detail: 'metadata', compact: true };
+  const rejected = await post('edit_planner', { ...cut, requestId: randomUUID() });
+  assert.equal(rejected.status, 409);
+  assert.match(await rejected.text(), /prepared Pi input/);
+  assert.equal((await api('snapshot', { runId })).eventCursor, before.eventCursor);
+  // An opening already returned to its command is not offered to an
+  // independent listener. Only the original instance and ticket can cancel.
+  const cancelled = await read('extension_command', { ...address, operation: 'cancel',
+    instance: turn.instance, commandId: turn.ticket });
+  assert.equal(cancelled.status, 'cancelled');
+  const rows = (await read('session_ui', { operation: 'run', runId })).display;
+  const nonce = rows.find(row => row.key === 'admission').text;
+  await writeFile(join(source, 'serve-' + nonce), '');
+  const visit = await visitService(t, join(source, 'port-' + nonce));
+  assert.equal(await visit(), nonce + ':1');
+  const saved = await read('edit_planner', { ...cut, requestId: randomUUID() });
+  assert.ok(saved.plannerHistory.pendingEditSequence > before.eventCursor);
+  assert.equal(requests.length, 1);
+  assert.ok((await api('get_resident_processes')).backgroundServices.some(s => s.runId === runId));
+  assert.equal(await visit(), nonce + ':2');
+  await deleteSettled(t, post, runId);
+  await t.waitFor(() => assert.rejects(visit()), { timeout: 10000 });
+});
+
+scenario('Saved Planner preflight cannot be overtaken before Pi publishes its opening ticket',
+  async ({ t, api, open, select, plan, source, requests, read }) => {
+    const { runId } = await frames(await plan(await select(await open(), 'graph'), 'initial', { mode: 'graph' }));
+    const address = { sessionRunId: runId, repository: source, mode: 'graph' };
+    const menu = await read('extension_command', { ...address, operation: 'catalog' });
+    const display = await read('session_ui', { operation: 'run', runId });
+    const nonce = display.display.find(row => row.key === 'admission').text;
+    const pending = () => read('extension_command', { ...address, operation: 'pending_opening' });
+    await writeFile(join(source, 'delay-hook'), '');
+    await writeFile(join(source, 'trigger-' + nonce), '');
+    const fields = { mode: 'graph', revisionRunId: runId };
+    try {
+      await t.waitFor(async () => assert.equal(await readFile(join(source, 'inside-hook'), 'utf8'), nonce),
+        { timeout: 10000 });
+      assert.equal(await pending(), null);
+      const conflict = await (await plan({}, 'competing text', fields)).text();
+      assert.doesNotMatch(conflict, /event: run_started/);
+      assert.match(conflict, /event: error/);
+      assert.equal(requests.length, 1);
+    } finally { await writeFile(join(source, 'release-hook'), ''); }
+    let turn;
+    await t.waitFor(async () => {
+      turn = await pending();
+      assert.equal(turn?.instance, menu.instance);
+    }, { timeout: 10000 });
+    await frames(await plan({}, turn.goal, { ...fields, commandInstance: turn.instance, requestId: turn.ticket }));
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].probe.nonce, nonce);
+    assert.ok(!JSON.stringify(requests[1].messages).includes('competing text'));
+    assert.equal((await api('snapshot', { runId })).runId, runId);
+  });
+
+// Exercise a non-Home command after the Planner and its worker have
+// settled. The display title is deliberately not a runnable prompt.
+async function savedNodeMenu(fixture, serial = false) {
+  const { api, open, select, plan, read } = fixture;
+  const mode = serial ? 'serial' : 'graph';
+  const { runId } = await frames(await plan(await select(await open(), mode), 'create task', { mode }));
+  if (!serial) await read('control', { action: 'approve', ...graphDraft(await api('snapshot', { runId })) });
+  return nodeMenu(fixture, runId, await completed(api, runId, 1), serial);
+}
+
+async function nodeMenu({ read, source }, runId, worker, serial = false) {
+  const mode = serial ? 'serial' : 'graph';
+  const node = worker.node;
+  const ref = { sessionRunId: runId, sessionId: worker.sessionId, repository: source };
+  const command = body => read('extension_command', { ...ref, ...body });
+  const catalog = { operation: 'catalog', mode, nodeScope: !serial, ...(!serial && { sessionNode: node }) };
+  const { instance } = await command(catalog);
+  return { worker, runId, node, mode, ref, command, catalog, instance };
+}
+
+async function savedNodeOpening(fixture, serial = false) {
+  const call = await prepareNodeCall(fixture, await savedNodeMenu(fixture, serial));
+  assert.equal(fixture.requests.length, serial ? 1 : 3);
+  return call;
+}
+
+async function prepareNodeCall({ t }, { worker, runId, node, mode, ref, command, catalog, instance }) {
+  const address = { instance, commandId: randomUUID() };
+  await command({ ...address, operation: 'execute', mode, nodeScope: catalog.nodeScope, text: '/first-turn' });
+  let opening;
+  await t.waitFor(async () => {
+    const job = await command({ ...address, operation: 'poll' });
+    assert.equal(job.status, 'complete');
+    opening = job.opening ?? await command({ operation: 'pending_opening', mode });
+    assert.equal(opening?.goal, '/native');
+  }, { timeout: 10000 });
+  const msg = { action: 'intervene', runId, node, requestId: opening.ticket,
+    commandInstance: instance, instruction: opening.goal, literalSlash: true };
+  return { worker, runId, msg, catalog: { ...ref, ...catalog } };
+}
+
+scenario('Compile source node protects the serving host of a prepared call after the attempt settles',
+  async fixture => {
+    const { t, api, read, post, source, requests, starts, calls } = fixture;
+    await writeFile(join(source, 'record-pids'), '');
+    const { worker, runId, msg } = await savedNodeOpening(fixture);
+    const sessionId = worker.sessionId;
+    const rows = (await read('session_ui', { operation: 'run', runId, sessionId })).display;
+    const pid = Number(rows.find(row => row.key === 'pid').text);
+    const nonce = rows.find(row => row.key === 'admission').text;
+    await writeFile(join(source, 'serve-' + nonce), '');
+    const visit = await visitService(t, join(source, 'port-' + nonce));
+    assert.equal(await visit(), nonce + ':1');
+    await read('control', msg);
+    await completed(api, runId, 2);
+    assert.equal(requests[3].probe.nonce, nonce);
+    assert.equal(await readFile(calls, 'utf8'), nonce + '\n');
+    await read('release_resident_processes', { runId, scope: 'agents' });
+    await read('control', { action: 'intervene', runId, node: msg.node, instruction: 'fresh turn', requestId: randomUUID() });
+    await completed(api, runId, 3);
+    assert.deepEqual(starts(), [runId]);
+    assert.equal(requests.length, 5);
+    assert.notEqual(requests[4].probe.nonce, nonce);
+    assert.equal(requests[4].probe.session, sessionId);
+    assert.equal(await visit(), nonce + ':2');
+    process.kill(pid, 0);
+    await deleteSettled(t, post, runId);
+    await t.waitFor(() => assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }), { timeout: 10_000 });
+  }, undefined, { createGraph: true });
+
+for (const serial of [true, false]) scenario(
+  (serial ? 'Saved Direct' : 'Compile node') + ' preflight cannot be overtaken before Pi publishes its opening ticket',
+  async fixture => {
+    const { t, api, read, post, source, requests } = fixture;
+    const { worker, runId, node, mode, command, instance } = await savedNodeMenu(fixture, serial);
+    const initial = serial ? 1 : 3;
+    const rows = (await read('session_ui', { operation: 'run', runId, sessionId: worker.sessionId })).display;
+    const nonce = rows.find(row => row.key === 'admission').text;
+    const pending = () => command({ operation: 'pending_opening', mode });
+    await writeFile(join(source, 'delay-hook'), '');
+    await writeFile(join(source, 'trigger-' + nonce), '');
+    try {
+      await t.waitFor(async () => assert.equal(await readFile(join(source, 'inside-hook'), 'utf8'), nonce), { timeout: 10000 });
+      assert.equal(await pending(), null);
+      const response = await post('control', { action: 'intervene', runId, node,
+        instruction: 'competing text', requestId: randomUUID() });
+      assert.equal(response.status, 409);
+      assert.equal((await api('snapshot', { runId })).executions.length, 1);
+      assert.equal(requests.length, initial);
+    } finally { await writeFile(join(source, 'release-hook'), ''); }
+    let turn;
+    await t.waitFor(async () => {
+      turn = await pending();
+      assert.equal(turn?.instance, instance);
+    }, { timeout: 10000 });
+    await read('control', { action: 'intervene', runId, node, commandInstance: instance,
+      instruction: turn.goal, requestId: turn.ticket });
+    await completed(api, runId, 2);
+    assert.equal(requests.length, initial + 1);
+    assert.equal(requests[initial].probe.nonce, nonce);
+    assert.ok(!JSON.stringify(requests[initial].messages).includes('competing text'));
+    assert.match(JSON.stringify(requests[initial].messages), /autonomous opening/);
+  }, undefined, { createGraph: !serial });
+
+scenario('A stalled resident cancellation cannot block Stop through a competing intervention', async fixture => {
+  const { t, post, source, requests, api, read } = fixture;
+  await writeFile(join(source, 'test-stall'), '');
+  const { runId, node, command, mode, instance } = await savedNodeMenu(fixture, true);
+  const nonce = requests[0].probe.nonce;
+  await writeFile(join(source, 'trigger-' + nonce), '');
+  let ticket;
+  await t.waitFor(async () => {
+    ticket = (await command({ operation: 'pending_opening', mode }))?.ticket;
+    assert.ok(ticket);
+  }, { timeout: 8000 });
+  await writeFile(join(source, 'stall-' + nonce), '');
+  await t.waitFor(async () => assert.equal(await readFile(join(source, 'stalled'), 'utf8'), nonce), { timeout: 5000 });
+  let cancel, control;
+  const stop = async () => {
+    // An obsolete Stop must be rejected under Runtime, never delivered.
+    const reply = await post('control', { action: 'stop', runId, executionId: randomUUID() });
+    assert.equal(reply.status, 409, await reply.text());
+  };
+  try {
+    cancel = command({ operation: 'cancel', instance, commandId: ticket });
+    await stop();
+    control = post('control', { action: 'intervene', runId, node, requestId: randomUUID(), instruction: 'competing text' });
+    // The Rust test verifies the exact mutex interleaving. This separate
+    // transport check requires progress before Pi is allowed to reply.
+    await read('get_resident_processes', {});
+    const deadline = performance.now() + 1250;
+    await stop();
+    assert.ok(performance.now() < deadline, 'Stop waited for the stalled Pi');
+  } finally {
+    await writeFile(join(source, 'resume'), '');
+    const [cancelled, response] = await Promise.all([cancel, control]);
+    assert.equal(cancelled.status, 'cancelled');
+    if (response.ok) {
+      await response.body.cancel();
+      await completed(api, runId, 2);
+    } else assert.equal(response.status, 409, await response.text());
+  }
+});
+
+// Preserve the service before the first prompt of a saved launch is
+// enqueued, not just after an agent returns an error in finish_turn.
+for (const kind of ['control', 'listener', 'child']) {
+  scenario('Saved Direct launch after worker failure / ' + kind, async fixture => {
+    const { t, api, open, select, display, plan, read, post, requests, source, db, calls } = fixture;
+    const ref = await select(await open());
+    const nonce = (await display(ref)).serial.find(row => row.key === 'admission').text;
+    const child = kind === 'child';
+    if (child) await spawnChildServer(source, nonce);
+    const { runId } = await frames(await plan(ref, 'start temporary service'));
+    const worker = await completed(api, runId, 1);
+    if (child) await rm(join(source, 'spawn-' + nonce));
+    else {
+      await writeFile(join(source, 'test-writer-' + nonce), '');
+      await writeFile(join(source, 'serve-' + nonce), '');
+    }
+    const visit = await visitService(t, join(source, child ? 'service-port' : 'port-' + nonce));
+    const prefix = child ? 'count:' : nonce + ':';
+    assert.equal(await visit(), prefix + '1');
+    const owner = await nodeMenu(fixture, runId, worker, true);
+    const { msg } = await prepareNodeCall(fixture, owner);
+    db.exec(`CREATE TRIGGER fail_once BEFORE INSERT ON events WHEN NEW.kind='prepared'
+      BEGIN SELECT RAISE(ABORT, 'worker preparation failed'); END`);
+    try {
+      await read('control', msg);
+      await t.waitFor(async () => assert.equal((await api('snapshot', { runId })).executions[1]?.status, 'failed'),
+        { timeout: 20000 });
+    } finally { db.exec('DROP TRIGGER fail_once'); }
+    assert.equal(await visit(), prefix + '2');
+    assert.equal(requests.length, 1);
+    if (kind !== 'control') await read('provider_auth', { version: 1, operation: 'logout', provider: 'spare' });
+    assert.equal(await visit(), prefix + '3');
+    const resume = () => api('snapshot', { runId }).then(state => post('control',
+      { action: 'resume_node', ...recoveryTarget(state), node: owner.node }));
+    const response = await resume();
+    if (kind === 'control') {
+      assert.ok(response.ok, await response.text());
+      await completed(api, runId, 3);
+      assert.equal(requests.length, 2);
+      assert.equal(requests[1].probe.nonce, nonce);
+      assert.ok(JSON.stringify(requests[1].messages).includes(hidden));
+    } else {
+      if (response.ok) {
+        await response.body.cancel();
+        await t.waitFor(async () => assert.equal((await api('snapshot', { runId })).executions[2]?.status, 'failed'),
+          { timeout: 20000 });
+      } else assert.equal(response.status, 409, await response.text());
+      await t.waitFor(async () => assert.ok((await api('get_resident_processes')).backgroundServices
+        .some(service => service.runId === runId)), { timeout: 5000 });
+      const retry = await resume();
+      assert.equal(retry.status, 409, await retry.text());
+      assert.equal(requests.length, 1, 'no replacement can replay the opening');
+    }
+    assert.equal(await readFile(calls, 'utf8'), nonce + '\n');
+    assert.equal(await visit(), prefix + '4');
+    if (kind === 'listener') {
+      const file = await readFile(join(source, 'writer-' + nonce), 'utf8');
+      const writes = (await readFile(file, 'utf8')).split('\n').filter(row => row.includes('"customType":"server-probe"'));
+      assert.equal(writes.length, 3, 'the serving parent no longer has transcript authority');
+    }
+    await deleteSettled(t, post, runId);
+    await t.waitFor(() => assert.rejects(visit()), { timeout: 5000 });
+  });
+}
+
+scenario('Only a retired source parent with no remaining service releases its own keepalive',
+  async ({ t, api, open, select, display, plan, read, post, requests, source }) => {
+    await writeFile(join(source, 'record-pids'), '');
+    const ref = await select(await open());
+    const view = (await display(ref)).serial;
+    const pid = Number(view.find(row => row.key === 'pid').text);
+    const nonce = view.find(row => row.key === 'admission').text;
+    const { runId } = await frames(await plan(ref, 'temporary HTTP service'));
+    await completed(api, runId, 1);
+    // Unref only removes a Node keepalive; it is not evidence of server shutdown.
+    await writeFile(join(source, 'unref-' + nonce), '');
+    await writeFile(join(source, 'serve-' + nonce), '');
+    const visit = await visitService(t, join(source, 'port-' + nonce));
+    assert.equal(await visit(), nonce + ':1');
+    await read('provider_auth', { version: 1, operation: 'logout', provider: 'spare' });
+    await read('control', { action: 'intervene', runId, node: 'task', requestId: randomUUID(), instruction: 'fresh writer' });
+    await completed(api, runId, 2);
+    assert.notEqual(requests.at(-1).probe.nonce, nonce);
+    const count = async () => (await api('get_resident_processes')).backgroundServices.find(s => s.runId === runId)?.count ?? 0;
+    assert.equal(await count(), 1);
+    assert.equal(await visit(), nonce + ':2');
+    await writeFile(join(source, 'request-close-' + nonce), '');
+    assert.equal(await visit(), nonce + ':3');
+    await t.waitFor(async () => assert.equal(await readFile(join(source, 'closed-' + nonce), 'utf8'), String(pid)),
+      { timeout: 5000 });
+    await t.waitFor(() => assert.rejects(visit()), { timeout: 5000 });
+    // Observe an actual process exit, not just disappearance of the listener
+    // or removal of the entry. Leave time for two maintenance passes.
+    await t.waitFor(async () => {
+      assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+      assert.equal(await count(), 0);
+    }, { interval: 250, timeout: 65_000 });
+    assert.equal(requests.length, 2);
+    await deleteSettled(t, post, runId);
+  });
+
+scenario('Direct queue keeps its reserved writer through worker preparation failure and explicit resume',
+  async fixture => {
+    const { api, t, db, read, requests } = fixture;
+    const { runId, node } = await savedNodeMenu(fixture, true);
+    db.exec(`CREATE TRIGGER stop_direct_worker BEFORE INSERT ON events WHEN NEW.kind='prepared'
+      BEGIN SELECT RAISE(ABORT, 'worker not ready'); END`);
+    try {
+      await read('control', { action: 'intervene', runId, node, requestId: randomUUID(), instruction: 'exact queued batch' });
+      await t.waitFor(async () => {
+        const state = await api('snapshot', { runId });
+        assert.deepEqual(state.executions.map(e => e.status), ['completed', 'failed']);
+      }, { timeout: 20000 });
+    } finally { db.exec('DROP TRIGGER stop_direct_worker'); }
+    assert.equal(requests.length, 1);
+    assert.equal((await read('release_resident_processes', { runId, scope: 'agents' })).releasedAgents, 0);
+    const state = await api('snapshot', { runId });
+    await read('control', { action: 'resume_node', ...recoveryTarget(state), node });
+    await completed(api, runId, 3);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[1].probe, requests[0].probe);
+    assert.equal(requests[1].messages.filter(m => m.role === 'user' && JSON.stringify(m).includes('exact queued batch')).length, 1);
+  });
+
+scenario('Direct reservation rollback keeps the exact writer, literal input and images for a later request',
+  async fixture => {
+    const { api, read, post, db, requests } = fixture;
+    const { runId, node, command, instance, catalog } = await savedNodeMenu(fixture, true);
+    db.exec(`CREATE TRIGGER refuse_direct BEFORE INSERT ON events WHEN NEW.kind='invalidated'
+      BEGIN SELECT RAISE(ABORT, 'rollback direct reservation'); END`);
+    try {
+      const response = await post('control', { action: 'intervene', runId, node,
+        requestId: randomUUID(), instruction: 'never deliver this message' });
+      assert.equal(response.ok, false);
+      assert.match(await response.text(), /rollback direct reservation/);
+    } finally { db.exec('DROP TRIGGER refuse_direct'); }
+    assert.equal((await command(catalog)).instance, instance);
+    assert.equal(requests.length, 1);
+    const message = { action: 'intervene', runId, node, requestId: randomUUID(),
+      instruction: '/first-turn', literalSlash: true, images: [image] };
+    await read('control', message);
+    await completed(api, runId, 2);
+    await read('control', message);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[1].probe, requests[0].probe);
+    assert.doesNotMatch(JSON.stringify(requests[1].messages), /never deliver this message/);
+    const user = requests[1].messages.filter(item => item.role === 'user').at(-1);
+    assert.deepEqual(user.content.map(item => item.text ?? item.image_url.url),
+      ['/first-turn', 'data:image/png;base64,' + image.data]);
+  });
+
+async function interruptPreparedNode(fixture) {
+  const { api, t, read, post, db, requests, calls } = fixture;
+  const { worker, runId, msg, catalog } = await savedNodeOpening(fixture);
+  const competing = await post('control', { action: 'intervene', runId, node: msg.node,
+    instruction: 'competing text', requestId: randomUUID() });
+  assert.equal(competing.status, 409);
+  assert.equal((await api('snapshot', { runId })).executions.length, 1);
+  db.exec(`CREATE TRIGGER fail_claim BEFORE INSERT ON events WHEN NEW.kind='invalidated'
+    BEGIN SELECT RAISE(ABORT, 'reject prepared input'); END`);
+  try {
+    const rejected = await post('control', msg);
+    assert.equal(rejected.ok, false);
+    assert.match(await rejected.text(), /reject prepared input/);
+  } finally { db.exec('DROP TRIGGER fail_claim'); }
+  assert.equal((await read('extension_command', catalog)).instance, msg.commandInstance);
+  db.exec(`CREATE TRIGGER fail_worker BEFORE INSERT ON events WHEN NEW.kind='prepared'
+    BEGIN SELECT RAISE(ABORT, 'worker preparation failed'); END`);
+  try {
+    await read('control', msg);
+    await t.waitFor(async () => {
+      const state = await api('snapshot', { runId });
+      assert.deepEqual(state.executions.map(e => e.status), ['completed', 'failed']);
+    }, { timeout: 20000 });
+    // Duplicate acceptance is not a new turn, even with a fresh HTTP operation.
+    await read('control', msg);
+    assert.equal(requests.length, 3);
+    assert.equal((await post('extension_command', catalog)).status, 409);
+    return { runId, session: worker.sessionId, nonce: (await readFile(calls, 'utf8')).trim() };
+  } finally { db.exec('DROP TRIGGER fail_worker'); }
+}
+
+scenario('Compile node holds its original call across rollback, preparation failure and service eviction',
+  async fixture => {
+    const { api, read, post, config, requests, calls } = fixture;
+    const { runId, session, nonce } = await interruptPreparedNode(fixture);
+    for (let i = 0; i < 3; i++) {
+      await read('save_graph', { config, graph: { nodes: [{ id: 'other', task: 'wait' }], edges: [] } });
+    }
+    const competing = await post('control', { action: 'intervene', runId, node: 'worker',
+      instruction: 'do not merge', requestId: randomUUID() });
+    assert.equal(competing.status, 409);
+    const state = await api('snapshot', { runId });
+    await read('control', { action: 'resume_node', ...recoveryTarget(state), node: 'worker' });
+    const retried = await completed(api, runId, 3);
+    assert.equal(retried.sessionId, session);
+    assert.equal(requests.length, 4);
+    assert.deepEqual(requests[3].probe, { nonce, session });
+    assert.ok(JSON.stringify(requests[3].messages).includes(hidden));
+    assert.equal(await readFile(calls, 'utf8'), nonce + '\n');
+  }, undefined, { createGraph: true });
+
+scenario('Compile keeps the sibling launch pinned when one of two unconsumed hosts exits',
+  async fixture => {
+    const { api, t, plan, config, open, select, read, post, source, requests, db, calls } = fixture;
+    await writeFile(join(source, 'record-pids'), '');
+    const { runId } = await frames(await plan(await select(await open(), 'graph'), 'two independent tasks',
+      { mode: 'graph', config: { ...config, maxParallel: 1 } }));
+    const snapshot = () => api('snapshot', { runId });
+    await read('control', { action: 'approve', ...graphDraft(await snapshot()) });
+    await completed(api, runId, 2);
+    const workers = (await snapshot()).executions;
+    const messages = [];
+    for (const worker of workers) {
+      const menu = await nodeMenu(fixture, runId, worker);
+      const { msg } = await prepareNodeCall(fixture, menu);
+      const display = await read('session_ui', { operation: 'run', runId, sessionId: worker.sessionId });
+      messages.push({ msg, nonce: display.display.find(row => row.key === 'admission').text,
+        pid: Number(display.display.find(row => row.key === 'pid').text) });
+    }
+    const [lost, live] = messages;
+    assert.notEqual(lost.nonce, live.nonce);
+    db.exec(`CREATE TRIGGER fail_workers BEFORE INSERT ON events WHEN NEW.kind='prepared'
+      BEGIN SELECT RAISE(ABORT, 'worker preparation failed'); END`);
+    try {
+      for (const { msg } of messages) {
+        await read('control', msg);
+        await t.waitFor(async () => {
+          const attempts = (await snapshot()).executions.filter(e => e.node === msg.node);
+          assert.deepEqual(attempts.map(e => e.status), ['completed', 'failed']);
+        }, { timeout: 20000 });
+      }
+    } finally { db.exec('DROP TRIGGER fail_workers'); }
+    assert.equal(requests.length, 4);
+    process.kill(lost.pid, 0);
+    await writeFile(join(source, 'exit-' + lost.nonce), '');
+    await t.waitFor(() => assert.throws(() => process.kill(lost.pid, 0), { code: 'ESRCH' }), { timeout: 10000 });
+    const retry = async node => ({ action: 'resume_node', ...recoveryTarget(await snapshot()), node });
+    const rejected = await post('control', await retry(lost.msg.node));
+    assert.equal(rejected.status, 409);
+    assert.match(await rejected.text(), /original Pi host/);
+    assert.equal((await snapshot()).executions.length, 4);
+    process.kill(live.pid, 0);
+    for (let i = 0; i < 3; i++) {
+      await read('save_graph', { config, graph: { nodes: [{ id: 'other', task: 'wait' }], edges: [] } });
+    }
+    await read('control', await retry(live.msg.node));
+    const received = await completed(api, runId, 5);
+    assert.equal(received.node, live.msg.node);
+    assert.deepEqual(requests[4].probe, { nonce: live.nonce, session: workers[1].sessionId });
+    assert.equal(requests.length, 5);
+    assert.equal(await readFile(calls, 'utf8'), lost.nonce + '\n' + live.nonce + '\n');
+  }, undefined, { createGraph: ['one', 'two'] });
+
+scenario('Compile node recovery cannot replay a lost extension call as its title after restart',
+  interruptPreparedNode, async ({ api, post, requests, calls }, { runId, nonce }) => {
+    const state = await api('snapshot', { runId });
+    const response = await post('control', { action: 'resume_node', ...recoveryTarget(state), node: 'worker' });
+    assert.equal(response.status, 409);
+    assert.match(await response.text(), /original Pi host/);
+    assert.equal((await api('snapshot', { runId })).executions.length, 2);
+    assert.equal(requests.length, 3);
+    assert.equal(await readFile(calls, 'utf8'), nonce + '\n');
+  }, { createGraph: true });
+
+scenario('A saved Direct opening uses the same one-shot handoff without cold launching its title', async fixture => {
+  const { read, api, requests, calls } = fixture;
+  const { runId, worker, msg } = await savedNodeOpening(fixture, true);
+  await read('control', msg);
+  assert.equal((await completed(api, runId, 2)).sessionId, worker.sessionId);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1].probe, requests[0].probe);
+  assert.ok(JSON.stringify(requests[1].messages).includes(hidden));
+  assert.equal(await readFile(calls, 'utf8'), requests[1].probe.nonce + '\n');
 });
 
 scenario('Native image openings keep their exact input through Direct and Compile promotion',
@@ -514,6 +1555,44 @@ async function failBeforeLaunch(fixture) {
 
 const resume = state => ({ action: 'resume_node', ...recoveryTarget(state), node: 'task' });
 
+scenario('A B A navigation keeps the exact unconsumed call and the other Run’s live writer', async fixture => {
+  const { api, open, select, plan, read, requests, calls, config, source, t } = fixture;
+  const a = await failBeforeLaunch(fixture);
+  const ref = await select(await open());
+  const { runId: b } = await frames(await plan(ref, 'independent B'));
+  await completed(api, b, 1);
+  const other = requests[0].probe;
+  assert.notEqual(other.nonce, a.nonce);
+  assert.equal(other.session, b);
+  await writeFile(join(source, 'serve-' + other.nonce), '');
+  const visit = await visitService(t, join(source, 'port-' + other.nonce));
+  assert.equal(await visit(), other.nonce + ':1');
+  const load = async runId => {
+    const state = await read('load_run', { runId });
+    assert.equal(state.runId, runId);
+    return state;
+  };
+  await load(a.runId);
+  await load(b);
+  for (let i = 0; i < 3; i++) {
+    await read('save_graph', { config, graph: { nodes: [{ id: 'other', task: 'wait' }], edges: [] } });
+  }
+  const retry = await load(a.runId);
+  assert.equal(retry.executions[0].id, a.first);
+  await read('control', resume(retry));
+  await completed(api, a.runId, 2);
+  assert.deepEqual(requests[1].probe, { nonce: a.nonce, session: a.runId });
+  assert.ok(JSON.stringify(requests[1].messages).includes(hidden));
+  assert.equal(await readFile(calls, 'utf8'), a.nonce + '\n');
+  await load(b);
+  await read('control', { runId: b, action: 'intervene', node: 'task', requestId: randomUUID(), instruction: 'B again' });
+  await completed(api, b, 2);
+  assert.equal(requests.length, 3);
+  assert.deepEqual(requests[2].probe, other);
+  assert.ok(!JSON.stringify(requests[2].messages).includes(hidden));
+  assert.equal(await visit(), other.nonce + ':2');
+});
+
 scenario('A Direct opening survives worker preparation failure and hot service eviction', async fixture => {
   const { api, read, requests, starts, calls, config } = fixture;
   const { runId, nonce, first } = await failBeforeLaunch(fixture);
@@ -543,13 +1622,20 @@ scenario('Losing the reserved process before promotion cannot become a cold Dire
   assert.ok((await display()).some(row => row.text === nonce));
   await writeFile(join(source, 'exit-' + nonce), '');
   await t.waitFor(async () => assert.equal((await display()).length, 0), { timeout: 10_000 });
-  await read('control', resume(await api('snapshot', { runId })));
-  let failed;
-  await t.waitFor(async () => {
-    failed = await api('snapshot', { runId });
-    assert.deepEqual(failed.executions.map(e => e.status), ['failed', 'failed']);
-  }, { timeout: 20_000 });
-  const retry = await post('control', resume(failed));
+  // Maintenance can observe the exit before the user retries. Otherwise
+  // promotion detects it on the same host, and the next retry is refused.
+  let retry = await post('control', resume(await api('snapshot', { runId })));
+  if (retry.ok) {
+    await retry.body.cancel();
+    let failed;
+    await t.waitFor(async () => {
+      failed = await api('snapshot', { runId });
+      assert.deepEqual(failed.executions.map(e => e.status), ['failed', 'failed']);
+    }, { timeout: 20_000 });
+    retry = await post('control', resume(failed));
+  } else {
+    assert.equal((await api('snapshot', { runId })).executions.length, 1);
+  }
   assert.equal(retry.status, 409);
   assert.match((await retry.json()).error, /original Pi host/);
   assert.deepEqual(starts(), [runId]);
@@ -565,6 +1651,54 @@ scenario('Deleting a Direct Run retires its unconsumed launch and display', asyn
   await t.waitFor(async () => assert.deepEqual(await display(), []), { timeout: 10_000 });
   assert.equal(requests.length, 0);
 });
+
+for (const committed of [false, true]) {
+  scenario('Direct edit restart after retirement and ' + (committed ? 'committed cut' : 'refused cut'),
+    async fixture => {
+      const { t, api, source, db, post, requests } = fixture;
+      const { runId, worker } = await savedNodeMenu(fixture, true);
+      const nonce = requests[0].probe.nonce;
+      await writeFile(join(source, 'serve-' + nonce), '');
+      const visit = await visitService(t, join(source, 'port-' + nonce));
+      assert.equal(await visit(), nonce + ':1');
+      const before = await api('snapshot', { runId });
+      // Interrupt either side of the transaction. Neither failure is
+      // permission to rerun an extension, replay an edit or reset history.
+      db.exec(`CREATE TRIGGER interrupt_cut BEFORE INSERT ON events
+        WHEN NEW.kind='${committed ? 'prepared' : 'conversation_edited'}'
+        BEGIN SELECT RAISE(ABORT, 'interrupt history handoff'); END`);
+      try {
+        const reply = await post('edit_node', { runId, node: 'task', executionId: worker.id,
+          branchSequence: before.eventCursor, oldText: 'create task', instruction: 'committed replacement' });
+        const body = await reply.json();
+        assert.equal(reply.ok, committed, JSON.stringify(body.errorInfo));
+        if (committed) {
+          await t.waitFor(async () => assert.equal((await api('snapshot', { runId })).executions[1]?.status, 'failed'),
+            { timeout: 20000 });
+        } else {
+          assert.match(body.error, /interrupt history handoff/);
+          assert.equal((await api('snapshot', { runId })).eventCursor, before.eventCursor);
+        }
+      } finally { db.exec('DROP TRIGGER interrupt_cut'); }
+      assert.equal(requests.length, 1);
+      assert.equal(await visit(), nonce + ':2');
+      return { runId, nonce };
+    },
+    async ({ api, read, requests }, { runId, nonce }) => {
+      const state = await api('snapshot', { runId });
+      assert.equal(requests.length, 1);
+      assert.equal(state.executions.length, committed ? 2 : 1);
+      if (committed) await read('control', resume(state));
+      else await read('control', { action: 'intervene', runId, node: 'task', requestId: randomUUID(), instruction: 'continue original' });
+      await completed(api, runId, committed ? 3 : 2);
+      assert.equal(requests.length, 2);
+      assert.notEqual(requests[1].probe.nonce, nonce);
+      assert.equal(requests[1].probe.session, runId);
+      const users = requests[1].messages.filter(m => m.role === 'user').map(m => JSON.stringify(m));
+      assert.equal(users.filter(row => row.includes('committed replacement')).length, committed ? 1 : 0);
+      assert.equal(users.filter(row => row.includes('create task')).length, committed ? 0 : 1);
+    });
+}
 
 scenario('A settled Direct opening does not block follow-ups after restart',
   async ({ open, select, plan, api, requests }) => {
@@ -684,7 +1818,7 @@ scenario('A lost Planner stream retains its admission; later completion cannot r
     const send = signal => fetch(origin + '/api/plan_goal_stream', {
       method: 'POST', signal,
       headers: { 'Content-Type': media, 'X-Pi-N-Request-Id': randomUUID(), 'X-Pi-N-Operation': operationId },
-      body: JSON.stringify({ mode: 'graph', goal: 'hold-planner', config }),
+      body: JSON.stringify({ mode: 'graph', goal: 'hold-provider', config }),
     });
     const stream = send(AbortSignal.any([transport.signal, t.signal])).then(response => response.text()).catch(error => error);
     // The provider is the barrier. Do not infer admission from the SSE socket

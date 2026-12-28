@@ -468,19 +468,14 @@ pub(crate) fn dispatch_checked(body: &Value, authorize: impl FnOnce() -> bool) -
                 // Returning to this composer can rediscover its pending turn.
                 return Ok(host.commands.cached_catalog());
             }
-            host.channels.parked.store(false, Ordering::Release);
-            let reply = resident::send_parked_rpc(host, json!({"type":"get_commands"}), Duration::from_secs(10));
-            host.channels.parked.store(true, Ordering::Release);
-            return host.commands.catalog(reply?);
+            let reply = resident::send_parked_rpc(host, json!({"type":"get_commands"}), Duration::from_secs(10))?;
+            return host.commands.catalog(reply);
         }
         if body["operation"] == "cancel" && !host.commands.admitted() &&
             host.commands.inbox.opening.get().is_some_and(|result| result.as_ref().is_ok_and(|turn| body["commandId"] == turn.ticket))
         {
-            host.channels.parked.store(false, Ordering::Release);
-            let result = resident::send_parked_rpc(host,
-                crate::execution_contract::Command::ResidentOpening { accept: false, turn_id: None }.command(), Duration::from_secs(5));
-            host.channels.parked.store(true, Ordering::Release);
-            result?;
+            resident::send_parked_rpc(host,
+                crate::execution_contract::Command::ResidentOpening { accept: false, turn_id: None }.command(), Duration::from_secs(5))?;
             host.commands.inbox = Default::default();
             host.channels.opening.bind(&host.commands.instance, &host.commands.inbox);
             host.commands.job = None;

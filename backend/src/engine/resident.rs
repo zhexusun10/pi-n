@@ -640,6 +640,21 @@ pub(super) enum ParkedRpcError {
 #[cfg(not(feature = "fixture"))]
 pub(super) fn parked_exchange(
     host: &mut ParkedHost,
+    payload: serde_json::Value,
+    timeout: Duration,
+    detached: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<serde_json::Value, ParkedRpcError> {
+    // Ordinary replies use the turn pipe, unlike listener reads. Only the
+    // exclusive RPC owner may open that pipe, and only for this exchange.
+    let parked = host.channels.parked.swap(false, Ordering::AcqRel);
+    let result = exchange_forwarded(host, payload, timeout, detached);
+    host.channels.parked.store(parked, Ordering::Release);
+    result
+}
+
+#[cfg(not(feature = "fixture"))]
+fn exchange_forwarded(
+    host: &mut ParkedHost,
     mut payload: serde_json::Value,
     timeout: Duration,
     detached: Option<&std::sync::atomic::AtomicBool>,
@@ -850,7 +865,6 @@ pub(super) fn switch_parked_serial_selection(
     process_control::check_current_owner_stop()?;
     while host.channels.receiver.try_recv().is_ok() {}
     while host.channels.input_receiver.try_recv().is_ok() {}
-    host.channels.parked.store(false, Ordering::Release);
     if model_changed {
         let (provider, model_id) = resolve_parked_model_target(host, desired_model, timeout)?;
         send_parked_rpc(

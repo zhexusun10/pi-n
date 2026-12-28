@@ -290,7 +290,6 @@ impl RoleSession {
             if refresh || host.selection != desired { return Err(busy()); }
             return Ok(());
         }
-        host.channels.parked.store(false, Ordering::Release);
         let result = (|| {
             if !cold && refresh {
                 let reply = send_parked_rpc_until_detached(host,

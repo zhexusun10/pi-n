@@ -2136,6 +2136,7 @@ sys.stdin.read()
     let (ready_tx, ready_rx) = mpsc::channel();
     let worker = thread::spawn({
         let root = temp.path().to_path_buf();
+        let id = id.clone();
         move || {
             let mut output = String::new();
             let result = run_pi(
@@ -2147,7 +2148,7 @@ sys.stdin.read()
                     session_dir: &session,
                     extension: None,
                     tools: None,
-                    session_id: None,
+                    session_id: Some(&id),
                     thinking: None,
                     binding: ExecutionBinding {
                         test_environment: vec![("PI_N_TEST_NODE_RPC", "1".into())],
@@ -2157,6 +2158,10 @@ sys.stdin.read()
                     images: None,
                 },
                 |line| {
+                    if line.contains("pi_n_process_started") {
+                        assert!(rpc_registry().unwrap().contains_key(&id));
+                        assert!(process_control::session_access(&id).unwrap().try_lock().is_ok());
+                    }
                     if line.contains("tool_execution_start") {
                         let _ = ready_tx.send(());
                     }

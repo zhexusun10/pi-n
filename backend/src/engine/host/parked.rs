@@ -46,7 +46,6 @@ impl ParkedHost {
             _ => Duration::from_secs(25),
         };
         let request = command.command();
-        self.channels.parked.store(false, Ordering::Release);
         let exchange = |host: &mut Self| {
             let reply = parked_exchange(host, request.clone(), timeout, None)?;
             if crate::transcript::prompt_reply(&reply) == Some(Ok(crate::transcript::Disposition::Handled)) {
@@ -55,15 +54,13 @@ impl ParkedHost {
                 Err(ParkedRpcError::Unconfirmed("Pi did not acknowledge the input control".into()))
             }
         };
-        let result = match exchange(self) {
+        match exchange(self) {
             Err(unknown @ ParkedRpcError::Unconfirmed(_)) if reversible && self.alive() => {
                 // A later rejection cannot disprove an earlier successful write.
                 exchange(self).map_err(|_| unknown)
             }
             other => other,
-        };
-        self.channels.parked.store(true, Ordering::Release);
-        result
+        }
     }
 
     pub(in crate::engine) fn rollback_input(&mut self, reservation_id: &str) -> Result<(), ParkedRpcError> {

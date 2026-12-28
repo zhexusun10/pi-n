@@ -387,31 +387,15 @@ pub(super) fn run_pi_inner(
         let stdout = BufReader::new(child.stdout.take().ok_or("Pi stdout unavailable")?);
         (child, stdout, None::<()>, tree)
     };
-    #[cfg(not(feature = "fixture"))]
-    let source = if source_role { resident::SourceTurn::begin(&request, &process_tree) } else { None };
-    drop(gate);
     let _guard = ProcessGuard(process_tree.clone());
     let mut child = ChildReaper::new(child, process_tree.clone());
     #[cfg(feature = "fixture")]
     let prewarmed = false;
-    on_output(format!(
-        "{}\n",
-        serde_json::json!({"type":"pi_n_process_started", "pid":child.as_mut().id(), "sessionId":request.session_id, "cwd":request.cwd, "prewarmed":prewarmed, "prewarmStage":prewarm_stage, "prewarmReadyMs":prewarm_ready_ms, "taskBindingMs":task_binding_ms, "launchPreparationMs":launch_preparation_ms, "timestamp":crate::model::now()})
-    ));
     let usage_owner = cache_usage::Owner::for_request(&request);
     let display = Arc::new(session_ui::Display::default());
     #[cfg(not(feature = "fixture"))]
     { child.startup = startup.filter(|_| !prewarmed); }
     let observer = SessionObserver { display: Arc::downgrade(&display), ..Default::default() };
-    #[cfg(not(feature = "fixture"))]
-    for line in warm_startup_output {
-        if !display.observe(&line) && !usage_owner
-            .as_ref()
-            .is_some_and(|owner| owner.observe(&line))
-        {
-            on_output(line);
-        }
-    }
     let mut stdin = child.as_mut().stdin.take().ok_or("Pi stdin unavailable")?;
     let (input_sender, input_receiver) = mpsc::channel::<Result<(), std::io::Error>>();
     let mut rpc_sender = None;
@@ -459,6 +443,24 @@ pub(super) fn run_pi_inner(
         thread::spawn(move || {
             let _ = input_sender.send(stdin.write_all(&task));
         });
+    }
+    // Match resumed turns: no edit may observe a writer before its first
+    // prompt is in the FIFO. Never invoke an output callback under the gate.
+    #[cfg(not(feature = "fixture"))]
+    let source = if source_role { resident::SourceTurn::begin(&request, &process_tree) } else { None };
+    drop(gate);
+    on_output(format!(
+        "{}\n",
+        serde_json::json!({"type":"pi_n_process_started", "pid":child.as_mut().id(), "sessionId":request.session_id, "cwd":request.cwd, "prewarmed":prewarmed, "prewarmStage":prewarm_stage, "prewarmReadyMs":prewarm_ready_ms, "taskBindingMs":task_binding_ms, "launchPreparationMs":launch_preparation_ms, "timestamp":crate::model::now()})
+    ));
+    #[cfg(not(feature = "fixture"))]
+    for line in warm_startup_output {
+        if !display.observe(&line) && !usage_owner
+            .as_ref()
+            .is_some_and(|owner| owner.observe(&line))
+        {
+            on_output(line);
+        }
     }
     let parked = Arc::new(AtomicBool::new(false));
     // Even a non-reusable source writer can leave a service with inherited pipes.

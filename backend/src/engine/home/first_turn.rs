@@ -166,7 +166,6 @@ impl FirstTurnBinding {
             process_control::drain_session_prewarm(session, Duration::from_secs(2))?;
             process_control::bind_session_writer(host.tree(), session)?;
         }
-        host.channels.parked.store(false, Ordering::Release);
         sync_selection(host, &serial_selection(request), None)?;
         let binding = process_prewarm::binding(request.role, command)?;
         if !fresh(host) { return Err(lost().message); }

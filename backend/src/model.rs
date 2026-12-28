@@ -46,6 +46,9 @@ mod recovery_hints;
 pub(crate) use decisions::{RunDecision, RecoveryAction};
 mod reducer;
 mod turn;
+mod node_turns;
+pub use node_turns::{NodeChannel, NodeTurns};
+pub(crate) use node_turns::{DispatchInput, InputDelivery};
 mod workspace;
 pub(crate) use workspace::WorkspaceCheck;
 pub(crate) use turn::TurnIntent;
@@ -610,12 +613,8 @@ pub struct FeedbackContinuation {
     pub sender: bool,
     /// Bound once, before dispatch; retries/replay never re-render accepted text.
     pub instruction: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub images: Option<Vec<ImageAttachment>>,
-    /// Execution that bound the current turn's Pi delivery boundary. Not a
-    /// receipt of consumption: recovery checks the persisted session after it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delivery_id: Option<String>,
+    /// A directive is consumed by its first dispatch. The turn journal
+    /// owns every subsequent delivery decision, payload and attachment.
     #[serde(default)]
     pub dispatched: bool,
 }
@@ -1134,17 +1133,19 @@ pub enum EventKind {
         execution_id: String,
         head: String,
     },
-    /// Complete dispatch input, committed with Started. This is not a receipt
-    /// of Pi consumption; only an unstarted-input recovery may resend it.
+    /// One immutable batch. The first worker and the turn have distinct IDs.
     NodeInputBound {
+        node: String,
+        turn_id: uuid::Uuid,
+        channel: NodeChannel,
         execution_id: String,
         /// Previous dispatch whose unread input this attempt reuses. Started
         /// claims only the new queue suffix; this edge preserves the owner
         /// of the original message without claiming it a second time.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replay_of: Option<String>,
-        /// Body cursor excluding the header rewritten on fork/rebind. A read
-        /// failure at admission is recorded as explicit null, never an omitted field.
+        /// Body cursor excluding the header rewritten on fork/rebind.
+        /// An absent writer is explicit null. Read errors abort admission.
         #[serde(deserialize_with = "Option::deserialize")]
         session_bytes: Option<u64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1152,6 +1153,20 @@ pub enum EventKind {
         instruction: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         images: Option<Vec<ImageAttachment>>,
+    },
+    /// A retry references the original payload. No second copy of the
+    /// instruction or attachments and no new claim on the queue.
+    NodeInputRetried {
+        node: String,
+        turn_id: uuid::Uuid,
+        execution_id: String,
+        replay_of: String,
+        #[serde(deserialize_with = "Option::deserialize")]
+        session_bytes: Option<u64>,
+    },
+    /// The first sign that Pi may have acted. Never a consumption receipt.
+    NodeInputObserved {
+        execution_id: String,
     },
     Steered {
         #[serde(deserialize_with = "delivery_identity")]
@@ -1241,8 +1256,14 @@ pub enum EventKind {
         head: String,
         nodes: Vec<String>,
     },
-    /// Pi appended the interrupted input after Failed, before the feedback
-    /// recheck forked its history. Do not return its claims to the FIFO.
+    /// Committed with a failed attempt, independently of its diagnosis.
+    /// No seal means the input needs reconciliation, not permission to edit.
+    NodeInputDeferred {
+        execution_id: String,
+        writer_seal: Option<[u8; 20]>,
+    },
+    /// A delivered turn no longer owns pending claims. Late receipts can
+    /// supersede a deferred decision before the next admission.
     NodeInputDelivered {
         execution_id: String,
     },
@@ -1572,6 +1593,10 @@ pub struct Snapshot {
     #[serde(default)]
     pub publication: Option<Publication>,
     pub events: Vec<Event>,
+    /// Rebuilt from the journal, including the prefix before a checkpoint.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub node_turns: NodeTurns,
     #[doc(hidden)]
     #[serde(skip)]
     pub review_history: ReviewHistory,
@@ -1911,41 +1936,6 @@ impl Snapshot {
 
     pub fn can_resume_interrupted(&self) -> bool {
         self.recovery_is_idle() && !self.interrupted_nodes().is_empty()
-    }
-
-    /// A failed attempt that never reached `Prepared` and produced no output:
-    /// a workspace/environment preparation failure, not a model turn. A session
-    /// that could not be opened/resumed is the same situation: no conversation
-    /// exists, so a retry must start a fresh one.
-    pub fn execution_is_preparation_only(&self, execution: &Execution) -> bool {
-        // Manual resolution changes the checkout status, not whether the
-        // attempt delivered its bound input to an existing session.
-        if !matches!(execution.status.as_str(), "failed" | "resolved") || execution.output_bytes != 0 {
-            return false;
-        }
-        // The node error is cleared when recovery is queued, so read the durable
-        // Failed evidence instead of the current node projection.
-        let session_start = self
-            .events
-            .iter()
-            .rev()
-            .find_map(|event| match &event.kind {
-                EventKind::Failed {
-                    execution_id: Some(id),
-                    error,
-                    ..
-                } if id == &execution.id => Some(error.kind()),
-                _ => None,
-            }) == Some(FailureKind::SessionStart);
-        if session_start {
-            return true;
-        }
-        !self.events.iter().any(|event| {
-            matches!(
-                &event.kind,
-                EventKind::Prepared { execution_id, .. } if execution_id == &execution.id
-            )
-        })
     }
 
     /// Run-wide and per-node browser hints share one indexed recovery pass.

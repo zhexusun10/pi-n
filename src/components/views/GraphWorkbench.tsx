@@ -16,6 +16,7 @@ import type {
 } from "../../types";
 import type { PlannerStreamState } from "../../services/plannerStream";
 import { plannerInputView, planningErrorForDisplay } from "../../services/planningRecovery";
+import { referencedFileChange, type FileChangeSelection } from "../../services/referencedFileChange";
 import { ComposerDrafts } from "../../services/composerDrafts";
 import { conversationCursor, executionDestination, plannerDestination } from "../../features/conversation/domain/composerTarget";
 import { executionWithdrawals, projectWithdrawnSteers } from "../../lib/pendingSteers";
@@ -183,8 +184,12 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
 
   const [graphPane, setGraphPane] = useState({ collapsed: false, generation: 0 });
   const [changesPaneRunKey, setChangesPaneRunKey] = useState<string | null>(null);
-  const [preview, setPreview] = useState<{ file: FilePreviewRequest; view: string; returnToChanges: boolean } | null>(null);
-  const previewFile = preview?.view === conversationViewKey && preview.file.runId === state.runId ? preview.file : undefined;
+  const [reference, setReference] = useState<{
+    file: FilePreviewRequest; change?: FileChangeSelection; view: string; returnToChanges: boolean;
+  } | null>(null);
+  const lookup = useRef<AbortController | null>(null);
+  const target = reference?.view === conversationViewKey && reference.file.runId === state.runId ? reference : null;
+  const previewFile = target?.change ? undefined : target?.file;
   const [rightPaneClosingRunKey, setRightPaneClosingRunKey] = useState<string | null>(null);
   const [changesOverlaySettled, setChangesOverlaySettled] = useState(false);
   const graphPaneNeedsFocus = useRef(false);
@@ -209,6 +214,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     if (pane) pane.style.setProperty("--graph-exit-width", `${pane.getBoundingClientRect().width}px`);
   };
   const collapseGraphPane = useStableCallback((): void => {
+    lookup.current?.abort();
     freezeExitingPane();
     if (!hasGraphPane) {
       localReview?.onClose();
@@ -296,15 +302,17 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   });
   const fileReview = useFileReviewPane({ state, node: nodeView ? selectedNode.id : undefined, attempts,
     working: nodeView ? node.isSelectedNodeWorking : serial.isMainViewWorking || controls.working,
-    showing: showingRunChanges, openFile: props.onOpenFile });
+    showing: showingRunChanges, openFile: props.onOpenFile, selection: target?.change });
   const [openDetailsView, setOpenDetailsView] = useState<string | null>(null);
   const toggleDetailsPanel = useCallback(() => {
     setOpenDetailsView(current => current === conversationViewKey ? null : conversationViewKey);
   }, [conversationViewKey]);
-  useEffect(() => { setOpenDetailsView(null); setPreview(null); }, [conversationViewKey]);
+  useEffect(() => { setOpenDetailsView(null); setReference(null); }, [conversationViewKey]);
+  useLayoutEffect(() => () => lookup.current?.abort(), [conversationViewKey, fileReview.scopedExecutionIds]);
   const closeChangesPane = useStableCallback(() => {
     localReview?.onClose();
-    setPreview(null);
+    lookup.current?.abort();
+    setReference(null);
     setChangesOverlaySettled(false);
     if (previewFile || !hasGraphPane) setNarrowGraphVisible(false);
     if (!hasGraphPane) {
@@ -314,10 +322,19 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     setChangesPaneRunKey(null);
   });
   const handleChangesOverlayEntered = useCallback(() => setChangesOverlaySettled(true), []);
-  const showReview = useStableCallback((file?: FilePreviewRequest) => {
+  const showReview = useStableCallback(async (file?: FilePreviewRequest) => {
     if (file && file.runId !== state.runId) return;
-    setPreview(file ? { file, view: conversationViewKey,
-      returnToChanges: showingChangesPane && (!previewFile || !!preview?.returnToChanges) } : null);
+    lookup.current?.abort();
+    if (file) {
+      const abort = lookup.current = new AbortController();
+      const change = await referencedFileChange(state, fileReview, file.path, abort.signal, file.executionId).catch(() => undefined);
+      if (abort.signal.aborted) return;
+      if (change) localReview?.onClose();
+      setReference({ file, change: change && { item: change, orderVersion: fileReview.orderVersion }, view: conversationViewKey,
+        returnToChanges: showingChangesPane && (!previewFile || !!target?.returnToChanges) });
+    } else {
+      setReference(null);
+    }
     if ((workbenchRef.current?.clientWidth ?? window.innerWidth) <= 720) setNarrowGraphVisible(true);
     if (showingChangesPane) return;
     if (!showRightPane) viewport.captureInstantPaneAnchor();
@@ -373,7 +390,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
               onClick={() => setNarrowGraphVisible(false)}>{t("对话视图")}</button>
             {hasGraphPane && (
               <button type="button" aria-pressed={narrowGraphVisible && !graphPaneCollapsed && !changesPaneOpen}
-                onClick={() => { localReview?.onClose(); setChangesPaneRunKey(null); setNarrowGraphVisible(true); if (graphPaneCollapsed) expandGraphPane(); }}>
+                onClick={() => { lookup.current?.abort(); localReview?.onClose(); setChangesPaneRunKey(null); setNarrowGraphVisible(true); if (graphPaneCollapsed) expandGraphPane(); }}>
                 {t("执行拓扑图")}
               </button>
             )}
@@ -423,7 +440,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
             canvas: { nodes, edges, nodeTypes, edgeTypes, tokens, planning: isPlanning, canvasRef: graphCanvasRef,
               onCanvasReady: props.onCanvasReady, savingNodeId: editor.savingNodeId, onSelect: selectGraphNode, onPaneContextMenu: editor.openGraphMenu } }}
           changes={{ local: localReview, review: { ...fileReview, preview: previewFile, onSelectChanges: backToChanges },
-            onClose: previewFile && preview?.returnToChanges ? backToChanges : closeChangesPane, onEntered: handleChangesOverlayEntered }}
+            onClose: previewFile && target?.returnToChanges ? backToChanges : closeChangesPane, onEntered: handleChangesOverlayEntered }}
           footer={controls.footer} setGraphResizerRef={setGraphResizerRef} onStartResize={handleStartResize}
           onResizeKeyDown={handleResizeKeyDown} onResetResizer={handleResetResizer}
           onExitComplete={() => {

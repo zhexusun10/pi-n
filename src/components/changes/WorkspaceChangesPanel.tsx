@@ -1,14 +1,15 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, FileDiff, Loader2, X } from "lucide-react";
 import { t } from "../../i18n";
 import { fileApi } from "../../services/backend/files";
 import { imageApi } from "../../services/backend/images";
-import { FILE_CHANGES_PAGE_SIZE } from "../../services/fileChanges";
+import { compareFileChanges, FILE_CHANGES_PAGE_SIZE } from "../../services/fileChanges";
 import type { FileChangeItem, FileChangeSummary, FileDiffResult } from "../../types";
 import { edgeScrollbarProps } from "../ui/edgeScrollbar";
 import { ChangeDiffStats } from "./ChangeDiffStats";
 import { ChangedFileRow } from "./ChangedFileRow";
 import { WorkspaceFilePreview } from "./WorkspaceFilePreview";
+import type { FileChangeSelection } from "../../services/referencedFileChange";
 import type { FilePreviewRequest } from "../markdownFileLinks";
 import "./WorkspaceChanges.css";
 
@@ -96,34 +97,6 @@ export const WorkspaceChangesTrigger = React.memo(function WorkspaceChangesTrigg
 
 export const MAX_RENDERED_FILE_CHANGES = FILE_CHANGES_PAGE_SIZE;
 
-// Mirror file_changes::projection::document_priority before the render limit.
-// Keep root documents ahead of translations and per-package copies.
-function documentPriority(path: string) {
-  // Dotfiles and dot-directories (.gitignore, .github/...) rank ahead of
-  // CHANGELOG.md because they usually configure the checkout itself.
-  if (path.split("/").some(part => part.length > 1 && part.startsWith("."))) return 1;
-  const name = path.slice(path.lastIndexOf("/") + 1).toLowerCase();
-  const stem = name.replace(/\.(?:md|markdown|mdx)$/, "");
-  if (stem === name && name.includes(".")) return 6;
-  const base = stem.split(".", 1)[0];
-  const variant = path.includes("/") || base !== stem;
-  if (base === "readme") return variant ? 3 : 0;
-  if (base === "changelog") return variant ? 4 : 2;
-  return stem !== name ? 5 : 6;
-}
-
-// Rust pages paths in UTF-8 byte order (Unicode scalar order). Locale
-// collation can move a newly loaded row ahead of the page already on screen.
-function comparePaths(left: string, right: string) {
-  for (let i = 0; i < left.length && i < right.length; i++) {
-    const a = left.codePointAt(i)!;
-    const b = right.codePointAt(i)!;
-    if (a !== b) return a - b;
-    if (a > 0xffff) i++;
-  }
-  return left.length - right.length;
-}
-
 interface WorkspaceChangesPaneProps {
   id: string;
   runId: string;
@@ -138,6 +111,8 @@ interface WorkspaceChangesPaneProps {
   hasGraphPane: boolean;
   onSelectGraph?: () => void;
   preview?: FilePreviewRequest;
+  reveal?: FileChangeSelection;
+  offPageItem?: FileChangeItem;
   onSelectChanges?: () => void;
   onClose: () => void;
   onOpenFile?: (item: FileChangeItem) => void;
@@ -159,6 +134,8 @@ export const WorkspaceChangesPane = React.memo(function WorkspaceChangesPane({
   hasGraphPane,
   onSelectGraph,
   preview,
+  reveal,
+  offPageItem,
   onSelectChanges,
   onClose,
   onOpenFile,
@@ -191,7 +168,7 @@ export const WorkspaceChangesPane = React.memo(function WorkspaceChangesPane({
 
   const list = useFileChangeList({
     runId, viewScopeKey: effectiveViewScopeKey, scopeKey, summary, isLoaded, loadingMore,
-    remoteExhausted, onLoadMore, onOpenFile, loadDiff, loadImage, refreshVersion,
+    remoteExhausted, onLoadMore, onOpenFile, loadDiff, loadImage, refreshVersion, reveal, offPageItem,
   });
   if (preview) {
     return <WorkspaceFilePreview key={JSON.stringify(preview)} id={id} file={preview} onClose={onClose} onSelectChanges={onSelectChanges} />;
@@ -296,7 +273,7 @@ export function ChangesPaneFrame({ id, title, className, hasGraphPane, onSelectG
 }
 
 type ListProps = Pick<WorkspaceChangesPaneProps,
-  "summary" | "isLoaded" | "loadingMore" | "remoteExhausted" | "onLoadMore" | "onOpenFile" | "refreshVersion"> & {
+  "summary" | "isLoaded" | "loadingMore" | "remoteExhausted" | "onLoadMore" | "onOpenFile" | "refreshVersion" | "reveal" | "offPageItem"> & {
   runId?: string;
   viewScopeKey: string;
   scopeKey: string;
@@ -307,14 +284,19 @@ type ListProps = Pick<WorkspaceChangesPaneProps,
 // Keep disclosure and paging state in the owner so a temporary preview (or
 // folding a Git group) doesn't discard which files the reader expanded.
 export function useFileChangeList({ runId, viewScopeKey, scopeKey, summary, isLoaded, loadingMore,
-  remoteExhausted, onLoadMore, onOpenFile, loadDiff, loadImage, refreshVersion }: ListProps) {
+  remoteExhausted, onLoadMore, onOpenFile, loadDiff, loadImage, refreshVersion, reveal, offPageItem }: ListProps) {
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(() => new Set());
   const [visibleLimit, setVisibleLimit] = useState(MAX_RENDERED_FILE_CHANGES);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setExpandedPaths(new Set());
     setVisibleLimit(MAX_RENDERED_FILE_CHANGES);
   }, [viewScopeKey]);
+
+  useLayoutEffect(() => {
+    if (!reveal || !isLoaded) return;
+    setExpandedPaths(previous => new Set(previous).add(reveal.item.path));
+  }, [reveal, isLoaded]);
 
   const toggleFile = useCallback((path: string) => {
     setExpandedPaths((prev) => {
@@ -326,17 +308,24 @@ export function useFileChangeList({ runId, viewScopeKey, scopeKey, summary, isLo
   }, []);
 
   const orderedFiles = useMemo(
-    () => summary.files
-      .map(file => ({ file, priority: documentPriority(file.path) }))
-      .sort((a, b) => a.priority - b.priority || comparePaths(a.file.path, b.file.path))
-      .map(({ file }) => file),
+    () => [...summary.files].sort((a, b) => compareFileChanges(a.path, b.path)),
     [summary.files],
   );
-  const visibleFiles = orderedFiles.length > visibleLimit
-    ? orderedFiles.slice(0, visibleLimit)
-    : orderedFiles;
+  const visibleFiles = orderedFiles.slice(0, visibleLimit);
+  // Pin an off-page request without changing the paging cursor. Prefer
+  // displacing a collapsed row over hiding a diff the reader already opened.
+  const requested = reveal && (orderedFiles.find(file => file.path === reveal.item.path)
+    ?? (orderedFiles.length < summary.totalFiles ? offPageItem : undefined));
+  if (requested && !visibleFiles.includes(requested)) {
+    if (visibleFiles.length === visibleLimit) {
+      let last = visibleLimit - 1;
+      while (last > 0 && expandedPaths.has(visibleFiles[last].path)) last--;
+      visibleFiles.splice(last, 1);
+    }
+    visibleFiles.unshift(requested);
+  }
   const remainingCount = Math.max(0, summary.totalFiles - visibleFiles.length);
-  const canLoadMoreLocal = orderedFiles.length > visibleFiles.length;
+  const canLoadMoreLocal = orderedFiles.length > visibleLimit;
   const canLoadMoreRemote = !canLoadMoreLocal && remainingCount > 0 && !remoteExhausted && Boolean(onLoadMore);
   const handleLoadMore = useCallback(() => {
     if (canLoadMoreLocal) {
@@ -360,6 +349,7 @@ export function useFileChangeList({ runId, viewScopeKey, scopeKey, summary, isLo
       {visibleFiles.map((item) => (
         <ChangedFileRow
           key={item.path}
+          reveal={item === requested ? reveal : undefined}
           runId={runId}
           viewScopeKey={viewScopeKey}
           scopeKey={scopeKey}

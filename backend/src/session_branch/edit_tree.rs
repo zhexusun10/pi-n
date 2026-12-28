@@ -140,7 +140,7 @@ pub(crate) struct Row<'a> {
 }
 
 impl<'a> Row<'a> {
-    fn parse(line: &'a str, messages: bool) -> Result<Self, String> {
+    pub(super) fn parse(line: &'a str, messages: bool) -> Result<Self, String> {
         let mut row = Self::default();
         let mut json = serde_json::Deserializer::from_str(line);
         Pick::Row(&mut row, messages)
@@ -157,12 +157,20 @@ impl<'a> Row<'a> {
         self.message.as_ref()?.role.as_deref()
     }
 
-    pub fn feedback_id(&self) -> Option<&str> {
-        let message = self.message.as_ref()?;
-        if self.role() != Some("user") || message.request.is_some() || message.invalid_receipt {
-            return None;
+    pub(crate) fn verify_turn(&self, expected: TurnReceipt<'_>) -> Result<(), String> {
+        let message = self.message.as_ref().ok_or(CHANGED)?;
+        let receipt = match (message.turn.as_deref(), message.feedback.as_deref()) {
+            (Some(id), None) => Some(TurnReceipt::Node(id)),
+            (None, Some(id)) => Some(TurnReceipt::Feedback(id)),
+            _ => None,
+        };
+        if self.role() != Some("user") || self.id.as_deref().is_none_or(str::is_empty)
+            || message.invalid_receipt || message.request.is_some() || message.planner_context.is_some()
+            || receipt != Some(expected)
+        {
+            return Err("Pi user receipt does not match the bound turn".into());
         }
-        message.feedback.as_deref()
+        Ok(())
     }
 }
 
@@ -189,37 +197,6 @@ pub(crate) fn read_session_entry<'a>(
     Ok(Some(row))
 }
 
-/// If the session was unreadable during admission, verify all persisted
-/// user rows against earlier deliveries before treating the input as unread.
-pub(crate) fn verify_uncursored_input(
-    mut reader: BufReader<fs::File>,
-    inherited: u64,
-    prior: &[ExecutionUser],
-) -> Result<bool, String> {
-    let mut line = String::new();
-    let mut expected = prior.iter();
-    let mut skipped = 0;
-    while let Some(row) = read_session_entry(&mut reader, &mut line)? {
-        if skipped < inherited {
-            skipped += 1;
-            continue;
-        }
-        if row.role() != Some("user") {
-            continue;
-        }
-        if expected.len() == 0 {
-            return Ok(true);
-        }
-        row.message.ok_or(CHANGED)?.verify_delivery(
-            row.id.as_deref().ok_or(CHANGED)?, &mut expected,
-        )?;
-    }
-    if skipped != inherited || expected.len() != 0 {
-        return Err(CHANGED.into());
-    }
-    Ok(false)
-}
-
 #[derive(Default)]
 struct Message<'a> {
     role: Option<Cow<'a, str>>,
@@ -227,6 +204,7 @@ struct Message<'a> {
     timestamp: Option<u64>,
     request: Option<Cow<'a, str>>,
     feedback: Option<Cow<'a, str>>,
+    turn: Option<Cow<'a, str>>,
     invalid_receipt: bool,
     planner_context: Option<crate::session_metadata::PlannerContext>,
     goal: bool,
@@ -382,13 +360,18 @@ impl<'de> de::Visitor<'de> for Pick<'_, 'de> {
                     map.next_value_seed(Pick::Time(&mut msg.timestamp))?;
                     msg.invalid_receipt |= msg.timestamp.is_none();
                 }
+                (Self::Message(msg), crate::session_metadata::TURN_ID) => {
+                    if msg.turn.is_some() { return Err(de::Error::duplicate_field("piNTurnId")); }
+                    msg.turn = Some(map.next_value::<Text>()?.0);
+                    msg.invalid_receipt |= msg.request.is_some() || msg.feedback.is_some();
+                }
                 (Self::Message(msg), crate::session_metadata::FEEDBACK_ID) => {
                     if msg.feedback.is_some() { return Err(de::Error::duplicate_field("piNFeedbackId")); }
                     msg.feedback = Some(map.next_value::<Text>()?.0);
-                    msg.invalid_receipt |= msg.request.is_some();
+                    msg.invalid_receipt |= msg.request.is_some() || msg.turn.is_some();
                 }
                 (Self::Message(msg), crate::session_metadata::PLANNER_ID) => {
-                    msg.invalid_receipt |= msg.request.is_some() || msg.feedback.is_some();
+                    msg.invalid_receipt |= msg.request.is_some() || msg.feedback.is_some() || msg.turn.is_some();
                     map.next_value_seed(Pick::Text(&mut msg.request))?;
                     msg.invalid_receipt |= msg.request.is_none();
                 }

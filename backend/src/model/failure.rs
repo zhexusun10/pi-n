@@ -65,17 +65,6 @@ impl FailureKind {
 pub struct ExecutionFailure {
     error: String,
     failure_kind: FailureKind,
-    /// Pin the writer for a tip edit only when failure preceded delivery.
-    /// A failed read can defer retry, but cannot authorize a tip edit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    preflight_writer_seal: Option<[u8; 20]>,
-    /// The RPC signal is provisional. Only the runtime can turn it into
-    /// durable recovery evidence after checking the output and Pi writer.
-    #[serde(skip)]
-    pub(crate) prompt_rejected: bool,
-    /// Keep claims pending until admission rechecks the Pi append window.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) input_pending: bool,
     /// The pause won publication, not termination. A worker that returned
     /// normally cannot prove a queue interruption.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -93,28 +82,9 @@ impl ExecutionFailure {
         Self::new(FailureKind::provider(&message), message)
     }
 
-    /// Only the negative response to the dispatch RPC has this meaning.
-    /// An assistant error with identical text is not a prompt rejection.
-    pub(crate) fn rejected_prompt(message: String) -> Self {
-        Self { prompt_rejected: true, ..Self::provider(message) }
-    }
-
-    pub(crate) fn settle_input(&mut self, pending: bool, seal: Option<[u8; 20]>) {
-        self.prompt_rejected = false;
-        self.input_pending = pending;
-        self.preflight_writer_seal = seal;
-    }
-
-    pub(crate) fn pending_writer_seal(&self) -> Option<&[u8; 20]> {
-        self.preflight_writer_seal.as_ref().filter(|_| self.input_pending)
-    }
-
     pub fn new(kind: FailureKind, message: impl Into<String>) -> Self {
         Self {
             failure_kind: kind,
-            preflight_writer_seal: None,
-            prompt_rejected: false,
-            input_pending: false,
             completion_discarded: false,
             error: message.into(),
         }
@@ -124,15 +94,6 @@ impl ExecutionFailure {
         Self {
             completion_discarded: true,
             ..Self::new(FailureKind::UserPaused, "执行已返回，但暂停请求先提交；本次结果未发布。")
-        }
-    }
-
-    // The seal identifies a file, not the reason a launch stopped. Never
-    // infer edit authority from the display text of an untyped failure.
-    pub(crate) fn blocked_writer_seal(&self) -> Option<&[u8; 20]> {
-        match self.failure_kind {
-            FailureKind::WorkspaceConflict => self.preflight_writer_seal.as_ref(),
-            _ => None,
         }
     }
 

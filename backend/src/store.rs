@@ -132,6 +132,9 @@ fn event_kind_name(kind: &EventKind) -> &'static str {
         EventKind::Started { .. } => "started",
         EventKind::Prepared { .. } => "prepared",
         EventKind::NodeInputBound { .. } => "node_input_bound",
+        EventKind::NodeInputRetried { .. } => "node_input_retried",
+        EventKind::NodeInputObserved { .. } => "node_input_observed",
+        EventKind::NodeInputDeferred { .. } => "node_input_deferred",
         EventKind::NodeInputDelivered { .. } => "node_input_delivered",
         EventKind::Steered { .. } => "steered",
         EventKind::NodeSteerStatus { .. } => "node_steer_status",
@@ -169,6 +172,9 @@ fn event_execution_id(kind: &EventKind) -> Option<&str> {
         }
         EventKind::Prepared { execution_id, .. }
         | EventKind::NodeInputBound { execution_id, .. }
+        | EventKind::NodeInputRetried { execution_id, .. }
+        | EventKind::NodeInputObserved { execution_id }
+        | EventKind::NodeInputDeferred { execution_id, .. }
         | EventKind::NodeInputDelivered { execution_id }
         | EventKind::ExecutionInputRecorded { execution_id, .. }
         | EventKind::ExecutionResultRecorded { execution_id, .. }
@@ -1006,8 +1012,16 @@ impl Store {
                         | EventKind::ManualGraphRevised { source_head: Some(_), .. }
                         | EventKind::FeedbackResolved { .. } | EventKind::NodeMessaged { queued: true, .. })
                 };
-                if retain { state.events.push(event); }
+                if retain {
+                    if restore_details {
+                        // A checkpoint omits the input index. Fold the entire
+                        // retained journal once, not just the reducer suffix.
+                        state.project_turn(&event.kind);
+                    }
+                    state.events.push(event);
+                }
             }
+            state.node_turns.check()?;
             // Accounting and transcript lengths describe the current Run only.
             if restore_metrics {
                 state.warm_usage = self.warm_usage(run_id)?;

@@ -6,7 +6,7 @@ use super::*;
 pub(super) struct RetryEvidence<'a> {
     pub fallback_anchor: Option<&'a Execution>,
     pub edit_retry: Option<(&'a Execution, &'a NodeSessionCut)>,
-    pub unstarted_bound_input: bool,
+    pub input: Reconciliation<'a>,
     pub failed_before_session: bool,
     pub initial_recovery: bool,
 }
@@ -16,7 +16,6 @@ impl Runtime {
         &'a self,
         request: &Request<'_>,
         previous: &'a Execution,
-        continuation: bool,
         retry_turn: bool,
     ) -> Result<RetryEvidence<'a>, String> {
         let node = &self.state.nodes[&request.node.id];
@@ -25,19 +24,21 @@ impl Runtime {
             .then(|| self.retry_edit_writer(previous))
             .flatten();
         if !self.node_session_missing(previous) {
-            evidence.unstarted_bound_input = retry_turn
-                && node.feedback_continuation.is_none()
-                && node.edit_execution_id.is_none()
-                && self.bound_input_pending(previous, edit.is_some())?;
+            if retry_turn {
+                evidence.input = self.reconcile_turn(previous)?;
+            }
             // A missing or replaced marker cannot turn an undelivered
             // replacement into a Continue against an unrelated session.
-            evidence.edit_retry = edit.filter(|_| !self.execution_has_session_activity(previous));
+            evidence.edit_retry = edit.filter(|_| !self.state.node_turns.observed(&previous.id));
             return Ok(evidence);
         }
 
         let same_session =
             |e: &Execution| e.node == previous.node && e.session_id == previous.session_id;
         if self.node_session_has_activity(previous) {
+            if retry_turn && matches!(previous.status.as_str(), "failed" | "resolved") {
+                return Err("Cannot resume node session: Pi writer with previous activity is missing".into());
+            }
             evidence.edit_retry = edit;
             return Ok(evidence);
         }
@@ -48,75 +49,29 @@ impl Runtime {
             evidence.fallback_anchor = Some(writer);
             return Ok(evidence);
         }
-        if retry_turn || request.feedback_undelivered {
+        if retry_turn {
+            if self.input_deferred(previous) && !self.turn_pending_at_writer(previous)? {
+                return Err("Pi writer changed while planning recovery".into());
+            }
             evidence.fallback_anchor = self.retry_anchor(request, node);
         }
-        let stopped = self.state.execution_stop_requests.contains(&previous.id);
-        // Direct can lose the host after Prepared but before Pi creates
-        // its first session. With only startup evidence, recover the bound
-        // opening just as for an explicit Stop, never an empty continuation.
-        let interrupted_opening = continuation
-            && (stopped || request.target == DispatchTarget::Serial)
-            && !node.human_instruction
-            && node
-                .feedback_workspace
-                .as_ref()
-                .is_none_or(|input| input.additional_sources.is_empty())
-            // A graph revision starts a fresh session. Activity on its retired
-            // predecessor is not evidence that this opening reached Pi.
+        // No writer and no prior activity: an unconsumed binding owns the
+        // opening. A missing established conversation must never become a
+        // fresh session. Workspace and feedback anchors remain independent.
+        let opening = self.input_deferred(previous)
             && !self.state.executions.iter().any(|e| {
                 e.node == previous.node
                     && !same_session(e)
                     && !self.state.superseded_execution_ids.contains(&e.id)
-                    && (e.status == "completed" || self.execution_has_session_activity(e))
-            });
-        let mut interrupted = stopped;
-        let mut preparation_interrupted = false;
-        for event in self.state.events.iter().rev() {
-            if let EventKind::Failed {
-                execution_id: Some(id),
-                error,
-                ..
-            } = &event.kind
-            {
-                if id == &previous.id {
-                    interrupted |= error.kind().interrupted();
-                    preparation_interrupted |= error.input_pending || matches!(
-                        error.kind(),
-                        FailureKind::HostInterrupted | FailureKind::WorkspaceDisk | FailureKind::ProcessInterrupted
-                    );
-                }
-            }
-        }
-        let failed_opening = node.human_instruction && previous.status == "failed";
-        let preparation_only = (preparation_interrupted
-            || self
-                .state
-                .config
-                .as_ref()
-                .is_some_and(|c| c.environment.is_some()))
-            && self.state.execution_is_preparation_only(previous);
-        // Prepared seals files, not the first Pi turn. If the host stopped
-        // between those steps, the missing-session and activity checks above
-        // let a DAG retry recover its exact bound input instead of an empty Continue.
-        let interrupted_dag_launch = preparation_interrupted && self.state.planner_workspaces();
-        let needs_initial = failed_opening
-            || preparation_only
-            || (continuation && (!interrupted || interrupted_dag_launch));
-        let restart = needs_initial
-            && !self.state.executions.iter().any(|e| {
-                e.node == previous.node
-                    && !self.state.superseded_execution_ids.contains(&e.id)
                     && (e.status == "completed"
                         || node.feedback_continuation.as_ref().is_some_and(|input| {
                             input.anchor_execution_id == e.id
-                                && !same_session(e)
-                                && (self.execution_has_session_activity(e)
+                                && (self.state.node_turns.observed(&e.id)
                                     || !self.node_session_missing(e))
                         }))
             });
-        evidence.failed_before_session = restart && failed_opening;
-        evidence.initial_recovery = interrupted_opening || restart;
+        evidence.failed_before_session = opening && node.human_instruction;
+        evidence.initial_recovery = opening && evidence.fallback_anchor.is_none();
         Ok(evidence)
     }
 

@@ -182,6 +182,16 @@ test('retired Pi sessions are rejected before migration and current sessions ret
       assert.throws(() => SessionManager.open(bad), /Invalid Pi session inheritance boundary/);
       assert.equal(readFileSync(bad, 'utf8'), raw);
     }
+    const branch = join(root, 'direct-branch.jsonl');
+    const saved = { ...forked.getHeader(), piNCodexAffinity: reopened.getSessionId() };
+    writeFileSync(branch, JSON.stringify(saved) + '\n');
+    assert.deepEqual(SessionManager.open(branch).getHeader(), saved);
+    for (const affinity of [null, 123, 'not-a-session', reopened.getSessionId() + '\r\n']) {
+      const raw = JSON.stringify({ ...saved, piNCodexAffinity: affinity }) + '\n';
+      writeFileSync(branch, raw);
+      assert.throws(() => SessionManager.open(branch), /Invalid Pi session Codex affinity/);
+      assert.equal(readFileSync(branch, 'utf8'), raw);
+    }
     assert.equal((forked.getHeader() as any).piNRunId, process.env.PI_N_ACTIVE_RUN_ID);
     assert.equal(readFileSync(path, 'utf8'), bytes, 'fork leaves the source append history untouched');
     process.env.PI_N_ACTIVE_RUN_ID = '22222222-2222-4222-8222-222222222222';
@@ -693,6 +703,33 @@ test('Pi settlement keeps the original RPC transport even when the host switches
   assert.deepEqual(getUserTexts(h), ['opening', literal]);
 });
 
+test('a node turn deferred during agent_settled keeps its reservation until Pi actually starts it', async t => {
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
+  const mode = process.env.PI_N_MODE;
+  process.env.PI_N_MODE = 'node';
+  t.after(() => { if (mode === undefined) delete process.env.PI_N_MODE; else process.env.PI_N_MODE = mode; });
+  const turnId = '12345678-1234-4123-8123-123456789abc';
+  const frame = mailboxFrame({ kind: 'nodeTurn', text: 'once', literal: false, turnId });
+  let attempted = false;
+  let duplicate: unknown;
+  const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [pi => {
+    pi.on('agent_settled', async () => {
+      if (attempted) return;
+      attempted = true;
+      await h.session.prompt(frame, { source: 'rpc' });
+      try { await h.session.prompt(frame, { source: 'rpc' }); }
+      catch (error) { duplicate = error; }
+    });
+  }] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  h.setResponses(['start', 'once', 'duplicate'].map(faux => fauxAssistantMessage(faux)));
+  await h.session.prompt('opening', { source: 'rpc' });
+  assert.deepEqual(getUserTexts(h), ['opening', 'once']);
+  assert.match(String(duplicate), /in flight/);
+});
+
 test('a deferred RPC opening keeps concurrent mailbox input in Pi delivery order', { timeout: 10000 }, async t => {
   const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
@@ -786,6 +823,42 @@ test('ordinary RPC lanes and direct queue submissions preserve marker-shaped tex
   await assert.rejects(h.session.prompt(queueFrame('invalid', 'bad id'), queueOptions()), /Invalid Pi queue receipt/);
 });
 
+test('node turn receipts survive extension rewrites, reject duplicate turns and stay out of model context', async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
+  const mode = process.env.PI_N_MODE;
+  process.env.PI_N_MODE = 'node';
+  t.after(() => { if (mode === undefined) delete process.env.PI_N_MODE; else process.env.PI_N_MODE = mode; });
+  const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [createWorkspacePolicy(), pi => {
+    pi.on('message_end', ({ message }) => {
+      if (message.role === 'user') return { message: {
+        role: 'user' as const, timestamp: message.timestamp, content: 'rewritten', piNTurnId: 'forged',
+      } };
+    });
+  }] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const requests: unknown[] = [];
+  h.setResponses([0, 1, 2].map(() => async ({ messages }) => {
+    requests.push(messages);
+    return fauxAssistantMessage('done');
+  }));
+  const first = '11111111-1111-4111-8111-111111111111';
+  const second = '22222222-2222-4222-8222-222222222222';
+  const turn = (turnId: string) => mailboxFrame({ kind: 'nodeTurn', text: 'identical', literal: false, turnId });
+  await assert.rejects(h.session.prompt(turn(first), queueOptions()), /Invalid node turn binding/);
+  const opening = h.session.prompt(turn(first), { source: 'rpc' });
+  await assert.rejects(h.session.prompt(turn(first), { source: 'rpc' }), /in flight/);
+  await opening;
+  await assert.rejects(h.session.prompt(turn(first), { source: 'rpc' }), /already delivered/);
+  await h.session.prompt(turn(second), { source: 'rpc' });
+  await h.session.prompt('ordinary', { source: 'rpc' });
+  const users = h.sessionManager.getBranch().flatMap(e => e.type === 'message' && e.message.role === 'user' ? [e.message] : []);
+  assert.deepEqual(users.map(m => Reflect.get(m, 'piNTurnId')), [first, second, undefined]);
+  assert.equal(requests.length, 3);
+  assert.doesNotMatch(JSON.stringify(requests), /piNTurnId|pi-n-v1:/);
+});
+
 test('execution v1 feedback survives replacement but never escapes to the provider or another turn', async t => {
   const { createHarness } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
@@ -811,14 +884,15 @@ test('execution v1 feedback survives replacement but never escapes to the provid
     requests.push(messages);
     return fauxAssistantMessage('done');
   }));
-  const frame = (deliveryId: string) => mailboxFrame({ kind: 'feedback', deliveryId, text: '/literal' });
+  const turnId = '22222222-2222-4222-8222-222222222222';
+  const frame = (deliveryId: string) => mailboxFrame({ kind: 'feedback', deliveryId, turnId, text: '/literal' });
   await assert.rejects(h.session.prompt(frame(id.replace('1', '2')), { source: 'rpc' }), /feedback identity/);
   await assert.rejects(h.session.prompt(frame(id), queueOptions()), /feedback identity/);
   await h.session.prompt(frame(id), { source: 'rpc' });
   await assert.rejects(h.session.prompt(frame(id), { source: 'rpc' }), /feedback identity/);
   await h.session.prompt('ordinary', { source: 'rpc' });
   const users = h.sessionManager.getBranch().flatMap(e => e.type === 'message' && e.message.role === 'user' ? [e.message] : []);
-  assert.deepEqual(users.map(m => 'piNFeedbackId' in m ? m.piNFeedbackId : undefined), [id, undefined]);
+  assert.deepEqual(users.map(m => 'piNFeedbackId' in m ? m.piNFeedbackId : undefined), [turnId, undefined]);
   assert.ok(users.every(m => !('piNRequestId' in m) && !('piNPlannerSteerId' in m)));
   assert.equal(requests.length, 2);
   assert.doesNotMatch(JSON.stringify(requests), /piNFeedbackId|pi-n-v1:/);
@@ -1116,7 +1190,10 @@ test('a parked session admits autonomous extension input once and lets Pi queue 
   const events: string[] = [];
   const options = { source: 'rpc' as const, preflightResult: (kind: string) => events.push(kind) };
   const park = () => h.session.prompt(mailboxFrame({ kind: 'park' }), { source: 'rpc' });
-  const resume = (accept: boolean) => h.session.prompt(mailboxFrame({ kind: 'residentOpening', accept }), options);
+  const turnId = '11111111-1111-4111-8111-111111111111';
+  const resume = (accept: boolean, id = turnId) => h.session.prompt(mailboxFrame({
+    kind: 'residentOpening', accept, turnId: accept ? id : null,
+  }), options);
   await park();
   const held = h.session.sendUserMessage('cancel me');
   await new Promise(resolve => setImmediate(resolve));
@@ -1133,11 +1210,14 @@ test('a parked session admits autonomous extension input once and lets Pi queue 
   await Promise.all([resume(true), first, second]);
   assert.deepEqual(events, ['started']);
   assert.deepEqual(getUserTexts(h), ['autonomous', 'next']);
+  assert.deepEqual(h.sessionManager.getBranch().flatMap(e =>
+    e.type === 'message' && e.message.role === 'user' ? [Reflect.get(e.message, 'piNTurnId')] : []),
+    [turnId, undefined]);
   await assert.rejects(resume(true), /No suspended/);
   await park();
   const custom = h.session.sendCustomMessage({ customType: 'timer', content: 'private', display: false }, { triggerTurn: true });
   h.setResponses([fauxAssistantMessage('three')]);
-  await Promise.all([resume(true), custom]);
+  await Promise.all([resume(true, '22222222-2222-4222-8222-222222222222'), custom]);
   assert.deepEqual(events, ['started', 'started']);
   assert.equal(h.eventsOfType('agent_start').length, 2);
 });

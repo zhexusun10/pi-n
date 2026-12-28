@@ -20,7 +20,7 @@ pub(crate) use node_marker::NodeMarker;
 use edit_tree::{EditTree, SessionPin};
 #[cfg(not(feature = "fixture"))]
 pub(crate) use edit_tree::{session_stamp, SessionStamp};
-pub(crate) use edit_tree::{ensure_planner_marker, verify_uncursored_input, read_session_entry, verify_edit_retry, verify_edited_session, writer_seal};
+pub(crate) use edit_tree::{ensure_planner_marker, read_session_entry, verify_edit_retry, verify_edited_session, writer_seal};
 pub(crate) use files::find_session_path;
 pub(crate) use lineage::prepare_execution_user_branch;
 
@@ -183,12 +183,20 @@ fn read_header_line(
     Ok((header, first))
 }
 
+/// Receipt namespaces are disjoint even when the underlying UUID matches.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnReceipt<'a> {
+    Node(&'a str),
+    Feedback(&'a str),
+}
+
 /// Inspect only entries after the dispatch boundary, not the inherited
 /// prefix (whose header is rewritten on a fork). Never interpret a damaged
 /// or truncated session as proof that sending the prompt again is safe.
 pub(crate) fn input_delivered(
     mut reader: std::io::BufReader<fs::File>,
     cursor: u64,
+    turn: Option<TurnReceipt<'_>>,
 ) -> Result<bool, String> {
     use std::io::{BufRead, Read, Seek, SeekFrom};
     let start = reader.stream_position().map_err(|e| e.to_string())?;
@@ -219,6 +227,9 @@ pub(crate) fn input_delivered(
         }
         let entry: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
         if entry["type"] == "message" && entry["message"]["role"] == "user" {
+            if let Some(expected) = turn {
+                edit_tree::Row::parse(&line, true)?.verify_turn(expected)?;
+            }
             return Ok(true);
         }
         if !startup_metadata(&entry) {
@@ -405,6 +416,11 @@ pub(crate) fn fork_session_checked(
     } else {
         open_session(source_dir, source_id, source_cwd)?
     };
+    // Worker recovery forks are not user-created Direct branches.
+    header
+        .as_object_mut()
+        .ok_or("Invalid Pi session header")?
+        .remove(crate::session_metadata::CODEX_AFFINITY);
     header["id"] = json!(target_id);
     header["cwd"] = json!(session_cwd(target_cwd)?);
     header["parentSession"] = json!(crate::native::host_path(&source));
@@ -1734,7 +1750,8 @@ mod tests {
             json!({"type":"usage","kind":"cache_warm","id":"charge","parentId":"turn"}));
         let bytes = format!(
             "{}\n{body}",
-            json!({"type":"session", "version":3, "id":id, "cwd":old, "piNInheritedEntries":1})
+            json!({"type":"session", "version":3, "id":id, "cwd":old, "piNInheritedEntries":1,
+                "parentSession":"previous.jsonl", "piNCodexAffinity":Uuid::new_v4().to_string()})
         );
         let path = source.join(format!("test_{id}.jsonl"));
         fs::write(&path, &bytes).unwrap();
@@ -1743,6 +1760,7 @@ mod tests {
         let (header, preserved) = result.split_once('\n').unwrap();
         let header: Value = serde_json::from_str(header).unwrap();
         assert_eq!(header["id"], next);
+        assert!(header.get("piNCodexAffinity").is_none());
         // Windows deliberately keeps the launched 8.3 spelling Pi reports from
         // process.cwd(); Unix resolves the filesystem spelling. Assert the
         // platform policy independently of the fork implementation's helper.

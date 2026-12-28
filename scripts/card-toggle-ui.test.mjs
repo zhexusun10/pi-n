@@ -505,6 +505,8 @@ test("only the summary label changes color on hover", async () => {
       chevron: getComputedStyle(button.querySelector(".activity-summary-chevron")).stroke,
     }));
     const idle = await colors();
+    assert.equal(idle.label, idle.icon);
+    assert.equal(idle.label, idle.chevron);
     await header.hover();
     const hovered = await colors();
     assert.notEqual(hovered.label, idle.label);

@@ -2,6 +2,7 @@ import React, { type MutableRefObject } from "react";
 import { ChevronDown, ChevronUp, CornerDownLeft, RefreshCw, X } from "lucide-react";
 import { t } from "../../../i18n";
 import type { SuggestionCandidate } from "./shared";
+import { PluginText } from "./PluginLabel";
 
 export interface PromptSuggestionProps {
   triggerMode: "@" | "/" | "plugin" | null;
@@ -113,7 +114,7 @@ export const PromptSuggestions: React.FC<PromptSuggestionProps> = ({
             >
               <div className="suggestion-item-main">
                 <div className="suggestion-item-title-row">
-                  <span className="suggestion-item-title">{item.title}</span>
+                  <span className="suggestion-item-title">{item.completion ? <PluginText value={item.title} /> : item.title}</span>
                   {item.badge && (
                     <span className={`suggestion-item-badge ${item.type}`}>
                       {item.badge}
@@ -122,7 +123,7 @@ export const PromptSuggestions: React.FC<PromptSuggestionProps> = ({
                 </div>
                 {item.subtitle && (
                   <span className="suggestion-item-subtitle">
-                    {item.subtitle}
+                    {item.type === "command" ? <PluginText value={item.subtitle} /> : item.subtitle}
                   </span>
                 )}
               </div>

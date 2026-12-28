@@ -389,7 +389,7 @@ fn reworked_node_discards_its_previous_session_while_unaffected_nodes_keep_their
     assert_eq!(jobs[0].execution.node, "change");
     assert_ne!(jobs[0].execution.session_id, changed.session_id);
     assert_eq!(jobs[0].execution.attempt, 2);
-    assert!(!jobs[0].continuation);
+    assert!(!jobs[0].is_continuation());
 }
 
 #[test]

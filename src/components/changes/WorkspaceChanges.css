@@ -12,11 +12,8 @@
   opacity: 1;
   cursor: default;
 }
-.workspace-details .workspace-changes-trigger:disabled:hover {
-  color: var(--text-secondary);
-}
 .workspace-details .workspace-changes-trigger.is-open {
-  color: var(--text-primary);
+  color: var(--text-secondary);
   font-weight: 500;
 }
 
@@ -530,11 +527,7 @@
   border: var(--border-width) solid var(--border-default);
   border-radius: 7px;
   background: var(--bg-surface);
-  overflow-x: auto;
   padding: 3px 0;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  line-height: 18px;
   contain: layout style;
 }
 
@@ -548,15 +541,22 @@
 }
 
 .changed-file-diff-lines {
-  display: flex;
-  flex-direction: column;
-  min-width: max-content;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: var(--font-weight-medium);
+  color: var(--text-primary);
 }
 
 .diff-line {
-  display: flex;
-  align-items: flex-start;
-  min-height: 18px;
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+}
+
+.diff-line-context:hover {
+  background: var(--bg-surface-hover);
 }
 
 .diff-line-hunk {
@@ -564,7 +564,6 @@
   color: var(--text-secondary);
 }
 
-.diff-line-context,
 .diff-line-note {
   color: var(--text-secondary);
 }
@@ -580,8 +579,7 @@
 }
 
 .diff-line-sign {
-  flex-shrink: 0;
-  width: 22px;
+  min-width: 22px;
   text-align: center;
   user-select: none;
   color: var(--text-tertiary);
@@ -596,10 +594,11 @@
 }
 
 .diff-line-code {
-  flex: 1;
   min-width: 0;
   padding: 0 10px 0 2px;
-  white-space: pre;
+  white-space: break-spaces;
+  overflow-wrap: anywhere;
+  tab-size: 4;
 }
 
 .changed-file-diff-more {
@@ -653,7 +652,7 @@
   color: var(--text-tertiary);
 }
 
-/* The shared diff viewer owns both axes in single-file preview mode. */
+/* Single-file previews scroll independently and show line numbers instead of diff signs. */
 .file-preview-pane .changed-file-diff-box {
   flex: 1;
   position: relative;
@@ -664,25 +663,31 @@
   border-radius: 0;
   padding: 8px 0;
   background: var(--bg-canvas);
-  font-size: 12px;
-  line-height: 20px;
 }
 
-.file-preview-pane .diff-line { color: var(--text-primary); }
 .file-preview-pane .diff-line[aria-current="location"] {
-  background: var(--brand-subtle);
-  box-shadow: inset 3px 0 var(--brand-default);
+  background: color-mix(in srgb, var(--brand-default) 9%, var(--bg-canvas));
 }
+
 .file-preview-pane .diff-line-sign {
-  width: 7ch;
-  margin-right: 12px;
-  text-align: right;
+  min-width: 6ch;
+  padding: 0 1.25ch;
+  border-right: var(--border-width) solid var(--border-default);
+  color: var(--text-secondary);
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
+  text-align: right;
 }
+
 .file-preview-pane .diff-line[aria-current="location"] .diff-line-sign {
   color: var(--brand-default);
-  font-weight: 600;
+  box-shadow: inset 3px 0 var(--brand-default);
 }
+
+.file-preview-pane .diff-line-code {
+  padding: 0 12px;
+}
+
 .changes-pane-state[role="alert"] { overflow-wrap: anywhere; }
 
 .diff-tok-keyword {
@@ -692,8 +697,7 @@
   color: var(--status-success-strong);
 }
 .diff-tok-comment {
-  color: var(--text-tertiary);
-  font-style: italic;
+  color: var(--text-secondary);
 }
 .diff-tok-number {
   color: var(--status-warning-text);

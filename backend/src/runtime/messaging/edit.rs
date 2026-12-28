@@ -356,7 +356,7 @@ impl Runtime {
         })
     }
 
-    pub(in crate::runtime) fn edit_users(&self, delivery: &Execution, end: Option<usize>) -> Result<Vec<ExecutionUser>, String> {
+    fn edit_users(&self, delivery: &Execution, end: Option<usize>) -> Result<Vec<ExecutionUser>, String> {
         // Never scan past an earlier cut, even to disambiguate equal turns.
         // The in-memory preview is evidence only when it is the whole log.
         let run = &self.state.run_id;
@@ -429,7 +429,12 @@ impl Runtime {
             {
                 return Err(NOT_RETAINED.into());
             }
-            if let Some(seal) = self.input_failure(writer).and_then(ExecutionFailure::pending_writer_seal) {
+            if let Some(seal) = self.pending_writer_seal(writer).filter(|_| {
+                // Workspace conflicts are admissible only through the stricter
+                // pre-composition claim and writer checks below.
+                !self.state.node_has_own_blocked_failure(&writer.node)
+                    && self.node_input_binding(&writer.id).is_some_and(|input| input.prepared)
+            }) {
                 return self.prepare_pending_input(source, evidence, seal).map(Some);
             }
             if source.anchor.id != writer.id {
@@ -491,7 +496,7 @@ impl Runtime {
         if input.text.trim() != source.lookup_text.trim()
             || !state.nodes[&writer.node].pending_messages.is_empty()
             || !evidence.steers.by_id.is_empty()
-            || !self.prepared_input_unread(writer)?
+            || !self.turn_pending_at_writer(writer)?
         {
             return Err(NOT_RETAINED.into());
         }
@@ -529,56 +534,35 @@ impl Runtime {
         } = &directive.kind else {
             return Err(NOT_RETAINED.into());
         };
-        if target != &writer.node
-            || text.trim() != instruction
-            || !state.is_standalone(writer)
-            || !state.node_has_own_blocked_failure(target)
-            || !state.nodes[target].pending_messages.is_empty()
-            || writer.pid.is_some()
-            || writer.output_bytes != 0
-            || self.store.log_bytes(&state.run_id, &writer.id)? != 0
-            || !self.node_input_binding(&writer.id)
-                .is_some_and(|input| input.matches(instruction, images.as_deref(), *literal_slash))
-        {
-            return Err(NOT_RETAINED.into());
-        }
-
-        // There must be one admission for this execution in exactly this
-        // order. A second binding, Prepared (even SessionStart), or a Steer
-        // would make the no-delivery proof ambiguous.
-        let mut admission = state.events.iter().filter(|e| match &e.kind {
-            EventKind::Started { execution, .. } => execution.id == writer.id,
-            EventKind::NodeInputBound { execution_id, .. }
-            | EventKind::Prepared { execution_id, .. }
-            | EventKind::Steered { execution_id, .. }
-            | EventKind::Failed { execution_id: Some(execution_id), .. } => execution_id == &writer.id,
-            _ => false,
-        });
-        let bound = admission.next().ok_or(NOT_RETAINED)?;
-        let start = admission.next().ok_or(NOT_RETAINED)?;
-        let failed = admission.next().ok_or(NOT_RETAINED)?;
+        let input = self.node_input_binding(&writer.id).ok_or(NOT_RETAINED)?;
+        let seal = self.pending_writer_seal(writer).ok_or(NOT_RETAINED)?;
+        let (bound, start) = state.turn_admission(&writer.id).ok_or(NOT_RETAINED)?;
         let EventKind::Started { execution, message_sequences: Some(claims), fresh_restart: false } =
             &start.kind else {
             return Err(NOT_RETAINED.into());
         };
-        let EventKind::Failed { node, error, output_bytes: 0, .. } = &failed.kind else {
-            return Err(NOT_RETAINED.into());
-        };
-        if node != target
-            || admission.next().is_some()
-            || !matches!(bound.kind, EventKind::NodeInputBound { .. })
+        // The block determines edit eligibility, never whether Pi saw the
+        // input. Verify the original single claim against its own writer.
+        if target != &writer.node
+            || text.trim() != instruction
+            || !state.is_standalone(writer)
+            || !state.owns_composition_block(writer)
+            || !state.nodes[target].pending_messages.is_empty()
+            || input.prepared || input.replay_of.is_some()
+            || !input.matches(instruction, images.as_deref(), *literal_slash)
+            || !evidence.steers.by_id.is_empty()
             || bound.sequence <= directive.sequence
-            || bound.sequence >= evidence.started
+            || start.sequence != evidence.started
             || claims != &[directive.sequence]
             || execution.node != writer.node
             || execution.session_id != writer.session_id
             || execution.worktree != writer.worktree
             || execution.attempt != writer.attempt
             || execution.revision != writer.revision
+            || !self.turn_pending_at_writer(writer)?
         {
             return Err(NOT_RETAINED.into());
         }
-        let seal = error.blocked_writer_seal().ok_or(NOT_RETAINED)?;
 
         // Reconcile every earlier delivery in this writer, not an arbitrary
         // equal prompt. An interrupted chain or transferred history needs its

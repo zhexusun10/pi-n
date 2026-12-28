@@ -243,7 +243,7 @@ export function usePromptLayoutMotion({
       if (Boolean(prev.selectorMode) !== Boolean(selectorMode)) {
         // Measure against Send before the box moves. The group's right edge
         // stays stable even if Fast arrives or the model name changes mid-glide.
-        const controls = box.querySelector(".prompt-box-model-controls");
+        const controls = box.querySelector(".prompt-box-model-picker");
         const entering = Boolean(selectorMode);
         let shift = 0;
         if (controls && sendButton && prev.modelGap !== null) {

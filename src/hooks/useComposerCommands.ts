@@ -10,8 +10,8 @@ import type { HookDestination } from "../services/ambientHook";
 import { copyTextToClipboard } from "../services/externalLink";
 import { createUuid } from "../lib/uuid";
 import { commandSubtitle, defaultAction, isSpeedAction, registration, taskCandidate, unavailableCommand } from "../services/extensionActions";
-import { blockedCommands, canExpandWithoutCatalog, ComposerModels, interactionKind, localAlias, mergeCommands, parseSlashCommand, slashQuery,
-  type CommandInvocation, type ExtensionAnswer, type ExtensionUIRequest, type PiCommandCatalog } from "../services/composerCommands";
+import { blockedCommands, canExpandWithoutCatalog, ComposerModels, extensionNotice, interactionKind, localAlias, mergeCommands, parseSlashCommand, slashQuery,
+  type CommandInvocation, type ExtensionAnswer, type ExtensionUIRequest, type PiCommandCatalog, type PluginTextSource } from "../services/composerCommands";
 import type { ComposerDrafts, QueueOwner } from "../services/composerDrafts";
 import type { CommandOpening } from "../services/apiContract.generated";
 import { startVisibilityPolling } from "../services/visibilityPolling";
@@ -132,10 +132,10 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
   const commands = commandCatalog.key === catalogKey ? commandCatalog.result?.catalog : undefined;
   const [ui, setUI] = useState<ExtensionUIRequest>();
   const [noticeState, setNoticeState] = useState<{
-    text: string; severity?: ExtensionUIRequest["notifyType"]; autoDismissMs?: number; id: number;
+    text: PluginTextSource; severity?: ExtensionUIRequest["notifyType"]; autoDismissMs?: number; id: number;
   }>({ text: "", id: 0 });
   const notice = noticeState.text;
-  const showNotice = useCallback((text: string, autoDismissMs?: number, severity?: ExtensionUIRequest["notifyType"]) => {
+  const showNotice = useCallback((text: PluginTextSource, autoDismissMs?: number, severity?: ExtensionUIRequest["notifyType"]) => {
     setNoticeState(previous => ({ text, autoDismissMs, severity, id: previous.id + 1 }));
   }, []);
   const clearNotice = useCallback(() => {
@@ -644,15 +644,15 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
         else if (kind === "write") {
           if (!options?.fromFastToggle && isDraftCurrent()) { editorChanged = true; setText(event.text ?? "", event.caret); }
         } else if (kind === "notice" || event.type === "extension_error") {
-          const severity = event.type === "extension_error" ? "error" : event.notifyType;
+          const { severity, autoDismissMs } = extensionNotice(event);
           // The bolt confirms success itself. Warnings and errors still need a receipt.
           if (!options?.fromFastToggle || severity !== "info") {
-            showNotice(event.message ?? event.error ?? "", undefined, severity);
+            showNotice(event.message ?? event.error ?? "", autoDismissMs, severity);
           }
         } else if (!live && !resolved.draftId && !("sessionRunId" in address)) {
           // A one-shot, idle command worker has no surviving session view.
           if (event.method === "setStatus" && event.statusText) showNotice(event.statusText);
-          else if (event.method === "setWidget" && event.widgetLines?.length) showNotice(event.widgetLines.join("\n"));
+          else if (event.method === "setWidget" && event.widgetLines?.length) showNotice(event.widgetLines);
         }
       }
       if (session.requests.length) setUI(session.requests[0]);

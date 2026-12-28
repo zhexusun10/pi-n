@@ -37,7 +37,16 @@ fn prepare_next(rt: &mut Runtime, name: &str) -> Job {
 
 fn complete_owner(rt: &mut Runtime) {
     let owner = prepare_next(rt, "owner");
+    record_session(rt, &owner.execution);
     finish_private(rt, &owner, "owner.txt", "");
+}
+
+fn complete_review(rt: &mut Runtime) {
+    complete_owner(rt);
+    let review = prepare_next(rt, "review");
+    record_session(rt, &review.execution);
+    finish_private(rt, &review, "review.txt", "<ACCEPT>");
+    complete_initial_delivery(rt);
 }
 
 fn complete_initial_delivery(rt: &mut Runtime) {
@@ -139,10 +148,7 @@ fn disk_backfill_includes_revised_shared_nodes() {
 #[test]
 fn standalone_child_question_and_retry_ignore_failed_parent_question() {
     let (_temp, source, mut rt) = adaptive(false, review_graph(), true, 2);
-    complete_owner(&mut rt);
-    let review = prepare_next(&mut rt, "review");
-    finish_private(&mut rt, &review, "review.txt", "<ACCEPT>");
-    complete_initial_delivery(&mut rt);
+    complete_review(&mut rt);
 
     rt.intervene("owner", "Explain implementation").unwrap();
     let owner = prepare_next(&mut rt, "owner");
@@ -482,7 +488,7 @@ fn check_manual_resolution(graph: Graph, handoff: bool) {
     assert!(!retry.feedback_source && rt.state.is_standalone(&retry.execution));
     assert_eq!(retry.task, "Explain this decision");
     assert_eq!(retry.execution.worktree, question.execution.worktree);
-    assert!(!retry.initial_recovery && !retry.continuation);
+    assert!(!retry.initial_recovery && !retry.is_continuation());
     if handoff {
         assert_review_fork(&retry, &review);
         assert_ne!(retry.execution.session_id, question.execution.session_id);
@@ -509,10 +515,7 @@ fn check_manual_resolution(graph: Graph, handoff: bool) {
 #[test]
 fn standalone_merger_recovery_keeps_the_reviewers_turn_intent() {
     let (_temp, _source, mut rt) = adaptive(false, review_graph(), true, 2);
-    complete_owner(&mut rt);
-    let review = prepare_next(&mut rt, "review");
-    finish_private(&mut rt, &review, "review.txt", "<ACCEPT>");
-    complete_initial_delivery(&mut rt);
+    complete_review(&mut rt);
 
     rt.intervene("review", "Explain this decision").unwrap();
     let question = rt.jobs().unwrap().remove(0);
@@ -545,10 +548,7 @@ fn standalone_merger_recovery_keeps_the_reviewers_turn_intent() {
 fn revised_reviewer_does_not_inherit_a_cancelled_standalone_retry() {
     let mut plan = review_graph();
     let (_temp, _source, mut rt) = adaptive(false, plan.clone(), true, 2);
-    complete_owner(&mut rt);
-    let review = prepare_next(&mut rt, "review");
-    finish_private(&mut rt, &review, "review.txt", "<ACCEPT>");
-    complete_initial_delivery(&mut rt);
+    complete_review(&mut rt);
 
     rt.intervene("review", "Please explain").unwrap();
     let question = prepare_next(&mut rt, "review");
@@ -651,6 +651,12 @@ fn revising_repair_target_preserves_undelivered_user_messages() {
 
 #[test]
 fn reviewer_removal_does_not_repeat_delivered_user_messages() {
+    for late in [false, true] {
+        check_reviewer_removal_delivery(late);
+    }
+}
+
+fn check_reviewer_removal_delivery(late: bool) {
     let mut plan = review_graph();
     let (_temp, _source, mut rt) = adaptive(false, plan.clone(), true, 2);
     complete_owner(&mut rt);
@@ -659,17 +665,26 @@ fn reviewer_removal_does_not_repeat_delivered_user_messages() {
     rt.drain_feedback().unwrap();
     rt.intervene("owner", "already read").unwrap();
     let repair = prepare_next(&mut rt, "owner");
-    rt.emit(EventKind::Output {
-        execution_id: repair.execution.id.clone(),
-        text: "model received the message".into(),
-    })
-    .unwrap();
-    rt.finish(&repair.execution, Err("provider failed".into()))
-        .unwrap();
+    if let Some(source) = &repair.session_fork {
+        crate::session_branch::fork_session(
+            &rt.root.join("sessions").join(&source.id), &source.session_id, Path::new(&source.worktree),
+            &rt.root.join("sessions").join(&repair.execution.id), &repair.execution.session_id, Path::new(&repair.execution.worktree),
+        ).unwrap();
+    }
+    if !late {
+        append_pi_turn(&rt, &repair, "received");
+    }
+    rt.finish(&repair.execution, Err("provider failed".into())).unwrap();
+    assert_eq!(rt.input_deferred(&repair.execution), late);
+    if late {
+        append_pi_turn(&rt, &repair, "late");
+    }
     remove_reviewer(&mut plan);
     rt.revise_graph(plan, PlanningSummary::default()).unwrap();
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
     assert_eq!(rt.state.nodes["owner"].status, "completed");
     assert!(rt.state.nodes["owner"].pending_messages.is_empty());
+    assert_eq!(rt.state.node_turns.delivery(&repair.execution.id), Some(&InputDelivery::Delivered));
 }
 
 #[test]
@@ -761,10 +776,7 @@ fn successful_private_followup_delivers_even_if_another_followup_fails() {
 #[test]
 fn reviewer_question_stays_standalone_after_failure_and_new_message() {
     let (_temp, _source, mut rt) = adaptive(false, review_graph(), true, 2);
-    complete_owner(&mut rt);
-    let review = prepare_next(&mut rt, "review");
-    finish_private(&mut rt, &review, "review.txt", "<ACCEPT>");
-    complete_initial_delivery(&mut rt);
+    complete_review(&mut rt);
 
     rt.intervene("review", "Explain your verdict").unwrap();
     let question = prepare_next(&mut rt, "review");

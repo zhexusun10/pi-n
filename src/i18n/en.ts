@@ -587,6 +587,8 @@ export const en: Record<string, string> = {
   "完成（已截断）": "Completed (Truncated)",
   "后台": "Background",
   "扩展状态": "Extension status",
+  "隐藏扩展状态": "Hide extension status",
+  "固定扩展状态": "Pin extension status",
   "无法确认扩展是否收到按键。": "Could not confirm key delivery to the extension.",
   "重新加载扩展界面": "Reload extension UI",
   "扩展状态暂时无法更新，正在重试。": "Extension status is temporarily unavailable. Retrying.",

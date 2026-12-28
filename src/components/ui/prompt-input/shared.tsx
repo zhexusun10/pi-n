@@ -167,7 +167,7 @@ export function measureComposerSnapshot(
   const rect = element.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return null;
   const send = element.querySelector<HTMLButtonElement>(".prompt-box-send-btn");
-  const controls = element.querySelector(".prompt-box-model-controls");
+  const controls = element.querySelector(".prompt-box-model-picker");
   const slot = element.querySelector(".prompt-box-mode-slot");
   const selector = slot?.querySelector(".prompt-box-mode-selector");
   return {

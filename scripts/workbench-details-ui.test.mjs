@@ -651,6 +651,10 @@ test("working indicator and footer controls follow the message stream bottom ins
     await page.locator(".workspace-details > .working-indicator").waitFor();
     await page.waitForFunction(() => document.querySelector('[data-testid="workspace-changes-trigger"]')?.textContent?.includes("3 个文件变更"));
     await page.waitForTimeout(80);
+    const workingColor = await page.locator(".workspace-details > .working-indicator").evaluate(el => getComputedStyle(el).color);
+    const footerColors = await page.locator(".workspace-details-summary .workspace-details-trigger").evaluateAll(
+      buttons => buttons.map(button => getComputedStyle(button).color));
+    assert.deepEqual(footerColors, [workingColor, workingColor, workingColor]);
     // Branch status lives on the active workspace card, not in the footer.
     assert.equal(await page.locator('.workspace-branch-trigger').count(), 0);
     const card = page.locator('.project-workspace-item.active');

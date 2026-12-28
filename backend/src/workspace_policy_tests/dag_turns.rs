@@ -473,6 +473,7 @@ fn dag_turn_revised_opening_pause_requires_evidence_from_the_new_session() {
         })
         .unwrap();
         if active {
+            record_session(&rt, &revised.execution);
             rt.emit(EventKind::Output {
                 execution_id: revised.execution.id.clone(),
                 text: "{\"type\":\"tool_execution_start\",\"toolName\":\"bash\"}\n".into(),
@@ -487,7 +488,7 @@ fn dag_turn_revised_opening_pause_requires_evidence_from_the_new_session() {
         let retry = rt.jobs().unwrap().remove(0);
         assert_eq!(retry.execution.session_id, revised.execution.session_id);
         assert_eq!(retry.initial_recovery, !active);
-        assert_eq!(retry.continuation, active);
+        assert_eq!(retry.is_continuation(), active);
         if active {
             assert!(retry.task.is_empty());
         } else {
@@ -520,7 +521,7 @@ fn persist_shared_opening(rt: &mut Runtime, job: &Job) -> PathBuf {
     let header = serde_json::json!({"type":"session", "version":3, "piNFormat":1,
         "piNRunId":rt.state.run_id, "id":e.session_id, "cwd":e.worktree});
     let turn = serde_json::json!({"type":"message", "id":"opening", "parentId":null,
-        "message":{"role":"user", "content":content, "timestamp":e.started_at}});
+        "message":{"role":"user", "content":content, "timestamp":e.started_at,"piNTurnId":job.turn_id()}});
     fs::write(&file, format!("{header}\n{turn}\n")).unwrap();
     rt.emit(EventKind::Output {
         execution_id: e.id.clone(),
@@ -571,7 +572,7 @@ fn compile_audit_interrupted_opening_before_pi_creates_the_session() {
     rt.state = rt.store.load(&rt.state.run_id).unwrap();
     rt.resume_node("worker").unwrap();
     let retry = rt.jobs().unwrap().remove(0);
-    assert!(retry.initial_recovery && !retry.continuation);
+    assert!(retry.initial_recovery && !retry.is_continuation());
     assert_eq!(retry.task, first.task);
     assert_eq!(retry.images, first.images);
 }
@@ -591,7 +592,13 @@ fn compile_audit_prepared_followup() {
         rt.intervene_with_images("worker", &first.task, Some(vec![opening_image()]))
             .unwrap();
         if unreadable_at_bind {
-            fs::write(&file, format!("{history}{{")).unwrap();
+            let count = rt.state.executions.len();
+            let broken = format!("{history}{{");
+            fs::write(&file, &broken).unwrap();
+            assert!(rt.jobs().is_err(), "do not claim an input without a readable cursor");
+            assert_eq!(rt.state.executions.len(), count);
+            assert_eq!(fs::read_to_string(&file).unwrap(), broken);
+            fs::write(&file, &history).unwrap();
         }
         let second = rt.jobs().unwrap().remove(0);
         assert_eq!(first.execution.session_id, second.execution.session_id);
@@ -613,7 +620,7 @@ fn compile_audit_prepared_followup() {
             if delivered {
                 // A user entry can be durable even when Output has not flushed.
                 let user = serde_json::json!({"type":"message","id":"next","parentId":"info",
-                    "message":{"role":"user","content":second.task}});
+                    "message":{"role":"user","content":second.task,"piNTurnId":second.turn_id()}});
                 history.push_str(&format!("{user}\n"));
             }
             fs::write(&file, &history).unwrap();
@@ -626,7 +633,7 @@ fn compile_audit_prepared_followup() {
         rt.pause(false).unwrap();
         let retry = rt.jobs().unwrap().remove(0);
         assert_eq!(retry.execution.session_id, first.execution.session_id);
-        assert_eq!(retry.continuation, delivered);
+        assert_eq!(retry.is_continuation(), delivered);
         if delivered {
             assert!(retry.task.is_empty() && retry.images.is_none());
         } else {
@@ -673,10 +680,10 @@ fn compile_audit_prepared_pause_followup() {
     // A late Pi append after settlement still wins over the retry decision.
     pause_prepared_opening(&mut rt, &retry);
     let user = serde_json::json!({"type":"message","id":"late","parentId":"opening",
-        "message":{"role":"user","content":retry.task}});
+        "message":{"role":"user","content":retry.task,"piNTurnId":retry.turn_id()}});
     fs::write(file, format!("{}{user}\n", String::from_utf8(old).unwrap())).unwrap();
     let again = rt.jobs().unwrap().remove(0);
-    assert!(again.continuation && again.task.is_empty());
+    assert!(again.is_continuation() && again.task.is_empty());
 }
 
 #[test]
@@ -724,7 +731,7 @@ fn check_feedback_interruption(has_file: bool, delivered: bool, late: bool) {
         let mut history = format!("{header}\n");
         if delivered {
             let user = serde_json::json!({"type":"message","id":"child","parentId":null,
-                "message":{"role":"user","content":child.task}});
+                "message":{"role":"user","content":child.task,"piNTurnId":child.turn_id()}});
             history.push_str(&format!("{user}\n"));
         }
         fs::write(file, history).unwrap();
@@ -785,12 +792,12 @@ fn dag_turn_revised_opening_edit_pause_checks_delivery_on_the_edited_branch() {
         if delivered {
             // Pi persisted the user message, but no output made it into the Run log.
             append(serde_json::json!({"type":"message","id":"replacement",
-                "message":{"role":"user","content":edited.task,"timestamp":edited.execution.started_at}}));
+                "message":{"role":"user","content":edited.task,"timestamp":edited.execution.started_at,"piNTurnId":edited.turn_id()}}));
         }
         pause_prepared_opening(&mut rt, &edited);
         let retry = rt.jobs().unwrap().remove(0);
         assert_eq!(retry.execution.session_id, edited.execution.session_id);
-        assert_eq!(retry.continuation, delivered);
+        assert_eq!(retry.is_continuation(), delivered);
         if delivered {
             assert!(retry.task.is_empty() && retry.images.is_none());
         } else {
@@ -803,7 +810,7 @@ fn dag_turn_revised_opening_edit_pause_checks_delivery_on_the_edited_branch() {
         append(serde_json::json!({"type":"session_info","name":"Worker","id":"info"}));
         pause_prepared_opening(&mut rt, &retry);
         let again = rt.jobs().unwrap().remove(0);
-        assert_eq!(again.continuation, delivered);
+        assert_eq!(again.is_continuation(), delivered);
         assert_eq!(again.task, retry.task);
         assert_eq!(again.images, retry.images);
     }
@@ -931,6 +938,7 @@ fn dag_turn_recovery_after_prepared_replays_only_an_unstarted_task() {
             .unwrap();
         }
         if active {
+            record_session(&rt, &job.execution);
             rt.emit_outputs(vec![EventKind::Output {
                 execution_id: job.execution.id.clone(),
                 text: "{\"type\":\"tool_execution_start\",\"toolName\":\"bash\"}\n".into(),
@@ -945,7 +953,7 @@ fn dag_turn_recovery_after_prepared_replays_only_an_unstarted_task() {
         assert_eq!(retry.execution.worktree, job.execution.worktree);
         assert_eq!(retry.execution.session_id, job.execution.session_id);
         assert_eq!(retry.initial_recovery, !active);
-        assert_eq!(retry.continuation, active);
+        assert_eq!(retry.is_continuation(), active);
         if active {
             assert!(retry.task.is_empty(), "do not repeat a consumed task");
         } else {
@@ -963,6 +971,7 @@ fn dag_turn_recovery_restart_between_retry_request_and_dispatch() {
         if followup {
             let mut first = rt.jobs().unwrap().remove(0);
             prepare_private(&mut rt, &mut first);
+            record_session(&rt, &first.execution);
             finish_private(&mut rt, &first, "first.txt", "");
             assert!(rt.jobs().unwrap().is_empty());
             deliver_batch(&mut rt);
@@ -1252,7 +1261,7 @@ fn dag_turn_edit_of_blocked_standalone_reviewer_stays_standalone() {
         assert_eq!(edited.task, "Explain briefly");
         assert!(rt.state.is_standalone(&edited.execution));
         assert!(!edited.feedback_source && !edited.source_direct);
-        assert!(edited.history_edit && !edited.initial_recovery && !edited.continuation);
+        assert!(edited.history_edit && !edited.initial_recovery && !edited.is_continuation());
         assert!(edited.writer_seal.is_some());
         assert_review_fork(&edited, &review);
         if repeat {
@@ -1270,7 +1279,7 @@ fn dag_turn_edit_of_blocked_standalone_reviewer_stays_standalone() {
             assert_eq!(retry.execution.worktree, edited.execution.worktree);
             assert_eq!(retry.task, edited.task);
             assert!(rt.state.is_standalone(&retry.execution));
-            assert!(!retry.feedback_source && !retry.initial_recovery && !retry.continuation);
+            assert!(!retry.feedback_source && !retry.initial_recovery && !retry.is_continuation());
             assert_eq!(retry.writer_seal, edited.writer_seal);
             edited = retry;
         }
@@ -1332,8 +1341,14 @@ fn dag_turn_blocked_edit_requires_the_same_writer_and_one_bound_claim() {
 
     // Neither an older unsealed failure nor a contrary durable cause
     // authorizes a tip edit, even with identical display text.
+    let seal = rt.state.events.iter_mut().find_map(|e| match &mut e.kind {
+        EventKind::NodeInputDeferred { execution_id, writer_seal } if execution_id == id => Some(writer_seal),
+        _ => None,
+    }).unwrap();
+    assert!(seal.take().is_some());
+    reject(&mut rt, QUESTION);
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
     for (field, replacement) in [
-        ("preflight_writer_seal", None),
         ("failure_kind", None),
         ("failure_kind", Some("session_start")),
     ] {
@@ -1389,8 +1404,8 @@ fn dag_turn_blocked_edit_cannot_abandon_progress_during_drain() {
     let question = blocked_question(&mut rt, &review);
     let writer = rt.state.node_edit_writer("review").unwrap();
     let seal = rt.state.events.iter().find_map(|event| match &event.kind {
-        EventKind::Failed { execution_id: Some(id), error, .. } if id == &question.execution.id =>
-            error.blocked_writer_seal().copied(),
+        EventKind::NodeInputDeferred { execution_id, writer_seal }
+            if execution_id == &question.execution.id => *writer_seal,
         _ => None,
     }).unwrap();
     let log = rt.store.execution_log_page(&rt.state.run_id, &review.execution.id, 0, usize::MAX).unwrap();

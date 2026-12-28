@@ -41,6 +41,16 @@ fn events_and_checkpoints_share_bytes_without_changing_replay_or_image_metadata(
     let path = dir.path().join("events.sqlite");
     let mut store = Store::open(&path).unwrap();
     let mut live = state("a");
+    store.append(&mut live, EventKind::Created {
+        goal: "test".into(),
+        graph: crate::model::Graph {
+            nodes: vec![crate::model::Node { id: "task".into(), task: "test".into(), isolated_workspace: None }],
+            edges: vec![],
+        },
+        config: Default::default(),
+        planning_id: None,
+        planning: None,
+    }).unwrap();
     store.append(&mut live, routed("first")).unwrap();
     let mut inline = image("small");
     inline.data = "piNImageBlob".into();
@@ -49,12 +59,23 @@ fn events_and_checkpoints_share_bytes_without_changing_replay_or_image_metadata(
             &mut live,
             vec![
                 EventKind::NodeInputBound {
+                    node: "task".into(),
+                    turn_id: uuid::Uuid::new_v4(),
+                    channel: crate::model::NodeChannel::User,
                     execution_id: "attempt".into(),
                     replay_of: None,
                     session_bytes: None,
                     literal_slash: false,
                     instruction: "hello".into(),
                     images: Some(vec![image("second"), inline]),
+                },
+                EventKind::Started {
+                    execution: serde_json::from_value(serde_json::json!({
+                        "id":"attempt", "node":"task", "revision":1, "attempt":1, "sessionId":"session",
+                        "worktree":"/repo", "before":"base", "status":"running", "startedAt":1
+                    })).unwrap(),
+                    message_sequences: Some(vec![]),
+                    fresh_restart: true,
                 },
                 EventKind::QueueWithdrawalRecorded {
                     request_id: "withdraw".into(),

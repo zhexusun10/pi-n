@@ -62,6 +62,148 @@ for (const mode of ["serial", "node"]) {
   });
 }
 
+test("Markdown links use the node's own change scope for lookup and diff", async () => {
+  const text = "legacy.ts other.ts";
+  const content = JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } }) + "\n";
+  const bytes = Buffer.byteLength(content);
+  const diffs = [];
+  const { page, context, errors } = await fixture(`node&settled=1&bytes=${bytes}`, undefined,
+    body => changesResult(body.executionIds ? ["src/legacy.ts"] : ["other.ts"]),
+    body => ({ runId: body.runId, executionId: body.executionId, startOffset: 0, nextOffset: bytes, totalBytes: bytes,
+      complete: true, status: "completed", content }), "networkidle",
+    body => { diffs.push(body); return defaultDiffFor(body); });
+  try {
+    await page.route("**/api/get_workspace_file_preview", route => route.fulfill({ json: { result: {
+      path: route.request().postDataJSON().path, content: "not changed here",
+    } } }));
+    const links = page.locator(".markdown-file-link");
+    await links.first().click();
+    await expect(page.getByTestId("changed-file-diff")).toBeInViewport();
+    assert.partialDeepStrictEqual(diffs.at(-1), { path: "src/legacy.ts", executionIds: ["execution"] });
+    await links.last().click();
+    await expect(page.getByTestId("workspace-file-preview")).toContainText("not changed here");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("Markdown references reveal the matching conversation diff, including another page, without previewing", async () => {
+  const paths = [...Array.from({ length: 65 }, (_, i) => `src/a${100 + i}.ts`), "src/target.ts"];
+  const previews = [];
+  const { page, context, errors } = await fixture("planner&cards=1", undefined, () => changesResult(paths));
+  try {
+    await page.route("**/api/get_workspace_file_preview", route => {
+      const { path } = route.request().postDataJSON();
+      previews.push(path);
+      return route.fulfill({ json: { result: { path, content: "unmodified" } } });
+    });
+    await page.evaluate(() => window.changesAudit.setPlannerItems([
+      { id: "ref", type: "text", role: "assistant", status: "success",
+        content: "src/a159.ts [Target](/project/src/target.ts#L5) `target.ts` [Outside](/elsewhere/src/target.ts)" },
+    ]));
+    const links = page.locator(".markdown-file-link");
+    await links.first().click();
+    const panel = page.getByTestId("workspace-changes-panel");
+    const row = panel.locator('[data-file-path="src/a159.ts"]');
+    await expect(row.getByTestId("changed-file-diff")).toBeInViewport({ ratio: 0.7 });
+    await row.locator(".changed-file-row").click();
+    await expect(row.getByTestId("changed-file-diff")).toHaveCount(0);
+    await links.first().press("Enter");
+    await expect(row.getByTestId("changed-file-diff")).toBeVisible();
+    const target = panel.locator('[data-file-path="src/target.ts"]');
+    for (const index of [1, 2]) {
+      await links.nth(index).click();
+      await expect(target.getByTestId("changed-file-diff")).toBeInViewport();
+      await expect(row.locator(".changed-file-row")).toHaveAttribute("aria-expanded", "true");
+      await target.locator(".changed-file-row").click();
+    }
+    assert.deepEqual(previews, []);
+    await expect(panel.getByTestId("changed-file-item")).toHaveCount(60);
+    await panel.getByTestId("workspace-changes-load-more").click();
+    await expect.poll(() => filePaths(page)).toEqual(paths);
+    await links.last().click();
+    await expect(page.getByTestId("workspace-file-preview")).toContainText("unmodified");
+    assert.deepEqual([...new Set(previews)], ["/elsewhere/src/target.ts"]);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("A later Markdown click supersedes an in-flight lookup and removed off-page rows disappear", { timeout: 20_000 }, async () => {
+  const prefix = Array.from({ length: 60 }, (_, i) => `src/a${100 + i}.ts`);
+  let tail = "src/last.ts";
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { page, context, errors } = await fixture("planner&cards=1", undefined, async body => {
+    if (body.offset > 0) {
+      started.resolve();
+      await release.promise;
+    }
+    return changesResult([...prefix, tail]);
+  });
+  try {
+    await page.evaluate(() => window.changesAudit.setPlannerItems([
+      { id: "ref", type: "text", role: "assistant", status: "success", content: "src/last.ts src/a100.ts" },
+    ]));
+    const links = page.locator(".markdown-file-link");
+    await links.first().click();
+    await started.promise;
+    await links.last().click();
+    const panel = page.getByTestId("workspace-changes-panel");
+    const first = panel.locator('[data-file-path="src/a100.ts"]');
+    const last = panel.locator('[data-file-path="src/last.ts"]');
+    await expect(first.getByTestId("changed-file-diff")).toBeVisible();
+    release.resolve();
+    await expect(last).toHaveCount(0);
+    await links.first().click();
+    await expect(last.getByTestId("changed-file-diff")).toBeVisible();
+    tail = "src/replacement.ts";
+    await page.evaluate(() => window.changesAudit.update());
+    await expect(last).toHaveCount(0);
+    await expect(first.getByTestId("changed-file-diff")).toBeVisible();
+    assert.deepEqual(errors, []);
+  } finally { release.resolve(); await context.close(); }
+});
+
+test("File preview and diffs share compact typography and wrap long lines automatically", async () => {
+  const source = '\tconst title = "文件预览"; // ' + "abcdefghij".repeat(14);
+  const { page, context, errors } = await fixture("planner&cards=1", undefined,
+    () => changesResult(["src/other.ts"]), undefined, "networkidle",
+    body => ({ ...defaultDiffFor(body), lines: [{ kind: "added", text: source }] }));
+  try {
+    await page.route("**/api/get_workspace_file_preview", route => route.fulfill({ json: { result: {
+      path: "src/sample.ts", content: Array(500).fill(source).join("\n"),
+    } } }));
+    await page.evaluate(() => window.changesAudit.setPlannerItems([
+      { id: "ref", type: "text", role: "assistant", status: "success", content: "[Sample](src/sample.ts#L320)" },
+    ]));
+    await page.getByRole("link", { name: "Sample (line 320)" }).click();
+    const preview = page.getByTestId("workspace-file-preview");
+    const typography = el => {
+      const { fontFamily, fontSize, lineHeight, fontWeight } = getComputedStyle(el);
+      return { fontFamily, fontSize, lineHeight, fontWeight };
+    };
+    const body = await page.locator(".markdown-content p").filter({ hasText: "Sample" }).first().evaluate(typography);
+    const codeStyle = { ...body, fontSize: "13px", lineHeight: "20px" };
+    async function expectWrappedLine(panel, line) {
+      const box = panel.getByTestId("changed-file-diff");
+      const code = box.locator(line).locator(".diff-line-code");
+      await expect(code).toBeInViewport();
+      assert.deepEqual(await code.evaluate(typography), codeStyle);
+      await expect(code).toHaveCSS("tab-size", "4");
+      assert.equal(await code.textContent(), source);
+      await expect(code.locator(".diff-tok-keyword")).toHaveText("const");
+      assert.ok(await box.evaluate(el => el.scrollWidth === el.clientWidth));
+      assert.ok((await code.boundingBox()).height > parseFloat(codeStyle.lineHeight));
+    }
+    await expectWrappedLine(preview, '[aria-current="location"]');
+    await expect(preview.getByRole("button", { name: "Wrap lines" })).toHaveCount(0);
+    await preview.getByRole("button", { name: "File changes" }).click();
+    const panel = page.getByTestId("workspace-changes-panel");
+    await panel.locator(".changed-file-row").click();
+    await expectWrappedLine(panel, ".diff-line-added");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("Markdown links use destination icons and hover underlines even with a black accent", async () => {
   const { page, context, errors } = await fixture("planner&cards=1");
   try {
@@ -117,7 +259,7 @@ test("Markdown links use destination icons and hover underlines even with a blac
 });
 
 test("Planner file preview retries in place and closes back to the conversation on narrow screens", async () => {
-  const { page, context, errors } = await fixture("planner&cards=1", { width: 660, height: 760 });
+  const { page, context, errors } = await fixture("planner&cards=1", { width: 660, height: 760 }, () => changesResult([]));
   try {
     let request;
     await page.route("**/api/get_workspace_file_preview", async route => {
@@ -947,7 +1089,10 @@ test("serial node selection does not capture or restore the conversation scroll 
 for (const mode of ["serial", "planner", "node", "merger"]) test(`${mode}: README and CHANGELOG lead Markdown files before the visible row limit`, async () => {
   const code = Array.from({ length: 60 }, (_, i) => `a/${String(i).padStart(2, "0")}.ts`);
   const docs = ["readme.MD", ".gitignore", "CHANGELOG.md", "docs/README.zh-CN.md", "docs/Changelog", "b.md", "guides/z.MARKDOWN", "index.mdx"];
-  const paths = [...code, "changelog.ts", ...docs.toReversed()];
+  // The backend ranks before paging. Shuffle within its first page so the
+  // UI still has to rank the documents, but never invents unseen rows.
+  const split = 60 - docs.length;
+  const paths = [...code.slice(0, split), ...docs.toReversed(), ...code.slice(split), "changelog.ts"];
   const { page, context, errors } = await fixture(mode, undefined, () => changesResult(paths));
   try {
     await page.getByTestId("workspace-changes-trigger").click();

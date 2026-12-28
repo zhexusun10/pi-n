@@ -7,7 +7,6 @@ import {
   availableCatalogModels,
   normalizeModelThinkingLevels,
   roleModelConfig,
-  thinkingLevelLabel,
   updateRoleModelConfig,
 } from "../../modelConfig";
 import { ComposerModels } from "../../services/composerCommands";
@@ -817,7 +816,7 @@ export default function ComposerModelMenu({
                       className={`composer-thinking-item${isSelectedLevel ? " is-selected" : ""}`}
                       onClick={event => { void handleSelect(submenuEntry.key, level, event.detail === 0); }}
                     >
-                      <span>{thinkingLevelLabel(level)}</span>
+                      <span>{level}</span>
                       {isSelectedLevel && (
                         <Check size={13} className="composer-thinking-item-check" aria-hidden="true" />
                       )}

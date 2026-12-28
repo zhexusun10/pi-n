@@ -88,6 +88,8 @@ pub struct Job {
     pub require_parent_heads: bool,
     pub config: Config,
     pub task: String,
+    /// Authoritative prompt/continuation choice. No overlapping flags.
+    dispatch: input::Dispatch,
     pub literal_slash: bool,
     pub images: Option<Vec<ImageAttachment>>,
     pub resume_execution_id: Option<String>,
@@ -110,8 +112,6 @@ pub struct Job {
     /// A replacement or replay must still see the writer whose tip was verified.
     writer_seal: Option<[u8; 20]>,
     pub feedback_source: bool,
-    /// Bound user turn whose delivery must be reconciled with Pi's session.
-    pub feedback_delivery_id: Option<String>,
     pub source_direct: bool,
     /// Source input for new work, or the retained prepared input when resuming
     /// a paused private writer after other branches advanced the Run baseline.
@@ -121,9 +121,6 @@ pub struct Job {
     pub environment_previous: Option<crate::environment::CompositeResult>,
     pub previous_environment_launch: Option<String>,
     pub preserve_failed_environment: bool,
-    /// Resume the existing Pi session through its public continuation boundary
-    /// rather than sending the original task again.
-    pub continuation: bool,
     /// The previous attempt never persisted a Pi conversation (an explicitly
     /// paused preparation, or a startup failure before Pi created its session).
     /// Send the initial task, but retain the selected workspace and session slot.
@@ -554,8 +551,7 @@ impl Runtime {
                 }
             }
         }
-        if let EventKind::Failed { node, execution_id: Some(id), error, output_bytes, .. } = &mut kind {
-            self.settle_node_input(node, id, *output_bytes, error);
+        if let EventKind::Failed { execution_id: Some(id), error, .. } = &kind {
             // A late checkout denial and its scheduling barrier must replay
             // together. Do not replace a user pause or a publication lifecycle.
             if error.kind() == FailureKind::WorkspaceDisk && !self.state.paused
@@ -670,6 +666,7 @@ impl Runtime {
         baselines: Option<&mut crate::file_changes::DeferredBaselines>,
         options: crate::store::CommitOptions<'_>,
     ) -> Result<(), String> {
+        let events = self.with_input_decisions(events)?;
         let events = engine::mailbox::with_delivery_evidence(&self.state, events);
         let mut has_non_output = false;
         let mut targets = BTreeMap::<String, (usize, bool)>::new();

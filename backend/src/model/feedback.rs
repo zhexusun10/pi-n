@@ -79,6 +79,33 @@ impl NodeState {
 }
 
 impl Snapshot {
+    /// Identify claims that an invalidation can put back in the queue.
+    /// A removed reviewer can withdraw a repair even when its upstream
+    /// target is outside the graph revision's downstream invalidation set.
+    pub(crate) fn restoring_claims(&self, event: &EventKind) -> Vec<&Execution> {
+        let (scope, retained, revision) = match event {
+            EventKind::Invalidated { nodes, target, source_direct: false, .. } =>
+                (nodes, Some(target), None),
+            EventKind::GraphRevised { graph, invalidated, .. } =>
+                (invalidated, None, graph.as_ref()),
+            EventKind::ManualGraphRevised { graph, invalidated, .. }
+            | EventKind::DraftEdited { graph, invalidated: Some(invalidated), .. } =>
+                (invalidated, None, Some(graph)),
+            _ => return Vec::new(),
+        };
+        self.nodes.iter().filter_map(|(name, node)| {
+            if node.feedback_claims.is_empty() || retained == Some(name) {
+                return None;
+            }
+            let withdrawn = revision.is_some_and(|graph| node.feedback_inputs.keys().any(|id| {
+                self.turn_execution(id).is_some_and(|source| {
+                    scope.contains(&source.node) || !graph.nodes.iter().any(|n| n.id == source.node)
+                })
+            }));
+            if withdrawn || scope.contains(name) { self.latest_attempt(name) } else { None }
+        }).collect()
+    }
+
     /// A private repair can include files from a reverse edge, even though
     /// publication only names the repaired head. Preserve those origins on
     /// later edits of the same unpublished result as well.

@@ -110,7 +110,7 @@ if (continuation || followup) {
   fs.writeFileSync(`partial-${name}.txt`,'recovered');
 }
 if (!continuation) {
-  fs.appendFileSync(sessionFile, JSON.stringify({type:'message',id:crypto.randomUUID(),parentId:null,timestamp:new Date().toISOString(),message:{role:'user',piNFeedbackId:frame?.deliveryId,content:[{type:'text',text:task.trim()}],timestamp:Date.now()}})+'\n');
+  fs.appendFileSync(sessionFile, JSON.stringify({type:'message',id:crypto.randomUUID(),parentId:null,timestamp:new Date().toISOString(),message:{role:'user',piNFeedbackId:frame?.kind==='feedback'?frame.turnId:undefined,piNTurnId:frame?.kind==='nodeTurn'?frame.turnId:undefined,content:[{type:'text',text:task.trim()}],timestamp:Date.now()}})+'\n');
 }
 if (['root','join'].includes(name) && fs.existsSync(path.join(control, 'external-edits'))) {
   if (name === 'root' && fs.readFileSync('base.txt', 'utf8') !== 'before dispatch') throw Error('source edit before dispatch was lost');

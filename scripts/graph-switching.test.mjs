@@ -773,13 +773,13 @@ for (const reducedMotion of ["no-preference"]) {
             const slot = !homeActive && box.querySelector(".prompt-box-mode-slot");
             const selector = slot && slot.querySelector(".prompt-box-mode-selector");
             const sendLeft = box.querySelector(".prompt-box-send-btn").getBoundingClientRect().left;
-            const controls = box.querySelector(".prompt-box-model-controls");
-            const picker = box.querySelector(".prompt-box-model-picker").getBoundingClientRect();
-            const fast = box.querySelector(".prompt-box-fast-toggle");
+            const picker = box.querySelector(".prompt-box-model-picker");
+            const trigger = picker.querySelector(".prompt-box-model-trigger").getBoundingClientRect();
+            const fast = picker.querySelector(".prompt-box-fast-toggle");
             window.homeToNoGraphFrames.push({
-              pickerGap: sendLeft - picker.right,
-              pickerLayout: controls.offsetLeft + controls.offsetWidth,
-              fastGap: fast && picker.left - fast.getBoundingClientRect().right,
+              pickerGap: sendLeft - trigger.right,
+              pickerLayout: picker.offsetLeft + picker.offsetWidth,
+              fastGap: fast && trigger.left - fast.getBoundingClientRect().right,
               fastOpacity: fast?.checkVisibility({ checkVisibilityCSS: true }) ? Number(getComputedStyle(fast).opacity) : 0,
               mode: slot ? { opacity: Number(getComputedStyle(slot).opacity), inert: slot.inert,
                 gap: sendLeft - selector.getBoundingClientRect().right,
@@ -804,7 +804,7 @@ for (const reducedMotion of ["no-preference"]) {
       await waitForComposerSettled(page, ".pane-bottom-chat .prompt-box-container");
       await page.locator(".pane-bottom-chat .prompt-box-mode-slot").waitFor({ state: "detached", timeout: 2000 });
       await page.waitForFunction(() => window.homeToNoGraphFrames.at(-1)?.fastOpacity === 1 &&
-        !document.querySelector(".pane-bottom-chat .prompt-box-model-controls").getAnimations().length);
+        !document.querySelector(".pane-bottom-chat .prompt-box-model-picker").getAnimations().length);
 
       const switchFrames = await page.evaluate(() => {
         window.sampleHomeToNoGraph = false;

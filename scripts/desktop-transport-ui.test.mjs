@@ -240,7 +240,7 @@ async function setupContext({
           if (cmd === "plugin:window|set_theme") {
             windowState.themes.push(args.value);
             if (windowState.failTheme) return Promise.reject("Native theme unavailable");
-            return Promise.resolve(null);
+            return window.__TEST_WINDOW__.pendingTheme?.promise ?? Promise.resolve(null);
           }
           if (cmd === "plugin:window|show") {
             windowState.showAttempts += 1;
@@ -1495,8 +1495,16 @@ test("Windows Mica titlebar exposes the native backdrop and keeps the canvas opa
     assert.equal(await bar.evaluate(el => getComputedStyle(el).backgroundColor), "rgba(0, 0, 0, 0)");
     assert.equal(await canvas.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(255, 255, 255)");
     assert.deepEqual(await themes(), [null], "OS changes must not pin the window to a manual theme");
+
+    // Let the whole crossfade run before Windows acknowledges the new tint.
+    await page.emulateMedia({ reducedMotion: "no-preference", colorScheme: "light" });
+    await page.evaluate(() => { window.__TEST_WINDOW__.pendingTheme = Promise.withResolvers(); });
     await page.locator(".sidebar-theme-btn").click();
     await page.waitForFunction(() => window.__TEST_WINDOW__.state.themes.at(-1) === "dark");
+    await page.locator("html.dark:not(.theme-transition)").waitFor();
+    assert.equal(await bar.evaluate(el => getComputedStyle(el).backgroundColor), "rgba(0, 0, 0, 0)",
+      "the titlebar must stay transparent while the native tint is pending");
+    await page.evaluate(() => window.__TEST_WINDOW__.pendingTheme.resolve());
     await page.locator("html.dark[data-windows-theme-ready]").waitFor();
     assert.equal(await bar.evaluate(el => getComputedStyle(el).backgroundColor), "rgba(0, 0, 0, 0)");
     await page.reload();
@@ -1507,6 +1515,7 @@ test("Windows Mica titlebar exposes the native backdrop and keeps the canvas opa
     await page.evaluate(() => { window.__TEST_WINDOW__.state.failTheme = true; });
     await page.locator(".sidebar-theme-btn").click();
     await page.waitForFunction(() => window.__TEST_WINDOW__.state.themes.at(-1) === "light");
+    await page.locator("html:not([data-windows-theme-ready])").waitFor();
     assert.equal(await bar.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(255, 255, 255)", "fall back to an opaque bar on IPC failure");
     await page.evaluate(() => window.__TEST_WINDOW__.setFullscreen(true));
     await bar.waitFor({ state: "hidden" });

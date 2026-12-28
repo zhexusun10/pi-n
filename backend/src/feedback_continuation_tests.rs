@@ -144,7 +144,7 @@ fn feedback_continuation_keeps_memory_but_rebuilds_inputs_in_dependency_order() 
                 assert!(!job.task.contains("ORIGINAL"));
                 assert!(job.task.contains("fixture:"));
                 assert!(
-                    !job.continuation,
+                    !job.is_continuation(),
                     "append a new turn, not an interrupted old turn"
                 );
                 assert!(
@@ -221,7 +221,7 @@ fn feedback_continuation_pending_and_bound_message_survive_restart_and_retry() {
             .find(|job| job.execution.node == selected)
             .unwrap();
         assert_eq!(retry.task, expected, "the already bound message is durable");
-        assert!(!retry.initial_recovery && !retry.continuation);
+        assert!(!retry.initial_recovery && !retry.is_continuation());
         let anchor = if stopped { &related } else { &review };
         assert_eq!(retry.session_fork.as_ref().unwrap().id, anchor.execution.id);
         // Once the new session actually ran, retry continues it without another
@@ -254,7 +254,7 @@ fn feedback_continuation_pending_and_bound_message_survive_restart_and_retry() {
             .into_iter()
             .find(|job| job.execution.node == selected)
             .unwrap();
-        assert!(resumed.continuation);
+        assert!(resumed.is_continuation());
         assert!(resumed.task.is_empty());
         assert_eq!(
             resumed.resume_execution_id.as_deref(),
@@ -481,7 +481,7 @@ fn feedback_continuation_second_round_skips_only_an_unwritten_session_fork() {
             runtime
                 .emit(EventKind::Output {
                     execution_id: related.execution.id.clone(),
-                    text: "model already acted".into(),
+                    text: "{\"type\":\"tool_execution_start\"}\n".into(),
                 })
                 .unwrap();
         }

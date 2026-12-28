@@ -19,11 +19,13 @@ pub(crate) const TUI_EVENT: &str = "pi_n_tui";
 #[derive(Clone, Copy)]
 pub enum ExecutionInput<'a> {
     Text { text: &'a str, literal_slash: bool },
+    /// One logical node turn can outlive multiple worker attempts.
+    NodeTurn { text: &'a str, literal_slash: bool, turn_id: &'a str },
     /// User input and model-only guidance have separate provenance.
     PlannerRework { text: &'a str, literal_slash: bool, note: &'a str },
     /// Entirely host-authored. Never a user command or an editable turn.
     PlannerReview { text: &'a str },
-    Feedback { text: &'a str, delivery_id: &'a str },
+    Feedback { text: &'a str, delivery_id: &'a str, turn_id: &'a str },
     Continue,
 }
 
@@ -62,9 +64,10 @@ macro_rules! commands {
 }
 commands! {
     Text => "text" { text: text => "text", literal: flag => "literal" },
+    NodeTurn => "nodeTurn" { text: text => "text", literal: flag => "literal", turn_id: uuid => "turnId" },
     PlannerRework => "plannerRework" { text: text => "text", literal: flag => "literal", note: note => "note", request_id: queueId => "requestId" },
     PlannerReview => "plannerReview" { text: note => "text" },
-    Feedback => "feedback" { text: text => "text", delivery_id: uuid => "deliveryId" },
+    Feedback => "feedback" { text: text => "text", delivery_id: uuid => "deliveryId", turn_id: uuid => "turnId" },
     Continue => "continue" {},
     Queue => "queue" { text: text => "text", literal: flag => "literal", request_id: uuid => "requestId", planner: flag => "planner" },
     Withdraw => "withdraw" { request_id: uuid => "requestId" },
@@ -74,7 +77,7 @@ commands! {
     Editor => "editor" { id: uuid => "id", request: object => "request" },
     Tui => "tui" { request: object => "request" },
     ResidentCommand => "residentCommand" { text: text => "text" },
-    ResidentOpening => "residentOpening" { accept: flag => "accept" },
+    ResidentOpening => "residentOpening" { accept: flag => "accept", turn_id: queueId => "turnId" },
     Promote => "promote" { binding: object => "binding", opening: flag => "opening" },
 }
 

@@ -1123,7 +1123,9 @@ test('bundled /goal rechecks a Direct or Planner task before settling', { timeou
       ['review', 'planner', 'Review the work.', { kind: 'review' }, false],
     ]) {
       requests.length = 0;
-      const message = !context ? text : EXECUTION.prefix + JSON.stringify(context.kind === 'review'
+      const turnId = '12345678-1234-4123-8123-123456789abc';
+      const message = role === 'node' ? EXECUTION.prefix + JSON.stringify({ kind: 'nodeTurn', turnId, text, literal: false })
+        : !context ? text : EXECUTION.prefix + JSON.stringify(context.kind === 'review'
         ? { kind: 'plannerReview', text }
         : { kind: 'plannerRework', note, text, literal: !goal, requestId: null });
       const users = [], responses = [];
@@ -1157,6 +1159,7 @@ test('bundled /goal rechecks a Direct or Planner task before settling', { timeou
       assert.equal(saved.message.content[0].text, text);
       assert.deepEqual(saved.message.piNPlannerContext, context, name);
       assert.equal(saved.message.piNGoal, goal ? true : undefined, name);
+      assert.equal(saved.message.piNTurnId, role === 'node' ? turnId : undefined, name);
       assert.deepEqual(responses, ['started'], stderr);
       assert.equal(requests.length, goal ? 2 : 1, name + ': ' + stderr);
       for (const messages of requests) {
@@ -1414,8 +1417,16 @@ test('a resumed Pi session honors a replacement model while retaining its conver
     writeFileSync(join(agent, 'models.json'), JSON.stringify({ providers: {
       'original-audit': provider('old'), 'replacement-audit': provider('new'),
     } }));
-    await run('original-audit/old', 'Original task');
-    await run('replacement-audit/new', 'Continue task');
+    const ids = ['11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222'];
+    const turn = (text, turnId) => EXECUTION.prefix + JSON.stringify({ kind: 'nodeTurn', text, literal: false, turnId });
+    await run('original-audit/old', turn('Original task', ids[0]));
+    await run('replacement-audit/new', turn('Continue task', ids[1]));
+    const file = readdirSync(sessions).find(name => name.endsWith('.jsonl'));
+    const entries = readFileSync(join(sessions, file), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(entries.filter(e => e.message?.role === 'user').map(e => e.message.piNTurnId), ids);
+    for (const request of requests) {
+      assert.doesNotMatch(JSON.stringify(request.messages), /piNTurnId|pi-n-v1:/);
+    }
     assert.equal(requests.length, 2);
     assert.equal(requests[0].model, 'old');
     assert.equal(requests[1].model, 'new');

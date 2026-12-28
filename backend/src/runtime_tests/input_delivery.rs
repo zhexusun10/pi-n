@@ -47,7 +47,7 @@ fn fail(rt: &mut Runtime, job: &Job, error: ExecutionFailure) {
 fn rejection(rt: &mut Runtime, text: &str) -> Job {
     rt.intervene("task", text).unwrap();
     let job = rt.jobs().unwrap().remove(0);
-    fail(rt, &job, ExecutionFailure::rejected_prompt(AUTH.into()));
+    fail(rt, &job, ExecutionFailure::provider(AUTH.into()));
     job
 }
 
@@ -55,6 +55,304 @@ fn resume(rt: &mut Runtime) -> Job {
     rt.state = rt.store.load(&rt.state.run_id).unwrap();
     rt.resume_node("task").unwrap();
     rt.jobs().unwrap().remove(0)
+}
+
+#[test]
+fn prepared_direct_followup_survives_repeated_failures_before_prompt_dispatch() {
+    let (_temp, mut rt, file) = direct();
+    let history = fs::read_to_string(&file).unwrap();
+    let text = "the new question, not a continuation";
+    rt.intervene("task", text).unwrap();
+    let mut job = rt.jobs().unwrap().remove(0);
+    let session_id = job.execution.session_id.clone();
+    let turn = job.turn_id().unwrap().to_owned();
+    assert_ne!(job.execution.id, turn);
+    for _ in 0..3 {
+        rt.emit(EventKind::Prepared {
+            execution_id: job.execution.id.clone(),
+            head: String::new(),
+        }).unwrap();
+        // Force a local launch failure after Prepared without sending anything
+        // to Pi. The real transcript and the dispatch cursor remain intact.
+        let failure = crate::engine::run_pi_scoped(crate::engine::PiRequest {
+            role: crate::engine::PiRole::NodeAgent,
+            config: &job.config,
+            cwd: Path::new(&job.execution.worktree),
+            task: text.into(),
+            session_dir: &file, // A regular file cannot be a launch directory.
+            session_id: Some(&session_id),
+            extension: None,
+            tools: None,
+            thinking: None,
+            binding: crate::engine::ExecutionBinding {
+                run_id: Some(job.run_id.clone()),
+                execution_id: Some(job.execution.id.clone()),
+                ..Default::default()
+            },
+            system_prompt: None,
+            images: None,
+        }, |_| panic!("unexpected worker output"), None, None).unwrap_err();
+        rt.finish(&job.execution, Err(failure)).unwrap();
+        rt.jobs().unwrap();
+        let previous = job.execution.id;
+        assert!(rt.state.events.windows(2).any(|pair| matches!((&pair[0].kind, &pair[1].kind),
+            (EventKind::NodeInputDeferred { execution_id, .. },
+             EventKind::Failed { execution_id: Some(failed), .. })
+                if execution_id == &previous && failed == &previous)));
+        job = resume(&mut rt);
+        assert!(!job.is_continuation());
+        assert_eq!(job.task, text);
+        assert_eq!(job.execution.session_id, session_id);
+        assert_eq!(job.turn_id(), Some(turn.as_str()));
+        assert_ne!(job.execution.id, turn);
+        assert_eq!(rt.node_input_binding(&job.execution.id).unwrap().replay_of, Some(previous.as_str()));
+        assert_eq!(fs::read_to_string(&file).unwrap(), history);
+    }
+    finish_retained_turn(&mut rt, &job);
+    assert_eq!(fs::read_to_string(file).unwrap().matches(text).count(), 1);
+}
+
+#[test]
+fn direct_restart_recovers_a_bound_question_across_silent_failed_continues() {
+    for (gaps, delivered) in [(0, false), (1, false), (2, true)] {
+        let (_temp, mut rt, file) = direct();
+        let text = "a question after a completed answer";
+        rt.intervene("task", text).unwrap();
+        let first = rt.jobs().unwrap().remove(0);
+        let original = first.execution.clone();
+        let mut attempt = original.clone();
+        for i in 0..=gaps {
+            if i > 0 {
+                // A failed Continue has no new message claim or input binding.
+                rt.resume_node("task").unwrap();
+                attempt.id = Uuid::new_v4().to_string();
+                attempt.attempt += 1;
+                rt.emit(EventKind::Started {
+                    execution: attempt.clone(),
+                    message_sequences: Some(vec![]),
+                    fresh_restart: false,
+                }).unwrap();
+            }
+            rt.emit(EventKind::Prepared {
+                execution_id: attempt.id.clone(),
+                head: String::new(),
+            }).unwrap();
+            rt.finish(&attempt, Err("launch stopped without a receipt".into())).unwrap();
+            rt.jobs().unwrap();
+        }
+        if delivered {
+            let history = fs::read_to_string(&file).unwrap();
+            let tip: serde_json::Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+            let row = json!({"type":"message","id":"late","parentId":tip["id"],
+                "message":{"role":"user","content":text,"piNTurnId":first.turn_id()}});
+            fs::write(&file, format!("{history}{row}\n")).unwrap();
+        }
+        let retry = resume(&mut rt);
+        assert_eq!(retry.is_continuation(), delivered);
+        if !delivered {
+            assert_eq!(retry.task, text);
+            assert!(retry.writer_seal.is_some());
+            let owner = rt.state.executions.iter().find(|e| e.id == original.id).unwrap();
+            assert_eq!(rt.input_replays(owner).last().unwrap().0.id, retry.execution.id);
+            finish_retained_turn(&mut rt, &retry);
+        }
+        assert_eq!(fs::read_to_string(file).unwrap().matches(text).count(), 1);
+    }
+}
+
+#[test]
+fn mismatched_receipt_never_authorizes_replay_or_an_empty_continue() {
+    for field in ["", ",\"piNTurnId\":\"wrong\"", ",\"piNTurnId\":\"a\",\"piNTurnId\":\"b\""] {
+        let (_temp, mut rt, file) = direct();
+        let first = rejection(&mut rt, "identical");
+        let history = fs::read_to_string(&file).unwrap();
+        let tip: serde_json::Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+        let row = format!(r#"{{"type":"message","id":"late","parentId":{},"message":{{"role":"user","content":"identical"{field}}}}}"#, tip["id"]);
+        let bytes = format!("{history}{row}\n");
+        fs::write(&file, &bytes).unwrap();
+        rt.state = rt.store.load(&rt.state.run_id).unwrap();
+        rt.resume_node("task").unwrap();
+        let err = rt.jobs().err().expect("ambiguous input must not dispatch");
+        assert!(err.contains("Cannot verify Pi input delivery"), "{err}");
+        assert_eq!(rt.state.executions.last().unwrap().id, first.execution.id);
+        assert_eq!(fs::read_to_string(file).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn feedback_tag_cannot_acknowledge_a_regular_user_turn() {
+    let (_tmp, mut rt, file) = direct();
+    let job = rejection(&mut rt, "question");
+    let history = fs::read_to_string(&file).unwrap();
+    let tip: serde_json::Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+    let wrong = json!({"type":"message","id":"wrong","parentId":tip["id"],
+        "message":{"role":"user","content":"question","piNFeedbackId":job.turn_id()}});
+    fs::write(&file, format!("{history}{wrong}\n")).unwrap();
+    rt.resume_node("task").unwrap();
+    assert!(rt.jobs().is_err(), "a different receipt kind cannot settle this turn");
+}
+
+#[test]
+fn delivered_turn_with_a_lost_receipt_cannot_continue_the_previous_answer() {
+    let (_tmp, mut rt, file) = direct();
+    let history = fs::read_to_string(&file).unwrap();
+    rt.intervene("task", "new question").unwrap();
+    let sent = rt.jobs().unwrap().remove(0);
+    record_pi_turn(&mut rt, &sent, "partial");
+    rt.finish(&sent.execution, Err("provider unavailable".into())).unwrap();
+    rt.jobs().unwrap();
+    fs::write(&file, &history).unwrap();
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    rt.resume_node("task").unwrap();
+    assert!(rt.jobs().is_err(), "lost evidence cannot authorize either resend or Continue");
+    assert_eq!(fs::read_to_string(file).unwrap(), history);
+}
+
+#[test]
+fn merged_input_keeps_its_own_receipt_identity_across_restart() {
+    let (_tmp, mut rt, file) = direct();
+    let first = rejection(&mut rt, "first");
+    rt.intervene("task", "second").unwrap();
+    let combined = rt.jobs().unwrap().remove(0);
+    assert_ne!(first.turn_id(), combined.turn_id());
+    fail(&mut rt, &combined, "not started".into());
+    let retry = resume(&mut rt);
+    assert_eq!(retry.turn_id(), combined.turn_id());
+    assert_eq!(retry.task, combined.task);
+    record_pi_turn(&mut rt, &retry, "partial");
+    rt.finish(&retry.execution, Err("stopped".into())).unwrap();
+    rt.jobs().unwrap();
+    let next = resume(&mut rt);
+    assert!(next.is_continuation() && next.task.is_empty());
+    assert!(next.writer_seal.is_some());
+    assert_eq!(fs::read_to_string(&file).unwrap().matches("second").count(), 1);
+}
+
+#[test]
+fn missing_pi_receipt_despite_recorded_model_activity_cannot_repeat_a_turn() {
+    let (_tmp, mut rt, file) = direct();
+    let history = fs::read_to_string(&file).unwrap();
+    rt.intervene("task", "side effect").unwrap();
+    let sent = rt.jobs().unwrap().remove(0);
+    record_pi_turn(&mut rt, &sent, "partial");
+    // The durable execution log saw the turn but the Pi writer was rolled
+    // back to exactly the previous tip before failure settlement.
+    fs::write(&file, &history).unwrap();
+    rt.finish(&sent.execution, Err("session write failed".into())).unwrap();
+    rt.jobs().unwrap();
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    rt.resume_node("task").unwrap();
+    assert!(rt.jobs().is_err(), "activity without its receipt is not a safe replay");
+    assert_eq!(fs::read_to_string(file).unwrap(), history);
+}
+
+#[test]
+fn a_late_receipt_for_the_original_does_not_acknowledge_a_new_queue_suffix() {
+    let (_tmp, mut rt, file) = direct();
+    let original = rejection(&mut rt, "first");
+    let history = fs::read_to_string(&file).unwrap();
+    rt.intervene("task", "second").unwrap();
+    let combined = rt.jobs().unwrap().remove(0);
+    assert!(combined.task.contains("first") && combined.task.contains("second"));
+    // The first writer appends after admission, before the worker verifies its seal.
+    let tip: serde_json::Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+    let user = json!({"type":"message","id":"late","parentId":tip["id"],
+        "message":{"role":"user","content":"first","piNTurnId":original.turn_id()}});
+    fs::write(&file, format!("{history}{user}\n")).unwrap();
+    fail(&mut rt, &combined, "writer changed".into());
+    assert!(rt.input_deferred(&combined.execution), "no receipt covers the second question");
+    assert_ne!(original.turn_id(), combined.turn_id());
+    rt.resume_node("task").unwrap();
+    assert!(rt.jobs().is_err(), "do not repeat the first question or drop the second");
+}
+
+#[test]
+fn restart_after_pi_append_reconciles_the_turn_without_a_worker_terminal() {
+    let (_temp, mut rt, file) = direct();
+    rt.intervene("task", "question").unwrap();
+    let job = rt.jobs().unwrap().remove(0);
+    rt.emit(EventKind::Prepared {
+        execution_id: job.execution.id.clone(), head: String::new(),
+    }).unwrap();
+    let history = fs::read_to_string(&file).unwrap();
+    let tip: serde_json::Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+    let row = json!({"type":"message","id":"user","parentId":tip["id"],
+        "message":{"role":"user","content":"changed by a plugin","piNTurnId":job.turn_id()}});
+    fs::write(&file, format!("{history}{row}\n")).unwrap();
+    let root = rt.root.clone();
+    drop(rt);
+    let mut rt = Runtime::open(&root).unwrap();
+    assert!(rt.state.events.iter().any(|event| matches!(&event.kind,
+        EventKind::NodeInputDelivered { execution_id } if execution_id == &job.execution.id)));
+    rt.pause(false).unwrap();
+    let next = rt.jobs().unwrap().remove(0);
+    assert!(next.is_continuation() && next.task.is_empty() && next.turn_id().is_none());
+}
+
+#[test]
+fn turn_projection_survives_every_checkpoint_and_payload_is_written_once() {
+    let (_tmp, mut rt, _) = direct();
+    let original = rejection(&mut rt, "keep this batch");
+    let retry = resume(&mut rt);
+    fail(&mut rt, &retry, "rejected again".into());
+    let last = resume(&mut rt);
+    assert_ne!(original.execution.id, retry.execution.id);
+    assert_eq!(original.turn_id(), last.turn_id());
+    assert_ne!(original.turn_id(), Some(original.execution.id.as_str()));
+    record_pi_turn(&mut rt, &last, "partial");
+    rt.finish(&last.execution, Err("after receipt".into())).unwrap();
+    rt.jobs().unwrap();
+    let continued = resume(&mut rt);
+    assert!(continued.is_continuation());
+    finish_prepared_turn(&mut rt, &continued, "");
+    let id = Uuid::parse_str(original.turn_id().unwrap()).unwrap();
+    assert_eq!(rt.state.events.iter().filter(|e| matches!(&e.kind,
+        EventKind::NodeInputBound { turn_id, .. } if *turn_id == id)).count(), 1);
+    assert_eq!(rt.state.events.iter().filter(|e| matches!(&e.kind,
+        EventKind::NodeInputRetried { turn_id, .. } if *turn_id == id)).count(), 2);
+    rt.store.check_replay_cuts(&rt.state, |cut, state| {
+        for attempt in [&original, &retry, &last] {
+            let input = state.turn_input(&attempt.execution.id).unwrap();
+            assert_eq!(input.turn_id, id, "cut {cut}");
+            assert_eq!(input.text, original.task);
+        }
+        assert!(state.turn_input(&continued.execution.id).is_none());
+        assert_eq!(state.node_turns.delivery(&last.execution.id), Some(&InputDelivery::Completed));
+    });
+}
+
+#[test]
+fn invalid_retry_cannot_rebind_a_different_turn_or_steal_its_payload() {
+    let (_tmp, mut rt, _) = direct();
+    let first = rejection(&mut rt, "first");
+    let count = rt.state.events.len();
+    let id = Uuid::parse_str(first.turn_id().unwrap()).unwrap();
+    let retry_events = |turn_id, node: &str| {
+        let mut execution = first.execution.clone_without_output();
+        execution.id = Uuid::new_v4().to_string();
+        execution.session_id = Uuid::new_v4().to_string();
+        let binding = EventKind::NodeInputRetried {
+            node: node.into(), turn_id, execution_id: execution.id.clone(),
+            replay_of: first.execution.id.clone(), session_bytes: Some(0),
+        };
+        vec![binding, EventKind::Started {
+            execution, message_sequences: Some(vec![]), fresh_restart: false,
+        }]
+    };
+    assert!(rt.emit(retry_events(id, "task").remove(0)).is_err());
+    assert!(rt.emit_outputs(retry_events(Uuid::new_v4(), "task")).is_err());
+    assert!(rt.emit_outputs(retry_events(id, "other")).is_err());
+    let mut competing = retry_events(id, "task");
+    competing.extend(retry_events(id, "task"));
+    assert!(rt.emit_outputs(competing).is_err());
+    let mut contradictory = retry_events(id, "task");
+    contradictory.insert(0, EventKind::NodeInputDelivered { execution_id: first.execution.id.clone() });
+    assert!(rt.emit_outputs(contradictory).is_err());
+    assert_eq!(rt.state.events.len(), count);
+    assert_eq!(rt.store.load(&rt.state.run_id).unwrap().events.len(), count);
+    let retry = resume(&mut rt);
+    assert_eq!(retry.turn_id(), first.turn_id());
+    assert_eq!(retry.task, first.task);
 }
 
 #[test]
@@ -82,7 +380,7 @@ fn provider_switch_replays_unread_input_and_edits_the_original_claim() {
     fail(
         &mut rt,
         &first,
-        ExecutionFailure::rejected_prompt(AUTH.into()),
+        ExecutionFailure::provider(AUTH.into()),
     );
     assert_eq!(
         rt.state.nodes["task"].failure_kind,
@@ -91,20 +389,20 @@ fn provider_switch_replays_unread_input_and_edits_the_original_claim() {
     let retry = resume(&mut rt);
     assert_eq!(retry.config.node_agent_settings().model, OLD);
     assert_eq!(retry.task, text);
-    assert!(!retry.continuation);
+    assert!(!retry.is_continuation());
     let mut config = rt.state.config.clone().unwrap();
     config.model = NEW.into();
     rt.update_node_models(&config).unwrap();
     fail(
         &mut rt,
         &retry,
-        ExecutionFailure::rejected_prompt("another rejection".into()),
+        ExecutionFailure::provider("another rejection".into()),
     );
 
     let last = resume(&mut rt);
     assert_eq!(last.config.node_agent_settings().model, NEW);
     assert_eq!(last.task, text);
-    assert!(last.literal_slash && !last.continuation && !last.initial_recovery);
+    assert!(last.literal_slash && !last.is_continuation() && !last.initial_recovery);
     assert_eq!(last.images, first.images);
     assert_eq!(last.execution.session_id, first.execution.session_id);
     finish_retained_turn(&mut rt, &last);
@@ -154,7 +452,7 @@ fn editing_an_unread_rejection_keeps_the_exact_previous_tip() {
     rt.state = rt.store.load(&rt.state.run_id).unwrap();
     let edited = rt.jobs().unwrap().remove(0);
     assert_eq!(edited.task, "different");
-    assert!(!edited.continuation && edited.writer_seal.is_some());
+    assert!(!edited.is_continuation() && edited.writer_seal.is_some());
 }
 
 #[test]
@@ -176,7 +474,7 @@ fn an_unread_opening_can_be_edited_with_only_a_pi_header() {
     fail(
         &mut rt,
         &job,
-        ExecutionFailure::rejected_prompt(AUTH.into()),
+        ExecutionFailure::provider(AUTH.into()),
     );
     rt.edit_node_message("task", &e.id, &job.task, "new opening", None)
         .unwrap();
@@ -223,18 +521,18 @@ fn a_saved_user_row_overrides_rejection_even_if_it_arrives_after_failure() {
         let (_temp, mut rt, file) = direct();
         let old = fs::read_to_string(&file).unwrap();
         let prior: serde_json::Value = serde_json::from_str(old.lines().last().unwrap()).unwrap();
-        let user = json!({"type":"message","id":"saved","parentId":prior["id"],
-            "message":{"role":"user","content":"followup"}});
-        let append = || fs::write(&file, format!("{old}{user}\n")).unwrap();
         rt.intervene("task", "followup").unwrap();
         let job = rt.jobs().unwrap().remove(0);
+        let user = json!({"type":"message","id":"saved","parentId":prior["id"],
+            "message":{"role":"user","content":"rewritten by extension","piNTurnId":job.turn_id()}});
+        let append = || fs::write(&file, format!("{old}{user}\n")).unwrap();
         if !late {
             append();
         }
         fail(
             &mut rt,
             &job,
-            ExecutionFailure::rejected_prompt(AUTH.into()),
+            ExecutionFailure::provider(AUTH.into()),
         );
         if late {
             append();
@@ -243,18 +541,28 @@ fn a_saved_user_row_overrides_rejection_even_if_it_arrives_after_failure() {
             .edit_node_message("task", &job.execution.id, "followup", "unsafe", None)
             .is_err());
         let next = resume(&mut rt);
-        assert!(next.continuation && next.task.is_empty());
+        assert!(next.is_continuation() && next.task.is_empty());
+        let replay = rt.store.load(&rt.state.run_id).unwrap();
+        assert_eq!(replay.events.iter().filter(|e| matches!(&e.kind,
+            EventKind::NodeInputDelivered { execution_id } if execution_id == &job.execution.id
+        )).count(), 1, "even a late receipt must survive a restart");
     }
 }
 
 #[test]
 fn provider_diagnostic_alone_cannot_authorize_resending_or_retargeting() {
-    let (_temp, mut rt, _file) = direct();
+    let (_temp, mut rt, file) = direct();
     rt.intervene("task", "same").unwrap();
     let first = rt.jobs().unwrap().remove(0);
+    // Same error as rejection(), but this time Pi persisted the user.
+    let old = fs::read_to_string(&file).unwrap();
+    let prior: serde_json::Value = serde_json::from_str(old.lines().last().unwrap()).unwrap();
+    let user = json!({"type":"message","id":"sent","parentId":prior["id"],
+        "message":{"role":"user","content":"same","piNTurnId":first.turn_id()}});
+    fs::write(&file, format!("{old}{user}\n")).unwrap();
     fail(&mut rt, &first, ExecutionFailure::provider(AUTH.into()));
     let retry = resume(&mut rt);
-    assert!(retry.continuation && retry.task.is_empty());
+    assert!(retry.is_continuation() && retry.task.is_empty());
     finish_prepared_turn(&mut rt, &retry, "");
     rt.jobs().unwrap();
     rt.intervene("task", "same").unwrap();

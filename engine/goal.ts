@@ -19,7 +19,7 @@ export function goalTask(text: string): string | undefined {
 
 type Options = NonNullable<Parameters<AgentSession['prompt']>[1]>;
 type Submit = (text: string, options?: Options, input?: MailboxInput) => Promise<void>;
-type Launch = { original: string; task: string; started: () => void; run?: Promise<void> };
+type Launch = { original: string; task: string; started: () => void; run?: Promise<void>; turn?: MailboxInput };
 
 // This bundled extension sends a nested prompt. Pi still dispatches its
 // handler. Bind the outer acknowledgement to the nested model preflight.
@@ -43,7 +43,7 @@ export function bindTaskCommand(session: AgentSession, submit: Submit) {
       launch.run = submit(text, { ...options, preflightResult(disposition) {
         if (disposition !== 'started') throw new Error('Goal did not start');
         launch.started();
-      } }, input);
+      } }, launch.turn ?? input);
       return true;
     },
     async dispatch(text: string, options: Options, input?: MailboxInput) {
@@ -52,7 +52,10 @@ export function bindTaskCommand(session: AgentSession, submit: Submit) {
       if (!parsed || !command || !isTaskRegistration(command)) return submit(text, options, input);
       if (options.streamingBehavior || !parsed.task) throw new Error(`Use /${parsed.name} <task> in an idle conversation`);
       if (options.images?.length) throw new Error('Goal commands cannot include attachments');
-      const launch: Launch = { original: text, task: parsed.task, started: () => options.preflightResult?.('started') };
+      const launch: Launch = {
+        original: text, task: parsed.task, started: () => options.preflightResult?.('started'),
+        turn: input?.kind === 'nodeTurn' ? input : undefined,
+      };
       const owner: { active?: Launch } = { active: launch };
       try {
         await launches.run(owner, () => submit(`/${parsed.name} ${parsed.task}`, { ...options, preflightResult: undefined }, input));

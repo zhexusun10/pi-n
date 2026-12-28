@@ -89,7 +89,7 @@
   border: none;
   border-radius: 4px;
   background: transparent;
-  color: var(--text-secondary);
+  color: var(--text-tertiary);
   font-family: inherit;
   font-size: 13px;
   line-height: 20px;
@@ -108,7 +108,7 @@
 }
 
 .activity-summary-trigger:enabled:hover:not([data-transcript-scrolling] *) {
-  color: var(--text-primary);
+  color: var(--text-secondary);
 }
 
 .activity-summary-trigger:focus-visible {

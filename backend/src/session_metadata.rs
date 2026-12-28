@@ -6,6 +6,8 @@ use ts_rs::TS;
 pub const VERSION: u16 = 1;
 pub(crate) const MAX_INHERITED: u64 = (1 << 53) - 1;
 pub(crate) const NATIVE_VERSION: u16 = 3;
+pub(crate) const CODEX_AFFINITY: &str = "piNCodexAffinity";
+pub(crate) const TURN_ID: &str = "piNTurnId";
 pub(crate) const FEEDBACK_ID: &str = "piNFeedbackId";
 pub(crate) const PLANNER_ID: &str = "piNPlannerSteerId";
 pub(crate) const PLANNER_CONTEXT: &str = "piNPlannerContext";
@@ -47,7 +49,8 @@ pub(crate) fn descriptor() -> Value {
     json!({
         "version": VERSION, "nativeVersion": NATIVE_VERSION,
         "format": "piNFormat", "owner": "piNRunId", "inherited": "piNInheritedEntries",
-        "feedbackId": FEEDBACK_ID, "plannerId": PLANNER_ID, "aliases": "piNToolIds",
+        "codexAffinity": CODEX_AFFINITY,
+        "turnId": TURN_ID, "feedbackId": FEEDBACK_ID, "plannerId": PLANNER_ID, "aliases": "piNToolIds",
         "plannerContext": {"field": PLANNER_CONTEXT, "schema": PlannerContext::decl()},
         "job": "piNJobResult", "acpId": "piNAcpMessageId",
         "terminal": "pi-n:background-result", "stop": "pi-n:background-stop",
@@ -69,6 +72,15 @@ pub(crate) fn validate(header: &Value) -> Result<(), String> {
         })
     {
         return Err("Invalid Pi session inheritance boundary".into());
+    }
+    if let Some(value) = header.get(CODEX_AFFINITY) {
+        let id = value.as_str().and_then(|s| uuid::Uuid::parse_str(s).ok());
+        if !header["parentSession"].is_string()
+            || !header["piNRunId"].is_string()
+            || id.is_none_or(|id| value != &id.to_string())
+        {
+            return Err("Invalid Pi session Codex affinity".into());
+        }
     }
     Ok(())
 }

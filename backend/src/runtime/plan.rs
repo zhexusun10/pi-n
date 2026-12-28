@@ -62,7 +62,7 @@ impl Job {
             (None, Some(source)) => SessionPlan::Fork(source),
             (None, None) => SessionPlan::New,
         };
-        let input = match (self.continuation, self.initial_recovery) {
+        let input = match (self.is_continuation(), self.initial_recovery) {
             (true, true) => return Err("Cannot continue an unstarted Pi turn".into()),
             (true, false) => InputPlan::Continue,
             (false, true) => InputPlan::RecoverInitial,

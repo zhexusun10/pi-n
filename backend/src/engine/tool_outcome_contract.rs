@@ -21,9 +21,11 @@ fn execution_contract_cross_language_admission() {
             text: "\0pi-n-v1:{}",
             literal: true,
         },
+        Input::NodeTurn { text: "unchanged", turn_id: id, literal: true },
         Input::Feedback {
             text: "unchanged",
-            delivery_id: id,
+            delivery_id: "22222222-2222-4222-8222-222222222222",
+            turn_id: id,
         },
         Input::Queue {
             text: "same",

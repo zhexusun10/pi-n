@@ -11,7 +11,7 @@ type MailboxFrame = {
     [Key in keyof Grammar[Kind]]: Fields[Grammar[Kind][Key] & keyof Fields]
   }
 }[keyof Grammar];
-export type MailboxInput = Extract<MailboxFrame, { kind: 'text' | 'queue' | 'feedback' }> & {
+export type MailboxInput = Extract<MailboxFrame, { kind: 'text' | 'nodeTurn' | 'queue' | 'feedback' }> & {
   plannerContext?: PlannerContext;
 };
 export type MailboxAction = Extract<MailboxFrame, { kind: 'send' | 'withdraw' }>;

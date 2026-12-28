@@ -155,7 +155,7 @@
   padding: 3px 0 var(--prompt-divider-gap);
   /* Include the editor's existing inset in the gap below the divider. */
   margin-bottom: calc(var(--prompt-divider-gap) - var(--prompt-editor-inset));
-  border-bottom: var(--border-width) solid var(--border-subtle);
+  border-bottom: var(--border-width) solid var(--border-default);
 }
 
 /* A consumed request may render nothing until the next session snapshot. */
@@ -200,9 +200,7 @@
 }
 
 .prompt-session-item, .prompt-session-stale {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
+  display: block;
   padding: 2px 0;
   color: var(--text-secondary);
   font-size: 12px;
@@ -216,18 +214,7 @@
   padding-bottom: 0;
 }
 
-.prompt-session-role {
-  flex: none;
-  color: var(--text-secondary);
-  font-size: 11px;
-  font-weight: var(--font-weight-medium);
-  line-height: 1.5;
-  padding: 1px 6px;
-  border-radius: 5px;
-  background: var(--bg-surface);
-}
-
-.prompt-session-item[data-background] .prompt-session-role, .prompt-session-stale {
+.prompt-session-stale {
   color: var(--text-primary);
   background: var(--composer-accent-subtle);
 }
@@ -258,8 +245,87 @@
 .prompt-session-status-content {
   display: flex;
   align-items: center;
-  gap: 12px;
   width: max-content;
+}
+
+.prompt-status-entry {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  overflow: clip;
+}
+
+/* Leave the live footer at its natural size while clipping the space it uses. */
+.prompt-status-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: max-content;
+}
+
+.prompt-status-entry[data-state="hidden"] {
+  grid-template-columns: minmax(0, 0fr);
+  opacity: 0;
+  transform: translateY(6px);
+}
+
+/* Keep the action reachable even when the line extends off screen. */
+.prompt-status-action {
+  position: sticky;
+  right: 0;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  color: var(--text-secondary);
+  border-radius: 50%;
+  background: var(--bg-canvas);
+}
+
+.prompt-status-action svg { grid-area: 1 / 1; }
+/* Keep both icons out of the hidden state. Fading out X must not reveal a pin. */
+.prompt-status-entry:not([data-state="preview"]) .lucide-pin,
+.prompt-status-entry[data-state] .lucide-x {
+  opacity: 0;
+  transform: scale(0.7);
+}
+
+.prompt-status-action:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+  filter: none;
+}
+
+.prompt-status-action:focus-visible { outline-offset: -2px; }
+
+@media (hover: hover) {
+  .prompt-status-action { opacity: 0; pointer-events: none; }
+  .prompt-status-entry:hover .prompt-status-action,
+  .prompt-status-entry[data-state="preview"] .prompt-status-action,
+  .prompt-status-action:focus-visible {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .prompt-status-entry {
+    transition: grid-template-columns 140ms ease-out, opacity 150ms ease-out, transform 180ms ease-out;
+  }
+  .prompt-status-entry[data-state="hidden"] {
+    transition: grid-template-columns 140ms ease-in 60ms, opacity 120ms ease-in, transform 160ms ease-in;
+  }
+  /* Only move a following item if there is one. A lone line sinks as a
+     whole, without a horizontal wipe cutting through the text. */
+  .prompt-status-entry:last-child {
+    transition-duration: 0s, 150ms, 180ms;
+  }
+  .prompt-status-entry:last-child[data-state="hidden"] {
+    transition-delay: 160ms, 0s, 0s;
+  }
+  .prompt-status-action { transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease; }
+  .prompt-status-action svg { transition: opacity 120ms ease, transform 150ms ease-out; }
 }
 
 .prompt-session-status:focus-visible {

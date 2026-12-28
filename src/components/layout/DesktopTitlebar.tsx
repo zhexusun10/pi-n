@@ -68,6 +68,14 @@ export function useDesktopTitlebar(): DesktopTitlebarState {
     return () => { active = false; };
   }, [platform, dark]);
 
+  // Mica stays transparent across tint changes. Clearing readiness between
+  // requests would capture a solid titlebar in the theme crossfade.
+  useLayoutEffect(() => {
+    if (platform !== "windows") return;
+    const root = document.documentElement;
+    return () => root.removeAttribute("data-windows-theme-ready");
+  }, [platform]);
+
   useLayoutEffect(() => {
     if (platform !== "windows") return;
     const root = document.documentElement;
@@ -81,13 +89,11 @@ export function useDesktopTitlebar(): DesktopTitlebarState {
         await getCurrentWindow().setTheme(theme === "system" ? null : theme);
         if (active) root.setAttribute("data-windows-theme-ready", "");
       } catch {
-        // Keep an opaque titlebar if this host cannot match the native tint.
+        // Fall back to an opaque titlebar only if the latest tint request failed.
+        if (active) root.removeAttribute("data-windows-theme-ready");
       }
     })();
-    return () => {
-      active = false;
-      root.removeAttribute("data-windows-theme-ready");
-    };
+    return () => { active = false; };
   }, [platform, theme]);
 
   useEffect(() => {

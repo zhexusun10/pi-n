@@ -199,9 +199,20 @@ impl Prefix<'_> {
         destination: Destination<'_>,
         mut rebind: impl FnMut(&mut String) -> Result<(), String>,
     ) -> Result<History, String> {
+        // Direct branches retain the original prompt and tool loadout.
+        // Persist the effective route, not a link requiring a live parent Run.
+        let affinity = crate::session_metadata::CODEX_AFFINITY;
+        let header = self.header.as_object_mut().ok_or("Invalid Pi session header")?;
         let session = match destination {
-            Destination::Direct(id) => id,
-            Destination::Planner => run,
+            Destination::Direct(id) => {
+                let parent = header["id"].clone();
+                header.entry(affinity).or_insert(parent);
+                id
+            }
+            Destination::Planner => {
+                header.remove(affinity);
+                run
+            }
         };
         let path = directory.join(format!("pi_n_{session}.jsonl"));
         self.header["id"] = json!(session);
@@ -210,6 +221,7 @@ impl Prefix<'_> {
         // Inherited usage belongs to the original Run, not the new branch.
         self.header["piNInheritedEntries"] = json!(self.entries.len());
         self.header["cwd"] = json!(session_cwd(cwd)?);
+        crate::session_metadata::validate(&self.header)?;
         let file = OpenOptions::new()
             .create_new(true)
             .write(true)

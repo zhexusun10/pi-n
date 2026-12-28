@@ -548,12 +548,7 @@ fn perform_with_merger_inner(
     let mut execution_view = job.execution.clone();
     execution_view.input = environment_input.clone();
     let mut on_output = on_output;
-    let task = match (input, job.feedback_delivery_id.as_deref()) {
-        (InputPlan::Continue, None) => engine::ExecutionInput::Continue,
-        (InputPlan::Continue, Some(_)) => return Err("Continuation cannot also deliver feedback".into()),
-        (_, Some(delivery_id)) => engine::ExecutionInput::Feedback { text: &job.task, delivery_id },
-        (_, None) => engine::ExecutionInput::Text { text: &job.task, literal_slash: job.literal_slash },
-    };
+    let task = job.execution_input();
     let output = engine::execute(
         &job.run_id,
         &job.config,

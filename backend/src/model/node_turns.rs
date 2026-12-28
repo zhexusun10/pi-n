@@ -1,0 +1,475 @@
+//! Pure projection of node turns. Only the journal owns payload bytes.
+//! Execution IDs locate attempts; receipt identity and delivery belong to
+//! the immutable turn. Neither worker failures nor workspace state is input.
+use super::{Event, EventKind, Execution, ImageAttachment, Snapshot};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeChannel {
+    User,
+    Feedback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InputDelivery {
+    Pending,
+    Observed,
+    Deferred { decision: usize },
+    Delivered,
+    Completed,
+}
+
+#[derive(Clone, Debug)]
+struct Turn {
+    node: String,
+    channel: NodeChannel,
+    payload: usize,
+    owner: String,
+    delivery: InputDelivery,
+    observed: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Attempt {
+    turn_id: Uuid,
+    binding: usize,
+    prepared: bool,
+    next: Option<String>,
+}
+
+/// A continuation may run under another execution ID without taking the
+/// previous dispatch's claim. Keep the active owner per Pi session.
+#[derive(Clone, Debug, Default)]
+pub struct NodeTurns {
+    turns: BTreeMap<Uuid, Turn>,
+    attempts: BTreeMap<String, Attempt>,
+    active: BTreeMap<String, String>,
+    positions: BTreeMap<String, usize>,
+    continuations: BTreeMap<String, String>,
+    activity: BTreeSet<String>,
+    last_progress: BTreeMap<String, usize>,
+    pending_binding: Option<usize>,
+    error: Option<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DispatchInput<'a> {
+    pub turn_id: Uuid,
+    pub channel: NodeChannel,
+    pub session_bytes: Option<u64>,
+    pub prepared: bool,
+    pub replay_of: Option<&'a str>,
+    pub text: &'a str,
+    pub images: Option<&'a [ImageAttachment]>,
+    pub literal_slash: bool,
+}
+
+impl DispatchInput<'_> {
+    pub fn matches(&self, text: &str, images: Option<&[ImageAttachment]>, literal: bool) -> bool {
+        self.text == text && self.images == images && self.literal_slash == literal
+    }
+}
+
+impl NodeTurns {
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if self.pending_binding.is_some() {
+            return Err("Node input has no matching start".into());
+        }
+        self.error.map_or(Ok(()), |error| Err(error.into()))
+    }
+
+    /// Validate the entire admission transaction before touching SQLite.
+    /// No copies of history, prompts or attachment bytes are needed.
+    pub(crate) fn validate_commit(
+        &self,
+        events: &[EventKind],
+        executions: &[Execution],
+    ) -> Result<(), String> {
+        use EventKind::*;
+        self.check()?;
+        let mut starts = BTreeSet::new();
+        let mut sessions = BTreeSet::new();
+        let mut parents = BTreeSet::new();
+        for (i, event) in events.iter().enumerate() {
+            match event {
+                NodeInputBound { .. } | NodeInputRetried { .. } => {
+                    let Some(Started { execution, .. }) = events.get(i + 1) else {
+                        return Err("Node input has no matching start".into());
+                    };
+                    let (_, _, parent) = self.validate_binding(event, execution, executions)?;
+                    if let Some(parent) = parent {
+                        if !parents.insert(parent) {
+                            return Err("Two dispatches cannot replay the same input".into());
+                        }
+                    }
+                }
+                Started { execution, .. } => {
+                    if self.positions.contains_key(&execution.id)
+                        || !starts.insert(&execution.id)
+                        || !sessions.insert(&execution.session_id)
+                    {
+                        return Err("Duplicate node execution or concurrent session writer".into());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !parents.is_empty()
+            && events.iter().any(|event| match event {
+                NodeInputDelivered { execution_id }
+                | NodeInputObserved { execution_id }
+                | Finished { execution_id, .. } => parents.contains(execution_id.as_str()),
+                _ => false,
+            })
+        {
+            return Err("Cannot acknowledge and replay the same input".into());
+        }
+        Ok(())
+    }
+
+    /// A retry may fork into an unused writer, but may never jump to a
+    /// different established conversation or resurrect a retired owner.
+    fn validate_binding<'a>(
+        &self,
+        event: &'a EventKind,
+        execution: &Execution,
+        executions: &[Execution],
+    ) -> Result<(Uuid, NodeChannel, Option<&'a str>), &'static str> {
+        let (node, id, parent, turn_id, channel) = match event {
+            EventKind::NodeInputBound {
+                node,
+                execution_id,
+                turn_id,
+                replay_of,
+                channel,
+                ..
+            } => (
+                node,
+                execution_id,
+                replay_of.as_deref(),
+                turn_id,
+                Some(*channel),
+            ),
+            EventKind::NodeInputRetried {
+                node,
+                execution_id,
+                turn_id,
+                replay_of,
+                ..
+            } => (node, execution_id, Some(replay_of.as_str()), turn_id, None),
+            _ => return Err("Expected node input binding"),
+        };
+        if node != &execution.node
+            || id != &execution.id
+            || self.positions.contains_key(id)
+            || node.is_empty()
+            || id.is_empty()
+            || turn_id.is_nil()
+            || self.turns.contains_key(turn_id) != channel.is_none()
+        {
+            return Err("Invalid or duplicate node turn binding");
+        }
+        let Some(parent) = parent else {
+            return Ok((*turn_id, channel.ok_or("Missing node input channel")?, None));
+        };
+        let source = self
+            .attempts
+            .get(parent)
+            .ok_or("Missing original node input binding")?;
+        let turn = self.owned(parent).ok_or("Missing original node turn")?;
+        let previous = self
+            .positions
+            .get(parent)
+            .and_then(|i| executions.get(*i))
+            .filter(|e| e.id == parent)
+            .ok_or("Missing original node execution")?;
+        if turn.node != *node
+            || turn.observed
+            || channel.map_or(source.turn_id != *turn_id, |ch| ch != turn.channel)
+            || self
+                .active
+                .get(&previous.session_id)
+                .is_none_or(|owner| owner != parent)
+            || self
+                .active
+                .get(&execution.session_id)
+                .is_some_and(|owner| owner != parent)
+            || !matches!(turn.delivery, InputDelivery::Deferred { .. })
+        {
+            return Err("Invalid node turn replay edge");
+        }
+        Ok((*turn_id, turn.channel, Some(parent)))
+    }
+
+    fn append(&mut self, history: &[Event], event: &EventKind, executions: &[Execution]) {
+        use EventKind::*;
+        let position = history.len();
+        if self.pending_binding.is_some() && !matches!(event, Started { .. }) {
+            self.error = Some("Node input has no matching start");
+            return;
+        }
+        match event {
+            NodeInputBound { .. } | NodeInputRetried { .. } => {
+                self.pending_binding = Some(position)
+            }
+            Started {
+                execution,
+                fresh_restart,
+                ..
+            } => {
+                let slot = self.positions.len();
+                if executions.get(slot).is_none_or(|e| e.id != execution.id)
+                    || self.positions.contains_key(&execution.id)
+                {
+                    self.error = Some("Invalid node execution order");
+                    return;
+                }
+                if let Some(binding) = self.pending_binding.take() {
+                    let Some(event) = history.get(binding) else {
+                        self.error = Some("Missing node input binding");
+                        return;
+                    };
+                    let (turn_id, channel, parent) =
+                        match self.validate_binding(&event.kind, execution, executions) {
+                            Ok(binding) => binding,
+                            Err(error) => {
+                                self.error = Some(error);
+                                return;
+                            }
+                        };
+                    if let Some(parent) = parent {
+                        self.attempts.get_mut(parent).unwrap().next = Some(execution.id.clone());
+                    }
+                    let turn = self.turns.entry(turn_id).or_insert_with(|| Turn {
+                        node: execution.node.clone(),
+                        channel,
+                        payload: binding,
+                        owner: execution.id.clone(),
+                        delivery: InputDelivery::Pending,
+                        observed: false,
+                    });
+                    turn.owner.clone_from(&execution.id);
+                    turn.delivery = InputDelivery::Pending;
+                    self.attempts.insert(
+                        execution.id.clone(),
+                        Attempt {
+                            turn_id,
+                            binding,
+                            prepared: false,
+                            next: None,
+                        },
+                    );
+                    self.active
+                        .insert(execution.session_id.clone(), execution.id.clone());
+                } else if *fresh_restart {
+                    self.active.remove(&execution.session_id);
+                } else if let Some(owner) = self.active.get(&execution.session_id) {
+                    // Continue advances the turn without taking a payload.
+                    self.continuations
+                        .insert(execution.id.clone(), owner.clone());
+                }
+                self.positions.insert(execution.id.clone(), slot);
+            }
+            Prepared { execution_id, .. } => {
+                if let Some(attempt) = self.attempts.get_mut(execution_id) {
+                    attempt.prepared = true;
+                }
+            }
+            NodeInputObserved { execution_id }
+            | NodeInputDeferred { execution_id, .. }
+            | NodeInputDelivered { execution_id }
+            | Finished { execution_id, .. } => {
+                if !matches!(event, NodeInputDeferred { .. }) {
+                    if let Some(&slot) = self.positions.get(execution_id) {
+                        if let Some(execution) =
+                            executions.get(slot).filter(|e| e.id == *execution_id)
+                        {
+                            let latest = self
+                                .last_progress
+                                .entry(execution.session_id.clone())
+                                .or_insert(slot);
+                            *latest = (*latest).max(slot);
+                        }
+                    }
+                    self.activity.insert(execution_id.clone());
+                }
+                let owner = self.continuations.get(execution_id).unwrap_or(execution_id);
+                let Some(attempt) = self.attempts.get(owner) else {
+                    return;
+                };
+                let turn = self.turns.get_mut(&attempt.turn_id).unwrap();
+                // A retired writer cannot settle its successor.
+                if turn.owner != *owner || attempt.next.is_some() {
+                    return;
+                }
+                match event {
+                    NodeInputObserved { .. } => {
+                        turn.observed = true;
+                        if turn.delivery == InputDelivery::Pending {
+                            turn.delivery = InputDelivery::Observed;
+                        }
+                    }
+                    NodeInputDeferred { .. }
+                        if !matches!(
+                            turn.delivery,
+                            InputDelivery::Completed | InputDelivery::Delivered
+                        ) =>
+                    {
+                        turn.delivery = InputDelivery::Deferred { decision: position }
+                    }
+                    NodeInputDelivered { .. } if turn.delivery != InputDelivery::Completed => {
+                        turn.delivery = InputDelivery::Delivered
+                    }
+                    Finished { .. } => turn.delivery = InputDelivery::Completed,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn owned(&self, id: &str) -> Option<&Turn> {
+        let attempt = self.attempts.get(id)?;
+        let turn = self.turns.get(&attempt.turn_id)?;
+        (turn.owner == id && attempt.next.is_none()).then_some(turn)
+    }
+
+    pub(crate) fn delivery(&self, id: &str) -> Option<&InputDelivery> {
+        self.owned(id).map(|turn| &turn.delivery)
+    }
+
+    pub(crate) fn awaiting_progress(&self, id: &str) -> bool {
+        self.positions.contains_key(id) && !self.activity.contains(id)
+    }
+
+    pub(crate) fn session_used(&self, id: &str) -> bool {
+        self.last_progress.contains_key(id)
+    }
+
+    pub(crate) fn progress_since(&self, execution: &Execution) -> bool {
+        let Some(&start) = self.positions.get(&execution.id) else {
+            return false;
+        };
+        self.last_progress
+            .get(&execution.session_id)
+            .is_some_and(|latest| *latest >= start)
+    }
+
+    pub(crate) fn observed(&self, id: &str) -> bool {
+        self.activity.contains(id) || self.owned(id).is_some_and(|turn| turn.observed)
+    }
+}
+
+impl Snapshot {
+    /// Both SQL replay and the live reducer call this before retaining the
+    /// event. The checkpoint contains executions, never cached event offsets.
+    pub(crate) fn project_turn(&mut self, event: &EventKind) {
+        self.node_turns
+            .append(&self.events, event, &self.executions);
+    }
+
+    /// A binding and Started are adjacent in one admission transaction.
+    pub(crate) fn turn_admission(&self, id: &str) -> Option<(&Event, &Event)> {
+        let index = self.node_turns.attempts.get(id)?.binding;
+        let start = self.events.get(index + 1)?;
+        matches!(&start.kind, EventKind::Started { execution, .. } if execution.id == id)
+            .then_some((self.events.get(index)?, start))
+    }
+
+    pub(crate) fn turn_input(&self, id: &str) -> Option<DispatchInput<'_>> {
+        let attempt = self.node_turns.attempts.get(id)?;
+        let turn = self.node_turns.turns.get(&attempt.turn_id)?;
+        let EventKind::NodeInputBound {
+            turn_id,
+            channel,
+            instruction,
+            images,
+            literal_slash,
+            ..
+        } = &self.events.get(turn.payload)?.kind
+        else {
+            return None;
+        };
+        if turn_id != &attempt.turn_id {
+            return None;
+        }
+        let (session_bytes, replay_of) = match &self.events.get(attempt.binding)?.kind {
+            EventKind::NodeInputBound {
+                execution_id,
+                session_bytes,
+                replay_of,
+                ..
+            } if execution_id == id => (*session_bytes, replay_of.as_deref()),
+            EventKind::NodeInputRetried {
+                execution_id,
+                session_bytes,
+                replay_of,
+                ..
+            } if execution_id == id => (*session_bytes, Some(replay_of.as_str())),
+            _ => return None,
+        };
+        Some(DispatchInput {
+            turn_id: *turn_id,
+            channel: *channel,
+            prepared: attempt.prepared,
+            session_bytes,
+            replay_of,
+            text: instruction,
+            images: images.as_deref(),
+            literal_slash: *literal_slash,
+        })
+    }
+
+    pub(crate) fn deferred_seal(&self, id: &str) -> Result<Option<&[u8; 20]>, String> {
+        let Some(InputDelivery::Deferred { decision }) = self.node_turns.delivery(id) else {
+            return Ok(None);
+        };
+        match self.events.get(*decision).map(|e| &e.kind) {
+            Some(EventKind::NodeInputDeferred {
+                execution_id,
+                writer_seal,
+            }) if execution_id == id => Ok(writer_seal.as_ref()),
+            _ => Err("Missing durable turn delivery decision".into()),
+        }
+    }
+
+    pub(crate) fn turn_execution(&self, id: &str) -> Option<&Execution> {
+        self.executions
+            .get(*self.node_turns.positions.get(id)?)
+            .filter(|e| e.id == id)
+    }
+
+    pub(crate) fn active_input(&self, previous: &Execution) -> Result<Option<&Execution>, String> {
+        self.node_turns.check()?;
+        let Some(id) = self.node_turns.active.get(&previous.session_id) else {
+            return Ok(None);
+        };
+        if self
+            .node_turns
+            .continuations
+            .get(&previous.id)
+            .unwrap_or(&previous.id)
+            != id
+        {
+            return Ok(None);
+        }
+        let owner = self
+            .turn_execution(id)
+            .ok_or("Missing input owner execution")?;
+        if owner.node != previous.node
+            || owner.revision != previous.revision
+            || self.superseded_execution_ids.contains(id)
+        {
+            return Ok(None);
+        }
+        Ok(Some(owner))
+    }
+
+    pub(crate) fn next_input(&self, owner: &Execution) -> Option<&Execution> {
+        let next = self.node_turns.attempts.get(&owner.id)?.next.as_deref()?;
+        self.turn_execution(next)
+    }
+}

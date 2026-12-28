@@ -98,6 +98,7 @@ impl Store {
         for kind in &kinds {
             kind.validate_current_format()?;
         }
+        state.node_turns.validate_commit(&kinds, &state.executions)?;
         let messages = match &self.producer {
             Some(producer) => producer.prepare(state, &kinds)?,
             None => Vec::new(),

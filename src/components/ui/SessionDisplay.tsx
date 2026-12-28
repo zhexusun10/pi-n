@@ -1,4 +1,6 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { AnimatePresence } from "motion/react";
+import { Pin, X } from "lucide-react";
 import { t } from "../../i18n";
 import type { PlanMode } from "../../types";
 import type { SessionComponent } from "../../services/apiContract.generated";
@@ -6,7 +8,8 @@ import { conversationApi } from "../../services/backend/conversation";
 import { isRuntimeEventsConnected, RUNTIME_EVENTS_WATCHDOG_MS, subscribeRuntimeEventsStatus, subscribeSessionUi } from "../../services/runtimeEvents";
 import { startVisibilityPolling, type PollingController } from "../../services/visibilityPolling";
 import { PromptSuggestions, type PromptSuggestionProps } from "./prompt-input/PromptSuggestions";
-import { pluginText } from "./prompt-input/pluginText";
+import { pluginText, type PluginLabel } from "./prompt-input/pluginText";
+import { copyPluginText, PluginText } from "./prompt-input/PluginLabel";
 import { SessionInteraction, type SessionEditor } from "./SessionInteraction";
 import { SessionTui } from "./SessionTui";
 import { interactionKind, type InteractionKind, type ExtensionUIRequest } from "../../services/composerCommands";
@@ -18,7 +21,7 @@ type Props = {
   runId?: string; node?: string; sessionId?: string;
   busy: boolean; children: ReactNode; editor: SessionEditor;
 };
-type TextRow = { mode?: PlanMode; key: string; area: "toolbar" | "upper"; text: string };
+type TextRow = { key: string; area: "toolbar" | "upper"; label: PluginLabel };
 type RequestRow = { mode?: PlanMode; key: string; area: InteractionKind; request: ExtensionUIRequest };
 export type EditorBinding = Extract<SessionComponent, { kind: "editor" }>;
 type NativeRow = { mode?: PlanMode; key: string; area: "inline" | "panel"; focus: string | null };
@@ -62,50 +65,87 @@ function rows(items: SessionComponent[], mode?: PlanMode): Row[] {
       pending.add(area);
       continue;
     }
+    // Scope identical plugin keys to their Home sessions without adding
+    // session metadata to the text the extension chose to display.
     const key = JSON.stringify([mode, item.kind, item.key]);
-    let text: string;
-    if (item.kind === "status" && typeof item.text === "string") text = pluginText(item.text);
+    let label: PluginLabel;
+    if (item.kind === "status" && typeof item.text === "string") label = pluginText(item.text);
     else if (item.kind === "widget" && Array.isArray(item.lines) && item.lines.every(line => typeof line === "string")) {
-      text = pluginText(item.lines.join("\n"));
+      label = pluginText(item.lines);
     } else throw new Error("Invalid Pi session display");
-    if (text.trim()) result.push({ mode, key, text, area: item.kind === "status" || item.below ? "toolbar" : "upper" });
+    if (label.text.trim()) result.push({ key, label, area: item.kind === "status" || item.below ? "toolbar" : "upper" });
   }
   return result;
 }
 
 const DisplayContext = createContext<{ items: Row[]; mode?: PlanMode; stale?: boolean; editor?: SessionEditor }>({ items: [] });
 
-function DisplayRow({ row, mode }: { row: TextRow; mode?: PlanMode }) {
-  const { mode: owner, text } = row;
-  const background = owner && owner !== mode;
+function DisplayRow({ row }: { row: TextRow }) {
   const inline = row.area === "toolbar";
-  const label = owner === "serial" ? "Direct" : "Compile";
-  return <div className="prompt-session-item" data-mode={owner} data-background={background || undefined}
-    title={inline ? text : undefined}>
-    {owner && (background || !inline) && <span className="prompt-session-role">
-      {label}{background && " · " + t("后台")}
-    </span>}
-    <span dir="auto">{inline ? text.replace(/\r?\n/g, "   ") : text}</span>
+  return <div className="prompt-session-item" dir="auto" title={inline ? row.label.text : undefined}>
+    <PluginText value={row.label} inline={inline} />
   </div>;
 }
 
 export function SessionStatus() {
-  const { items, mode } = useContext(DisplayContext);
+  const { items } = useContext(DisplayContext);
   const statuses = items.filter((row): row is TextRow | NativeRow => row.area === "toolbar" || row.area === "inline");
   if (!statuses.length) return null;
-  return <StatusStrip statuses={statuses} mode={mode} />;
+  return <StatusStrip statuses={statuses} />;
 }
 
 // Consume only the gap between the tools and the model controls.
-function StatusStrip({ statuses, mode }: { statuses: (TextRow | NativeRow)[]; mode?: PlanMode }) {
+function StatusStrip({ statuses }: { statuses: (TextRow | NativeRow)[] }) {
   const ref = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
+  // A status stays unpinned across progress updates, until Pi withdraws its key.
+  const [unpinned, setUnpinned] = useState<Map<string, "hidden" | "preview">>(() => new Map());
+  const [overflow, setOverflow] = useState(false);
+  useLayoutEffect(() => {
+    if (!unpinned.size) return;
+    const active = new Set(statuses.map(row => row.key));
+    const remaining = new Map([...unpinned].filter(([key]) => active.has(key)));
+    if (remaining.size !== unpinned.size) setUnpinned(remaining);
+  }, [unpinned, statuses]);
+  const togglePin = (key: string) => {
+    const strip = ref.current!;
+    if (strip.contains(document.activeElement)) strip.focus({ preventScroll: true });
+    setUnpinned(current => {
+      const next = new Map(current);
+      if (!next.delete(key)) next.set(key, "hidden");
+      return next;
+    });
+  };
   useLayoutEffect(() => {
     const strip = ref.current!;
+    const bar = strip.closest<HTMLElement>(".prompt-box-actions-row")!;
+    // Entering the whole action row starts a preview. Clicking X while already
+    // over it must not immediately bring the item back under the pointer.
+    const preview = (show: boolean) => setUnpinned(current => {
+      const state = show ? "preview" : "hidden";
+      if (![...current.values()].some(value => value !== state)) return current;
+      return new Map([...current.keys()].map(key => [key, state]));
+    });
+    const enter = () => preview(true);
+    const leave = (event: PointerEvent) => {
+      if (event.pointerType !== "touch" && !strip.matches(":focus-visible, :has(:focus-visible)")) preview(false);
+    };
+    const tap = (event: PointerEvent) => {
+      if (event.pointerType === "touch" && !bar.contains(event.target as Node)) preview(false);
+    };
+    const blur = (event: FocusEvent) => {
+      if (event.relatedTarget instanceof Node && strip.contains(event.relatedTarget)) return;
+      if (!bar.matches(":hover")) preview(false);
+    };
+    document.addEventListener("pointerdown", tap);
+    bar.addEventListener("pointerenter", enter);
+    bar.addEventListener("pointerleave", leave);
+    strip.addEventListener("focusin", enter);
+    strip.addEventListener("focusout", blur);
     // The available width can change when the model or tool menu changes,
     // even if the plugin has not published a new status.
     const measure = () => {
-      strip.tabIndex = strip.clientWidth > 0 && strip.scrollWidth > strip.clientWidth ? 0 : -1;
+      setOverflow(strip.clientWidth > 0 && strip.scrollWidth > strip.clientWidth);
     };
     const observer = new ResizeObserver(measure);
     observer.observe(strip);
@@ -126,14 +166,19 @@ function StatusStrip({ statuses, mode }: { statuses: (TextRow | NativeRow)[]; mo
     strip.addEventListener("wheel", wheel, { passive: false });
     return () => {
       observer.disconnect();
+      document.removeEventListener("pointerdown", tap);
+      bar.removeEventListener("pointerenter", enter);
+      bar.removeEventListener("pointerleave", leave);
+      strip.removeEventListener("focusin", enter);
+      strip.removeEventListener("focusout", blur);
       clearTimeout(timer);
       strip.removeEventListener("scroll", scroll);
       strip.removeEventListener("wheel", wheel);
     };
   }, []);
   return <div className="prompt-session-status-slot">
-    <div className="prompt-session-status" ref={ref} onClick={event => event.stopPropagation()}
-      role="group" aria-label={t("扩展状态")}
+    <div className="prompt-session-status" ref={ref} onClick={event => event.stopPropagation()} onCopy={copyPluginText}
+      role="group" aria-label={t("扩展状态")} tabIndex={overflow || unpinned.size ? 0 : -1}
       onKeyDown={event => {
         if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
         const strip = event.currentTarget;
@@ -144,11 +189,22 @@ function StatusStrip({ statuses, mode }: { statuses: (TextRow | NativeRow)[]; mo
         } else return;
         event.preventDefault();
         event.stopPropagation();
-      }}
-      title={statuses.flatMap(row => "text" in row ? [row.text] : []).join(" · ")}>
+      }}>
       <div className="prompt-session-status-content" ref={content}>
-        {statuses.map(row => "text" in row ? <DisplayRow key={row.key} mode={mode} row={row} />
-          : <SessionTui key={row.key} screen={row.key} inline />)}
+        {statuses.map(row => {
+          const state = unpinned.get(row.key);
+          const action = state ? t("固定扩展状态") : t("隐藏扩展状态");
+          return <div className="prompt-status-entry" key={row.key} data-state={state}
+            inert={state === "hidden"} aria-hidden={state === "hidden" || undefined}>
+            <div className="prompt-status-line">
+              {"label" in row ? <DisplayRow row={row} /> : <SessionTui screen={row.key} inline />}
+              <button type="button" className="prompt-status-action" aria-label={action} title={action}
+                onMouseDown={event => event.preventDefault()} onClick={() => togglePin(row.key)}>
+                <X size={13} /><Pin size={12} />
+              </button>
+            </div>
+          </div>;
+        })}
       </div>
     </div>
   </div>;
@@ -167,31 +223,33 @@ export function SessionPanel({ suggestions, notice, dialog }: {
   const widgets = items.filter((row): row is TextRow => row.area === "upper");
   const panels = items.filter((row): row is NativeRow => row.area === "panel");
   const requests = items.filter((row): row is RequestRow => "request" in row);
-  if (!panels.length && !widgets.length && !requests.length && !suggestions && !notice && !dialog && !stale) return null;
+  const open = panels.length || widgets.length || requests.length || suggestions || notice || dialog || stale;
   const foreground = (row: RequestRow) => visible && (!row.mode || row.mode === mode);
   // Exactly one question may own focus. An editor write is a proposal,
   // so it must not block a plugin waiting for an answer.
   const question = !dialog && requests.find(row => row.area === "dialog" && foreground(row));
   const capture = panels.find(row => row.focus);
-  return <div className="prompt-session-panel" data-placement="above"
-    onClick={event => event.stopPropagation()}>
+  return <AnimatePresence>{!!open && <div className="prompt-session-panel" data-placement="above"
+    onClick={event => event.stopPropagation()} onCopy={copyPluginText}>
     <div className="prompt-session-content">
       {suggestions && !capture && <PromptSuggestions {...suggestions} />}
       {stale && <div className="prompt-session-stale" role="status">
         {t("扩展状态暂时无法更新，正在重试。")}
       </div>}
       {widgets.length > 0 && <div className="prompt-session-widgets">
-        {widgets.map(row => <DisplayRow key={row.key} mode={mode} row={row} />)}
+        {widgets.map(row => <DisplayRow key={row.key} row={row} />)}
       </div>}
       {panels.map(row => <SessionTui key={row.key} screen={row.key}
         focus={visible && !dialog && !question && capture === row ? row.focus : null} />)}
-      {notice}
-      {editor && requests.map(row =>
-        <SessionInteraction key={row.key} kind={row.area} receipt={row.key} editor={editor} request={row.request}
-          active={foreground(row) && (row.area === "notice" || row === question || (row.area === "write" && !dialog && !question))} />)}
+      <AnimatePresence propagate={!!notice || requests.length > 0}>
+        {notice}
+        {editor && requests.map(row =>
+          <SessionInteraction key={row.key} kind={row.area} receipt={row.key} editor={editor} request={row.request}
+            active={foreground(row) && (row.area === "notice" || row === question || (row.area === "write" && !dialog && !question))} />)}
+      </AnimatePresence>
       {dialog}
     </div>
-  </div>;
+  </div>}</AnimatePresence>;
 }
 
 // Updates rerender just the display. The editor is always the same child,
@@ -207,26 +265,26 @@ export function SessionDisplay({ instance, repository, mode, runId, node, sessio
   useEffect(() => {
     if (!target) return;
     const abort = new AbortController();
-    let previous = "", unchanged = 0;
+    let previous = "", unchanged = 0, hasItems = false;
     const poll = startVisibilityPolling(async () => {
       try {
-        const read = async () => {
-          if (target.operation === "run") return rows(await conversationApi.sessionUi(target, abort.signal));
-          const home = await conversationApi.sessionUi(target, abort.signal);
-          return [...rows(home.serial, "serial"), ...rows(home.graph, "graph")];
-        };
-        const items = await read();
+        const data = await conversationApi.sessionUi(target, abort.signal);
         if (abort.signal.aborted) return null;
-        const snapshot = JSON.stringify(items);
+        // Compare the compact source before expanding terminal styles. A color
+        // change matters even if the visible characters haven't changed.
+        const snapshot = JSON.stringify(data);
         if (snapshot !== previous) {
+          if (Array.isArray(data) !== (target.operation === "run")) throw new Error("Invalid Pi session display");
+          const items = Array.isArray(data) ? rows(data) : [...rows(data.serial, "serial"), ...rows(data.graph, "graph")];
           previous = snapshot;
           unchanged = 0;
+          hasItems = items.length > 0;
           setView({ target, items, stale: false });
         } else unchanged++;
         // Pushes wake the serial reader even during an in-flight read. If
         // events are unavailable, fall back to short polls for moving widgets.
         if (isRuntimeEventsConnected()) return RUNTIME_EVENTS_WATCHDOG_MS;
-        return items.length ? Math.min(650, 60 * 2 ** Math.min(4, unchanged)) : 1200;
+        return hasItems ? Math.min(650, 60 * 2 ** Math.min(4, unchanged)) : 1200;
       } catch {
         if (abort.signal.aborted) return null;
         previous = "";

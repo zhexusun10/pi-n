@@ -2141,7 +2141,7 @@ fn compile_audit_retry_transient_admission_error() {
     assert_eq!(next.len(), 1);
     assert_eq!(next[0].execution.node, "A");
     assert_eq!(next[0].task, "A\n\nkeep this");
-    assert!(!next[0].continuation);
+    assert!(!next[0].is_continuation());
 }
 
 #[cfg(feature = "fixture")]

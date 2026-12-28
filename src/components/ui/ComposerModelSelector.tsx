@@ -350,7 +350,8 @@ export function ComposerModelSelector(props: ComposerModelSelectorProps) {
       )
     : t("选择模型与思维等级");
 
-  const picker = (
+  const fastEnabled = !!fast && fast.mode !== "off";
+  return (
     <div
       className="prompt-box-model-picker"
       // React capture also covers the portaled menus, including keyboard use after a mouse open.
@@ -363,6 +364,25 @@ export function ComposerModelSelector(props: ComposerModelSelectorProps) {
         closeMenu(true);
       }}
     >
+      {fast && (
+        <button
+          type="button"
+          className="prompt-box-icon-btn prompt-box-fast-toggle"
+          data-testid="composer-fast-toggle"
+          data-fast-preview={fast.revision === null || undefined}
+          aria-label={fast.mode === "ultra" ? "Ultra Fast" : "Fast"}
+          aria-pressed={fastEnabled}
+          aria-description={fast.mode === "off" ? t("开启 Fast") : fast.mode === "ultra" ? t("关闭 Ultra Fast") : t("关闭 Fast")}
+          disabled={effectiveDisabled || pendingVerification || fast.revision !== props.fastRevision}
+          onMouseDown={event => event.preventDefault()}
+          onClick={event => {
+            event.stopPropagation();
+            props.onToggleFast?.(!fastEnabled);
+          }}
+        >
+          <Zap size={12} aria-hidden="true" />
+        </button>
+      )}
       <button
         ref={triggerRef}
         type="button"
@@ -401,13 +421,10 @@ export function ComposerModelSelector(props: ComposerModelSelectorProps) {
       >
         <span className="prompt-box-model-trigger-name">{displayName}</span>
         {showThinkingBadge && (
-          <>
-            <span className="prompt-box-model-trigger-sep" aria-hidden="true">·</span>
-            <span
-              className="prompt-box-model-trigger-level"
-              data-other-level={otherMode?.model === settings.model ? otherMode.thinkingLevel : undefined}
-            >{settings.thinkingLevel}</span>
-          </>
+          <span
+            className="prompt-box-model-trigger-level"
+            data-other-level={otherMode?.model === settings.model ? otherMode.thinkingLevel : undefined}
+          >{settings.thinkingLevel}</span>
         )}
       </button>
 
@@ -450,28 +467,4 @@ export function ComposerModelSelector(props: ComposerModelSelectorProps) {
       </AnimatePresence>
     </div>
   );
-
-  const fastEnabled = !!fast && fast.mode !== "off";
-  return <div className="prompt-box-model-controls">
-    {fast && (
-      <button
-        type="button"
-        className="prompt-box-icon-btn prompt-box-fast-toggle"
-        data-testid="composer-fast-toggle"
-        data-fast-preview={fast.revision === null || undefined}
-        aria-label={fast.mode === "ultra" ? "Ultra Fast" : "Fast"}
-        aria-pressed={fastEnabled}
-        aria-description={fast.mode === "off" ? t("开启 Fast") : fast.mode === "ultra" ? t("关闭 Ultra Fast") : t("关闭 Fast")}
-        disabled={effectiveDisabled || pendingVerification || fast.revision !== props.fastRevision}
-        onMouseDown={event => event.preventDefault()}
-        onClick={event => {
-          event.stopPropagation();
-          props.onToggleFast?.(!fastEnabled);
-        }}
-      >
-        <Zap size={12} strokeWidth={1.8} fill={fastEnabled ? "currentColor" : "none"} aria-hidden="true" />
-      </button>
-    )}
-    {picker}
-  </div>;
 }

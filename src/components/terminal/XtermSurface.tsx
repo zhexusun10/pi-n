@@ -1,13 +1,13 @@
 import React, { useEffect, useLayoutEffect, useRef } from "react";
-import { Terminal as XtermTerminal } from "@xterm/xterm";
+import type { Terminal as XtermTerminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { isMacosPlatform, isWindowsTauriDesktop } from "../../services/desktopPlatform";
-import { tokens } from "../../tokens";
+import { DARK_TERMINAL_THEME, LIGHT_TERMINAL_THEME } from "./terminalTheme";
 import { isDarkMode, useDarkMode } from "../../services/displayPreferences";
 import { copyTextToClipboard, openExternalUrl, resolveExternalHttpUrl } from "../../services/externalLink";
 
-interface XtermSurfaceProps {
+export interface XtermSurfaceProps {
   instanceId: number;
   ptyBackend?: "conpty" | "unix";
   visible: boolean;
@@ -20,57 +20,6 @@ interface XtermSurfaceProps {
   attachOutputListener: (instanceId: number, listener: (chunk: Uint8Array) => void) => () => void;
 }
 
-const LIGHT_TERMINAL_THEME = {
-  background: "#FFFFFF",
-  foreground: tokens.textPrimary,
-  cursor: tokens.textPrimary,
-  cursorAccent: "#FFFFFF",
-  selectionBackground: "rgba(37, 99, 235, 0.22)",
-  selectionInactiveBackground: "rgba(114, 114, 114, 0.16)",
-  black: tokens.textPrimary,
-  red: "#DC2626",
-  green: "#059669",
-  yellow: "#B45309",
-  blue: "#2563EB",
-  magenta: "#7C3AED",
-  cyan: "#0891B2",
-  white: "#545454",
-  brightBlack: tokens.textSecondary,
-  brightRed: "#EF4444",
-  brightGreen: "#10B981",
-  brightYellow: "#D97706",
-  brightBlue: "#3B82F6",
-  brightMagenta: "#8B5CF6",
-  brightCyan: "#06B6D4",
-  brightWhite: "#292929",
-} as const;
-
-// xterm parses concrete colors rather than CSS variables.
-const DARK_TERMINAL_THEME = {
-  background: "#1C1C1E",
-  foreground: "#E2E2E6",
-  cursor: "#E2E2E6",
-  cursorAccent: "#1C1C1E",
-  selectionBackground: "rgba(133, 178, 255, 0.3)",
-  selectionInactiveBackground: "rgba(182, 182, 190, 0.2)",
-  black: "#36363B",
-  red: "#FF9191",
-  green: "#70D5AE",
-  yellow: "#F3BE72",
-  blue: "#85B2FF",
-  magenta: "#BFA2FA",
-  cyan: "#79D4DE",
-  white: "#D2D2D8",
-  brightBlack: "#A2A2AB",
-  brightRed: "#FFB5B5",
-  brightGreen: "#86E2BD",
-  brightYellow: "#F5CC92",
-  brightBlue: "#A8CAFF",
-  brightMagenta: "#CEB5FF",
-  brightCyan: "#98E2EB",
-  brightWhite: "#ECECEF",
-} as const;
-
 const BASE_TERMINAL_FONT_FAMILY =
   'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace';
 // On macOS, prepend our 2 KB block-elements-only font (unicode-range
@@ -78,7 +27,8 @@ const BASE_TERMINAL_FONT_FAMILY =
 // while spanning the full cell height so half-block logos align flush.
 const MACOS_TERMINAL_FONT_FAMILY = `"PiTermBlocks", ${BASE_TERMINAL_FONT_FAMILY}`;
 
-export const XtermSurface: React.FC<XtermSurfaceProps> = ({
+const XtermSurface: React.FC<XtermSurfaceProps & { Terminal: typeof XtermTerminal }> = ({
+  Terminal,
   instanceId,
   ptyBackend,
   visible,
@@ -157,7 +107,7 @@ export const XtermSurface: React.FC<XtermSurfaceProps> = ({
       event.preventDefault();
       void openExternalUrl(url);
     };
-    const term = new XtermTerminal({
+    const term = new Terminal({
       cursorBlink: true,
       cursorStyle: "bar",
       // Integer fontSize with lineHeight: 1.0 keeps half-block logos (such as Pi's)
@@ -259,7 +209,7 @@ export const XtermSurface: React.FC<XtermSurfaceProps> = ({
       fitAddonRef.current = null;
       lastSizeRef.current = null;
     };
-  }, [instanceId, attachOutputListener]);
+  }, [instanceId, attachOutputListener, Terminal]);
 
   useLayoutEffect(() => {
     if (terminalRef.current) {

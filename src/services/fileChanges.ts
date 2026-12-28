@@ -2,6 +2,39 @@ import type { FileChangeSummary, FileDiffResult } from "../types";
 import { BoundedLruCache } from "../lib/BoundedLruCache";
 
 export const FILE_CHANGES_PAGE_SIZE = 60;
+export const MAX_FILE_CHANGES_PAGE_LIMIT = 500;
+
+// Mirror file_changes::projection::document_priority before the render limit.
+// Keep root documents ahead of translations and per-package copies.
+function documentPriority(path: string) {
+  // Dotfiles and dot-directories (.gitignore, .github/...) rank ahead of
+  // CHANGELOG.md because they usually configure the checkout itself.
+  if (path.split("/").some(part => part.length > 1 && part.startsWith("."))) return 1;
+  const name = path.slice(path.lastIndexOf("/") + 1).toLowerCase();
+  const stem = name.replace(/\.(?:md|markdown|mdx)$/, "");
+  if (stem === name && name.includes(".")) return 6;
+  const base = stem.split(".", 1)[0];
+  const variant = path.includes("/") || base !== stem;
+  if (base === "readme") return variant ? 3 : 0;
+  if (base === "changelog") return variant ? 4 : 2;
+  return stem !== name ? 5 : 6;
+}
+
+// Rust pages paths in UTF-8 byte order (Unicode scalar order). Locale
+// collation can move a newly loaded row ahead of the page already on screen.
+function comparePaths(left: string, right: string) {
+  for (let i = 0; i < left.length && i < right.length; i++) {
+    const a = left.codePointAt(i)!;
+    const b = right.codePointAt(i)!;
+    if (a !== b) return a - b;
+    if (a > 0xffff) i++;
+  }
+  return left.length - right.length;
+}
+
+export function compareFileChanges(left: string, right: string) {
+  return documentPriority(left) - documentPriority(right) || comparePaths(left, right);
+}
 
 export const emptyFileChangeSummary: FileChangeSummary = {
   files: [],

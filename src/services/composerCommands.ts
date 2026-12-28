@@ -77,6 +77,8 @@ export interface PiCommand { name: string; description?: string; source?: string
 export interface PiCommandCatalog { instance: string; commands: PiCommand[] }
 export type CommandInvocation = { instance: string; commandId: string };
 export type ExtensionAnswer = { value?: string; confirmed?: boolean; cancelled?: boolean };
+// Pi renders each string in a widget array as its own Text component.
+export type PluginTextSource = string | readonly string[];
 export interface ExtensionUIRequest {
   editorRevision?: string; caret?: number;
   type: string; id: string; method?: string; title?: string; message?: string;
@@ -95,6 +97,13 @@ export function interactionKind(method: string | undefined) {
   }
 }
 export type InteractionKind = NonNullable<ReturnType<typeof interactionKind>>;
+
+// Pi defaults notify() to info. Status and widget lifetimes belong to the
+// extension and are independent of how long we display a notification.
+export function extensionNotice(request: ExtensionUIRequest) {
+  const severity = request.type === "extension_error" ? "error" : request.notifyType ?? "info";
+  return { severity, autoDismissMs: severity === "info" ? 6000 : undefined };
+}
 
 export function mergeCommands(commands: PiCommand[]): PiCommand[] {
   const result = new Map<string, PiCommand>(builtinCommands.map(command => [command.name, command]));

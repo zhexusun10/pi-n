@@ -125,7 +125,11 @@ pub(super) fn start(
     // Build large image payloads before locking. Never publish the handle
     // before its opening prompt is in the FIFO.
     let mut prompt = if resume_command {
-        crate::execution_contract::Command::ResidentOpening { accept: true }.command()
+        let turn_id = match request.task {
+            ExecutionInput::NodeTurn { turn_id, .. } => Some(turn_id),
+            _ => None,
+        };
+        crate::execution_contract::Command::ResidentOpening { accept: true, turn_id }.command()
     } else {
         serde_json::json!({"type":"prompt","message":mailbox::rpc_prompt(request.task)})
     };

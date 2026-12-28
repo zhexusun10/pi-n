@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { EXECUTION } from './contracts/execution.generated.ts';
+import { EXECUTION, SESSION } from './contracts/execution.generated.ts';
 import { writeRawStdout, type AgentSession } from './pi-compat.ts';
 
 type PromptOptions = NonNullable<Parameters<AgentSession['prompt']>[1]>;
@@ -14,7 +14,27 @@ export function isExtensionCommand(session: AgentSession, text: string, options?
   return !!name && !!session.extensionRunner.getCommand(name);
 }
 
-type Start = (accepted?: () => void) => Promise<void>;
+// Close the interval between RPC admission and the durable user row.
+// Rejection releases the reservation; a completed delivery guards itself.
+const admitting = new WeakMap<AgentSession, Set<string>>();
+export function reserveNodeTurn(session: AgentSession, turnId: string) {
+  let pending = admitting.get(session);
+  if (!pending) admitting.set(session, pending = new Set());
+  if (pending.has(turnId) || session.sessionManager.getBranch().some(entry =>
+    entry.type === 'message' && entry.message.role === 'user' &&
+      (Reflect.get(entry.message, SESSION.turnId) === turnId || Reflect.get(entry.message, SESSION.feedbackId) === turnId))) {
+    throw new Error('Node turn already delivered or in flight');
+  }
+  pending.add(turnId);
+  let active = true;
+  return () => {
+    if (active) pending.delete(turnId);
+    active = false;
+  };
+}
+
+type Start = (accepted?: () => void, turnId?: string) => Promise<void>;
+type Admission = { ack: Acknowledge; turnId?: string };
 type Trigger = { messageType: 'user'; prompt: string; images?: PromptOptions['images'] }
   | { messageType: 'custom'; message: CustomMessage };
 type Attempt = { session: AgentSession; hold: (trigger: Trigger, start: Start) => Promise<void> };
@@ -37,7 +57,7 @@ export function sessionOpening(session: AgentSession) {
   const commands = new AsyncLocalStorage<{ active: boolean }>();
   let sealed = false;
   let busy = false;
-  let pending: { release: (ack?: Acknowledge) => void; finished: Promise<void> } | undefined;
+  let pending: { release: (admission?: Admission) => void; finished: Promise<void> } | undefined;
   type Delivery = 'prepare' | 'native' | 'cancel';
   const waiting: Array<(mode: Delivery) => void> = [];
 
@@ -49,13 +69,13 @@ export function sessionOpening(session: AgentSession) {
       : trigger.message.display && typeof trigger.message.content === 'string' && trigger.message.content.trim()
         ? trigger.message.content : '/' + trigger.message.customType;
     const images = trigger.messageType === 'user' ? trigger.images : undefined;
-    const gate = Promise.withResolvers<Acknowledge | undefined>();
-    const finished = gate.promise.then(ack => ack && start(() => {
-      ack('started');
+    const gate = Promise.withResolvers<Admission | undefined>();
+    const finished = gate.promise.then(admission => admission && start(() => {
+      admission.ack('started');
       // Streaming has begun. Pi now owns delivery, including steer, followUp,
       // conflicts and errors. Only the opening receives a host acknowledgement.
       for (const release of waiting.splice(0)) release('native');
-    }));
+    }, trigger.messageType === 'user' ? admission.turnId : undefined));
     pending = { release: gate.resolve, finished };
     const late = !commands.getStore()?.active;
     writeRawStdout(JSON.stringify({ type: EXECUTION.opening.home, late, goal, images }) + '\n');
@@ -103,15 +123,22 @@ export function sessionOpening(session: AgentSession) {
       if (sealed || adopting !== !!pending) throw new Error('Pi input changed during admission');
       sealed = true;
     },
-    async resume(options: PromptOptions | undefined) {
+    async resume(options: PromptOptions | undefined, turnId?: string) {
       if (!sealed || !pending || options?.source !== 'rpc' || !options.preflightResult || options.streamingBehavior) {
         throw new Error('Expected the admitted command opening');
       }
       const first = pending;
-      pending = undefined;
-      first.release(options.preflightResult);
-      try { await first.finished; }
-      finally { cancel(); }
+      const ack = options.preflightResult;
+      const start = () => {
+        pending = undefined;
+        first.release({ ack, turnId });
+        return first.finished;
+      };
+      try {
+        const release = turnId ? reserveNodeTurn(session, turnId) : undefined;
+        try { await start(); }
+        finally { release?.(); }
+      } finally { cancel(); }
     },
   };
 }

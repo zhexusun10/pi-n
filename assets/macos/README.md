@@ -58,7 +58,7 @@ Collapse the cards to compare benchmark results with the SQL index and TypeScrip
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="readme-terminal-dark.webp">
-    <img src="readme-terminal.webp" width="100%" alt="The /mod command filter above a docked zsh terminal showing git status and Vitest output.">
+    <img src="readme-terminal.webp" width="100%" alt="The composer shows an extension command and a workspace skill matching deploy above a docked zsh terminal with git status and Vitest output.">
   </picture>
 </p>
 
@@ -101,6 +101,19 @@ Hover or tap a ring at the bottom of the sidebar to see your remaining five-hour
 </p>
 
 ### Plugins and interface settings
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="readme-voice-recording-dark.webp">
+    <img src="readme-voice-recording.webp" width="700" alt="A live audio meter appears above the composer while “Duplicate orders” is selected in the draft.">
+  </picture>
+  <br>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="readme-voice-transcript-dark.webp">
+    <img src="readme-voice-transcript.webp" width="700" alt="The transcript replaces the selected text and preserves the request for a payment regression test.">
+  </picture>
+  <br><sub>Here Pi Voice updates a live meter above the composer, then uses Pi’s editor API to replace the selection. The rest of the draft stays intact.</sub>
+</p>
 
 <p align="center">
   <picture>

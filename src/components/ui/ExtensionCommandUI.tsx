@@ -3,6 +3,7 @@ import "./composer-commands.css";
 import { t, localizeError } from "../../i18n";
 import type { ExtensionUIRequest } from "../../services/composerCommands";
 import { pluginText } from "./prompt-input/pluginText";
+import { PluginText } from "./prompt-input/PluginLabel";
 
 export function ExtensionCommandUI({ request, respond, active = true }: {
   request: ExtensionUIRequest;
@@ -16,9 +17,9 @@ export function ExtensionCommandUI({ request, respond, active = true }: {
   const busyRef = useRef(false);
   const panel = useRef<HTMLElement>(null);
   const titleId = useId();
-  const title = pluginText(request.title ?? "");
-  const placeholder = request.placeholder && pluginText(request.placeholder);
-  const secretInput = request.method === 'input' && /\b(?:api\s*key|secret|password|token)\b/i.test(title);
+  const title = useMemo(() => pluginText(request.title ?? ""), [request.title]);
+  const placeholder = request.placeholder && pluginText(request.placeholder).text;
+  const secretInput = request.method === 'input' && /\b(?:api\s*key|secret|password|token)\b/i.test(title.text);
   // Formatting belongs to the label. Even identical visible labels may
   // represent different values to the extension.
   const choices = useMemo(() => (request.options ?? []).map((value, index) => ({
@@ -26,7 +27,7 @@ export function ExtensionCommandUI({ request, respond, active = true }: {
   })), [request.options]);
   const searchable = request.method === 'select' && choices.length > 8;
   const query = filter.toLocaleLowerCase();
-  const options = query ? choices.filter(option => option.label.toLocaleLowerCase().includes(query)) : choices;
+  const options = query ? choices.filter(option => option.label.text.toLocaleLowerCase().includes(query)) : choices;
   const send = async (response: Record<string, unknown>) => {
     if (!active || busyRef.current) return;
     busyRef.current = true;
@@ -79,21 +80,23 @@ export function ExtensionCommandUI({ request, respond, active = true }: {
         event.preventDefault(); event.stopPropagation(); void send({ value });
       }
     }}>
-    <strong id={titleId} dir="auto">{title}</strong>
-    {request.message && <p dir="auto">{pluginText(request.message)}</p>}
+    <strong id={titleId} dir="auto"><PluginText value={title} /></strong>
+    {request.message && <p dir="auto"><PluginText value={request.message} /></p>}
     {searchable && <input type="search" aria-label={t('筛选选项')} placeholder={t('筛选选项')}
       value={filter} disabled={busy} onChange={event => setFilter(event.target.value)} />}
     {request.method === "select" && !options.length && <p role="status">{t('没有匹配的选项')}</p>}
     {(request.method === "input" || request.method === "editor") && (secretInput
       ? <input type="password" autoComplete="off" spellCheck={false}
-          aria-label={title || "Pi extension input"} placeholder={placeholder}
+          aria-label={title.text || "Pi extension input"} placeholder={placeholder}
           value={value} disabled={busy} onChange={event => setValue(event.target.value)} />
-      : <textarea aria-label={title || "Pi extension input"} placeholder={placeholder}
+      : <textarea aria-label={title.text || "Pi extension input"} placeholder={placeholder}
           value={value} disabled={busy} onChange={event => setValue(event.target.value)} />)}
     <div className="prompt-command-options">
       {request.method === "select" ? options.map(option =>
-        <button type="button" data-extension-option key={option.index} disabled={busy}
-          onClick={() => void send({ value: option.value })} dir="auto">{option.label}</button>)
+        <button type="button" data-extension-option key={option.index} disabled={busy} aria-label={option.label.text}
+          onClick={() => void send({ value: option.value })} dir="auto">
+          <span><PluginText value={option.label} /></span>
+        </button>)
         : request.method === "confirm" ? <>
           <button type="button" disabled={busy} onClick={() => void send({ confirmed: true })}>{t("确认")}</button>
           <button type="button" disabled={busy} onClick={() => void send({ confirmed: false })}>{t("否")}</button>
@@ -101,6 +104,6 @@ export function ExtensionCommandUI({ request, respond, active = true }: {
       <button className="prompt-command-cancel" type="button" disabled={busy}
         onClick={() => void send({ cancelled: true })}>{t("取消")}</button>
     </div>
-    {error && <p role="alert">{error}</p>}
+    {error && <p role="alert"><PluginText value={error} /></p>}
   </section>;
 }

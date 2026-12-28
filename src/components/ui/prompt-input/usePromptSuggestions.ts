@@ -2,6 +2,7 @@ import { fileMention } from "../../../utils/fileDrop";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
 import { t } from "../../../i18n";
 import { workspaceCatalog } from "../../../services/backend/catalog";
+import type { PluginTextSource } from "../../../services/composerCommands";
 import { startVisibilityPolling } from "../../../services/visibilityPolling";
 import type { SuggestionCandidate } from "./shared";
 import type { PiEditor } from "./usePiEditor";
@@ -10,7 +11,7 @@ import { usePiCompletions } from "./usePiCompletions";
 interface ComposerCommandSuggestions {
   query: string | undefined;
   argumentMode: boolean;
-  notice: string;
+  notice: PluginTextSource;
   ui: unknown;
   suggestions: Array<{
     title: string;

@@ -257,7 +257,7 @@ impl Runtime {
         let has_private = batch.has_private();
         let ready = batch.window.ready;
         // Bind rechecks only after disk admission chooses the actual candidates.
-        let feedback = match self.prepare_feedback_continuations(&ready) {
+        match self.prepare_feedback_continuations(&ready) {
             Err(_) if self.active() => return Ok(DagPass::Wait),
             result => result?,
         };
@@ -283,7 +283,6 @@ impl Runtime {
             ready,
             slots: batch.window.slots,
             dependencies: batch.window.parents,
-            undelivered_feedback_turns: feedback,
             resolved_repository: repository,
             placement: Placement::Dag(batch.private),
             budget: slot.budget.take(),

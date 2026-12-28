@@ -184,8 +184,6 @@ struct FeedbackContinuationView<'a> {
     target: &'a str,
     sender: bool,
     instruction: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    delivery_id: Option<&'a str>,
     dispatched: bool,
 }
 
@@ -266,6 +264,14 @@ fn metadata_event(event: &Event, include_planning_goal: bool) -> Value {
             value.as_object_mut().unwrap().retain(|_, v| !v.is_null());
             value
         }
+        EventKind::NodeInputDeferred { execution_id, .. } => json!({
+            "type": "node_input_deferred", "execution_id": execution_id,
+            "sequence": seq, "timestamp": ts,
+        }),
+        EventKind::NodeInputRetried { execution_id, .. } => json!({
+            "type": "node_input_retried", "execution_id": execution_id,
+            "sequence": seq, "timestamp": ts,
+        }),
         EventKind::NodeInputBound { execution_id, .. } => json!({
             "type": "node_input_bound", "execution_id": execution_id,
             "sequence": seq, "timestamp": ts,
@@ -832,7 +838,6 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
                         target: &fc.target,
                         sender: fc.sender,
                         instruction: fc.instruction.as_deref(),
-                        delivery_id: fc.delivery_id.as_deref(),
                         dispatched: fc.dispatched,
                     }
                 }),
@@ -1400,6 +1405,9 @@ mod tests {
             sequence: 1,
             timestamp: 42,
             kind: EventKind::NodeInputBound {
+                node: "task".into(),
+                turn_id: uuid::Uuid::new_v4(),
+                channel: crate::model::NodeChannel::User,
                 execution_id: "worker".into(),
                 replay_of: None,
                 session_bytes: None,

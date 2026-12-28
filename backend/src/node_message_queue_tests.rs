@@ -476,19 +476,7 @@ fn node_input_recovery_does_not_replay_consumed_bound_input() {
         .intervene_with_images("task", "already delivered", Some(vec![image("old")]))
         .unwrap();
     let first = runtime.jobs().unwrap().remove(0);
-    record_input_history(&runtime, &first.execution);
-    runtime
-        .emit(EventKind::Prepared {
-            execution_id: first.execution.id.clone(),
-            head: first.execution.before.clone(),
-        })
-        .unwrap();
-    runtime
-        .emit(EventKind::Output {
-            execution_id: first.execution.id.clone(),
-            text: "model already acted".into(),
-        })
-        .unwrap();
+    consume_input(&mut runtime, &first);
     runtime
         .finish(&first.execution, Err("provider failure after input".into()))
         .unwrap();
@@ -559,7 +547,7 @@ fn node_input_recovery_existing_session_keeps_unstarted_passive_turn() {
                 }
                 let retry = runtime.jobs().unwrap().remove(0);
                 assert!(
-                    !retry.continuation && !retry.initial_recovery,
+                    !retry.is_continuation() && !retry.initial_recovery,
                     "{mode}: resend only this unread turn"
                 );
                 assert_eq!(retry.execution.session_id, first.execution.session_id);
@@ -601,7 +589,7 @@ fn node_input_recovery_existing_session_keeps_unstarted_passive_turn() {
             runtime.resume_node("task").unwrap();
             let continued = runtime.jobs().unwrap().remove(0);
             assert!(
-                continued.continuation && continued.task.is_empty(),
+                continued.is_continuation() && continued.task.is_empty(),
                 "a consumed binding must not be replayed"
             );
             assert!(continued.images.is_none());
@@ -795,7 +783,7 @@ fn image_only_followup_keeps_empty_text_and_delivers_images_once() {
     let job = runtime.jobs().unwrap().remove(0);
     assert_eq!(job.task, "");
     assert_eq!(job.images, Some(images));
-    assert!(!job.continuation);
+    assert!(!job.is_continuation());
     assert!(runtime.state.nodes["task"].pending_messages.is_empty());
 }
 

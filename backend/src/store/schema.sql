@@ -9,6 +9,10 @@ CREATE TABLE cache_warm_usage (
 ) WITHOUT ROWID;
 CREATE TABLE events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, timestamp INTEGER NOT NULL, payload TEXT NOT NULL, planning_id TEXT, nested_planning_id TEXT, kind TEXT NOT NULL, execution_id TEXT);
 CREATE INDEX events_run ON events(run_id, sequence);
+CREATE UNIQUE INDEX events_turn_identity ON events(run_id, json_extract(payload, '$.turn_id'))
+    WHERE kind='node_input_bound';
+CREATE UNIQUE INDEX events_turn_dispatch ON events(run_id, execution_id)
+    WHERE kind IN ('node_input_bound','node_input_retried');
 CREATE INDEX events_hook_inputs_v1 ON events(run_id)
   WHERE kind IN ('created','planning_started','steered','merger_continued','node_messaged','invalidated','conversation_edited')
     AND instr(payload,'ambient-hooks')>0 AND instr(payload,'hook.json')>0;

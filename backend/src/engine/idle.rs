@@ -117,7 +117,8 @@ impl Commands {
     // never an unrelated follow-up, a retry or a different transcript.
     pub(super) fn check_resume(&self, request: &PiRequest<'_>) -> Result<(), String> {
         if !self.pending() { return Ok(()); }
-        if let (true, Some(Ok(turn)), ExecutionInput::Text { text, .. } | ExecutionInput::PlannerRework { text, .. }) =
+        if let (true, Some(Ok(turn)), ExecutionInput::Text { text, .. } | ExecutionInput::NodeTurn { text, .. }
+            | ExecutionInput::PlannerRework { text, .. }) =
             (self.admitted(), self.opening.get(), request.task)
         {
             if turn.goal == text && turn.images.as_deref() == request.images {
@@ -305,7 +306,7 @@ pub(crate) fn dispatch(body: &Value) -> Result<Option<Value>, String> {
         {
             host.channels.parked.store(false, Ordering::Release);
             let result = resident::send_parked_rpc(host,
-                crate::execution_contract::Command::ResidentOpening { accept: false }.command(), Duration::from_secs(5));
+                crate::execution_contract::Command::ResidentOpening { accept: false, turn_id: None }.command(), Duration::from_secs(5));
             host.channels.parked.store(true, Ordering::Release);
             result?;
             host.commands.opening = Default::default();

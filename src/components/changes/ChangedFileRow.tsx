@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, Copy, ExternalLink, Loader2 } from "lucide-r
 import { t } from "../../i18n";
 import { highlightDiffLines, type SyntaxSpan } from "../../lib/diffSyntax";
 import { fileTypeIconHtml, isPreviewableImageFileName } from "../markdownFileIcons";
+import type { FileChangeSelection } from "../../services/referencedFileChange";
 import { cacheFileDiff, getCachedFileDiff } from "../../services/fileChanges";
 import { copyTextToClipboard } from "../../services/externalLink";
 import { observeElementResize } from "../../services/sharedResizeObserver";
@@ -15,6 +16,7 @@ const INITIAL_VISIBLE_DIFF_LINES = 300;
 const DIFF_LINE_PAGE_SIZE = 300;
 
 interface ChangedFileRowProps {
+  reveal?: FileChangeSelection;
   /** Live workspace rows are never stored in the Run diff cache. */
   runId?: string;
   viewScopeKey: string;
@@ -103,13 +105,7 @@ export const DiffLinesView = React.memo(function DiffLinesView({
   const shownLines = useMemo(() => lines.slice(start, end), [lines, start, end]);
   const remainingLocal = Math.max(0, lines.length - end);
 
-  const { texts, highlights } = useMemo(() => {
-    const expandedTexts = shownLines.map((line) => line.text.replace(/\t/g, "    "));
-    return {
-      texts: expandedTexts,
-      highlights: highlightDiffLines(path, shownLines, expandedTexts),
-    };
-  }, [path, shownLines]);
+  const highlights = useMemo(() => highlightDiffLines(path, shownLines), [path, shownLines]);
 
   return (
     <div ref={box} className="changed-file-diff-box" data-testid="changed-file-diff">
@@ -130,7 +126,7 @@ export const DiffLinesView = React.memo(function DiffLinesView({
               : line.kind === "removed" ? "−"
                 : line.kind === "context" ? " "
                   : "";
-          let text = texts[index];
+          let text = line.text;
           if (line.kind === "note" && text === "No newline at end of file") text = t("文件末尾没有换行符");
           const number = start + index + 1;
           const active = number === target;
@@ -181,6 +177,7 @@ function sameStringList(a?: string[], b?: string[]): boolean {
 
 function sameFileRowProps(prev: ChangedFileRowProps, next: ChangedFileRowProps): boolean {
   if (
+    prev.reveal !== next.reveal ||
     prev.runId !== next.runId ||
     prev.viewScopeKey !== next.viewScopeKey ||
     prev.scopeKey !== next.scopeKey ||
@@ -210,6 +207,7 @@ function sameFileRowProps(prev: ChangedFileRowProps, next: ChangedFileRowProps):
 }
 
 export const ChangedFileRow = React.memo(function ChangedFileRow({
+  reveal,
   runId,
   viewScopeKey,
   scopeKey,
@@ -246,6 +244,8 @@ export const ChangedFileRow = React.memo(function ChangedFileRow({
   const [retryCount, setRetryCount] = useState(0);
   const retryBypassKeyRef = useRef<string | null>(null);
   const wasRunningRef = useRef(Boolean(item.isRunning));
+  const rowRef = useRef<HTMLDivElement>(null);
+  const revealed = useRef<FileChangeSelection | undefined>(undefined);
   const diffContentRef = useRef<HTMLDivElement>(null);
   const [diffHeight, setDiffHeight] = useState(0);
   const [renderBody, setRenderBody] = useState(expanded);
@@ -320,6 +320,19 @@ export const ChangedFileRow = React.memo(function ChangedFileRow({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [expanded, cacheKey, retryCount, loadDiff, runId, viewScopeKey]);
 
+  // At the bottom of the list, scrolling to a collapsed header cannot
+  // expose the diff until its measured height (and any transition) settles.
+  const revealDiff = useCallback(() => {
+    const content = diffContentRef.current;
+    if (!expanded || !reveal || revealed.current === reveal || !content) return;
+    rowRef.current?.scrollIntoView({ block: "start" });
+    if ((diffState.status === "loaded" || diffState.status === "error") &&
+        content.offsetHeight === content.parentElement?.clientHeight) {
+      revealed.current = reveal;
+    }
+  }, [expanded, reveal, diffState.status]);
+  useLayoutEffect(revealDiff, [revealDiff, diffHeight]);
+
   const handleToggle = useCallback(() => onToggle(item.path), [onToggle, item.path]);
   const handleContextMenu = useCallback((event: React.MouseEvent<HTMLElement> | React.KeyboardEvent<HTMLElement>) => {
     const anchor = contextMenuAnchor(event);
@@ -338,6 +351,7 @@ export const ChangedFileRow = React.memo(function ChangedFileRow({
   return (
     <div
       className={`changed-file-item ${expanded ? "is-expanded" : ""}`}
+      ref={rowRef}
       data-testid="changed-file-item"
       data-file-path={item.path}
       data-status={item.status}
@@ -384,9 +398,9 @@ export const ChangedFileRow = React.memo(function ChangedFileRow({
         aria-hidden={!expanded}
         inert={!expanded || undefined}
         onTransitionEnd={(event) => {
-          if (event.target === event.currentTarget && event.propertyName === "height" && !expanded) {
-            setRenderBody(false);
-          }
+          if (event.target !== event.currentTarget || event.propertyName !== "height") return;
+          if (expanded) revealDiff();
+          else setRenderBody(false);
         }}
       >
         <div ref={diffContentRef} className="changed-file-diff-content">

@@ -97,7 +97,12 @@ pub(super) fn run_pi_inner(
     match request.task {
         ExecutionInput::PlannerRework { .. } | ExecutionInput::PlannerReview { .. }
             if request.role != PiRole::Planner => return Err("Expected a Planner input".into()),
-        ExecutionInput::Feedback { delivery_id, .. } if request.role != PiRole::NodeAgent
+        ExecutionInput::NodeTurn { turn_id, .. } if request.role != PiRole::NodeAgent
+            || uuid::Uuid::parse_str(turn_id).is_err() => {
+            return Err("Invalid node turn identity".into());
+        }
+        ExecutionInput::Feedback { delivery_id, turn_id, .. } if request.role != PiRole::NodeAgent
+            || uuid::Uuid::parse_str(turn_id).is_err()
             || request.binding.execution_id.as_deref() != Some(delivery_id)
             || uuid::Uuid::parse_str(delivery_id).is_err() => {
             return Err("Feedback identity does not match the execution".into());
@@ -416,7 +421,7 @@ pub(super) fn run_pi_inner(
         });
     } else {
         let task = match request.task {
-            ExecutionInput::Text { text, .. } => text.as_bytes().to_vec(),
+            ExecutionInput::Text { text, .. } | ExecutionInput::NodeTurn { text, .. } => text.as_bytes().to_vec(),
             input => mailbox::rpc_prompt(input).into_owned().into_bytes(),
         };
         // Large tasks can fill the pipe before an unresponsive child reads stdin.

@@ -168,12 +168,14 @@ fn messaging_a_failed_node_resumes_its_session_without_a_successful_result() {
                 .finish(&failed.execution, Err("Provider failed".into()))
                 .unwrap();
             runtime.jobs().unwrap();
-            // A provider failure happens after Pi created the conversation, so
-            // the follow-up resumes that persisted session.
+            // Delivery can become visible after failure. A session header
+            // alone is not a receipt for the previous user turn.
             let session_dir = runtime.root.join("sessions").join(&failed.execution.id);
             fs::create_dir_all(&session_dir).unwrap();
             fs::write(session_dir.join(format!("test_{}.jsonl", failed.execution.session_id)),
-                format!("{}\n", serde_json::json!({"type": "session", "version":3, "piNFormat":1, "piNRunId":runtime.state.run_id, "id": failed.execution.session_id, "cwd": failed.execution.worktree}))).unwrap();
+                format!("{}\n{}\n", serde_json::json!({"type": "session", "version":3, "piNFormat":1, "piNRunId":runtime.state.run_id, "id": failed.execution.session_id, "cwd": failed.execution.worktree}),
+                    serde_json::json!({"type":"message","id":"first","parentId":null,
+                        "message":{"role":"user","piNTurnId":failed.turn_id(),"content":failed.task}}))).unwrap();
             assert_eq!(runtime.state.phase, "needs_attention");
             assert!(!runtime.state.can_resume_interrupted());
             assert_eq!(runtime.state.nodes["task"].status, "failed");
@@ -257,7 +259,7 @@ fn failed_start_followup_restarts_the_task_in_the_retained_session_slot() {
         next.initial_recovery,
         "a missing conversation restarts the first turn in the retained slot"
     );
-    assert!(!next.continuation);
+    assert!(!next.is_continuation());
     assert_eq!(next.resume_execution_id, Some(failed.execution.id.clone()));
     assert_eq!(next.execution.session_id, failed.execution.session_id);
     assert_eq!(next.execution.worktree, failed.execution.worktree);
@@ -428,6 +430,7 @@ fn messaging_a_failed_followup_keeps_the_original_session_and_last_result() {
     // An in-place follow-up needs a live private checkout. Reclamation
     // intentionally forks the session into the new writer's directory.
     prepare_edit_job(&mut runtime, &mut first);
+    record_session(&runtime, &first.execution);
     let path = Path::new(&first.execution.worktree);
     fs::write(path.join("tracked.txt"), "first result").unwrap();
     let head = workspace::snapshot_node_for_run(path, &source, "task", Some(&runtime.state.run_id))
@@ -454,6 +457,7 @@ fn messaging_a_failed_followup_keeps_the_original_session_and_last_result() {
     assert_eq!(runtime.state.nodes["task"].status, "running");
     assert_eq!(next.execution.before, head);
     assert_eq!(next.execution.attempt, 3);
+    assert_eq!(next.task, "second turn\n\ntry again");
     assert_eq!(next.execution.session_id, failed.execution.session_id);
     assert_eq!(next.execution.worktree, failed.execution.worktree);
     assert_eq!(next.resume_execution_id, Some(first.execution.id));
@@ -521,21 +525,18 @@ fn failed_node_intervention_resumes_running_phase_and_clears_needs_attention() {
     assert_eq!(runtime.state.nodes["task"].status, "dirty");
     assert_eq!(runtime.state.phase, "running");
 
-    // When the job is dispatched, Started is emitted and phase remains running
+    // Replay the real admission against a stale phase, without inserting
+    // another Started with the same execution identity.
+    let mut stale = runtime.state.clone();
+    stale.phase = "needs_attention".into();
     let retry_job = runtime.jobs().unwrap().remove(0);
     assert_eq!(runtime.state.nodes["task"].status, "running");
     assert_eq!(runtime.state.phase, "running");
 
-    // If phase somehow stayed needs_attention before Started or Steered, verify they clear it
-    runtime.state.phase = "needs_attention".into();
-    runtime
-        .emit(EventKind::Started {
-            execution: retry_job.execution.clone(),
-            message_sequences: None,
-            fresh_restart: false,
-        })
-        .unwrap();
-    assert_eq!(runtime.state.phase, "running");
+    for event in &runtime.state.events[stale.events.len()..] {
+        crate::model::apply(&mut stale, event);
+    }
+    assert_eq!(stale.phase, "running");
 
     runtime.state.phase = "needs_attention".into();
     runtime

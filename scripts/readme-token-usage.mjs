@@ -82,7 +82,12 @@ async function capture(browser, origin, snapshot, lang) {
     if (command === 'events') return route.fulfill({ contentType: 'text/event-stream', body: ': ready\n\n' });
     const body = req.postDataJSON();
     let result;
-    if (command === 'snapshot_if_changed') result = fixturePoll(body, snapshot, 'recorded');
+    if (command === 'extension_command' && body.operation === 'catalog' && body.home) {
+      // The workbench opens Home before the recorded conversation is selected.
+      const instance = body.draftId ?? 'home:' + body.openingId;
+      result = { instance, draftId: instance, commands: [] };
+    } else if (command === 'extension_command' && body.operation === 'release') result = null;
+    else if (command === 'snapshot_if_changed') result = fixturePoll(body, snapshot, 'recorded');
     else if (command === 'get_execution_output') result = fixtureExecutionPage(body, [snapshot]);
     else if (command === 'get_file_changes') result = fixtureFileChanges(body, execution.fileChanges);
     else if (Object.hasOwn(replies, command)) result = replies[command];

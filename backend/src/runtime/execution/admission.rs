@@ -12,7 +12,6 @@ pub(super) struct Request<'a> {
     pub repository: &'a Path,
     pub parents: Vec<String>,
     pub pipelined: bool,
-    pub feedback_undelivered: bool,
 }
 
 pub(super) enum Admission {
@@ -25,6 +24,7 @@ pub(super) enum Admission {
 }
 
 pub(super) struct Recovery<'a> {
+    pub late_receipt: Option<&'a Execution>,
     pub resume: Option<&'a Execution>,
     pub fallback_anchor: Option<&'a Execution>,
     pub repaired_merger: Option<&'a Execution>,
@@ -105,7 +105,10 @@ impl Runtime {
             Ok(choice) => choice,
             Err(error) => return Ok(Admission::Blocked(error)),
         };
-        let (events, feedback_delivery_id) = input.start_events(self, &execution, &session);
+        let (mut events, dispatch) = input.start_events(self, &execution, &session)?;
+        if let Some(owner) = recovery.late_receipt {
+            events.insert(0, EventKind::NodeInputDelivered { execution_id: owner.id.clone() });
+        }
         let (resume_execution_id, session_fork) = match session {
             Session::New => (None, None),
             Session::Existing(id) => (Some(id), None),
@@ -125,6 +128,7 @@ impl Runtime {
             require_parent_heads: !source_direct
                 && (!state.feedback_inputs.is_empty() || self.has_private_input(&request.parents)),
             config,
+            dispatch,
             task: input.task,
             literal_slash: input.literal_slash,
             images: input.images,
@@ -159,7 +163,6 @@ impl Runtime {
                     .edges
                     .iter()
                     .any(|edge| edge.feedback && edge.from == node.id),
-            feedback_delivery_id,
             source_direct,
             expected_source_head: workspace.source_head,
             environment_input: environment.selected,
@@ -167,7 +170,6 @@ impl Runtime {
             environment_previous: environment.previous,
             previous_environment_launch: environment.previous_launch,
             preserve_failed_environment: environment.preserve_failed,
-            continuation: input.mode == InputPlan::Continue,
             initial_recovery: input.mode == InputPlan::RecoverInitial,
         };
         Ok(Admission::Ready {

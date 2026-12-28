@@ -2365,9 +2365,7 @@ sys.stdin.read()
     );
     let failure = result.unwrap_err();
     assert_eq!(failure.as_str(), "no model available");
-    assert!(failure.prompt_rejected);
-    assert!(!failure.input_pending, "the RPC alone cannot authorize a resend");
-    assert!(!provider_failure("no model available").prompt_rejected);
+    assert_eq!(failure.kind(), provider_failure("no model available").kind());
 }
 
 #[cfg(feature = "fixture")]

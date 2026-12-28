@@ -13,7 +13,7 @@ struct InputBoundary {
     session_execution_id: String,
     session_id: String,
     cursor: u64,
-    delivery_id: String,
+    turn_id: String,
 }
 
 fn receipt(root: &Path, id: &str) -> Result<(PathBuf, Option<fs::File>), String> {
@@ -28,12 +28,8 @@ fn receipt(root: &Path, id: &str) -> Result<(PathBuf, Option<fs::File>), String>
 }
 
 pub(in crate::runtime) fn record_feedback_input(root: &Path, job: &Job) -> Result<(), String> {
-    let Some(id) = &job.feedback_delivery_id else {
-        return Ok(());
-    };
-    if id != &job.execution.id {
-        return Err("Feedback delivery belongs to another execution".into());
-    }
+    let input::Dispatch::Feedback(turn_id) = &job.dispatch else { return Ok(()) };
+    let id = &job.execution.id;
     let access = crate::process_control::session_access(&job.execution.session_id)?;
     let _gate = access.lock().map_err(|error| error.to_string())?;
     crate::process_control::check_current_owner_stop()?;
@@ -73,7 +69,7 @@ pub(in crate::runtime) fn record_feedback_input(root: &Path, job: &Job) -> Resul
         session_execution_id: origin.into(),
         session_id: job.execution.session_id.clone(),
         cursor,
-        delivery_id: id.clone(),
+        turn_id: turn_id.clone(),
     };
     fs::create_dir_all(path.parent().unwrap()).map_err(|error| error.to_string())?;
     let temporary = path.with_extension(format!("{}.pending", Uuid::new_v4()));
@@ -96,20 +92,13 @@ pub(in crate::runtime) fn record_feedback_input(root: &Path, job: &Job) -> Resul
     result
 }
 
-pub(super) fn feedback_input_delivered(
-    runtime: &Runtime,
-    input: &FeedbackContinuation,
+/// The worker captures its final cursor after copying the fork. Both
+/// settlement and recovery must use this boundary, not the admission size.
+pub(in crate::runtime) fn feedback_receipt(
+    runtime: &Runtime, started: &Execution,
 ) -> Result<bool, String> {
-    let id = input
-        .delivery_id
-        .as_deref()
-        .ok_or("Missing feedback delivery identity")?;
-    let started = runtime
-        .state
-        .executions
-        .iter()
-        .find(|execution| execution.id == id)
-        .ok_or("Missing feedback delivery execution")?;
+    let id = started.id.as_str();
+    let input = runtime.state.turn_input(id).ok_or("Missing feedback turn binding")?;
     // The receipt attests to a byte boundary. It cannot authorize a
     // substitute in another attempt's directory, even with the same UUID.
     let origin = runtime.state.node_session_origin(started);
@@ -118,34 +107,21 @@ pub(super) fn feedback_input_delivered(
     if let Some((_, _, header)) = &session {
         session_branch::validate_node_binding(header, &runtime.state.run_id, started)?;
     }
-    let activity = || {
-        runtime
-            .state
-            .executions
-            .iter()
-            .skip_while(|e| e.id != id)
-            .any(|e| {
-                e.node == started.node
-                    && e.session_id == started.session_id
-                    && (e.status == "completed" || e.pid.is_some() || e.output_bytes > 0)
-            })
-    };
+    let activity = || runtime.state.node_turns.progress_since(started);
     let (_, receipt) = receipt(&runtime.root, id)?;
     let Some(receipt) = receipt else {
         // No boundary means no launch, unless evidence has been lost after
         // activity. Never turn that uncertainty into a duplicate user turn.
         if activity() {
-            return Err("Feedback delivery evidence is missing after execution activity".into());
+            return Err("Feedback delivery evidence is missing after execution activity; refusing to guess consumption".into());
         }
         // A saved user entry can outlive unflushed Output. Only a resumed
         // attempt can legitimately have a file before its own preparation.
-        let prepared = origin.id == id || runtime.state.events.iter().any(|event| {
-            matches!(&event.kind, EventKind::Prepared { execution_id, .. } if execution_id == id)
-        });
+        let prepared = origin.id == id || input.prepared;
         if session.is_some() && prepared {
             // A stop between fork and receipt creation can leave inherited
-            // history. Require both the recorded and the current append check.
-            if runtime.input_was_unread(started) && runtime.prepared_input_unread(started)? {
+            // history. Only a verified empty suffix permits another attempt.
+            if !runtime.input_delivered_at_cursor(started, input)? {
                 return Ok(false);
             }
             return Err("Feedback delivery evidence is missing for a prepared session; refusing to guess consumption".into());
@@ -160,7 +136,7 @@ pub(super) fn feedback_input_delivered(
     if boundary.execution_id != id
         || boundary.session_id != started.session_id
         || boundary.session_execution_id != origin.id
-        || boundary.delivery_id != id
+        || input.turn_id.to_string() != boundary.turn_id
     {
         return Err("Feedback delivery evidence belongs to another execution".into());
     }
@@ -198,7 +174,7 @@ pub(super) fn feedback_input_delivered(
         }
         // Only the first new user entry at the pinned cursor is eligible.
         // Its body, image hints and extension edits carry no authority.
-        if entry.feedback_id() == Some(boundary.delivery_id.as_str()) {
+        if entry.verify_turn(session_branch::TurnReceipt::Feedback(&boundary.turn_id)).is_ok() {
             return Ok(true);
         }
         return Err("Feedback input differs from the recorded turn; refusing to resend an ambiguous message".into());
@@ -250,22 +226,13 @@ mod tests {
         let mut job = runtime.jobs().unwrap().remove(0);
         assert_eq!(job.resume_execution_id.as_ref(), Some(&first.id));
         let id = &job.execution.id;
-        job.feedback_delivery_id = Some(id.clone());
-        let input = FeedbackContinuation {
-            anchor_execution_id: first.id,
-            target: "owner".into(),
-            sender: true,
-            instruction: Some(job.task.clone()),
-            images: None,
-            delivery_id: Some(id.clone()),
-            dispatched: true,
-        };
+        job.dispatch = input::Dispatch::Feedback(job.turn_id().unwrap().to_owned());
         let evidence = runtime
             .root
             .join("sessions")
             .join(id)
             .join("feedback-input.json");
-        let delivered = || feedback_input_delivered(&runtime, &input);
+        let delivered = || feedback_receipt(&runtime, &job.execution);
         let reject = || {
             assert!(!runtime.node_session_missing(&job.execution));
             assert!(record_feedback_input(&runtime.root, &job).is_err());

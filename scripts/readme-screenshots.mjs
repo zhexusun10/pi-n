@@ -1172,6 +1172,7 @@ try {
     };
 
     const slashCommands = [
+      { name: 'deploy-status', description: zh ? '查看最近一次部署的状态' : 'Check the latest deployment', source: 'extension' },
       { name: 'goal', source: 'extension' },
       { name: 'fast', action: 'speed', description: 'Toggle Fast for this session [on|off|status]', source: 'extension' },
       { name: 'ultra', action: 'alternateSpeed', description: 'Toggle Ultra Fast for this session [on|off|status]', source: 'extension' },
@@ -1259,6 +1260,7 @@ try {
     });
 
     const errors = [];
+    let voiceWidget;
     let codexUsage = { plan: null, weekly: quotaWindow(80, 72), fiveHour: quotaWindow(62, 2.5) };
     const snapshots = new Map([minimalSnapshot, directSnapshot, terminalSnapshot, graphSnapshot]
       .map(view => [view.runId, view]));
@@ -1401,7 +1403,7 @@ try {
           result = { files: ['src/auth/session.ts', 'src/auth/singleFlight.ts', 'tests/auth/session.test.ts'] };
           break;
         case 'list_skills':
-          result = { skills: [{ name: 'deploy-preview', description: zh ? '运行预发环境部署与冒烟验证' : 'Deploy preview build and run smoke tests' }] };
+          result = { skills: [{ name: 'deploy-preview', scope: 'workspace', description: zh ? '部署预览版本并运行冒烟测试' : 'Deploy a preview build and run smoke tests' }] };
           break;
         case 'provider_auth':
           if (body.operation === 'codex_usage') result = codexUsage;
@@ -1421,6 +1423,13 @@ try {
           }
           result = body.operation === 'fast_status' ? { mode: 'fast' } : extensionCatalog;
           break;
+        case 'session_ui':
+          if (body.operation === 'home') result = { graph: [], serial: [] };
+          else if (body.operation === 'run') {
+            result = voiceWidget && body.runId === 'demo-terminal'
+              ? [{ kind: 'widget', key: 'voice', lines: [voiceWidget], below: false }] : [];
+          } else throw new Error(`Unexpected session UI operation: ${body.operation}`);
+          break;
         case 'composer_command':
         case 'extension_command':
           result = body.home
@@ -1436,7 +1445,7 @@ try {
       } catch {
         /* A superseded poll can be aborted. */
       }
-    });
+    }, { sessionUi: true });
 
     const page = await context.newPage();
     await page.clock.setFixedTime(new Date(captureTime));
@@ -1703,8 +1712,10 @@ try {
     await page.locator('.xterm-rows').filter({ hasText: '12 passed' }).waitFor();
     const composerInput = page.locator('.pane-bottom-chat textarea').first();
     await composerInput.click();
-    await composerInput.fill('/mod');
-    await page.locator('.prompt-box-suggestion-item').first().waitFor();
+    await composerInput.fill('/deploy');
+    const suggestions = page.locator('.prompt-box-suggestion-item');
+    await suggestions.filter({ hasText: '/deploy-status' }).waitFor();
+    await suggestions.filter({ hasText: '/skill:deploy-preview' }).waitFor();
     await page.waitForTimeout(350);
     if (!macos) await page.locator('.initial-query-scroll').evaluate(el => { el.scrollTop = 0; });
     await page.waitForTimeout(150);
@@ -1718,6 +1729,31 @@ try {
     await composerInput.blur();
     await page.locator('[data-terminal-action="close"]').click();
     await page.getByTestId('workspace-terminal-dock').waitFor({ state: 'hidden' });
+
+    // Replay two Pi Voice widget updates and the corresponding editor selection
+    // in a single conversation, using the same model and theme as the other shots.
+    const voiceBox = page.locator('.pane-bottom-chat .prompt-box-container');
+    const voiceLine = voiceBox.locator('.prompt-session-widgets .prompt-session-item');
+    const prefix = zh ? '给支付接口补一条回归测试。' : 'Add a regression test for payments. ';
+    const selection = zh ? '重复提交' : 'Duplicate orders';
+    const transcript = zh ? '同一笔订单提交两次，也只能扣款一次。' : 'Charge the customer only once per order.';
+    const meter = zh ? '▃▃▅▅▅▂▄▃▂' : '▇███▇▆▃▂▂';
+    voiceWidget = `\x1b[38;5;5m${meter}\x1b[39m  0:02  space/ctrl+alt+z to transcribe  escape to discard`;
+    await composerInput.fill(prefix + selection);
+    await voiceLine.filter({ hasText: meter }).waitFor();
+    await composerInput.evaluate((el, start) => el.setSelectionRange(start, el.value.length), prefix.length);
+    await voiceBox.getByTestId('composer-model-selector').filter({ hasText: demoModel.name }).waitFor();
+    await capture('voice-recording', { target: voiceBox });
+
+    voiceWidget = zh ? 'Transcribed 5.5s of audio in 3.3s' : 'Transcribed 3.7s of audio in 0.6s';
+    await page.keyboard.insertText(transcript);
+    assert.equal(await composerInput.inputValue(), prefix + transcript);
+    await voiceLine.filter({ hasText: voiceWidget }).waitFor();
+    await capture('voice-transcript', { target: voiceBox });
+    voiceWidget = undefined;
+    await composerInput.fill('');
+    await composerInput.blur();
+    await voiceLine.waitFor({ state: 'hidden' });
 
     // -------------------------------------------------------------------------
     // Shot 4: Direct with the complete test, case matrix and footer.

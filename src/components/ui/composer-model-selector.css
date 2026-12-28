@@ -1,25 +1,28 @@
 /* Composer minimalist model selector trigger & two-level white menu cards */
 
-.prompt-box-model-controls,
 .prompt-box-model-picker {
+  --model-inset: 10px;
   display: inline-flex;
   align-items: center;
   min-width: 0;
+  border-radius: 9999px;
+  transition: background-color 0.15s ease;
 }
 
-.prompt-box-model-picker {
-  max-width: 220px;
-  flex: 0 1 auto;
+.prompt-box-model-picker:has(> button:enabled:hover, > [aria-expanded="true"]) {
+  background: var(--composer-hover-bg);
 }
 
 .prompt-box-model-trigger {
-  display: inline-flex;
-  align-items: center;
+  display: inline-grid;
+  grid-auto-flow: column;
+  align-content: center;
+  align-items: end;
   gap: 4px;
   height: var(--prompt-action-size);
-  max-width: 100%;
+  max-width: 220px;
   min-width: 0;
-  padding: 0 10px;
+  padding: 0 var(--model-inset);
   border-radius: 9999px;
   border: var(--border-width) solid transparent;
   background: transparent;
@@ -29,9 +32,13 @@
   cursor: pointer;
   user-select: none;
   transition:
-    background-color 0.15s ease,
     color 0.15s ease,
     opacity 0.15s ease;
+}
+
+.prompt-box-fast-toggle + .prompt-box-model-trigger {
+  padding-left: 0;
+  border-radius: 4px 9999px 9999px 4px;
 }
 
 .prompt-box-model-trigger,
@@ -51,13 +58,12 @@
   font-size: 12px;
 }
 
-.prompt-box-container.compact .prompt-box-model-trigger {
-  padding: 0 8px;
+.prompt-box-container.compact .prompt-box-model-picker {
+  --model-inset: 8px;
 }
 
 .prompt-box-model-trigger:hover:not(:disabled),
 .prompt-box-model-trigger[aria-expanded="true"]:not(:disabled) {
-  background: var(--composer-hover-bg);
   color: var(--text-primary);
   filter: none;
 }
@@ -87,14 +93,8 @@
   color: var(--text-secondary);
 }
 
-.prompt-box-model-trigger-sep {
-  flex-shrink: 0;
-  color: var(--text-tertiary);
-}
-
 .prompt-box-model-trigger-level {
-  flex-shrink: 0;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: var(--font-weight-medium);
   color: var(--text-secondary);
   white-space: nowrap;
@@ -111,8 +111,10 @@
 }
 
 .prompt-box-right-actions .prompt-box-fast-toggle {
-  width: var(--prompt-action-size);
+  width: auto;
   height: var(--prompt-action-size);
+  padding: 0 5px 0 var(--model-inset);
+  border-radius: 9999px 4px 4px 9999px;
   cursor: pointer;
 }
 
@@ -126,7 +128,13 @@
 }
 
 .prompt-box-fast-toggle svg {
+  --outline-icon-stroke: 1px;
   color: #000;
+}
+
+/* Preserve Lucide's fill="none" attribute so both states use the shared outline sizing. */
+.prompt-box-fast-toggle[aria-pressed="true"] svg {
+  fill: currentColor;
 }
 
 :root.dark .prompt-box-fast-toggle svg {
@@ -214,12 +222,12 @@
     transition: opacity 90ms ease-out;
   }
 
-  .prompt-box-model-controls[data-gliding] .prompt-box-fast-toggle {
+  .prompt-box-model-picker[data-gliding] .prompt-box-fast-toggle {
     transition: none;
   }
 
   @starting-style {
-    .prompt-box-model-controls:not([data-gliding]) .prompt-box-fast-toggle:not([data-fast-preview]) {
+    .prompt-box-model-picker:not([data-gliding]) .prompt-box-fast-toggle:not([data-fast-preview]) {
       opacity: 0;
     }
 
@@ -404,11 +412,7 @@
     font-size: 12px;
   }
 
-  .prompt-box-model-trigger {
-    padding: 0 8px;
-  }
-
-  .prompt-box-model-trigger-level {
-    font-size: 11px;
+  .prompt-box-model-picker {
+    --model-inset: 8px;
   }
 }

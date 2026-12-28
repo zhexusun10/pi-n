@@ -539,13 +539,70 @@ for (const name of ["WorkspaceTerminalHost", "XtermSurface", "@xterm/xterm"]) {
     { timeout: 30_000 }, () => verifyTerminalRetry(name));
 }
 
-async function verifyTerminalRetry(name) {
+function terminalChunk(name) {
   const chunk = [...chunks.values()].find(item => item.modules.some(id => {
     const file = id.replaceAll("\\", "/");
-    return name === "@xterm/xterm" ? file.includes("/node_modules/@xterm/xterm/") && !file.endsWith(".css")
+    // Inline styles also live under @xterm/xterm. Break the JS renderer,
+    // never the shell that creates the terminal and initiates the download.
+    return name === "@xterm/xterm" ? file.includes("/node_modules/@xterm/xterm/") && !/\.css(?:\?|$)/.test(file)
       : file.endsWith(`/terminal/${name}.tsx`);
   }));
   assert.ok(chunk, `${name} must be part of the build`);
+  return chunk.fileName;
+}
+
+test("Pi text stays lightweight and native plugin UI can retry xterm without the workspace terminal", { timeout: 25_000 }, async () => {
+  const renderer = terminalChunk("@xterm/xterm");
+  const surface = terminalChunk("XtermSurface");
+  assert.notEqual(renderer, surface);
+  const { context, page, errors } = await setupPage();
+  const status = { kind: "status", key: "status", text: "\x1b[32mReady\x1b[0m" };
+  const screen = { kind: "tui", area: "above", key: "screen", focus: null, multiline: false };
+  const requests = new Set();
+  let native = false, unavailable = true;
+  try {
+    page.on("request", request => requests.add(new URL(request.url()).pathname.slice(1)));
+    await page.route("**/" + renderer, route => unavailable
+      ? route.fulfill({ contentType: "application/javascript", body: "export const truncated =" })
+      : route.continue());
+    await routeFixtureApi(page, async route => {
+      const command = new URL(route.request().url()).pathname.slice(5);
+      const { operation } = route.request().postDataJSON();
+      if (command === "extension_command" && operation === "catalog") {
+        return route.fulfill({ json: { result: { instance: "home", draftId: "home", commands: [] } } });
+      }
+      if (command === "session_ui") {
+        const result = operation === "home" ? {
+          serial: native ? [status, screen] : [status], graph: native ? [screen] : [],
+        } : null;
+        return route.fulfill({ json: { result } });
+      }
+      if (command === "session_tui_stream") {
+        const frame = { key: screen.key, cols: 40, rows: 1, data: "Connected" };
+        return route.fulfill({ contentType: "text/event-stream", body: "data: " + JSON.stringify(frame) + "\n\n" });
+      }
+      return route.fallback();
+    }, { sessionUi: true });
+    await page.goto(origin);
+    const input = page.locator(".landing-screen .prompt-box-textarea");
+    await page.locator(".prompt-session-status span").filter({ hasText: "Ready" }).waitFor({ timeout: 6000 });
+    assert.ok(!requests.has(renderer));
+    await input.fill("Keep this draft");
+    native = true;
+    const retry = page.getByRole("button", { name: "Reload extension UI" });
+    await retry.waitFor({ timeout: 6000 });
+    assert.ok(requests.has(renderer));
+    unavailable = false;
+    await retry.click();
+    await page.locator(".prompt-session-tui .xterm-rows").filter({ hasText: "Connected" }).waitFor({ timeout: 6000 });
+    assert.ok(!requests.has(surface));
+    assert.equal(await input.inputValue(), "Keep this draft");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+async function verifyTerminalRetry(name) {
+  const fileName = terminalChunk(name);
   const { context, page, errors } = await setupPage();
   const created = Promise.withResolvers();
   const killed = [];
@@ -561,7 +618,7 @@ async function verifyTerminalRetry(name) {
     }
     await route.fulfill({ json: { result } }).catch(() => {});
   });
-  await page.route(`**/${chunk.fileName}`, async route => {
+  await page.route(`**/${fileName}`, async route => {
     // Both modulepreload and the actual dynamic import can fetch this chunk.
     if (!unavailable) return route.continue();
     await created.promise;

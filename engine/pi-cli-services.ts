@@ -12,6 +12,7 @@ import { assertCurrentPiDirectories, createCliSettings, linkPiCli, resolvePiCliI
 import { claimDraft, getHostSessionManager } from './pi-history-compat.ts';
 import { createPiNModelRuntime, createProviderRuntime } from './pi-provider-compat.ts';
 import { withCodemodeFreeform } from './codemode-freeform.ts';
+import { CodexBranchAffinity } from './codex-branch-affinity.ts';
 import { bindHostSession, type HostBinding } from './host-session.ts';
 import { applyBundledFlagDefaults, type CliDiscovery } from './global-extensions.ts';
 import { executionRetryPolicy } from './retry-policy.ts';
@@ -33,10 +34,11 @@ export function preparePiCli() {
 }
 
 type CliOwner = HostBinding & { draftDirectory?: string };
-const serviceOwners = new WeakMap<AgentSessionServices, CliOwner>();
+const serviceOwners = new WeakMap<AgentSessionServices, { host: CliOwner; affinity: CodexBranchAffinity }>();
 export async function createAgentSessionFromServices(options: CreateAgentSessionFromServicesOptions) {
-  const host = serviceOwners.get(options.services);
-  if (!host) throw new Error('Missing Pi CLI session owner');
+  const owner = serviceOwners.get(options.services);
+  if (!owner) throw new Error('Missing Pi CLI session owner');
+  const { host, affinity } = owner;
   if (host.draftDirectory) {
     // --no-session keeps the CLI from looking up or resuming a transcript.
     // Supply the final manager before Pi creates the first AgentSession.
@@ -50,6 +52,7 @@ export async function createAgentSessionFromServices(options: CreateAgentSession
     options = { ...options, sessionManager };
   }
   const created = await createSession(options);
+  affinity.bind(created.session.sessionManager.getHeader());
   bindHostSession(created.session, host);
   return created;
 }
@@ -87,9 +90,10 @@ export async function createAgentSessionServices(options: CreateAgentSessionServ
   const reloadOptions = options.resourceLoaderReloadOptions;
   const resolveTrust = reloadOptions?.resolveProjectTrust;
   const [, { createServices }] = await preparePiCli();
+  const affinity = new CodexBranchAffinity();
   const modelRuntime = options.modelRuntime ?? await createPiNModelRuntime({
     authPath: join(agentDir, 'auth.json'), modelsPath: join(agentDir, 'models.json'), signal: options.modelRuntimeSignal,
-  }, withCodemodeFreeform);
+  }, send => withCodemodeFreeform(affinity.wrap(send)));
   const services = await createServices({
     ...options, settingsManager, modelRuntime,
     resourceLoaderOptions: !additions ? loader : {
@@ -130,7 +134,7 @@ export async function createAgentSessionServices(options: CreateAgentSessionServ
       return reload(options);
     };
   }
-  serviceOwners.set(services, launch.host);
+  serviceOwners.set(services, { host: launch.host, affinity });
   return services;
 }
 
@@ -225,7 +229,9 @@ export async function runPiCommandCli(args: string[], discover: CliDiscovery,
         }
         if (live && (promptOptions?.source === 'rpc' || !opening?.pending)) {
           if (!opening?.pending) return prompt.call(this, text, promptOptions);
-          const run = opening.resume(promptOptions);
+          const turnId = action?.kind === 'nodeTurn' || action?.kind === 'residentOpening'
+            ? action.turnId : undefined;
+          const run = opening.resume(promptOptions, turnId ?? undefined);
           restoreInputs();
           return run;
         }

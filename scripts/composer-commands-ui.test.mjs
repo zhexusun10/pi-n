@@ -833,6 +833,8 @@ test("standalone extension commands work before a conversation and follow the se
               const custom = body.text === "/custom-settings";
               jobs.set(body.commandId, { repository: body.repository, status: custom ? "pending" : "complete", events: [custom
                 ? { type: "extension_ui_request", id: "choice", method: "select", title: "Custom settings", options: ["Inspect"] }
+                : body.text === "/api-options" ? { type: "extension_ui_request", id: "widget", method: "setWidget",
+                  widgetLines: ["\x1b[31mfirst\x1b]unfinished", "second"] }
                 : { type: "extension_ui_request", id: "info", method: "notify", message: body.text === "/mcp" ? `MCP project: ${body.repository}` : "Custom extension help" }] });
               result = {};
             } else {
@@ -858,6 +860,10 @@ test("standalone extension commands work before a conversation and follow the se
       const submit = async text => { await composer.fill(text); await composer.press("Escape"); await composer.press("Enter"); };
       await submit("/custom-help");
       await expect(page.locator('.prompt-command-notice[role="status"]')).toContainText("Custom extension help");
+      await submit("/api-options");
+      const widget = page.locator('.prompt-command-notice[role="status"] pre');
+      await expect(widget).toHaveText("first\nsecond");
+      await expect(widget.locator("span")).toHaveText("first");
       await submit("/mcp");
       await expect(page.locator('.prompt-command-notice[role="status"]')).toContainText("MCP project: /project");
       await submit("/custom-settings");
@@ -926,6 +932,16 @@ test("native Pi components keep the draft, focus, paste and keys with the foregr
     const keys = () => inputs.map(item => item.data);
     await expect(page.locator(".prompt-session-status .xterm-rows")).toContainText("ready");
     await input.fill("existing draft");
+    const strip = page.locator(".prompt-session-status");
+    await strip.hover();
+    await strip.getByRole("button", { name: "隐藏扩展状态" }).click();
+    await expect(strip).toBeHidden();
+    await page.mouse.move(1, 1);
+    await page.locator(".prompt-box-actions-row").hover();
+    await strip.getByRole("button", { name: "固定扩展状态" }).click();
+    await page.mouse.move(1, 1);
+    await expect(strip.locator(".xterm-rows")).toContainText("ready");
+    assert.deepEqual(keys(), []);
     await expect(input).toBeFocused();
     opened = true;
     await expect(focused.locator(".xterm-rows")).toContainText("选择");
@@ -1030,7 +1046,9 @@ test("Pi completions use the original provider and reject stale results, includi
           const req = body.request;
           if (req.kind === "suggest") {
             if (req.text === "!slow") { started.resolve(); await release.promise; }
-            result = { suggestions: { token: req.revision, items: [{ label: "Result " + req.text, value: "unused" }] } };
+            result = { suggestions: { token: req.revision, items: [{
+              label: "\x1b[3mResult\x1b[23m " + req.text, description: "\x1b[4mPi\x1b[m", value: "unused",
+            }] } };
           } else if (req.kind === "apply") {
             applied.push(req);
             result = { edit: { text: "one\nfinish()", caret: 11 } };
@@ -1043,6 +1061,8 @@ test("Pi completions use the original provider and reject stale results, includi
     const input = page.locator("textarea").first();
     await input.fill("/choose bl");
     await expect(page.locator(".suggestion-item-title")).toHaveText("Result /choose bl");
+    await expect(page.locator(".suggestion-item-title").getByText("Result", { exact: true })).toHaveCSS("font-style", "italic");
+    await expect(page.locator(".suggestion-item-subtitle span")).toHaveCSS("text-decoration-line", "underline");
     await input.press("Tab");
     await expect(input).toHaveValue("one\nfinish()");
     await expect.poll(() => input.evaluate(el => el.selectionStart)).toBe(11);
@@ -1061,7 +1081,7 @@ test("Pi completions use the original provider and reject stale results, includi
 });
 
 test("session prompts can unblock startup and deliver delayed editor updates inline", { timeout: 25000 }, async () => {
-  const page = await browser.newPage();
+  const page = await browser.newPage({ reducedMotion: "no-preference" });
   const ready = Promise.withResolvers();
   const replies = [];
   let instance;
@@ -1106,7 +1126,17 @@ test("session prompts can unblock startup and deliver delayed editor updates inl
     await expect(panel.getByRole("group", { name: confirm.request.title })).toBeVisible();
     await expect(panel).not.toContainText(write.request.text);
     await expect(panel.locator('.prompt-command-notice[data-severity="warning"]')).toHaveText(warning.request.message);
-    await panel.locator(".prompt-command-notice-close").click();
+    await waitForPanelLayout(page);
+    const closing = await panel.evaluate(el => new Promise(resolve => {
+      const row = el.querySelector(".prompt-command-notice");
+      const observer = new MutationObserver(() => {
+        observer.disconnect();
+        resolve([row.inert, row.getAnimations().length, el.getAnimations().length]);
+      });
+      observer.observe(row, { attributes: true, attributeFilter: ["inert"] });
+      row.querySelector("button").click();
+    }));
+    assert.deepEqual(closing, [true, 1, 0], "only the outgoing notification animates");
     await expect.poll(() => replies.at(-1)).toEqual([warning.key, {}]);
     await panel.getByRole("group").locator("button").first().click();
     await expect.poll(() => replies.at(-1)).toEqual([confirm.key, { confirmed: true }]);
@@ -1131,7 +1161,7 @@ test("inline plugin forms retain their own edits across role and visibility chan
   const graph = item("editor", { title: "Notes", prefill: "Original" });
   const direct = item("input", { title: "Notes" });
   const choice = "\x1b[32m发布\x1b[0m目标";
-  const pick = item("select", { title: "\x1b[1mChoose a destination\x1b[0m",
+  const pick = item("select", { title: "\x1b[1mChoose a destination\x1b[0m", message: "\x1b[3mProject\x1b[23m",
     options: [choice, "a".repeat(240), ...Array.from({ length: 10 }, (_, i) => "Folder " + i)] });
   const pending = { graph: [graph, pick], serial: [direct] };
   const answers = [];
@@ -1172,11 +1202,15 @@ test("inline plugin forms retain their own edits across role and visibility chan
     await field.press("ControlOrMeta+Enter");
     const panel = page.locator('.prompt-session-panel[data-placement="above"]');
     await expect(panel.locator("strong")).toHaveText("Choose a destination");
+    await expect(panel.locator("strong span")).toHaveCSS("font-weight", "700");
+    await expect(panel.locator("p span")).toHaveCSS("font-style", "italic");
     await expect(panel.getByRole("button", { name: "发布目标", exact: true })).toBeVisible();
     assert.ok(await panel.locator(".prompt-command-ui").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
     const search = panel.getByRole("searchbox");
     await search.fill("发布目标");
     const option = panel.getByRole("button", { name: "发布目标", exact: true });
+    await expect(option.getByText("发布", { exact: true })).toHaveCSS("color", "rgb(5, 150, 105)");
+    assert.equal(await option.textContent(), "发布目标");
     await waitForPanelLayout(page);
     const gaps = await option.evaluate(el => {
       const section = el.closest(".prompt-session-content");
@@ -1244,10 +1278,13 @@ test("Home session widgets follow both roles independently of commands and draft
     const above = page.locator('.prompt-session-panel[data-placement="above"]');
     const below = page.locator('.prompt-session-panel[data-placement="below"]');
     const strip = page.locator(".prompt-session-status");
-    await expect(above.locator(".prompt-session-item > span:last-child")).toHaveText("first");
-    await expectComposerFont(above.locator(".prompt-session-item > span:last-child"));
-    await expect(strip).toContainText(status.text);
+    await expect(above.locator(".prompt-session-item")).toHaveText("first");
+    await expect(above.locator(".prompt-session-item span")).toHaveCSS("color", "rgb(5, 150, 105)");
+    await expectComposerFont(above.locator(".prompt-session-item"));
+    await expect(strip).toHaveText(status.text);
     await expect(below).toHaveCount(0);
+    display.graph[1] = widget("\x1b[38;5;196mfirst\x1b[0m");
+    await expect(above.locator(".prompt-session-item span")).toHaveCSS("color", "rgb(255, 0, 0)");
     for (const token of ["/", "@"]) {
       await input.fill(token);
       await expect(above.locator(".prompt-session-suggestions")).toBeVisible();
@@ -1263,9 +1300,14 @@ test("Home session widgets follow both roles independently of commands and draft
     await expect(input).toBeFocused();
     await expect(input).toHaveValue("keep this draft");
     await page.getByText("Switch mode").click();
-    display.serial = [{ ...widget("another role", true), lines: ["another role", "in progress"] }];
-    await expect(above.locator('[data-mode="graph"][data-background]')).toContainText("second");
-    const lowerWidget = strip.locator('[data-mode="serial"]');
+    display.serial = [{ ...widget("another role", true), lines: ["\x1b[38;5;67manother role", "in progress"] }];
+    // Both sessions keep their own values. Only plugin text is visible,
+    // including after the original session moves to the background.
+    await expect(above.locator(".prompt-session-item")).toHaveText("second");
+    await expect(strip.locator(".prompt-session-item")).toHaveText(["another role in progress", status.text]);
+    const lowerWidget = strip.locator(".prompt-session-item").filter({ hasText: "another role" });
+    await expect(lowerWidget.locator("span")).toHaveText("another role");
+    await expect(lowerWidget.locator("span")).toHaveCSS("color", "rgb(95, 135, 175)");
     await expect(lowerWidget).toHaveText("another role in progress");
     await expect(lowerWidget).toHaveAttribute("title", "another role\nin progress");
     await expect(below).toHaveCount(0);
@@ -1283,7 +1325,7 @@ test("Home session widgets follow both roles independently of commands and draft
 });
 
 test("plugin status scrolls between tools and model without moving the composer controls", async () => {
-  const page = await browser.newPage({ viewport: { width: 1260, height: 850 } });
+  const page = await browser.newPage({ viewport: { width: 1260, height: 850 }, reducedMotion: "no-preference" });
   let graph = [];
   try {
     await routeFixtureApi(page, async route => {
@@ -1297,7 +1339,7 @@ test("plugin status scrolls between tools and model without moving the composer 
     await page.goto('http://127.0.0.1:' + server.httpServer.address().port + '/__commands?ready');
     const strip = page.locator(".prompt-session-status");
     const layout = () => page.evaluate(() => ["textarea", ".prompt-box-left-actions", ".prompt-box-right-actions",
-      ".prompt-box-send-btn", ".prompt-box-container", ".prompt-box-model-controls", ".composer-tools-trigger"].map(selector => {
+      ".prompt-box-send-btn", ".prompt-box-container", ".prompt-box-model-picker", ".composer-tools-trigger"].map(selector => {
         const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
         return [x, y, width, height];
       }));
@@ -1312,7 +1354,53 @@ test("plugin status scrolls between tools and model without moving the composer 
     assert.ok(rect.x >= left + width && rect.x + rect.width <= before[5][0]);
     assert.ok(Math.abs(rect.y + rect.height / 2 - top - height / 2) < 2);
     assert.deepEqual(await layout(), before);
+    const hide = strip.getByRole("button", { name: "隐藏扩展状态" });
+    const pin = strip.getByRole("button", { name: "固定扩展状态" });
+    const bar = page.locator(".prompt-box-actions-row");
+    const upload = strip.locator(".prompt-status-entry").filter({ hasText: "Uploading" });
+    const pinIcon = upload.locator(".lucide-pin");
+    await expect(hide).toHaveCSS("opacity", "0");
+    await strip.hover();
+    await expect(hide).toHaveCSS("opacity", "1");
+    await expect(pinIcon).toHaveCSS("opacity", "0");
+    const text = await upload.locator(".prompt-session-item").boundingBox();
+    assert.ok((await hide.boundingBox()).x - text.x - text.width >= 6);
+    assert.deepEqual(await strip.boundingBox(), rect);
+    await hide.click();
+    assert.equal(await pinIcon.evaluate(icon => icon.getAnimations().some(a =>
+      a.effect.getKeyframes().some(frame => Number(frame.opacity) > 0))), false, "the pin cannot flash during dismissal");
+    await expect(strip).toBeHidden();
+    await expect(pinIcon).toHaveCSS("opacity", "0");
+    await expect(pin).toHaveCount(0);
+    await page.mouse.move(1, 1);
+    await bar.hover();
+    await expect(upload).toHaveCSS("opacity", "1");
+    await expect(pin).toHaveCSS("opacity", "1");
+    await expect(pinIcon).toHaveCSS("opacity", "1");
+    await page.mouse.move(1, 1);
+    await expect(strip).toBeHidden();
+    assert.deepEqual(await layout(), before);
+    await strip.focus();
+    await expect(pin).toBeVisible();
+    await page.locator(".prompt-box-textarea").focus();
+    await expect(strip).toBeHidden();
+    graph = [{ ...graph[0], text: "Uploading 99%" }, { kind: "widget", key: "upload", below: true, lines: ["Connected"] }];
+    const widget = strip.locator(".prompt-status-entry").filter({ hasText: "Connected" });
+    await expect(widget).toBeVisible();
+    await expect(upload).toBeHidden();
+    await bar.hover();
+    await expect(upload).toHaveText("Uploading 99%");
+    await pin.click();
+    await page.mouse.move(1, 1);
+    await expect(hide.first()).toHaveCSS("opacity", "0");
+    await expect(pinIcon).toHaveCSS("opacity", "0");
+    await expect(upload).toBeVisible();
+    await widget.hover();
+    await hide.last().click();
+    await expect(widget).toBeHidden();
+    await expect(upload).toBeVisible();
     graph = [{ ...graph[0], text: "Transcribing a long message ".repeat(24) }];
+    await expect(widget).toHaveCount(0);
     await expect.poll(() => strip.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
     const long = await strip.boundingBox();
     assert.ok(long.x >= left + width && long.x + long.width <= before[5][0]);
@@ -1326,11 +1414,17 @@ test("plugin status scrolls between tools and model without moving the composer 
     assert.equal(await strip.evaluate(el => el.scrollLeft), 0);
     await page.locator(".prompt-box-textarea").focus();
     await strip.hover();
+    const closeRect = await hide.boundingBox();
+    assert.ok(closeRect.x >= long.x && closeRect.x + closeRect.width <= long.x + long.width + 1,
+      "a long status can be hidden without scrolling to the end");
     await page.mouse.wheel(0, 140);
     await expect.poll(() => strip.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
     await page.mouse.move(1, 1);
     await expect.poll(() => strip.evaluate(el => el.hasAttribute("data-scrolling"))).toBe(false);
     assert.deepEqual(await layout(), before);
+    graph = [...graph, { kind: "widget", key: "upload", below: true, lines: ["Connected again"] }];
+    await expect(widget).toHaveText("Connected again");
+    await expect(widget).toBeVisible();
     graph = [];
     await expect(strip).toHaveCount(0);
     assert.deepEqual(await layout(), before);
@@ -1718,7 +1812,7 @@ for (const node of [false, true]) {
   });
 }
 
-test('Fast bolt toggles independently to the left of OpenAI/Codex models without submitting the draft', async () => {
+test('Fast bolt toggles independently inside the OpenAI/Codex model picker without submitting the draft', async () => {
   const page = await browser.newPage();
   try {
     let enabled = true;
@@ -1773,8 +1867,9 @@ test('Fast bolt toggles independently to the left of OpenAI/Codex models without
     });
     const base = `http://127.0.0.1:${server.httpServer.address().port}/__commands`;
     const composer = page.locator('textarea').first();
-    const pill = page.getByTestId('composer-model-selector');
-    const toggle = page.getByTestId('composer-fast-toggle');
+    const pill = page.locator('.prompt-box-model-picker');
+    const trigger = pill.getByTestId('composer-model-selector');
+    const toggle = pill.getByTestId('composer-fast-toggle');
     const bolt = toggle.locator('svg');
     const submit = async text => {
       await composer.fill(text);
@@ -1788,17 +1883,17 @@ test('Fast bolt toggles independently to the left of OpenAI/Codex models without
     await submit('/model openai/gpt');
     // Measure both model choices with the inline confirmation dismissed.
     await page.locator('.prompt-session-panel .prompt-command-notice-close').click();
+    await expect(page.locator('.prompt-session-panel')).toHaveCount(0);
     await expect(bolt).toHaveCSS('fill', 'none');
     await expect(bolt).toHaveCSS('stroke', 'rgb(0, 0, 0)');
-    await expect(toggle).toHaveAttribute('aria-pressed', 'false');
-    const layout = await toggle.evaluate(el => {
-      const picker = document.querySelector('.prompt-box-model-picker');
-      const model = picker.querySelector('button').getBoundingClientRect();
-      const target = el.getBoundingClientRect();
-      return { adjacent: el.nextElementSibling === picker, target, model };
+    const boltMetrics = () => bolt.locator('path').evaluate(path => {
+      const { width, height } = path.getBoundingClientRect();
+      const { strokeWidth, vectorEffect } = getComputedStyle(path);
+      return { width, height, strokeWidth, vectorEffect };
     });
-    assert.ok(layout.adjacent && layout.target.right <= layout.model.left);
-    const name = pill.locator('.prompt-box-model-trigger-name');
+    const outline = await boltMetrics();
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    const name = trigger.locator('.prompt-box-model-trigger-name');
     const label = await name.boundingBox();
     await expect(pill).toContainText('low');
     holdStatus = true;
@@ -1818,9 +1913,18 @@ test('Fast bolt toggles independently to the left of OpenAI/Codex models without
     assert.equal(icon.height, 12);
     const offset = (icon.y + icon.height / 2) - (label.y + label.height / 2);
     assert.ok(Math.abs(offset) < 0.1, `expected vertically centered bolt, got ${offset}px offset`);
-    await expect(pill).toHaveCSS('padding-left', '10px');
+    const bounds = await pill.boundingBox();
+    const gap = label.x - (icon.x + icon.width);
+    assert.ok(icon.x > bounds.x && gap >= 5 && gap <= 6, 'bolt sits inside the pill just before the model name');
+    await name.click();
+    await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    await composer.hover();
+    await expect(pill).not.toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+    await page.keyboard.press('Escape');
+    await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    await expect(pill).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
     await toggle.hover();
-    await toggle.evaluate(el => el.getAnimations().forEach(animation => animation.finish()));
+    await expect(pill).not.toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
     await expect(toggle).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
     assert.equal(await toggle.getAttribute('title'), null);
     await composer.fill('keep this draft');
@@ -1834,9 +1938,12 @@ test('Fast bolt toggles independently to the left of OpenAI/Codex models without
     await expect(toggle).toBeEnabled();
     await expect(toggle).toHaveCSS('cursor', 'pointer');
     await expect(bolt).toHaveCSS('fill', 'rgb(0, 0, 0)');
+    assert.deepEqual(await boltMetrics(), outline, 'filling the bolt must not shrink its path or change its stroke');
+    assert.equal(outline.strokeWidth, '1px');
+    assert.equal(outline.vectorEffect, 'non-scaling-stroke');
     await expect(composer).toHaveValue('keep this draft');
     await expect(composer).toBeFocused();
-    await expect(pill).toHaveAttribute('aria-expanded', 'false');
+    await expect(trigger).toHaveAttribute('aria-expanded', 'false');
     const panel = page.locator('.prompt-box-container > .prompt-session-panel[data-placement="above"]');
     const notice = panel.locator('.prompt-command-notice');
     await expect(page.locator('.prompt-command-notice')).toHaveCount(0);
@@ -1919,7 +2026,8 @@ test('Fast bolt toggles independently to the left of OpenAI/Codex models without
     holdStatus = false;
     await page.getByRole('button', { name: 'Disable fixture extension' }).click();
     await expect(toggle).toHaveCount(0);
-    await expect(pill).toBeVisible();
+    await expect(trigger).toBeVisible();
+    await expect(trigger).toHaveCSS('padding-left', '10px');
   } finally { await page.close(); }
 });
 
@@ -2567,6 +2675,125 @@ test("scope changes and unmount cancel in-flight and subsequent Pi dialogs on th
   }
 });
 
+test("plugin ANSI styles preserve error semantics, plain text and links across color boundaries", async () => {
+  const page = await browser.newPage({ colorScheme: "light", reducedMotion: "reduce" });
+  const message = "错误 \x1b[1;3;4;38;2;23;45;67;48;5;255mfile.ts\x1b[22;23;24;39m!\x1b[49m " +
+    "\x1b[38:2::42:64:86;48:2::211:222:233m原因\x1b[m\r\n" +
+    "https://example.org/\x1b[94mdocs\x1b[0m  \x1b[2J\x1b[H\x1b]52;c;private\x07" +
+    "\x1b]8;;https://hidden.invalid\x1b\\label\x1b]8;;\x07\x1bPdiscard\x1b\\\x1b(B<b>text</b>" +
+    "\x1b[38;5;256m\x1b[38;2;999;1;4m end";
+  const plain = "错误 file.ts! 原因\nhttps://example.org/docs  label<b>text</b> end";
+  const items = [
+    { kind: "interaction", key: "failure", request: {
+      type: "extension_ui_request", id: "failure", method: "notify", notifyType: "error", message,
+    } },
+    { kind: "status", key: "progress", text: "\x9b32mRe\x9b32ma\x9b0m\x9b32mdy\x9b0m" },
+  ];
+  try {
+    await routeFixtureApi(page, async route => {
+      const result = route.request().url().endsWith("/session_ui") ? items : { models: [], providers: [] };
+      await route.fulfill({ json: { result } });
+    }, { sessionUi: true });
+    await page.goto("http://127.0.0.1:" + server.httpServer.address().port + "/__commands?run&node=a&nodeSessionId=demo");
+    const error = page.locator('.prompt-command-notice[role="alert"] pre');
+    await expect(error).toHaveText(plain);
+    await expect(error.locator("b")).toHaveCount(0);
+    await expect(error).toHaveCSS("color", "rgb(239, 68, 68)");
+    const file = error.getByText("file.ts", { exact: true });
+    await expect(file).toHaveCSS("color", "rgb(23, 45, 67)");
+    await expect(file).toHaveCSS("background-color", "rgb(238, 238, 238)");
+    await expect(file).toHaveCSS("font-weight", "700");
+    await expect(file).toHaveCSS("font-style", "italic");
+    await expect(file).toHaveCSS("text-decoration-line", "underline");
+    const reset = error.getByText("!", { exact: true });
+    await expect(reset).toHaveCSS("background-color", "rgb(238, 238, 238)");
+    await expect(reset).toHaveCSS("color", "rgb(239, 68, 68)");
+    await expect(reset).toHaveCSS("font-style", "normal");
+    await expect(reset).toHaveCSS("text-decoration-line", "none");
+    const reason = error.getByText("原因", { exact: true });
+    await expect(reason).toHaveCSS("color", "rgb(42, 64, 86)");
+    await expect(reason).toHaveCSS("background-color", "rgb(211, 222, 233)");
+    await expect(error.locator("a")).toHaveAttribute("href", "https://example.org/docs");
+    await expect(error.locator("a span")).toHaveCSS("color", "rgb(59, 130, 246)");
+    const copy = locator => locator.evaluate(el => {
+      const selection = getSelection();
+      selection.selectAllChildren(el);
+      const clipboardData = new DataTransfer();
+      const event = new ClipboardEvent("copy", { clipboardData, bubbles: true, cancelable: true });
+      el.dispatchEvent(event);
+      selection.removeAllRanges();
+      return { handled: event.defaultPrevented, types: clipboardData.types, text: clipboardData.getData("text/plain") };
+    });
+    assert.deepEqual(await copy(error), { handled: true, types: ["text/plain"], text: plain });
+    const status = page.locator(".prompt-session-status .prompt-session-item");
+    await expect(status).toHaveAttribute("title", "Ready");
+    await expect(status.locator("span")).toHaveText("Ready");
+    assert.deepEqual(await copy(status), { handled: true, types: ["text/plain"], text: "Ready" });
+    await expect(status.locator("span")).toHaveCSS("color", "rgb(5, 150, 105)");
+    await page.emulateMedia({ colorScheme: "dark" });
+    await expect(status.locator("span")).toHaveCSS("color", "rgb(112, 213, 174)");
+    await expect(reset).toHaveCSS("color", "rgb(255, 145, 145)");
+    await expect(file).toHaveCSS("color", "rgb(23, 45, 67)");
+  } finally { await page.close(); }
+});
+
+test("plugin info notifications expire both inside and outside commands while status and warnings stay visible", async () => {
+  const page = await browser.newPage();
+  const notification = (message, notifyType) => ({
+    type: "extension_ui_request", id: crypto.randomUUID(), method: "notify", message, notifyType,
+  });
+  const status = { kind: "status", key: "progress", text: "Recording" };
+  const pending = { kind: "interaction", key: "ready", request: notification("Device ready", "info") };
+  const replies = [];
+  let events = [];
+  try {
+    await page.clock.install();
+    await routeFixtureApi(page, async route => {
+      const url = route.request().url();
+      const { operation, key, text } = route.request().postDataJSON();
+      let result = { providers: [], models: [], files: [], skills: [] };
+      if (url.endsWith("/session_ui")) {
+        if (operation === "respond") { replies.push(key); result = null; }
+        else result = replies.length ? [status] : [status, pending];
+      }
+      if (url.endsWith("/composer_command")) {
+        if (operation === "catalog") result = { instance: "pi", commands: [{ name: "ping", source: "extension" }] };
+        if (operation === "execute") {
+          events.push(notification("Command finished", text.split(" ")[1]));
+          result = { disposition: "handled" };
+        }
+        if (operation === "poll") result = events.splice(0);
+      }
+      await route.fulfill({ json: { result } });
+    }, { sessionUi: true });
+    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?run&node=a&nodeSessionId=node-session&working`);
+    const input = page.locator(".prompt-box-textarea");
+    const notices = page.locator(".prompt-command-notice");
+    const submit = async text => {
+      await input.fill(text);
+      await input.press("Escape");
+      await input.press("Enter");
+      await expect(notices.filter({ hasText: "Command finished" })).toBeVisible();
+    };
+    await expect(notices).toHaveText("Device ready");
+    await submit("/ping");
+    await page.clock.runFor(3000);
+    await expect(notices).toHaveCount(2);
+    await page.clock.runFor(3500);
+    await expect(notices).toHaveCount(0);
+    assert.deepEqual(replies, [pending.key]);
+    await submit("/ping info");
+    await page.clock.runFor(6500);
+    await expect(notices).toHaveCount(0);
+    for (const severity of ["warning", "error"]) {
+      await submit("/ping " + severity);
+      await page.clock.runFor(8000);
+      await expect(notices).toHaveAttribute("data-severity", severity);
+    }
+    await expect(page.locator(".prompt-session-status")).toHaveText(status.text);
+  } finally { await page.close(); }
+});
+
 test("slash command confirmation notices auto-dismiss and reset on repeat, while inspection notices stay open", { timeout: 30_000 }, async () => {
   const page = await browser.newPage();
   try {
@@ -2866,6 +3093,7 @@ test("inline composer model selector uses white rounded cards with a thinking-le
     const submenu = page.locator('[data-testid="composer-thinking-submenu"]');
     const checkedLevel = submenu.getByRole("menuitemradio", { checked: true });
     await submenu.waitFor();
+    await expect(submenu.getByRole("menuitemradio")).toHaveText(["off", "low", "medium", "high", "xhigh", "max"]);
     await expect(checkedLevel).toHaveCount(0);
     // The submenu is already mounted by hover. ArrowRight must still move focus into it.
     await twoItem.press("ArrowRight");
@@ -2894,6 +3122,12 @@ test("inline composer model selector uses white rounded cards with a thinking-le
     });
     await expect(trigger).toContainText("claude-two");
     await expect(trigger).toContainText("max");
+    await expect(trigger).not.toContainText("·");
+    await expect(trigger.locator(".prompt-box-model-trigger-level")).toHaveCSS("font-size", "12px");
+    const bottomGap = await trigger.evaluate(el =>
+      el.querySelector(".prompt-box-model-trigger-level").getBoundingClientRect().bottom -
+      el.querySelector(".prompt-box-model-trigger-name").getBoundingClientRect().bottom);
+    assert.ok(Math.abs(bottomGap) < 0.1, "thinking level aligns with the bottom of the model name");
 
     // Clicking the currently selected model opens its Level-2 thinking submenu; keyboard selects medium.
     await trigger.click();

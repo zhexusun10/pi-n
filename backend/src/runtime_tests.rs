@@ -174,12 +174,22 @@ fn prepare_edit_job(runtime: &mut Runtime, job: &mut Job) {
     }
 }
 
+/// Pi has persisted the opening before a model failure, without a reply.
+fn record_session(runtime: &Runtime, execution: &Execution) {
+    let directory = runtime.root.join("sessions").join(&execution.id);
+    fs::create_dir_all(&directory).unwrap();
+    let input = runtime.state.turn_input(&execution.id).unwrap();
+    let header = serde_json::json!({"type":"session","version":3,"piNFormat":1,
+        "piNRunId":runtime.state.run_id,"id":execution.session_id,"cwd":execution.worktree});
+    let user = serde_json::json!({"type":"message","id":"opening","parentId":null,
+        "message":{"role":"user","content":input.text,"piNTurnId":input.turn_id}});
+    fs::write(directory.join(format!("test_{}.jsonl", execution.session_id)),
+        format!("{header}\n{user}\n")).unwrap();
+}
+
 /// Model the same completed user/assistant pair in Pi and in the attempt log.
 /// A resumed turn extends the original writer, never a second root or a new file.
 fn record_pi_turn(runtime: &mut Runtime, job: &Job, answer: &str) {
-    use serde_json::{json, Value};
-    use std::io::Write;
-
     let e = &job.execution;
     let path = Path::new(&e.worktree);
     if job.source_direct {
@@ -196,6 +206,17 @@ fn record_pi_turn(runtime: &mut Runtime, job: &Job, answer: &str) {
             &event.kind, EventKind::Prepared { execution_id, .. } if execution_id == &e.id
         )));
     }
+    let text = append_pi_turn(runtime, job, answer);
+    runtime.emit(EventKind::Output { execution_id: e.id.clone(), text }).unwrap();
+}
+
+/// Persist the real receipt even when the worker's Output never arrives.
+fn append_pi_turn(runtime: &Runtime, job: &Job, answer: &str) -> String {
+    use serde_json::{json, Value};
+    use std::io::Write;
+
+    let e = &job.execution;
+    let path = Path::new(&e.worktree);
     let dir = runtime.node_session_directory(e).unwrap();
     let owner = job.resume_execution_id.as_ref().unwrap_or(&e.id);
     assert_eq!(dir, runtime.root.join("sessions").join(owner));
@@ -228,13 +249,20 @@ fn record_pi_turn(runtime: &mut Runtime, job: &Job, answer: &str) {
     let mut output = String::new();
     for (role, content) in [("user", input), ("assistant", reply)] {
         let id = Uuid::new_v4().to_string();
-        let message = json!({"role":role, "content":content, "timestamp":now()});
+        let mut message = json!({"role":role, "content":content, "timestamp":now()});
+        if role == "user" {
+            match &job.dispatch {
+                input::Dispatch::User(id) => message[crate::session_metadata::TURN_ID] = json!(id),
+                input::Dispatch::Feedback(id) => message[crate::session_metadata::FEEDBACK_ID] = json!(id),
+                input::Dispatch::Continue => continue,
+            }
+        }
         let entry = json!({"type":"message", "id":id, "parentId":parent, "message":message});
         writeln!(file, "{entry}").unwrap();
         parent = Some(id);
         output.push_str(&format!("{}\n", json!({"type":"message_end","message":message})));
     }
-    runtime.emit(EventKind::Output { execution_id: e.id.clone(), text: output }).unwrap();
+    output
 }
 
 /// Finish a prepared turn without launching Pi. A session can resume in place

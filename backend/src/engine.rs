@@ -694,7 +694,8 @@ pub fn execute(
         let text = match task {
             ExecutionInput::PlannerRework { .. } | ExecutionInput::PlannerReview { .. } =>
                 return Err("Unexpected Planner input for a node".into()),
-            ExecutionInput::Text { text, .. } | ExecutionInput::Feedback { text, .. } => text,
+            ExecutionInput::Text { text, .. } | ExecutionInput::NodeTurn { text, .. }
+            | ExecutionInput::Feedback { text, .. } => text,
             ExecutionInput::Continue => "",
         };
         return crate::fixture::execute(execution, text, feedback_source, on_output)

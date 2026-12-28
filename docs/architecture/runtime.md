@@ -853,6 +853,15 @@ a final newline, valid entries and at most 64 MiB. ACP checks session and
 project on the opened file, uses `getBranch()` for display and
 `buildSessionContext()` for effective settings.
 
+**Direct branch cache routing.** A Direct → Direct fork records the source's
+effective Codex route in `piNCodexAffinity` before assigning a new session ID.
+Nested branches can reuse the route after the original Run is deleted.
+Compile transfers and worker recovery forks drop it. Only the official Codex
+Responses endpoint receives the route as `session-id` (SSE or WebSocket).
+The local session, socket pool, continuation, `prompt_cache_key` and
+`x-client-request-id` always belong to the child. This is a routing hint,
+not a guarantee of a cache hit.
+
 **Settings.** Pi can consult `sessionDir` before project trust. Validate
 global settings and directories before CLI startup, and project settings
 against the bound project when approved. Recheck bytes under the storage
@@ -1000,13 +1009,47 @@ retains its earlier input. A directory left on disk grants no handoff.
    durable blocks and rank again. Workers recheck physical ownership
    before mutation.
 
-**Input recovery.** `runtime/input.rs` binds input independently of
-placement. Only the matching dispatch RPC can report prompt rejection.
-At failure and retry, check activity and the Pi append window from
-`NodeInputBound`. A late user entry prevents replay. Missing evidence
-does not authorize a resend or edit. An explicit replay records `replay_of`
-and claims only newly queued messages. Replacing unread input requires
-the sealed writer tip.
+**Node turns and delivery.** A conversation owns the Pi file. A turn owns
+one immutable input batch and a generated UUID, independent of the worker
+execution ID. Admission persists `NodeInputBound` with its `turn_id`, channel,
+text, attachments and literal-slash intent. Only an expanded batch gets a
+new ID and claims the queue suffix. `NodeInputRetried` references the same
+payload by ID with a new attempt and cursor. `replay_of` records the previous
+attempt for editing and provenance; it never determines the turn ID.
+
+`model/node_turns.rs` folds the same events on live commits and replay.
+The projection stores journal positions rather than copies of messages.
+Checkpoint restoration folds the retained prefix as well as the suffix.
+The database enforces one payload per turn and one binding per dispatch.
+The journal pairs each binding with the matching `Started` in the same
+transaction. Competing retries cannot take the same deferred input.
+If the writer cannot be read, admission stops before claiming queued input.
+Empty continuations advance the active session without claiming a new
+input. An attempt's failure kind, PID and output length do not drive
+delivery, and recovery does not parse worker logs.
+
+| State | Authority |
+| --- | --- |
+| Pending | Binding or retry committed with `Started`. Workspace preparation is not delivery. |
+| Observed | `NodeInputObserved` records Pi progress with the first relevant output. It can block replay but is not a receipt. |
+| Deferred | `NodeInputDeferred` commits with `Failed` if delivery is absent or uncertain. |
+| Delivered | `NodeInputDelivered` records a matching Pi user receipt, including late delivery. |
+| Completed | `Finished` closes the turn, including a successful continuation. |
+
+The adapter rejects duplicate in-flight and persisted openings, including
+deferred prompts during `agent_settled`. An extension can rewrite content
+but cannot transfer the private identifier. User and feedback receipts
+(`piNTurnId` and `piNFeedbackId`) are disjoint and stripped before model
+and display projection. Feedback also pins its post-fork file boundary
+to the current execution; that launch ID is not a turn ID. Planner and
+steer admissions have separate identities.
+
+Recovery checks the receipt at the correct writer cursor even after
+delivery. A conflicting row, missing confirmed receipt, progress without
+a receipt, or broken replay edge fails closed. A late matching receipt
+prevents replay; the worker rechecks the writer seal after preparation.
+A missing writer with prior activity blocks retry before a new attempt
+can claim messages. A never-created opening or fork can be rebuilt.
 
 `model/recovery_hints.rs` indexes the active attempt and its blocking
 evidence for both commands and browser hints. A composition block must
@@ -1067,12 +1110,17 @@ targets request write-back. Pins survive retry and retire on success or
 invalidation. A successful private repair records the contributing
 reviewers so delivery protects their results.
 
+A feedback notice supplies the template only for the first dispatch.
+Subsequent attempts use the same turn journal and receipt checks as Direct.
+A human follow-up after a delivered notice has its own user-channel ID.
+
 Keep user input separate from reviewer instructions. Removing a reviewer
 retracts its instruction and input, retaining other reviewers in order.
 A partially prepared checkout containing a retracted input cannot resume.
-If invalidated before delivery, restore undelivered claims in order with
-their identities and attachments. Withdrawing all reviews before any
-repair starts can restore a completed join. Once a repair starts, even a
+Before invalidation or reviewer withdrawal restores a claim, reconcile
+late receipts in the same transaction. Only undelivered messages return
+to the queue, in order with their identities and attachments. Withdrawing
+all reviews before any repair starts can restore a completed join. Once a repair starts, even a
 failed attempt can leave writes and the join must be rechecked.
 
 ### Private checkout storage

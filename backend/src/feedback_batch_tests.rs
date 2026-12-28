@@ -475,7 +475,7 @@ fn failed_batch_agent_keeps_its_prepared_workspace_and_partial_edits_on_retry() 
     );
     assert!(result.is_err());
     runtime.finish(&repair.execution, result).unwrap();
-    history(&runtime, &repair, "OWNER REPAIR HISTORY");
+    append_pi_turn(&runtime, &repair, "OWNER REPAIR HISTORY");
     fs::write(&script, original).unwrap();
     runtime
         .intervene(

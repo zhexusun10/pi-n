@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { AnimatePresence, useIsPresent } from "motion/react";
 import { t, localizeError } from "../../i18n";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { conversationApi } from "../../services/backend/conversation";
-import type { ExtensionUIRequest, InteractionKind } from "../../services/composerCommands";
+import { extensionNotice, type ExtensionUIRequest, type InteractionKind } from "../../services/composerCommands";
 import { ComposerNotice } from "./ComposerNotice";
 import { ExtensionCommandUI } from "./ExtensionCommandUI";
 
@@ -14,6 +15,8 @@ export function SessionInteraction({ receipt, request, editor, active, kind }: {
   receipt: string; request: ExtensionUIRequest; editor: SessionEditor; active: boolean; kind: InteractionKind;
 }) {
   const [done, setDone] = useState(false);
+  const [noticeExited, setNoticeExited] = useState(false);
+  const present = useIsPresent();
   const [error, setError] = useState("");
   const mounted = useRef(false);
   const pending = useRef(false);
@@ -44,20 +47,25 @@ export function SessionInteraction({ receipt, request, editor, active, kind }: {
     if (!active || done || error || kind !== "write") return;
     if ((!editor.text || matches) && !editor.locked) write();
   }, [active, done, error, kind, editor.text, editor.locked, matches, write]);
+  const notice = kind === "notice" ? extensionNotice(request) : undefined;
   useEffect(() => {
-    if (!active || done || error || kind !== "notice" || (request.notifyType && request.notifyType !== "info")) return;
-    const timer = setTimeout(dismiss, 6000);
+    if (!present || !active || done || error || !notice?.autoDismissMs) return;
+    const timer = setTimeout(dismiss, notice.autoDismissMs);
     return () => clearTimeout(timer);
-  }, [active, done, error, kind, request.notifyType, dismiss]);
+  }, [present, active, done, error, notice?.autoDismissMs, dismiss]);
+  if (notice || error) {
+    // The acknowledgement and the next session snapshot may arrive in either order.
+    if (!active || noticeExited) return null;
+    return <AnimatePresence propagate onExitComplete={() => setNoticeExited(true)}>
+      {!done && <ComposerNotice text={error || request.message || ""}
+        severity={error ? "error" : notice?.severity} onClose={dismiss} />}
+    </AnimatePresence>;
+  }
   if (done) return null;
   if (kind === "dialog") {
     return <ExtensionCommandUI active={active} request={request} respond={(_, answer) => respond(answer)} />;
   }
   if (!active) return null;
-  if (error) return <ComposerNotice text={error} severity="error" onClose={dismiss} />;
-  if (kind === "notice") {
-    return <ComposerNotice text={request.message ?? ""} severity={request.notifyType} onClose={dismiss} />;
-  }
   if (!editor.text || matches || editor.locked || pending.current) return null;
   return <section className="prompt-command-ui">
     <strong>{t("扩展请求修改输入框")}</strong>

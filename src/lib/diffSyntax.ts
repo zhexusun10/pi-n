@@ -313,7 +313,7 @@ function sliceLineSpans(spans: SyntaxSpan[], lineStart: number, lineLen: number)
  * `pi-gpui`'s `line_highlights`), so multi-line comments and template strings
  * preserve their syntax color across lines. Hunk headers stay plain.
  */
-export function highlightDiffLines(path: string, lines: FileDiffLine[], texts: string[]): SyntaxSpan[][] {
+export function highlightDiffLines(path: string, lines: FileDiffLine[]): SyntaxSpan[][] {
   const family = detectLanguage(path);
   if (family === "plain") return lines.map(() => []);
 
@@ -324,8 +324,7 @@ export function highlightDiffLines(path: string, lines: FileDiffLine[], texts: s
   const places: Array<{ isNew: boolean; start: number } | null> = new Array(lines.length);
 
   for (let i = 0; i < lines.length; i++) {
-    const kind = lines[i].kind;
-    const text = texts[i];
+    const { kind, text } = lines[i];
     if (kind === "hunk" || kind === "note") {
       places[i] = null;
     } else if (kind === "context") {
@@ -353,6 +352,6 @@ export function highlightDiffLines(path: string, lines: FileDiffLine[], texts: s
 
   return places.map((place, index) => {
     if (!place) return [];
-    return sliceLineSpans(place.isNew ? newSpans : oldSpans, place.start, texts[index].length);
+    return sliceLineSpans(place.isNew ? newSpans : oldSpans, place.start, lines[index].text.length);
   });
 }

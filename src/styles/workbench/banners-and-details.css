@@ -222,7 +222,7 @@
   flex-direction: column;
   justify-content: flex-end;
   align-items: flex-start;
-  color: var(--text-secondary);
+  color: var(--text-tertiary);
 }
 
 .workspace-details>:is(.working-indicator, .worked-indicator)>.working-indicator-inner {
@@ -262,7 +262,7 @@
   line-height: 18px;
   height: 24px;
   box-sizing: border-box;
-  color: var(--text-secondary);
+  color: var(--text-tertiary);
   user-select: none;
   padding: 3px 6px;
   margin-left: -6px;
@@ -283,15 +283,14 @@
    the painted box plus the global hover filter made the row look like it jumped.
    The filter is also what switches text to grayscale rasterization and shifts
    glyphs by up to a pixel. */
-.workspace-details .workspace-details-trigger:hover {
-  color: var(--text-primary);
+.workspace-details .workspace-details-trigger:enabled:hover {
+  color: var(--text-secondary);
   background-color: transparent;
   filter: none;
 }
 
 .workspace-details-chevron {
   transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
-  opacity: 0.65;
 }
 
 .workspace-details-chevron.open,

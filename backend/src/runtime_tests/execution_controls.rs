@@ -76,7 +76,7 @@ fn interrupted_nodes_and_blocked_descendants_resume_from_the_topology_control() 
     let resumed = runtime.jobs().unwrap();
     assert_eq!(resumed.len(), 1);
     assert_eq!(resumed[0].execution.node, "first");
-    assert!(resumed[0].continuation);
+    assert!(resumed[0].is_continuation());
     assert!(resumed[0].task.is_empty());
     assert_eq!(
         resumed[0].resume_execution_id.as_deref(),
@@ -231,13 +231,7 @@ fn manual_node_pause_is_replayable_and_does_not_disguise_an_unrelated_failure() 
     );
     // Give both attempts their persisted conversations before continuing them.
     for execution in [left, right] {
-        let directory = runtime.root.join("sessions").join(&execution.id);
-        fs::create_dir_all(&directory).unwrap();
-        fs::write(
-            directory.join(format!("test_{}.jsonl", execution.session_id)),
-            "{}\n",
-        )
-        .unwrap();
+        record_session(&runtime, execution);
     }
     runtime.pause(false).unwrap();
     let resumed = runtime.jobs().unwrap();
@@ -248,7 +242,7 @@ fn manual_node_pause_is_replayable_and_does_not_disguise_an_unrelated_failure() 
     );
     let continued_left = &resumed[0];
     assert_eq!(continued_left.execution.node, "left");
-    assert!(continued_left.continuation);
+    assert!(continued_left.is_continuation());
     assert_eq!(continued_left.execution.session_id, left.session_id);
     assert_eq!(continued_left.execution.worktree, left.worktree);
     assert_eq!(
@@ -271,7 +265,7 @@ fn manual_node_pause_is_replayable_and_does_not_disguise_an_unrelated_failure() 
     let retry = runtime.jobs().unwrap();
     assert_eq!(retry.len(), 1);
     assert_eq!(retry[0].execution.node, "right");
-    assert!(retry[0].continuation);
+    assert!(retry[0].is_continuation());
 }
 
 #[test]

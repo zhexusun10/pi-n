@@ -874,6 +874,10 @@ fn sidebar_repeats_create_siblings_until_the_fork_has_progress() {
         .unwrap()
         .unwrap();
     let full = fs::read_to_string(&file).unwrap();
+    let header: Value = serde_json::from_str(full.lines().next().unwrap()).unwrap();
+    let original = &runtime.state.executions[0].session_id;
+    assert_eq!(header["piNCodexAffinity"], *original);
+    assert_ne!(header["id"], *original);
     assert!(full.contains("Follow-up") && !full.contains("abandoned"));
     assert_eq!(
         import(&runtime, None, "serial").unwrap().title.as_deref(),
@@ -887,6 +891,14 @@ fn sidebar_repeats_create_siblings_until_the_fork_has_progress() {
         + &reply("a3", "u3", 30, "Progress")).unwrap();
     let nested = import(&child, None, "serial").unwrap();
     assert_eq!(nested.title.as_deref(), Some("(2)(2) My title"));
+    let transfer = import(&child, None, "graph").unwrap();
+    for (snapshot, expected) in [(&nested, json!(original)), (&transfer, Value::Null)] {
+        let (file, _) = session_export::main_session_file(&child.root, snapshot).unwrap().unwrap();
+        let saved = fs::read_to_string(file).unwrap();
+        let header: Value = serde_json::from_str(saved.lines().next().unwrap()).unwrap();
+        assert_eq!(header["piNCodexAffinity"], expected);
+        assert_ne!(header["id"], *original);
+    }
     let metadata = snapshot_metadata(&nested).unwrap();
     let branch = metadata["events"].as_array().unwrap().last().unwrap();
     assert_eq!(branch["lineage"][0]["entry_id"], "a2");
@@ -1023,6 +1035,7 @@ fn direct_session_import_and_export_reject_substituted_history_without_writes() 
     let (first, body) = original.split_once('\n').unwrap();
     for (key, value) in [
         ("piNRunId", json!(Uuid::new_v4())),
+        ("piNCodexAffinity", json!(Uuid::new_v4())),
         ("version", json!(2)),
         ("cwd", json!(temp.path())),
     ] {

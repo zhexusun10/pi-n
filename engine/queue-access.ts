@@ -11,9 +11,10 @@ type Lane = ReturnType<Agent['peekQueuedMessages']>;
 type LaneName = 'steering' | 'followUp';
 export type UserMessage = Extract<Lane[number], { role: 'user' }>;
 export type QueueIdentity =
-  | { requestId: string; planner: boolean; feedbackId?: never; plannerContext?: PlannerContext }
-  | { feedbackId: string; requestId?: never; planner?: never; plannerContext?: never }
-  | { plannerContext: PlannerContext; requestId?: never; planner?: never; feedbackId?: never };
+  | { requestId: string; planner: boolean; feedbackId?: never; plannerContext?: PlannerContext; turnId?: never }
+  | { feedbackId: string; requestId?: never; planner?: never; plannerContext?: never; turnId?: never }
+  | { plannerContext: PlannerContext; requestId?: never; planner?: never; feedbackId?: never; turnId?: never }
+  | { turnId: string; requestId?: never; planner?: never; feedbackId?: never; plannerContext?: never };
 
 function modes(agent: Modes, steering: Modes['steeringMode'], followUp: Modes['followUpMode']) {
   if (agent.steeringMode !== steering) agent.steeringMode = steering;
@@ -101,6 +102,8 @@ export function bindQueueAccess(session: AgentSession, pi: PiQueue, policy: {
   // replacements in place before notifying subscribers and persisting.
   function stamp(message: UserMessage, identity?: QueueIdentity) {
     Reflect.deleteProperty(message, 'piNRequestId');
+    if (identity?.turnId) Object.assign(message, { [SESSION.turnId]: identity.turnId });
+    else Reflect.deleteProperty(message, SESSION.turnId);
     const field = SESSION.plannerContext.field;
     if (!identity?.plannerContext) Reflect.deleteProperty(message, field);
     else if (Reflect.get(message, field) !== identity.plannerContext) {
@@ -132,7 +135,7 @@ export function bindQueueAccess(session: AgentSession, pi: PiQueue, policy: {
   function tracked(item: UserMessage) {
     // Reopening a branch restores untagged users by reference, without weak marks.
     return reserved.has(item) || 'piNRequestId' in item || 'piNPlannerSteerId' in item || 'piNFeedbackId' in item ||
-      SESSION.plannerContext.field in item ||
+      SESSION.turnId in item || SESSION.plannerContext.field in item ||
       (!Object.isFrozen(item) && agent.state.messages.includes(item));
   }
   // Keep the original (including Pi's queued-image registration) for its

@@ -336,21 +336,6 @@ impl Runtime {
                 })
                 .ok_or("Missing feedback target session")?;
             let scope = downstream(&self.state.graph, &pending.to);
-            // A late session append can win after the worker settled. Commit
-            // that observation with invalidation so replay never reads files
-            // and cannot both inherit and enqueue the same user turn.
-            for name in &scope {
-                if name == &pending.to || self.state.nodes[name].feedback_claims.is_empty() {
-                    continue;
-                }
-                if let Some(attempt) = self.state.latest_attempt(name) {
-                    if self.input_was_unread(attempt) && !self.prepared_input_unread(attempt)? {
-                        events.push(EventKind::NodeInputDelivered {
-                            execution_id: attempt.id.clone(),
-                        });
-                    }
-                }
-            }
             events.push(EventKind::Invalidated {
                 nodes: scope.into_iter().collect(),
                 target: pending.to.clone(),
@@ -385,14 +370,6 @@ impl Runtime {
 }
 
 impl Runtime {
-    pub(super) fn feedback_interrupts(&self, node: &str) -> bool {
-        self.state.pending_feedback.iter().any(|pending| {
-            !pending.accepted
-                && self.feedback_request_is_current(pending)
-                && policy::scope(&self.state, &pending.from).contains(node)
-        })
-    }
-
     pub fn feedback_source_busy(&self, source: &str) -> bool {
         let scope = policy::scope(&self.state, source);
         policy::scope_has_running(&self.state, &scope)

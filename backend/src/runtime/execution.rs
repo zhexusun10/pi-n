@@ -1,5 +1,5 @@
 //! Runtime execution operations.
-use super::input::InputSource;
+use super::input::{InputSource, Reconciliation};
 use super::plan::{InputPlan, WorkspacePlan};
 use super::*;
 use crate::compiler::DependencyIndex;
@@ -19,7 +19,6 @@ struct DispatchBatch {
     ready: Vec<Node>,
     slots: usize,
     dependencies: BTreeMap<String, Vec<String>>,
-    undelivered_feedback_turns: BTreeSet<String>,
     resolved_repository: PathBuf,
     placement: Placement,
     budget: Option<disk::Budget>,
@@ -138,13 +137,12 @@ impl Runtime {
         let resolved_repository = resolve_repository(&self.root, config)?;
         let mut decision = self.scheduling_decision(pending_sources)?;
         decision.ready.truncate(decision.slots);
-        let undelivered_feedback_turns = self.prepare_feedback_continuations(&decision.ready)?;
+        self.prepare_feedback_continuations(&decision.ready)?;
         let config = self.state.effective_config().ok_or("Missing config")?;
         let batch = DispatchBatch {
             ready: decision.ready,
             slots: decision.slots,
             dependencies: decision.parents,
-            undelivered_feedback_turns,
             resolved_repository,
             placement: Placement::Serial,
             budget: None,
@@ -173,7 +171,6 @@ impl Runtime {
             ready,
             mut slots,
             mut dependencies,
-            undelivered_feedback_turns,
             resolved_repository,
             placement,
             mut budget,
@@ -198,7 +195,6 @@ impl Runtime {
                 budget: budget.as_ref().filter(|_| private),
                 repository: &resolved_repository,
                 parents,
-                feedback_undelivered: undelivered_feedback_turns.contains(&node.id),
             };
             match self.plan_admission(request)? {
                 Admission::Busy => continue,
@@ -254,7 +250,6 @@ impl Runtime {
         let target = request.target;
         let state = &self.state.nodes[&node.id];
         let editing = state.edit_execution_id.is_some();
-        let feedback_undelivered = request.feedback_undelivered;
         let resolved_private = self
             .retained_private_continuation(&node.id)
             .is_some_and(|previous| previous.status == "resolved");
@@ -267,7 +262,7 @@ impl Runtime {
             && !feedback_rebase
             && (state.continuation || resolved_private)
             && !pending_followup;
-        if editing && (!state.human_instruction || feedback_rebase || feedback_undelivered) {
+        if editing && (!state.human_instruction || state.feedback_continuation.is_some()) {
             return Err("Conflicting pending edit and recovery directives".into());
         }
         // Pi writes the session file when it creates the conversation, before
@@ -291,7 +286,7 @@ impl Runtime {
                     })
                     .ok_or("Feedback continuation history is unavailable")?,
             )
-        } else if continuation || feedback_undelivered {
+        } else if continuation || state.feedback_continuation.is_some() {
             self.state.executions.iter().rev().find(|execution| {
                 execution.node == node.id
                     && (execution.status == "failed"
@@ -341,17 +336,23 @@ impl Runtime {
         let retry::RetryEvidence {
             edit_retry,
             fallback_anchor,
-            unstarted_bound_input,
+            input,
             failed_before_session,
             initial_recovery,
         } = resume
             .map(|previous| {
-                let retry_turn =
-                    !editing && (continuation || pending_followup || repaired_merger.is_some());
-                self.retry_evidence(request, previous, continuation, retry_turn)
+                let retry_turn = !editing && !feedback_rebase
+                    && (continuation || pending_followup || repaired_merger.is_some()
+                        || state.feedback_continuation.is_some());
+                self.retry_evidence(request, previous, retry_turn)
             })
             .transpose()?
             .unwrap_or_default();
+        let (replay, late_receipt) = match input {
+            Reconciliation::None => (None, None),
+            Reconciliation::Replay { owner, .. } => (Some(owner), None),
+            Reconciliation::Received { owner, late, .. } => (None, late.then_some(owner)),
+        };
         let writer_seal = if editing {
             let writer = resume.ok_or("Missing edited Pi session")?;
             let seal = self.pending_edit_seal(writer)?;
@@ -359,7 +360,7 @@ impl Runtime {
             // before dispatch cannot turn it into an ordinary resume.
             if seal.is_none()
                 && !initial_recovery
-                && self.state.execution_is_preparation_only(writer)
+                && self.input_deferred(writer)
                 && !self.node_session_has_activity(writer)
                 && !self.node_session_missing(writer)
             {
@@ -372,35 +373,28 @@ impl Runtime {
             Some(crate::session_branch::verify_edit_retry(
                 &self.node_session_directory(writer)?, writer, cut, dir.as_deref().zip(fork),
             )?)
-        } else if unstarted_bound_input {
-            // The worker rechecks the seal after workspace preparation. A
-            // late append must not turn an admitted replay into a duplicate.
-            resume.and_then(|writer| self.input_failure(writer))
-                .and_then(ExecutionFailure::pending_writer_seal)
-                .copied()
+        } else if let Reconciliation::Replay { seal, .. } | Reconciliation::Received { seal, .. } = input {
+            // The worker rechecks the writer after workspace preparation.
+            Some(seal)
         } else {
             None
         };
         if fallback_anchor.is_some_and(|anchor| anchor.node != node.id) {
             return Err("Recovery session belongs to another node".into());
         }
-        let unstarted_followup = feedback_undelivered || unstarted_bound_input;
-        // Feedback descendants have their own Pi delivery boundary. Other
-        // unstarted turns recover the complete dispatch, including feedback
-        // target instructions, edits and every already-claimed user input.
-        let recover_input = (initial_recovery || fallback_anchor.is_some() || unstarted_followup)
-            && !feedback_rebase
-            && state.feedback_continuation.is_none()
-            && !editing;
+        // A feedback directive only creates a new turn. Once admitted,
+        // either channel recovers the immutable dispatch from the journal.
+        let recover_input = (initial_recovery || fallback_anchor.is_some() || replay.is_some())
+            && !feedback_rebase && !editing;
         let input_previous = recover_input
-            .then(|| self.state.latest_attempt(&node.id))
+            .then(|| replay.or_else(|| self.state.latest_attempt(&node.id)))
             .flatten()
             .filter(|execution| matches!(execution.status.as_str(), "failed" | "resolved"));
         let input_mode = if initial_recovery {
             InputPlan::RecoverInitial
         } else if continuation
             && fallback_anchor.is_none()
-            && !unstarted_followup
+            && replay.is_none()
             && state.pending_messages.is_empty()
         {
             InputPlan::Continue
@@ -409,11 +403,9 @@ impl Runtime {
         };
         let source = if let Some(previous) = input_previous {
             self.replay_node_input(previous, failed_before_session)?
-        } else if feedback_rebase || feedback_undelivered {
-            InputSource::Feedback {
-                rebase: feedback_rebase,
-            }
-        } else if fallback_anchor.is_some() || unstarted_followup {
+        } else if feedback_rebase {
+            InputSource::Feedback
+        } else if fallback_anchor.is_some() || replay.is_some() {
             InputSource::UnstartedFollowup
         } else if failed_before_session {
             InputSource::FailedBeforeSession
@@ -423,6 +415,7 @@ impl Runtime {
             InputSource::ExistingSession
         };
         Ok(Recovery {
+            late_receipt,
             writer_seal,
             resume,
             fallback_anchor,

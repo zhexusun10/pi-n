@@ -634,6 +634,61 @@ test("the upper composer panel opens upward once, keeping the editor anchored an
   } finally { await context.close(); }
 });
 
+test("closing the last composer notice fades and clips it against the stationary editor", async () => {
+  const { context, page, errors } = await fixture("landingPrompt", undefined, "no-preference");
+  try {
+    const input = page.locator(".prompt-box-textarea");
+    const panel = page.locator(".prompt-session-panel");
+    const showNotice = async () => {
+      await input.fill("/name Before run");
+      await input.press("Escape");
+      await input.press("Enter");
+      await panel.locator(".prompt-command-notice").waitFor();
+    };
+    await showNotice();
+    const frames = await panel.evaluate(async el => {
+      await Promise.all(el.getAnimations().map(animation => animation.finished));
+      const label = el.querySelector("pre");
+      const editor = document.querySelector(".prompt-box-textarea");
+      const measure = () => ({
+        height: el.getBoundingClientRect().height, opacity: Number(getComputedStyle(el).opacity),
+        label: label.getBoundingClientRect().top, editor: editor.getBoundingClientRect().top,
+      });
+      const start = measure();
+      el.querySelector(".prompt-command-notice-close").click();
+      await new Promise(requestAnimationFrame);
+      const [exit] = el.getAnimations();
+      exit.pause();
+      const frames = [start];
+      for (const progress of [0.25, 0.5, 0.75]) {
+        exit.currentTime = exit.effect.getTiming().duration * progress;
+        frames.push(measure());
+      }
+      exit.finish();
+      return frames;
+    });
+    for (const [i, frame] of frames.entries()) {
+      assert.ok(Math.abs(frame.editor - frames[0].editor) < 0.5 && Math.abs(frame.label - frames[0].label) < 0.5);
+      if (i) assert.ok(frame.height < frames[i - 1].height && frame.opacity < frames[i - 1].opacity);
+    }
+    await panel.waitFor({ state: "detached" });
+    await showNotice();
+    await panel.locator(".prompt-command-notice-close").click();
+    await input.fill("@");
+    await panel.locator(".prompt-session-suggestions").waitFor();
+    await panel.locator(".prompt-command-notice").waitFor({ state: "detached" });
+    await panel.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)));
+    assert.equal(await panel.evaluate(el => getComputedStyle(el).opacity), "1");
+    await input.press("Escape");
+    await panel.waitFor({ state: "detached" });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await showNotice();
+    await panel.locator(".prompt-command-notice-close").click();
+    await panel.waitFor({ state: "detached" });
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("Escape dismisses suggestions before collapsing the expanded prompt and does not interrupt IME", { timeout: 30_000 }, async () => {
   const { context, page, errors } = await fixture("prompt");
   try {

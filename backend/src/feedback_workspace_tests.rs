@@ -167,7 +167,7 @@ pub(super) fn history(runtime: &crate::runtime::Runtime, job: &Job, text: &str) 
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(&file, format!("{}\n{}\n",
         serde_json::json!({"type":"session", "version":3, "piNFormat":1, "piNRunId":runtime.state.run_id, "id":job.execution.session_id, "cwd":job.execution.worktree}),
-        serde_json::json!({"type":"message", "id":"user", "parentId":null, "message":{"role":"user", "content":text, "timestamp":job.execution.started_at}}))).unwrap();
+        serde_json::json!({"type":"message", "id":"user", "parentId":null, "message":{"role":"user", "content":text, "timestamp":job.execution.started_at,"piNTurnId":job.turn_id()}}))).unwrap();
     file
 }
 
@@ -1347,7 +1347,7 @@ fn failed_source_feedback_retry_preserves_committed_progress() {
     assert_ne!(residue_head, pin_head);
     // A new instruction resumes the source session and preserves its commit.
     fs::write(&script, original).unwrap();
-    history(&runtime, &repair, "OWNER REPAIR HISTORY");
+    append_pi_turn(&runtime, &repair, "OWNER REPAIR HISTORY");
     runtime
         .intervene("owner", "Continue the failed repair")
         .unwrap();
@@ -1412,7 +1412,7 @@ fn continue_recovers_feedback_that_failed_before_its_session_resume() {
     runtime.pause(false).unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
     assert!(!retry.initial_recovery);
-    assert!(!retry.continuation);
+    assert!(!retry.is_continuation());
     assert_eq!(
         retry.task, failed.task,
         "the original feedback is delivered exactly once"
@@ -1582,7 +1582,7 @@ fn feedback_recheck_retry_retains_prepared_files_when_its_session_fork_failed() 
     assert_eq!(retry.execution.worktree, recheck.execution.worktree);
     assert_eq!(retry.session_fork.as_ref().unwrap().id, review.execution.id);
     assert_eq!(retry.task, recheck.task);
-    assert!(!retry.continuation && !retry.initial_recovery);
+    assert!(!retry.is_continuation() && !retry.initial_recovery);
     execute(&mut runtime, &retry);
     assert_eq!(
         fs::read_to_string(Path::new(&retry.execution.worktree).join("retained.txt")).unwrap(),
@@ -1637,7 +1637,7 @@ fn failed_feedback_repair_keeps_its_dirty_files_for_the_retry() {
         pin_head
     );
     fs::write(&script, original).unwrap();
-    history(&runtime, &repair, "OWNER REPAIR HISTORY");
+    append_pi_turn(&runtime, &repair, "OWNER REPAIR HISTORY");
     runtime
         .intervene("owner", "Continue the failed repair")
         .unwrap();

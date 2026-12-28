@@ -16,6 +16,10 @@ export function openingAdmission(role: string | undefined, execution: string | u
         throw new Error('Invalid Planner context binding');
       }
     },
+    nodeTurn(queued: boolean) {
+      // A parked Direct process can accept a new opening with a new execution.
+      if (queued || continuing || role !== 'node') throw new Error('Invalid node turn binding');
+    },
     prompt(feedbackId: string | undefined, queued: boolean) {
       if (feedbackId && (opened || queued || continuing || role !== 'node' || execution !== feedbackId)) {
         throw new Error('Invalid feedback identity');

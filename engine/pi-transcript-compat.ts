@@ -15,6 +15,7 @@ type Header = SessionHeader & {
   piNFormat: typeof SESSION.version;
   piNRunId?: string | null;
   piNInheritedEntries?: number;
+  [SESSION.codexAffinity]?: string;
 };
 type Owner =
   | { kind: 'cli'; runId?: string }
@@ -33,6 +34,11 @@ export function assertCurrentSessionHeader(value: unknown, owner: Owner): assert
   if ((inherited !== undefined && (!Number.isSafeInteger(inherited) || inherited < 0)) ||
       (header.parentSession !== undefined && (typeof header.parentSession !== 'string' || !header.parentSession || inherited === undefined))) {
     throw new Error('Invalid Pi session inheritance boundary');
+  }
+  const affinity = header[SESSION.codexAffinity];
+  if (affinity !== undefined && (!header.parentSession || typeof header.piNRunId !== 'string' ||
+      typeof affinity !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(affinity))) {
+    throw new Error('Invalid Pi session Codex affinity');
   }
   if (owner.kind === 'cli') {
     if (owner.runId && header.piNRunId !== owner.runId) throw new Error('Pi session belongs to another Pi^n Run');

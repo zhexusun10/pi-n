@@ -20,7 +20,7 @@
   <a href="#quick-start"><strong>Download</strong></a> ·
   <a href="#why-pin">Why Pi<sup>n</sup></a> ·
   <a href="#the-workbench">Workbench</a> ·
-  <a href="#bundled-plugins">Bundled Plugins</a> ·
+  <a href="#pi-plugin-ecosystem">Pi Plugins</a> ·
   <a href="#compile-mode-deterministic-multi-agent-execution">Compile Mode</a> ·
   <a href="#ambient-hook-experimental">Ambient Hook</a> ·
   <a href="docs/user-guide.md">User Guide</a> ·
@@ -84,11 +84,12 @@ Two independent studies compared **upstream Pi**, not Pi<sup>n</sup>, with other
 
 We deeply respect Pi's discipline in keeping its core minimal—**and that is exactly why Pi<sup>n</sup> exists.** We'd rather give `bash` a `120s` default than put “remember to set a timeout” in every system prompt. **If the runtime can solve it once, the model shouldn't spend tokens on it every turn.**
 
-- **Five plugins enabled by default** — `pi-trim` trims the system prompt, `pi-simple-timeout` and `pi-continuity` handle command timeouts and interrupted turns, and `pi-better-web-search` adds web search. Use `/goal` to engage the completion loop in `pi-goal-rail`.
-- **[Asynchronous Bash and Code Mode](#code-mode)** — Pi<sup>n</sup> keeps tasks running in the background while the model acts on new instructions. Results return to the same conversation automatically, with no need for the model to poll for progress.
+- **[Native support for the Pi plugin ecosystem](#pi-plugin-ecosystem)** — Bring the extensions you already use in Pi into the graphical workbench, complete with custom tools, session hooks, shortcuts and interactive menus.
+- **[Five plugins enabled by default](#bundled-plugins)** — `pi-trim` trims the system prompt, `pi-simple-timeout` and `pi-continuity` handle command timeouts and interrupted turns, and `pi-better-web-search` adds web search. Use `/goal` to engage the completion loop in `pi-goal-rail`.
+- **[Asynchronous Bash and Code Mode](#code-mode)** — Pi<sup>n</sup> can run Bash commands and Code Mode scripts in the background while the model handles new instructions, significantly reducing the time it takes to finish each task.
+- **[Code Mode tuned for OpenAI models](#code-mode)** — Pi<sup>n</sup> replaces the default Lark grammar with Freeform Text, dropping a grammar declaration Code Mode doesn’t need and trimming the tool declaration from 230 to 139 tokens.
 - **Native workbench out of the box** — macOS and Windows installers include the Rust backend, Pi, private Node.js `22.19.0`, and on-demand portable Git. Builds from the current source pin Pi `1.12.0`; published installers use the Pi version pinned for their release. Keep using Pi's OAuth/API keys, `models.json`, MCP, Skills, and extensions. Linux has a prebuilt browser bundle.
-- **[Remote coding with T3 Code](docs/t3-code.md)** — Set up Piⁿ as an **ACP v1 / v2 Preview** provider on your T3 Code server to use **Direct** and **Compile** from another device, even with the Piⁿ workbench closed.
-- **[A2A in both directions](docs/a2a.md)** — Delegate to configured agents from Direct, Planner or graph nodes, or start an authenticated A2A 1.0 server backed by Piⁿ Direct or Compile. Direct publishes available tool names and lets bearer holders use those tools. Off by default; turn on **Settings → Integrations → Enable A2A access** for setup.
+- **[ACP](docs/t3-code.md) and [A2A](docs/a2a.md) integration** — Use **Direct** and **Compile** remotely in T3 Code via ACP v1 or v2 Preview, even with the Piⁿ workbench closed. With A2A 1.0, Piⁿ can delegate tasks to other agents and accept tasks from them through an authenticated service.
 - **Calm when reading, surgical when inspecting** — Toggle between full tool/reasoning/diff inspection and a quiet one-line minimalist summary in one click, paired with a docked native terminal, swipeable chart decks, and mid-flight steering.
 - **Scale cleanly to `n` Pis (`Compile` mode)** — When work splits into independent tracks (schema, API, UI, workers, tests), compile your goal into a **deterministic** Rust execution graph—**no more lost in translation**, **no Supervisor in the execution loop**, just real Git workspace handoffs.
 - **[Ambient Hook (experimental)](#ambient-hook-experimental)** — Pi can work as an **ambient agent**, not just a coding agent. **It listens in the background and responds to events.** Connect your everyday tools through listener scripts, and Pi can decide what to do when something changes and whether it’s worth interrupting you.
@@ -193,13 +194,14 @@ The sidebar shows your remaining quota in real time. The Codex ring surrounds a 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-terminal-dark.webp">
-    <img src="assets/macos/readme-terminal.webp" width="100%" alt="Pi^n Direct workbench with the /mod command palette showing /model and /scoped-models, and the docked zsh terminal running git status and Vitest">
+    <img src="assets/macos/readme-terminal.webp" width="100%" alt="The composer shows an extension command and a workspace skill matching deploy above a docked zsh terminal with git status and Vitest output.">
   </picture>
-  <br><sub>Docked native PTY terminal (<code>xterm.js</code>) paired with the interactive <code>/</code> command palette (filtered to <code>/mod</code>).</sub>
+  <br><sub>In this example project, typing <code>/deploy</code> finds both a command registered by an extension and a workspace skill.</sub>
 </p>
 
 - **Real Shell, Right Where You Code** — Pop open an `xterm.js` PTY terminal in your project directory (or home directory before binding a workspace) straight from the composer. Run multiple shells, split panes side by side, and keep dev servers and test watchers running while minimized or switching workspaces.
-- **Inline Model Picker & `/` Command Palette** — Switch models and thinking levels directly from the composer (or via `/model` and `/thinking`), curate global model pickers via `/scoped-models`, run `/compact`, `/session`, `/copy`, or `/name`, adjust shell timeouts via `/timeout`, manage background jobs with `/bg`, inspect `/pi-trim`, manage `/mcp` servers, and trigger `/skill:...` inline.
+- **Model and thinking level** — Click the model name at the bottom of the composer to choose both in one menu.
+- **Discover commands and skills** — Type `/` to browse the commands and skills available in this session. Keep typing to filter the list. The menu updates as you switch projects or enable extensions.
 - **Thoughtful Desktop Craft** — Pick from **Tri-color grid**, **Animated paths**, or a **custom background** (images, static HTML, CSS, SVG, or GLSL shaders) and **Blue** (default), **Neutral**, or **Custom Hex** accent themes (primary and message bubble colors), switch between **English** and **简体中文**, get background completion alerts (with optional sound), enable **Launch at login**, and stay up to date with signed in-app updates.
 
 <details>
@@ -230,7 +232,28 @@ In **Settings → UI**, switch between **Blue**, **Neutral**, or **Custom** Hex 
 
 ---
 
-## Bundled Plugins
+## Pi Plugin Ecosystem
+
+**Build for Pi, run in Piⁿ.** Enable your plugins in **Settings → Extensions**. They run in the Pi session on Home, where they can register tools and commands, respond to session events, offer completions and edit your draft before you send your first message.
+
+Piⁿ embeds [Pi’s own terminal UI](docs/architecture/extension-commands.md#embedded-pi-tui) in the composer. Extensions draw their own menus, overlays and live widgets. Pi handles command names, shortcut conflicts and keyboard focus just as it does in the terminal. **Every extension can use these capabilities without a plugin-specific integration.**
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-voice-recording-dark.webp">
+    <img src="assets/macos/readme-voice-recording.webp" width="700" alt="A live audio meter appears above the composer while “Duplicate orders” is selected in the draft.">
+  </picture>
+  <br>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-voice-transcript-dark.webp">
+    <img src="assets/macos/readme-voice-transcript.webp" width="700" alt="The transcript replaces the selected text and preserves the request for a payment regression test.">
+  </picture>
+  <br><sub>Here Pi Voice updates a live meter above the composer, then uses Pi’s editor API to replace the selection. The rest of the draft stays intact.</sub>
+</p>
+
+> Piⁿ discovers global extensions in `~/.pi/agent`, reads `models.json` there and supports **Skills** and **MCP**. See [how Piⁿ loads project extensions and handles command name conflicts](docs/user-guide.md#pi-slash-commands).
+
+### Bundled Plugins
 
 Manage the five default plugins in **Settings → Extensions**.
 
@@ -252,8 +275,6 @@ Outside Code Mode, when `pi-simple-timeout` is enabled, foreground and backgroun
 | **[`pi-simple-timeout`](https://github.com/zhexusun10/pi-timeout)** | On | Models that omit timeouts can hang test suites or shell commands indefinitely | Foreground `bash` commands default to **120s**. Use `/timeout` to change the current session and the default for new sessions. Outside Code Mode, Direct, Planner and graph nodes support background Bash jobs. In the Direct or Planner composer, use `/bg` to list jobs, `/bg stop <id>` to stop one, or `/bg on` and `/bg off` to change the default for new sessions. |
 | **[`pi-better-web-search`](https://github.com/zhexusun10/pi-better-web-search)** | On | Ships with no `web_search` tool for live docs, RFCs, or API lookups | Unified `web_search` + URL fetching across **Parallel, Octen, Keenable, Exa, Perplexity, and DeepSeek**. Parallel and Octen use dedicated schemas without cross-provider fallback; other routes fall back automatically. Keenable’s free public endpoint is on by default. Queries and URLs sent there may be public. Open **Settings → Extensions → Configure** to turn it off in the Keenable row, manage keys, or choose a preferred provider for search and fetch. |
 | **`pi-n-fast`** | Off | Request a faster service tier per conversation | Use `/fast` or, where supported, `/ultra`. The lightning button is available for `openai` and `openai-codex`. Support and pricing depend on the provider. **Global** starts new sessions in Fast. |
-
-> **Pi integration:** Opt in to extensions from `~/.pi/agent` in Settings. Piⁿ reads `~/.pi/agent/models.json` and supports **Skills** (`/skill:...`) and **MCP** (`/mcp`). Direct can load project extensions and `.pi/mcp.json`; the Planner does not. Use the exact [command names](docs/user-guide.md#pi-slash-commands) shown in the `/` menu if extensions share a name.
 
 ---
 

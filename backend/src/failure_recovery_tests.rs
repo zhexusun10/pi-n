@@ -16,7 +16,7 @@ fn record_session(runtime: &Runtime, execution: &Execution) {
     fs::write(directory.join(format!("test_{}.jsonl", execution.session_id)),
         format!("{}\n{}\n", serde_json::json!({"type": "session", "version":3, "piNFormat":1, "piNRunId":runtime.state.run_id, "id": execution.session_id, "cwd": execution.worktree}),
             serde_json::json!({"type": "message", "id": "opening", "parentId": null,
-                "message": {"role": "user", "content": "retained session context"}}))).unwrap();
+                "message": {"role": "user", "content": "retained session context", "piNTurnId": runtime.state.turn_input(&execution.id).unwrap().turn_id}}))).unwrap();
 }
 
 #[test]
@@ -58,7 +58,7 @@ fn user_pause_resume_keeps_attempt_number_across_restarts() {
                     );
                     assert_eq!(next.execution.session_id, first.execution.session_id);
                     assert_eq!(next.execution.worktree, first.execution.worktree);
-                    assert_eq!(next.continuation, has_session);
+                    assert_eq!(next.is_continuation(), has_session);
                     assert_eq!(next.initial_recovery, !has_session);
                     assert_eq!(next.task.is_empty(), has_session);
                     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
@@ -140,7 +140,7 @@ fn user_pause_resume_does_not_inflate_later_retries_or_followups() {
         "a new user turn is not a pause continuation"
     );
     assert_eq!(followup.task, "Use a different approach");
-    assert!(!followup.continuation);
+    assert!(!followup.is_continuation());
 }
 
 #[test]
@@ -218,7 +218,7 @@ fn targeted_continue_retries_only_the_selected_failure_even_with_another_writer(
     let retry = runtime.jobs().unwrap();
     assert_eq!(retry.len(), 1);
     assert_eq!(retry[0].execution.node, "first");
-    assert!(retry[0].continuation);
+    assert!(retry[0].is_continuation());
     assert!(retry[0].task.is_empty(), "retry must not add a user prompt");
     assert_eq!(retry[0].execution.session_id, first.session_id);
     assert_eq!(retry[0].execution.worktree, first.worktree);
@@ -310,17 +310,16 @@ fn direct_restart_after_prepared_only_reissues_an_unstarted_opening() {
             .unwrap();
         let mut runtime = restart_direct(runtime);
         runtime.resume_node("task").unwrap();
-        let retry = runtime.jobs().unwrap().remove(0);
-        assert_eq!(retry.initial_recovery, !model_activity);
-        assert_eq!(retry.continuation, model_activity);
-        assert_eq!(retry.execution.session_id, first.session_id);
         if model_activity {
-            assert!(retry.task.is_empty());
-            assert!(retry.images.is_none());
-        } else {
-            assert_eq!(retry.task, single().nodes[0].task);
-            assert_eq!(retry.images, Some(images));
+            assert!(runtime.jobs().err().unwrap().contains("Pi writer"));
+            assert_eq!(runtime.state.executions.len(), 1);
+            continue;
         }
+        let retry = runtime.jobs().unwrap().remove(0);
+        assert!(retry.initial_recovery && !retry.is_continuation());
+        assert_eq!(retry.execution.session_id, first.session_id);
+        assert_eq!(retry.task, single().nodes[0].task);
+        assert_eq!(retry.images, Some(images));
     }
 }
 
@@ -367,7 +366,7 @@ fn targeted_continue_can_unpause_a_single_serial_node_without_adding_a_message()
     runtime.resume_node("task").unwrap();
     assert!(!runtime.state.paused);
     let retry = runtime.jobs().unwrap().remove(0);
-    assert!(retry.continuation);
+    assert!(retry.is_continuation());
     assert!(retry.task.is_empty());
     assert_eq!(retry.execution.session_id, failed.execution.session_id);
 }
@@ -465,7 +464,7 @@ fn unknown_failure_continue_replays_and_retains_session_and_partial_work() {
         assert!(runtime.state.nodes["task"].continuation);
         runtime.pause(false).unwrap();
         let retry = runtime.jobs().unwrap().remove(0);
-        assert!(retry.continuation);
+        assert!(retry.is_continuation());
         assert!(!retry.initial_recovery);
         assert!(retry.task.is_empty(), "do not invent or resend a user turn");
         assert_eq!(retry.execution.session_id, failed.execution.session_id);
@@ -544,7 +543,7 @@ fn unknown_failure_unblocks_dependents_without_disturbing_completed_work() {
     let retry = runtime.jobs().unwrap();
     assert_eq!(retry.len(), 1);
     assert_eq!(retry[0].execution.node, "first");
-    assert!(retry[0].continuation);
+    assert!(retry[0].is_continuation());
     runtime
         .finish(
             &retry[0].execution,
@@ -555,7 +554,7 @@ fn unknown_failure_unblocks_dependents_without_disturbing_completed_work() {
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].execution.node, "after");
     assert!(
-        !after[0].continuation,
+        !after[0].is_continuation(),
         "unstarted dependents get their own task"
     );
     assert_eq!(runtime.state.nodes["other"].status, "completed");
@@ -593,7 +592,7 @@ fn unknown_startup_failure_without_a_session_restarts_the_initial_task() {
         runtime.pause(false).unwrap();
         let retry = runtime.jobs().unwrap().remove(0);
         assert!(retry.initial_recovery);
-        assert!(!retry.continuation);
+        assert!(!retry.is_continuation());
         assert_eq!(retry.task, "self-contained task");
         assert_eq!(retry.execution.session_id, failed.execution.session_id);
         assert_eq!(retry.execution.worktree, failed.execution.worktree);
@@ -625,13 +624,9 @@ fn missing_session_after_a_completed_turn_is_not_silently_restarted() {
     runtime.jobs().unwrap();
     assert!(runtime.state.can_resume());
     runtime.pause(false).unwrap();
-    let retry = runtime.jobs().unwrap().remove(0);
-    assert!(
-        !retry.initial_recovery,
-        "lost completed history must not be replaced by a fresh task"
-    );
-    assert!(retry.continuation);
-    assert!(retry.task.is_empty());
+    let count = runtime.state.executions.len();
+    assert!(runtime.jobs().err().unwrap().contains("Pi writer"));
+    assert_eq!(runtime.state.executions.len(), count, "a lost writer must not claim another attempt");
 }
 
 fn check_unstarted_private_followup(fork_created: bool) {
@@ -677,7 +672,7 @@ fn check_unstarted_private_followup(fork_created: bool) {
     let retry = runtime.jobs().unwrap().remove(0);
     assert!(!retry.source_direct);
     assert!(!retry.initial_recovery);
-    assert!(!retry.continuation);
+    assert!(!retry.is_continuation());
     assert_eq!(retry.task, "the original follow-up");
     assert_eq!(retry.execution.worktree, failed.execution.worktree);
     assert_ne!(Path::new(&retry.execution.worktree), source.as_path());
@@ -754,7 +749,7 @@ fn unstarted_followup_in_an_existing_session_replays_only_its_original_instructi
         runtime.pause(false).unwrap();
         let retry = runtime.jobs().unwrap().remove(0);
         assert!(!retry.initial_recovery);
-        assert!(!retry.continuation);
+        assert!(!retry.is_continuation());
         assert_eq!(retry.task, "the original follow-up");
         assert_eq!(retry.execution.session_id, first.execution.session_id);
         assert_eq!(
@@ -836,7 +831,7 @@ fn missing_feedback_fork_uses_the_target_session_and_original_instruction() {
     runtime.pause(false).unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
     assert!(!retry.initial_recovery);
-    assert!(!retry.continuation);
+    assert!(!retry.is_continuation());
     assert_eq!(retry.task, "apply the review");
     assert!(
         retry.feedback_workspace.is_none(),
@@ -866,25 +861,11 @@ fn missing_feedback_fork_uses_the_target_session_and_original_instruction() {
 #[test]
 fn missing_session_after_observed_activity_never_restarts_the_original_task() {
     for route in ["graph", "serial"] {
-        let (_temp, source, mut runtime) = setup(true, single());
+        let (_temp, _source, mut runtime) = setup(true, single());
         runtime.set_route(route).unwrap();
         runtime.approve().unwrap();
-        let failed = prepared_jobs(&mut runtime).remove(0);
-        if route == "graph" {
-            workspace::prepare(
-                &source,
-                Path::new(&failed.execution.worktree),
-                &failed.execution.before,
-                &[],
-            )
-            .unwrap();
-            runtime
-                .emit(EventKind::Prepared {
-                    execution_id: failed.execution.id.clone(),
-                    head: failed.execution.before.clone(),
-                })
-                .unwrap();
-        }
+        let mut failed = prepared_jobs(&mut runtime).remove(0);
+        prepare_edit_job(&mut runtime, &mut failed);
         runtime.emit_outputs(vec![EventKind::Output {
             execution_id: failed.execution.id.clone(),
             text: "{\"type\":\"pi_n_process_started\",\"pid\":1234}\n{\"type\":\"tool_execution_start\",\"toolName\":\"bash\"}\n".into(),
@@ -897,33 +878,13 @@ fn missing_session_after_observed_activity_never_restarts_the_original_task() {
         drop(runtime);
         let mut runtime = Runtime::open(&root).unwrap();
         assert_eq!(runtime.state.executions[0].pid, Some(1234));
+        assert!(runtime.state.can_resume());
+        runtime.pause(false).unwrap();
+        let count = runtime.state.executions.len();
         for _ in 0..2 {
-            assert!(runtime.state.can_resume());
-            runtime.pause(false).unwrap();
-            let retry = runtime.jobs().unwrap().remove(0);
-            assert!(retry.continuation);
-            assert!(
-                !retry.initial_recovery,
-                "missing history must not be replaced with a fresh task"
-            );
-            assert!(retry.task.is_empty());
-            assert_eq!(retry.execution.session_id, failed.execution.session_id);
-            assert!(
-                crate::session_branch::validate_session(
-                    &root.join("sessions").join(&failed.execution.id),
-                    &retry.execution.session_id,
-                    Path::new(&retry.execution.worktree),
-                )
-                .is_err(),
-                "production fails explicitly instead of silently starting over"
-            );
-            runtime
-                .finish(
-                    &retry.execution,
-                    Err(ExecutionFailure::new(FailureKind::SessionStart, "Cannot resume node session: missing history")),
-                )
-                .unwrap();
-            runtime.jobs().unwrap();
+            assert!(runtime.jobs().err().unwrap().contains("Pi writer"));
+            assert_eq!(runtime.state.executions.len(), count);
+            assert_eq!(runtime.state.executions.last().unwrap().id, failed.execution.id);
         }
     }
 }
@@ -944,18 +905,19 @@ fn production_continue_fails_closed_when_an_active_session_is_missing() {
         .unwrap();
     runtime.jobs().unwrap();
     runtime.pause(false).unwrap();
-    let retry = runtime.jobs().unwrap().remove(0);
-    assert!(retry.continuation && !retry.initial_recovery);
+    assert!(runtime.jobs().err().unwrap().contains("Pi writer"));
+    // A writer can also disappear after admission. The engine must retain
+    // its own launch-time check even when called without the scheduler.
     let error = crate::engine::execute(
-        &retry.run_id,
-        &retry.config,
-        &retry.execution,
+        &failed.run_id,
+        &failed.config,
+        &failed.execution,
         crate::engine::ExecutionInput::Continue,
-        retry.feedback_source,
+        failed.feedback_source,
         crate::engine::AgentKind::Serial,
-        retry.resume_execution_id.as_deref(),
-        retry.initial_recovery,
-        retry.images.as_deref(),
+        Some(&failed.execution.id),
+        false,
+        None,
         &runtime.root,
         |_| {},
     )
@@ -1014,7 +976,7 @@ fn pause_before_session_persisted_recovers_initial_task_despite_startup_output()
                 next.initial_recovery,
                 "{route} (run_wide={run_wide}): startup-only output without a session file must recover the initial task"
             );
-            assert!(!next.continuation);
+            assert!(!next.is_continuation());
             assert_eq!(next.task, "self-contained task");
             assert_eq!(next.execution.attempt, 1);
             assert_eq!(next.execution.session_id, first.execution.session_id);

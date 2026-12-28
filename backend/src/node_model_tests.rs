@@ -1,12 +1,5 @@
 use super::*;
 
-fn record_session(runtime: &Runtime, execution: &Execution) {
-    let directory = runtime.root.join("sessions").join(&execution.id);
-    fs::create_dir_all(&directory).unwrap();
-    fs::write(directory.join(format!("test_{}.jsonl", execution.session_id)),
-        format!("{}\n", serde_json::json!({"type": "session", "version":3, "piNFormat":1, "piNRunId":runtime.state.run_id, "id": execution.session_id, "cwd": execution.worktree}))).unwrap();
-}
-
 fn replacement(config: &Config) -> Config {
     let mut config = config.clone();
     config.model = "legacy/unused".into();
@@ -107,7 +100,7 @@ fn failed_node_model_change_is_durable_and_continue_keeps_the_session_and_worksp
                 next.config.node_agent_settings(),
                 config.node_agent_settings()
             );
-            assert!(next.continuation);
+            assert!(next.is_continuation());
             assert!(next.task.is_empty(), "do not add a synthetic user message");
             assert_eq!(next.execution.session_id, failed.execution.session_id);
             assert_eq!(next.execution.worktree, failed.execution.worktree);
@@ -907,7 +900,7 @@ fn unstarted_node_models_follow_settings_in_drafts_and_before_dispatch() {
                 job.config.node_agent_settings(),
                 config.node_agent_settings()
             );
-            assert!(!job.continuation);
+            assert!(!job.is_continuation());
             assert_eq!(job.execution.attempt, 1);
         }
     }
@@ -1305,7 +1298,7 @@ fn credential_failure_is_continued_without_a_synthetic_message() {
     let resumed = runtime.jobs().unwrap();
     assert_eq!(resumed.len(), 1);
     assert_eq!(resumed[0].execution.node, "first");
-    assert!(resumed[0].continuation);
+    assert!(resumed[0].is_continuation());
     assert!(
         resumed[0].task.is_empty(),
         "do not add a synthetic user message"
@@ -1389,7 +1382,7 @@ fn provider_transport_failure_enables_continue_without_a_synthetic_message() {
     assert!(runtime.state.nodes["task"].continuation);
     let resumed = runtime.jobs().unwrap();
     assert_eq!(resumed.len(), 1);
-    assert!(resumed[0].continuation);
+    assert!(resumed[0].is_continuation());
     assert!(
         resumed[0].task.is_empty(),
         "do not add a synthetic user message"

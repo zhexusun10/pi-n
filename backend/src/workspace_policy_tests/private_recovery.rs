@@ -11,7 +11,7 @@ fn persist_private_opening(runtime: &Runtime, job: &Job) {
     });
     let user = serde_json::json!({
         "type": "message", "id": "opening", "parentId": null,
-        "message": {"role": "user", "content": job.task, "timestamp": execution.started_at},
+        "message": {"role": "user", "content": job.task, "timestamp": execution.started_at, "piNTurnId":job.turn_id()},
     });
     let file = dir.join(format!("test_{}.jsonl", execution.session_id));
     fs::write(file, format!("{header}\n{user}\n")).unwrap();
@@ -99,7 +99,7 @@ fn paused_private_nodes_resume_in_place_before_delivery_or_new_work() {
                 assert!(job.session_fork.is_none());
 
                 assert!(job.preserved_workspace.is_some());
-                assert_eq!(job.continuation, has_session);
+                assert_eq!(job.is_continuation(), has_session);
                 assert_eq!(job.initial_recovery, !has_session);
                 let path = PathBuf::from(&job.execution.worktree);
                 let head = workspace::git(&path, &["rev-parse", "HEAD"]).unwrap();
@@ -293,7 +293,7 @@ fn paused_private_node_stop_holds_delivery_until_followup_finishes() {
         );
         assert!(job.session_fork.is_none());
         assert!(job.preserved_workspace.is_some());
-        assert!(!job.source_direct && !job.continuation);
+        assert!(!job.source_direct && !job.is_continuation());
         assert_eq!(job.initial_recovery, !has_session);
         assert!(
             job.task.contains("finish the unfinished work")

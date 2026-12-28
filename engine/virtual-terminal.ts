@@ -2,45 +2,19 @@
 // reconnect at any paint, so capture a complete repaint, including the real
 // cursor writes (captureRenderState alone has no hardware cursor column).
 import { randomUUID } from 'node:crypto';
+import { scanAnsi } from './contracts/ansi.ts';
 import { EXECUTION } from './contracts/execution.generated.ts';
 import { TuiMainScreen, writeRawStdout, type Component, type Terminal } from './pi-compat.ts';
 
 const maxFrame = 256 * 1024;
 export type Area = 'above' | 'below';
 
-// Forward only text and display controls. Consume whole OSC/DCS/APC strings
-// (including hyperlinks, clipboard and graphics) before they reach xterm.
+// A virtual screen also needs cursor movement and erase operations.
 export function displayAnsi(input: string) {
   let result = '';
-  for (let i = 0; i < input.length;) {
-    const start = i;
-    while (i < input.length) {
-      const code = input.charCodeAt(i);
-      if ((code < 32 && code !== 9 && code !== 10 && code !== 13) || (code >= 127 && code <= 159)) break;
-      i++;
-    }
-    result += input.slice(start, i);
-    if (i >= input.length) break;
-    const code = input.charCodeAt(i++);
-    const esc = code === 27;
-    if (!esc && code < 128) continue;
-    const command = esc ? input[i++] : String.fromCharCode(code - 64);
-    if (command === '[') {
-      const first = i;
-      while (i < input.length && input.charCodeAt(i) >= 32 && input.charCodeAt(i) <= 63) i++;
-      if (i === input.length || input.charCodeAt(i) < 64 || input.charCodeAt(i) > 126) continue;
-      const sequence = input.slice(first, ++i);
-      if (sequence.length < 256 && /^(?:[\d;:]*[mABCDEFGHJKSTdfsu]|\?25[hl])$/.test(sequence)) {
-        result += '\x1b[' + sequence;
-      }
-    } else if (command && ']PX^_'.includes(command)) {
-      while (i < input.length) {
-        const ch = input[i++];
-        if (ch === '\x9c' || (ch === '\x07' && command === ']')) break;
-        if (ch === '\x1b' && input[i] === '\\') { i++; break; }
-      }
-    }
-  }
+  scanAnsi(input, part => { result += part; }, sequence => {
+    if (/^(?:[\d;:]*[mABCDEFGHJKSTdfsu]|\?25[hl])$/.test(sequence)) result += '\x1b[' + sequence;
+  });
   return result;
 }
 

@@ -5,16 +5,72 @@ import {
   getCachedFileChangeSummary,
   invalidateFileChangeSummaryCache,
 } from "../src/services/fileChanges.ts";
+import { defaultConfig, emptySnapshot } from "../src/types.ts";
+import { referencedFileChange } from "../src/services/referencedFileChange.ts";
 import { highlightDiffLines } from "../src/lib/diffSyntax.ts";
 import { summarizeActivityGroup } from "../src/services/activitySummary.ts";
 import { parseTranscriptChunkLines, type ParseTranscriptChunkState } from "../src/services/transcriptParser.ts";
 import { applyPlannerToolExecutionEnd, initialPlannerStream } from "../src/services/plannerStream.ts";
 import { translate } from "../src/i18n/index.ts";
 
-import { fixtureFileChangeSummary } from "./fixtures/current-api.mjs";
+import { executionFixture } from "./fixtures/execution.ts";
+import { fixtureFileChanges, fixtureFileChangeSummary } from "./fixtures/current-api.mjs";
 import { fileApi } from "../src/services/backend/files.ts";
 import { repositoryApi } from "../src/services/backend/repositories.ts";
 import { cachedLocalChanges, cacheLocalBranch, fetchBranchUpstream, forgetLocalChanges, readLocalChangeCount, readLocalChanges } from "../src/services/localChanges.ts";
+
+test("Markdown changes prefer exact paths and avoid ambiguous or outside matches", async () => {
+  const state = { ...emptySnapshot, runId: "run", config: { ...defaultConfig, repository: "C:\\Repo" } };
+  const files = ["src/main.ts", "tests/main.ts", "src/only.ts", "src/removed.ts"].map(path => ({
+    path, status: "deleted" as const, additions: 0, deletions: 1,
+  }));
+  const scope = { isLoaded: true, summary: fixtureFileChangeSummary([
+    ...files, { path: "README.md", status: "modified", additions: 1, deletions: 0 },
+    { path: "docs/guide.md", oldPath: "docs/start.md", status: "renamed", additions: 0, deletions: 0 },
+  ]) };
+  const resolve = async (path: string) =>
+    (await referencedFileChange(state, scope, path, new AbortController().signal))?.path;
+  assert.equal(await resolve("c:/repo/src/Main.ts"), "src/main.ts");
+  assert.equal(await resolve("src\\removed.ts"), "src/removed.ts");
+  assert.equal(await resolve("docs/start.md"), "docs/guide.md");
+  assert.equal(await resolve("only.ts"), "src/only.ts");
+  assert.equal(await resolve("README"), "README.md");
+  assert.equal(await resolve("main.ts"), undefined);
+  assert.equal(await resolve("C:/repo-other/src/only.ts"), undefined);
+  assert.equal(await resolve("other/only.ts"), undefined);
+});
+
+test("absolute Markdown links never borrow a path from another node's worktree", async () => {
+  const state = { ...emptySnapshot, runId: "run", config: { ...defaultConfig, repository: "/repo" },
+    executions: ["a", "b"].map(id => executionFixture({ id, worktree: "/work/" + id })) };
+  const scope = { isLoaded: true, scopedExecutionIds: ["a"], summary: fixtureFileChangeSummary([
+    { path: "src/main.ts", status: "modified", additions: 1, deletions: 0 },
+  ]) };
+  const resolve = async (root: string) =>
+    (await referencedFileChange(state, scope, root + "/src/main.ts", new AbortController().signal))?.path;
+  assert.equal(await resolve("/work/a"), "src/main.ts");
+  assert.equal(await resolve("/repo"), "src/main.ts");
+  assert.equal(await resolve("/work/b"), undefined);
+});
+
+test("an exact Markdown path seeks across sorted pages without scanning every file", async t => {
+  const state = { ...emptySnapshot, runId: "run", config: { ...defaultConfig, repository: "/repo" } };
+  const files = Array.from({ length: 1201 }, (_, i) => ({
+    path: "src/" + String(i).padStart(4, "0") + ".ts", status: "modified" as const, additions: 1, deletions: 0,
+  }));
+  const summary = fixtureFileChangeSummary(files);
+  const ids = ["node-attempt"];
+  const head = fixtureFileChanges({ runId: state.runId, executionIds: ids }, summary);
+  const scope = { ...head, isLoaded: true, scopedExecutionIds: ids };
+  const reads = t.mock.method(fileApi, "getFileChanges", async (...args: Parameters<typeof fileApi.getFileChanges>) => {
+    const [runId, executionIds, , pagination] = args;
+    assert.deepEqual(executionIds, ids);
+    return fixtureFileChanges({ runId, executionIds, ...pagination }, summary);
+  });
+  const file = await referencedFileChange(state, scope, "src/1188.ts", new AbortController().signal);
+  assert.equal(file?.path, "src/1188.ts");
+  assert.ok(reads.mock.callCount() <= 5);
+});
 
 test("file-change reads reject missing totals, ordering and page boundaries", async t => {
   let result: unknown;
@@ -276,14 +332,12 @@ test("highlightDiffLines handles Windows backslash paths and trailing backslash 
   const winNoExt = highlightDiffLines(
     "dir.ts\\Makefile",
     [{ kind: "added", text: "const x = 1;" }],
-    ["const x = 1;"],
   );
   assert.deepEqual(winNoExt, [[]]);
 
   const winTs = highlightDiffLines(
     "src\\dir\\file.ts",
     [{ kind: "added", text: 'const s = "abc\\' }],
-    ['const s = "abc\\'],
   );
   assert.equal(winTs.length, 1);
   assert.deepEqual(winTs[0][0], { start: 0, end: 5, kind: "keyword" });

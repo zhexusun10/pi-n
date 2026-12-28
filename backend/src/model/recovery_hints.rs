@@ -210,6 +210,17 @@ impl<'a> RecoveryIndex<'a> {
 }
 
 impl Snapshot {
+    /// Workspace eligibility only. This is never evidence of Pi delivery.
+    pub fn execution_is_preparation_only(&self, execution: &Execution) -> bool {
+        matches!(execution.status.as_str(), "failed" | "resolved")
+            && FailureHistory::new(self).preparation_only(execution)
+    }
+
+    pub(crate) fn owns_composition_block(&self, writer: &Execution) -> bool {
+        matches!(FailureHistory::new(self).blocks.get(writer.node.as_str()),
+            Some(BlockOrigin::Attempt { id, conflict: true }) if *id == writer.id)
+    }
+
     fn retry_workspace_clear(
         &self, name: &str, previous: Option<&Execution>, latest: Option<&Execution>,
         check: WorkspaceCheck,

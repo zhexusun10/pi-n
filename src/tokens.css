@@ -43,7 +43,7 @@
   --neutral-ink-rgb: 24 24 24;
   --text-primary: rgb(var(--neutral-ink-rgb));
   --text-secondary: #727272;
-  --text-tertiary: #A0A0A0;
+  --text-tertiary: #9A9A9A;
   --text-muted: var(--text-tertiary);
   --text-on-code: #E7E7E7;
   --text-inverse: #FFFFFF;
@@ -242,7 +242,7 @@
   --border-hover: #515157;
   --neutral-ink-rgb: 226 226 230;
   --text-secondary: #B6B6BE;
-  --text-tertiary: #A2A2AB;
+  --text-tertiary: #9C9CA5;
   --text-inverse: var(--bg-canvas);
   --text-on-code: #DADCE3;
   --inline-code-bg: #36363B;

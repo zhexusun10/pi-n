@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Direct conversation branches can reuse their parent's OpenAI Codex prompt cache over SSE and WebSocket. Each branch keeps its own local session, connection and request identifiers.
 - **Embedded Pi extension UI.** Direct, Compile and graph node sessions can show Pi's interactive menus, overlays, dynamic widgets, headers and footers inside the composer. Plugins can open a setup screen before the first Run. Closing it returns keyboard focus to the draft.
 - **Agent-to-agent collaboration (A2A 1.0).** Direct, the Planner and graph nodes can delegate work to configured agents. A2A is off by default and has its own switch in **Settings → Integrations**, independent of ACP. Enabling it does not start a server.
 - **Incoming A2A tasks.** Start a separate loopback listener to serve Direct or Compile over JSON-RPC, with streaming, task lookup and cancellation. The public Direct Agent Card lists available tools. **Anyone with the bearer token can run those tools with the server user's permissions.** See [A2A setup](docs/a2a.md).
@@ -24,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Refreshed the English and Chinese README galleries for macOS and Windows. Close-ups now follow the edges of each control and preserve its own border, removing the extra line along the left side of the composer.
 #### Compile
 
 - **Workspace selection is per node.** Ready nodes run as their dependencies allow, not in fixed batches. All nodes share the source project by default. Enable **Private workspaces** before creating a Run to let the Planner choose private snapshots for individual nodes. An omitted choice still means shared source.
@@ -34,6 +36,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Workbench
 
+- Muted text and icons are slightly darker in both themes. Activity summary labels, Working… and Worked indicators, and the Session details row now share this gray. Summary labels and footer controls darken slightly on hover in light mode and brighten slightly in dark mode.
+- The composer’s thinking-level submenu now shows native lowercase names such as `xhigh` and `max` in every language.
+- The Fast toggle now sits inside the composer’s model picker. Click the bolt to switch Fast on or off, or the model name to open the menu.
+- Clicking a file reference in a reply expands its diff in the current conversation or node, even beyond the first page. Other references still open the file preview.
+- File previews and diffs use the conversation font with more compact spacing and wrap long lines to fit the sidebar. Copying preserves tabs.
 - Standalone File changes now opens and resets to the sidebar’s responsive default width, independently of the graph split.
 - Completion notifications lead with the reply to the current message. With notifications enabled, another conversation can notify you even in the same workspace. The conversation you are viewing stays quiet while the window has focus.
 - Hovering over a workspace refreshes its local branch and commit and checks the upstream without pulling. Previews and workspace switches share a five-minute fetch window. A background fetch does not replace `FETCH_HEAD`.
@@ -67,6 +74,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Windows Mica titlebar no longer flashes a solid color while switching between light and dark themes.
+- Direct and graph nodes now store each input batch once under its own turn ID. Retries and restarts use the same delivery record instead of inferring delivery from worker errors or logs. Adding a follow-up requires a new receipt. The new Run database schema is incompatible with earlier stores. Startup reports the mismatch and selects a separate store without migrating or overwriting the original.
 - The Changes panel now shows edits in linked Git worktrees inside ignored directories. Recorded patches remain available after the temporary worktree is removed.
 - Ambient Hook messages that start with `/` now reach Direct and Compile as text rather than Pi commands. Creating a Hook from Compile with `/ambient hook` clears the submitted command when the new Direct opens, just like `/ambienthook`.
 - Pausing an Ambient Hook no longer loses a queued turn that was about to be claimed. The sidebar refreshes when a manifest becomes invalid or is removed, including while Piⁿ is closed. Explicitly null destinations are rejected instead of starting a new Direct.
@@ -83,7 +92,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Web development now starts Home and source sessions from the backend’s verified engine snapshot. Editing engine files mid-session no longer breaks the command list or first message. Restart dev to pick up engine changes. The `/` menu keeps one refresh button in its header.
 - The composer’s plus menu now expands without resizing the action row on every animation frame. Tool icons fade in at their final positions.
 - Home now opens a Pi session before a Run exists. Direct and Compile share its identity and retain separate role-specific plugin state. The first message or extension-triggered turn adopts the selected runtime, including when the extension sends its message after the command returns.
-- Pi extension widgets and status lines keep updating after a command returns. Home labels background components when switching between Direct and Compile. The first Run keeps the selected role’s display. Typing and dismissing notices leave live widgets intact.
+- Pi extension widgets and status lines keep updating after a command returns. Home displays the plugin's text without Direct or Compile labels. Switching modes preserves each session's state, and the first Run keeps the selected session's display. Typing and dismissing notices leave live widgets intact.
 - The focused composer now supports Pi extension shortcuts, terminal input listeners, command argument completions and custom autocomplete providers. Extensions can read the current draft and paste at the caret or replace a selection. These interactions stay in the active Pi session and do not create Run messages by themselves.
 - Home sessions stay open across idle periods and project switches. Direct commands reuse their resident Pi process after a turn, so an extension can continue work it started earlier.
 - Home no longer reports a command loading error when a background extension check overlaps the first send or an expired session. Temporary read failures retry silently, and an unused Home can reconnect without losing the draft.
@@ -94,10 +103,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pi registrations take priority over workbench command aliases. Startup questions disappear when the extension cancels them or their timer expires.
 - Pi assigns extension invocation names, including collision suffixes. Bundled task, speed, search and timeout controls follow the registration that owns them. A third-party command with the same name keeps its own behavior. Use the exact name shown in the command menu, including `/codex-fast` when that is the registered spelling.
 - Project Home and idle Direct can accept a turn from extension startup, timers and external events without a preceding slash command. Pi prepares the input first. An input hook can consume a message without creating a Run, and follow-up calls retain their native delivery options.
-- Slash commands and file mentions share the inline area above the editor with extension widgets. Status text scrolls between the tools button and model controls without shifting either. Live changes wake the display through runtime events.
+- Slash commands and file mentions share the inline area above the editor with extension widgets. Its divider matches the sidebar line color and has no shadow. Status text scrolls between the tools button and model controls without shifting either. Live changes wake the display through runtime events.
 - Command replies, errors and extension questions appear above the editor divider. Typing `/fast` shows the plugin reply. The lightning button stays quiet on success and shows warnings and errors. Widgets marked `belowEditor` share the horizontal status area to the right of the tools button.
 - Pending extension forms keep their typed answers and filters when switching Home roles or hiding the window. Search matches the visible option label and returns the original value to Pi. Long status lines support keyboard scrolling without moving the composer controls.
-- The upper composer panel opens with a short upward reveal and fade. Text and the divider stay in place throughout, and reduced motion skips the animation. Spacing stays even around the divider. Extension choices, slash commands and file completions use the input field’s font and appear as plain text with an underline on hover.
+- Plugin notifications, status lines, widgets, options and completions retain ANSI foreground and background colors, bold, italic and underline. Each widget line starts with its own formatting. Style resets restore the surrounding text color, including error and warning colors. Search and copying use plain text and Pi receives the original selection.
+- Pi components and the workspace terminal share a retryable download of the terminal renderer. Native plugin UI can load without the workspace terminal controls and add-ons. Ordinary plugin text does not load the renderer.
+- Informational plugin notifications now disappear after six seconds even when issued by a command. Warnings and errors stay visible, and plugins retain control over status lines and widgets.
+- Hover over a status next to the composer’s plus button and click × to hide it locally. The pin appears only when you preview a hidden status by hovering over the bottom row or focusing it with the keyboard. Click the pin to keep the status visible. Progress updates preserve this choice until the plugin withdraws the item or you leave the session.
+- The upper composer panel opens upward and folds back down when its last notice is dismissed or expires. Text and the divider stay in place throughout, and reduced motion skips the animation. Spacing stays even around the divider. Extension choices, slash commands and file completions use the input field’s font and appear as plain text with an underline on hover.
 
 #### Conversations and recovery
 

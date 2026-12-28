@@ -22,6 +22,7 @@ pub fn apply_without_metrics(state: &mut Snapshot, event: &Event) -> bool {
     }
     // Streaming logs must never accumulate a second copy in business history.
     if !matches!(event.kind, EventKind::Output { .. }) {
+        state.project_turn(&event.kind);
         state.review_history.append(&state.events, event);
         state.events.push(event.clone());
     }
@@ -450,6 +451,9 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
         }
         EventKind::SharedWorkspaceReviewRequested { .. }
         | EventKind::NodeInputBound { .. }
+        | EventKind::NodeInputRetried { .. }
+        | EventKind::NodeInputObserved { .. }
+        | EventKind::NodeInputDeferred { .. }
         | EventKind::SteersWithdrawn { .. }
         | EventKind::MergerContinued { .. }
         | EventKind::QueueWithdrawalRecorded { .. } => {}
@@ -746,21 +750,6 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                     metrics.clone(),
                 );
             }
-            // A later preparation-only retry must never resurrect messages
-            // from an earlier attempt that reached the model.
-            if !superseded && !state.nodes[node].feedback_claims.is_empty() {
-                // The current Failed event is appended after projection.
-                let unstarted = error.input_pending || state.executions.iter().rev()
-                    .find(|e| Some(&e.id) == execution_id.as_ref())
-                    .is_some_and(|e| {
-                        e.pid.is_none() && e.output_bytes == 0
-                            && (error.kind() == FailureKind::SessionStart
-                                || state.execution_is_preparation_only(e))
-                    });
-                if !unstarted {
-                    state.nodes.get_mut(node).unwrap().feedback_claims.clear();
-                }
-            }
         }
         EventKind::Blocked { node, error } => {
             // Only the admission path can grant an admission retry. A nearby
@@ -824,9 +813,13 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             }
         }
         EventKind::NodeInputDelivered { execution_id } => {
+            // The delivery event precedes its successor's Started. A retired
+            // attempt cannot release the new dispatch's feedback claims.
             if let Some(execution) = state.executions.iter().rev().find(|e| e.id == *execution_id) {
-                if let Some(node) = state.nodes.get_mut(&execution.node) {
-                    node.feedback_claims.clear();
+                if state.latest_attempt(&execution.node).is_some_and(|e| e.id == *execution_id) {
+                    if let Some(node) = state.nodes.get_mut(&execution.node) {
+                        node.feedback_claims.clear();
+                    }
                 }
             }
         }
@@ -837,7 +830,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 .expect("validated feedback descendant");
             node.feedback_continuation = Some(continuation.clone());
             node.instruction = continuation.instruction.clone().unwrap_or_default();
-            node.instruction_images = continuation.images.clone();
+            node.instruction_images = None;
             node.human_instruction = true;
             node.continuation = false;
             node.source_direct_recovery = false;

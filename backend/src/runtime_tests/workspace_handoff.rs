@@ -390,7 +390,7 @@ fn resolved_preparation_is_not_a_completed_node_execution() {
     assert_eq!(retry.execution.before, head);
     assert!(retry.task.starts_with("self-contained task"));
     assert!(retry.task.contains("continue"));
-    assert!(!retry.continuation);
+    assert!(!retry.is_continuation());
 }
 
 #[test]

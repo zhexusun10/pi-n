@@ -58,7 +58,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="readme-terminal-zh-dark.webp">
-    <img src="readme-terminal-zh.webp" width="100%" alt="用 /mod 筛选指令，底部停靠的 zsh 终端显示 git status 和 Vitest 输出。">
+    <img src="readme-terminal-zh.webp" width="100%" alt="输入框同时显示匹配 deploy 的插件指令和工作区技能，下方停靠的 zsh 终端显示 git status 和 Vitest 的输出。">
   </picture>
 </p>
 
@@ -101,6 +101,19 @@
 </p>
 
 ### 插件与界面设置
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="readme-voice-recording-zh-dark.webp">
+    <img src="readme-voice-recording-zh.webp" width="700" alt="输入框上方显示插件的实时音量条，草稿中的“重复提交”已选中。">
+  </picture>
+  <br>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="readme-voice-transcript-zh-dark.webp">
+    <img src="readme-voice-transcript-zh.webp" width="700" alt="听写结果替换了选中的文字，原有的支付接口回归测试要求保留在草稿里。">
+  </picture>
+  <br><sub>以 Pi Voice 为例，插件在输入框上方实时更新音量，再通过 Pi 的编辑器接口替换选中文字。其余草稿保持不变。</sub>
+</p>
 
 <p align="center">
   <picture>

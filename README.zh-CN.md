@@ -20,7 +20,7 @@
   <a href="#快速开始"><strong>立即下载</strong></a> ·
   <a href="#为什么选择-pin">为什么选择 Pi<sup>n</sup></a> ·
   <a href="#工作台体验">工作台体验</a> ·
-  <a href="#内置插件">内置插件</a> ·
+  <a href="#pi-插件生态">Pi 插件生态</a> ·
   <a href="#compile-模式确定性多-agent-执行">Compile 模式</a> ·
   <a href="#ambient-hook-experimental">Ambient Hook</a> ·
   <a href="docs/user-guide.md">使用指南</a> ·
@@ -84,11 +84,12 @@
 
 我们非常认同 Pi 守住极简内核的克制——**也正是这份克制，催生了 Pi<sup>n</sup>。** 与其在 System Prompt 里反复提醒模型「记得给命令设超时」，我们更愿意给 `bash` 一个 `120s` 的默认值。**能在 Runtime 解决的问题，就不必让模型每一轮都为它花 Token。**
 
-- **五款插件默认启用** — `pi-trim` 精简系统提示词，`pi-simple-timeout` 和 `pi-continuity` 负责命令超时与中断续跑，`pi-better-web-search` 提供联网检索。使用 `/goal` 时，`pi-goal-rail` 会在模型首次声明完成后，驱动它按原始目标逐项复查。
-- **[Bash 和 Code Mode 异步执行](#code-mode)** — Pi<sup>n</sup> 让任务在后台继续运行，模型可以同时处理新指令。任务完成后，结果自动送回原对话，无需模型反复查询进度。
+- **[原生兼容 Pi 插件生态](#pi-插件生态)** — 把你在 Pi 里用惯的插件原样带进图形工作台。从自定义工具、会话钩子到快捷键和交互式界面，插件都能沿用 Pi 的扩展 API。
+- **[五款插件默认启用](#内置插件)** — `pi-trim` 精简系统提示词，`pi-simple-timeout` 和 `pi-continuity` 负责命令超时与中断续跑，`pi-better-web-search` 提供联网检索。使用 `/goal` 时，`pi-goal-rail` 会在模型首次声明完成后，驱动它按原始目标逐项复查。
+- **[Bash 和 Code Mode 异步执行](#code-mode)** — Pi<sup>n</sup> 让 Bash 命令和 Code Mode 脚本都能在后台运行，模型可以同时异步处理新指令。完成每个任务的速度显著提升。
+- **[专为 OpenAI 模型打磨的 Code Mode](#code-mode)** — Pi<sup>n</sup> 用 Freeform Text 替代官方默认的 Lark 语法，省去对 Code Mode 而言多余的语法声明，将工具声明从 230 tokens 精简到 139 tokens。
 - **原生桌面端，开箱即用** — macOS / Windows 安装包内置 Rust 后端、Pi 和私有 Node.js `22.19.0`，并按需提供便携 Git。当前源码锁定 Pi `1.12.0`，已发布的安装包仍使用各自发布时的 Pi 版本。沿用 Pi 的 OAuth / API Key、`models.json`、MCP、Skills 与外部扩展。Linux 提供免编译浏览器发布包。
-- **[用 T3 Code 远程编程](docs/t3-code.zh-CN.md)** — Piⁿ 支持 **ACP v1 和 v2 预览版**，在运行 T3 Code 服务的电脑上接入 Piⁿ 后，就能从其他设备远程使用 **Direct** 和 **Compile**，无需保持 Piⁿ 工作台打开。
-- **[A2A 双向接入](docs/a2a.zh-CN.md)** — 在 Direct、Planner 和图节点中用 `a2a` 工具调用已配置的 Agent，或单独启动带身份验证的 A2A 1.0 服务，让其他 Agent 调用 Piⁿ。Direct 会公开可用工具名并允许令牌持有人使用工具。默认关闭，在 **设置 → 集成** 打开「启用 A2A 接入」查看配置路径和启动命令。
+- **[ACP](docs/t3-code.zh-CN.md) 和 [A2A](docs/a2a.zh-CN.md) 接入** — 通过 ACP v1 或 v2 预览版，你可以在 T3 Code 中远程使用 **Direct** 和 **Compile**，无需保持 Piⁿ 工作台打开。通过 A2A 1.0，Piⁿ 既能将任务交给其他 Agent，也能启动带身份验证的服务，接收其他 Agent 发来的任务。
 - **阅读时极度克制，审查时纤毫毕现** — 一键在“完整思维链 + 工具卡片 + 语法高亮内联 Diff”与“单行简约摘要”之间切换，配合停靠式原生终端、可翻阅图表堆叠与执行中随时打断引导。
 - **按需无摩擦扩展至 `n` 个 Pi（`Compile` 模式）** — 当任务能拆分为数据库、API、前端、Worker 与测试等独立工作流时，将其编译为 **确定性（Deterministic）Rust 执行图**——**No more lost in translation**，**No Supervisor in the Execution Loop**，以真实 Git 工作区交接状态。
 - **[Ambient Hook（实验性）](#ambient-hook-experimental)** — 让 Pi 这个 Coding Agent 也能像 **Ambient Agent** 一样工作：**在后台监听，由事件驱动。** 通过监听脚本接入你日常使用的工具，Pi 就能根据发生的变化，判断该做什么、值不值得打扰你。
@@ -193,13 +194,14 @@ Pi 和 Codex CLI 都会向 GPT-6.3 Astra 发送一段描述脚本输入格式的
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-terminal-zh-dark.webp">
-    <img src="assets/macos/readme-terminal-zh.webp" width="100%" alt="Pi^n 停靠式 xterm.js 终端与斜杠指令面板：上方为 /mod 筛选出的 /model 和 /scoped-models 指令，下方 zsh 终端运行 git status 与 Vitest">
+    <img src="assets/macos/readme-terminal-zh.webp" width="100%" alt="输入框同时显示匹配 deploy 的插件指令和工作区技能，下方停靠的 zsh 终端显示 git status 和 Vitest 的输出。">
   </picture>
-  <br><sub>底部停靠的原生 PTY 终端（<code>xterm.js</code>）搭配交互式 <code>/</code> 指令面板（输入 <code>/mod</code> 实时筛选）。</sub>
+  <br><sub>在这个示例项目中，输入 <code>/deploy</code> 就能同时找到插件注册的指令和工作区技能。</sub>
 </p>
 
 - **随时可用的停靠终端** — 从输入框一键打开当前项目目录（未绑定项目时默认主目录）的真实 Shell（`xterm.js` PTY），支持多会话、左右分屏和拖拽调高，最小化或切换工作区时开发服务器与测试监听继续运行。
-- **输入框模型切换与斜杠指令（`/`）** — 直接在输入框切换模型与思维等级（也支持 `/model`、`/thinking`），通过 `/scoped-models` 精简模型选择器，使用 `/compact`、`/session`、`/copy`、`/name` 管理会话，以及 `/timeout`、`/bg`、`/pi-trim`、`/mcp` 与 `/skill:...`。
+- **模型与思维等级** — 点击输入框底部的模型名，在同一个菜单里选择模型和思维等级。
+- **发现指令与技能** — 输入 `/` 浏览当前会话可用的指令和技能，继续输入即可筛选。菜单会随项目和已启用的插件动态更新。
 - **细腻的桌面端打磨** — 支持**三色格子**、**动态线条**与**自定义背景**（图片、静态 HTML、CSS、SVG 或 GLSL 着色器），以及**蓝色（默认）**、**中性色**与**自定义 Hex** 重点色（支持主色与消息气泡次色）、中英文双语界面、后台完成通知（含可选提示音）、登录自启与签名校验的应用内更新。
 
 <details>
@@ -230,7 +232,28 @@ Pi 和 Codex CLI 都会向 GPT-6.3 Astra 发送一段描述脚本输入格式的
 
 ---
 
-## 内置插件
+## Pi 插件生态
+
+**为 Pi 开发的插件，可以原样带进 Piⁿ。** 在**设置 → 扩展**中启用插件后，它就能在首页的 Pi 会话中注册工具和指令、监听会话事件、提供补全。在你发出第一条消息之前，插件就能与草稿交互。
+
+Piⁿ 将 [Pi 原生终端界面（TUI）](docs/architecture/extension-commands.md#embedded-pi-tui) 嵌入输入框。插件自己绘制菜单、浮层和实时组件，Pi 按原有规则处理指令重名、快捷键冲突和焦点切换。**这套能力对所有插件开放，无需逐个适配。**
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-voice-recording-zh-dark.webp">
+    <img src="assets/macos/readme-voice-recording-zh.webp" width="700" alt="输入框上方显示插件的实时音量条，草稿中的“重复提交”已选中。">
+  </picture>
+  <br>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-voice-transcript-zh-dark.webp">
+    <img src="assets/macos/readme-voice-transcript-zh.webp" width="700" alt="听写结果替换了选中的文字，原有的支付接口回归测试要求保留在草稿里。">
+  </picture>
+  <br><sub>以 Pi Voice 为例，插件在输入框上方实时更新音量，再通过 Pi 的编辑器接口替换选中文字。其余草稿保持不变。</sub>
+</p>
+
+> Piⁿ 从 `~/.pi/agent` 发现全局扩展，读取其中的 `models.json`，并支持 **Skills** 和 **MCP**。了解[项目扩展的加载范围与指令重名规则](docs/user-guide.md#pi-slash-commands)。
+
+### 内置插件
 
 在 **设置 → 扩展** 中管理内置插件，默认启用五款。
 
@@ -252,8 +275,6 @@ Pi 和 Codex CLI 都会向 GPT-6.3 Astra 发送一段描述脚本输入格式的
 | **[`pi-simple-timeout`](https://github.com/zhexusun10/pi-timeout)** | 默认启用 | 模型漏写超时参数时，测试或命令行可能无限挂起卡死整个任务 | 前台 `bash` 命令默认 **120 秒**超时。`/timeout` 修改当前会话的超时和新会话的默认值，其他已有会话保持不变。未激活 Code Mode 时，Direct、Planner 和图节点均支持后台 Bash 任务。在 Direct 或 Planner 输入框用 `/bg` 查看、`/bg stop <id>` 停止，`/bg on` 和 `/bg off` 设置新会话的默认值。 |
 | **[`pi-better-web-search`](https://github.com/zhexusun10/pi-better-web-search)** | 默认启用 | 出厂不带 `web_search`，无法检索最新文档、规范与报错信息 | 统一的 `web_search` 与网页抓取工具，支持 **Parallel、Octen、Keenable、Exa、Perplexity、DeepSeek**；Parallel 和 Octen 使用独立 schema 且不跨源回退，其他路由支持自动回退。Keenable 免费公共端点默认开启，发送到该端点的搜索词和网址可能公开。可在**设置 → 扩展 → pi-better-web-search → 配置**的 Keenable 行关闭，也可在此管理 Key、为搜索与抓取选择同一个首选服务商。 |
 | **`pi-n-fast`** | 默认不挂载 | 按会话请求加速档位 | 使用 `/fast` 或在支持的接口上用 `/ultra`。`openai` 和 `openai-codex` 还可点击模型名左侧的闪电切换 Fast。是否支持及如何计费取决于服务商。选择「全局」后，新会话默认开启 Fast。 |
-
-> **Pi 生态集成：** 在设置中按需启用 `~/.pi/agent` 下的扩展。Piⁿ 读取 `~/.pi/agent/models.json`，支持 **Skills**（`/skill:...`）与 **MCP**（`/mcp`）。Direct 可加载项目扩展和 `.pi/mcp.json`，Planner 不加载这两项。若扩展指令重名，请使用 `/` 菜单显示的[完整指令名](docs/user-guide.md#pi-slash-commands)。
 
 ---
 

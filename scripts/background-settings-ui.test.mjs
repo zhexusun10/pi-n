@@ -1126,7 +1126,7 @@ test("Graph status labels and sidebar logo keep their colors when display prefer
       });
       const selected = 'rgb(44, 44, 44)', secondary = 'rgb(114, 114, 114)';
       assert.deepEqual(colors, { project: selected, conversation: selected, heading: secondary,
-        add: secondary, settings: secondary, muted: '#A0A0A0' }, 'accent changes preserve neutral text and icons');
+        add: secondary, settings: secondary, muted: '#9A9A9A' }, 'accent changes preserve neutral text and icons');
       assert.equal(await runningLabel.evaluate(element => getComputedStyle(element).color), "rgb(43, 102, 229)");
       assert.equal(await completedLabel.evaluate(element => getComputedStyle(element).color), "rgb(16, 185, 129)");
       assert.equal(await page.locator(".chip-dot.completed").evaluate(element => getComputedStyle(element).backgroundColor), "rgb(16, 185, 129)");

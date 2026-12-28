@@ -33,10 +33,6 @@ pub(super) fn encode(state: &Snapshot) -> Option<(String, images::Blobs)> {
                 .iter()
                 .chain(&node.feedback_claims)
                 .any(|message| message.images.is_some())
-            || node
-                .feedback_continuation
-                .as_ref()
-                .is_some_and(|c| c.images.is_some())
     });
     let (mut payload, blobs) = if has_images {
         let mut nodes = serde_json::json!({"nodes": state.nodes});

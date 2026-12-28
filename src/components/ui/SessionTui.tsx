@@ -5,6 +5,7 @@ import { t } from "../../i18n";
 import { useDarkMode } from "../../services/displayPreferences";
 import { conversationApi } from "../../services/backend/conversation";
 import { watchScreen, type Paint } from "../../services/sessionTui";
+import { loadXterm } from "../terminal/loadXterm";
 import { terminalKey } from "./prompt-input/usePiEditor";
 
 function palette(dark: boolean) {
@@ -48,7 +49,7 @@ export function SessionTui({ screen, focus, inline = false }: {
       });
     };
 
-    void import("@xterm/xterm").then(({ Terminal }) => {
+    void loadXterm().then(({ Terminal }) => {
       if (disposed) return;
       const term = terminal.current = new Terminal({
         cols: 80, rows: 1, scrollback: 0, minimumContrastRatio: 4.5,

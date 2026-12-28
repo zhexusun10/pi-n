@@ -27,9 +27,9 @@ export default defineConfig({
   build: {
     modulePreload: {
       // Vite normally omits a dependency-free chunk's preload. Provide its
-      // fingerprinted URL for retries, still only on the first math import.
+      // fingerprinted URL to retryableImport on first use, never at startup.
       resolveDependencies(file, deps, { hostType }) {
-        return hostType === "js" && !deps.length && /\/katex-[\w-]+\.js$/.test(file) ? [file] : deps;
+        return hostType === "js" && !deps.length && /\/(?:katex|xterm)-[\w-]+\.js$/.test(file) ? [file] : deps;
       },
     },
     rollupOptions: {
@@ -44,20 +44,22 @@ export default defineConfig({
           if (/\/node_modules\/(?:react|react-dom|scheduler)\//.test(path)) return "react";
           // The shell and lazy views share one transport and ordered Run store.
           // Keep the wire contract and its validation in that same static chunk.
-          if (/\/src\/services\/(?:apiBase|apiClient|apiContract\.generated|runtimeEvents|snapshotDelta|runSnapshotStore|backend\/(?:metadata|request))\.ts$/.test(path)) {
+          if (/\/src\/services\/(?:apiBase|apiClient|apiContract\.generated|runtimeEvents|snapshotDelta|runSnapshotStore|backend\/(?:metadata|request|privateStream))\.ts$/.test(path) ||
+              /\/src\/services\/(?:desktopTerminal|webTerminal|terminalSession|sessionTui)\.ts$/.test(path)) {
             return "run-client";
           }
           // Settings, the shell and the transcript share these UI primitives
           // and the eager updater service. Keep them in the existing startup
           // chunk so dialogs can retry independently and the production entry
           // stays under Vite's chunk warning limit without a new request.
-          if (path.endsWith("/src/components/CollapsibleCardBody.tsx") ||
+          if (/\/src\/components\/ui\/(?:ComposerNotice|ExtensionCommandUI|prompt-input\/PromptSuggestions)\.tsx$/.test(path) ||
+              path.endsWith("/src/components/CollapsibleCardBody.tsx") ||
               path.endsWith("/src/components/ui/GlslShaderCanvas.tsx") ||
               path.endsWith("/src/services/customBackground.ts") ||
               path.endsWith("/src/services/updater.ts") ||
               path.endsWith("/src/services/displayPreferences.ts")) return "ui-vendor";
           if (/\/node_modules\/(?:tailwind-merge|clsx|lucide-react)\//.test(path)) return "ui-vendor";
-          // Keep React Flow and xterm inside their respective lazy components.
+          // Keep React Flow and the standalone xterm renderer lazy.
           // A failed static dependency would stay rejected on a component retry.
           if (/\/node_modules\/(?:motion|motion-dom|motion-utils|framer-motion)\//.test(path)) return "motion";
           if (/\/node_modules\/marked\//.test(path)) return "marked";

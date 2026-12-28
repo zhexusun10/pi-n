@@ -3,7 +3,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AgentSession } from './pi-compat.ts';
 import { continuationMessage, type openingAdmission } from './execution-host.ts';
-import { sessionOpening, isExtensionCommand, startPreparedTurn } from './command-opening.ts';
+import { reserveNodeTurn, sessionOpening, isExtensionCommand, startPreparedTurn } from './command-opening.ts';
 import { decodeMailboxFrame, type MailboxAction, type MailboxInput } from './rpc-prompt.ts';
 import { editorRequest, editorSubmitted, tuiRequest } from './session-editor.ts';
 import { bindQueueAccess, type PiQueue, type QueueIdentity, type UserMessage } from './queue-access.ts';
@@ -27,6 +27,7 @@ interface QueuePolicy {
 type QueueInput = {
   agent: Agent;
   identity?: QueueIdentity;
+  turn?: { release: () => void; deferred: boolean };
   // Nested prompts share only this one-shot model note, never delivery IDs.
   guidance?: { context?: Extract<MailboxInput['plannerContext'], { kind: 'rework' }> };
   // Only Pi's unread lane should keep a steer alive until acknowledgement.
@@ -110,7 +111,14 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
   const { agent } = session;
   const { admission } = policy;
   const queue = bindQueueAccess(session, pi, {
-    start: (trigger, run) => startPreparedTurn(session, trigger, run),
+    start: (trigger, run) => startPreparedTurn(session, trigger, (accepted, turnId) => {
+      if (!turnId) return run(accepted);
+      const scope: QueueInput = { agent, identity: { turnId } };
+      return queueInput.run(scope, () => run(() => {
+        scope.opening = true;
+        accepted?.();
+      }));
+    }),
     admission, enabled: () => !!policy.transport(), isRpc: policy.isRpc,
     posted(message) {
       const input = queueInput.getStore();
@@ -172,8 +180,12 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
     // if the transport or literal slash source changed during settlement.
     const deferred = options && deferredInputs.get(options);
     const cancelled = () => options?.preflightResult?.('handled');
-    if (deferred) return deferred.submit(
-      () => submitInput(deferred.input, () => submit.call(session, text, options)), cancelled);
+    if (deferred) {
+      try {
+        return await deferred.submit(
+          () => submitInput(deferred.input, () => submit.call(session, text, options)), cancelled);
+      } finally { deferred.input?.turn?.release(); }
+    }
 
     const transport = policy.transport();
     if (resident && options?.source === 'extension' && !isExtensionCommand(session, text, options)) {
@@ -193,7 +205,8 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
         editorRequest(session, frame.id, frame.request);
         return cancelled();
       }
-      if (frame?.kind === 'residentCommand' || (!frame && text.startsWith('/'))) editorSubmitted(session);
+      if (frame?.kind === 'residentCommand' || (!frame && text.startsWith('/')) ||
+          (frame?.kind === 'nodeTurn' && !frame.literal && frame.text.startsWith('/'))) editorSubmitted(session);
       if (frame?.kind === 'park') {
         resident ??= sessionOpening(session);
         return cancelled();
@@ -211,7 +224,7 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
         resident = undefined;
         if (!frame.accept) { opening.cancel(); resident = sessionOpening(session); return cancelled(); }
         opening.seal(true);
-        return opening.resume(options);
+        return opening.resume(options, frame.turnId ?? undefined);
       }
       if (resident && !options.streamingBehavior) {
         // An unrelated new turn cannot adopt a racing extension callback.
@@ -245,6 +258,7 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
           inOrder('waitOnly', () => applyAction(frame, options))));
       }
       const queued = !!options.streamingBehavior;
+      if (frame?.kind === 'nodeTurn') policy.opening.nodeTurn(queued);
       if (frame?.kind === 'plannerRework') {
         policy.opening.planner(queued, frame.requestId !== null);
         const { text, literal, note, requestId } = frame;
@@ -263,9 +277,20 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
     const guidance = options?.source === 'extension' && parent?.agent === agent ? parent.guidance
       : input?.kind === 'text' && !input.literal && input.plannerContext?.kind === 'rework'
         ? { context: input.plannerContext } : undefined;
-    const scope: QueueInput | undefined = guidance ? { agent, guidance } : undefined;
-    return admission.submit(() => submitInput(scope, () =>
-      transport ? dispatch(text, options, input) : markedPrompt(text, options)), cancelled);
+    const scope: QueueInput | undefined = input?.kind === 'nodeTurn' || input?.kind === 'feedback'
+      ? { agent, turn: { release: reserveNodeTurn(session, input.turnId), deferred: false } }
+      : guidance ? { agent, guidance } : undefined;
+    const turn = scope?.turn;
+    try {
+      await admission.submit(() => submitInput(scope, () =>
+        transport ? dispatch(text, options, input) : markedPrompt(text, options)), cancelled);
+    } catch (error) {
+      turn?.release();
+      throw error;
+    }
+    // During agent_settled Pi returns before preflight and re-enters
+    // postPrompt with the same options. That invocation owns the release.
+    if (turn && !turn.deferred) turn.release();
   };
 
   function markedPrompt(text: string, options?: PromptOptions, frame?: MailboxInput) {
@@ -273,14 +298,18 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
     const guidance = scope?.guidance;
     const identity: QueueIdentity | undefined = frame?.kind === 'queue'
       ? { requestId: frame.requestId, planner: frame.planner, plannerContext: frame.plannerContext }
-      : frame?.kind === 'feedback' ? { feedbackId: frame.deliveryId }
+      : frame?.kind === 'nodeTurn' ? { turnId: frame.turnId }
+      : frame?.kind === 'feedback' ? { feedbackId: frame.turnId }
       : !guidance && frame?.plannerContext ? { plannerContext: frame.plannerContext } : undefined;
-    const input: QueueInput | undefined = scope ?? (identity || options?.streamingBehavior ? { agent, identity } : undefined);
+    const input: QueueInput | undefined = scope ?? (identity || options?.streamingBehavior ? { agent } : undefined);
+    if (input && identity) input.identity = identity;
     const prepared: PromptOptions = handoff(options ?? {}, input);
     if (input) {
       const steer = prepared.source === 'rpc' && prepared.streamingBehavior === 'steer';
       const report = prepared.preflightResult;
+      if (input.turn) input.turn.deferred = true;
       prepared.preflightResult = disposition => {
+        if (input.turn) input.turn.deferred = false;
         // Pi may start an idle session even with deliverAs set. Only a real
         // start can claim the note. A queued or handled prompt cannot.
         delete input.guidance;

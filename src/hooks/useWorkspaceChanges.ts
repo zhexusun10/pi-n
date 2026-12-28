@@ -6,6 +6,7 @@ import {
   cacheFileChangeSummary,
   emptyFileChangeSummary,
   FILE_CHANGES_PAGE_SIZE,
+  MAX_FILE_CHANGES_PAGE_LIMIT,
   getCachedFileChangeSummary,
   getInFlightFileChangePrefetch,
   invalidateFileDiffCache,
@@ -25,6 +26,7 @@ export interface UseWorkspaceChangesOptions {
 
 export interface WorkspaceChangesViewModel {
   summary: FileChangeSummary;
+  orderVersion?: string;
   /** False until this scope has an authoritative summary. */
   isLoaded: boolean;
   refreshVersion: number;
@@ -35,7 +37,6 @@ export interface WorkspaceChangesViewModel {
 
 const REFRESH_INTERVAL_MS = 2_000;
 const MAX_RETRY_INTERVAL_MS = 32_000;
-const MAX_BACKEND_PAGE_LIMIT = 500;
 
 function sameStringList(a?: string[], b?: string[]): boolean {
   if (a === b) return true;
@@ -103,7 +104,7 @@ async function readSummaryPrefix(readPage: ReadPage, limit: number): Promise<Loa
   let first: SummaryPage | undefined;
   while (true) {
     const offset = files.length;
-    const chunkLimit = Math.min(MAX_BACKEND_PAGE_LIMIT, limit - offset);
+    const chunkLimit = Math.min(MAX_FILE_CHANGES_PAGE_LIMIT, limit - offset);
     const page = await readPage(offset, chunkLimit);
     first ??= page;
     const { orderVersion, summary } = page;
@@ -245,7 +246,7 @@ export function useWorkspaceChanges({
         if (!forced && isWorking && current?.key === scopeKey && current.summary.files.length) {
           const length = current.summary.files.length;
           const offset = refreshOffsetRef.current < length ? refreshOffsetRef.current : 0;
-          const page = await readPage(offset, Math.min(MAX_BACKEND_PAGE_LIMIT, length - offset));
+          const page = await readPage(offset, Math.min(MAX_FILE_CHANGES_PAGE_LIMIT, length - offset));
           if (matchesSlice(current, page, offset) && !(current.summary.isRunning && !page.summary.isRunning)) {
             const slice = page.summary.files;
             const unchanged = slice.every((file, i) => sameRow(file, current.summary.files[offset + i]));
@@ -344,6 +345,7 @@ export function useWorkspaceChanges({
 
     return {
       summary,
+      orderVersion: fetched?.key === scopeKey ? fetched.orderVersion : undefined,
       isLoaded: !runId || runId.startsWith("pending-") || emptyScope || effectiveSummary !== undefined,
       refreshVersion,
       loadingMore,

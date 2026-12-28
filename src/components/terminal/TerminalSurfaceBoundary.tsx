@@ -1,15 +1,18 @@
-import { Component, lazy, Suspense, type ComponentProps } from "react";
+import { Component, lazy, Suspense } from "react";
 import { retryableImport } from "../../services/moduleRetry";
-import type { XtermSurface } from "./XtermSurface";
+import { loadXterm } from "./loadXterm";
+import type { XtermSurfaceProps } from "./XtermSurface";
 
 const loadSurface = retryableImport("XtermSurface", () => import("./XtermSurface"));
-
-type Props = ComponentProps<typeof XtermSurface> & { onFailure: () => void };
+type Props = XtermSurfaceProps & { onFailure: () => void };
 
 /** Each PTY instance gets its own error boundary and a fresh import on restart. */
 export class TerminalSurfaceBoundary extends Component<Props> {
   state = { failed: false };
-  private readonly Surface = lazy(loadSurface);
+  private readonly Surface = lazy(async () => {
+    const [{ default: Surface }, { Terminal }] = await Promise.all([loadSurface(), loadXterm()]);
+    return { default: (props: XtermSurfaceProps) => <Surface {...props} Terminal={Terminal} /> };
+  });
 
   static getDerivedStateFromError() { return { failed: true }; }
 

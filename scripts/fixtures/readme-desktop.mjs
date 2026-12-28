@@ -96,10 +96,28 @@ export async function createDesktopCapture(page, platform) {
 
   return async ({ target = page, clip } = {}) => {
     const fullWindow = target === page && !clip;
-    const radius = target === page ? windowRadius : await target.evaluate(el => parseFloat(getComputedStyle(el).borderRadius));
-    const png = await target.screenshot({ animations: 'disabled', omitBackground: true, clip });
+    let radius = windowRadius;
+    if (target !== page) {
+      assert.equal(clip, undefined, 'Choose a capture target or an explicit clip');
+      await target.scrollIntoViewIfNeeded();
+      // Locator screenshots round outwards, including a strip of background
+      // beside a fractional edge. Snap both edges to the painted CSS box.
+      const box = await target.evaluate(el => {
+        const rect = el.getBoundingClientRect();
+        const x = Math.round(rect.left);
+        const y = Math.round(rect.top);
+        return {
+          clip: { x, y, width: Math.round(rect.right) - x, height: Math.round(rect.bottom) - y },
+          radius: parseFloat(getComputedStyle(el).borderRadius),
+        };
+      });
+      clip = box.clip;
+      radius = box.radius;
+    }
+    const png = await page.screenshot({ animations: 'disabled', omitBackground: true, clip });
     const framed = await page.evaluate(framePng, {
       source: png.toString('base64'), radius, titleHeight,
+      outline: target === page,
       trafficLights: fullWindow && macos,
       mica: fullWindow && !macos ? micaSamples : null,
     });
@@ -109,7 +127,7 @@ export async function createDesktopCapture(page, platform) {
 
 // Render outside the app DOM. Keep every captured pixel at its original scale;
 // the transparent surround preserves the aspect ratio of each desktop.
-async function framePng({ source, radius, titleHeight, trafficLights, mica }) {
+async function framePng({ source, radius, titleHeight, outline, trafficLights, mica }) {
   const image = new Image();
   image.src = `data:image/png;base64,${source}`;
   await image.decode();
@@ -152,9 +170,12 @@ async function framePng({ source, radius, titleHeight, trafficLights, mica }) {
   }
   ctx.drawImage(image, x, y);
   ctx.restore();
-  ctx.strokeStyle = dark ? 'rgba(255, 255, 255, 0.24)' : 'rgba(24, 24, 24, 0.22)';
-  ctx.lineWidth = (trafficLights ? 0.75 : 1) * dpr;
-  ctx.stroke();
+  // Individual controls already include their own CSS border.
+  if (outline) {
+    ctx.strokeStyle = dark ? 'rgba(255, 255, 255, 0.24)' : 'rgba(24, 24, 24, 0.22)';
+    ctx.lineWidth = (trafficLights ? 0.75 : 1) * dpr;
+    ctx.stroke();
+  }
   if (trafficLights) {
     // AppKit draws these outside the WebView. Match the 14 pt buttons and
     // center positions in src-tauri/objc/macos_window.m.

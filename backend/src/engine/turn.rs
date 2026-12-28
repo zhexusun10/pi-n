@@ -270,11 +270,7 @@ pub(super) fn run_turn(
                                 && event["success"] == false
                             {
                                 let message = event["error"].as_str().unwrap_or("Pi rejected the initial prompt");
-                                agent_error = Some(if event["command"] == "prompt" {
-                                    ExecutionFailure::rejected_prompt(clean_model_error(message))
-                                } else {
-                                    provider_failure(message)
-                                });
+                                agent_error = Some(provider_failure(message));
                                 turn.settle();
                             }
                             if let (Some(id), Some(pending)) =

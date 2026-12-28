@@ -74,6 +74,23 @@ pub(crate) fn receipt_frames(text: &str) -> impl Iterator<Item = Value> + '_ {
         .filter_map(|line| serde_json::from_str(line).ok())
 }
 
+/// Reduce typed Pi lifecycle signals before appending the stream. The
+/// journal records the first observation, not a PID, byte count or error.
+/// Progress can only forbid a blind resend; Pi is the receipt authority.
+pub(crate) fn turn_progress(text: &str) -> bool {
+    use crate::transcript::{kind, Kind};
+    crate::transcript::record_lines(text).any(|line| {
+        let Ok(frame) = serde_json::from_str::<Value>(line) else { return false };
+        match kind(&frame) {
+            Kind::MessageEnd => matches!(frame["message"]["role"].as_str(),
+                Some("user" | "assistant" | "toolResult")),
+            Kind::MessageStart => frame["message"]["role"] == "assistant",
+            Kind::MessageDelta | Kind::ToolStarted | Kind::ToolProgress | Kind::ToolOutcome => true,
+            _ => false,
+        }
+    })
+}
+
 /// Execution output and the evidence it carries share one SQLite transaction.
 /// Planner streams arrive through a separate reader that uses the same decoder.
 pub(crate) fn with_delivery_evidence(
@@ -138,11 +155,13 @@ pub(super) fn rpc_prompt(input: ExecutionInput<'_>) -> std::borrow::Cow<'_, str>
         ExecutionInput::Text { text, literal_slash: false } if !text.starts_with(RESERVED) => text.into(),
         ExecutionInput::Text { text, literal_slash } =>
             RpcFrame::Text { text, literal: literal_slash }.encode().into(),
+        ExecutionInput::NodeTurn { text, literal_slash, turn_id } =>
+            RpcFrame::NodeTurn { text, literal: literal_slash, turn_id }.encode().into(),
         ExecutionInput::PlannerRework { text, literal_slash, note } =>
             RpcFrame::PlannerRework { text, literal: literal_slash, note, request_id: None }.encode().into(),
         ExecutionInput::PlannerReview { text } => RpcFrame::PlannerReview { text }.encode().into(),
-        ExecutionInput::Feedback { text, delivery_id } =>
-            RpcFrame::Feedback { text, delivery_id }.encode().into(),
+        ExecutionInput::Feedback { text, delivery_id, turn_id } =>
+            RpcFrame::Feedback { text, delivery_id, turn_id }.encode().into(),
         ExecutionInput::Continue => RpcFrame::Continue {}.encode().into(),
     }
 }
@@ -305,6 +324,10 @@ fn rpc_frames_escape_every_reserved_user_prefix_once() {
         assert_eq!(serde_json::from_str::<Value>(data).unwrap(),
             serde_json::json!({"kind":"text", "text":body, "literal":false}));
     }
+    let turn = rpc_prompt(ExecutionInput::NodeTurn { text, literal_slash: true, turn_id: request_id });
+    let data = turn.strip_prefix(PREFIX).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(data).unwrap(),
+        serde_json::json!({"kind":"nodeTurn","text":text,"literal":true,"turnId":request_id}));
     let command = format!("/probe {text}");
     assert_eq!(rpc_prompt(command.as_str().into()), command);
 }

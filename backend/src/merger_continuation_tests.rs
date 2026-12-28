@@ -1976,6 +1976,9 @@ if (input.trim() === "Resolve merge conflicts") {
     let msg_seqs: Vec<i64> = rt.state.nodes["join"].pending_messages.iter().map(|m| m.sequence).collect();
     rt.emit_outputs(vec![
         EventKind::NodeInputBound {
+            node: "join".into(),
+            turn_id: uuid::Uuid::new_v4(),
+            channel: crate::model::NodeChannel::User,
             replay_of: None,
             session_bytes: None,
             literal_slash: false,

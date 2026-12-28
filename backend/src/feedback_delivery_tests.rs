@@ -46,7 +46,7 @@ pub(super) fn bind(runtime: &Runtime, job: &Job) {
 }
 
 pub(super) fn deliver(runtime: &Runtime, job: &Job) {
-    deliver_text(runtime, job, &job.task, job.feedback_delivery_id.as_deref(), false);
+    deliver_text(runtime, job, &job.task, job.turn_id(), false);
 }
 
 fn deliver_text(runtime: &Runtime, job: &Job, text: &str, delivery: Option<&str>, conflicting: bool) {
@@ -88,7 +88,7 @@ fn feedback_delivery_image_normalization_survives_retry_and_restart() {
         // Pinned Pi appends normalization hints to the user text before it is
         // stored, even though the original instruction was accepted unchanged.
         let normalized = format!("{prompt}\n\n[Image: original 3000x2000, displayed at 2000x1333. Multiply coordinates by 1.50 to map to original image.]");
-        deliver_text(&runtime, &recheck, &normalized, recheck.feedback_delivery_id.as_deref(), false);
+        deliver_text(&runtime, &recheck, &normalized, recheck.turn_id(), false);
         runtime
             .finish(
                 &recheck.execution,
@@ -106,10 +106,10 @@ fn feedback_delivery_image_normalization_survives_retry_and_restart() {
         }
         let retry = runtime.jobs().unwrap().remove(0);
         assert!(
-            retry.continuation && retry.task.is_empty(),
+            retry.is_continuation() && retry.task.is_empty(),
             "a normalized but delivered turn must not be resent"
         );
-        assert!(retry.feedback_delivery_id.is_none());
+        assert!(retry.turn_id().is_none());
     }
 }
 
@@ -120,7 +120,7 @@ fn feedback_delivery_rejects_missing_or_ambiguous_identity_without_resending() {
         let wrong = Uuid::new_v4().to_string();
         let delivery = match mode {
             "wrong" => Some(wrong.as_str()),
-            "ambiguous" => recheck.feedback_delivery_id.as_deref(),
+            "ambiguous" => recheck.turn_id(),
             _ => None,
         };
         let text = format!("{}\n\n<pi-n-feedback-id>{}</pi-n-feedback-id>", recheck.task, recheck.execution.id);
@@ -133,7 +133,7 @@ fn feedback_delivery_rejects_missing_or_ambiguous_identity_without_resending() {
                 .join("feedback-input.json");
             let mut boundary: serde_json::Value =
                 serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
-            boundary.as_object_mut().unwrap().remove("delivery_id");
+            boundary.as_object_mut().unwrap().remove("turn_id");
             fs::write(receipt, boundary.to_string()).unwrap();
         }
         runtime
@@ -186,7 +186,9 @@ fn feedback_delivery_prepared_fork_is_not_a_consumed_notice() {
         }
         let retry = runtime.jobs().unwrap().remove(0);
         assert_eq!(retry.task, recheck.task);
-        assert!(!retry.continuation);
+        assert_eq!(retry.turn_id(), recheck.turn_id());
+        assert_ne!(retry.execution.id, recheck.execution.id);
+        assert!(!retry.is_continuation());
         assert_eq!(
             retry.resume_execution_id.as_deref(),
             Some(recheck.execution.id.as_str())
@@ -203,7 +205,7 @@ fn feedback_delivery_restart_after_fork_before_receipt_keeps_the_notice() {
     }).unwrap();
     // Fork succeeded; the process stopped before record_feedback_input.
     let mut fork_only = recheck.clone();
-    fork_only.feedback_delivery_id = None;
+    fork_only.dispatch = input::Dispatch::Continue;
     bind(&runtime, &fork_only);
     let root = runtime.root.clone();
     drop(runtime);
@@ -212,7 +214,7 @@ fn feedback_delivery_restart_after_fork_before_receipt_keeps_the_notice() {
     let retry = runtime.jobs().unwrap().remove(0);
     assert_eq!(retry.task, recheck.task);
     assert_eq!(retry.images, recheck.images);
-    assert!(!retry.continuation);
+    assert!(!retry.is_continuation());
     assert_eq!(retry.execution.session_id, recheck.execution.session_id);
 }
 
@@ -246,7 +248,7 @@ fn feedback_delivery_user_followup_after_failed_fork_retains_notice_and_anchor()
         }
         assert_eq!(next.task.matches(&recheck.task).count(), 1);
         assert!(next.task.contains("also check the error case"));
-        assert!(!next.continuation);
+        assert!(!next.is_continuation());
         runtime
             .finish(&next.execution, Err("failed again before input".into()))
             .unwrap();
@@ -392,8 +394,8 @@ fn feedback_delivery_session_receipt_survives_crash_without_output_and_prevents_
     let mut runtime = Runtime::open(&root).unwrap();
     runtime.pause(false).unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
-    assert!(retry.continuation && retry.task.is_empty());
-    assert!(retry.feedback_delivery_id.is_none());
+    assert!(retry.is_continuation() && retry.task.is_empty());
+    assert!(retry.turn_id().is_none());
     runtime
         .finish(&retry.execution, Err("provider failed again".into()))
         .unwrap();
@@ -402,6 +404,7 @@ fn feedback_delivery_session_receipt_survives_crash_without_output_and_prevents_
         .unwrap();
     let followup = runtime.jobs().unwrap().remove(0);
     assert_eq!(followup.task, "new human instruction");
+    assert!(matches!(followup.dispatch, input::Dispatch::User(_)));
     assert!(!followup.task.contains(&recheck.task));
     // Losing a later unstarted human turn must not resend the already-delivered
     // notice, or treat earlier activity in the same session as its own launch.
@@ -411,6 +414,22 @@ fn feedback_delivery_session_receipt_survives_crash_without_output_and_prevents_
     runtime.resume_node("review").unwrap();
     let recovered = runtime.jobs().unwrap().remove(0);
     assert_eq!(recovered.task, followup.task);
+}
+
+#[test]
+fn feedback_delivery_late_receipt_is_committed_before_an_empty_continue() {
+    let (_temp, mut runtime, _review, recheck) = ready_rechecks();
+    bind(&runtime, &recheck);
+    runtime.finish(&recheck.execution, Err("stopped".into())).unwrap();
+    assert!(runtime.input_deferred(&recheck.execution));
+    append_pi_turn(&runtime, &recheck, "late");
+    runtime.resume_node("review").unwrap();
+    let next = runtime.jobs().unwrap().remove(0);
+    assert!(next.is_continuation());
+    assert!(next.writer_seal.is_some());
+    assert_eq!(runtime.state.node_turns.delivery(&recheck.execution.id), Some(&InputDelivery::Delivered));
+    let replay = runtime.store.load(&runtime.state.run_id).unwrap();
+    assert_eq!(replay.node_turns.delivery(&recheck.execution.id), Some(&InputDelivery::Delivered));
 }
 
 #[test]
@@ -446,13 +465,13 @@ fn feedback_delivery_missing_boundary_after_unflushed_input_fails_closed() {
 
 #[test]
 fn feedback_delivery_missing_or_damaged_consumption_evidence_never_resends() {
-    for damage in ["receipt", "session", "newline"] {
+    for damage in ["receipt", "session", "newline", "lost-user"] {
         let (_temp, mut runtime, _review, recheck) = ready_rechecks();
         deliver(&runtime, &recheck);
         runtime
             .emit(EventKind::Output {
                 execution_id: recheck.execution.id.clone(),
-                text: "launched".into(),
+                text: "{\"type\":\"tool_execution_start\"}\n".into(),
             })
             .unwrap();
         runtime
@@ -463,6 +482,11 @@ fn feedback_delivery_missing_or_damaged_consumption_evidence_never_resends() {
         match damage {
             "receipt" => fs::remove_file(directory.join("feedback-input.json")).unwrap(),
             "session" => fs::remove_file(session).unwrap(),
+            "lost-user" => {
+                let history = fs::read_to_string(&session).unwrap();
+                let prior = history.trim_end().rsplit_once('\n').unwrap().0;
+                fs::write(&session, format!("{prior}\n")).unwrap();
+            }
             _ => {
                 let bytes = fs::read(&session).unwrap();
                 fs::write(&session, &bytes[..bytes.len() - 1]).unwrap();
@@ -488,7 +512,7 @@ fn feedback_delivery_old_equal_identity_is_not_a_receipt_and_corrupt_evidence_fa
         .join(format!("test_{}.jsonl", review.execution.session_id));
     writeln!(fs::OpenOptions::new().append(true).open(source).unwrap(), "{}",
         serde_json::json!({"type":"message", "id":"historical", "message":{"role":"user",
-            "content":recheck.task, "piNFeedbackId":recheck.feedback_delivery_id}})).unwrap();
+            "content":recheck.task, "piNFeedbackId":recheck.turn_id()}})).unwrap();
     bind(&runtime, &recheck);
     runtime
         .finish(&recheck.execution, Err("not sent".into()))
@@ -503,7 +527,7 @@ fn feedback_delivery_old_equal_identity_is_not_a_receipt_and_corrupt_evidence_fa
     let receipt = runtime
         .root
         .join("sessions")
-        .join(retry.feedback_delivery_id.as_ref().unwrap())
+        .join(&retry.execution.id)
         .join("feedback-input.json");
     fs::write(receipt, "broken json").unwrap();
     runtime.resume_node("review").unwrap();

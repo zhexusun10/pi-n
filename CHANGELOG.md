@@ -40,12 +40,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Set the sidebar divider shadow to 5% opacity in both themes, using white in dark mode.
-- Refreshed the English and Chinese README screenshots for macOS and Windows in both themes.
+- Refreshed the English and Chinese README screenshots for macOS and Windows in both themes, including examples of collapsed and expanded tool cards. The screenshot script can also generate Radius phone previews.
 - On phones, the Radius sidebar omits the Piⁿ logo and keeps the usual spacing above Workspace.
 - Simplified the Fast scope selector and Web Search settings. Both dialogs fade and scale on open and close unless reduced motion is enabled. Web Search now shows service availability and distinguishes public access from API keys.
 - The full browser suites now run in the separate Browser Audit workflow every Tuesday or on demand. Pushes and pull requests still run the focused browser checks.
 - In light mode, the Windows Mica titlebar brightens slightly toward the white workspace while keeping the wallpaper tint visible. The Windows gallery shows the updated titlebar in both languages.
-- Both built-in Planner prompts now clarify that nodes cannot communicate with the Planner during execution.
+- Both built-in Planner prompts now clarify that nodes do not inherit the conversation and cannot communicate directly with the Planner.
 - The Planner and Node agents now use Pi’s default file path guidance unless isolated workspaces are enabled. With isolation enabled, both ask for project-root-relative paths.
 - Task, Planner and Merger file ownership now uses typed identities. A task can share an agent's display name without selecting its files, workspace or conversation.
 - Both Planner transports use the Rust graph editor. Compile reuses a revision's execution plan and projects graph layers, publication links and manual insertion impact for the workbench.

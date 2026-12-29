@@ -34,9 +34,6 @@
 
 .conversation-pane.full-width .initial-query-scroll {
   width: 100%;
-  overscroll-behavior-y: contain;
-  overflow-anchor: none;
-  padding-inline: 18px;
 }
 
 .conversation-pane .chat-messages-stream,
@@ -46,11 +43,6 @@
   margin-right: auto;
   width: 100%;
   box-sizing: border-box;
-}
-
-.conversation-pane.full-width .pane-bottom-chat {
-  padding-left: 18px;
-  padding-right: 18px;
 }
 
 .pane-bottom-chat .prompt-box-container {

@@ -238,12 +238,22 @@
   opacity: 1;
 }
 
-.radius-sidebar-toggle { display: none; }
+.radius-sidebar-toggle,
+.radius-sidebar-dismiss { display: none; }
 
 /* The slot is in viewport coordinates, outside the clipped workbench. */
 @media (max-width: 720px) {
   :root[data-radius-shell] .sidebar-brand-row { display: none; }
   :root[data-radius-shell] .sidebar-content { padding-top: var(--sidebar-workspace-gap); }
+
+  /* Catch outside taps above the workbench but below the drawer and its resize handle. */
+  .radius-sidebar-dismiss {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    -webkit-tap-highlight-color: transparent;
+  }
 
   :root[data-radius-phone-menu] .radius-sidebar-toggle {
     position: fixed;

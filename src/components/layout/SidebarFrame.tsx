@@ -37,6 +37,7 @@ type Props = {
 // Keep pointer updates local to the frame, not the workspace and conversation lists.
 export function SidebarFrame({ collapse, onToggle, onKeyDown, children }: Props) {
   const collapsed = collapse !== null;
+  const remote = isRemoteWorkbench();
   const id = useId();
   const [preferredWidth, setPreferredWidth] = useState(readWidth);
   const [preview, setPreview] = useState<number | null>(null);
@@ -126,7 +127,7 @@ export function SidebarFrame({ collapse, onToggle, onKeyDown, children }: Props)
   };
 
   return <>
-    {isRemoteWorkbench() && createPortal(
+    {remote && createPortal(
       <button type="button" className="radius-sidebar-toggle" onClick={onToggle}
         aria-label={t("侧边栏")} aria-controls={id} aria-expanded={!collapsed}>
         <PanelLeft size={20} aria-hidden="true" />
@@ -159,5 +160,9 @@ export function SidebarFrame({ collapse, onToggle, onKeyDown, children }: Props)
       )}
       <div className="sidebar-content" id={id} inert={collapsed} onKeyDown={onKeyDown}>{children}</div>
     </aside>
+    {remote && !collapsed && (
+      <button type="button" className="radius-sidebar-dismiss" tabIndex={-1} onClick={onToggle}
+        aria-label={t("收起侧边栏")} aria-controls={id} />
+    )}
   </>;
 }

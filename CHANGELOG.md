@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- On phones using Radius, tapping outside the sidebar closes it without activating the workbench underneath.
+
+### Fixed
+
+- Opening and closing File changes in a single-pane workbench now keeps the conversation at its original size and scroll position.
+- Fixed brief blank flashes when tapping the down arrow to jump to the latest message in long conversations, especially on phones using Radius.
+
 ## [3.0.1] - 2026-12-30
 
 ### Changed

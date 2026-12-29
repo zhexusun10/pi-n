@@ -195,7 +195,7 @@ function Fixture() {
     openRequests, summary, outputText, running, setPlannerItems,
   };
 
-  return <div style={{ height: "100dvh", display: "flex", padding: "12px", boxSizing: "border-box" }}>
+  return <div style={{ height: "100dvh", display: "flex", padding: "12px", boxSizing: "border-box", container: "workspace-stage / inline-size" }}>
     <GraphWorkbench {...workbenchDefaults} state={state} routeType={mode === "serial" ? "serial" : "graph"}
       selected={selected} setSelected={setSelected} selectedMergerId={selectedMergerId} setSelectedMergerId={setSelectedMergerId}
       effectiveMessages={[]} isPlanning={mode === "planner" && running}

@@ -3,6 +3,9 @@ import { transcriptRequestDistance, TRANSCRIPT_PREFETCH_VIEWPORTS } from "./tran
 
 export const HISTORY_PREPEND_EVENT = "pi-n:history-prepend";
 export const FOLLOW_LATEST_EVENT = "pi-n:follow-latest";
+/** Refresh virtual windows before paint; the native scroll event for a
+ * scrollTop write inside requestAnimationFrame arrives on the next frame. */
+export const LATEST_SCROLL_STEP_EVENT = "pi-n:latest-scroll-step";
 /** Ending a smooth scroll can be caused by a new gesture. Only wake paging,
  * never revoke the reader's newly captured anchor on interruption. */
 export const LATEST_SCROLL_FINISHED_EVENT = "pi-n:latest-scroll-finished";

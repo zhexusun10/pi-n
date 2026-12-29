@@ -3,8 +3,9 @@
 /* Switch on available workspace width, including changes from the sidebar,
    rather than the browser width. Keep both panes mounted and measurable. */
 @container workspace-stage (max-width: 720px) {
-  .workbench.graph-mode,
-  .workbench.graph-collapsed {
+  /* Keep the same layout through the right pane's exit, when graph-mode
+     has already been removed but its split widths would still animate. */
+  .workbench {
     flex-direction: column;
     justify-content: flex-start;
   }
@@ -18,6 +19,13 @@
     padding: 6px 12px;
     border-bottom: var(--border-width) solid var(--border-default);
     background: var(--bg-surface);
+  }
+
+  /* Without a graph the switcher belongs to the temporary review screen.
+     Its arrival must not take 48px away from the transcript underneath. */
+  .workbench.standalone-changes .workbench-view-switcher {
+    position: absolute;
+    inset: var(--workbench-titlebar-inset, 0px) 0 auto;
   }
 
   .workbench-view-switcher button {
@@ -40,10 +48,12 @@
     font-weight: var(--font-weight-medium);
   }
 
-  .workbench.graph-mode .conversation-pane.split,
-  .workbench.graph-collapsed .conversation-pane.full-width {
-    /* The view switcher, not the transcript, touches the titlebar. */
+  .workbench:not(.standalone-changes) .conversation-pane {
+    /* The persistent graph switcher, not the transcript, touches the titlebar. */
     --conversation-titlebar-overlap: 0px;
+  }
+
+  .workbench .conversation-pane {
     /* Override the split constraints with the non-animated minimum. Changing
        width or max-width here would replay the pane transition on widening. */
     min-width: 100%;
@@ -54,7 +64,7 @@
     transition: none;
   }
 
-  .workbench.graph-mode .workbench-resizer,
+  .workbench .workbench-resizer,
   .workbench.graph-collapsed .graph-pane-expand {
     display: none;
   }
@@ -69,7 +79,7 @@
     width: 100%;
   }
 
-  .workbench.graph-collapsed .graph-pane-aperture {
+  .workbench.dialogue-only-mode .graph-pane-aperture {
     display: none;
   }
 
@@ -87,8 +97,7 @@
 
   /* The 48px view switcher sits above the conversation pane, so 80dvh can
      cover it in a short single-pane window. Keep expansion inside the pane. */
-  .workbench.graph-mode .pane-bottom-chat .prompt-box-container.expanded,
-  .workbench.graph-collapsed .pane-bottom-chat .prompt-box-container.expanded {
+  .workbench:not(.standalone-changes) .pane-bottom-chat .prompt-box-container.expanded {
     max-height: calc(100dvh - 96px);
   }
 }

@@ -6,7 +6,7 @@ import { shareJson } from "../services/structuralSharing";
 import { scrollPixelStep } from "../services/pixelQuantization";
 import { HistoryRow } from "../services/cardAnimations";
 import { ScrollOperation } from "../services/scrollLifecycle";
-import { FOLLOW_LATEST_EVENT, TRANSCRIPT_CONTENT_GROWTH_EVENT, TRANSCRIPT_READING_TARGET_EVENT, TRANSCRIPT_SCROLL_ADJUSTED_EVENT, isNestedScrollGesture, isScrollbarPointer, observeScrollGestures, transcriptPosition, transcriptScrollKey, transcriptReadingTarget, transcriptScrollParent } from "../services/transcriptScroll";
+import { FOLLOW_LATEST_EVENT, LATEST_SCROLL_STEP_EVENT, TRANSCRIPT_CONTENT_GROWTH_EVENT, TRANSCRIPT_READING_TARGET_EVENT, TRANSCRIPT_SCROLL_ADJUSTED_EVENT, isNestedScrollGesture, isScrollbarPointer, observeScrollGestures, transcriptPosition, transcriptScrollKey, transcriptReadingTarget, transcriptScrollParent } from "../services/transcriptScroll";
 import { observeElementResize } from "../services/sharedResizeObserver";
 import {
   cardsTransitionReadingAnchor, getTransitionTailCardLimit, hasActiveCardsTransitionAnchor,
@@ -758,6 +758,7 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
     if (restoreRef.current) operation.timeout(cancelRestore, 300);
     if (parent) {
       parent.addEventListener(FOLLOW_LATEST_EVENT, onFollowLatest);
+      parent.addEventListener(LATEST_SCROLL_STEP_EVENT, schedule);
       parent.addEventListener(TRANSCRIPT_READING_TARGET_EVENT, onReadingTarget);
       parent.addEventListener(TRANSCRIPT_CONTENT_GROWTH_EVENT, onContentGrowth);
       parent.addEventListener(TRANSCRIPT_SCROLL_ADJUSTED_EVENT, onExternalScrollAdjusted);
@@ -770,6 +771,7 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
     return () => {
       mounted.current = false;
       parent?.removeEventListener(FOLLOW_LATEST_EVENT, onFollowLatest);
+      parent?.removeEventListener(LATEST_SCROLL_STEP_EVENT, schedule);
       parent?.removeEventListener(TRANSCRIPT_READING_TARGET_EVENT, onReadingTarget);
       parent?.removeEventListener(TRANSCRIPT_CONTENT_GROWTH_EVENT, onContentGrowth);
       parent?.removeEventListener(TRANSCRIPT_SCROLL_ADJUSTED_EVENT, onExternalScrollAdjusted);

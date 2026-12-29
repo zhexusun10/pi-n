@@ -81,6 +81,45 @@ test("scrolling up to previously unmounted tools from a live batch does not repl
   } finally { await context.close(); }
 });
 
+test("Latest keeps the virtual transcript filled on every frame at phone width", async () => {
+  const { context, page, errors } = await fixture("latestScroll&layout=mixed-ends", undefined, "no-preference");
+  try {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const scroller = page.locator(".initial-query-scroll.conversation-ready");
+    await scroller.getByText("Virtualized message 499", { exact: true }).waitFor();
+    await scroller.evaluate(el => {
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: -1, bubbles: true }));
+      el.scrollTop = 400;
+    });
+    const button = page.getByRole("button", { name: "Jump to latest message", exact: true });
+    await button.waitFor({ state: "visible" });
+    const result = await button.evaluate(async button => {
+      const el = document.querySelector(".initial-query-scroll");
+      const gaps = [];
+      let frames = 0;
+      button.click();
+      // Sample after the animation writes scrollTop but before the browser
+      // delivers the next scroll event, when a spacer would actually paint.
+      while (el.dataset.transcriptScrollMode === "latest" && frames++ < 180) {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        const view = el.getBoundingClientRect();
+        const rows = el.querySelectorAll("[data-transcript-id]");
+        const first = rows[0], last = rows[rows.length - 1];
+        const list = first.parentElement;
+        const above = first.getBoundingClientRect().top - view.top;
+        const below = view.bottom - last.getBoundingClientRect().bottom;
+        if ((parseFloat(list.style.paddingTop) && above > 1) || (parseFloat(list.style.paddingBottom) && below > 1)) {
+          gaps.push({ frame: frames, top: el.scrollTop, above, below });
+        }
+      }
+      return { frames, gaps, remaining: el.scrollHeight - el.clientHeight - el.scrollTop };
+    });
+    assert.ok(result.frames > 3 && result.remaining <= 1, JSON.stringify(result));
+    assert.deepEqual(result.gaps, []);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("a fast upward fling across unmounted short replies never paints a spacer", async () => {
   const { context, page, errors } = await fixture("latestScroll&layout=mixed-ends", undefined, "no-preference");
   try {

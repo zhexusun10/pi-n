@@ -270,7 +270,6 @@ test("Planner file preview retries in place and closes back to the conversation 
       }
       await route.fulfill({ status: 503, json: { error: "Workspace temporarily unavailable" } }).catch(() => {});
     });
-    await page.locator(".workbench").evaluate(element => { element.parentElement.style.container = "workspace-stage / inline-size"; });
     await page.evaluate(() => window.changesAudit.setPlannerItems([
       { id: "ref", type: "text", role: "assistant", status: "success", content: "README and [Guide](docs/guide.md#L2)" },
     ]));
@@ -1150,17 +1149,45 @@ test("large change sets mount zero rows while closed and render at most 60 rows 
   } finally { await context.close(); }
 });
 
-test("narrow conversation: opening file changes switches to the right pane and returns cleanly", { timeout: 30_000 }, async () => {
-  const { page, context, errors } = await fixture("serial", { width: 420, height: 640 });
+test("narrow conversation: file changes cover the conversation without reflow on open or return", { timeout: 30_000 }, async () => {
+  const { page, context, errors } = await fixture("serial&long=1&settled=1", { width: 420, height: 640 });
   try {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
     const trigger = page.getByTestId("workspace-changes-trigger");
-    await trigger.click();
     const panel = page.getByTestId("workspace-changes-panel");
-    await expect(panel).toBeVisible();
-    await expect(panel.getByTestId("changed-file-item")).toHaveCount(6);
-    await page.getByTestId("workspace-changes-close").click();
-    await expectClosed(page, trigger);
-    await expect(trigger).toBeVisible();
+    const conversation = page.locator(".conversation-pane");
+    await trigger.waitFor();
+    const initialTop = await conversation.evaluate(async pane => {
+      const scroll = pane.querySelector(".initial-query-scroll");
+      const elements = [pane, scroll, pane.querySelector(".chat-messages-stream"), pane.querySelector(".pane-bottom-chat")];
+      const measure = () => [scroll.scrollTop, ...elements.flatMap(el => {
+        const { x, y, width, height } = el.getBoundingClientRect();
+        return [x, y, width, height];
+      })];
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      const layouts = new Set();
+      const sample = () => layouts.add(JSON.stringify(measure()));
+      const observer = new ResizeObserver(sample);
+      for (const el of elements) observer.observe(el);
+      sample();
+      window.conversationLayouts = () => {
+        sample();
+        return [...layouts];
+      };
+      return scroll.scrollTop;
+    });
+    assert.ok(initialTop > 0, "exercise a scrolled, virtualized conversation");
+    for (const back of [page.getByTestId("workspace-changes-close"), page.locator(".workbench-view-switcher button").first()]) {
+      await trigger.click();
+      await expect(panel).toBeVisible();
+      await expect(conversation).toBeHidden();
+      await expect(panel.getByTestId("changed-file-item")).toHaveCount(6);
+      await back.click();
+      await expectClosed(page, trigger);
+      await expect(trigger).toBeVisible();
+      const layouts = await page.evaluate(() => window.conversationLayouts());
+      assert.equal(layouts.length, 1, JSON.stringify(layouts.slice(0, 4)));
+    }
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

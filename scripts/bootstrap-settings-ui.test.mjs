@@ -425,6 +425,33 @@ async function radiusPhone(handler = async () => false, reducedMotion = "reduce"
   }
 }
 
+test("Radius phone dismisses the sidebar on an outside tap without activating the workbench", async () => {
+  const { page, context, frame, toggle } = await radiusPhone();
+  try {
+    const main = frame.locator(".main");
+    await main.evaluate(el => el.addEventListener("click", () => { el.dataset.clicked = "true"; }, true));
+    const dismiss = async () => {
+      await toggle.click();
+      assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+      await page.mouse.click(370, 410);
+      assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+      assert.equal(await main.getAttribute("data-clicked"), null);
+    };
+    await dismiss();
+    await toggle.click();
+    await frame.locator('[data-run-id="fast"]').click();
+    await frame.locator(".conversation-pane").waitFor();
+    await dismiss();
+
+    await toggle.click();
+    await page.setViewportSize({ width: 900, height: 820 });
+    await toggle.waitFor({ state: "hidden" });
+    await main.click({ position: { x: 480, y: 350 } });
+    assert.equal(await main.getAttribute("data-clicked"), "true", "a docked sidebar leaves the workbench interactive");
+    assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+  } finally { await context.close(); }
+});
+
 test("Radius phone opens card menus on long press without activating the card", { timeout: 35_000 }, async () => {
   const { page, context, frame, toggle } = await radiusPhone();
   try {

@@ -685,6 +685,7 @@ export const en: Record<string, string> = {
   "展开执行拓扑图": "Expand execution graph",
   "侧边栏": "Sidebar",
   "展开侧边栏": "Expand sidebar",
+  "收起侧边栏": "Collapse sidebar",
   "调整侧边栏宽度": "Resize sidebar",
   "项目": "Workspace",
   "展开项目列表": "Expand workspace list",

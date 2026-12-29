@@ -206,6 +206,8 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   const showRightPane = hasRightPane && !graphPaneCollapsed;
   const rightPaneClosing = rightPaneClosingRunKey === currentRunKey && !showRightPane;
   const showingChangesPane = showRightPane && changesPaneOpen;
+  // Standalone reviews are a temporary screen, not a persistent graph tab.
+  const narrowPaneVisible = showRightPane && (!hasGraphPane || narrowGraphVisible);
   const showingRunChanges = showingChangesPane && !previewFile && !localReview;
   const reduceMotion = usePrefersReducedMotion();
   const freezeExitingPane = () => {
@@ -394,20 +396,20 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
       <PlannerEditRestriction.Provider value={!nodeView && routeType === "graph" ? capabilityReason(runPermissions(sourceState).editPlanner) : undefined}>
       <TranscriptEditLocked.Provider value={locked && (nodeView || routeType === "serial")}>
       <section key={currentRunKey}
-        className={`workbench ${hasGraphPane ? "" : "standalone-changes"} ${isResizing ? "resizing" : ""} ${showRightPane ? "graph-mode" : "dialogue-only-mode"} ${hasGraphPane && graphPaneCollapsed ? "graph-collapsed" : ""} ${rightPaneClosing ? "right-pane-closing" : ""} ${narrowGraphVisible && showRightPane ? "narrow-graph-visible" : ""} ${isPlanning ? "planning-active" : "historical-settled"} ${viewport.wasLivePlanning ? "was-live-planning" : ""}`}
+        className={`workbench ${hasGraphPane ? "" : "standalone-changes"} ${isResizing ? "resizing" : ""} ${showRightPane ? "graph-mode" : "dialogue-only-mode"} ${hasGraphPane && graphPaneCollapsed ? "graph-collapsed" : ""} ${rightPaneClosing ? "right-pane-closing" : ""} ${narrowPaneVisible ? "narrow-graph-visible" : ""} ${isPlanning ? "planning-active" : "historical-settled"} ${viewport.wasLivePlanning ? "was-live-planning" : ""}`}
         ref={workbenchRef} style={{ "--workbench-split-ratio": splitRatio, "--workbench-left-width": `${splitRatio * 100}%` } as React.CSSProperties}>
         {hasRightPane && (
           <div className="workbench-view-switcher" role="group" aria-label={t("工作台视图")}>
-            <button type="button" ref={conversationSwitchRef} aria-pressed={!narrowGraphVisible || graphPaneCollapsed}
-              onClick={() => setNarrowGraphVisible(false)}>{t("对话视图")}</button>
+            <button type="button" ref={conversationSwitchRef} aria-pressed={!narrowPaneVisible}
+              onClick={hasGraphPane ? () => setNarrowGraphVisible(false) : closeChangesPane}>{t("对话视图")}</button>
             {hasGraphPane && (
-              <button type="button" aria-pressed={narrowGraphVisible && !graphPaneCollapsed && !changesPaneOpen}
+              <button type="button" aria-pressed={narrowPaneVisible && !changesPaneOpen}
                 onClick={() => { lookup.current?.abort(); localReview?.onClose(); setChangesPaneRunKey(null); setNarrowGraphVisible(true); if (graphPaneCollapsed) expandGraphPane(); }}>
                 {t("执行拓扑图")}
               </button>
             )}
             {changesPaneOpen && (
-              <button type="button" aria-pressed={narrowGraphVisible && !graphPaneCollapsed && changesPaneOpen}
+              <button type="button" aria-pressed={narrowPaneVisible && changesPaneOpen}
                 onClick={() => { setNarrowGraphVisible(true); if (graphPaneCollapsed) expandGraphPane(); }}>
                 {previewFile ? t("文件预览") : localReview ? t("本地变更") : t("文件变更")}
               </button>

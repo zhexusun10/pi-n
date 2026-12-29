@@ -1,4 +1,4 @@
-import { FOLLOW_LATEST_EVENT, LATEST_SCROLL_FINISHED_EVENT } from "./transcriptScroll";
+import { FOLLOW_LATEST_EVENT, LATEST_SCROLL_FINISHED_EVENT, LATEST_SCROLL_STEP_EVENT } from "./transcriptScroll";
 import { scrollPixelStep } from "./pixelQuantization";
 
 /** Animate the entire distance, without a pre-jump. Recompute the target on each
@@ -49,7 +49,9 @@ export function smoothScrollToLatest(element: HTMLElement, onComplete: () => voi
       ? Math.min(0.5, (ease - previousEase) / Math.max(1e-6, 1 - previousEase)) : 0.5;
     previousEase = ease;
     const target = Math.max(0, element.scrollHeight - element.clientHeight - room);
-    const remaining = target - element.scrollTop;
+    const top = element.scrollTop;
+    const remaining = target - top;
+    let nextTop = top;
     const pixelStep = scrollPixelStep();
     if (!reducedMotion && Math.abs(remaining) > pixelStep) {
       carry += remaining * fraction;
@@ -66,15 +68,20 @@ export function smoothScrollToLatest(element: HTMLElement, onComplete: () => voi
         const remAfter = Math.max(0, Math.ceil((absRem - rawTake - 1e-4) / pixelStep) * pixelStep);
         const take = Math.round(absRem - remAfter);
         if (take > 0) {
-          element.scrollTop += dir * take;
+          nextTop += dir * take;
           carry -= dir * take;
         }
       }
       settledFrames = 0;
     } else {
       carry = 0;
-      element.scrollTop = target;
+      nextTop = target;
       settledFrames++;
+    }
+    if (nextTop !== top) {
+      element.scrollTop = nextTop;
+      element.dispatchEvent(new Event(LATEST_SCROLL_STEP_EVENT));
+      if (stopped) return;
     }
     if (settledFrames >= 3) { stop(); onComplete(); return; }
     frame = requestAnimationFrame(step);

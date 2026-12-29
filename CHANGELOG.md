@@ -125,6 +125,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The frontend and backend resource TypeScript projects now resolve their import aliases without `baseUrl`, which TypeScript 7 removed.
 - Direct ignores stale New Direct and Copy to Draft clicks if a later check changes the recovery action.
 - Direct now uses the backend's `workbench.directStop` target. Pressing Stop immediately after editing a message pauses the replacement turn even if the previous execution is still exiting.
 - Compile tasks named `merger` or `merge:…` can upload and delete attachments independently of actual Merger attempts. Composer commands preserve literal node IDs, including spaces.

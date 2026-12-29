@@ -901,25 +901,30 @@ mod tests {
         }
     }
 
-    #[cfg(all(unix, feature = "fixture"))]
+    #[cfg(feature = "fixture")]
     #[test]
     fn project_hook_launches_direct_and_revises_the_same_compile_run() {
         let tmp = tempfile::tempdir().unwrap();
         let repository = crate::fixture::repository(tmp.path()).unwrap();
         let root = tmp.path().join("data");
-        let script = tmp.path().join("pi.sh");
-        fs::write(&script, r#"set -e
-if test -n "$PI_N_GRAPH_PATH"; then
-  cat >/dev/null
-  printf '%s' '{"nodes":[{"id":"work","task":"Report"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
-else
-  node -e 'const task = require("fs").readFileSync(0, "utf8"); require("child_process").execFileSync(process.execPath, [task]);'
-fi
-printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done"}]}}'
+        let script = tmp.path().join("pi.cjs");
+        fs::write(&script, r#"
+const fs = require('node:fs');
+const task = fs.readFileSync(0, 'utf8');
+if (process.env.PI_N_GRAPH_PATH) {
+  fs.writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify({
+    nodes: [{ id: 'work', task: 'Report' }], edges: []
+  }));
+} else {
+  require('node:child_process').execFileSync(process.execPath, [task]);
+}
+console.log(JSON.stringify({
+  type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'Done' }] }
+}));
 "#).unwrap();
         let runtime = Runtime::open(&root).unwrap();
         let config: Config = serde_json::from_value(json!({
-            "repository": repository, "model":"mock/model", "piCommand":"/bin/sh",
+            "repository": repository, "model":"mock/model", "piCommand":"node",
             "piArgs":[script], "autoApprove":false, "postTaskReview":false
         }))
         .unwrap();
@@ -1022,7 +1027,10 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
                 )
                 .unwrap();
                 let revision = history(id.clone(), &service).unwrap();
-                assert_ne!(state.mode.compile_view().planning_id, revision.planning_id);
+                assert_ne!(
+                    state.current_planning_id().expect("initial planning ID"),
+                    revision.current_planning_id().expect("revised planning ID"),
+                );
                 assert_eq!(revision.run_id, id);
                 let updated = revision.effective_config().unwrap();
                 assert_eq!(updated.role_models["planner"].model, "mock/planner");

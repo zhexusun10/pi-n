@@ -121,6 +121,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Settings opens without flashing a loading card, even on a slow first load. The project MCP section reserves its empty row immediately and keeps the last server list in place while refreshing.
 - Direct no longer shows a card above the composer while stopping or checking a session.
 - The Home composer’s Fast button responds on the first click after switching Codex accounts, without sending the draft or replaying a command.
 - `npm run dev` selects a free loopback port when the OS denies a default port (EACCES). Explicit ports stay fixed, and the backend accepts the selected frontend origin for that launch.

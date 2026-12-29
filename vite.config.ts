@@ -56,6 +56,7 @@ export default defineConfig({
           // chunk so dialogs can retry independently and the production entry
           // stays under Vite's chunk warning limit without a new request.
           if (/\/src\/components\/ui\/(?:ComposerNotice|ExtensionCommandUI|prompt-input\/PromptSuggestions)\.tsx$/.test(path) ||
+              path.endsWith("/src/hooks/useDialogFocus.ts") ||
               path.endsWith("/src/components/CollapsibleCardBody.tsx") ||
               path.endsWith("/src/components/ui/GlslShaderCanvas.tsx") ||
               path.endsWith("/src/services/customBackground.ts") ||

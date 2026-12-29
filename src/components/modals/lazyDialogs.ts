@@ -8,7 +8,7 @@ export type { PreviewImageItem } from "./ImagePreviewModal";
 // prevents the parent surface from opening or retrying.
 export const LazyConfirmModal = lazyDialog("ConfirmModal",
   async () => ({ default: (await import("./ConfirmModal")).ConfirmModal }),
-  ({ config, onClose }) => { config?.onCancel?.(); onClose(); },
+  { cancel: ({ config, onClose }) => { config?.onCancel?.(); onClose(); } },
 );
 
 const ImagePreview = lazyDialog("ImagePreviewModal", () => import("./ImagePreviewModal"));

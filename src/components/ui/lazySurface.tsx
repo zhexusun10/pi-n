@@ -78,12 +78,27 @@ function DialogStatus({ close, retry }: { close: () => void; retry?: () => void 
   );
 }
 
+// Keep the focus handoff and Escape cancellation without mounting a card.
+function SilentDialog({ close }: { close: () => void }) {
+  const ref = useDialogFocus<HTMLDivElement>({ open: true, onClose: close, handoff: true });
+  return createPortal(
+    <div ref={ref} role="dialog" aria-modal="true" aria-busy="true" aria-label={t("正在加载…")}
+      className="modal-backdrop confirm-backdrop" tabIndex={-1} onClick={close}
+      style={{ opacity: 0, cursor: "progress" }} />,
+    document.body,
+  );
+}
+
 export function lazyDialog<P extends { onClose: () => void }>(
   name: string,
   load: () => Promise<{ default: ComponentType<P> }>,
-  cancel: (props: P) => void = props => props.onClose(),
+  { cancel = props => props.onClose(), loadingCard = true }: { cancel?: (props: P) => void; loadingCard?: boolean } = {},
 ) {
-  const status = (props: P, retry?: () => void) => typeof document === "undefined" ? null :
-    <DialogStatus retry={retry} close={() => cancel(props)} />;
+  const status = (props: P, retry?: () => void) => {
+    if (typeof document === "undefined") return null;
+    const close = () => cancel(props);
+    if (!retry && !loadingCard) return <SilentDialog close={close} />;
+    return <DialogStatus retry={retry} close={close} />;
+  };
   return lazySurface(name, load, status, status);
 }

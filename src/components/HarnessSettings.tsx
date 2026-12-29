@@ -1,5 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { SlidersHorizontal } from "lucide-react";
+import { useBackendLifetime } from "../hooks/useBackendLifetime";
 import { SettingsRefreshButton } from "./ui/SettingsRefreshButton";
 import { SettingsSelect } from "./ui/SettingsSelect";
 import { localizeError, t } from "../i18n";
@@ -7,8 +8,15 @@ import {
   catalogCodeMode, MCP_AUTO_CODEMODE_ID, OPENAI_CODEMODE_ONLY_ID, piExtensions, type CodeMode, type ProjectMcpCatalog,
 } from "../services/piExtensions";
 
+// Settings unmounts on close. Keep only the last successful preview for
+// layout continuity; every opening still reads the project's current config.
+type McpPreview = { repository: string; backend: AbortSignal; list: ProjectMcpCatalog };
+let lastPreview: McpPreview | undefined;
+
 function ProjectMcpServers({ repository, preference }: { repository: string; preference: CodeMode }) {
-  const [list, setList] = useState<ProjectMcpCatalog | null>(null);
+  const backend = useBackendLifetime();
+  const [preview, setPreview] = useState(lastPreview);
+  const list = preview?.repository === repository && preview.backend === backend ? preview.list : null;
   const [error, setError] = useState("");
   const [refreshing, setRefreshing] = useState(true);
   const [revision, setRevision] = useState(0);
@@ -18,14 +26,15 @@ function ProjectMcpServers({ repository, preference }: { repository: string; pre
     const controller = new AbortController();
     piExtensions.projectMcpCatalog(repository, controller.signal).then(
       result => {
-        if (controller.signal.aborted) return;
-        setList(result);
+        if (controller.signal.aborted || backend.aborted) return;
+        lastPreview = { repository, backend, list: result };
+        setPreview(lastPreview);
         setError("");
       },
       reason => { if (!controller.signal.aborted) setError(String(reason)); },
     ).finally(() => { if (!controller.signal.aborted) setRefreshing(false); });
     return () => controller.abort();
-  }, [repository, revision]);
+  }, [repository, backend, revision]);
   const scopes = { global: t("全局 Pi"), dedicated: t("Pi-n 专用"), project: t("当前项目") };
   const modes = {
     codemode: preference === "off" ? t("工具搜索") : "Code Mode",
@@ -49,7 +58,7 @@ function ProjectMcpServers({ repository, preference }: { repository: string; pre
         {preference === "auto" && list.needsManualDiscovery && <p role="alert" className="settings-language-error">
           {t("部分工具需要 Code Mode。请手动启用 Code Mode，或在 mcp.json 中将这些工具的 exposure 或 toolExposure 设为 deferred，以便通过工具搜索调用。")}
         </p>}
-        {list.servers.length ? <ul className="project-mcp-servers settings-group-surface">
+        {list.servers.length > 0 && <ul className="project-mcp-servers settings-group-surface">
           {list.servers.map(server => <li key={server.name}>
             <span>
               <strong>{server.name}</strong>
@@ -59,8 +68,10 @@ function ProjectMcpServers({ repository, preference }: { repository: string; pre
             </span>
             <span>{server.enabled ? t("已启用") : t("已停用")}</span>
           </li>)}
-        </ul> : <p className="section-desc">{t("此项目没有可列出的 MCP 服务。")}</p>}
+        </ul>}
       </>}
+    {repository && !list?.servers.length && (list || !error) &&
+      <p className="section-desc">{t("此项目没有可列出的 MCP 服务。")}</p>}
   </div>;
 }
 
@@ -129,6 +140,6 @@ export function HarnessSettings({ disabled, repository }: { disabled: boolean; r
       <button type="button" className="secondary" disabled={disabled}
         onClick={() => void piExtensions.catalog(true).catch(error => setLoadError(String(error)))}>{t("重试")}</button>
     </p>}
-    {value && <ProjectMcpServers key={repository} repository={repository} preference={value} />}
+    <ProjectMcpServers key={repository} repository={repository} preference={value ?? "auto"} />
   </section>;
 }

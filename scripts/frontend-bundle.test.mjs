@@ -355,6 +355,31 @@ test("a thumbnail loads no image viewer until opened and a failed preview retrie
   assert.deepEqual(errors, []);
 });
 
+test("slow Settings opens without a loading card and can still be cancelled", { timeout: 20_000 }, async () => {
+  const { context, page, errors } = await setupPage();
+  const gate = Promise.withResolvers();
+  await page.route("**/assets/SettingsModal-*.js", async route => {
+    await gate.promise;
+    await route.continue().catch(() => {});
+  });
+  try {
+    await page.goto(origin, { waitUntil: "networkidle" });
+    const opener = page.locator(".sidebar-bottom-btn");
+    const pending = page.locator('[role="dialog"][aria-busy="true"]');
+    await opener.click();
+    await pending.waitFor({ state: "attached" });
+    assert.equal(await page.locator(".confirm-dialog").count(), 0);
+    await page.keyboard.press("Escape");
+    await pending.waitFor({ state: "detached" });
+    assert.equal(await opener.evaluate(el => el === document.activeElement), true);
+    await opener.click();
+    await pending.waitFor({ state: "attached" });
+    gate.resolve();
+    await page.locator(".settings-modal").waitFor({ timeout: 5000 });
+    assert.deepEqual(errors, []);
+  } finally { gate.resolve(); await context.close(); }
+});
+
 test("Escape cancels a slow language confirmation without stranding Settings", { timeout: 20_000 }, async () => {
   const { context, page, errors } = await setupPage();
   const gate = Promise.withResolvers();

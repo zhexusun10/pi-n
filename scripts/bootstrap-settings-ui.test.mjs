@@ -774,6 +774,26 @@ test('Integrations adds T3 only on click and offers a single executable in deskt
   } finally { await context.close(); }
 });
 
+test("project MCP reserves its empty row before either catalog loads", async () => {
+  const gate = Promise.withResolvers();
+  const { context, page } = await app(async (_route, command, body) => {
+    if (command === "pi_extensions" && ["catalog", "mcp_catalog"].includes(body.operation)) await gate.promise;
+    return false;
+  });
+  try {
+    await openSettings(page);
+    const section = page.locator(".project-mcp-settings");
+    const height = () => section.evaluate(el => el.offsetHeight);
+    const placeholder = section.getByText("No MCP servers to list for this project.", { exact: true });
+    assert.equal(await placeholder.isVisible(), true);
+    const initial = await height();
+    gate.resolve();
+    await section.locator("button:enabled").waitFor();
+    assert.equal(await placeholder.isVisible(), true);
+    assert.equal(await height(), initial);
+  } finally { gate.resolve(); await context.close(); }
+});
+
 test("a mismatched project MCP reply leaves Settings usable and retryable", async () => {
   let malformed = true;
   const { context, page } = await app(async (route, command, body) => {
@@ -825,12 +845,14 @@ test("Harness offers four Code Mode options and persists the OpenAI override ind
   let codeMode, openaiCodeModeOnly;
   const writes = [];
   const refresh = Promise.withResolvers();
+  const reopen = Promise.withResolvers();
   let failDiscovery = false;
   let reads = 0;
   const { context, page } = await app(async (route, command, body) => {
     if (command !== "pi_extensions") return false;
     if (body.operation === "mcp_catalog") {
       if (++reads === 2) await refresh.promise;
+      if (reads === 5) await reopen.promise;
       assert.equal(body.repository, repository);
       if (failDiscovery) {
         await route.fulfill({ status: 400, json: { error: "MCP list unavailable" } });
@@ -908,15 +930,22 @@ test("Harness offers four Code Mode options and persists the OpenAI override ind
     await reload.click();
     await harness.getByText(/MCP list unavailable/).waitFor({ state: "hidden" });
     assert.equal(reads, 4);
+    const listHeight = () => harness.locator(".project-mcp-settings").evaluate(el => el.offsetHeight);
+    const height = await listHeight();
     await page.locator(".settings-modal").getByRole("button", { name: "Cancel", exact: true }).click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
     await openSettings(page);
+    await until(() => reads === 5);
+    assert.equal(await search.isVisible(), true, "reopening retains the project list until the fresh response");
+    assert.equal(await listHeight(), height);
+    reopen.resolve();
+    await until(() => reload.isEnabled());
     assert.equal(await field.innerText(), "Code Mode only");
     assert.equal(await override.isChecked(), false);
     await override.check();
     await until(async () => openaiCodeModeOnly === true && await override.isEnabled());
     assert.equal(await field.innerText(), "Code Mode only");
-  } finally { refresh.resolve(); await context.close(); }
+  } finally { refresh.resolve(); reopen.resolve(); await context.close(); }
 });
 
 test("Fast uses the standard extension actions and configures scope separately from Add", async () => {

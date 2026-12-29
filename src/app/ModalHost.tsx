@@ -15,7 +15,7 @@ import { workspaceKey } from "../services/workspaceConversations";
 const UpgradeNotice = appVersion === "3.0.0"
   ? lazyDialog("UpgradeNotice", () => import("../components/modals/UpgradeNotice")) : null;
 const ApprovalModal = lazyDialog("ApprovalModal", () => import("../components/modals/ApprovalModal"));
-const SettingsModal = lazyDialog("SettingsModal", () => import("../components/modals/SettingsModal"));
+const SettingsModal = lazyDialog("SettingsModal", () => import("../components/modals/SettingsModal"), { loadingCard: false });
 const EditorModal = lazyDialog("EditorModal", () => import("../components/modals/EditorModal"));
 const SearchModal = lazyDialog("SearchModal", () => import("../components/modals/SearchModal"));
 const AmbientHookManager = lazyDialog("AmbientHookManager", () => import("../components/ambient-hook/AmbientHookManager"));

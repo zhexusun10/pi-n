@@ -9,6 +9,7 @@ PI_KEYS = ("input", "output", "cacheRead", "cacheWrite", "reasoning", "totalToke
 CX_KEYS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens",
            "output_tokens", "reasoning_output_tokens", "total_tokens")
 STOCK = {"read", "edit", "write", "bash"}
+CODEX_EXEC = {"type": "custom_tool_call", "name": "exec"}
 
 
 def require(value, message):
@@ -20,6 +21,37 @@ def usage_only(data, keys):
     result = {k: data[k] for k in keys}
     require(all(type(v) is int and v >= 0 for v in result.values()), "invalid counters")
     return result
+
+
+def check_codex_tools(tools):
+    require(isinstance(tools, list) and all(t == CODEX_EXEC for t in tools),
+            "Expected only Codex custom_tool_call / exec entries")
+
+
+def codex_tools(records):
+    """Project only the ordered tool type and name, keeping private IDs local."""
+    tools, seen, pending = [], set(), set()
+    for record in records:
+        if record["type"] != "response_item":
+            continue
+        item = record["payload"]
+        kind = item["type"]
+        if kind in ("message", "reasoning", "additional_tools"):
+            continue
+        call_id = item.get("call_id")
+        require(isinstance(call_id, str) and call_id, "Missing Codex tool call ID")
+        if kind == "custom_tool_call_output":
+            require(call_id in pending, "Unexpected Codex tool result")
+            pending.remove(call_id)
+            continue
+        require(kind == "custom_tool_call", "Unexpected Codex response item type")
+        require(call_id not in seen, "Duplicate Codex tool call")
+        seen.add(call_id)
+        pending.add(call_id)
+        tools.append({"type": kind, "name": item.get("name")})
+    require(not pending, "Missing Codex tool result")
+    check_codex_tools(tools)
+    return tools
 
 
 def codex(root, events):
@@ -48,7 +80,7 @@ def codex(root, events):
     require(calls and len(turns) == 1 and all(turns[0][k] == totals[k] for k in CX_KEYS[:-1]),
             "CLI total mismatch")
     require(not any(e["type"] in ("error", "turn.failed") for e in events), "Codex error")
-    return dict(source="token_usage_record", calls=calls)
+    return dict(source="token_usage_record", calls=calls, top_level_tools=codex_tools(records))
 
 
 def pi(root, events, arm, archive=False):

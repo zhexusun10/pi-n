@@ -90,15 +90,31 @@ python3 -B history/controls.py "$fixture" --full
 python3 -B history/grade.py "$fixture" history/pytest-work.jsonl --jobs 3
 ```
 
-To run fresh sessions, use the executable directory and pi-n checkout described in the [main report](../README.md). The next commands consume model quota. Use a private working directory outside that checkout.
+### Rerun all four tasks
+
+First run the [small-task commands](../README.md#fresh-measurements) in the same shell. They set `tools` and `logs` and write **51 fresh rows** to `$logs/small.jsonl`. Use the fixture prepared above. The following commands consume model quota. Store the results outside the checkout.
 
 ```sh
 real=$(mktemp -d)
 sh history/batch.sh --history "$fixture" --private "$real" \
   --pi "$tools/node_modules/.bin/pi" --codex "$tools/node_modules/.bin/codex"
 python3 -B history/grade.py "$fixture" "$real" --jobs 3
-python3 -B history/collect.py "$real" "$real/export" --previous raw.jsonl
+python3 -B history/collect.py "$real" "$real/export" --previous "$logs/small.jsonl"
 python3 -B analyze.py "$real/export/raw.jsonl"
 ```
 
-The collection step keeps the first 51 records from the supplied data file and appends the nine new historical sessions. Use your own 51-session file for a complete fresh comparison. Omit `--previous` to export just the historical task. The [individual response records](pytest-raw.jsonl) contain usage fields and verdicts. The [work file](pytest-work.jsonl) stores candidate patches for independent replay.
+The collector checks the 51 small-task rows and adds the nine new pytest results. It rejects a combined 60-row file. The published `raw.jsonl` is for offline verification.
+
+### Rerun only pytest
+
+Use the same [tool installation](../README.md#fresh-measurements) and prepared fixture. Stop before the small-task commands if you only want to measure pytest. Run the following block independently to export only the nine new sessions.
+
+```sh
+real=$(mktemp -d)
+sh history/batch.sh --history "$fixture" --private "$real" \
+  --pi "$tools/node_modules/.bin/pi" --codex "$tools/node_modules/.bin/codex"
+python3 -B history/grade.py "$fixture" "$real" --jobs 3
+python3 -B history/collect.py "$real" "$real/export"
+```
+
+The [individual response records](pytest-raw.jsonl) contain usage fields and verdicts. The [work file](pytest-work.jsonl) stores candidate patches for independent replay.

@@ -1,4 +1,4 @@
-"""Export the historical task. Optionally append it to the first 51 records."""
+"""Export the pytest runs, optionally combining them with a fresh small-task export."""
 import argparse
 import json
 from pathlib import Path
@@ -13,8 +13,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("private", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--previous", type=Path, help="Existing small-task raw JSONL")
+    parser.add_argument("--previous", type=Path, help="51 small-task records produced by export.py --pi-only")
     args = parser.parse_args()
+    previous = []
+    if args.previous:
+        previous = list(read_jsonl(args.previous))
+        if len(previous) != 51:
+            parser.error("--previous requires the 51 small-task rows from export.py --pi-only. "
+                         "Omit it for a pytest-only run.")
+        summarize(previous)  # Validate the task, harness and repetition of every cell.
     args.output.mkdir(parents=True, exist_ok=True)
     records, work = [], []
     for n, (task, rep, arm) in enumerate(history_schedule(), 1):
@@ -36,10 +43,8 @@ def main():
 
     save(args.output / "pytest-raw.jsonl", records)
     save(args.output / "pytest-work.jsonl", work)
-    if args.previous:
-        previous = list(read_jsonl(args.previous))
-        require(len(previous) in (51, 60), "Expected original or combined records")
-        all_rows = previous[:51] + records
+    if previous:
+        all_rows = previous + records
         table = summarize(all_rows)
         save(args.output/"raw.jsonl", all_rows)
         (args.output/"sessions.csv").write_text(to_csv(table))

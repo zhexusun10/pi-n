@@ -5,7 +5,7 @@ import io
 import json
 from pathlib import Path
 from statistics import median
-from export import CX_KEYS, PI_KEYS, STOCK, require, usage_only
+from export import CX_KEYS, PI_KEYS, STOCK, check_codex_tools, require, usage_only
 from run import MODEL, schedule, history_schedule
 
 HERE = Path(__file__).resolve().parent
@@ -22,7 +22,9 @@ def summarize(records):
                 (index, task["id"], rep, arm), f"Wrong or missing cell {index}")
         require(record["model"] == MODEL and record["effort"] == "low", "Wrong model or effort")
         require(record["calls"] and type(record["passed"]) is bool, "Empty cell")
-        if arm != "codex":
+        if arm == "codex":
+            check_codex_tools(record.get("top_level_tools"))
+        else:
             expected = STOCK.copy()
             if arm in ("direct", "no-search", "pi-only"):
                 expected.add("codemode")

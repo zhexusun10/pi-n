@@ -42,7 +42,11 @@ The same review model evaluated all nine patches in five independent contexts. W
 
 With Web Search enabled, Direct started the pytest task at a median of **1,744 input tokens**. Pi with Code Mode only started at 1,951. Direct used 27,635 input tokens over the three complete sessions and Pi used 25,810.
 
-The bundled `pi-trim` extension removes Pi’s documentation index and repeated tool descriptions while keeping schemas, rules and project instructions. Pi 1.12.0 and Codex CLI 0.180.0 both sent Astra a Lark grammar. In Code Mode only, pi-n uses [Freeform Text](https://github.com/zhexusun10/pi-n/blob/8eefbb86c4f42ba92c8d9e0d2a2f7dfe37823e46/engine/codemode-responses.ts#L31-L49). In a [separate controlled test](https://github.com/zhexusun10/pi-n/blob/8eefbb86c4f42ba92c8d9e0d2a2f7dfe37823e46/README.md#L136-L152), Astra wrote the same script and the tool declaration fell from 230 input tokens in Pi to 139 in pi-n.
+The bundled `pi-trim` extension removes Pi’s documentation index and repeated tool descriptions while keeping schemas, rules and project instructions. Both [Pi 1.12.0](https://github.com/earendil-works/pi/blob/145f6b3a1f9239e82e587ad60a17290227ae1b55/packages/codemode/src/source.ts#L22-L30) and [Codex CLI 0.180.0](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/tools/code_mode/execute_spec.rs#L5-L14) accept any nonempty string through the `plain_source` branch of their Lark grammar.
+
+In Code Mode, [nested calls are JavaScript expressions on the global `tools` object](https://github.com/openai/codex/blob/b78f3a1653d39a37b975a8a8c1a0b9e7a6ff1b4e/codex-rs/code-mode-protocol/src/description.rs#L28-L39). The grammar treats the entire script as source text. It checks neither the nested tool names nor their arguments, and it doesn't exclude Markdown fences.
+
+We keep Pi’s option validation, sandbox and tool permissions. In Code Mode only, pi-n uses [Freeform Text](https://github.com/zhexusun10/pi-n/blob/8eefbb86c4f42ba92c8d9e0d2a2f7dfe37823e46/engine/codemode-responses.ts#L31-L49). In a [separate controlled test](https://github.com/zhexusun10/pi-n/blob/8eefbb86c4f42ba92c8d9e0d2a2f7dfe37823e46/README.md#L136-L152), Astra wrote the same script and the tool declaration fell from 230 input tokens in Pi to 139 in pi-n.
 
 We saw agents call `api()` to look up tools whose full declarations were already in the prompt. We [changed the hint](https://github.com/zhexusun10/pi-n/blob/8eefbb86c4f42ba92c8d9e0d2a2f7dfe37823e46/engine/codemode-background.ts#L65-L73) from `Before first use` to `To discover tools` so the model can call known tools directly. Across all four tasks, Direct ran 52 scripts and Pi ran 51. Neither set contained a direct `api()` lookup. Web Search remained available in Direct and was never invoked.
 
@@ -93,9 +97,11 @@ Each row sums three complete sessions. All three passed the checks.
 
 ## Which tools were active?
 
+**All three harnesses used Code Mode only for the 36 main sessions.** The [Codex CLI 0.180.0 model catalog](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/models-manager/models.json#L4-L21) sets `tool_mode` to `code_mode_only` for GPT-6.3 Astra. This [model setting takes precedence over feature flags](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/tools/mod.rs#L82-L92). Direct selects the same mode automatically, so we enabled it explicitly in Pi to give Astra the same way to call tools in all three harnesses.
+
 - **Pi 1.12.0, Code Mode only** ran in a fresh home with only the ChatGPT login and two [stock settings](https://github.com/earendil-works/pi/blob/145f6b3a1f9239e82e587ad60a17290227ae1b55/packages/coding-agent/docs/settings.md#L45-L63). Setting `defaultTools` to `["+codemode"]` activates Pi's own script tool while keeping read, bash, edit and write. Setting `codemode.mode` to `"only"` routes the model’s tool calls through scripts. The exporter checks the active tool names, the script listing and the assistant’s top-level tool calls. We used the published package in an isolated installation with no third-party extensions.
 - **pi-n Direct** ran the [8eefbb86 engine](https://github.com/zhexusun10/pi-n/tree/8eefbb86c4f42ba92c8d9e0d2a2f7dfe37823e46) over its native RPC interface. Its [Direct role](https://github.com/zhexusun10/pi-n/blob/8eefbb86c4f42ba92c8d9e0d2a2f7dfe37823e46/engine/global-extensions.ts#L322-L338) used the [default extensions](https://github.com/zhexusun10/pi-n/blob/8eefbb86c4f42ba92c8d9e0d2a2f7dfe37823e46/engine/contracts/bundled-extensions.json) with Pi 1.12.0. The OpenAI provider selects [Code Mode only](https://github.com/zhexusun10/pi-n/blob/8eefbb86c4f42ba92c8d9e0d2a2f7dfe37823e46/engine/codemode-discovery.ts#L82-L110) by default. **Web Search remained enabled** in addition to the tools available in stock Pi.
-- **Codex CLI 0.180.0** ran from the official npm release, using local `exec --json`, an isolated Codex home, no user configuration and the workspace-write sandbox. We kept the model’s default tool policy and checked the recorded top-level tool calls. The recorded Codex calls used the script tool `exec`.
+- **Codex CLI 0.180.0** ran from the official npm release, using local `exec --json`, an isolated Codex home, no user configuration and the workspace-write sandbox. The 12 Codex sessions contain 58 top-level tool calls, all to `exec`. The [per-session records](raw.jsonl) include the ordered `top_level_tools` list of types and names. We counted 70 model responses across those sessions. A completed model response counts once, including the final answer when there is no tool call.
 
 We used ChatGPT sign-in with `gpt-6.3-astra` and `low` reasoning. The host ran macOS 27.3 on arm64, Node.js 25.4.0, Python 3.11.2 and Git 2.55.0. Each invocation received one prompt, a fresh Git repository and a separate home. Provider prompt caching stayed active. The original small-task comparison used clean Pi defaults. We retained the Direct and Codex sessions and reran only Pi with Code Mode only. The historical task ran all three harnesses afresh in three rounds. Within a round the three harnesses ran concurrently.
 
@@ -122,18 +128,19 @@ The data contains 36 primary sessions, nine clean four-tool Pi sessions and 15 a
 
 ## Offline reproduction
 
-Run these commands in this directory. The arithmetic check needs only Python. The second and third steps use Node.js and Git to run the verifier controls and replay the saved small-task work. Follow the [historical instructions](history/README.md) to replay the fourth task with its pinned source and dependencies.
+Run these commands from `benchmark/astra-low-sessions`. The first three use Python alone to check the counters, blind scores and collector behavior. The last two use Node.js and Git to test the verifier and replay saved small-task work. Follow the [historical instructions](history/README.md) to replay the fourth task with its pinned source and dependencies.
 
 ```sh
 python3 -B analyze.py --check sessions.csv
 python3 -B history/blind/compare.py
+python3 -B -m unittest test_collect.py test_codex_tools.py
 node selftest.mjs
 python3 -B replay.py --archive interrupted.jsonl
 ```
 
 ## Fresh measurements
 
-Start at the pi-n source root with engine revision `8eefbb86`, its pinned Pi submodule and this folder at `benchmark/astra-low-sessions`. Use Node.js 22.19 or later and Python 3.11 or later. Use a disposable environment with fresh ChatGPT logins. The commands execute model-generated code and use model quota. Keep private events outside the checkout.
+The measured engine revision is `8eefbb86`. The first checkout containing both that engine and the benchmark is [`1bca3044`](https://github.com/zhexusun10/pi-n/tree/1bca30446b8dee64bf93713fdde605263c19eccb). Run from the repository root of the checkout containing this report. Use Node.js 22.19 or later and Python 3.11 or later. Use a disposable environment with fresh ChatGPT logins. The commands execute model-generated code and use model quota. Keep private events outside the checkout.
 
 ```sh
 git submodule update --init --recursive
@@ -145,6 +152,13 @@ extra=$(mktemp -d)
 npm install --prefix "$tools" --ignore-scripts --no-audit --no-fund \
   @openai/codex@0.180.0 @earendil-works/pi-coding-agent@1.12.0
 cd benchmark/astra-low-sessions
+```
+
+### Run the small tasks
+
+Keep the same shell for the remaining commands.
+
+```sh
 sh pi-only.sh --private "$extra" --pi "$tools/node_modules/.bin/pi"
 ```
 
@@ -159,4 +173,4 @@ python3 -B export.py "$logs" "$logs/small.jsonl" --pi-only "$extra" --work "$log
 python3 -B analyze.py "$logs/small.jsonl"
 ```
 
-Then run [the historical task](history/README.md) using the same tools and `--previous "$logs/small.jsonl"`. The exporter supports whole-block replacements after a WebSocket interruption. Rerun the affected three cells with `run.py --first N --last M` in a new directory. Supply this directory to `export.py` with `--replacement` and specify the original records file with `--archive`.
+Then follow [the pytest instructions](history/README.md#reproduce) in this shell. Pass `--previous "$logs/small.jsonl"` for the full comparison, or omit it to export just the new pytest results. The exporter supports whole-block replacements after a WebSocket interruption. Rerun the affected three cells with `run.py --first N --last M` in a new directory. Supply this directory to `export.py` with `--replacement` and specify the original records file with `--archive`.

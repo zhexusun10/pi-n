@@ -69,7 +69,7 @@
 
 </details>
 
-[GPT-6.3 Astra 四题完整会话实测](benchmark/astra-low-sessions/README.md) · [逐场 Token 用量](benchmark/astra-low-sessions/sessions.csv) · [九份 pytest 补丁盲评](benchmark/astra-low-sessions/history/README.md#blind-review)
+用 GPT-6.3 Astra（low）各做三次 [pytest #13253 功能开发任务](benchmark/astra-low-sessions/history/README.md#blind-review)，Pi<sup>n</sup> Direct 的盲评均分为 **93.33**，Codex CLI 为 **93.13**，Direct 的 **Token 总量少了 63.5%**（含缓存读取）。
 
 以下两项独立研究比较的是**上游 Pi** 与其他 Harness，并未直接评测 Pi<sup>n</sup>：
 

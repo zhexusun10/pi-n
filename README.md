@@ -69,7 +69,7 @@ Same Pi<sup>n</sup> repo, same GPT-6 Luna model (`max`), same `Hi` in a fresh se
 
 </details>
 
-[GPT-6.3 Astra on four coding tasks](benchmark/astra-low-sessions/README.md) · [Per-session token counts](benchmark/astra-low-sessions/sessions.csv) · [Blind review of nine pytest patches](benchmark/astra-low-sessions/history/README.md#blind-review)
+Across three runs of [the pytest #13253 task](benchmark/astra-low-sessions/history/README.md#blind-review) with GPT-6.3 Astra (low), Pi<sup>n</sup> Direct scored **93.33 vs. 93.13** for Codex CLI in blind review and used **63.5% fewer total tokens** including cache reads.
 
 Two independent studies compared **upstream Pi**, not Pi<sup>n</sup>, with other harnesses:
 

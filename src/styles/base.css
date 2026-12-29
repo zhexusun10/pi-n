@@ -3,7 +3,7 @@
   --surface-card-shadow: 0 4px 16px rgb(var(--shadow-rgb) / 0.04);
   --shell-card-shadow: 0 0 4px rgb(var(--shadow-rgb) / 0.04);
   --floating-card-shadow: 0 0 8px rgb(var(--shadow-rgb) / 0.04);
-  --sidebar-divider-shadow: 0 0 5px rgb(var(--shadow-rgb) / 0.03);
+  --sidebar-divider-shadow: 0 0 5px rgb(var(--shadow-rgb) / 0.05);
   --composer-bottom-inset: 14px;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
   color: var(--text-primary);
@@ -15,7 +15,7 @@
 }
 
 :root.dark {
-  --sidebar-divider-shadow: 0 0 5px rgb(var(--shadow-rgb) / 0.15);
+  --sidebar-divider-shadow: 0 0 5px rgb(255 255 255 / 0.05);
 }
 
 * {

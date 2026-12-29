@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Set the sidebar divider shadow to 5% opacity in both themes, using white in dark mode.
+- Refreshed the English and Chinese README screenshots for macOS and Windows in both themes.
 - On phones, the Radius sidebar omits the Piⁿ logo and keeps the usual spacing above Workspace.
 - Simplified the Fast scope selector and Web Search settings. Both dialogs fade and scale on open and close unless reduced motion is enabled. Web Search now shows service availability and distinguishes public access from API keys.
 - The full browser suites now run in the separate Browser Audit workflow every Tuesday or on demand. Pushes and pull requests still run the focused browser checks.

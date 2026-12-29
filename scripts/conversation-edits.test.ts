@@ -3,7 +3,7 @@ import test from "node:test";
 import { createElement, useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { useSelectedNodeState } from "../src/components/views/workbench/useSelectedNodeState.ts";
-import { projectSerialTurns } from "../src/features/workbench/selectors/conversationProjection.ts";
+import { canEditFollowUp, projectSerialTurns } from "../src/features/workbench/selectors/conversationProjection.ts";
 import { indexExecutionEvents } from "../src/services/executionIndex.ts";
 import { applySnapshotDelta, validateSnapshot } from "../src/services/snapshotDelta.ts";
 import { CompletedWithoutResultError } from "../src/services/apiErrors.ts";
@@ -317,6 +317,51 @@ test("retrying the opening Direct message uses the accepted edit time and preser
   assert.equal(await actions.handleEditMessageSubmit(original, original.text, bodyEdit()), true);
   assert.equal(entries[0].timestamp, 2000);
   assert.deepEqual(entries[0].versions?.map(version => version.timestamp), [1000, 2000]);
+});
+
+test("Direct edits a stopped Run's unclaimed follow-up by sequence, not the previous Pi writer", async t => {
+  const first = executionFixture({ id: "stopped", status: "failed" });
+  const local = { ...message, id: "optimistic", runId: "run", node: "task", steerRequestId: "follow" };
+  const input = { sequence: 2, timestamp: 2, type: "invalidated", human: true, request_id: "follow",
+    target: "task", nodes: ["task"], instruction: message.text };
+  const node = { status: "dirty" as const, head: null, error: null, revision: 2, instruction: message.text,
+    pendingMessages: [{ sequence: 2, instruction: message.text }] };
+  const before: Options["state"] = { ...state, ...observed(2), planType: "serial", paused: true, phase: "paused",
+    nodes: { task: node }, executions: [first], events: [
+      { sequence: 1, timestamp: 1, type: "started", execution: first }, input,
+    ] };
+  const receipt: Options["state"] = { ...before, ...observed(3), nodes: { task: { ...node, instruction: "new",
+    pendingMessages: [{ sequence: 3, instruction: "new" }] } }, events: [...before.events,
+    { ...input, sequence: 3, timestamp: 3, instruction: "new", request_id: undefined, replaces_sequence: 2 },
+  ] };
+  const turns = (view: Options["state"], effectiveMessages = [message, local]) => projectSerialTurns({
+    state: view, index: indexExecutionEvents(view), effectiveMessages,
+  }, state.graph.nodes[0], view.executions);
+  const edit = t.mock.method(conversationApi, "editNode", async (_input: Parameters<typeof conversationApi.editNode>[0]) => receipt);
+  const row = turns(before)[1].userMessage;
+  assert.equal(row.id, local.id);
+  assert.ok(canEditFollowUp(row));
+  const { actions, effects } = fixture({ state: before, sessionEntries: [message, local] });
+  assert.equal(await actions.handleEditMessageSubmit(row, "new", bodyEdit()), true);
+  assert.deepEqual(edit.mock.calls[0].arguments[0], {
+    runId: "run", branchSequence: 2, node: "task", pendingSequence: 2, oldText: message.text, instruction: "new", images: undefined,
+  });
+  assert.deepEqual(effects, ["run", "repository", "snapshot", "cancel", "resume"]);
+  for (const rows of [turns(receipt), turns({ ...receipt, executionHistory: {
+    retiredIds: [], prefixes: [], editSequences: [], removedInputSequences: [2],
+  } }, [])]) {
+    assert.deepEqual(rows.map(turn => turn.userMessage.text), [message.text, "new"]);
+    assert.equal(rows[1].userMessage.pendingSequence, 3);
+    assert.equal(rows[1].userMessage.versions, undefined);
+  }
+  const batch = turns({ ...before, nodes: { task: { ...node, pendingMessages: [...node.pendingMessages,
+    { sequence: 3, instruction: "later" }] } } });
+  assert.equal(canEditFollowUp(batch[1].userMessage), false);
+  const claimed = turns({ ...receipt, nodes: { task: { ...node, pendingMessages: [] } },
+    executions: [first, executionFixture({ id: "next" })], events: [...receipt.events,
+      { sequence: 4, timestamp: 4, type: "started", execution: { node: "task", id: "next" }, message_sequences: [3] }] });
+  assert.equal(claimed[1].userMessage.pendingSequence, undefined);
+  assert.equal(claimed[1].userMessage.executionId, "next");
 });
 
 test("Direct same-text opening versions use the same executions before and after reload", async t => {

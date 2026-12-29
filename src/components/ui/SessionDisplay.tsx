@@ -91,9 +91,8 @@ function rows(items: SessionComponent[], mode?: PlanMode): Row[] {
 const DisplayContext = createContext<{ items: Row[]; mode?: PlanMode; stale?: boolean; editor?: SessionEditor }>({ items: [] });
 
 function DisplayRow({ row }: { row: TextRow }) {
-  const inline = row.area === "toolbar";
-  return <div className="prompt-session-item" dir="auto" title={inline ? row.label.text : undefined}>
-    <PluginText value={row.label} inline={inline} />
+  return <div className="prompt-session-item" dir="auto">
+    <PluginText value={row.label} inline={row.area === "toolbar"} />
   </div>;
 }
 

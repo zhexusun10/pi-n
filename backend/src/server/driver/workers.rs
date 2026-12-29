@@ -4,25 +4,25 @@
 use super::*;
 use crate::file_changes::ExecutionBaseline;
 use crate::runtime::Job;
-use publication_driver::PublicationCommit;
+use crate::runtime::PublicationCommit;
 use std::{collections::BTreeMap, panic::{catch_unwind, AssertUnwindSafe}, path::Path};
 
 pub(super) enum Completion {
     Node(String, NodeResult),
     Publication(Result<PublicationCommit, String>),
-    Preflight(Result<Box<crate::runtime::PreflightResult>, String>),
+    Preflight(Box<crate::runtime::PreflightResult>),
 }
 
 #[derive(Default)]
 pub(super) struct Flights {
     nodes: BTreeMap<String, Execution>,
-    probes: usize,
+    pub(super) preflight: BatchPreflight,
     pub(super) publication: Option<i64>,
 }
 
 impl Flights {
     pub(super) fn idle(&self) -> bool {
-        self.nodes.is_empty() && self.probes == 0 && self.publication.is_none()
+        self.nodes.is_empty() && !self.preflight.busy() && self.publication.is_none()
     }
 
     pub(super) fn stop_nodes(&self, run: &str) {
@@ -35,12 +35,13 @@ impl Flights {
 
 impl Driver<'_> {
     fn spawn(
-        &self,
+        service: &Arc<Service>,
+        tx: &mpsc::Sender<Completion>,
         name: &'static str,
         run: impl FnOnce(&Arc<Service>) -> Completion + Send + 'static,
     ) -> std::io::Result<()> {
-        let service = self.service.clone();
-        let tx = self.tx.clone();
+        let service = service.clone();
+        let tx = tx.clone();
         thread::Builder::new().name(name.into()).spawn(move || {
             let result = run(&service);
             let _ = tx.send(result);
@@ -54,27 +55,25 @@ impl Driver<'_> {
         if let DispatchNext::Halt(error) = next {
             self.halt(error);
         }
-        if self.halt.is_none() {
-            if let Some(work) = self.preflight.take_background() {
-                let spawned = self.spawn("pi-n-preflight", move |_| {
-                    let result = catch_unwind(AssertUnwindSafe(|| Box::new(work.run_background())))
-                        .map_err(|_| "Private workspace preflight panicked".to_owned());
-                    Completion::Preflight(result)
-                });
-                match spawned {
-                    Ok(()) => self.flights.probes += 1,
-                    Err(error) => self.halt(format!("Cannot start private preflight: {error}")),
-                }
+        // Finish even on halt: no skipped result may pin resources while
+        // unrelated workers drain. Only a successful spawn owns a flight.
+        let pending = self.flights.preflight.finish_pass();
+        if let Some(probe) = pending.filter(|_| self.halt.is_none()) {
+            let spawned = probe.launch(|work| {
+                Self::spawn(self.service, &self.tx, "pi-n-preflight", move |_| {
+                    Completion::Preflight(Box::new(work.run_background()))
+                })
+            });
+            if let Err(error) = spawned {
+                self.halt(format!("Cannot start private preflight: {error}"));
             }
         }
         if self.halt.is_none() {
             if let Some(task) = publication {
-                let root = self.root.clone();
-                let owner = self.owner.to_owned();
-                let start = task.start;
-                let spawned = self.spawn("pi-n-publication", move |service| {
+                let start = task.start();
+                let spawned = Self::spawn(self.service, &self.tx, "pi-n-publication", move |service| {
                     let result = catch_unwind(AssertUnwindSafe(||
-                        publication_driver::publish_batch(service, &root, &owner, task)
+                        task.publish(service)
                     )).unwrap_or_else(|_| Err("Publication worker panicked".into()));
                     Completion::Publication(result)
                 });
@@ -98,7 +97,7 @@ impl Driver<'_> {
             let root = self.root.clone();
             eprintln!("[Pi^n] [Execution] Started node '{}' (id: {}, attempt: {})",
                 execution.node, execution.id, execution.attempt);
-            let spawned = self.spawn("pi-n-node", move |service| {
+            let spawned = Self::spawn(self.service, &self.tx, "pi-n-node", move |service| {
                 let result = catch_unwind(AssertUnwindSafe(||
                     run_node(service, &root, &job, baseline, &output, &failure)
                 )).unwrap_or_else(|_| Err("Execution worker panicked".into()));
@@ -128,11 +127,7 @@ impl Driver<'_> {
     /// next probe. A reviewer's Finished and feedback barrier remain atomic.
     pub(super) fn complete(&mut self, completion: Completion) -> Result<(), String> {
         match completion {
-            Completion::Preflight(result) => {
-                self.flights.probes = self.flights.probes.checked_sub(1).ok_or("Unexpected preflight completion")?;
-                self.preflight.receive(*result?);
-                Ok(())
-            }
+            Completion::Preflight(result) => self.flights.preflight.receive(*result),
             Completion::Node(id, result) => {
                 let execution = self.flights.nodes.remove(&id).ok_or("Unexpected node completion")?;
                 self.finish_node(&execution, result)
@@ -228,7 +223,7 @@ fn run_node(
                 }
                 Ok(())
             },
-            |event| service.commit_worker(|runtime| runtime.emit(event)),
+            |event| service.commit_worker(|runtime| runtime.emit_inline_merger(event)),
             #[cfg(not(feature = "fixture"))]
             || service.runtime.lock().map_err(|e| e.to_string())?
                 .take_launch(job),

@@ -47,6 +47,11 @@ pub(super) fn drive(service: Arc<Service>) {
 /// on scheduling. Starting the threads and notifying an existing driver are
 /// both done outside the projection mutex.
 pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuard<'_, Runtime>) {
+    // A later control can request another driver after the original worker
+    // drained. It cannot authorize another checkout for an uncertain commit.
+    if runtime.publication_verification().is_some() {
+        return;
+    }
     if service.driving.swap(true, Ordering::SeqCst) {
         drop(runtime);
         wake_driver(service);
@@ -111,7 +116,6 @@ struct Driver<'a> {
     tx: mpsc::Sender<Completion>,
     rx: mpsc::Receiver<Completion>,
     flights: Flights,
-    preflight: BatchPreflight,
     halt: Option<Halt>,
 }
 
@@ -130,7 +134,7 @@ impl<'a> Driver<'a> {
         let (tx, rx) = mpsc::channel();
         Self {
             service, owner, root, output, failure, tx, rx,
-            flights: Flights::default(), preflight: BatchPreflight::default(), halt: None,
+            flights: Flights::default(), halt: None,
         }
     }
 
@@ -185,9 +189,12 @@ impl<'a> Driver<'a> {
         }
         if runtime.state.run_id != self.owner {
             self.halt("Run changed while driving execution".into());
+        } else if let Some(reason) = runtime.publication_verification() {
+            // A sibling may wake us before the publication receipt arrives.
+            self.halt = Some(Halt::VerifyPublication(reason.to_owned()));
         }
         let pass = if self.halt.is_none() {
-            runtime.driver_pass(planning, &mut self.preflight)
+            runtime.driver_pass(planning, &mut self.flights.preflight)
         } else {
             DispatchPass::default()
         };

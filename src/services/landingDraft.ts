@@ -125,7 +125,6 @@ export class LandingGoal {
 
   private key: string;
   private claims = new Map<string, { restorable: boolean }>();
-  private unknown = new Set<string>();
   // A quota failure leaves an older durable value. Retain the current text
   // separately, but only while that durable baseline is still ours.
   private unsaved: LocalDrafts = new Map();
@@ -135,10 +134,6 @@ export class LandingGoal {
     this.current = openDraft(repository);
   }
   getSnapshot = () => this.current.text;
-  deliveryUnknown = () => this.unknown.has(this.key);
-  dismissUnknown = () => {
-    if (this.unknown.delete(this.key)) this.notify();
-  };
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
@@ -152,14 +147,13 @@ export class LandingGoal {
       this.save(this.key, this.current.text);
     }
     const key = landingDraftKey(repository);
-    const changed = this.deliveryUnknown() !== this.unknown.has(key);
     this.key = key;
     // A return to Home is not a new edit. Leave the unbound suggestion and
     // its files alone until the pending submission no longer owns this slot.
     const draft = this.claims.get(key)?.restorable
       ? readSlot(key, undefined, this.unsaved)
       : openDraft(repository, drafts, undefined, this.unsaved);
-    this.publish(draft, changed);
+    this.publish(draft);
   }
   clear(repository: string) {
     this.flush();
@@ -172,14 +166,11 @@ export class LandingGoal {
   }
   private resetSlot(key: string) {
     this.unsaved.delete(key);
-    const changed = this.unknown.delete(key);
-    if (this.key !== key) return;
-    this.publish({ text: "", saved: "" }, changed);
+    if (this.key === key) this.publish({ text: "", saved: "" });
   }
 
   /** Navigation changes the visible slot, not ownership of a submitted draft.
-   * Editing retires rollback, not notice of a lost receipt. Clearing the
-   * project or submitting again retires both. */
+   * Editing, clearing the project or submitting again retires rollback. */
   claim(repository: string) {
     this.flush();
     const key = landingDraftKey(repository);
@@ -192,11 +183,6 @@ export class LandingGoal {
     return {
       text: draft.text,
       release,
-      uncertain: () => {
-        if (!release()) return;
-        this.unknown.add(key);
-        if (this.key === key) this.notify();
-      },
       // The claim, not the visible editor, owns the return address. An
       // explicit empty value also matters: the provisional draft was cleared.
       restore: (value = draft.text) => {
@@ -213,13 +199,10 @@ export class LandingGoal {
       },
     };
   }
-  private publish(draft: DraftText, noticeChanged = false) {
+  private publish(draft: DraftText) {
     const changed = draft.text !== this.current.text;
     this.current = draft;
-    if (changed || noticeChanged) this.notify();
-  }
-  private notify() {
-    for (const listener of this.listeners) listener();
+    if (changed) for (const listener of this.listeners) listener();
   }
   private save(repository: string, text: string) {
     const key = landingDraftKey(repository);

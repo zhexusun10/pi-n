@@ -181,21 +181,10 @@ impl Runtime {
             return Err("Node has already started; reload before editing its task".into());
         }
         let task = task.trim();
-        if task.is_empty() {
-            return Err("Enter a node task".into());
-        }
+        self.state.graph.validate_task(node, task, self.state.plan_type.as_deref())?;
         if current.task == task {
             return Ok(Vec::new());
         }
-        let mut graph = self.state.graph.clone();
-        graph
-            .nodes
-            .iter_mut()
-            .find(|item| item.id == node)
-            .unwrap()
-            .task = task.into();
-        compile(&graph, true)
-            .map_err(|errors| serde_json::to_string(&errors).unwrap_or_default())?;
         Ok(vec![EventKind::NodeTaskUpdated {
             node: node.into(),
             task: task.into(),
@@ -358,13 +347,14 @@ impl Runtime {
     /// Preview a committed revision's status transitions without changing the Run.
     /// Only read_graph distinguishes finished private work from delivered results.
     pub(crate) fn planner_node_statuses(&self, candidate: &Graph) -> BTreeMap<String, String> {
-        let invalidated = if self.state.graph != *candidate
+        let affected = if self.state.graph != *candidate
             && (self.state.approved || !self.state.executions.is_empty())
         {
-            RevisionDelta::between(&self.state.graph, candidate).into_invalidated()
+            self.revision_affected(candidate)
         } else {
             BTreeSet::new()
         };
+        let withdrawals = self.state.preview_feedback_withdrawals(&affected);
         let composing: BTreeSet<_> = self
             .state
             .mergers
@@ -385,32 +375,38 @@ impl Runtime {
         let entry_result = self.state.result_execution.as_ref()
             .filter(|entry| entry.status == "completed")
             .and_then(|entry| entry.result.as_ref());
+        // A later business entry can replace a result without rewriting
+        // its attempt. Use the same delivery evidence for restored work.
+        let completed_status = |attempt: Option<&Execution>, result: Option<&crate::environment::CompositeResult>| {
+            let entry = entry_result.filter(|entry| {
+                result.is_some_and(|result| result.generation == entry.generation)
+            });
+            let head = entry.map(|result| &result.code_ref)
+                .or_else(|| attempt.and_then(|attempt| attempt.after.as_ref()));
+            if head.is_some_and(|head| {
+                head.is_empty() || published.contains(head)
+                    || (entry.is_some() && self.state.published_head.as_ref() == Some(head))
+            }) {
+                "completed"
+            } else {
+                "awaiting_integration"
+            }
+        };
         candidate
             .nodes
             .iter()
             .map(|node| {
-                let status = match self.state.nodes.get(&node.id) {
-                    None => "waiting",
-                    Some(state) if invalidated.contains(&node.id) => state.invalidated_status(),
-                    Some(state) if state.status == "completed" => {
-                        // A later business entry is an independent writer: it
-                        // replaces the node result without rewriting its attempt.
-                        let entry = entry_result.filter(|entry| {
-                            state.result.as_ref().is_some_and(|result| result.generation == entry.generation)
-                        });
-                        let head = entry.map(|result| &result.code_ref)
-                            .or_else(|| latest.get(node.id.as_str()).and_then(|attempt| attempt.after.as_ref()));
-                        if head.is_some_and(|head| {
-                            head.is_empty() // Direct source writer.
-                                || published.contains(head)
-                                || (entry.is_some() && self.state.published_head.as_ref() == Some(head))
-                        }) {
-                            "completed"
-                        } else {
-                            "awaiting_integration"
-                        }
+                use crate::model::FeedbackPreview;
+                let status = match (self.state.nodes.get(&node.id), withdrawals.get(&node.id)) {
+                    (None, _) | (_, Some(FeedbackPreview::Waiting)) => "waiting",
+                    (Some(state), _) if affected.contains(&node.id) => state.invalidated_status(),
+                    (_, Some(FeedbackPreview::Completed(anchor))) => {
+                        completed_status(Some(anchor), anchor.result.as_ref())
                     }
-                    Some(state) => state.visible_status(composing.contains(node.id.as_str())),
+                    (Some(state), None) if state.status == "completed" => {
+                        completed_status(latest.get(node.id.as_str()).copied(), state.result.as_ref())
+                    }
+                    (Some(state), None) => state.visible_status(composing.contains(node.id.as_str())),
                 };
                 let status = match status {
                     "dirty" | "blocked" => "waiting",
@@ -553,14 +549,9 @@ impl Runtime {
     fn revision_writers<'a>(
         &'a self, affected: &'a BTreeSet<String>,
     ) -> impl Iterator<Item = &'a Execution> {
-        let nodes = self.state.executions.iter().filter(move |execution| {
-            execution.status == "running" && self.affected_writer(&execution.node, affected)
-        });
-        let mergers = self.state.mergers.iter().filter(move |merger| {
-            merger.status == "running" && merger.node.strip_prefix("merge:")
-                .is_none_or(|node| self.affected_writer(node, affected))
-        });
-        nodes.chain(mergers)
+        self.state.live_graph_writers().filter_map(move |(node, writer)| {
+            node.is_none_or(|name| self.affected_writer(name, affected)).then_some(writer)
+        })
     }
 
     pub fn update_node_models(&mut self, config: &Config) -> Result<(), String> {

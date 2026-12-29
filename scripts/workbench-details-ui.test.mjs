@@ -305,8 +305,9 @@ test("follow-up send and completion keep the bottom session-details bar free of 
         const summary = document.querySelector(".workspace-details-summary");
         const working = document.querySelector(".workspace-details > .working-indicator");
         const inner = working?.querySelector(".working-indicator-inner")?.getBoundingClientRect();
-        // A transform on the bubble can move the text without moving its row.
-        const followUp = document.querySelector(".serial-turns-container > .planner-follow-up .chat-bubble-user");
+        // Measure the rendered anchor, not just the untransformed row.
+        const followUp = document.querySelector(".serial-turns-container > .planner-follow-up .chat-bubble-body");
+        const bubble = followUp?.getBoundingClientRect();
         const output = document.querySelector('[data-execution-id="exec-2"] .execution-transcript-content');
         if (summary) {
           const summaryTop = summary.getBoundingClientRect().top;
@@ -314,7 +315,10 @@ test("follow-up send and completion keep the bottom session-details bar free of 
           window.__footerSamples.push({
             top: summaryTop,
             revealing: words.length === 4 && Number(getComputedStyle(words[0]).opacity) > Number(getComputedStyle(words[3]).opacity),
-            followTop: followUp?.getBoundingClientRect().top ?? null,
+            followBottom: bubble?.bottom ?? null,
+            followRight: bubble?.right ?? null,
+            followWidth: bubble?.width ?? null,
+            followOpacity: followUp ? Number(getComputedStyle(followUp).opacity) : null,
             replyVisible: Boolean(output?.querySelector(".chat-message-assistant") && Number(getComputedStyle(output).opacity) > 0),
             innerGap: inner ? summaryTop - (inner.top + inner.height / 2) : null,
           });
@@ -346,10 +350,13 @@ test("follow-up send and completion keep the bottom session-details bar free of 
     assert.ok(Math.abs(loadingGap - pendingGap) <= 1,
       `the follow-up gained ${loadingGap - pendingGap}px of blank space while waiting for its first reply`);
 
-    const frames = await page.evaluate(() => window.__footerSamples.filter(frame => frame.followTop !== null));
+    const frames = await page.evaluate(() => window.__footerSamples.filter(frame => frame.followBottom !== null));
     assert.ok(frames.length > 2, "sample the plain follow-up across submission and receipt");
-    assert.ok(frames.every(frame => Math.abs(frame.followTop - frames[0].followTop) <= 1),
-      `the plain follow-up moved before any reply was added: ${JSON.stringify(frames)}`);
+    assert.ok(frames.some(frame => frame.followOpacity < 0.9 && frame.followWidth < frames.at(-1).followWidth),
+      "the new follow-up should grow as it fades in");
+    assert.ok(frames.every(frame => Math.abs(frame.followBottom - frames[0].followBottom) <= 1 &&
+      Math.abs(frame.followRight - frames[0].followRight) <= 1),
+      `the follow-up's lower-right anchor moved before a reply was added: ${JSON.stringify(frames)}`);
     assert.equal(await working.isVisible(), true, "the indicator stays visible while the completed reply is loading");
     const prefix = await working.locator('.working-indicator-prefix').elementHandle();
     const prefixBefore = await prefix.boundingBox();
@@ -416,10 +423,10 @@ test("follow-up send and completion keep the bottom session-details bar free of 
     assert.ok(Math.abs(gaps.footerGap - 25) < 1, "reply tools leave one 24px slot for Worked for above session details");
     assert.ok(Math.abs(gaps.above - 38) <= 1 && Math.abs(gaps.below - 16) <= 1,
       `the elapsed row should not change the other footer gaps: ${JSON.stringify(gaps)}`);
-    const replyFrames = samples.filter(frame => frame.followTop !== null);
+    const replyFrames = samples.filter(frame => frame.followBottom !== null);
     assert.ok(replyFrames.every(frame => frame.innerGap !== null || frame.replyVisible),
       `the waiting row disappeared before the reply was visible: ${JSON.stringify(replyFrames)}`);
-    assert.ok(replyFrames.every((frame, i) => i === 0 || frame.followTop <= replyFrames[i - 1].followTop + 1),
+    assert.ok(replyFrames.every((frame, i) => i === 0 || frame.followBottom <= replyFrames[i - 1].followBottom + 1),
       `replacing Working… with the completed reply pulled the bubble back down: ${JSON.stringify(replyFrames)}`);
     const maxDrift = Math.max(...samples.map(sample => Math.abs(sample.top - baselineTop)));
     assert.ok(maxDrift < 0.1,
@@ -458,7 +465,7 @@ test("follow-up send and completion keep the bottom session-details bar free of 
           window.__multiSamples.push({
             summaryTop: summary.getBoundingClientRect().top,
             innerTop: inner ? inner.getBoundingClientRect().top : null,
-            followTop: lastFollow ? lastFollow.getBoundingClientRect().top : null,
+            followBottom: lastFollow ? lastFollow.getBoundingClientRect().bottom : null,
           });
         }
       };
@@ -488,9 +495,9 @@ test("follow-up send and completion keep the bottom session-details bar free of 
     const multiInnerDrift = Math.max(...innerTops) - Math.min(...innerTops);
     assert.ok(multiInnerDrift < 0.5,
       `multi-line + image follow-up drifted Working… vertically by ${multiInnerDrift.toFixed(3)}px: ${JSON.stringify(multiSamples.slice(0, 15))}`);
-    const followTops = multiSamples.map(sample => sample.followTop);
-    assert.ok(followTops.every(top => top !== null && Math.abs(top - followTops[0]) <= 1),
-      `the multiline follow-up moved while Working… was visible: ${JSON.stringify(followTops)}`);
+    const followBottoms = multiSamples.map(sample => sample.followBottom);
+    assert.ok(followBottoms.every(bottom => bottom !== null && Math.abs(bottom - followBottoms[0]) <= 1),
+      `the multiline follow-up anchor moved while Working… was visible: ${JSON.stringify(followBottoms)}`);
   } finally {
     firstReply.resolve();
     await context?.close();
@@ -614,7 +621,6 @@ test("working indicator and footer controls follow the message stream bottom ins
       buttons => buttons.map(button => getComputedStyle(button).color));
     assert.deepEqual(footerColors, [workingColor, workingColor, workingColor]);
     // Branch status lives on the active workspace card, not in the footer.
-    assert.equal(await page.locator('.workspace-branch-trigger').count(), 0);
     const card = page.locator('.project-workspace-item.active');
     const chip = card.locator('.proj-branch');
     // Startup checks the restored workspace's upstream before any menu action.

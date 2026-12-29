@@ -316,7 +316,7 @@ impl Snapshot {
                 event.planning_summary().is_some_and(|p| {
                     p.planning_id == summary.planning_id && p.status.as_deref() == Some("failed")
                         && p.run_id == summary.run_id && p.worktree == summary.worktree
-                        && p.review == summary.review
+                        && p.review == summary.review && p.dispatch == summary.dispatch
                 })
             })
             .ok_or(MissingFailure)?;

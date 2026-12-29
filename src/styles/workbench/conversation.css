@@ -262,6 +262,7 @@ body:has([aria-modal="true"]) .chat-bubble-tools {
   word-break: break-word;
   white-space: pre-wrap;
   box-shadow: inset 0 0 0 var(--border-width) var(--user-bubble-border);
+  transition: box-shadow 0.15s ease, background-color 0.15s ease;
 }
 
 .chat-bubble-user-expand-bar {
@@ -329,8 +330,7 @@ body:has([aria-modal="true"]) .chat-bubble-tools {
 }
 .queued-steer-message { flex-direction: column; align-items: flex-end; gap: 4px; }
 .planner-steer-state { color: var(--text-secondary); font-size: 12px; text-align: right; }
-.planner-steer-entry.failed .planner-steer-state,
-.planner-steer-entry.unknown .planner-steer-state { color: var(--status-error, #dc2626); }
+.planner-steer-entry.failed .planner-steer-state { color: var(--status-error, #dc2626); }
 
 .chat-bubble-user.editing {
   box-sizing: border-box;
@@ -340,8 +340,7 @@ body:has([aria-modal="true"]) .chat-bubble-tools {
   flex-direction: column;
   position: relative;
   background: var(--bg-surface, #F8FAFC);
-  box-shadow: inset 0 0 0 var(--border-width) var(--user-bubble-edit-border), var(--user-bubble-edit-shadow);
-  transition: box-shadow 0.15s ease, background 0.15s ease;
+  --user-bubble-border: var(--user-bubble-edit-border);
 }
 
 /* Sent-image previews use the image's intrinsic ratio within a compact row. */
@@ -576,9 +575,12 @@ body:has([aria-modal="true"]) .chat-bubble-tools {
   margin-top: var(--reply-footer-offset);
 }
 
-/* Only the reply directly above session details gets its own row. The last
-   mounted item may just be the edge of the virtual window during scrollback. */
-.serial-execution-panel:has(+ .workspace-details) .execution-transcript-content:last-child
+/* The last visible reply keeps its tools row while Continue starts an empty
+   attempt. The last mounted item may just be the edge of the virtual window. */
+.serial-execution-panel:has(
+  + .workspace-details,
+  + .serial-execution-panel:not(.execution-record-panel) [data-transcript-empty="pending"]
+) .execution-transcript-content:last-child
   [data-transcript-at-end] > [data-transcript-id]:last-child .reply-actions:last-child {
   --bubble-tool-height: 24px;
   --tool-inset: var(--tool-top-gap);
@@ -664,8 +666,7 @@ body:has([aria-modal="true"]) .chat-bubble-tools {
 }
 
 /* Keep continued Serial attempts on the same 10px row rhythm as tool/message
-   items inside a single transcript, and collapse settled empty attempts that
-   only recorded metadata/lifecycle events before pausing. */
+   items inside a single transcript. */
 .serial-execution-panel:not(.execution-record-panel) + .serial-execution-panel:not(.execution-record-panel) {
   margin-top: -2px;
 }
@@ -674,7 +675,12 @@ body:has([aria-modal="true"]) .chat-bubble-tools {
   margin-top: 0;
 }
 
-.serial-execution-panel:not(.execution-record-panel):has([data-transcript-empty="true"]):not(:has([role="alert"], .transcript-loading, .transcript-history-status:not(.collapsed))) {
+/* A new user turn needs its pending slot. Continue adds no user row, so
+   don't add a flex gap for an attempt with only lifecycle events. */
+.serial-execution-panel:not(.execution-record-panel):is(
+  :has([data-transcript-empty="true"]),
+  .serial-execution-panel + :has([data-transcript-empty="pending"])
+):not(:has([role="alert"], .transcript-loading, .transcript-history-status:not(.collapsed))) {
   display: none;
 }
 

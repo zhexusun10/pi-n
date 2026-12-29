@@ -69,7 +69,7 @@
   background: var(--status-danger-subtle, #fef2f2);
 }
 
-/* 全局悬浮报错横幅 (Floating Error Banner) - 浮动展示，不占用页面流，白底告警风格 */
+/* 全局悬浮报错横幅 (Floating Error Banner) - 浮动展示，不占用页面流 */
 .floating-error-banner,
 .error-banner {
   position: relative;

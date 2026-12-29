@@ -806,6 +806,7 @@ fn missing_feedback_fork_uses_the_target_session_and_original_instruction() {
     fs::remove_dir_all(&owner.worktree).unwrap();
     runtime
         .emit(EventKind::Invalidated {
+            replaces_sequence: None,
             prepared_session: None,
             nodes: vec!["owner".into()],
             target: "owner".into(),
@@ -945,8 +946,6 @@ fn pause_before_session_persisted_recovers_initial_task_despite_startup_output()
             runtime.set_route(route).unwrap();
             runtime.approve().unwrap();
             let first = runtime.jobs().unwrap().remove(0);
-            // Pi emits pi_n_process_started immediately on spawn, before it
-            // finishes booting or flushes a .jsonl session file to disk.
             runtime
                 .emit_outputs(vec![EventKind::Output {
                     execution_id: first.execution.id.clone(),

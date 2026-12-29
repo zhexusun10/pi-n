@@ -77,9 +77,11 @@ fn an_unknown_exit_keeps_the_original_writer_fenced_and_revocable() {
         });
         let live = tree.has_live_members();
         let retained = planner_service_count_for_run(&run);
+        let fenced = lingering_pool().has_live(&key);
         stop_lingering_for_run(&run);
         assert!(result.is_err());
-        assert_eq!(state, Some((pid, true, !after_eof)));
+        assert!(fenced);
+        assert_eq!(state, (!after_eof).then_some((pid, true, true)));
         assert!(live);
         assert_eq!(retained, 0);
         tree.ensure_drained().unwrap();

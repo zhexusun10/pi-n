@@ -68,7 +68,7 @@ Direct can reuse the restored process for its next ordinary turn. Planner and gr
 
 Before publishing a saved Planner revision, continuation or review, or admitting a graph node follow-up, Rust checks out the exact parked writer. An ordinary attempt can replace it only after Pi confirms there is no input in preparation. A suspended invocation requires its own instance, ticket and input. On refusal the original writer returns to the pool; after admission a prepared call moves to launch and cannot fall through to a cold prompt.
 
-A prepared Home opening may persist as Pi's `custom_message` rather than a user row. For review and continuation, require the prepared admission plus a custom message followed by an assistant response on the active branch when there is no user turn. A header, setup metadata or the display title is not evidence of a conversation.
+A prepared Home opening may persist as Pi's `custom_message` rather than a user row. For review and continuation, require the prepared admission and its exact host-stamped turn ID on the active branch at the committed cursor. An assistant response is neither required nor sufficient. A header, setup metadata or the display title is not evidence of a conversation.
 
 A prepared node call moves to the Run at the message commit, not when the worker starts. A preparation failure can retry on the original host. Losing that host never authorizes text replay. While a launch is pending the catalog cannot restore a competing writer.
 

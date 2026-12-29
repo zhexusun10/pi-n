@@ -1,4 +1,4 @@
-# 10b 原生验收（给 10-final）
+# 10b 原生验收
 
 [English](README.en.md)
 

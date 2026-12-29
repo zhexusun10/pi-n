@@ -16,14 +16,15 @@ export function submissionId(cursor?: ConversationCursor): SubmissionId {
 }
 
 export type SubmissionResult = boolean | void | Promise<boolean | void>;
-export type CaptureSubmissionView = () => { cursor: ConversationCursor; follow: () => void };
+type SubmissionKind = "send" | "edit";
+export type CaptureSubmissionView = (kind: SubmissionKind) => { cursor: ConversationCursor; follow: () => void };
 
 /** Both editors and composers capture the operation before preparing inputs.
  * View ownership gates dispatch only. An accepted write still owns its original
  * draft after navigation, while the viewport can independently retire follow. */
-export function beginSubmission<T extends object>(kind: "send" | "edit", intent: T,
+export function beginSubmission<T extends object>(kind: SubmissionKind, intent: T,
   isCurrent: () => boolean, captureView?: CaptureSubmissionView | null) {
-  const view = captureView?.();
+  const view = captureView?.(kind);
   const request = { ...intent, ...submissionId(view?.cursor) };
   let dispatched = false;
   return {

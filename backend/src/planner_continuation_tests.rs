@@ -33,7 +33,7 @@ const session=path.join(dir, `test_${id}.jsonl`);
 const graph=JSON.parse(fs.readFileSync(process.env.PI_N_GRAPH_PATH, 'utf8'));
 if (process.env.PI_N_CONTINUE_INTERRUPTED !== 'true') {
   fs.writeFileSync(session, JSON.stringify({type:'session',version:3,piNFormat:1,piNRunId:process.env.PI_N_ACTIVE_RUN_ID,id,cwd:process.cwd()})+'\n'+
-    JSON.stringify({type:'message',id:'original',parentId:null,message:{role:'user',content:'retained request'}})+'\n');
+    JSON.stringify({type:'message',id:'original',parentId:null,message:{role:'user',piNPlannerContext:{kind:'rework',note:'context'},piNTurnId:process.env.PI_N_FIXTURE_TURN_ID,content:'retained request'}})+'\n');
   graph.nodes.push({id:'partial',task:'retained draft'});
   fs.writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify(graph));
   process.exit(1);
@@ -196,7 +196,7 @@ const session=path.join(dir, `test_${id}.jsonl`);
 const graph=JSON.parse(fs.readFileSync(process.env.PI_N_GRAPH_PATH,'utf8'));
 if (process.env.PI_N_CONTINUE_INTERRUPTED !== 'true') {
   fs.writeFileSync(session, JSON.stringify({type:'session',version:3,piNFormat:1,piNRunId:process.env.PI_N_ACTIVE_RUN_ID,id,cwd:process.cwd()})+'\n'+
-    JSON.stringify({type:'message',id:'revision',parentId:null,message:{role:'user',content:'revision'}})+'\n');
+    JSON.stringify({type:'message',id:'revision',parentId:null,message:{role:'user',piNPlannerContext:{kind:'rework',note:'context'},piNTurnId:process.env.PI_N_FIXTURE_TURN_ID,content:'revision'}})+'\n');
   graph.nodes.push({id:'partial',task:'retained'});
   fs.writeFileSync(process.env.PI_N_GRAPH_PATH,JSON.stringify(graph)); process.exit(1);
 }
@@ -305,13 +305,13 @@ const graph = JSON.parse(fs.readFileSync(process.env.PI_N_GRAPH_PATH, 'utf8'));
 if (process.env.PI_N_CONTINUE_INTERRUPTED !== 'true') {
   if (fs.existsSync(session)) {
     if (input !== 'revision') throw Error(`unexpected revision: ${input}`);
-    fs.appendFileSync(session, JSON.stringify({type:'message',id:'revision',parentId:'original',message:{role:'user',content:'revision'}})+'\n');
+    fs.appendFileSync(session, JSON.stringify({type:'message',id:'revision',parentId:'original',message:{role:'user',piNTurnId:process.env.PI_N_FIXTURE_TURN_ID,content:'revision'}})+'\n');
     graph.nodes.push({id:'revision-partial',task:'retained revision'});
     fs.writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify(graph));
     process.exit(1);
   }
   fs.writeFileSync(session, JSON.stringify({type:'session', version:3, piNFormat:1, piNRunId:process.env.PI_N_ACTIVE_RUN_ID, id, cwd:process.cwd()})+'\n'+
-    JSON.stringify({type:'message',id:'original',parentId:null,message:{role:'user',content:'original goal'}})+'\n');
+    JSON.stringify({type:'message',id:'original',parentId:null,message:{role:'user',piNTurnId:process.env.PI_N_FIXTURE_TURN_ID,content:'original goal'}})+'\n');
   graph.nodes.push({id:'before',task:'retained'});
   fs.writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify(graph));
   console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'partial'}]}}));
@@ -391,6 +391,21 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         "a rejected preflight must not replace the failed turn"
     );
     fs::write(draft, &bytes).unwrap();
+    let dispatch = failed.dispatch.expect("the admitted turn is durable");
+    assert_eq!(dispatch.turn_id.to_string(), failed.planning_id);
+    // Equal text at the exact cursor is not enough, even if the replacement
+    // is a well-formed receipt for another Planner attempt.
+    let foreign = String::from_utf8(history.clone()).unwrap()
+        .replace(&failed.planning_id, &Uuid::new_v4().to_string());
+    assert_ne!(foreign.as_bytes(), history);
+    fs::write(&session_file, &foreign).unwrap();
+    let refusal = fixture_graph("original goal".into(), config.clone())
+        .revision(Some(run_id.clone()))
+        .continuation(Some(&failed.planning_id))
+        .run(&resumed).unwrap_err();
+    assert!(refusal.1.is_none() && refusal.0.message.contains("receipt"), "{refusal:?}");
+    assert_eq!(resumed.runtime.lock().unwrap().state.events.len(), before);
+    assert_eq!(fs::read_to_string(&session_file).unwrap(), foreign);
     let mut header = history
         .split(|byte| *byte == b'\n')
         .next()
@@ -449,6 +464,8 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         .1
         .unwrap();
     assert_ne!(failed_again.planning_id, failed.planning_id);
+    assert_eq!(interrupted.dispatch, Some(dispatch));
+    assert_eq!(failed_again.dispatch, Some(dispatch));
     assert_eq!(
         failed_again.continued_from.as_deref(),
         Some(interrupted.planning_id.as_str())

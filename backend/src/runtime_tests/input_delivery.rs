@@ -94,6 +94,7 @@ fn saved_opening_claim_survives_checkpoints_but_never_restores_a_launch() {
     let session_id = rt.state.latest_attempt("task").unwrap().session_id.clone();
     let request_id = Uuid::new_v4().to_string();
     rt.emit(EventKind::Invalidated {
+        replaces_sequence: None,
         target: "task".into(), nodes: vec!["task".into()], instruction: "/native".into(),
         request_id: Some(request_id.clone()), prepared_session: Some(session_id.clone()),
         literal_slash: true, source_direct: true, human: true, images: None, workspace: None,

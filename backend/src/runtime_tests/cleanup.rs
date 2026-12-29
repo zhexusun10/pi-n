@@ -597,22 +597,20 @@ fn publication_reclaims_shadow_and_failure_retains_it() {
     }
 }
 
-fn check_publication_reclaims_shadow(git: bool) {
-    let (_temp, source, mut runtime) = setup(git, single());
+fn prepare_shadow_publication(git: bool) -> (TempDir, PathBuf, Runtime) {
+    let (temp, source, mut runtime) = setup(git, single());
     workspace::remove_shadow_repo(&source).unwrap();
     runtime.approve().unwrap();
-    let mut job = runtime.jobs().unwrap().remove(0);
-    assert_admitted_source(&mut runtime, &mut job);
-    let path = Path::new(&job.execution.worktree);
-    workspace::prepare(&source, path, &job.execution.before, &[]).unwrap();
-    fs::write(path.join("result.txt"), "completed").unwrap();
-    let node_head =
-        workspace::snapshot_node_for_run(path, &source, "task", Some(&runtime.state.run_id))
-            .unwrap();
-    runtime
-        .finish(&job.execution, Ok((node_head, "completed".into())))
-        .unwrap();
+    let job = runtime.jobs().unwrap().remove(0);
+    prepare_edit_job(&mut runtime, &job);
+    finish_prepared_turn(&mut runtime, &job, "completed");
     assert!(runtime.jobs().unwrap().is_empty());
+    assert_eq!(runtime.state.phase, "publishing");
+    (temp, source, runtime)
+}
+
+fn check_publication_reclaims_shadow(git: bool) {
+    let (_temp, source, mut runtime) = prepare_shadow_publication(git);
     // A failed publication keeps the snapshot for retry and evidence.
     runtime
         .emit(EventKind::PublicationFailed {
@@ -622,7 +620,8 @@ fn check_publication_reclaims_shadow(git: bool) {
     runtime.reclaim_shadow(&source).unwrap();
     let shadow = workspace::shadow_repo_if_exists(&source).unwrap().unwrap();
     assert!(runtime.store.shadow_repo_in_use(&shadow).unwrap());
-    // Retry succeeds: the merged result is written back and the snapshot freed.
+    // Retry writes the merged result back to the source.
+    runtime.retry_publication().unwrap();
     let publication = runtime.state.publication.clone().unwrap();
     let published =
         crate::graph_merge::merge_graph(&source, &publication.heads, || Err("conflict".into()))
@@ -631,34 +630,27 @@ fn check_publication_reclaims_shadow(git: bool) {
         .emit(EventKind::PublicationCompleted { head: published })
         .unwrap();
     assert!(runtime.jobs().unwrap().is_empty());
-    assert!(runtime.shadow_reclaimable(&source).unwrap());
+    assert_eq!(runtime.state.phase, "completed");
+    // A launchable result owns its code snapshot until the Run is deleted.
+    let pinned = git && !cfg!(feature = "fixture");
+    assert_eq!(runtime.state.published_result.is_some(), pinned);
+    assert_eq!(runtime.shadow_reclaimable(&source).unwrap(), !pinned);
     runtime.reclaim_shadow(&source).unwrap();
+    if pinned {
+        assert!(runtime.store.shadow_repo_in_use(&shadow).unwrap());
+        runtime.result_descriptor().unwrap();
+        runtime.delete_run(&runtime.state.run_id.clone()).unwrap();
+    }
     assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_none());
-    assert!(source.join("result.txt").is_file());
+    assert_eq!(fs::read_to_string(source.join("task.txt")).unwrap(), "completed");
     assert!(!runtime.store.shadow_repo_in_use(&shadow).unwrap());
     assert!(!runtime.store.referenced_shadow_repos().unwrap().contains(&crate::path_identity::path_key(&shadow)));
 }
 
 #[test]
 fn shared_source_reclaims_after_last_incomplete_run() {
-    let (_temp, source, mut runtime) = setup(false, single());
-    workspace::remove_shadow_repo(&source).unwrap();
-    runtime.approve().unwrap();
-    let mut job = runtime.jobs().unwrap().remove(0);
-    assert_admitted_source(&mut runtime, &mut job);
-    let path = Path::new(&job.execution.worktree);
-    workspace::prepare(&source, path, &job.execution.before, &[]).unwrap();
-    fs::write(path.join("result.txt"), "completed").unwrap();
-    let head = workspace::snapshot_node_for_run(path, &source, "task", Some(&runtime.state.run_id))
-        .unwrap();
-    runtime
-        .finish(&job.execution, Ok((head, "completed".into())))
-        .unwrap();
+    let (_temp, source, mut runtime) = prepare_shadow_publication(false);
     let run_id = runtime.state.run_id.clone();
-    // A Graph Run reaches completion through publication, which hands the
-    // merged result to the source directory.
-    assert!(runtime.jobs().unwrap().is_empty());
-    assert_eq!(runtime.state.phase, "publishing");
     let publication = runtime.state.publication.clone().unwrap();
     let published =
         crate::graph_merge::merge_graph(&source, &publication.heads, || Err("conflict".into()))

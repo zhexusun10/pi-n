@@ -3,65 +3,46 @@ use super::*;
 use crate::scheduler::feedback as policy;
 
 impl Runtime {
+    /// Synchronous callers may acknowledge a completed reviewer, but the
+    /// callback is not a second authority for its text, target or verdict.
     pub fn apply_feedback(&mut self, from: &str, output: &str) -> Result<(), String> {
-        let source = self
-            .state
-            .executions
-            .iter()
-            .rev()
-            .find(|execution| {
-                execution.node == from
-                    && execution.status == "completed"
-                    && !self.state.superseded_execution_ids.contains(&execution.id)
-            })
+        let source = self.latest_node_execution(from)
             .ok_or("Feedback source has no completed execution")?;
-        if self.state.is_standalone(source) {
+        if self.state.is_standalone(source) || self.feedback_resolved(&source.id) {
             return Ok(());
         }
-        let accepted = !engine::feedback(output)?;
-        if self.state.events.iter().any(|event| matches!(&event.kind, EventKind::FeedbackResolved { execution_id, .. } if execution_id == &source.id)) {
-            return Ok(());
+        let pending = self.state.pending_feedback.iter()
+            .find(|item| item.execution_id == source.id && item.from == from)
+            .ok_or("Feedback source has no committed verdict")?
+            .clone();
+        if self.feedback_output(&pending)? != output {
+            return Err("Feedback callback differs from the committed reviewer output".into());
         }
-        let pending = if let Some(pending) = self
-            .state
-            .pending_feedback
-            .iter()
-            .find(|pending| pending.execution_id == source.id)
-        {
-            pending.clone()
-        } else {
-            let edge = self
-                .state
-                .graph
-                .edges
-                .iter()
-                .find(|edge| edge.feedback && edge.from == from)
-                .ok_or("No feedback edge")?;
-            let target = &self.state.nodes[&edge.to];
-            PendingFeedback {
-                execution_id: source.id.clone(),
-                from: from.into(),
-                to: edge.to.clone(),
-                source_head: source
-                    .after
-                    .clone()
-                    .ok_or("Feedback source has no result")?,
-                target_head: target.head.clone(),
-                target_revision: target.revision,
-                target_execution_id: self
-                    .reviewed_execution(&source.id, &edge.to)
-                    .map(|target| target.id.clone()),
-                accepted,
-                output_offset: 0,
-                output_bytes: output.len(),
-            }
-        };
-        self.resolve_feedback(&pending, Some(output))
+        self.resolve_feedback(&pending)
+    }
+
+    fn feedback_resolved(&self, id: &str) -> bool {
+        self.state.events.iter().any(|event| matches!(&event.kind,
+            EventKind::FeedbackResolved { execution_id, .. } if execution_id == id))
+    }
+
+    fn feedback_output(&self, pending: &PendingFeedback) -> Result<String, String> {
+        let text = self.store.execution_log_page(
+            &self.state.run_id, &pending.execution_id, pending.output_offset, pending.output_bytes,
+        )?.content;
+        if text.len() != pending.output_bytes {
+            return Err("Feedback output range is incomplete".into());
+        }
+        let accepted = !engine::feedback(&text)?;
+        if accepted != pending.accepted {
+            return Err("Feedback verdict differs from the committed reviewer output".into());
+        }
+        Ok(text)
     }
 
     pub(crate) fn drain_feedback(&mut self) -> Result<(), String> {
         for pending in self.state.pending_feedback.clone() {
-            self.resolve_feedback(&pending, None)?;
+            self.resolve_feedback(&pending)?;
         }
         Ok(())
     }
@@ -86,40 +67,42 @@ impl Runtime {
     }
 
     pub(super) fn feedback_request_is_current(&self, pending: &PendingFeedback) -> bool {
-        self.state
-            .graph
-            .edges
-            .iter()
-            .any(|edge| edge.feedback && edge.from == pending.from && edge.to == pending.to)
-            && self.state.nodes.get(&pending.from).is_some_and(|node| {
-                node.status == "completed" && node.head.as_deref() == Some(&pending.source_head)
+        let Some(target) = pending.target_execution_id.as_deref() else { return false };
+        // Empty source heads and identical private commits are common. A
+        // replacement reviewer must never inherit its predecessor's verdict.
+        self.state.latest_attempt(&pending.from).is_some_and(|sender| {
+            sender.id == pending.execution_id && sender.status == "completed"
+                && sender.after.as_ref() == Some(&pending.source_head)
+                && !self.state.is_standalone(sender)
+                && self.state.nodes.get(&pending.from).is_some_and(|node| {
+                    node.revision == sender.revision && node.status == "completed"
+                        && node.head.as_ref() == Some(&pending.source_head)
+                })
+        })
+            && self.state.graph.edges.iter().any(|edge| {
+                edge.feedback && edge.from == pending.from && edge.to == pending.to
             })
             && self.state.nodes.get(&pending.to).is_some_and(|node| {
-                node.revision == pending.target_revision
-                    && pending.target_execution_id.as_ref().is_some_and(|id| {
-                        node.status == "completed"
-                            && self
-                                .latest_node_execution(&pending.to)
-                                .is_some_and(|execution| {
-                                    execution.id == *id && execution.status == "completed"
-                                })
-                    })
+                node.status == "completed" && node.revision == pending.target_revision
             })
-            && !self
-                .state
-                .superseded_execution_ids
-                .contains(&pending.execution_id)
+            // Directory handoff may move the target head, not the reviewed
+            // execution. It must have preceded this sender and still be current.
+            && self.latest_node_execution(&pending.to).is_some_and(|e| e.id == target)
+            && self.reviewed_execution(&pending.execution_id, &pending.to).is_some_and(|e| e.id == target)
     }
 
-    fn resolve_feedback(
-        &mut self,
-        pending: &PendingFeedback,
-        output: Option<&str>,
-    ) -> Result<(), String> {
+    fn resolve_feedback(&mut self, pending: &PendingFeedback) -> Result<(), String> {
+        // A synchronous receipt can arrive after Stop, outside the driver's
+        // dispatch gate. Never let automatic Invalidated clear that decision.
+        if self.state.paused || self.state.stop_requested {
+            return Ok(());
+        }
+        if let Some(reason) = self.publication_verification() {
+            return Err(reason.to_owned());
+        }
         // drain_feedback iterates a snapshot; a previous batch may already have
         // resolved this entry. Never invalidate or consume its budget twice.
-        if self.state.events.iter().any(|event| matches!(&event.kind,
-            EventKind::FeedbackResolved { execution_id, .. } if execution_id == &pending.execution_id)) {
+        if self.feedback_resolved(&pending.execution_id) {
             return Ok(());
         }
         if !self.feedback_request_is_current(pending) {
@@ -128,7 +111,7 @@ impl Runtime {
                 disposition: "superseded".into(),
             });
         }
-        let mut batch = self
+        let batch = self
             .state
             .pending_feedback
             .iter()
@@ -141,12 +124,6 @@ impl Runtime {
             })
             .cloned()
             .collect::<Vec<_>>();
-        if !batch
-            .iter()
-            .any(|candidate| candidate.execution_id == pending.execution_id)
-        {
-            batch.push(pending.clone());
-        }
         // A verdict that will apply makes every running execution in its scope
         // doomed: the repair recomputes them from the target's corrected
         // result. Stop them now instead of letting them finish into a
@@ -176,62 +153,19 @@ impl Runtime {
         {
             return Ok(());
         }
-        let stopped: Vec<(String, String)> = if doomed.is_empty() {
-            Vec::new()
-        } else {
-            self.state
-                .executions
-                .iter()
-                .filter(|execution| {
-                    execution.status == "running" && doomed.contains(&execution.node)
-                })
-                .map(|execution| (execution.node.clone(), execution.id.clone()))
-                .collect()
-        };
-        let stopped_mergers: Vec<(String, String)> = if doomed.is_empty() {
-            Vec::new()
-        } else {
-            self.state
-                .mergers
-                .iter()
-                .filter(|merger| {
-                    merger.status == "running"
-                        && merger
-                            .node
-                            .strip_prefix("merge:")
-                            .is_some_and(|target| doomed.contains(target))
-                })
-                .map(|merger| (merger.node.clone(), merger.id.clone()))
-                .collect()
-        };
-        if !stopped.is_empty() || !stopped_mergers.is_empty() {
-            for (node, execution_id) in &stopped {
-                eprintln!(
-                    "[Pi^n] [Feedback] Stopping node '{node}': a queued <FEEDBACK> verdict invalidates its in-flight result",
-                );
-                crate::process_control::stop_owner(&crate::process_control::execution_owner(
-                    &self.state.run_id,
-                    node,
-                    execution_id,
-                ))?;
+        if !doomed.is_empty() && policy::scope_has_running(&self.state, &doomed) {
+            for (target, writer) in self.state.live_graph_writers() {
+                let Some(node) = target.filter(|name| doomed.contains(*name)) else { continue };
+                // A task named "merge:x" still owns its literal node. Only
+                // a composition Merger is mapped to a different target.
+                if node == writer.node {
+                    crate::process_control::stop_owner(&crate::process_control::execution_owner(
+                        &self.state.run_id, node, &writer.id,
+                    ))?;
+                } else {
+                    crate::process_control::stop_merger(&writer.id)?;
+                }
             }
-            for (merger_node, merger_id) in &stopped_mergers {
-                eprintln!(
-                    "[Pi^n] [Feedback] Stopping merger '{merger_node}': a queued <FEEDBACK> verdict invalidates its in-flight resolution",
-                );
-                crate::process_control::stop_merger(merger_id)?;
-            }
-            return Ok(());
-        }
-        // Only already-dispatched work can hold this barrier when a verdict
-        // will actually invalidate its scope. Pure acceptances and exhausted
-        // verdicts invalidate nothing and must resolve immediately rather than
-        // blocking ready descendants behind unrelated running siblings.
-        if !doomed.is_empty()
-            && batch
-                .iter()
-                .any(|candidate| self.feedback_source_busy(&candidate.from))
-        {
             return Ok(());
         }
         let mut events = Vec::new();
@@ -279,26 +213,8 @@ impl Runtime {
                     accepted: member.accepted,
                 });
                 if !member.accepted {
-                    let stored;
-                    let current = output.filter(|_| member.execution_id == pending.execution_id);
-                    let text = if let Some(current) = current {
-                        current
-                    } else {
-                        stored = self
-                            .store
-                            .execution_log_page(
-                                &self.state.run_id,
-                                &member.execution_id,
-                                member.output_offset,
-                                member.output_bytes,
-                            )?
-                            .content;
-                        if stored.len() != member.output_bytes {
-                            return Err("Feedback output range is incomplete".into());
-                        }
-                        &stored
-                    };
-                    let body = engine::feedback_body(text)?;
+                    let text = self.feedback_output(member)?;
+                    let body = engine::feedback_body(&text)?;
                     let source = self
                         .state
                         .executions
@@ -335,10 +251,10 @@ impl Runtime {
                             .is_some_and(|id| execution.id == *id)
                 })
                 .ok_or("Missing feedback target session")?;
-            let scope = downstream(&self.state.graph, &pending.to);
             events.push(EventKind::Invalidated {
+                replaces_sequence: None,
                 prepared_session: None,
-                nodes: scope.into_iter().collect(),
+                nodes: doomed.into_iter().collect(),
                 target: pending.to.clone(),
                 instruction: instructions.join("\n\n"),
                 literal_slash: false,

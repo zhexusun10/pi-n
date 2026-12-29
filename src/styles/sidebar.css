@@ -21,7 +21,7 @@
   );
 }
 
-/* 侧边栏：贴边白底，仅在右侧分隔主内容区。 */
+/* 侧边栏：贴边，仅在右侧分隔主内容区。 */
 .sidebar {
   --text-primary: var(--sidebar-text-primary);
   color: var(--text-primary);

@@ -1,6 +1,5 @@
 // SDK file conventions shared by the CLI, ACP and provider probes. Path
 // resolution and settings validation don't require a model or a session.
-// Pi 1.11's write tool uses resolvePath directly for destination paths.
 import type { SettingsManager } from '../pi/packages/coding-agent/src/index.ts';
 export { resolvePath as resolveToCwd, normalizePath, pathsEqual } from '../pi/packages/coding-agent/src/utils/paths.ts';
 

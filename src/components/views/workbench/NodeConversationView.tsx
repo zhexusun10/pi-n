@@ -1,4 +1,5 @@
 import { OpenEditorContext } from "../../ui/prompt-input/shared";
+import { canEditFollowUp } from "../../../features/workbench/selectors/conversationProjection";
 import type { EditSession } from "../../../features/conversation/application/editSession";
 import type { ScrollOperation } from "../../../services/scrollLifecycle";
 import React, { type MutableRefObject, type RefObject } from "react";
@@ -297,7 +298,7 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
                     editSession={editingMessage} editing={editingMessage?.message.id === turn.userMessage.id}
                     draft={editPrefillText ?? ""}
                     onDraftChange={onEditPrefillTextChange ?? (() => { })}
-                    onEdit={onEditMessageSubmit && onEditMessage && !completedMergerReadOnly && (selectedMerger || turn.userMessage.delivery !== "node_messaged")
+                    onEdit={onEditMessageSubmit && onEditMessage && !completedMergerReadOnly && (selectedMerger || canEditFollowUp(turn.userMessage))
                       ? () => { cancelTaskEdit(); onEditMessage(turn.userMessage!); }
                       : undefined}
                     onCancel={() => onCancelEditMessage?.()}

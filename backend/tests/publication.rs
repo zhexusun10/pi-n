@@ -356,7 +356,8 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
         feedback_enabled: false,
     };
     let root = temp.path().join("runtime");
-    let session_dir = root.join("mergers").join("publication-merger");
+    let session = uuid::Uuid::new_v4().to_string();
+    let session_dir = root.join("mergers").join(&session);
     fs::create_dir_all(&session_dir).unwrap();
     let worktree = private
         .canonicalize()
@@ -364,11 +365,11 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
         .to_string_lossy()
         .into_owned();
     let previous = Execution {
-        id: "publication-merger".into(),
+        id: session.clone(),
         node: "merger".into(),
         revision: 1,
         attempt: 1,
-        session_id: "session-1".into(),
+        session_id: session,
         worktree: worktree.clone(),
         before: base,
         workspace_lineage: vec![],
@@ -384,7 +385,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
         metrics: None,
     };
     let execution = Execution {
-        id: "continued-merger".into(),
+        id: uuid::Uuid::new_v4().to_string(),
         node: "merger".into(),
         revision: 1,
         attempt: 2,
@@ -421,10 +422,10 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
     .unwrap();
     assert!(matches!(
         events.last(),
-        Some(EventKind::MergerFinished { execution_id, .. }) if execution_id == "continued-merger"
+        Some(EventKind::MergerFinished { execution_id, .. }) if execution_id == &execution.id
     ));
     assert!(events.iter().any(
-        |e| matches!(e, EventKind::Output { execution_id, text } if execution_id == "continued-merger" && text.contains("resolved"))
+        |e| matches!(e, EventKind::Output { execution_id, text } if execution_id == &execution.id && text.contains("resolved"))
     ));
     assert!(
         workspace::git(&private, &["diff", "--name-only", "--diff-filter=U"])

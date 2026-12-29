@@ -734,7 +734,8 @@ for (const status of ["queued", "failed", "unconfirmed", "conflict", "foreign", 
     if (status === "conflict" || status === "missing") await expect(page.locator(".planner-steer-list")).toHaveCount(0);
     if (status === "unconfirmed" || readBack) {
       await expect(page.locator(".planner-steer-list .chat-bubble-user", { hasText: instruction })).toHaveCount(1);
-      await expect(page.locator(".planner-steer-list")).toContainText("Delivery unknown");
+      await expect(page.locator(".planner-steer-list .planner-steer-state, .planner-steer-entry.unknown")).toHaveCount(0);
+      await expect(page.getByRole("alert").filter({ hasText: /unknown|No reply/i })).toHaveCount(0);
       await expect(page.locator(".planner-steer-list .chat-message-queue-btn")).toHaveCount(0);
     }
     await page.reload();
@@ -1083,7 +1084,7 @@ test("Planner shows generated tools immediately and moves a queued steer only wh
   } finally { stream?.destroy(); onPlanStream = undefined; await context.close(); }
 });
 
-test("recovered Planner keeps repeated queued steers separate and marks unread delivery unknown after interruption", { timeout: 45_000 }, async () => {
+test("recovered Planner keeps repeated queued steers separate without stale controls after interruption", { timeout: 45_000 }, async () => {
   const id = "12345678-1234-4234-8234-123456789abc";
   const delivered = line({ type: "message_start", piNRequestId: id, message: { role: "user", piNPlannerSteerId: id,
     content: [{ type: "text", text: "REPEATED INSTRUCTION" }] } });
@@ -1112,7 +1113,8 @@ test("recovered Planner keeps repeated queued steers separate and marks unread d
     assert.equal(await page.locator(".planner-steer-list .chat-bubble-user", { hasText: "REPEATED INSTRUCTION" }).count(), 1);
     running = false;
     await page.goto(`${origin}/__steer-recovery?running=false`, { waitUntil: "domcontentloaded" });
-    await page.getByText("Delivery unknown; check the conversation before retrying", { exact: true }).waitFor();
+    await page.locator(".planner-steer-list .chat-bubble-user", { hasText: "REPEATED INSTRUCTION" }).waitFor();
+    await expect(page.locator(".planner-steer-list .planner-steer-state, .planner-steer-list .chat-message-queue-btn")).toHaveCount(0);
     await page.waitForFunction(() => document.querySelectorAll('.chat-bubble-user').length >= 3);
     assert.equal(await page.locator(".chat-bubble-user", { hasText: "REPEATED INSTRUCTION" }).count(), 2);
     assert.equal(await page.locator(".planner-steer-list .chat-bubble-user", { hasText: "REPEATED INSTRUCTION" }).count(), 1);

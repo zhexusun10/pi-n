@@ -732,17 +732,30 @@ pub fn compile_with_context(
 }
 
 pub fn compile(graph: &Graph, _final_check: bool) -> Result<Plan, Vec<Diagnostic>> {
-    compile_for_creation(graph, None)
+    compile_for_route(graph, None)
 }
 
-pub(crate) fn compile_for_creation(
+impl Graph {
+    /// A task-only edit cannot change topology. Check the same task invariant
+    /// as a full compile before stopping a writer or cutting its conversation.
+    pub(crate) fn validate_task(&self, id: &str, task: &str, plan_type: Option<&str>) -> Result<(), String> {
+        // Direct validates text or images at admission. Its images need not
+        // be present in the graph, including when editing the opening turn.
+        if !task.trim().is_empty() || (plan_type == Some("serial")
+            && matches!(self.nodes.as_slice(), [node] if node.id == "task" && node.id == id))
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "Node '{id}' has an empty task. Each node must have a non-empty task description that will be passed to the executor."
+        ))
+    }
+}
+
+pub(crate) fn compile_for_route(
     graph: &Graph,
     plan_type: Option<&str>,
 ) -> Result<Plan, Vec<Diagnostic>> {
-    // Direct validates text or images at admission. Its images arrive in the
-    // Routed event after Created; ordinary graph tasks still require text.
-    let direct = plan_type == Some("serial")
-        && matches!(graph.nodes.as_slice(), [node] if node.id == "task");
     let mut errors = Vec::new();
     let mut add = |code: &str, message: String| {
         errors.push(Diagnostic {
@@ -766,14 +779,8 @@ pub(crate) fn compile_for_creation(
                 node.id
             ));
         }
-        if !direct && node.task.trim().is_empty() {
-            add(
-                "E203",
-                format!(
-                    "Node '{}' has an empty task. Each node must have a non-empty task description that will be passed to the executor.",
-                    node.id
-                ),
-            );
+        if let Err(message) = graph.validate_task(&node.id, &node.task, plan_type) {
+            add("E203", message);
         }
     }
     for (code, message) in edge_errors(graph, &names) {

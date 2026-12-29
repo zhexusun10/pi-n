@@ -1,6 +1,50 @@
 //! Reconcile applied DAG verdicts with the execution identities kept by a revision.
 use super::*;
 
+/// Positions refer to the immutable execution list for this one projection.
+/// A Planner preview need not clone the Run, transcript or queued images.
+#[derive(Default)]
+struct WithdrawalPlan {
+    changes: BTreeMap<String, Restoration>,
+    abandoned: Vec<String>,
+}
+
+pub(crate) enum FeedbackPreview<'a> {
+    Waiting,
+    Completed(&'a Execution),
+}
+
+struct Restoration {
+    anchor: Option<usize>,
+    next: AfterWithdrawal,
+}
+
+enum AfterWithdrawal {
+    Repair(String),
+    Restart,
+    Followup,
+    Completed,
+}
+
+impl Restoration {
+    fn new(node: &NodeState, previous: Option<(usize, &Execution)>, remaining: Option<String>) -> Self {
+        let next = if let Some(instruction) = remaining {
+            AfterWithdrawal::Repair(instruction)
+        } else if previous.is_none_or(|(_, e)| e.after.is_none()) {
+            AfterWithdrawal::Restart
+        } else if node.pending_messages.is_empty() && node.feedback_claims.is_empty() {
+            AfterWithdrawal::Completed
+        } else {
+            AfterWithdrawal::Followup
+        };
+        Self { anchor: previous.map(|(i, _)| i), next }
+    }
+
+    fn retains_result(&self) -> bool {
+        matches!(self.next, AfterWithdrawal::Completed | AfterWithdrawal::Followup)
+    }
+}
+
 impl NodeState {
     /// Executions are appended at Started. Every pinned reviewer ran after
     /// the result it reviewed and before the first repair attempt. Even a
@@ -53,6 +97,36 @@ impl NodeState {
             }
             self.feedback_inputs
                 .insert(source.source_execution_id, source.head);
+        }
+    }
+
+    /// This is restoration evidence, not dispatch permission. A follow-up
+    /// keeps its prior result until Finished compares the new output.
+    pub(super) fn retains_graph_result(&self) -> bool {
+        self.status == "completed" || self.baseline_head.is_some()
+    }
+
+    /// The repair owner and its provisional rechecks return to their own
+    /// last result. A remaining review still owns its original instructions.
+    fn restore_after_withdrawal(&mut self, previous: Option<&Execution>, next: AfterWithdrawal) {
+        self.head = previous.and_then(|e| e.after.clone());
+        self.result = previous.and_then(|e| e.result.clone());
+        self.error = None;
+        self.failure_kind = None;
+        self.baseline_head = None;
+        self.status = "dirty".into();
+        if let AfterWithdrawal::Repair(instruction) = next {
+            self.restore_feedback_claims();
+            self.continuation = false;
+            self.instruction = instruction;
+            return;
+        }
+        self.clear_turn_directive();
+        if matches!(next, AfterWithdrawal::Completed) {
+            self.status = "completed".into();
+        } else if matches!(next, AfterWithdrawal::Followup) {
+            self.human_instruction = true;
+            self.baseline_head = self.head.clone();
         }
     }
 
@@ -170,146 +244,134 @@ impl Snapshot {
         }
     }
 
-    /// Reviewers are downstream in the dependency graph. Removing or retasking
-    /// one therefore does not invalidate its upstream target in RevisionDelta.
-    /// Retract only outstanding repairs, never previously completed work.
+    /// A revision retires the affected writers, including removed nodes.
+    /// Unaffected nodes retain their parents, so their existing topological
+    /// order is also valid for preview. Only commit may refund or requeue.
+    pub(crate) fn preview_feedback_withdrawals(
+        &self, affected: &BTreeSet<String>,
+    ) -> BTreeMap<String, FeedbackPreview<'_>> {
+        if affected.is_empty() || !self.nodes.values().any(|n| !n.feedback_inputs.is_empty()) {
+            return BTreeMap::new();
+        }
+        let retired = self.superseded_execution_ids.iter().map(String::as_str)
+            .chain(self.executions.iter().filter(|e| affected.contains(&e.node)).map(|e| e.id.as_str()))
+            .collect();
+        self.plan_withdrawals(&retired, affected).changes.into_iter().map(|(name, change)| {
+            let status = match (change.next, change.anchor) {
+                (AfterWithdrawal::Completed, Some(i)) => FeedbackPreview::Completed(&self.executions[i]),
+                _ => FeedbackPreview::Waiting,
+            };
+            (name, status)
+        }).collect()
+    }
+
     pub(super) fn reconcile_feedback_inputs(&mut self) {
         if self.superseded_execution_ids.is_empty()
-            || !self
-                .nodes
-                .values()
-                .any(|node| !node.feedback_inputs.is_empty())
+            || !self.nodes.values().any(|node| !node.feedback_inputs.is_empty())
         {
             return;
         }
-        let retired: BTreeSet<_> = self
-            .superseded_execution_ids
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let mut abandoned = Vec::new();
-        let mut withdrawn = BTreeSet::new();
-        for (target, node) in &mut self.nodes {
-            if !node
-                .feedback_inputs
-                .keys()
-                .any(|id| retired.contains(id.as_str()))
-            {
-                continue;
-            }
-
-            // A failed or manually resolved repair may already have composed
-            // the withdrawn files. Never retry that slot or its bound prompt.
-            let mut previous = None;
-            let mut started = false;
-            for attempt in self
-                .executions
-                .iter()
-                .rev()
-                .filter(|e| e.node == *target)
-            {
-                let superseded = retired.contains(attempt.id.as_str());
-                if !superseded && attempt.status == "completed" {
-                    previous = Some(attempt);
-                    break;
-                }
-                // An earlier revision may already have retired this repair.
-                // Its writes still rule out restoring old downstream results.
-                started = true;
-                if !superseded {
-                    abandoned.push(attempt.id.clone());
-                }
-            }
-            let remaining = node.remaining_feedback(&retired);
+        let retired = self.superseded_execution_ids.iter().map(String::as_str).collect();
+        let plan = self.plan_withdrawals(&retired, &BTreeSet::new());
+        for (name, change) in plan.changes {
+            let node = self.nodes.get_mut(&name).unwrap();
+            let partial = matches!(change.next, AfterWithdrawal::Repair(_));
             node.refund_unstarted_feedback(
-                target,
-                &self.executions,
-                &mut self.feedback_counts,
-                |id| remaining.is_none() || retired.contains(id),
+                &name, &self.executions, &mut self.feedback_counts,
+                |id| !partial || retired.contains(id),
             );
-            node.head = previous.and_then(|e| e.after.clone());
-            node.result = previous.and_then(|e| e.result.clone());
-            node.baseline_head = None;
-            node.error = None;
-            node.failure_kind = None;
-            node.continuation = false;
-            if let Some(instruction) = remaining {
-                node.restore_feedback_claims();
-                node.feedback_inputs
-                    .retain(|id, _| !retired.contains(id.as_str()));
-                node.feedback_parts
-                    .retain(|(id, _)| !retired.contains(id.as_str()));
-                node.instruction = instruction;
-                node.status = "dirty".into();
-            } else {
-                node.clear_turn_directive();
-                if node.head.is_some() && node.pending_messages.is_empty() {
-                    node.status = "completed".into();
-                    if !started {
-                        withdrawn.insert(target.clone());
-                    }
-                } else {
-                    // User messages queued behind a verdict still own their turn.
-                    node.human_instruction = node.head.is_some();
-                    node.baseline_head = node.head.clone();
-                    node.status = "dirty".into();
-                }
+            if partial {
+                node.feedback_inputs.retain(|id, _| !retired.contains(id.as_str()));
+                node.feedback_parts.retain(|(id, _)| !retired.contains(id.as_str()));
             }
+            node.restore_after_withdrawal(change.anchor.map(|i| &self.executions[i]), change.next);
         }
-        self.superseded_execution_ids.extend(abandoned);
-        if !withdrawn.is_empty() {
-            self.restore_withdrawn_rechecks(&withdrawn);
-        }
+        self.superseded_execution_ids.extend(plan.abandoned);
     }
 
-    /// A recheck is provisional until the repair runs. Walk parents first so
-    /// a join cannot regain a result while a different input is still dirty.
-    fn restore_withdrawn_rechecks(&mut self, withdrawn: &BTreeSet<String>) {
-        // The notice names the most recent repair, which need not be the
-        // last one withdrawn. Check all descendants of the released inputs.
-        let scope = crate::compiler::DependencyIndex::children(&self.graph)
-            .reachable(withdrawn.iter().map(String::as_str));
-        let parents = crate::compiler::DependencyIndex::parents(&self.graph);
-        for name in self
-            .plan
-            .iter()
-            .flat_map(|p| p.execution_batches.iter().flatten())
-        {
-            let node = &self.nodes[name];
-            let Some(recheck) = &node.feedback_continuation else {
+    /// Reviewers are downstream of their repair target. The forward
+    /// revision delta alone cannot account for a withdrawn reverse input.
+    fn plan_withdrawals(
+        &self, retired: &BTreeSet<&str>, affected: &BTreeSet<String>,
+    ) -> WithdrawalPlan {
+        let mut plan = WithdrawalPlan::default();
+        let mut withdrawn = BTreeSet::new();
+        // Commit waits for affected writers. A preview can arrive before
+        // they drain: a live repair is neither failed nor safe to abandon.
+        let live = self.occupied_nodes();
+        let targets: BTreeSet<_> = self.nodes.iter()
+            .filter(|(name, node)| {
+                !affected.contains(*name) && !live.contains(name.as_str())
+                    && node.feedback_inputs.keys().any(|id| retired.contains(id.as_str()))
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if targets.is_empty() {
+            return plan;
+        }
+
+        // Index just the last surviving result and the exact recheck anchors.
+        // read_graph runs under the Run lock; never rescan the execution log
+        // per downstream node on a wide graph.
+        let mut previous = BTreeMap::new();
+        let mut started = BTreeSet::new();
+        let mut anchors = BTreeMap::new();
+        for (index, attempt) in self.executions.iter().enumerate().rev() {
+            let name = attempt.node.as_str();
+            let superseded = retired.contains(attempt.id.as_str());
+            let completed = !superseded && attempt.status == "completed";
+            if completed && self.nodes.get(name).and_then(|n| n.feedback_continuation.as_ref())
+                .is_some_and(|recheck| recheck.anchor_execution_id == attempt.id)
+            {
+                anchors.insert(name, (index, attempt));
+            }
+            if !targets.contains(name) || previous.contains_key(name) {
                 continue;
-            };
-            if !node.feedback_was_completed
-                || node.status != "dirty"
-                || recheck.dispatched
-                || !scope.contains(name)
-                || parents
-                    .neighbors(name)
-                    .iter()
-                    .any(|&p| self.nodes[p].status != "completed")
+            }
+            if completed {
+                previous.insert(name, (index, attempt));
+            } else {
+                // Even a superseded repair may have written files. Never
+                // restore its consumers or reuse a partially composed slot.
+                started.insert(name);
+                if !superseded {
+                    plan.abandoned.push(attempt.id.clone());
+                }
+            }
+        }
+        for target in targets {
+            let node = &self.nodes[target];
+            let change = Restoration::new(node, previous.get(target).copied(), node.remaining_feedback(retired));
+            if !started.contains(target) && change.retains_result() {
+                withdrawn.insert(target);
+            }
+            plan.changes.insert(target.to_owned(), change);
+        }
+        if withdrawn.is_empty() {
+            return plan;
+        }
+
+        // Walk parents first. A join can retain its result through an
+        // ordinary question, but not through an outstanding repair.
+        let scope = crate::compiler::DependencyIndex::children(&self.graph).reachable(withdrawn);
+        let parents = crate::compiler::DependencyIndex::parents(&self.graph);
+        for name in self.plan.iter().flat_map(|p| p.execution_batches.iter().flatten()) {
+            let node = &self.nodes[name];
+            let Some(recheck) = &node.feedback_continuation else { continue };
+            if !node.feedback_was_completed || node.status != "dirty" || recheck.dispatched
+                || !scope.contains(name) || affected.contains(name)
+                || parents.neighbors(name).iter().any(|&p| {
+                    affected.contains(p) || !plan.changes.get(p).map_or_else(
+                        || self.nodes[p].retains_graph_result(), Restoration::retains_result,
+                    )
+                })
             {
                 continue;
             }
-            let Some(anchor) = self.executions.iter().rev().find(|e| {
-                e.id == recheck.anchor_execution_id
-                    && e.node == *name
-                    && e.status == "completed"
-                    && !self.superseded_execution_ids.contains(&e.id)
-            }) else {
-                continue;
-            };
-            let node = self.nodes.get_mut(name).unwrap();
-            node.clear_turn_directive();
-            node.head = anchor.after.clone();
-            node.result = anchor.result.clone();
-            node.failure_kind = None;
-            if node.pending_messages.is_empty() {
-                node.status = "completed".into();
-            } else {
-                // Only the user turn remains. Compare its result as usual.
-                node.human_instruction = true;
-                node.baseline_head = node.head.clone();
+            if let Some(&anchor) = anchors.get(name.as_str()) {
+                plan.changes.insert(name.clone(), Restoration::new(node, Some(anchor), None));
             }
         }
+        plan
     }
 }

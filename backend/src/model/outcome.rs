@@ -104,11 +104,12 @@ impl Snapshot {
         use TurnStatus::*;
         let history = self.review_history.read(&self.events);
         let turn = &history.turn;
-        let evidence = turn.terminal.and_then(|i| self.events.get(i));
+        let evidence = turn.evidence(self);
         let event = evidence.map(|e| &e.kind);
         // Settled can own the sequence without replacing an accepted
         // attempt's failure. A failure before Started has no attempt.
-        let worker_failure = turn.worker_failure.is_some()
+        let failure = event.and_then(|kind| turn.worker_failure(self, kind));
+        let worker_failure = failure.is_some()
             || matches!(event, Some(EventKind::Failed { execution_id: None, .. }));
         let summary = evidence.and_then(Event::planning_summary);
         let stopped_planner = summary
@@ -120,7 +121,7 @@ impl Snapshot {
             || self.pending_planner_edit().is_some()
         {
             Pending
-        } else if stopped_planner || turn.worker_failure == Some(FailureKind::UserStopped) {
+        } else if stopped_planner || failure == Some(FailureKind::UserStopped) {
             Stopped
         } else if matches!(event, Some(EventKind::PlanningFailed { .. }
             | EventKind::PlannerTurnAborted { .. } | EventKind::ResultExecutionFailed { .. }
@@ -175,7 +176,7 @@ impl Snapshot {
         });
         TurnOutcome {
             status, sequence, notification,
-            worker_failure: turn.worker_failure.filter(|_| matches!(status, Failed | Stopped)),
+            worker_failure: failure.filter(|_| matches!(status, Failed | Stopped)),
         }
     }
 

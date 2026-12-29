@@ -1196,13 +1196,12 @@ test("startup waits for bootstrap and rejects stale running summaries without le
     await until(() => calls.some(call => call.command === "snapshot" && call.body.runId === settled.runId));
     await page.clock.runFor(2500);
     assert.equal(await page.locator(".landing-screen").isVisible(), true);
-    assert.equal(await page.locator(".route-decision-pill.undecided").count(), 0);
     assert.equal(calls.filter(call => call.command === "get_planning_output").length, 0);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
 
-test("startup restores a running Graph follow-up from its own snapshot without routing evaluation", { timeout: 30_000 }, async () => {
+test("startup restores a running Graph follow-up from its own snapshot", { timeout: 30_000 }, async () => {
   const current = recoveryGraph();
   const { planType: _route, ...hint } = current.planning;
   const { context, page, errors, calls } = await app(async (route, command, body) => {
@@ -1220,15 +1219,12 @@ test("startup restores a running Graph follow-up from its own snapshot without r
     await page.getByRole("region", { name: "Planning activity" }).getByText("Recovered Graph follow-up", { exact: true }).waitFor();
     assert.ok(calls.some(call => call.command === "snapshot" && call.body.runId === current.runId),
       "a linked planning hint must be validated before adopting the Run");
-    assert.equal(await page.locator(".route-decision-pill.undecided").count(), 0);
     // GraphCanvas is a separate lazy surface; the transcript can mount first.
     await page.locator(".graph-canvas .task-node").first().waitFor({ state: "attached" });
     assert.equal(await page.locator(".graph-canvas .task-node").count(), 80);
-    assert.equal(await page.locator(".route-decision-pill.undecided").count(), 0);
     assert.equal(await page.locator(".pane-bottom-chat textarea").isEnabled(), true);
     await page.clock.runFor(4500);
     assert.equal(await page.locator(".graph-canvas .task-node").count(), 80);
-    assert.equal(await page.locator(".route-decision-pill.undecided").count(), 0);
     assert.equal(calls.filter(call => call.command === "get_execution_output").length, 0,
       "recovering the Planner must not fan out to 148 node histories");
     assert.deepEqual(errors, []);
@@ -1255,11 +1251,9 @@ test("authoritative polling resolves a recovered route without a browser routed 
   });
   try {
     await page.getByRole("region", { name: "Planning activity" }).getByText("Recovered Graph follow-up", { exact: true }).waitFor();
-    assert.equal(await page.locator(".route-decision-pill").count(), 0);
     current = { ...graph, ...runFixture(graph.runId, 2, { approvalSequence: 2, turnOutcome: { status: "awaiting_approval", sequence: 2 } }), approved: false, phase: "awaiting_approval", planning: { ...graph.planning, status: "success" } };
     await page.clock.runFor(2500);
     await until(async () => await page.locator(".graph-canvas .task-node").count() === 80);
-    assert.equal(await page.locator(".route-decision-pill").count(), 0);
     assert.equal(await page.locator(".pane-bottom-chat textarea").isEnabled(), true);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
@@ -1287,7 +1281,6 @@ test("new conversation invalidates a delayed startup recovery snapshot", { timeo
     await page.clock.runFor(4500);
     assert.equal(await composer.inputValue(), "Keep this new conversation");
     assert.equal(await page.locator(".landing-screen").isVisible(), true);
-    assert.equal(await page.locator(".route-decision-pill").count(), 0);
     assert.equal(calls.filter(call => call.command === "get_planning_output").length, 0);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
@@ -2631,6 +2624,29 @@ for (const [newer, quota, storageFailure = false] of [["", false], ["Another dra
   } finally { gate.resolve(); await context.close(); }
 });
 
+test("Direct lost opening reply never invents a failed Run or restores a submitted draft", { timeout: 30_000 }, async () => {
+  const { context, page, errors, calls } = await app(async (route, command, body) => {
+    if (command === "plan_goal_stream") await route.abort();
+    else if (command === "operation_status") {
+      await route.fulfill({ json: { result: { operationId: body.operationId, state: "unknown" } } });
+    } else return false;
+    return true;
+  });
+  try {
+    const home = page.locator(".landing-screen textarea");
+    await home.fill("Send this once");
+    await home.press("Enter");
+    await until(() => calls.some(c => c.command === "plan_goal_stream"));
+    await page.getByText(/open the conversation.*Refresh the conversation list/i).first().waitFor();
+    await home.waitFor();
+    assert.equal(await home.inputValue(), "");
+    assert.equal(await page.locator('[data-run-id^="pending-"], .landing-delivery-warning').count(), 0);
+    assert.doesNotMatch(await page.locator("body").innerText(), /Delivery unknown|outcome is unknown/i);
+    assert.equal(calls.filter(c => c.command === "plan_goal_stream").length, 1);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 for (const outcome of ["unknown", "deleted", "malformed", "gateway", "empty-error"]) test(
   `Direct ${outcome} receipt after navigation cannot re-arm a submitted draft`, { timeout: 30_000 }, async () => {
   const gate = Promise.withResolvers();
@@ -2680,14 +2696,8 @@ for (const outcome of ["unknown", "deleted", "malformed", "gateway", "empty-erro
     assert.equal(await home.inputValue(), newer);
     assert.equal(await page.locator(".landing-screen .prompt-box-file-badge").count(), 0);
     assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_landing_goal_drafts:/responsiveness")), newer || null);
-    const notice = page.locator(".landing-delivery-warning");
-    const uncertain = ["unknown", "gateway", "empty-error"].includes(outcome);
-    assert.equal(await notice.count(), uncertain ? 1 : 0);
-    if (uncertain) {
-      assert.match(await notice.innerText(), /Delivery unknown/);
-      await notice.getByRole("button").click();
-      await notice.waitFor({ state: "detached" });
-    }
+    assert.equal(await page.locator(".landing-delivery-warning").count(), 0);
+    assert.equal(await page.getByRole("alert").filter({ hasText: /unknown|Bad Gateway/i }).count(), 0);
     assert.deepEqual(errors, []);
   } finally { gate.resolve(); await context.close(); }
 });
@@ -3784,6 +3794,38 @@ test("slash model menu matches all Settings choices and tracks catalog refresh w
   } finally { await context.close(); }
 });
 
+test("Home selection expiry during send keeps the draft without a banner or automatic replay", { timeout: 30000 }, async () => {
+  const start = Promise.withResolvers(), select = Promise.withResolvers();
+  const { context, page, calls, errors } = await app(async (_, command) => {
+    if (command === "bootstrap") await start.promise;
+    return false;
+  });
+  try {
+    await page.route("**/api/workbench_session", async route => {
+      if (route.request().postDataJSON().operation !== "select") return route.fallback();
+      await select.promise;
+      await route.fulfill({ status: 409, json: { errorInfo: {
+        code: "SESSION_BINDING_STALE", message: "private binding details", retryable: false,
+      } } });
+    });
+    start.resolve();
+    const input = page.locator(".landing-screen textarea");
+    await input.fill("Keep my draft");
+    await page.locator('[data-run-id="fast"]').waitFor();
+    await input.press("Enter");
+    await page.locator(".conversation-ready .chat-bubble-user", { hasText: "Keep my draft" }).waitFor();
+    select.resolve();
+    const banners = page.locator(".floating-error-banner-container");
+    await page.getByRole("button", { name: "Restart session and keep draft" }).waitFor();
+    assert.equal(await banners.getByRole("alert").count(), 0);
+    assert.equal(await page.locator(".landing-delivery-warning").count(), 0);
+    assert.doesNotMatch(await banners.textContent(), /private binding details/);
+    assert.equal(await input.inputValue(), "Keep my draft");
+    assert.ok(!calls.some(call => call.command === "plan_goal_stream"));
+    assert.deepEqual(errors, []);
+  } finally { start.resolve(); select.resolve(); await context.close(); }
+});
+
 test("a plain Home send uses the selected session even if the command catalog never replies", { timeout: 30000 }, async () => {
   const catalogGate = Promise.withResolvers();
   const { context, page, calls, errors } = await app(async (route, command, body) => {
@@ -4299,7 +4341,7 @@ test("home and workbench sends show the bubble without a flight overlay", { time
     const openingFade = () => page.locator(".conversation-ready").evaluate(el =>
       parseFloat(getComputedStyle(el).transitionDuration));
     const duration = await openingFade();
-    assert.equal(duration, 0.3, "the opening message shares the 300ms follow-up fade");
+    assert.equal(duration, 0.3, "the transcript keeps its 300ms reveal transition");
     release();
     await page.locator('[data-run-id="fresh"]').waitFor();
     assert.equal(await openingFade(), duration, "confirming the run must not change its entrance timing");

@@ -312,18 +312,17 @@ fn compose(
             // take far longer than the merge itself; report it distinctly so
             // the browser does not keep showing a routine preparation label.
             crate::activity::set_prepare_phase(&job.run_id, &job.execution.id, "conflict");
-            crate::graph_merge::resolve_with_merger_for_node_revision(
-                path,
-                &job.task,
-                &job.config,
+            crate::graph_merge::MergerRequest {
+                target: crate::graph_merge::MergerTarget::Node {
+                    id: &job.execution.node, revision: job.execution.revision,
+                },
+                repository: path,
+                query: &job.task,
+                config: &job.config,
                 root,
-                job.execution.revision,
-                job.execution.attempt,
-                &format!("merge:{}", job.execution.node),
-                crate::graph_merge::MergerConflicts::GIT,
+                attempt: job.execution.attempt,
                 exclusions,
-                &mut on_merger_event,
-            )?;
+            }.resolve(&mut on_merger_event)?;
             Ok(())
         },
     )

@@ -542,8 +542,10 @@ fn feedback_delivery_old_equal_identity_is_not_a_receipt_and_corrupt_evidence_fa
         .join("sessions")
         .join(&review.execution.id)
         .join(format!("test_{}.jsonl", review.execution.session_id));
+    let prior = fs::read_to_string(&source).unwrap();
+    let tip: serde_json::Value = serde_json::from_str(prior.lines().last().unwrap()).unwrap();
     writeln!(fs::OpenOptions::new().append(true).open(source).unwrap(), "{}",
-        serde_json::json!({"type":"message", "id":"historical", "message":{"role":"user",
+        serde_json::json!({"type":"message", "id":"historical", "parentId":tip["id"], "message":{"role":"user",
             "content":recheck.task, "piNFeedbackId":recheck.turn_id()}})).unwrap();
     bind(&runtime, &recheck);
     runtime

@@ -22,30 +22,7 @@ pub(in crate::server) fn live_execution(
 /// Stop also covers the preparation window before mailbox registration.
 /// Return the role from history, not from the spelling of the node.
 pub(super) fn current_writer(state: &Snapshot, node: &str, id: &str) -> ApiResult<bool> {
-    let mut owners = state.executions.iter()
-        .map(|e| (e, false))
-        .chain(state.mergers.iter().map(|e| (e, true)))
-        .filter(|(e, _)| e.id == id);
-    let (writer, merger) = owners.next().ok_or_else(changed)?;
-    let history = if merger { &state.mergers } else { &state.executions };
-    let mut attempts = history.iter().rev().filter(|e| e.node == node);
-    if owners.next().is_some()
-        || writer.status != "running"
-        || state.execution_stop_requests.contains(&writer.id)
-        || attempts.next().is_none_or(|e| e.id != id)
-        || attempts.any(|e| e.status == "running" && !state.superseded_execution_ids.contains(&e.id))
-    {
-        return Err(changed());
-    }
-    let stale = if merger {
-        state.superseded_execution_ids.contains(&writer.id)
-            || node.strip_prefix("merge:").is_some_and(|target| {
-                state.nodes.get(target).is_none_or(|n| n.revision != writer.revision)
-            })
-    } else {
-        state.nodes.get(node).is_none_or(|n| n.status != "running") || state.stale_node_attempt(writer)
-    };
-    if stale { Err(changed()) } else { Ok(merger) }
+    state.current_delivery_writer(node, id).ok_or_else(changed)
 }
 
 enum Submission<'a> {

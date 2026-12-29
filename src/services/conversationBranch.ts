@@ -344,7 +344,11 @@ function buildBranch(state: Snapshot, index: ExecutionEventIndex): ConversationB
         retired.add(id);
       }
     }
+    const abandoned = new Set<number>();
     for (const edit of index.visibleEvents) {
+      if (edit.type === "invalidated" && edit.replaces_sequence !== undefined) {
+        abandoned.add(edit.replaces_sequence);
+      }
       if (edit.type === "started" && edit.execution) {
         const { id, node } = edit.execution;
         starts.set(id, edit);
@@ -406,7 +410,6 @@ function buildBranch(state: Snapshot, index: ExecutionEventIndex): ConversationB
         prefixes.set(id, { writerPosition, end, edit, before, retained });
       }
     }
-    const abandoned = new Set<number>();
     for (const [node, branch] of branches) {
       // A removed task cannot lend its history to another task with the same ID.
       const removal = removedAt.get(node);

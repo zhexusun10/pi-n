@@ -529,8 +529,15 @@ impl ExecutionBranch {
                         .push(execution.id.clone());
                 }
             }
-            EventKind::NodeMessaged { node, .. }
-            | EventKind::Invalidated { target: node, human: true, .. } => {
+            EventKind::Invalidated { target, human: true, replaces_sequence, .. } => {
+                let inputs = &mut self.nodes.entry(target.clone()).or_default().inputs;
+                if let Some(previous) = replaces_sequence {
+                    if inputs.last() != Some(previous) { return; }
+                    inputs.pop();
+                }
+                inputs.push(sequence);
+            }
+            EventKind::NodeMessaged { node, .. } => {
                 self.nodes.entry(node.clone()).or_default().inputs.push(sequence);
             }
             EventKind::ConversationEdited {

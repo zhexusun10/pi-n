@@ -1923,7 +1923,8 @@ fn planner_rpc_steer_keeps_session_and_delivers_follow_up() {
     let script = temp.path().join("planner_rpc.py");
     fs::write(&script, r#"import json, sys
 first = json.loads(sys.stdin.readline())
-assert first['type'] == 'prompt' and first['message'] == 'original'
+frame = json.loads(first['message'].removeprefix('\0pi-n-v1:'))
+assert first['type'] == 'prompt' and frame['kind'] == 'plannerTurn' and frame['text'] == 'original'
 print(json.dumps({'type':'tool_execution_start'}), flush=True)
 print(json.dumps({'type':'agent_settled'}), flush=True)
 second = json.loads(sys.stdin.readline())
@@ -1961,7 +1962,8 @@ sys.stdin.read()
                     role: PiRole::Planner,
                     config: &config,
                     cwd: &root,
-                    task: "original".into(),
+                    task: ExecutionInput::PlannerTurn { text: "original", literal_slash: false, note: None,
+                        turn_id: &uuid::Uuid::new_v4().to_string() },
                     session_dir: &session,
                     extension: None,
                     tools: None,
@@ -2053,7 +2055,8 @@ sys.stdin.read()
                         role: PiRole::Planner,
                         config: &config,
                         cwd: &root,
-                        task: "original".into(),
+                        task: ExecutionInput::PlannerTurn { text: "original", literal_slash: false, note: None,
+                            turn_id: &uuid::Uuid::new_v4().to_string() },
                         session_dir: &session,
                         extension: None,
                         tools: None,

@@ -350,7 +350,7 @@ test('Home cannot admit typed text while an extension input hook is still prepar
   opening.reserve(admitted, true);
   opening.seal(admitted);
   const rpc = { source: 'rpc' as const, preflightResult: (result: string) => receipts.push(result) };
-  const resume = () => opening.resume(rpc, { kind: 'prepared' });
+  const resume = () => opening.resume(rpc, { kind: 'prepared', turnId: crypto.randomUUID() });
   await Promise.all([external, resume()]);
   await assert.rejects(resume(), /admitted/);
   assert.deepEqual(inputs, ['from timer']);

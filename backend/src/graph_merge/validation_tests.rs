@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     engine::PiRole,
-    graph_merge::{continue_merger_for_node, resolve_with_merger_for_node, MergerConflicts},
+    graph_merge::{continue_merger_for_node, MergerRequest, MergerTarget},
     model::{now, Config, EventKind, Graph, Node},
     runtime::Runtime,
     workspace,
@@ -115,16 +115,11 @@ impl Fixture {
 
     fn resolve(&mut self) -> Result<(), String> {
         let root = self.runtime.root.clone();
-        resolve_with_merger_for_node(
-            &self.target,
-            "combine both results",
-            &self.config,
-            &root,
-            1,
-            "merge:join",
-            MergerConflicts::GIT,
-            |event| self.runtime.emit(event),
-        )
+        MergerRequest {
+            target: MergerTarget::Node { id: "join", revision: 1 },
+            repository: &self.target, query: "combine both results", config: &self.config,
+            root: &root, attempt: 1, exclusions: &[],
+        }.resolve(|event| self.runtime.emit(event))
     }
 
     fn session(&self) -> PathBuf {
@@ -263,6 +258,16 @@ fi
             .unwrap();
         assert_eq!(replay.mergers.len(), 1);
         assert_eq!(replay.mergers[0].status, "completed");
+        let claims: Vec<_> = replay.events.iter().filter_map(|event| match &event.kind {
+            EventKind::MergerInputBound { execution_id, turn_id, .. } => {
+                assert_eq!(execution_id, &replay.mergers[0].id);
+                Some(turn_id.to_string())
+            }
+            _ => None,
+        }).collect();
+        assert_eq!(claims.len(), 2);
+        assert_eq!(claims[0], replay.mergers[0].id);
+        assert_ne!(claims[0], claims[1]);
     }
 }
 
@@ -360,15 +365,68 @@ fi
 }
 
 #[test]
+fn private_repair_cannot_fall_back_to_source_or_replace_its_admitted_head() {
+    let fixture = Fixture::new(true, ":");
+    let id = Uuid::new_v4().to_string();
+    let previous: crate::model::Execution = serde_json::from_value(serde_json::json!({
+        "id":id, "node":"merge:join", "attempt":1, "revision":1,
+        "sessionId":id, "worktree":fixture.target, "before":"base", "status":"failed", "startedAt":1
+    })).unwrap();
+    let session = fixture.runtime.root.join("mergers").join(&id);
+    for before in ["", "changed"] {
+        let execution = crate::model::Execution {
+            id: Uuid::new_v4().to_string(), attempt: 2, before: before.into(),
+            status: "running".into(), ..previous.clone()
+        };
+        let mut events = Vec::new();
+        let result = continue_merger_for_node(
+            &previous, &execution, "repair", None, &fixture.config, &session,
+            |event| { events.push(event); Ok(()) },
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains(if before.is_empty() { "recorded Git input" } else { "HEAD changed" }), "{error}");
+        assert!(matches!(events.as_slice(), [EventKind::MergerFailed { execution_id, .. }]
+            if execution_id == &execution.id));
+        assert!(!session.exists(), "rejected checkout must not run Pi");
+    }
+}
+
+#[test]
+fn inline_worker_panic_after_start_always_records_one_failure() {
+    let mut fixture = Fixture::new(false, ":");
+    let root = fixture.runtime.root.clone();
+    let result = MergerRequest {
+        target: MergerTarget::Node { id: "join", revision: 1 },
+        repository: &fixture.target, query: "combine", config: &fixture.config,
+        root: &root, attempt: 1, exclusions: &[],
+    }.resolve(|event| {
+        if matches!(event, EventKind::Output { .. }) {
+            panic!("interrupt the admitted writer");
+        }
+        fixture.runtime.emit_inline_merger(event)
+    });
+    assert!(result.unwrap_err().contains("Merger worker panicked"));
+    let state = fixture.runtime.store.load(&fixture.runtime.state.run_id).unwrap();
+    assert_eq!(state.mergers.len(), 1);
+    let id = &state.mergers[0].id;
+    assert_eq!(state.mergers[0].status, "failed");
+    assert_eq!(state.events.iter().filter(|e| matches!(&e.kind,
+        EventKind::MergerFailed { execution_id, .. } if execution_id == id)).count(), 1);
+    assert!(process_control::MergerStop::capture(id).unwrap().is_none());
+}
+
+#[test]
 fn inline_merger_stop_records_the_cancelled_reservation_on_replay() {
     let mut fixture = Fixture::new(true, "printf 'waiting-for-stop\\n'; exec sleep 10");
     let runtime = &mut fixture.runtime;
     let root = runtime.root.clone();
     let owner = process_control::execution_owner(&runtime.state.run_id, "join", "attempt");
     process_control::with_owner(&owner, || {
-        resolve_with_merger_for_node(
-            &fixture.target, "combine", &fixture.config, &root, 1, "merge:join", MergerConflicts::GIT,
-            |event| {
+        MergerRequest {
+            target: MergerTarget::Node { id: "join", revision: 1 },
+            repository: &fixture.target, query: "combine", config: &fixture.config,
+            root: &root, attempt: 1, exclusions: &[],
+        }.resolve(|event| {
                 if let EventKind::Output { execution_id, text } = &event {
                     if text.contains("waiting-for-stop") {
                         let stop = process_control::MergerStop::capture(execution_id)?.unwrap();
@@ -463,7 +521,7 @@ fi
 
 fn simple_turn(
     body: &str,
-    output: impl FnMut(String) -> Result<(), String>,
+    mut output: impl FnMut(String) -> Result<(), String>,
     validate: impl FnMut() -> Result<(), ResolutionError>,
 ) -> (Result<(), ExecutionFailure>, usize) {
     let temp = TempDir::new().unwrap();
@@ -489,7 +547,11 @@ fn simple_turn(
             system_prompt: None,
             images: None,
         },
-        output,
+        |event| match event {
+            EventKind::Output { text, .. } => output(text),
+            EventKind::MergerInputBound { .. } => Ok(()),
+            _ => panic!("unexpected Merger event"),
+        },
         validate,
     );
     let count = fs::read_to_string(session.join("calls.txt"))

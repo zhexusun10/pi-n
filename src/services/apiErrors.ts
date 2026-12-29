@@ -131,7 +131,7 @@ export function responseError(body: unknown, httpStatus: number | undefined, req
   // Diagnostics are display text, never a protocol discriminator.
   const code = typeof raw?.code === 'string' ? raw.code : 'INVALID_REQUEST';
   const displayMessage = code === 'OPERATION_IN_PROGRESS' ? t('操作仍在处理中，请稍后刷新查看结果。') :
-    code === 'OPERATION_OUTCOME_UNKNOWN' ? t('操作结果尚未确认，请刷新检查后再重试。') :
+    code === 'OPERATION_OUTCOME_UNKNOWN' ? t('请刷新查看最新内容，避免重复操作。') :
     code === 'IDEMPOTENCY_CONFLICT' ? t('请求与先前提交的操作不一致，请刷新后再试。') :
     code === 'RUN_LOOKUP_BUSY' ? t('会话暂时繁忙，请稍后重试。') :
     code === 'CAPACITY_EXCEEDED' ? t('后端正在处理过多操作，请稍后重试。') : message;

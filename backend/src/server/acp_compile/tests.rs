@@ -309,6 +309,55 @@ fn entry_matrix_direct_and_graph_share_typed_execution_evidence() {
 }
 
 #[test]
+fn parallel_compile_preserves_failure_across_sibling_completion_and_retry() {
+    for fail_first in [true, false] {
+        let mut events = start("graph", false);
+        let E::Created { graph, .. } = &mut events[0] else { unreachable!() };
+        let mut sibling = graph.nodes[0].clone();
+        sibling.id = "peer".into();
+        graph.nodes.push(sibling);
+        let mut peer = events.last().unwrap().clone();
+        let E::Started { execution, .. } = &mut peer else { unreachable!() };
+        execution.node = "peer".into();
+        execution.id = "peer".into();
+        execution.session_id = "peer".into();
+        events.push(peer);
+        let failure = E::Failed {
+            node: "task".into(),
+            execution_id: Some("worker".into()),
+            error: ExecutionFailure::new(FailureKind::Protocol, "invalid response"),
+            output_bytes: 0,
+            metrics: None,
+        };
+        let mut success = finish();
+        let E::Finished { execution_id, .. } = &mut success else { unreachable!() };
+        *execution_id = "peer".into();
+        events.extend(if fail_first { [failure, success] } else { [success, failure] });
+        events.push(E::Settled);
+
+        let root = tempfile::tempdir().unwrap();
+        let mut rt = Runtime::open(root.path()).unwrap();
+        let mut state = Snapshot { run_id: "run".into(), ..Default::default() };
+        rt.store.append_batch(&mut state, events).unwrap();
+        let verify = |state: &Snapshot| {
+            assert!(matches!(settled_result(state), Err(CompileError::ExecutionFailed(FailureKind::Protocol))));
+        };
+        verify(&state);
+        rt.store.check_replay_cuts(&state, |_, replay| verify(replay));
+
+        let mut retry = start("graph", false).pop().unwrap();
+        let E::Started { execution, .. } = &mut retry else { unreachable!() };
+        execution.id = "retry".into();
+        execution.attempt += 1;
+        let mut done = finish();
+        let E::Finished { execution_id, .. } = &mut done else { unreachable!() };
+        *execution_id = "retry".into();
+        rt.store.append_batch(&mut state, vec![retry, done, E::Settled]).unwrap();
+        assert!(settled_result(&state).is_ok());
+    }
+}
+
+#[test]
 fn compile_checks_owner_and_role_before_admission() {
     let root = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();

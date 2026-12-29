@@ -1,7 +1,7 @@
 import type { EditSession } from "../../../features/conversation/application/editSession";
 import type { EditMessage, SubmitMessage } from "../../../features/conversation/application/submission";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
-import { localizeError, t } from "../../../i18n";
+import { steerLabel } from "./workbenchLabels";
 import type { ChatMessage, Execution, Snapshot } from "../../../types";
 import type { PlannerSteerRow } from "../../../services/plannerSteers";
 import { liveQueue, type ComposerDestination } from "../../../features/conversation/domain/composerTarget";
@@ -10,9 +10,9 @@ import type { ConversationTurnShape } from "../../../services/conversationBranch
 import type { ExecutionEventIndex } from "../../../services/executionIndex";
 import { indexTranscriptSteers, type SteersForExecution } from "../../../features/workbench/selectors/transcriptSteers";
 import { AnimatedUserTurn } from "../../AnimatedUserTurn";
-import { requestKey } from "../../../lib/steerDelivery";
+import { requestKey } from "../../../lib/steerRecords";
 import {
-  type ExecutionWithdrawals, projectLiveSteerWithdrawals, isPendingSteer,
+  type ExecutionWithdrawals, projectLiveSteerWithdrawals,
   type InlineUserTurnWindow, type LiveSteerMarker,
 } from "../../../lib/pendingSteers";
 import { EditableUserBubble } from "../ChatBubbles";
@@ -101,24 +101,28 @@ export function useSteerPresentation({ state, withdrawals, index, turns,
   const transcriptFor = useMemo(() => indexTranscriptSteers(index, turns, liveSteers), [index, turns, liveSteers]);
   const steersForExecution: SteersForExecution = (exec, expanded) => transcriptFor(exec, expanded, windows, loadingExecutionIds);
   function steerPresentation(steer: ChatMessage) {
-    const receipt = index.receiptFor(steer);
+    const delivery = index.deliveryFor(steer);
     const id = steer.steerRequestId;
-    const running = !!owner?.executionId && owner.executionId === steer.executionId;
-    const queued = running && receipt?.status === "queued" && isPendingSteer(steer, windows);
-    const target = queued ? id : undefined;
-    const uncertain = (!receipt && !!id) || (!running && (receipt?.status === "accepted" || receipt?.status === "queued"));
-    return { queued, target, status: uncertain ? "unknown" : receipt?.status, error: receipt?.error };
+    const status = delivery?.display;
+    // The pane can route a granted action only to its captured writer.
+    // Transcript windows control placement, never delivery or permissions.
+    const queued = status === "queued" && !!owner?.executionId && owner.executionId === steer.executionId;
+    return { queued, target: queued ? id : undefined, status, error: delivery?.receipt?.error };
   }
   // Buttons and keyboard shortcuts must address the same request, never matching text.
   function firstQueuedTarget() {
     if (owner?.planningId) {
       return pendingPlannerSteers.find(row => row.status === "queued" && row.planningId === owner.planningId)?.id;
     }
+    const executionId = owner?.executionId;
+    if (!executionId) return;
     for (const turn of turns) {
-      if (!turn.executions.some(exec => exec.id === owner?.executionId)) continue;
+      if (!turn.executions.some(exec => exec.id === executionId)) continue;
       for (const steer of turn.steerMessages ?? []) {
         const { target } = steerPresentation(steer);
-        if (target) return target;
+        // The shortcut targets a rendered queue button, not an inline
+        // transcript row. The page can paint before the next Run snapshot.
+        if (target && !windows[executionId]?.visibleRequests.has(target)) return target;
       }
     }
   }
@@ -127,15 +131,14 @@ export function useSteerPresentation({ state, withdrawals, index, turns,
   const firstQueued = queueAction && firstQueuedTarget();
   function renderSteerBubble(steer: ChatMessage) {
     const { queued, target, status, error } = steerPresentation(steer);
-    const label = status === "failed" ? (error ? t("提交失败：{0}", localizeError(error)) : t("提交失败"))
-      : status === "unknown" ? t("送达状态未知；请检查对话后再重试")
-      : status === "handled" ? t("已由扩展处理，未必进入对话")
-      : status === "accepted" ? t("Agent 已接收，等待处理") : undefined;
+    const label = steerLabel("execution", status, error);
+    // No label is not permission to edit an unconfirmed request.
+    const editable = steer.steerRequestId ? selectedMerger && status === "consumed" : steer.delivery !== "node_messaged";
     return <AnimatedUserTurn key={steer.id} id={steer.steerRequestId ? `msg-${steer.steerRequestId}` : steer.id}
       animateAppear={steer.animateAppear} className="chat-message-row user planner-follow-up queued-steer-message">
       <EditableUserBubble text={steer.text.trim()} timestamp={steer.timestamp} images={steer.images} files={steer.files}
         editSession={editingMessage} editing={editingMessage?.message.id === steer.id} draft={editPrefillText ?? ""} onDraftChange={onEditPrefillTextChange ?? (() => {})}
-        onEdit={onEditMessageSubmit && onEditMessage && !label && !readOnly && (selectedMerger || !steer.steerRequestId && steer.delivery !== "node_messaged") && !queued
+        onEdit={onEditMessageSubmit && onEditMessage && editable && !readOnly
           ? () => { cancelTaskEdit(); onEditMessage(steer); } : undefined}
         deliveryLabel={status === "accepted" ? label : undefined}
         queued={queued}

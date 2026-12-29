@@ -32,6 +32,7 @@ import { FilePreviewContext, type FilePreviewRequest } from "../markdownFileLink
 import { WorkspaceChangesTrigger } from "../changes/WorkspaceChangesPanel";
 import type { LocalReview } from "../changes/LocalChangesPane";
 import { CreateNodeForm } from "./CreateNodeForm";
+import type { CaptureSubmissionView } from "../../features/conversation/application/submission";
 import { OpenEditorContext, SubmissionViewContext } from "../ui/prompt-input/shared";
 import { GraphRightPane } from "./workbench/GraphRightPane";
 import { NodeConversationView } from "./workbench/NodeConversationView";
@@ -270,9 +271,9 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   // Keep typing while the stream waits for its committed owner. A null
   // destination cannot submit, interrupt or address a queue.
   const waitingForPlanner = props.streamingPlanner && isPlanning && routeType !== "serial" && destination === null;
-  const captureSubmissionView = useStableCallback(() => ({
+  const captureSubmissionView: CaptureSubmissionView = useStableCallback((kind) => ({
     cursor: conversationCursor(admittedInput ? inputView : sourceState, destination, props.generation),
-    follow: viewport.prepareSubmissionFollow(),
+    follow: viewport.prepareSubmissionFollow(kind === "edit" && !reduceMotion),
   }));
   const openEditor = useStableCallback((message: ChatMessage, kind: "body" | "task" = "body") =>
     openEditSession(sourceState, routeType, message, destination, effectiveMessages[0]?.id, kind, undefined, props.generation));

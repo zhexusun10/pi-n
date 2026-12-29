@@ -16,6 +16,9 @@ export function openingAdmission(role: string | undefined, execution: string | u
         throw new Error('Invalid Planner context binding');
       }
     },
+    merger(queued: boolean) {
+      if (queued || continuing || role !== 'merger' || opened) throw new Error('Invalid Merger turn binding');
+    },
     nodeTurn(queued: boolean) {
       // A parked Direct process can accept a new opening with a new execution.
       if (queued || continuing || role !== 'node') throw new Error('Invalid node turn binding');

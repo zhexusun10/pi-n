@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useStableCallback } from "../../hooks/useStableCallback";
-import { executionQueueKind } from "../../lib/steerDelivery";
-import { indexExecutionEvents } from "../../services/executionIndex";
+import { ownsStoppedDraft } from "../../lib/steerDelivery";
 import { ComposerDrafts } from "../../services/composerDrafts";
+import { combineAbortSignals } from "../../services/requestTimeout";
 import { deduceRouteType } from "../../services/executionRoute";
 import type { graphApi } from "../../services/backend/graph";
 import { editableGraphDraft, type GraphDraft } from "../../services/snapshotOrdering";
@@ -41,22 +41,28 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
   // Topology Pause stops workers, not the Planner or independent Mergers.
   function recoverStopped(receipt: Snapshot, [target, executionId, kind]: StopScope = []) {
     const { runId } = state;
-    if (!runId || receipt.runId !== runId || snapshots.isDeleted(runId)) return;
-    const possible = indexExecutionEvents(receipt).queueOwners;
+    if (!runId || receipt.runId !== runId || connection.aborted || snapshots.isDeleted(runId)) return;
+    const queues = receipt.deliveryFacts?.stoppedQueues;
+    if (!queues?.length) return;
     const merger = kind === "merger";
     const attempts = merger ? state.mergers ?? [] : state.executions;
-    for (const { node, id, status } of attempts) {
-      if (status !== "running" || !possible.has(id) || (target && target !== node) || (executionId && executionId !== id)) continue;
+    const clicked = new Map(attempts.filter(e => e.status === "running").map(e => [e.id, e.node]));
+    for (const { node, executionId: id, merger: ownerRole, recoveredBy } of queues) {
+      if (recoveredBy || ownerRole !== merger || clicked.get(id) !== node ||
+          (target && target !== node) || (executionId && executionId !== id)) continue;
       const key = merger ? ComposerDrafts.viewKey(selected, id) : ComposerDrafts.viewKey(routeType === "serial" ? "" : node);
-      void drafts.recoverStopped(key, { runId, node, executionId: id }, async (signal, requestId) => {
-        const result = await conversation.recoverStopped(runId, node, id, signal, requestId);
-        if (signal.aborted || snapshots.isDeleted(runId)) return [];
-        publishRunReceipt(result.snapshot, { runId, generation }, { mode: "metadata" });
-        // A newer commit can beat this HTTP reply. Don't add the old
-        // execution's draft to its replacement, even on the same Run.
-        const latest = snapshots.latest(runId) ?? result.snapshot;
-        return executionQueueKind(latest, node, id) === (merger ? "merger" : "node") ? result.messages : [];
-      }).catch(error => console.warn("Stopped queue confirmation failed:", error));
+      // Recovery is a separate operation, dispatched after the Stop commit,
+      // but it must not poll another backend after a reconnect.
+      const since = snapshots.capture();
+      void drafts.recoverStopped(key, { runId, node, executionId: id },
+        (signal, requestId) => conversation.recoverStopped(runId, node, id, combineAbortSignals(signal, connection), requestId),
+        (result, requestId) => {
+          if (connection.aborted || snapshots.isDeleted(runId)) return [];
+          publishRunReceipt(result.snapshot, { runId, generation }, { mode: "metadata", since });
+          const latest = snapshots.receiptOwner(result.snapshot, since);
+          return latest && ownsStoppedDraft(latest, node, id, requestId, merger) ? result.messages : [];
+        },
+      ).catch(error => { if (!connection.aborted) console.warn("Stopped queue confirmation failed:", error); });
     }
   }
 

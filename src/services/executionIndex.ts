@@ -1,16 +1,12 @@
 import type { ChatMessage, GraphEvent, Snapshot } from "../types";
-import { isExecutionSteer, recordedInputs, requestKey, requireExecutionDelivery } from "../lib/steerRecords";
+import type { DeliveryDisplay } from "./apiContract.generated";
+import { isExecutionSteer, isSteerReceipt, recordedInputs, requestKey, requireExecutionDelivery } from "../lib/steerRecords";
 import type { ExecutionQueue, PlannerQueue } from "./composerDrafts";
 import { verifiedEventPrefix } from "./snapshotDelta";
 
 export type PlannerSteerStatus = NonNullable<ChatMessage["plannerSteerStatus"]>;
 type RecordedStatus = Exclude<PlannerSteerStatus, "submitting">;
-type Delivery = { submission: GraphEvent; status: RecordedStatus; receipt?: GraphEvent };
-
-function isReceipt(status: string | undefined): status is Exclude<RecordedStatus, "submitted"> {
-  return status === "queued" || status === "accepted" || status === "consumed" || status === "handled"
-    || status === "failed" || status === "unknown" || status === "withdrawn";
-}
+type Delivery = { submission: GraphEvent; status: RecordedStatus; receipt?: GraphEvent; display?: DeliveryDisplay };
 
 type Groups = ReadonlyMap<string, readonly GraphEvent[]>;
 type Lookup = (message: ChatMessage, executionOf?: (event: GraphEvent) => string | undefined) => GraphEvent | undefined;
@@ -26,8 +22,8 @@ export interface ExecutionEventIndex {
   readonly versionSource: ReadonlyMap<number, GraphEvent>;
   readonly serialImages: GraphEvent["images"];
   readonly planner: ReadonlyMap<string, Readonly<Delivery>>;
-  // Potential queue owners to ask after Stop, not proof of removal.
-  readonly queueOwners: ReadonlySet<string>;
+  /** A submitted request exists before its first Pi receipt. */
+  readonly deliveryFor: (input: ChatMessage | GraphEvent) => Readonly<Delivery> | undefined;
   readonly receiptFor: (input: ChatMessage | GraphEvent) => GraphEvent | undefined;
   readonly lookup: Lookup;
   readonly executionId: (nodes: Snapshot["nodes"], event: GraphEvent) => string | undefined;
@@ -47,13 +43,13 @@ function append(groups: Map<string, GraphEvent[]>, key: string | undefined, even
   else if (list.at(-1) !== event) list.push(event);
 }
 
-// The server decides transitions. Only a submission creates a slot. Planner
-// IDs are reserved across attempts, but receipts must match the original one.
-function record(rows: Map<string, Delivery>, key: string, event: GraphEvent, submission: boolean, attempt?: string) {
+// Unabridged diagnostic logs have no display or queue grants. Preserve
+// receipt identity for export; never reconstruct interactive permissions.
+function recordTrace(rows: Map<string, Delivery>, key: string, event: GraphEvent, submission: boolean, attempt?: string) {
   const row = rows.get(key);
   if (submission) {
     if (!row) rows.set(key, { submission: event, status: "submitted" });
-  } else if (row && isReceipt(event.status) && (!attempt || row.submission.planning_id === attempt)) {
+  } else if (row && isSteerReceipt(event.status) && (!attempt || row.submission.planning_id === attempt)) {
     row.status = event.status;
     row.receipt = event;
   }
@@ -103,7 +99,7 @@ function fold(events: readonly GraphEvent[], facts?: Snapshot["deliveryFacts"]):
     switch (type) {
       case "planner_steer_submitted":
       case "planner_steer_status":
-        if (id && event.planning_id) record(planner, id, event, type === "planner_steer_submitted", event.planning_id);
+        if (!facts && id && event.planning_id) recordTrace(planner, id, event, type === "planner_steer_submitted", event.planning_id);
         break;
       case "started": {
         if (!event.execution) break;
@@ -126,9 +122,9 @@ function fold(events: readonly GraphEvent[], facts?: Snapshot["deliveryFacts"]):
         if (type === "steered") {
           inputs.add(event, event.request_id);
           append(steers, event.execution_id, event);
-          record(deliveries, key, event, true);
+          if (!facts) recordTrace(deliveries, key, event, true);
         } else if (event.status !== "withdrawn") {
-          record(deliveries, key, event, false);
+          if (!facts) recordTrace(deliveries, key, event, false);
         } else if (!facts) {
           const sent = deliveries.get(key)?.submission;
           if (sent && sent.sequence < event.sequence) removeSubmission(sent.sequence);
@@ -175,7 +171,23 @@ function fold(events: readonly GraphEvent[], facts?: Snapshot["deliveryFacts"]):
     if (claim && !nodes[node]?.pendingMessages?.some(m => m.sequence === event.sequence)) return claim;
   }
 
-  if (facts) for (const sequence of facts.withdrawnSequences) removeSubmission(sequence);
+  // A workbench snapshot selects both event references. Do not replay
+  // receipt transitions, or infer a queue grant from a running execution.
+  if (facts) {
+    for (const row of facts.rows) {
+      const submission = bySequence.get(row.submission);
+      if (!submission?.request_id) continue; // already filtered withdrawal
+      const receipt = row.receipt === undefined ? undefined : bySequence.get(row.receipt);
+      const status = row.receipt === undefined ? "submitted" : receipt?.status;
+      if (status !== "submitted" && !isSteerReceipt(status)) continue;
+      const delivery: Delivery = { submission, receipt, display: row.display, status };
+      if (submission.type === "planner_steer_submitted") planner.set(submission.request_id, delivery);
+      else if (submission.type === "steered" && submission.execution_id) {
+        deliveries.set(requestKey(submission.execution_id, submission.request_id), delivery);
+      }
+    }
+    for (const sequence of facts.withdrawnSequences) removeSubmission(sequence);
+  }
   const { lookup, originalLookup } = inputs.finish(removed);
   let withdrawals: ExecutionEventIndex["withdrawals"];
   if (removed.size) {
@@ -190,22 +202,19 @@ function fold(events: readonly GraphEvent[], facts?: Snapshot["deliveryFacts"]):
     Object.freeze(visibleEvents);
     withdrawals = { removed, requests, visibleEvents, lookup: originalLookup };
   }
-  const queueOwners = new Set(facts?.queueOwners);
-  if (!facts) for (const { submission, status } of deliveries.values()) {
-    if (status === "submitted" || status === "queued" || status === "unknown") queueOwners.add(submission.execution_id!);
-  }
-  function receiptFor(input: ChatMessage | GraphEvent) {
+  function deliveryFor(input: ChatMessage | GraphEvent) {
     if ("type" in input) {
       if (input.type !== "steered" || !input.execution_id || !input.request_id) return;
       const row = deliveries.get(requestKey(input.execution_id, input.request_id));
-      return row?.submission === input ? row.receipt : undefined;
+      return row?.submission === input ? row : undefined;
     }
     if (isExecutionSteer(input) && input.steerRequestId) {
-      return deliveries.get(requestKey(input.executionId, input.steerRequestId))?.receipt;
+      return deliveries.get(requestKey(input.executionId, input.steerRequestId));
     }
   }
   return { bySequence, byNode, executionId, steers, stopped, firstTurnEdits, versionSource, serialImages,
-    planner, queueOwners, receiptFor, lookup, withdrawals, visibleEvents: withdrawals?.visibleEvents ?? events };
+    planner, deliveryFor, receiptFor: input => deliveryFor(input)?.receipt,
+    lookup, withdrawals, visibleEvents: withdrawals?.visibleEvents ?? events };
 }
 
 /** The addressed execution is the predecessor. Only the recorded opening
@@ -233,7 +242,7 @@ const indexes = new WeakMap<readonly GraphEvent[], {
   prefix?: symbol; facts?: Snapshot["deliveryFacts"]; index: ExecutionEventIndex;
 }>();
 
-export function indexExecutionEvents(source: readonly GraphEvent[] | Pick<Snapshot, "events" | "deliveryFacts">): ExecutionEventIndex {
+export function indexExecutionEvents(source: readonly GraphEvent[] | { events: readonly GraphEvent[]; deliveryFacts?: Snapshot["deliveryFacts"] }): ExecutionEventIndex {
   const events = "events" in source ? source.events : source;
   const facts = "events" in source ? source.deliveryFacts : undefined;
   const prefix = verifiedEventPrefix(events);

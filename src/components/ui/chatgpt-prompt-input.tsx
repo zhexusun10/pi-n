@@ -1,9 +1,11 @@
 import { t } from "../../i18n";
 import React, { useState, useRef, useLayoutEffect, useEffect, useId, useCallback, useSyncExternalStore } from "react";
+import { createPortal } from "react-dom";
 import { motion, AnimatePresence, useIsPresent, useReducedMotion } from "motion/react";
 import {
   ArrowUp,
   Paperclip,
+  RefreshCw,
   LoaderCircle,
   Square,
   Maximize2,
@@ -40,6 +42,7 @@ import {
   SEND_GRACE_MS,
   SubmissionErrorContext,
   SubmissionViewContext,
+  WorkspaceBannerContext,
   type PromptBoxProps,
 } from "./prompt-input/shared";
 import { usePromptLayoutMotion } from "./prompt-input/usePromptLayoutMotion";
@@ -105,6 +108,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     const reportSubmissionError = React.useContext(SubmissionErrorContext);
     const compileError = React.useContext(ComposerModels)?.compileError;
     const home = React.useContext(WorkbenchSessionContext);
+    const bannerHost = React.useContext(WorkspaceBannerContext);
     const localDrafts = useRef<ComposerDrafts>(null);
     localDrafts.current ??= new ComposerDrafts();
     const hasExternalDraftStoreRef = useRef(Boolean(draftStore));
@@ -112,7 +116,8 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     const drafts = draftStore ?? localDrafts.current;
     const key = draftKey ?? JSON.stringify([repository, runId, node]);
     const recall = useSyncExternalStore(drafts.subscribe, () => drafts.recall(key), () => drafts.recall(key));
-    const draftAttachments = useSyncExternalStore(drafts.subscribe, () => drafts.attachments(key), () => drafts.attachments(key));
+    const slot = useSyncExternalStore(drafts.subscribe, () => drafts.attachmentSlot(key), () => drafts.attachmentSlot(key));
+    const draftAttachments = slot.items;
     const restoredImages = recall.images;
     const setRestoredImages = (update: ImageAttachment[] | ((images: ImageAttachment[]) => ImageAttachment[])) => {
       drafts.setImages(key, typeof update === "function" ? update(drafts.recall(key).images) : update);
@@ -176,7 +181,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     const [isVerifyingModel, setIsVerifyingModel] = useState(false);
     const [isContinuing, setIsContinuing] = useState(false);
     const [isAwaitingAcceptance, setIsAwaitingAcceptance] = useState(false);
-    const [sendGrace, setSendGrace] = useState(false);
+    const [sendGrace, setSendGrace] = useState<"send" | "continue" | null>(null);
     const sendGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const sendPointerInsideRef = useRef(false);
     const submittingRef = useRef(false);
@@ -185,14 +190,14 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
         clearTimeout(sendGraceTimerRef.current);
         sendGraceTimerRef.current = null;
       }
-      setSendGrace(false);
+      setSendGrace(null);
     };
-    const scheduleSendGrace = (delay = SEND_GRACE_MS) => {
+    const scheduleSendGrace = (action: "send" | "continue", delay = SEND_GRACE_MS) => {
       if (sendGraceTimerRef.current !== null) clearTimeout(sendGraceTimerRef.current);
-      setSendGrace(true);
+      setSendGrace(action);
       sendGraceTimerRef.current = setTimeout(() => {
         sendGraceTimerRef.current = null;
-        setSendGrace(false);
+        setSendGrace(null);
       }, delay);
     };
     const pillLayoutId = useId();
@@ -515,8 +520,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
         submittingRef.current = true;
         setIsSubmitting(true);
         setIsContinuing(true);
-        if (fromPointer) scheduleSendGrace(SEND_GRACE_FALLBACK_MS);
-        else endSendGrace();
+        endSendGrace();
         let accepted = false;
         try {
           accepted = (await onContinue()) !== false;
@@ -529,7 +533,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
             setIsContinuing(false);
             // A resumed process may make this same button Stop. Protect it
             // under the pointer exactly as for a normal pointer send.
-            if (accepted && fromPointer && sendPointerInsideRef.current) scheduleSendGrace();
+            if (accepted && fromPointer && sendPointerInsideRef.current) scheduleSendGrace("continue");
             else endSendGrace();
           }
         }
@@ -539,7 +543,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
       setIsSubmitting(true);
       // Only pointer sends can leave a click over the future Stop control.
       // Keyboard sends must expose Stop as soon as the submission settles.
-      if (fromPointer) scheduleSendGrace(SEND_GRACE_FALLBACK_MS);
+      if (fromPointer) scheduleSendGrace("send", SEND_GRACE_FALLBACK_MS);
       else endSendGrace();
       setAttachmentError("");
       setCommandError("");
@@ -656,9 +660,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
             return;
           }
         }
-        for (const item of submittedAttachments) {
-          submitDrafts.removeAttachment(submitKey, item.attachmentId);
-        }
+        submitDrafts.acceptAttachments(submitKey, slot);
         // Run drafts outlive this composer. Only acceptance can retire
         // the submitted copy; a recall or newer edit owns the next one.
         if (runId && onSubmit && !clearSubmitted()) return;
@@ -685,7 +687,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
           setIsAwaitingAcceptance(false);
           // Do not restart the grace if the pointer left while the request was
           // in flight; the future Stop control is no longer under the cursor.
-          if (fromPointer && sendPointerInsideRef.current) scheduleSendGrace();
+          if (fromPointer && sendPointerInsideRef.current) scheduleSendGrace("send");
           else endSendGrace();
         }
       }
@@ -869,18 +871,21 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     };
 
     const withdrawing = isWithdrawing || recall.pendingAction === "withdraw";
-    const showSpinner = withdrawing || isContinuing || (isVerifyingModel && !actionPending);
+    const resuming = isContinuing || (sendGrace === "continue" && !hasDraft && !isWorking && !onContinue);
+    const showSpinner = withdrawing || resuming || (isVerifyingModel && !actionPending);
     const showContinue = !actionPending && !hasDraft && !isWorking && !!onContinue;
     const canSubmit = (hasDraft || showContinue) && !inputLocked && !isVerifyingModel && !isTogglingFast
       && !home?.problem && !home?.refused;
     const workingEmpty = isWorking && !hasDraft;
-    const showWorkingStop = workingEmpty && !sendGrace && !actionPending;
+    // A pointer send keeps its arrow. Continue has no draft to send: show
+    // Stop as soon as work starts, but guard it against the second click.
+    const showWorkingStop = workingEmpty && sendGrace !== "send" && !actionPending;
     // Clearing the visible draft must not turn the arrow while waiting for a
     // receipt or for the pointer guard to release Stop.
-    const arrowHasText = isAwaitingAcceptance || (workingEmpty && sendGrace) ? submittedWithTextRef.current : hasText;
+    const arrowHasText = isAwaitingAcceptance || (workingEmpty && sendGrace === "send") ? submittedWithTextRef.current : hasText;
     // The foreground lock prevents a second send, but isn't a disabled visual
     // state. Keep the accent through submission and the pointer grace before Stop.
-    const sendButtonClass = showWorkingStop ? "working active" : canSubmit || actionPending || workingEmpty ? "active" : "";
+    const sendButtonClass = showWorkingStop ? "working active" : canSubmit || actionPending || resuming || workingEmpty ? "active" : "";
     const sendButtonVisualKey = `${sendButtonClass}:${actionPending}`;
     const prevSendButtonVisualKeyRef = useRef(sendButtonVisualKey);
     useLayoutEffect(() => {
@@ -896,17 +901,15 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
         onBinding={piEditor.onBinding} onCapture={setTuiFocused}
         editor={{ text: currentText, locked: inputLocked || isTogglingFast || composing, revision: piEditor.revision, write: setCommandText }}
         runId={runId} node={node} sessionId={nodeSessionId} busy={isSubmitting || isTogglingFast}>
-      {home?.problem && <div role="alert" className="landing-delivery-warning">
-        {home.problem}
-        {home.retryable && <button type="button" disabled={!canReceive} onClick={home.scope.retry}>{t("重试")}</button>}
-        <button type="button" disabled={!canReceive} onClick={home.scope.restart}>{t("新建会话")}</button>
-      </div>}
-      {home?.refused && home.ref && !home.problem && <div role="alert" className="landing-delivery-warning">
-        {t("扩展消息尚未接收。")}
-        <button type="button" disabled={!canReceive || home.refused.sessionBinding !== home.ref.sessionBinding}
-          onClick={() => void receiveOpening(home.refused!, home.ref)}>{t("重试")}</button>
-        <button type="button" disabled={!canReceive} onClick={home.scope.restart}>{t("新建会话")}</button>
-      </div>}
+      {isPresent && bannerHost && home && home.problem !== "expired" && (home.problem || (home.refused && home.ref)) && createPortal(
+        <div role="alert" className="workbench-module-status landing-delivery-warning">
+          <span>{home.problem?.message ?? t("扩展消息尚未接收。")}</span>
+          {home.problem
+            ? home.problem.retryable && <button type="button" disabled={!canReceive} onClick={home.scope.retry}>{t("重试")}</button>
+            : <button type="button" disabled={!canReceive || home.refused?.sessionBinding !== home.ref?.sessionBinding}
+                onClick={() => void receiveOpening(home.refused!, home.ref)}>{t("重试")}</button>}
+          <button type="button" disabled={!canReceive} onClick={home.scope.restart}>{t("新建会话")}</button>
+        </div>, bannerHost)}
       <div
         ref={containerRef}
         className={`prompt-box-container ${compact ? "compact" : "landing"} ${isExpanded ? "expanded" : ""} ${disabled && !actionPending ? "disabled" : ""} ${isDraggingOver ? "dragging-over" : ""} ${className}`}
@@ -952,6 +955,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
         />
 
         <PromptAttachmentsPreview
+          attachmentGeneration={slot.generation}
           isAwaitingAcceptance={isAwaitingAcceptance}
           draftAttachments={draftAttachments}
           visionDraftAttachments={visionDraftAttachments}
@@ -1134,7 +1138,20 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
               </button>
             )}
 
-            <button
+            {/* A lost Home needs an explicit restart, never an automatic replay. */}
+            {home?.problem === "expired" ? (
+              <button
+                ref={sendButtonRef}
+                type="button"
+                className="prompt-box-send-btn active"
+                disabled={!canReceive}
+                onClick={home.scope.restart}
+                title={t("重新开始会话，保留草稿")}
+                aria-label={t("重新开始会话，保留草稿")}
+              >
+                <RefreshCw size={compact ? 14 : 16} />
+              </button>
+            ) : <button
               ref={sendButtonRef}
               type="submit"
               onClick={(e) => {
@@ -1153,14 +1170,14 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
               }}
               onPointerEnter={() => { sendPointerInsideRef.current = true; }}
               onPointerLeave={() => { sendPointerInsideRef.current = false; endSendGrace(); }}
-              disabled={isSubmitting || (showWorkingStop ? !onInterrupt : !canSubmit)}
+              disabled={isSubmitting || (showWorkingStop ? !!sendGrace || !onInterrupt : !canSubmit)}
               className={`prompt-box-send-btn ${sendButtonClass}`}
-              aria-busy={actionPending || isVerifyingModel || undefined}
+              aria-busy={actionPending || resuming || isVerifyingModel || undefined}
               title={isVerifyingModel ? t("正在确认模型选择…") : showContinue ? t("继续当前 Agent（不会追加消息）") : undefined}
               aria-label={
                 withdrawing
                   ? t("正在撤回…")
-                  : isContinuing
+                  : resuming
                   ? t("正在继续")
                   : actionPending
                     ? t("正在发送…")
@@ -1193,7 +1210,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
                   <ArrowUp size={compact ? 15 : 18} />
                 </span>
               )}
-            </button>
+            </button>}
           </div>
         </div>
         {imageMenu && composerPreviewImages[imageMenu.index] && (

@@ -1311,7 +1311,8 @@ test("Home session widgets follow both roles independently of commands and draft
     await expect(lowerWidget.locator("span")).toHaveText("another role");
     await expect(lowerWidget.locator("span")).toHaveCSS("color", "rgb(95, 135, 175)");
     await expect(lowerWidget).toHaveText("another role in progress");
-    await expect(lowerWidget).toHaveAttribute("title", "another role\nin progress");
+    await lowerWidget.hover();
+    await expect(strip.locator(".prompt-session-item[title]")).toHaveCount(0);
     await expect(below).toHaveCount(0);
     display.graph = [status];
     await expect(above).toHaveCount(0);
@@ -1611,6 +1612,14 @@ test("a transient workbench selection refusal retries only select on the same Ho
     await input.fill('do not lose this');
     const retry = page.locator('.landing-delivery-warning').getByRole('button', { name: 'Retry', exact: true });
     await expect(retry).toBeVisible({ timeout: 2500 });
+    for (const dark of [false, true]) {
+      const colors = await page.locator(".landing-delivery-warning").evaluate((el, dark) => {
+        document.documentElement.classList.toggle("dark", dark);
+        const style = getComputedStyle(el);
+        return [style.getPropertyValue("--status-danger-text").trim(), style.color];
+      }, dark);
+      assert.deepEqual(colors, dark ? ["#FFB5B5", "rgb(255, 181, 181)"] : ["#B91C1C", "rgb(185, 28, 28)"]);
+    }
     await retry.click();
     await expect.poll(() => writes.map(w => w.operation)).toEqual(['open', 'prepare', 'select']);
     assert.equal(writes[2].sessionBinding, opened.sessionBinding);
@@ -1799,8 +1808,10 @@ test("Home listener retries reads and requires explicit replacement of a missing
     await first.promise;
     await input.fill("保留草稿");
     release.resolve();
-    const restart = page.getByRole("button", { name: "新建会话" });
+    const restart = page.getByRole("button", { name: "重新开始会话，保留草稿" });
     await expect(restart).toBeVisible();
+    await expect(page.locator(".landing-delivery-warning")).toHaveCount(0);
+    await expect(page.getByText("当前会话已失效", { exact: false })).toHaveCount(0);
     assert.equal(catalogs.length, 0);
     assert.deepEqual(probes[0], probes[1]);
     await restart.click();
@@ -1853,7 +1864,8 @@ test("Home listener leaves used plugin state for explicit revalidation and never
     await expect(page.locator(".prompt-box-suggestions-list [role=status]")).toContainText("当前会话已失效");
     assert.equal(executions, 1);
     assert.ok(starts.startsWith("home:"));
-    await expect(page.getByRole("button", { name: "新建会话" })).toBeVisible();
+    await expect(page.locator(".landing-delivery-warning")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "重新开始会话，保留草稿" })).toBeVisible();
     await expect(page.locator("output")).toContainText('"calls":[]');
   } finally { await page.close(); }
 });

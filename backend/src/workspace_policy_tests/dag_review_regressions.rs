@@ -627,6 +627,75 @@ fn revised_reviewer_does_not_inherit_a_cancelled_standalone_retry() {
 }
 
 #[test]
+fn withdrawing_review_restores_join_after_unchanged_followup_on_other_parent() {
+    // The single slot lets the question finish before the proposed repair starts.
+    let mut plan = private_graph(
+        &["other", "owner", "join", "review"],
+        &[("other", "join"), ("owner", "join"), ("owner", "review")],
+    );
+    plan.edges.push(Edge { from: "review".into(), to: "owner".into(), feedback: true });
+    let (_temp, _source, mut rt) = adaptive(false, plan.clone(), true, 1);
+    for name in ["other", "owner", "join", "review"] {
+        let job = prepare_next(&mut rt, name);
+        let answer = if name == "review" { "obsolete\n<FEEDBACK>" } else { "done" };
+        finish_private(&mut rt, &job, &format!("{name}.txt"), answer);
+    }
+    rt.drain_feedback().unwrap();
+    let original = rt.state.nodes["other"].head.clone().unwrap();
+    rt.intervene("other", "explain the result").unwrap();
+    let question = prepare_next(&mut rt, "other");
+    rt.finish(&question.execution, Ok((original, "unchanged".into()))).unwrap();
+    assert_eq!(rt.state.nodes["join"].status, "dirty");
+
+    remove_reviewer(&mut plan);
+    rt.revise_graph(plan, PlanningSummary::default()).unwrap();
+    let mut rt = reopen(rt);
+    assert_eq!(rt.state.nodes["join"].status, "completed");
+    assert!(rt.jobs().unwrap().is_empty());
+    deliver_batch(&mut rt);
+}
+
+#[test]
+fn withdrawn_review_keeps_queued_questions_without_rechecking_unchanged_results() {
+    let mut plan = private_graph(
+        &["owner", "middle", "leaf", "review"],
+        &[("owner", "middle"), ("middle", "leaf"), ("leaf", "review")],
+    );
+    plan.edges.push(Edge { from: "review".into(), to: "owner".into(), feedback: true });
+    let (_temp, _source, mut rt) = adaptive(false, plan.clone(), true, 1);
+    for name in ["owner", "middle", "leaf", "review"] {
+        let job = prepare_next(&mut rt, name);
+        let answer = if name == "review" { "obsolete\n<FEEDBACK>" } else { "done" };
+        finish_private(&mut rt, &job, &format!("{name}.txt"), answer);
+    }
+    rt.drain_feedback().unwrap();
+    let questions = [("owner", "explain the design"), ("middle", "describe the interface")];
+    for (name, text) in questions {
+        rt.intervene(name, text).unwrap();
+    }
+    remove_reviewer(&mut plan);
+    let preview = rt.planner_node_statuses(&plan);
+    assert_eq!(preview["owner"], "waiting");
+    assert_eq!(preview["middle"], "waiting");
+    assert_eq!(preview["leaf"], "awaiting_integration");
+    rt.revise_graph(plan, PlanningSummary::default()).unwrap();
+    let mut rt = reopen(rt);
+    assert_eq!(rt.planner_node_statuses(&rt.state.graph), preview);
+    assert!(rt.state.feedback_counts.is_empty());
+    for (name, text) in questions {
+        let job = prepare_next(&mut rt, name);
+        assert_eq!(job.task, text, "only the user question survives withdrawal");
+        let head = rt.latest_node_execution(name).unwrap().after.clone().unwrap();
+        rt.finish(&job.execution, Ok((head, "unchanged".into()))).unwrap();
+    }
+    assert_eq!(rt.state.nodes["leaf"].status, "completed");
+    assert!(rt.jobs().unwrap().is_empty());
+    deliver_batch(&mut rt);
+    assert!(rt.jobs().unwrap().is_empty());
+    assert_eq!(rt.state.phase, "completed");
+}
+
+#[test]
 fn reviewer_removal_restores_undelivered_user_message() {
     let mut plan = review_graph();
     let (_temp, _source, mut rt) = adaptive(false, plan.clone(), true, 2);
@@ -867,7 +936,14 @@ fn published_private_repair_protects_its_reviewer_from_deletion() {
     let review = prepare_next(&mut rt, "review");
     finish_private(&mut rt, &review, "review.txt", "fix\n<FEEDBACK>");
     let repair = prepare_next(&mut rt, "owner");
+    let mut draft = plan.clone();
+    remove_reviewer(&mut draft);
+    // An active writer still owns the repair inputs. The preview cannot
+    // assume failure and present its previous output as the new result.
+    assert!(rt.revise_graph(draft.clone(), PlanningSummary::default()).is_err());
+    assert_eq!(rt.planner_node_statuses(&draft)["owner"], "running");
     finish_private(&mut rt, &repair, "fixed.txt", "");
+    assert_eq!(rt.planner_node_statuses(&draft)["owner"], "awaiting_integration");
     assert!(!rt
         .planner_unremovable_nodes()
         .iter()

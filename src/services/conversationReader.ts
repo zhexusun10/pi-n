@@ -242,13 +242,25 @@ export class ConversationReader {
     if (!smooth) this.scrollRef.current?.dispatchEvent(new Event(FOLLOW_LATEST_EVENT));
   };
 
-  prepareSubmissionFollow = () => this.lifecycle.prepareSubmissionFollow(() => {
-    if (!this.scrollRef.current) return;
-    this.resumeFollow();
-    this.pinBottom();
-  });
+  prepareSubmissionFollow = (smooth: boolean) => {
+    // The accepted edit can remove the old reply and clamp scrollTop before
+    // follow runs. A newer reader gesture revokes this captured position.
+    const startTop = smooth ? this.scrollRef.current?.scrollTop : undefined;
+    return this.lifecycle.prepareSubmissionFollow(() => {
+      const el = this.scrollRef.current;
+      if (!el) return;
+      if (startTop !== undefined && Math.abs(el.scrollHeight - el.clientHeight - startTop) > 0.5) {
+        this.followLatest(startTop);
+      } else {
+        this.resumeFollow();
+        this.pinBottom();
+      }
+    });
+  };
 
-  scrollToBottom = () => {
+  scrollToBottom = () => this.followLatest();
+
+  private followLatest(startTop?: number) {
     const el = this.scrollRef.current;
     if (!el) return;
     this.resumeFollow(true);
@@ -257,12 +269,12 @@ export class ConversationReader {
       operation.end();
       this.lastTop = el.scrollTop;
       this.showButton(false);
-    }));
+    }), undefined, startTop);
     operation.onEnd(reason => {
       stop();
       if (reason === "reader") this.holdPosition();
     });
-  };
+  }
 
   beginDetails = (suppress: boolean) => {
     const operation = this.lifecycle.begin("details", suppress);

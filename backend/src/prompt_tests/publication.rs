@@ -32,11 +32,12 @@ fn completed_graph_is_published_by_driver() {
     let temp = tempfile::TempDir::new().unwrap();
     let root = temp.path().to_path_buf();
     let mut runtime = Runtime::open(&root).unwrap();
+    let source = crate::fixture::repository(&root).unwrap();
     let config = Config {
         feedback_enabled: false,
         environment: None,
-        repository: String::new(),
-        engine: "fixture".into(),
+        repository: source.to_string_lossy().into_owned(),
+        engine: crate::fixture::ENGINE.into(),
         pi_command: String::new(),
         post_task_review: false,
         isolated_workspaces_enabled: true,
@@ -146,7 +147,7 @@ fn completed_graph_is_published_by_driver() {
             .any(|event| matches!(event.kind, EventKind::PublicationCompleted { .. })),
         "completed phase requires durable publication evidence"
     );
-    let source = root.join("fixture-repository");
+    assert_eq!(replayed.config.as_ref().unwrap().repository, source.to_string_lossy());
     assert!(source.join("first.md").exists());
     assert!(source.join("middle.md").exists());
     assert!(source.join("last.md").exists());

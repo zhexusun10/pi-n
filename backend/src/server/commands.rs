@@ -526,13 +526,16 @@ static COMMANDS: &[Command] = &[
         r.mutate(|command, _| command.edit(edit, target))
     }),
     json("edit_node", ExplicitRun, MUTATE, Input::NodeEdit, Shape::Snapshot, |r| {
-        let target = EditTarget::Node {
-            node: r.arg("node")?,
-            execution_id: r.arg("executionId")?,
-            images: r.arg("images")?,
-            user_turn_offset: r.arg("userTurnOffset")?,
-        };
         let edit = r.branch_edit()?;
+        let node = r.arg("node")?;
+        let images = r.arg("images")?;
+        let target = match (r.arg("executionId")?, r.arg("pendingSequence")?, r.arg("userTurnOffset")?) {
+            (Some(execution_id), None, user_turn_offset) =>
+                EditTarget::Node { node, execution_id, images, user_turn_offset },
+            (None, Some(sequence), None) if edit.version_index.is_none() && sequence <= edit.branch_sequence =>
+                EditTarget::Pending { node, sequence, images },
+            _ => return Err(ApiError::invalid("Invalid node edit selector")),
+        };
         r.mutate(|command, _| command.edit(edit, target))
     }),
     json("reset_workspace", Primary, MUTATE, Input::Empty, Shape::EmptySnapshot, |r| {

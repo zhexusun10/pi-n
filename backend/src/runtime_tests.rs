@@ -1,6 +1,9 @@
 use super::*;
 use tempfile::TempDir;
 
+#[path = "runtime_tests/consistency.rs"]
+mod consistency;
+
 #[path = "runtime_tests/cleanup.rs"]
 mod cleanup;
 

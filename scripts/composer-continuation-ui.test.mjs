@@ -23,7 +23,6 @@ test("empty composer continues without submitting a message; drafts and stop ret
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__composer-continuation`);
     const input = page.locator("textarea");
     const output = page.locator("output");
-    assert.equal(await page.locator(".prompt-box-continuation-risk").count(), 0, "continuation has no additional risk banner");
     const continueButton = page.getByRole("button", { name: "继续当前 Agent（不会追加消息）" });
     await continueButton.click();
     assert.equal(await output.textContent(), "continue");
@@ -165,7 +164,10 @@ test("empty composer continues without submitting a message; drafts and stop ret
     assert.ok(box);
     await play.click();
     await page.evaluate(() => { window.continuationFixture.setWorking(true); window.continuationFixture.resolve(true); });
-    await page.waitForTimeout(100);
+    const stop = page.getByRole("button", { name: "点击打断执行" });
+    await stop.waitFor({ state: "visible" });
+    assert.equal(await stop.isDisabled(), true, "Continue shows Stop, not Send, during the double-click guard");
+    assert.equal(await stop.locator(".prompt-box-stop-icon").count(), 1);
     await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
     assert.equal(await page.locator("output").textContent(), "continue|continue", "a second click must not stop the just-resumed agent");
     await page.mouse.move(0, 0);

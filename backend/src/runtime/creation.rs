@@ -99,7 +99,7 @@ impl Runtime {
         }
         graph.normalize_workspaces(config.isolated_workspaces_enabled);
         Self::validate_feedback_additions(&graph, None, config.feedback_enabled)?;
-        crate::compiler::compile_for_creation(
+        crate::compiler::compile_for_route(
             &graph,
             planning.as_ref().and_then(|p| p.plan_type.as_deref()),
         )

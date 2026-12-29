@@ -1,6 +1,6 @@
 use crate::{
-    engine::{run_pi_scoped, PiRequest},
-    model::{ExecutionFailure, FailureKind},
+    engine::{run_pi_scoped, ExecutionInput, PiRequest},
+    model::{EventKind, ExecutionFailure, FailureKind},
     process_control::{self, OperationControl},
 };
 use std::fmt;
@@ -40,21 +40,51 @@ pub(super) fn output_failure(error: String) -> ExecutionFailure {
     ExecutionFailure::new(FailureKind::Persistence, format!("Cannot persist merger output: {error}"))
 }
 
+#[cfg(not(feature = "fixture"))]
+fn merger_cursor(request: &PiRequest<'_>) -> Result<u64, String> {
+    let session = request.session_id.ok_or("Missing Merger session")?;
+    match crate::session_branch::find_session_file(request.session_dir, session)? {
+        Some((_, mut reader, _)) => crate::session_branch::body_bytes(&mut reader),
+        None => Ok(0),
+    }
+}
+
 // Borrow the reservation published with MergerStarted across all repair turns,
 // including the gap between a continuation's admission and its first launch.
 pub(super) fn run_validated_merger(
     operation: &OperationControl,
     request: PiRequest<'_>,
-    mut output: impl FnMut(String) -> Result<(), String>,
+    mut emit: impl FnMut(EventKind) -> Result<(), String>,
     mut validate: impl FnMut() -> Result<(), ResolutionError>,
 ) -> Result<(), ExecutionFailure> {
+    let ExecutionInput::Text { text: initial, literal_slash } = request.task else {
+        return Err("Invalid Merger opening".into());
+    };
+    let execution = request.binding.execution_id.as_deref().or(request.session_id)
+        .ok_or("Missing Merger identity")?;
     let mut repair = String::new();
     for turn in 0..=MAX_REPAIR_TURNS {
         process_control::check_current_owner_stop_typed()?;
+        // A repair is a new turn, not a retry of the execution's opening.
+        let turn_id = if turn == 0 { execution.to_owned() } else { uuid::Uuid::new_v4().to_string() };
+        #[cfg(not(feature = "fixture"))]
+        let cursor = merger_cursor(&request)?;
+        #[cfg(feature = "fixture")]
+        let cursor = 0;
+        emit(EventKind::MergerInputBound {
+            execution_id: execution.into(),
+            turn_id: uuid::Uuid::parse_str(&turn_id).map_err(|_| "Invalid Merger turn identity")?,
+            session_bytes: cursor,
+        }).map_err(output_failure)?;
+        let mut output = |text| emit(EventKind::Output { execution_id: execution.into(), text });
         let mut output_error = None;
         let result = run_pi_scoped(
             PiRequest {
-                task: if turn == 0 { request.task } else { repair.as_str().into() },
+                task: ExecutionInput::MergerTurn {
+                    text: if turn == 0 { initial } else { repair.as_str() },
+                    literal_slash: turn == 0 && literal_slash,
+                    turn_id: &turn_id,
+                },
                 images: if turn == 0 { request.images } else { None },
                 ..request.clone()
             },
@@ -73,6 +103,11 @@ pub(super) fn run_validated_merger(
         }
         result?;
         process_control::check_current_owner_stop_typed()?;
+        #[cfg(not(feature = "fixture"))]
+        {
+            let session = request.session_id.ok_or("Missing Merger session")?;
+            crate::session_branch::verify_merger_input(request.session_dir, session, &turn_id, cursor)?;
+        }
         match validate() {
             Ok(()) => return process_control::check_current_owner_stop_typed(),
             Err(ResolutionError::Fatal(error)) => return Err(error),

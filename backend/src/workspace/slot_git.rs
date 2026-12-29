@@ -38,7 +38,7 @@ impl Drop for SlotGitGuard {
 
 /// Host-only graph metadata for a physical slot. Its .git, when present,
 /// belongs to the independent native project view, never this graph database.
-pub(super) fn private_slot_layout(path: &Path) -> bool {
+pub(crate) fn private_slot_layout(path: &Path) -> bool {
     path.parent()
         .and_then(Path::parent)
         .is_some_and(crate::workspace_state::is_managed_worktrees_bucket)

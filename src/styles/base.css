@@ -282,7 +282,7 @@ h3 {
   background: var(--bg-canvas);
 }
 
-/* Cut the two inner corners out of the content, not the white sidebar.
+/* Cut the two inner corners out of the content, not the sidebar.
    The native window clips the outer edges, including in maximized mode. */
 .landing-background,
 .main {

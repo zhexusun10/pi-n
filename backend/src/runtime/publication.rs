@@ -2,8 +2,14 @@
 use crate::model::RunPhase;
 use super::*;
 
+mod attempt;
+pub(crate) use attempt::{LiveDelivery, PublicationAttempt, PublicationCommit};
+
 impl Runtime {
     pub(super) fn recover_publication(&mut self) -> Result<(), String> {
+        if let Some(reason) = self.publication_verification() {
+            return Err(reason.to_owned());
+        }
         if self.state.review_graph.is_some() {
             if let Some(mut planning) = self.state.planning.clone() {
                 planning.fail("Backend stopped during post-task Planner review. Saved output is preserved; send a follow-up to continue.");
@@ -74,63 +80,15 @@ impl Runtime {
         Ok(())
     }
 
-    /// A DAG handoff owns only its pinned inputs. Disjoint private
-    /// workers can still be draining when the source writer starts.
-    pub(crate) fn publication_ready(&self, peers_running: bool) -> bool {
-        self.state.phase == RunPhase::Publishing
-            && (!peers_running || self.state.planner_workspaces())
-    }
-
-    /// An error, like success, belongs to a single durable handoff. A
-    /// retry can already own the same Run, repository and set of heads.
-    pub(crate) fn fail_publication_attempt(
-        &mut self, run: &str, start: i64, error: String,
-    ) -> Result<(), String> {
-        if self.state.run_id != run || !self.state.phase.publishing() { return Ok(()); }
-        let publication = self.state.publication.as_ref().ok_or("Missing publication state")?;
-        if self.publication_start(run, publication)? != start { return Ok(()); }
-        self.emit(EventKind::PublicationFailed { error })
-    }
-
-    /// The scheduler freezes the exact inputs before launching the worker.
-    /// A later attempt can reuse the same heads, but not this completion.
-    pub(crate) fn publication_start(
-        &self,
-        run: &str,
-        publication: &crate::model::Publication,
-    ) -> Result<i64, String> {
-        let start = self.state.events.iter().rev().find(|event| matches!(
-            event.kind,
-            EventKind::PublicationStarted { .. } | EventKind::PublicationCompleted { .. }
-                | EventKind::PublicationFailed { .. }
-        )).ok_or("Missing publication start")?;
-        if self.state.run_id != run || !self.state.phase.publishing() || start.sequence <= 0
-            || start.timestamp != publication.started_at || publication.heads.is_empty()
-            || !matches!(&start.kind, EventKind::PublicationStarted { repository, heads }
-                if heads == &publication.heads && repository == &publication.repository)
-            || self.state.publication.as_ref().is_none_or(|current|
-                current.heads != publication.heads || current.repository != publication.repository
-                    || current.started_at != start.timestamp)
-        {
-            return Err("Stale publication worker cannot complete another receipt".into());
-        }
-        Ok(start.sequence)
-    }
-
     fn recovered_delivery_events(&self) -> Result<Vec<EventKind>, String> {
-        let publication = self.state.publication.as_ref().ok_or("Missing publication")?;
-        let repository = Path::new(&publication.repository);
-        if self.state.phase != RunPhase::Publishing || self.is_serial()
-            || self.state.config.as_ref().is_none_or(|config|
-                !crate::path_identity::same_repository_binding(&config.repository, &publication.repository))
-        {
+        if self.state.phase != RunPhase::Publishing {
             return Err("Missing original publication target".into());
         }
-        let run = &self.state.run_id;
-        let start = self.publication_start(run, publication)?;
-        let delivery = crate::graph_merge::RunDelivery::new(&self.root, run, start, publication)?;
+        let attempt = PublicationAttempt::capture(self, &self.state.run_id)?;
+        let publication = &attempt.publication;
+        let repository = Path::new(&publication.repository);
         let branch = self.source_binding().ok_or("Missing original source binding")?.resolve(repository)?;
-        let head = delivery.verify(publication, branch.as_deref())?;
+        let head = attempt.delivery()?.verify(branch.as_deref())?;
         let mut events = vec![EventKind::PublicationCompleted { head }];
         // Handoff normally returns control to the scheduler. Only settle a
         // covered final batch; never start a successor or undo a Stop.
@@ -178,6 +136,7 @@ impl Runtime {
             .publication
             .clone()
             .ok_or("No publication to retry")?;
+        self.validate_publication_target(&publication)?;
         // Heads a completed publication already merged stay out of the retry:
         // the source snapshot carries their files and the published snapshot's
         // Git objects may be reclaimed, so re-merging them would fail forever.
@@ -185,13 +144,7 @@ impl Runtime {
             Some(published_head) => {
                 let heads =
                     Self::undelivered_heads(&self.state.published_heads, &publication.heads);
-                if heads.is_empty()
-                    && self
-                        .state
-                        .batch_handoff
-                        .as_ref()
-                        .is_none_or(|handoff| handoff.recovery_execution_ids.is_empty())
-                {
+                if heads.is_empty() {
                     // Nothing new to deliver: restore the completed phase and mark
                     // the record successful without touching reclaimed Git state.
                     return Ok(vec![EventKind::PublicationCompleted {

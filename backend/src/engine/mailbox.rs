@@ -157,9 +157,11 @@ pub(super) fn rpc_prompt(input: ExecutionInput<'_>) -> std::borrow::Cow<'_, str>
             RpcFrame::Text { text, literal: literal_slash }.encode().into(),
         ExecutionInput::NodeTurn { text, literal_slash, turn_id } =>
             RpcFrame::NodeTurn { text, literal: literal_slash, turn_id }.encode().into(),
-        ExecutionInput::PlannerRework { text, literal_slash, note } =>
-            RpcFrame::PlannerRework { text, literal: literal_slash, note, request_id: None }.encode().into(),
-        ExecutionInput::PlannerReview { text } => RpcFrame::PlannerReview { text }.encode().into(),
+        ExecutionInput::PlannerTurn { text, literal_slash, note, turn_id } =>
+            RpcFrame::PlannerTurn { text, literal: literal_slash, note: note.unwrap_or_default(), turn_id }.encode().into(),
+        ExecutionInput::PlannerReview { text, turn_id } => RpcFrame::PlannerReview { text, turn_id }.encode().into(),
+        ExecutionInput::MergerTurn { text, literal_slash, turn_id } =>
+            RpcFrame::MergerTurn { text, literal: literal_slash, turn_id }.encode().into(),
         ExecutionInput::Feedback { text, delivery_id, turn_id } =>
             RpcFrame::Feedback { text, delivery_id, turn_id }.encode().into(),
         ExecutionInput::Continue => RpcFrame::Continue {}.encode().into(),
@@ -238,7 +240,7 @@ impl InputSlot {
     ) -> Reservation {
         let id = self.lease.id.as_ref();
         let frame = match rework {
-            Some(note) => RpcFrame::PlannerRework { text: instruction, literal, note, request_id: Some(id) },
+            Some(note) => RpcFrame::PlannerRework { text: instruction, literal, note, request_id: id },
             None => RpcFrame::Queue { text: instruction, literal, request_id: id, planner: self.planner },
         };
         let message = frame.encode();

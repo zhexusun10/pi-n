@@ -1,43 +1,64 @@
 //! Merger continuation retains its own process reservation and workspace checks.
-use crate::model::RunPhase;
 use super::*;
+use crate::model::RunPhase;
+
+#[cfg(test)]
+mod tests;
+mod worker;
+use std::path::Path;
+use worker::MergerWorker;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Destination {
+    NodeRepair,
+    PublicationRepair(Option<i64>),
+    DeliveredSource(Option<i64>),
+}
 
 struct MergerTarget {
     previous: Execution,
-    config: Config,
-    exclusions: Vec<String>,
-    session_dir: PathBuf,
-    target_worktree: String,
-    source_direct: bool,
+    destination: Destination,
+    worktree: String,
+    prior_input: Option<(Uuid, u64)>,
+    directory: PathBuf,
 }
 
 impl MergerTarget {
-    fn repair_revision(state: &Snapshot, previous: &Execution) -> ApiResult<usize> {
-        let Some(name) = previous.node.strip_prefix("merge:") else {
-            return Ok(previous.revision);
-        };
+    fn check_node_repair(state: &Snapshot, previous: &Execution) -> ApiResult<()> {
+        if previous.node == "merger" {
+            return Ok(());
+        }
+        let name = previous
+            .node
+            .strip_prefix("merge:")
+            .filter(|name| !name.is_empty())
+            .ok_or("Invalid Merger target")?;
         let target = state
             .nodes
             .get(name)
             .ok_or_else(|| ApiError::conflict("Target node no longer exists in this graph"))?;
         // A retry can fail again at the same revision without invoking another
         // Merger. Check dispatch order for both the node and the physical slot.
-        let owns_conflict = state.events.iter().rev().find_map(|event| match &event.kind {
-            EventKind::MergerStarted { execution } if execution.id == previous.id => Some(true),
-            EventKind::Started { execution, .. }
-                if execution.node == name
-                    || crate::path_identity::same_path(
-                        std::path::Path::new(&execution.worktree),
-                        std::path::Path::new(&previous.worktree),
-                    ) =>
-            {
-                Some(false)
-            }
-            _ => None,
-        });
-        if !matches!(target.status.as_str(), "failed" | "blocked")
-            || target.revision != previous.revision
-            || owns_conflict != Some(true)
+        let owns_slot = state
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::MergerStarted { execution } if execution.id == previous.id => Some(true),
+                EventKind::Started { execution, .. }
+                    if execution.node == name
+                        || crate::path_identity::same_path(
+                            Path::new(&execution.worktree),
+                            Path::new(&previous.worktree),
+                        ) =>
+                {
+                    Some(false)
+                }
+                _ => None,
+            });
+        if target.revision != previous.revision
+            || owns_slot != Some(true)
+            || !state.owns_merger_conflict(name, previous)
             // A removed and re-created target can be blocked at revision
             // one without a newer Started. Its old conflict is retired.
             || state.execution_branch().position(&previous.id).is_none()
@@ -46,10 +67,16 @@ impl MergerTarget {
                 "Target node no longer needs merge repair from this attempt",
             ));
         }
-        Ok(target.revision)
+        Ok(())
     }
 
-    fn select(service: &Service, runtime: &Runtime, previous: &Execution) -> ApiResult<Self> {
+    /// Selection and reservation run the same decision. Git inspection in
+    /// between grants no rights to the workspace or the publication.
+    fn route<'a>(
+        service: &Service,
+        runtime: &'a Runtime,
+        previous: &'a Execution,
+    ) -> ApiResult<(Destination, &'a str)> {
         if service.planning.load(Ordering::SeqCst) {
             return Err(ApiError::conflict("Wait for planning to finish"));
         }
@@ -76,95 +103,93 @@ impl MergerTarget {
                 "A newer merger attempt already exists for this node",
             ));
         }
-        Self::repair_revision(&runtime.state, previous)?;
+        Self::check_node_repair(&runtime.state, previous)?;
         // The publication writer/materializer owns the source directory
         // while its phase is active; never start a second writer there.
-        if previous.node == "merger"
-            && runtime.state.phase.publishing()
-        {
+        if previous.node == "merger" && runtime.state.phase.publishing() {
             return Err(ApiError::conflict(
                 "Wait for publication to finish before messaging the merger",
             ));
         }
-        let config = runtime.state.effective_config().ok_or("Missing config")?;
-        let source_direct = previous.node == "merger"
-            && runtime
+        let destination = if previous.node != "merger" {
+            Destination::NodeRepair
+        } else {
+            let boundary = runtime.publication_transition().map(|event| event.sequence);
+            if runtime
                 .state
                 .publication
                 .as_ref()
-                .is_some_and(|publication| publication.status == "completed");
-        // A completed intermediate batch-handoff Merger (or one superseded by
-        // a later revision that cleared `publication`) must not re-open its
-        // stale private publication checkout.
-        if previous.node == "merger"
-            && previous.status == "completed"
-            && !source_direct
-            && runtime.state.phase != RunPhase::PublicationFailed
-        {
-            return Err(ApiError::conflict(
-                "This publication merger has already settled and can no longer be continued",
-            ));
-        }
-        let target_worktree = if source_direct {
-            config.repository.clone()
-        } else {
-            previous.worktree.clone()
+                .is_some_and(|p| p.status == "completed")
+            {
+                Destination::DeliveredSource(boundary)
+            } else if previous.status == "completed"
+                && runtime.state.phase != RunPhase::PublicationFailed
+            {
+                return Err(ApiError::conflict(
+                    "This publication merger has already settled and can no longer be continued",
+                ));
+            } else {
+                Destination::PublicationRepair(boundary)
+            }
         };
-        if !std::path::Path::new(&target_worktree).is_dir() {
+        let worktree = match destination {
+            Destination::DeliveredSource(_) => {
+                &runtime
+                    .state
+                    .config
+                    .as_ref()
+                    .ok_or("Missing config")?
+                    .repository
+            }
+            _ => &previous.worktree,
+        };
+        let path = Path::new(worktree);
+        if !path.is_dir() {
             return Err("Merger workspace is no longer available".into());
         }
-        if runtime.path_is_running(std::path::Path::new(&target_worktree)) {
+        if runtime.path_is_running(path) {
             return Err(ApiError::conflict(
                 "This workspace is currently in use; wait for it to finish",
             ));
         }
-        // Retain Pi history; a delivered publication returns to source,
-        // whereas failed repair stays private. The new native execution
-        // identity keeps the continued conversation steerable.
-        let session_dir = if runtime
-            .root
-            .join("mergers")
-            .join(&previous.session_id)
-            .is_dir()
-        {
-            runtime.root.join("mergers").join(&previous.session_id)
-        } else {
-            runtime.root.join("mergers").join(&previous.id)
-        };
-        let exclusions = runtime.exclusions()?;
+        Ok((destination, worktree))
+    }
+
+    fn select(service: &Service, runtime: &Runtime, previous: &Execution) -> ApiResult<Self> {
+        let (destination, worktree) = Self::route(service, runtime, previous)?;
+        // An execution can contain several validation repairs. Only its final
+        // committed input can identify the context for an explicit follow-up.
+        let prior_input = runtime.state.events.iter().rev().find_map(|event| match &event.kind {
+            EventKind::MergerInputBound { execution_id, turn_id, session_bytes } if execution_id == &previous.id =>
+                Some((*turn_id, *session_bytes)),
+            _ => None,
+        });
         Ok(Self {
-            previous: previous.clone(),
-            config,
-            exclusions,
-            session_dir,
-            target_worktree,
-            source_direct,
+            prior_input,
+            directory: runtime.root.join("mergers").join(&previous.session_id),
+            previous: previous.clone_without_output(),
+            destination,
+            worktree: worktree.to_owned(),
         })
     }
 
     fn execution(&self) -> ApiResult<Execution> {
-        let Self {
-            previous,
-            target_worktree,
-            source_direct,
-            ..
-        } = self;
-        let id = Uuid::new_v4().to_string();
-        // A successful publication may reclaim the temporary snapshot at any
-        // moment, so a plain folder whose snapshot vanished resolves to no
-        // `before` commit instead of failing the continuation request.
-        let before = if *source_direct {
-            String::new()
-        } else {
-            merger_continuation_before(std::path::Path::new(target_worktree))?
+        let previous = &self.previous;
+        let before = match self.destination {
+            Destination::DeliveredSource(_) => String::new(),
+            _ => {
+                let path = Path::new(&self.worktree);
+                crate::workspace::check_private_slot(path)?;
+                merger_continuation_before(path)?
+            }
         };
         Ok(Execution {
-            id,
+            id: Uuid::new_v4().to_string(),
             node: previous.node.clone(),
             revision: previous.revision,
             attempt: previous.attempt + 1,
             session_id: previous.session_id.clone(),
-            worktree: target_worktree.clone(),
+            worktree: self.worktree.clone(),
             before,
             workspace_lineage: previous.workspace_lineage.clone(),
             after: None,
@@ -181,79 +206,53 @@ impl MergerTarget {
     }
 
     fn reserve(
-        &self,
+        self,
         service: &Arc<Service>,
-        input: &Input,
-        execution: &mut Execution,
-    ) -> ApiResult<(String, crate::process_control::OperationControl, CapturedSnapshot)> {
-        let Self {
-            previous,
-            source_direct,
-            target_worktree,
-            ..
-        } = self;
+        input: Input,
+    ) -> ApiResult<(MergerWorker, CapturedSnapshot)> {
+        let execution = self.execution()?;
+        // Read outside the Run lock, then revalidate the selected execution.
+        // An explicit repair supplies a new input; it cannot silently start
+        // over a lost or contradictory writer.
+        if let Some((turn, cursor)) = self.prior_input {
+            #[cfg(not(feature = "fixture"))]
+            crate::session_branch::verify_merger_input(
+                &self.directory, &self.previous.session_id, &turn.to_string(), cursor,
+            ).map_err(ApiError::conflict)?;
+            #[cfg(feature = "fixture")]
+            let _ = (turn, cursor);
+        }
         let mut runtime = input.runtime(service)?;
-        if service.planning.load(Ordering::SeqCst) {
-            return Err(ApiError::conflict("Wait for planning to finish"));
-        }
-        if runtime.result_writer_active() {
-            return Err(ApiError::conflict(
-                "Wait for the published result to finish before messaging the merger",
-            ));
-        }
-        if runtime
+        let previous = &self.previous;
+        let live = runtime
             .state
             .mergers
             .iter()
-            .rev()
-            .find(|m| m.node == previous.node)
-            .is_some_and(|latest| latest.id != previous.id)
+            .find(|m| m.id == previous.id && m.node == previous.node)
+            .ok_or_else(|| ApiError::conflict("Merger execution no longer belongs to this Run"))?;
+        let (destination, worktree) = Self::route(service, &runtime, live)?;
+        if destination != self.destination
+            || worktree != self.worktree
+            || live.session_id != previous.session_id
+            || live.revision != previous.revision
+            || live.attempt != previous.attempt
+            || live.status != previous.status
+            || live.worktree != previous.worktree
         {
             return Err(ApiError::conflict(
-                "A newer merger attempt already exists for this node",
+                "Merger target changed while preparing the continuation",
             ));
         }
-        // Re-check under the Run lock: publication may have started and a
-        // scheduled execution may have claimed the workspace meanwhile.
-        if previous.node == "merger"
-            && runtime.state.phase.publishing()
-        {
-            return Err(ApiError::conflict(
-                "Wait for publication to finish before messaging the merger",
-            ));
-        }
-        let now_source_direct = previous.node == "merger"
-            && runtime
-                .state
-                .publication
-                .as_ref()
-                .is_some_and(|publication| publication.status == "completed");
-        if now_source_direct != *source_direct {
-            return Err(ApiError::conflict(
-                "Publication state changed while messaging the merger",
-            ));
-        }
-        if previous.node == "merger"
-            && previous.status == "completed"
-            && !now_source_direct
-            && runtime.state.phase != RunPhase::PublicationFailed
-        {
-            return Err(ApiError::conflict(
-                "This publication merger has already settled and can no longer be continued",
-            ));
-        }
-        if runtime.path_is_running(std::path::Path::new(target_worktree)) {
-            return Err(ApiError::conflict(
-                "This workspace is currently in use; wait for it to finish",
-            ));
-        }
-        // The node or its directory may have been retried since selection.
-        execution.revision = Self::repair_revision(&runtime.state, previous)?;
+        let config = runtime.state.effective_config().ok_or("Missing config")?;
+        let exclusions = runtime.exclusions()?;
+        let session_dir = self.directory;
         let (owner, reservation) = reserve_merger_continuation(&input.run_id, &execution.id)?;
         // Persist the opening in the same transaction as the new writer.
         // A failed append must leave neither a ghost attempt nor a receipt.
         runtime.emit_outputs(vec![
-            EventKind::MergerStarted { execution: execution.clone() },
+            EventKind::MergerStarted {
+                execution: execution.clone(),
+            },
             EventKind::MergerContinued {
                 execution_id: execution.id.clone(),
                 previous_execution_id: previous.id.clone(),
@@ -263,7 +262,17 @@ impl MergerTarget {
                 images: input.images.clone(),
             },
         ])?;
-        Ok((owner, reservation, runtime.capture_snapshot()))
+        let worker = MergerWorker {
+            owner,
+            reservation,
+            previous: self.previous,
+            execution,
+            input,
+            config,
+            session_dir,
+            exclusions,
+        };
+        Ok((worker, runtime.capture_snapshot()))
     }
 }
 
@@ -276,7 +285,10 @@ impl Input {
     ) -> ApiResult<CapturedSnapshot> {
         let target = {
             let runtime = self.runtime(service)?;
-            let previous = runtime.state.mergers.iter()
+            let previous = runtime
+                .state
+                .mergers
+                .iter()
                 .find(|m| m.id == previous_id && m.node == node)
                 .ok_or_else(|| ApiError::missing("Merger execution not found in this Run"))?;
             // A retry remains valid after the new writer has already settled.
@@ -285,104 +297,8 @@ impl Input {
             }
             MergerTarget::select(service, &runtime, previous)?
         };
-        let mut execution = target.execution()?;
-        let (merger_owner, reservation, snapshot) = target.reserve(service, &self, &mut execution)?;
-        let id = execution.id.clone();
-        let MergerTarget { previous, config, exclusions, session_dir, .. } = target;
-        let Input { run_id, instruction: worker_instruction, images: worker_images, literal_slash, .. } = self;
-        let worker_service = service.clone();
-        let worker_execution = execution;
-        let worker_previous = previous;
-        let worker_config = config;
-        let spawned =
-            thread::Builder::new()
-                .name("pi-n-merger".into())
-                .spawn(move || {
-                    let mut terminal = None;
-                    let result = crate::process_control::with_owner(&merger_owner, || {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            crate::graph_merge::continue_merger_for_node_scoped(
-                                &reservation,
-                                &worker_previous,
-                                &worker_execution,
-                                crate::engine::ExecutionInput::Text { text: &worker_instruction, literal_slash },
-                                worker_images.as_deref(),
-                                &worker_config,
-                                &session_dir,
-                                Some(&run_id),
-                                &exclusions,
-                                |event| {
-                                    // Output commits synchronously. The terminal event
-                                    // also releases the workspace to the next job, so
-                                    // hold it until the private Git view has closed.
-                                    if matches!(event, EventKind::MergerFinished { .. } | EventKind::MergerFailed { .. }) {
-                                        terminal = Some(event);
-                                        return Ok(());
-                                    }
-                                    worker_service.commit_worker(|runtime| {
-                                        if runtime.state.run_id != run_id {
-                                            return Err("Run changed during merger continuation".into());
-                                        }
-                                        runtime.emit(event)
-                                    })
-                                },
-                            )
-                        }))
-                        .unwrap_or_else(|_| Err("Merger continuation worker panicked".into()))
-                    });
-                    drop(reservation);
-                    finish_merger(&worker_service, &run_id, &worker_execution.id, terminal, result);
-                });
-        if let Err(error) = spawned {
-            let message = format!("Cannot start merger worker: {error}");
-            finish_merger(service, &snapshot.run_id, &id, None,
-                Err(ExecutionFailure::new(FailureKind::SessionStart, message.clone())));
-            return Err(ApiError::internal(message));
-        }
+        let (worker, snapshot) = target.reserve(service, self)?;
+        worker.launch(service)?;
         Ok(snapshot)
-    }
-}
-
-/// The terminal event may unblock a repaired node. Reserve its driver before
-/// a concurrent reload can recover the queued work as interrupted.
-fn finish_merger(
-    service: &Arc<Service>,
-    run: &str,
-    id: &str,
-    terminal: Option<EventKind>,
-    result: Result<(), ExecutionFailure>,
-) {
-    let Ok(mut runtime) = service.runtime.lock() else { return };
-    if runtime.state.run_id != run
-        || !runtime.state.mergers.iter().any(|m| m.id == id && m.status == "running")
-    {
-        return;
-    }
-    let failed = |error| EventKind::MergerFailed {
-        execution_id: id.to_owned(),
-        error,
-        output_bytes: 0,
-        metrics: None,
-    };
-    // Filesystem setup errors and panics can precede the terminal callback.
-    let event = match (result, terminal) {
-        (Err(_), Some(event @ EventKind::MergerFailed { .. })) => event,
-        (Err(error), _) => failed(error),
-        (Ok(()), Some(event)) => event,
-        (Ok(()), None) => failed("Merger returned without a terminal event".into()),
-    };
-    let (committed, save) = runtime.defer_sidecar(|runtime| {
-        runtime.emit(event).or_else(|error| {
-            runtime.emit(failed(ExecutionFailure::new(FailureKind::Persistence, error)))
-        })
-    });
-    if let Err(error) = committed {
-        eprintln!("[Pi^n] [Merger] Cannot persist continuation result: {error}");
-        drop(runtime);
-    } else {
-        drive_locked(service, runtime);
-    }
-    if let Err(error) = save.flush() {
-        eprintln!("[Pi^n] Cannot persist file-change summary: {error}");
     }
 }

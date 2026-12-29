@@ -299,7 +299,9 @@ sys.stdin.read()
                     role: crate::engine::PiRole::Planner,
                     config: &config,
                     cwd: &root,
-                    task: "goal".into(),
+                    task: crate::engine::ExecutionInput::PlannerTurn {
+                        text: "goal", literal_slash: false, note: None, turn_id: &plan,
+                    },
                     session_dir: &session,
                     extension: None,
                     tools: None,
@@ -418,7 +420,9 @@ fn delivery_identity_sdk_branch_contract() {
         role: PiRole::Planner,
         config: &config,
         cwd: Path::new(&config.repository),
-        task: "goal".into(),
+        task: crate::engine::ExecutionInput::PlannerTurn {
+            text: "goal", literal_slash: false, note: None, turn_id: &plan,
+        },
         session_dir: &root.join("planner-sessions").join(&run),
         session_id: Some(&run),
         extension: None,
@@ -463,6 +467,9 @@ fn delivery_identity_sdk_branch_contract() {
         send(recalled, "followUp", "recall me");
         send(edit, "followUp", "repeat");
         send(suffix, "followUp", "abandon me");
+        // Submission is not queue authority. Wait for Pi's own receipt.
+        wait_until(|| DeliveryTarget::Planner(plan.as_str()).request(recalled)
+            .status(&service.runtime.lock().unwrap().state) == Some(DeliveryStatus::Queued));
         let removed = dispatch(&service, "composer_command", json!({
             "operation":"withdraw", "runId":run, "planningId":plan,
             "requestId":Uuid::new_v4().to_string(), "queuedMessageId":recalled,

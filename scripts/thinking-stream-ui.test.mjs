@@ -921,7 +921,7 @@ test("thinking cards keep empty blocks with an explanation and backfill text in 
       const card = view.locator(".thinking-card").first();
       await card.waitFor();
       assert.match(await card.getAttribute("class"), /settled/);
-      assert.equal(await view.locator(".thinking-shimmer, .thinking-empty").count(), 0);
+      assert.equal(await view.locator(".thinking-shimmer").count(), 0);
       // The empty block keeps its card and explains the missing text when opened.
       if (!(await card.locator(".thinking-card-body").count()))
         await card.locator(".thinking-card-header").click();
@@ -929,10 +929,7 @@ test("thinking cards keep empty blocks with an explanation and backfill text in 
       if (index === 1) await card.locator(".thinking-card-header").click();
     }
     await update("thinking_start", 1);
-    for (const view of views) {
-      await view.locator(".thinking-shimmer").waitFor();
-      assert.equal(await view.locator(".thinking-empty").count(), 0);
-    }
+    for (const view of views) await view.locator(".thinking-shimmer").waitFor();
     await update("thinking_end", 1, { content: "End-only summary 中文🚀" });
     await update("thinking_start", 2);
     await update("thinking_delta", 2, { delta: "Normalized " });
@@ -946,7 +943,7 @@ test("thinking cards keep empty blocks with an explanation and backfill text in 
       const view = views[i];
       assert.equal(await view.locator(".thinking-card").count(), 3);
       assert.equal(await view.locator(".thinking-card.settled").count(), 3);
-      assert.equal(await view.locator(".thinking-shimmer, .thinking-empty").count(), 0);
+      assert.equal(await view.locator(".thinking-shimmer").count(), 0);
       assert.equal(await view.locator("[data-transcript-id]").first().getAttribute("data-transcript-id"), ids[i]);
       for (const [index, text] of ["Backfilled first summary", "End-only summary 中文🚀", "Normalized final summary"].entries()) {
         const card = view.locator(".thinking-card").nth(index);
@@ -1017,7 +1014,7 @@ test("completed thinking stays visible and copyable through empty or replacement
         assert.equal(await card.locator("xpath=ancestor::*[@data-transcript-id][1]").getAttribute("data-transcript-id"), ids[i]);
         await card.locator(".thinking-card-header").click();
         await card.locator(".thinking-card-body", { hasText: captured }).waitFor();
-        assert.equal(await view.locator(".thinking-empty, .thinking-shimmer").count(), 0);
+        assert.equal(await view.locator(".thinking-shimmer").count(), 0);
         await card.locator(".thinking-copy-btn").click();
         assert.equal(await page.evaluate(() => window.audit.copied.at(-1)), captured);
       }
@@ -1030,7 +1027,6 @@ test("completed thinking stays visible and copyable through empty or replacement
       const empty = view.locator(".thinking-card").nth(2);
       await empty.waitFor();
       assert.match(await empty.getAttribute("class"), /settled/);
-      assert.equal(await view.locator(".thinking-empty").count(), 0);
       assert.equal(await view.locator(".thinking-card").count(), 3);
       if (!(await empty.locator(".thinking-card-body").count()))
         await empty.locator(".thinking-card-header").click();

@@ -386,7 +386,7 @@
 .initial-query-scroll::after {
   content: "";
   display: block;
-  height: var(--cards-transition-tail-room, 0px);
+  height: var(--latest-tail-room, var(--cards-transition-tail-room, 0px));
 }
 
 .initial-query-scroll > * + * {

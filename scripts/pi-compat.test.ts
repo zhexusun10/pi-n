@@ -859,6 +859,33 @@ test('node turn receipts survive extension rewrites, reject duplicate turns and 
   assert.doesNotMatch(JSON.stringify(requests), /piNTurnId|pi-n-v1:/);
 });
 
+for (const role of ['planner', 'merger'] as const)
+test(`${role} binds only its own opening receipt and never exposes the turn ID`, async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
+  const previous = process.env.PI_N_MODE;
+  process.env.PI_N_MODE = role;
+  t.after(() => { if (previous === undefined) delete process.env.PI_N_MODE; else process.env.PI_N_MODE = previous; });
+  const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [createWorkspacePolicy()] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const turnId = crypto.randomUUID();
+  const input = { text: 'identical', literal: true, turnId };
+  const planner = mailboxFrame({ kind: 'plannerTurn', note: '', ...input });
+  const merger = mailboxFrame({ kind: 'mergerTurn', ...input });
+  const [own, foreign] = role === 'planner' ? [planner, merger] : [merger, planner];
+  const requests: unknown[] = [];
+  h.setResponses([async ({ messages }) => { requests.push(messages); return fauxAssistantMessage('done'); }]);
+  await assert.rejects(h.session.prompt(foreign, { source: 'rpc' }), /Invalid/);
+  await assert.rejects(h.session.prompt(own, queueOptions()), /Invalid/);
+  await h.session.prompt(own, { source: 'rpc' });
+  await assert.rejects(h.session.prompt(own, { source: 'rpc' }), /already delivered|Invalid Merger turn binding/);
+  const users = h.sessionManager.getBranch().flatMap(e => e.type === 'message' && e.message.role === 'user' ? [e.message] : []);
+  assert.deepEqual(users.map(m => Reflect.get(m, 'piNTurnId')), [turnId]);
+  assert.equal(requests.length, 1);
+  assert.ok(!JSON.stringify(requests).includes(turnId));
+});
+
 test('execution v1 feedback survives replacement but never escapes to the provider or another turn', async t => {
   const { createHarness } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
@@ -905,8 +932,9 @@ test('Planner context is bound to the admitted opening or queued message and can
   t.after(() => { if (previous === undefined) delete process.env.PI_N_MODE; else process.env.PI_N_MODE = previous; });
   const id = '11111111-1111-4111-8111-111111111111';
   const rework = (requestId: string | null, note = '补充说明') =>
-    mailboxFrame({ kind: 'plannerRework', literal: false, requestId, note, text: 'same' });
-  const review = mailboxFrame({ kind: 'plannerReview', text: 'same' });
+    mailboxFrame(requestId === null ? { kind: 'plannerTurn', literal: false, turnId: id, note, text: 'same' }
+      : { kind: 'plannerRework', literal: false, requestId, note, text: 'same' });
+  const review = mailboxFrame({ kind: 'plannerReview', text: 'same', turnId: id });
   process.env.PI_N_MODE = 'node';
   const node = await createHarness({ host: { transport: 'mailbox' } });
   t.after(node.cleanup);
@@ -975,8 +1003,8 @@ test(`native Pi extension and Planner guidance follow actual admission: ${route}
     return fauxAssistantMessage('done');
   }));
   const results: string[] = [];
-  await h.session.prompt(mailboxFrame({ kind: 'plannerRework', text: route === 'input' ? 'hello' : '/sample hello', literal: false,
-    requestId: null, note: 'context' }), { source: 'rpc', preflightResult: value => results.push(value) });
+  await h.session.prompt(mailboxFrame({ kind: 'plannerTurn', text: route === 'input' ? 'hello' : '/sample hello', literal: false,
+    turnId: crypto.randomUUID(), note: 'context' }), { source: 'rpc', preflightResult: value => results.push(value) });
   release.resolve();
   await ended.promise;
   await h.session.waitForIdle();
@@ -1000,8 +1028,8 @@ test('Planner guidance survives deferred extension dispatch during agent_settled
     pi.on('agent_settled', async () => {
       if (submitted) { done.resolve(); return; }
       submitted = true;
-      await h.session.prompt(mailboxFrame({ kind: 'plannerRework', text: '/sample hello', literal: false,
-        requestId: null, note: 'context' }), { source: 'rpc' });
+      await h.session.prompt(mailboxFrame({ kind: 'plannerTurn', text: '/sample hello', literal: false,
+        turnId: crypto.randomUUID(), note: 'context' }), { source: 'rpc' });
     });
     pi.registerCommand('sample', { handler: async args => { pi.sendUserMessage('expanded ' + args); } });
   }] });
@@ -1222,7 +1250,7 @@ test('Home reservation rollback preserves queued input order, images and the cal
     const reported: string[] = [];
     const options = { source: 'rpc' as const, preflightResult: (status: string) => reported.push(status) };
     h.setResponses([fauxAssistantMessage('ok')]);
-    const start = () => gate.resume(options, { kind: 'prepared' });
+    const start = () => gate.resume(options, { kind: 'prepared', turnId: crypto.randomUUID() });
     const running = start();
     await assert.rejects(start(), /admitted/);
     await Promise.all([running, next]);

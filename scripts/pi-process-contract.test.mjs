@@ -326,16 +326,15 @@ test('pi-trim transforms actual provider requests for every role without removin
   const opaqueUser = `${identity}\n<docs>\nPi documentation (read only in user content)\n</docs>`;
   const text = content => typeof content === 'string' ? content : (content ?? []).map(block => block.text ?? '').join('\n');
   await withProviderAudit('pi-trim-audit', () => ({ content: 'audit complete' }), async ({ directory, agent, global, run, requests, serverErrors }) => {
-    for (const role of ['partition', 'planner', 'node', 'merger']) {
+    for (const role of ['planner', 'node', 'merger']) {
       const args = role === 'node' ? ['--approve'] : role === 'planner' ? ['--no-approve']
         : ['--no-extensions', '--no-skills'];
       const custom = `<role_policy>\n${role} instructions remain intact\n<docs>\nProject documentation\n</docs>\n</role_policy>`;
-      if (role === 'partition' || role === 'planner') {
+      if (role === 'planner') {
         const promptFile = join(directory, `${role}-prompt.md`);
         writeFileSync(promptFile, custom);
         args.push('--system-prompt', promptFile);
       }
-      if (role === 'partition') args.push('--no-tools');
       const addendum = 'Resolve the current Git merge conflicts. Preserve valid changes. Do not modify unrelated files.';
       if (role === 'merger') {
         const file = join(directory, 'merger-addendum.md');
@@ -350,7 +349,7 @@ test('pi-trim transforms actual provider requests for every role without removin
       const body = requests[before];
       const system = body.messages.filter(message => message.role === 'system').map(message => text(message.content)).join('\n');
       assert.ok(body.messages.some(message => message.role === 'user' && text(message.content) === user), `${role}: preserve user text`);
-      if (role === 'partition' || role === 'planner') assert.ok(system.includes(custom), `${role}: preserve role policy and nested docs`);
+      if (role === 'planner') assert.ok(system.includes(custom), `${role}: preserve role policy and nested docs`);
       else {
         assert.ok(system.includes('You are a coding assistant.'), `${role}: trim Pi identity; provider roles=${body.messages.map(message => message.role)}\n${system}`);
         assert.ok(!system.includes(identity), `${role}: no Pi identity in provider system prompt`);
@@ -363,8 +362,7 @@ test('pi-trim transforms actual provider requests for every role without removin
       }
       if (role === 'merger') assert.ok(system.includes(addendum), 'preserve conflict-repair instructions');
       const tools = body.tools?.map(tool => tool.function.name) ?? [];
-      if (role === 'partition') assert.deepEqual(tools, []);
-      else assert.ok(tools.includes('read') && tools.includes('bash'), `${role}: retain provider tool schemas`);
+      assert.ok(tools.includes('read') && tools.includes('bash'), `${role}: retain provider tool schemas`);
       assert.ok(events.some(event => event.type === 'message_end' && event.message?.role === 'assistant' &&
         event.message.content.some(part => part.type === 'text' && part.text === 'audit complete')), `${role}: request completes successfully`);
     }
@@ -1269,9 +1267,9 @@ test('bundled /goal rechecks a Direct or Planner task before settling', { timeou
       requests.length = 0;
       const turnId = '12345678-1234-4123-8123-123456789abc';
       const message = role === 'node' ? EXECUTION.prefix + JSON.stringify({ kind: 'nodeTurn', turnId, text, literal: false })
-        : !context ? text : EXECUTION.prefix + JSON.stringify(context.kind === 'review'
-        ? { kind: 'plannerReview', text }
-        : { kind: 'plannerRework', note, text, literal: !goal, requestId: null });
+        : EXECUTION.prefix + JSON.stringify(context?.kind === 'review'
+        ? { kind: 'plannerReview', text, turnId }
+        : { kind: 'plannerTurn', note: context?.note ?? '', text, literal: !goal, turnId });
       const users = [], responses = [];
       const sessions = join(directory, 'sessions-' + name);
       mkdirSync(sessions);
@@ -1303,7 +1301,7 @@ test('bundled /goal rechecks a Direct or Planner task before settling', { timeou
       assert.equal(saved.message.content[0].text, text);
       assert.deepEqual(saved.message.piNPlannerContext, context, name);
       assert.equal(saved.message.piNGoal, goal ? true : undefined, name);
-      assert.equal(saved.message.piNTurnId, role === 'node' ? turnId : undefined, name);
+      assert.equal(saved.message.piNTurnId, turnId, name);
       assert.deepEqual(responses, ['started'], stderr);
       assert.equal(requests.length, goal ? 2 : 1, name + ': ' + stderr);
       for (const messages of requests) {
@@ -1393,14 +1391,14 @@ test('bundled continuity recovers capped provider turns only while selected for 
     } } }));
     for (const [role, enabled, noExtensions] of [
       ['planner', true, false], ['node', true, false], ['planner', false, false], ['node', false, false],
-      ['node', true, false], ['node', true, true], ['partition', true, true], ['merger', true, true],
+      ['node', true, true], ['merger', true, true],
       ['merger', true, false], ['merger', false, false],
     ]) {
       writeFileSync(join(agent, 'extensions.json'), JSON.stringify({ overrides: { 'npm:pi-continuity': enabled } }));
       requests.length = 0;
       const events = await run(role, noExtensions);
       assert.deepEqual(serverErrors, []);
-      const recover = enabled && !noExtensions && (role === 'planner' || role === 'node' || role === 'merger');
+      const recover = enabled && !noExtensions;
       assert.equal(requests.length, recover ? 2 : 1, `${role}: selected=${enabled}, noExtensions=${noExtensions}`);
       const assistants = events.filter(event => event.type === 'message_end' && event.message?.role === 'assistant');
       assert.equal(assistants.at(-1)?.message.stopReason, recover ? 'stop' : 'length');

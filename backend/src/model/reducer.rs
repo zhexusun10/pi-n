@@ -42,6 +42,27 @@ pub(crate) fn project_event(state: &mut Snapshot, event: &Event) -> bool {
     changed
 }
 
+/// Opening-turn cuts and unstarted edits both replace the task in the IR.
+/// Keep the derived plan (including task-dependent warnings) in sync on replay.
+fn apply_task(state: &mut Snapshot, id: &str, task: &str) {
+    if let Some(node) = state.graph.nodes.iter_mut().find(|node| node.id == id) {
+        task.clone_into(&mut node.task);
+        state.plan = crate::compiler::compile_for_route(&state.graph, state.plan_type.as_deref()).ok();
+    }
+}
+
+impl NodeState {
+    /// Both manual resolution and a successful Merger repair the input of
+    /// one writer. Only Finished can compare its result to baseline_head.
+    fn resume_after_resolution(&mut self, standalone: bool) {
+        self.status = "dirty".into();
+        self.error = None;
+        self.failure_kind = None;
+        self.revision += 1;
+        self.source_direct_recovery = standalone;
+    }
+}
+
 fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
     // A worker can drain after an ancestor invalidated its inputs. Record
     // the attempt's terminal history, but never update the newer node or
@@ -146,7 +167,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             state.planning = planning.clone();
             // The committed topology replaces the provisional draft.
             state.preview_graph = None;
-            state.plan = crate::compiler::compile_for_creation(
+            state.plan = crate::compiler::compile_for_route(
                 graph, planning.as_ref().and_then(|p| p.plan_type.as_deref()),
             ).ok();
             state.nodes = graph
@@ -162,7 +183,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 if let Some(imgs) = images.as_ref().filter(|imgs| !imgs.is_empty()) {
                     // Imported Direct branches have no Planner summary at Created.
                     if state.plan.is_none() {
-                        state.plan = crate::compiler::compile_for_creation(&state.graph, Some(plan_type)).ok();
+                        state.plan = crate::compiler::compile_for_route(&state.graph, Some(plan_type)).ok();
                     }
                     if let Some(node) = state.nodes.get_mut("task") {
                         node.instruction_images = Some(imgs.clone());
@@ -234,10 +255,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             state.apply_graph_revision(Some(graph), invalidated, source_head.as_deref());
         }
         EventKind::NodeTaskUpdated { node, task } => {
-            if let Some(target) = state.graph.nodes.iter_mut().find(|item| item.id == *node) {
-                target.task = task.clone();
-            }
-            state.plan = crate::compiler::compile(&state.graph, true).ok();
+            apply_task(state, node, task);
         }
         EventKind::DraftEdited { graph, config, invalidated } => {
             // Store admission requires an explicit list, even when empty.
@@ -402,6 +420,9 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             }
             node.status = "running".into();
             node.error = None;
+            // A real repair can leave writes even if it fails. In contrast,
+            // an ordinary follow-up invalidates its consumers at Finished.
+            let replaces_input = dag && !standalone && !node.retains_graph_result();
             if *fresh_restart {
                 // A from-zero execution starts a new Pi session in this
                 // workspace: the node's prior attempts belong to a dead
@@ -428,9 +449,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                     continue;
                 }
                 if let Some(node) = state.nodes.get_mut(&name) {
-                    // Even a failed repair can leave writes. Withdrawing a
-                    // different ancestor's review cannot restore this input.
-                    if dag && !standalone {
+                    if replaces_input {
                         node.feedback_was_completed = false;
                     }
                     if node.dependency_blocked() {
@@ -455,6 +474,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
         | EventKind::NodeInputObserved { .. }
         | EventKind::NodeInputDeferred { .. }
         | EventKind::SteersWithdrawn { .. }
+        | EventKind::MergerInputBound { .. }
         | EventKind::MergerContinued { .. }
         | EventKind::QueueWithdrawalRecorded { .. } => {}
         EventKind::NodeMessaged { node, .. } => {
@@ -741,11 +761,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             node.failure_kind = Some(error.kind());
             node.error = Some(error.as_str().into());
         }
-        EventKind::WorkspaceResolved {
-            execution_id,
-            head,
-            nodes,
-        } => {
+        EventKind::WorkspaceResolved { execution_id, head, .. } => {
             let execution = state
                 .executions
                 .iter_mut()
@@ -753,39 +769,19 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 .unwrap();
             execution.status = "resolved".into();
             execution.completed_at = Some(event.timestamp);
-            let target = execution.node.clone();
-            for name in nodes {
-                let never_executed = !state
-                    .executions
-                    .iter()
-                    .any(|execution| execution.node == *name);
-                let node = state.nodes.get_mut(name).unwrap();
-                let unstarted = name != &target
-                    && (node.status == "waiting" || (node.status == "blocked" && never_executed));
-                node.status = if unstarted { "waiting" } else { "dirty" }.into();
-                node.error = None;
-                node.head = if *name == target {
-                    Some(head.clone())
-                } else {
-                    None
-                };
-                if !unstarted {
-                    node.revision += 1;
+            let node = state.nodes.get_mut(&execution.node).unwrap();
+            node.resume_after_resolution(state.standalone_execution_ids.contains(execution_id));
+            node.head = Some(head.clone());
+            if let Some(input) = &mut node.feedback_workspace {
+                // A batch is composed in a separate target slot. Its
+                // sender commits remain immutable recovery evidence.
+                if input.additional_sources.is_empty() {
+                    input.head = head.clone();
                 }
-                if *name == target {
-                    node.source_direct_recovery = state.standalone_execution_ids.contains(execution_id);
-                    if let Some(input) = &mut node.feedback_workspace {
-                        // A batch is composed in a separate target slot. Its
-                        // sender commits remain immutable recovery evidence.
-                        if input.additional_sources.is_empty() {
-                            input.head = head.clone();
-                        }
-                    } else if !node.human_instruction {
-                        node.instruction.clear();
-                        node.instruction_images = None;
-                        node.edit_execution_id = None;
-                    }
-                }
+            } else if !node.human_instruction {
+                node.instruction.clear();
+                node.instruction_images = None;
+                node.edit_execution_id = None;
             }
             // Resolving this private preparation does not settle or replace
             // a different branch's failed handoff. Retry owns its exact heads.
@@ -827,8 +823,24 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             images,
             workspace,
             source_direct,
+            replaces_sequence,
             ..
         } => {
+            if let Some(sequence) = replaces_sequence {
+                // The original intervention already scheduled this turn. Do
+                // not invalidate its workspace, clear a pause or enqueue twice.
+                let Some(node) = state.nodes.get_mut(target) else { return false };
+                let [pending] = node.pending_messages.as_mut_slice() else { return false };
+                if pending.sequence != *sequence { return false; }
+                pending.sequence = event.sequence;
+                pending.literal_slash = *literal_slash;
+                pending.instruction.clone_from(instruction);
+                pending.images.clone_from(images);
+                node.instruction.clone_from(instruction);
+                node.instruction_images.clone_from(images);
+                node.revision += 1;
+                return true;
+            }
             state.lifecycle.advance(Transition::ClearStop);
             let human_message = *human && super::has_message_content(instruction, images.as_deref());
             if human_message {
@@ -1012,9 +1024,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 if state.plan_type.as_deref() == Some("serial") {
                     state.original_goal = instruction.clone();
                 }
-                if let Some(node) = state.graph.nodes.iter_mut().find(|node| node.id == *target) {
-                    node.task = instruction.clone();
-                }
+                apply_task(state, target, instruction);
             }
             for name in nodes {
                 let node = state.nodes.get_mut(name).expect("validated edit scope");
@@ -1200,10 +1210,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                     if node.revision == revision
                         && matches!(node.status.as_str(), "failed" | "blocked")
                     {
-                        node.status = "dirty".into();
-                        node.error = None;
-                        node.revision += 1;
-                        node.source_direct_recovery = standalone;
+                        node.resume_after_resolution(standalone);
                         state.lifecycle.advance(Transition::Recover { standalone: false });
                     }
                 }

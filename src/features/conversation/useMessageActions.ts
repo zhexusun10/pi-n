@@ -158,9 +158,6 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
         return snapshot;
       } catch { return; }
     };
-    const reportUnknown = (error: unknown) => {
-      if (isCurrent()) setError(t("送达状态未知，请检查对话后再重试：{0}", localizeError(error instanceof Error ? error.message : String(error))));
-    };
     if (kind !== "planner") return run(async () => {
       const { node } = target;
       const nodeStatus = state.nodes[node]?.status;
@@ -180,10 +177,9 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
           if (isCurrent()) setError(delivery.message);
           return false;
         }
-        if (delivery.outcome === "unknown") {
-          reportUnknown(delivery.error);
-          return true;
-        }
+        // Keep the original bubble for reconciliation. Only a proven
+        // rejection can restore the draft or report a send failure.
+        if (delivery.outcome === "unknown") return true;
         const { receipt, sent: accepted, recovered } = delivery;
         if (recovered && kind !== "continue") return true;
         if (bindTiming) {
@@ -235,7 +231,6 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
     };
     return run(async () => {
       let snapshot: Snapshot | undefined;
-      let failure: unknown;
       try {
         if (!isCurrent() || !ownsView(destination, cursor.source)) { reject(); return false; }
         snapshot = await conversation.control(interrupt ? "interrupt_steer_planner" : "steer_planner",
@@ -249,14 +244,12 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
           reject();
           throw error;
         }
-        failure = error;
         snapshot = await readBack();
       }
       const latest = plannerSteerReceipt(snapshots.latest(runId), target, id);
       const receipt = latest.recorded ? latest : plannerSteerReceipt(snapshot, target, id);
       if (!receipt.recorded) {
         updateBridge("unknown");
-        reportUnknown(failure ?? t("执行记录与请求不匹配"));
         return true;
       }
       if (plannerSteerOwner(receipt) === "composer") {
@@ -267,7 +260,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
       }
       noteRunMessage(runId, snapshot?.config?.repository || state.config?.repository || config.repository);
       // A detached receipt updates the durable cache, not a reopened view.
-      // Keep its unknown card until that view sees the scoped event; never
+      // Keep its local row until that view sees the scoped event; never
       // offer the draft or a queue action on the strength of a lost reply.
       if (!isCurrent()) updateBridge(receipt.status === "unknown" ? "unknown" : "remove");
       return true;

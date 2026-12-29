@@ -65,7 +65,7 @@
   </tbody>
 </table>
 
-<sub>Pi<sup>n</sup> 截图用当前界面展示此前公布的读数，未重新测量。</sub>
+<sub>Pi<sup>n</sup> 截图展示的是此前公布的读数，未重新测量。</sub>
 
 </details>
 
@@ -269,7 +269,7 @@ Piⁿ 将 [Pi 原生终端界面（TUI）](docs/architecture/extension-commands.
 
 | 插件 | 默认状态 | 裸 Pi 的痛点 | Pi<sup>n</sup> 的解法 |
 | --- | --- | --- | --- |
-| **[`pi-trim`](https://github.com/zhexusun10/pi-trim)** | 始终启用 | 系统提示词重复工具描述和 Pi 自身文档索引 | *"Less Pi in Pi."* `aggressive` 模式将 Pi 1.9.0 默认系统文本从 **459 降至 124 tokens（−73.0%）**，保留工具 Schema、`<rules>` 与你的指令。 |
+| **[`pi-trim`](https://github.com/zhexusun10/pi-trim)** | 始终启用 | 系统提示词重复工具描述和 Pi 自身文档索引 | *"Less Pi in Pi."* `aggressive` 模式精简 Pi 的默认系统提示词，保留工具 Schema、`<rules>` 与你的指令。 |
 | **[`pi-continuity`](https://github.com/zhexusun10/pi-continuity)** | 默认启用 | 触及 output limit、流式中断或瞬时失败时直接报错，无法优雅断点续跑 | 通过 Pi 公共会话边界自动恢复输出截断、流式断连、冷却等待、额度轮询、空回复与工具调用尾挂，绝不注入伪造的 `"Continue"` 提示词。 |
 | **[`pi-goal-rail`](https://github.com/zhexusun10/pi-goal-rail)** | 默认启用 | 模型可能在验证结果之前就停下 | `/goal <任务>` 让模型在首次声明完成后，对照原始目标复查。默认连续确认两次或达到 6 轮时结束。作用于 Direct 和 Compile Planner。 |
 | **[`pi-simple-timeout`](https://github.com/zhexusun10/pi-timeout)** | 默认启用 | 模型漏写超时参数时，测试或命令行可能无限挂起卡死整个任务 | 前台 `bash` 命令默认 **120 秒**超时。`/timeout` 修改当前会话的超时和新会话的默认值，其他已有会话保持不变。未激活 Code Mode 时，Direct、Planner 和图节点均支持后台 Bash 任务。在 Direct 或 Planner 输入框用 `/bg` 查看、`/bg stop <id>` 停止，`/bg on` 和 `/bg off` 设置新会话的默认值。 |

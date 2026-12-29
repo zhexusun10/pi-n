@@ -158,6 +158,7 @@ fn event_kind_name(kind: &EventKind) -> &'static str {
         EventKind::PublicationCompleted { .. } => "publication_completed",
         EventKind::PublicationFailed { .. } => "publication_failed",
         EventKind::MergerStarted { .. } => "merger_started",
+        EventKind::MergerInputBound { .. } => "merger_input_bound",
         EventKind::MergerContinued { .. } => "merger_continued",
         EventKind::MergerFinished { .. } => "merger_finished",
         EventKind::MergerFailed { .. } => "merger_failed",
@@ -178,6 +179,7 @@ fn event_execution_id(kind: &EventKind) -> Option<&str> {
         | EventKind::NodeInputDelivered { execution_id }
         | EventKind::ExecutionInputRecorded { execution_id, .. }
         | EventKind::ExecutionResultRecorded { execution_id, .. }
+        | EventKind::MergerInputBound { execution_id, .. }
         | EventKind::MergerContinued { execution_id, .. }
         | EventKind::Steered { execution_id, .. }
         | EventKind::NodeSteerStatus { execution_id, .. }

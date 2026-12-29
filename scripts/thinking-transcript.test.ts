@@ -419,7 +419,6 @@ test("giant tool arguments keep their card and shape, but only render a bounded 
   assert.equal(item.argsTruncated, true);
   assert.ok(new TextEncoder().encode(item.args?.content).byteLength <= TOOL_OUTPUT_PREVIEW_BYTES);
   const html = renderToStaticMarkup(createElement(ToolCallCard, { item, defaultExpanded: true }));
-  assert.ok(!html.includes("tool-truncated-pill"), "display-only argument previews do not claim truncation");
   assert.ok(html.includes("ARGS_HEAD"), "the bounded preview keeps its head");
   assert.ok(html.includes("src/big.ts"), "small argument values remain readable");
   assert.ok(!html.includes(t("已截断")), "display-only argument previews show no truncation label");
@@ -430,7 +429,6 @@ test("giant tool arguments keep their card and shape, but only render a bounded 
     item: { ...item, args: { path: "src/big.ts", content: "preview\n..." }, argsTruncated: true },
     defaultExpanded: true,
   }));
-  assert.ok(!marked.includes("tool-truncated-pill"), "runtime-marked argument previews keep the pill hidden");
   assert.ok(!marked.includes(t("已截断")), "runtime-marked argument previews show no truncation label");
 });
 
@@ -449,7 +447,6 @@ test("a giant tool result keeps its card and failure metadata, but only renders 
   assert.ok(new TextEncoder().encode(item.result).byteLength <= TOOL_OUTPUT_PREVIEW_BYTES);
   const html = renderToStaticMarkup(createElement(ToolCallCard, { item, defaultExpanded: true }));
   assert.equal(toolCount(html), 1);
-  assert.ok(!html.includes("tool-truncated-pill"), "display-only result previews do not claim truncation");
   assert.ok(html.includes("PREVIEW_HEAD"), "the result preview is bounded");
   assert.ok(html.includes(`>${t("失败 (Exit {0})", 2)}<`), "failed commands still show their exit code in the header");
   assert.ok(html.includes("tool-result-code error"), "failed results keep their error presentation");
@@ -457,7 +454,6 @@ test("a giant tool result keeps its card and failure metadata, but only renders 
   assert.ok(!html.includes("HUGE_OUTPUT_TAIL"), "the bounded result drops the giant tail");
   // Direct/live card callers have the same cap, even without parsing first.
   const direct = renderToStaticMarkup(createElement(ToolCallCard, { item: { ...item, result: text, truncated: false }, defaultExpanded: true }));
-  assert.ok(!direct.includes("tool-truncated-pill"), "direct callers do not label display previews as truncation");
   assert.ok(direct.includes("PREVIEW_HEAD"), "direct callers keep the preview head");
   assert.ok(!direct.includes("HUGE_OUTPUT_TAIL"), "direct callers drop the giant tail");
   assert.ok(direct.length < TOOL_OUTPUT_PREVIEW_BYTES + 20_000);
@@ -670,7 +666,6 @@ test("tool-reported result truncation still marks the card", () => {
   const item = result.currentItems[0];
   assert.equal(item.truncated, true);
   const html = renderToStaticMarkup(createElement(ToolCallCard, { item, defaultExpanded: true }));
-  assert.ok(!html.includes("tool-truncated-pill"), "tool cards do not render a separate truncation pill");
   assert.ok(html.includes(`>${t("完成（已截断）")}<`), "truncated Bash results show the truncated suffix without an exit code");
   assert.ok(html.includes(t("已截断 (Truncated)")), "the bash output status reflects tool truncation");
 
@@ -678,7 +673,6 @@ test("tool-reported result truncation still marks the card", () => {
     item: { ...item, toolName: "read", exitCode: undefined },
     defaultExpanded: false,
   }));
-  assert.ok(!nonBashHtml.includes("tool-truncated-pill"), "non-bash tool cards do not render a separate truncation pill");
   assert.ok(nonBashHtml.includes(t("完成（已截断）")), "non-bash truncated tools append the truncated suffix after completed");
 });
 
@@ -690,7 +684,6 @@ test("display projection markers do not present a truncated tool call", () => {
   const item = result.currentItems[0];
   assert.equal(item.truncated, false);
   const html = renderToStaticMarkup(createElement(ToolCallCard, { item, defaultExpanded: true }));
-  assert.ok(!html.includes("tool-truncated-pill"), "projection-only cuts show no truncation pill");
   assert.ok(html.includes(`>${t("完成")}<`), "successful Bash results show only the completed label");
   assert.ok(html.includes('class="meta-val success">0</span>'), "the exit code remains in the expanded details");
   assert.ok(html.includes(t("完整 (Complete)")), "the bash output status stays complete");
@@ -904,7 +897,7 @@ test("compact thinking_start snapshots are retained through deltas and empty fin
   assert.match(html, /thinking-card settled collapsed/);
   assert.doesNotMatch(html, /thinking-status completed/);
   assert.doesNotMatch(html, /thinking-card-body/);
-  assert.doesNotMatch(html, /thinking-empty|thinking-shimmer|PRIVATE_SIGNATURE_MUST_NOT_APPEAR/);
+  assert.doesNotMatch(html, /thinking-shimmer|PRIVATE_SIGNATURE_MUST_NOT_APPEAR/);
 });
 
 test("end-only events can recover text, while empty end events never erase streamed text", () => {
@@ -1032,7 +1025,7 @@ test("history replay retains streamed thinking, recovers end-only text, and keep
   assert.equal((html.match(/thinking-card settled collapsed/g) || []).length, 3);
   assert.doesNotMatch(html, /thinking-status completed/);
   assert.doesNotMatch(html, /thinking-card-body/);
-  assert.doesNotMatch(html, /thinking-empty|thinking-shimmer|Normalized summary|PRIVATE_SIGNATURE_MUST_NOT_APPEAR/);
+  assert.doesNotMatch(html, /thinking-shimmer|Normalized summary|PRIVATE_SIGNATURE_MUST_NOT_APPEAR/);
 });
 
 test("message_end backfills the empty card and separate turns retain repeated summaries", () => {
@@ -1046,7 +1039,7 @@ test("message_end backfills the empty card and separate turns retain repeated su
   assert.equal((html.match(/thinking-card settled collapsed/g) || []).length, 2);
   assert.doesNotMatch(html, /thinking-status completed/);
   assert.doesNotMatch(html, /thinking-card-body|Repeated summary/);
-  assert.doesNotMatch(html, /thinking-empty|thinking-shimmer/);
+  assert.doesNotMatch(html, /thinking-shimmer/);
 });
 
 test("process exit keeps an unfinished empty block visible and preserves captured thinking", () => {
@@ -1054,13 +1047,13 @@ test("process exit keeps an unfinished empty block visible and preserves capture
   const empty = render([start(), update("thinking_start", 0), exited]);
   assert.equal(cardCount(empty), 1);
   assert.match(empty, /thinking-card settled collapsed/);
-  assert.doesNotMatch(empty, /thinking-card-body|thinking-shimmer|thinking-empty/);
+  assert.doesNotMatch(empty, /thinking-card-body|thinking-shimmer/);
   const captured = render([start(), update("thinking_delta", 0, { delta: "Captured before exit" }), exited]);
   assert.equal(cardCount(captured), 1);
   assert.doesNotMatch(captured, /thinking-card-body|Captured before exit/);
   assert.match(captured, /thinking-card settled collapsed/);
   assert.doesNotMatch(captured, /thinking-status completed/);
-  assert.doesNotMatch(captured, /thinking-empty|thinking-shimmer/);
+  assert.doesNotMatch(captured, /thinking-shimmer/);
 });
 
 test("PlannerTranscript opens running and completed thinking when auto-expand is enabled", () => {

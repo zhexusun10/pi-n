@@ -196,7 +196,10 @@ export function usePromptLayoutMotion({
     const modeAnimations: Animation[] = [];
     if (prev && !reduceMotionRef.current && typeof box.animate === "function") {
       const targetRect = box.getBoundingClientRect();
-      const targetBg = getComputedStyle(box).backgroundColor;
+      const targetStyle = getComputedStyle(box);
+      const targetBg = targetStyle.backgroundColor;
+      const opening = !!box.closest(".main-view-stage")?.querySelector(".landing-screen[data-departing]");
+      const delay = opening ? 30 : 0;
       const targetTextareaWidth = internalTextareaRef.current?.getBoundingClientRect().width ?? 0;
       const fromFrame: Keyframe = {};
       const toFrame: Keyframe = {};
@@ -233,6 +236,11 @@ export function usePromptLayoutMotion({
         animateHeight = true;
       }
 
+      if (prev.borderRadius !== targetStyle.borderRadius) {
+        fromFrame.borderRadius = prev.borderRadius;
+        toFrame.borderRadius = targetStyle.borderRadius;
+        animateBox = true;
+      }
       if (prev.backgroundColor && targetBg && prev.backgroundColor !== targetBg) {
         fromFrame.backgroundColor = prev.backgroundColor;
         toFrame.backgroundColor = targetBg;
@@ -257,6 +265,7 @@ export function usePromptLayoutMotion({
               { transform: `translate3d(${shift}px, 0, 0)` },
               { transform: "translate3d(0, 0, 0)" },
             ], {
+              delay,
               duration: entering ? 280 : 200,
               easing: entering ? "cubic-bezier(0.25, 0.85, 0.28, 1)" : "cubic-bezier(0.25, 0.03, 0.6, 0.48)",
               fill: "backwards",
@@ -293,8 +302,9 @@ export function usePromptLayoutMotion({
         if (flowRef.current) flowRef.current.style.height = `${Math.round(targetRect.height)}px`;
         if (animateHeight) box.setAttribute("data-resizing", "");
         const animation = box.animate([fromFrame, toFrame], {
-          duration: PROMPT_BOX_RESIZE_DURATION * 1000,
-          easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+          delay,
+          duration: opening ? 350 : PROMPT_BOX_RESIZE_DURATION * 1000,
+          easing: opening ? "cubic-bezier(0.25, 0.72, 0.28, 1)" : "cubic-bezier(0.22, 1, 0.36, 1)",
           fill: "backwards",
         });
         handoffAnimationRef.current = animation;
@@ -350,6 +360,7 @@ export function usePromptLayoutMotion({
             },
           ],
           {
+            delay,
             duration: 180,
             easing: "cubic-bezier(0.16, 1, 0.3, 1)",
             fill: "backwards",

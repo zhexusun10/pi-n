@@ -204,7 +204,7 @@ test("recovered planning polls activity before route discovery and opens the com
   const empty = homeFixture();
 
   const running = { planningId: "recovered-plan", runId: "recovered-run", repository: "/a", status: "running", planType: "undecided", createdAt: Date.now(),
-    modelDuration: 0, totalPlanningDuration: 0, roles: { partition: {}, planner: {} } };
+    modelDuration: 0, totalPlanningDuration: 0, roles: { planner: {} } };
   const info = { path: "/a", name: "Alpha", branch: "main", head: "", clean: true };
   const active = { ...empty, ...runFixture(running.runId, 1, { active: true, live: true, activity: ["plannerRunning"] }), config, phase: "planning",
     planningId: running.planningId, planning: running };
@@ -263,7 +263,6 @@ test("recovered planning polls activity before route discovery and opens the com
   try {
     await page.goto(ui.origin, { waitUntil: "domcontentloaded" });
     await waitFor(() => offsets.length > 0);
-    assert.equal(await page.locator(".route-decision-pill").count(), 0);
     assert.equal(offsets[0], 0, "missing initial output must keep polling instead of settling the cache");
 
     output = first;
@@ -282,10 +281,10 @@ test("recovered planning polls activity before route discovery and opens the com
   } finally { await context.close(); }
 });
 
-test("pure frontend refresh during active planning re-attaches silently without a reconnect banner", { timeout: 45_000 }, async () => {
+test("a frontend refresh re-attaches to streaming Planner output", { timeout: 45_000 }, async () => {
   const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
   const runningPlanning = { planningId: "active-plan", runId: "active-plan-run", repository: "/a", status: "running", createdAt: Date.now(),
-    modelDuration: 0, totalPlanningDuration: 0, roles: { partition: {}, planner: {} } };
+    modelDuration: 0, totalPlanningDuration: 0, roles: { planner: {} } };
   const planningSnapshot = {
     ...runFixture("active-plan-run", 1, { active: true, live: true, activity: ["plannerRunning"] }), config, phase: "planning",
     planningId: runningPlanning.planningId, planning: runningPlanning,
@@ -297,18 +296,9 @@ test("pure frontend refresh during active planning re-attaches silently without 
   const line = event => JSON.stringify(event) + "\n";
   const output = line({ type: "message_start", message: { role: "user", content: [{ type: "text", text: "Active refresh goal" }] } }) +
     line({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Streaming active plan output" } });
-  const offsets = [], errors = [];
+  const errors = [];
   const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
-  await context.addInitScript(() => {
-    localStorage.setItem("pi_n_language_v1", "en");
-    window.recoveryBanner = { shown: 0, removed: 0 };
-    new MutationObserver(records => {
-      for (const record of records) {
-        for (const node of record.addedNodes) if (node instanceof HTMLElement && node.classList?.contains("floating-recovered-banner")) window.recoveryBanner.shown++;
-        for (const node of record.removedNodes) if (node instanceof HTMLElement && node.classList?.contains("floating-recovered-banner")) window.recoveryBanner.removed++;
-      }
-    }).observe(document, { childList: true, subtree: true });
-  });
+  await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
   await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     let result;
@@ -322,7 +312,6 @@ test("pure frontend refresh during active planning re-attaches silently without 
       case "get_planning_output": {
         assert.equal(body.planningId, runningPlanning.planningId);
         assert.equal(body.role, "planner");
-        offsets.push(body.offset);
         const bytes = Buffer.from(output);
         result = { planningId: runningPlanning.planningId, role: "planner", content: bytes.subarray(body.offset).toString(), startOffset: body.offset,
           nextOffset: bytes.length, totalBytes: bytes.length, complete: false, running: true };
@@ -347,11 +336,6 @@ test("pure frontend refresh during active planning re-attaches silently without 
     // Planning activity should poll and render directly.
     const activity = page.getByRole("region", { name: "Planning activity" });
     await activity.getByText("Streaming active plan output", { exact: true }).waitFor();
-    // Re-attaching a persisted running turn is silent: no reconnect banner.
-    await page.waitForTimeout(2000);
-    assert.equal(await page.locator(".floating-recovered-banner").count(), 0,
-      "a recovered running turn must not surface a reconnect banner");
-    assert.deepEqual(await page.evaluate(() => window.recoveryBanner), { shown: 0, removed: 0 });
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

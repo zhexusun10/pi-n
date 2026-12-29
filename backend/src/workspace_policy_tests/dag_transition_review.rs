@@ -201,6 +201,10 @@ fn withdrawing_the_only_review_does_not_restart_an_unchanged_completed_sibling()
         .unwrap();
     assert!(during_edit.is_empty() && rt.state.publication.is_none());
     assert_eq!(rt.state.nodes["a"].feedback_inputs.len(), 1);
+    let preview = rt.planner_node_statuses(&plan);
+    assert_eq!(preview["a"], "completed");
+    assert_eq!(preview["worker"], "completed");
+    assert_eq!(rt.state.nodes["worker"].status, "dirty", "preview must not commit");
     rt.revise_graph(plan, PlanningSummary::default()).unwrap();
     rt.state = rt.store.load(&rt.state.run_id).unwrap();
     assert!(rt.state.feedback_counts.is_empty());
@@ -219,7 +223,7 @@ fn withdrawing_the_only_review_does_not_restart_an_unchanged_completed_sibling()
 
 #[test]
 fn overlapping_feedback_restores_a_join_only_when_neither_repair_started() {
-    for start_repair in [false, true] {
+    for (start_repair, question) in [(false, false), (true, false), (false, true)] {
         let mut plan = planned(
             &["a", "b", "ra", "rb", "join"],
             &[],
@@ -249,6 +253,9 @@ fn overlapping_feedback_restores_a_join_only_when_neither_repair_started() {
         finish_shared(&mut rt, job("rb"), "repair\n<FEEDBACK>");
         rt.drain_feedback().unwrap();
         assert_eq!(rt.state.nodes["join"].status, "dirty");
+        if question {
+            rt.intervene("b", "explain the result").unwrap();
+        }
         // The last verdict was b's. Withdrawing it first must not lose
         // evidence that the join was already complete before either verdict.
         for reviewer in ["rb", "ra"] {
@@ -265,10 +272,22 @@ fn overlapping_feedback_restores_a_join_only_when_neither_repair_started() {
             if start_repair { "dirty" } else { "completed" }
         );
         let next = rt.jobs().unwrap();
-        assert_eq!(
-            next.iter().any(|j| j.execution.node == "join"),
-            start_repair
-        );
+        if question {
+            // The join has its old result but cannot consume b until the
+            // queued turn finishes. A shared writer then invalidates it.
+            assert!(!next.iter().any(|j| j.execution.node == "join"));
+            let b = next.iter().find(|j| j.execution.node == "b").unwrap();
+            assert_eq!(b.task, "explain the result");
+            finish_shared(&mut rt, b, "updated");
+            let rerun = rt.jobs().unwrap();
+            let join = rerun.iter().find(|j| j.execution.node == "join").unwrap();
+            assert_eq!(join.task, "join");
+        } else {
+            assert_eq!(
+                next.iter().any(|j| j.execution.node == "join"),
+                start_repair
+            );
+        }
     }
 }
 
@@ -494,11 +513,11 @@ fn stale_background_capture_cannot_start_a_revised_task() {
         .unwrap();
     fs::write(source.join("new.txt"), "changed").unwrap();
     rt.resume_scheduling().unwrap();
-    probes.receive(old);
+    probes.receive(old).unwrap();
     assert!(dispatch(&mut rt, &mut probes).is_empty());
     assert!(rt.state.executions.is_empty() && rt.latest_source_head().is_empty());
     let current = probes.take_background().unwrap().run_background();
-    probes.receive(current);
+    probes.receive(current).unwrap();
     let mut job = dispatch(&mut rt, &mut probes).remove(0);
     assert_eq!(job.task, "revised");
     prepare_private(&mut rt, &mut job);
@@ -531,11 +550,11 @@ fn aborted_revision_fences_a_source_probe_even_when_the_graph_is_unchanged() {
         },
     })
     .unwrap();
-    probes.receive(stale);
+    probes.receive(stale).unwrap();
     assert!(dispatch(&mut rt, &mut probes).is_empty());
     assert!(rt.state.executions.is_empty());
     let current = probes.take_background().unwrap().run_background();
-    probes.receive(current);
+    probes.receive(current).unwrap();
     let mut job = dispatch(&mut rt, &mut probes).remove(0);
     prepare_private(&mut rt, &mut job);
     assert!(Path::new(&job.execution.worktree)
@@ -589,7 +608,7 @@ fn sealed_branch_can_finish_preflight_while_another_probe_is_outstanding() {
         }
         assert!(dispatch(&mut rt, &mut probes).is_empty());
         let second = probes.take_background().expect("independent private input");
-        probes.receive(second.run_background());
+        probes.receive(second.run_background()).unwrap();
         let mut jobs = dispatch(&mut rt, &mut probes);
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].execution.node, "second");
@@ -598,7 +617,7 @@ fn sealed_branch_can_finish_preflight_while_another_probe_is_outstanding() {
         assert!(Path::new(&jobs[0].execution.worktree)
             .join("b.txt")
             .is_file());
-        probes.receive(first.run_background());
+        probes.receive(first.run_background()).unwrap();
         let mut jobs = dispatch(&mut rt, &mut probes);
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].execution.node, "first");
@@ -645,7 +664,7 @@ fn background_capture_keeps_its_rank_when_sealed_peers_refill() {
     // The driver refills immediately, and the sealed inputs finish first.
     assert!(dispatch(&mut rt, &mut probes).is_empty());
     let peers = probes.take_background().unwrap();
-    probes.receive(peers.run_background());
+    probes.receive(peers.run_background()).unwrap();
     let peers = dispatch(&mut rt, &mut probes);
     assert_eq!(
         peers
@@ -654,7 +673,7 @@ fn background_capture_keeps_its_rank_when_sealed_peers_refill() {
             .collect::<Vec<_>>(),
         ["peer"]
     );
-    probes.receive(capture.run_background());
+    probes.receive(capture.run_background()).unwrap();
     let mut critical = dispatch(&mut rt, &mut probes).remove(0);
     assert_eq!(critical.execution.node, "critical");
     assert_eq!(rt.state.nodes["extra"].status, "waiting");
@@ -674,7 +693,7 @@ fn finishing_shared_work_does_not_restart_a_pending_private_baseline() {
     let mut probes = BatchPreflight::default();
     assert!(dispatch(&mut rt, &mut probes).is_empty());
     let capture = probes.take_background().unwrap();
-    probes.receive(capture.run_background());
+    probes.receive(capture.run_background()).unwrap();
     let shared = dispatch(&mut rt, &mut probes);
     let baseline = probes.take_background().unwrap();
     assert_eq!(shared.len(), 1);
@@ -682,7 +701,7 @@ fn finishing_shared_work_does_not_restart_a_pending_private_baseline() {
 
     // The newly free slot promotes "second" from the disk backfill list.
     // Its checkout was priced, but only "first" reserved enough space.
-    probes.receive(baseline.run_background());
+    probes.receive(baseline.run_background()).unwrap();
     let jobs = dispatch(&mut rt, &mut probes);
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].execution.node, "first");
@@ -690,7 +709,7 @@ fn finishing_shared_work_does_not_restart_a_pending_private_baseline() {
     assert!(probes.take_background().is_none());
     assert!(dispatch(&mut rt, &mut probes).is_empty());
     let second = probes.take_background().unwrap();
-    probes.receive(second.run_background());
+    probes.receive(second.run_background()).unwrap();
     assert_eq!(dispatch(&mut rt, &mut probes)[0].execution.node, "second");
 }
 
@@ -712,7 +731,7 @@ fn shared_fanout_does_not_discard_an_in_progress_private_baseline() {
     let mut probes = BatchPreflight::default();
     assert!(dispatch(&mut rt, &mut probes).is_empty());
     let capture = probes.take_background().unwrap();
-    probes.receive(capture.run_background());
+    probes.receive(capture.run_background()).unwrap();
     let source = dispatch(&mut rt, &mut probes).remove(0);
     let baseline = probes.take_background().unwrap();
     finish_shared(&mut rt, &source, "");
@@ -721,7 +740,7 @@ fn shared_fanout_does_not_discard_an_in_progress_private_baseline() {
     let shared = dispatch(&mut rt, &mut probes);
     assert_eq!(shared.len(), 1, "one slot already belongs to private");
     assert_eq!(shared[0].execution.node, "left");
-    probes.receive(baseline.run_background());
+    probes.receive(baseline.run_background()).unwrap();
     let private = dispatch(&mut rt, &mut probes);
     assert_eq!(private.len(), 1);
     assert_eq!(private[0].execution.node, "private");
@@ -748,7 +767,7 @@ fn pending_baseline_only_reserves_slots_for_nodes_it_is_preparing() {
     let mut probes = BatchPreflight::default();
     assert!(dispatch(&mut rt, &mut probes).is_empty());
     let capture = probes.take_background().unwrap();
-    probes.receive(capture.run_background());
+    probes.receive(capture.run_background()).unwrap();
     let jobs = dispatch(&mut rt, &mut probes);
     let _baseline = probes.take_background().unwrap();
     assert!(!probes.capturing());
@@ -793,12 +812,12 @@ fn disk_backfill_does_not_take_a_pending_private_probes_slot() {
     workspace::TEST_DISK_SPACE.set(Some((Uuid::new_v4().as_u128() as u64, 0)));
     let denied = second.run_background();
     workspace::TEST_DISK_SPACE.set(None);
-    probes.receive(denied);
+    probes.receive(denied).unwrap();
     let jobs = dispatch(&mut rt, &mut probes);
     assert_eq!(jobs.len(), 1, "only the denied checkout can be backfilled");
     assert_eq!(jobs[0].execution.node, "shared");
 
-    probes.receive(first.run_background());
+    probes.receive(first.run_background()).unwrap();
     let jobs = dispatch(&mut rt, &mut probes);
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].execution.node, "first");

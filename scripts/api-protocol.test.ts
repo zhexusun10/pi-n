@@ -174,7 +174,7 @@ test('v1 command evidence rejects foreign or fabricated visible rows and never p
     { capabilities: { ...home.capabilities, resume: { allowed: false, reason: 'paused' } } },
     { capabilities: { ...home.capabilities, active: true } }, { phase: 'draft' }, { canContinuePlanner: true },
     { approvalSequence: 1 }, { originalGoal: 'not empty' },
-    { deliveryFacts: { queueOwners: ['other'], withdrawnSequences: [] } },
+    { deliveryFacts: { rows: [], stoppedQueues: [{ executionId: 'other', node: 'task', merger: false }], withdrawnSequences: [] } },
     { activityFacts: { ...home.activityFacts, plannerRunning: true } },
   ]) assert.throws(() => validateSnapshot({ ...home, ...fields }));
   const valid = graphCommandView();
@@ -483,7 +483,8 @@ test('v1 wire cached terminal sources and history cuts do not rescan large immut
   const state = observation();
   const terminal = { ...state.events[1], sequence: 4104 };
   const base = validateSnapshot({ ...state, ...wireSnapshot(state.runId, 4110), executions: state.executions,
-    phase: 'completed', events: [state.events[0], ...rows, terminal], deliveryFacts: { withdrawnSequences: cuts, queueOwners: [] },
+    phase: 'completed', events: [state.events[0], ...rows, terminal],
+    executionHistory: { retiredIds: [], editSequences: [], removedInputSequences: cuts, prefixes: [] },
     turnOutcome: { status: 'completed', sequence: 4104, notification: { ...state.turnOutcome.notification, sequence: 4104 } } });
   visits = 0;
   let next = base;
@@ -559,7 +560,7 @@ test('snapshot deltas validate authoritative history before publishing it', () =
   const plannerHistory = { removedPlanningIds: [], removedInputSequences: [], prefixes: [{ planning_id: 'p' }],
     replacements: [] };
   const executionHistory = { retiredIds: [], editSequences: [], removedInputSequences: [], prefixes: [] };
-  const deliveryFacts = { withdrawnSequences: [], queueOwners: [] };
+  const deliveryFacts = { rows: [], withdrawnSequences: [], stoppedQueues: [] };
   const base = validateSnapshot({ ...wireSnapshot('cuts'), plannerHistory, executionHistory, deliveryFacts });
   const apply = (set: SnapshotDelta['set'], removed: string[] = []) => applySnapshotDelta(base, 'a', 'b', {
     baseVersion: 'a', version: 'b', afterSequence: 0, events: [], set: { eventCursor: 2, capabilities: runCapabilitiesFixture('cuts', 2), ...set }, removed,

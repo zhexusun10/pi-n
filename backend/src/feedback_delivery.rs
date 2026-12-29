@@ -145,21 +145,13 @@ pub(in crate::runtime) fn feedback_receipt(
             "Feedback session is missing; refusing to guess whether its turn was delivered".into(),
         );
     };
-    let mut line = String::new();
-    if boundary.cursor != 0 {
-        // The cursor must still end on a complete record. Old equal inputs
-        // are not receipts, and corrupt history is not a negative receipt.
-        let mut offset = reader.stream_position().map_err(|e| e.to_string())?;
-        while offset < boundary.cursor {
-            session_branch::read_session_entry(&mut reader, &mut line)?
-                .ok_or("Feedback session was truncated before its delivery boundary")?;
-            offset += line.len() as u64;
-        }
-        if offset != boundary.cursor {
-            return Err("Invalid feedback delivery boundary".into());
-        }
-    }
-    session_branch::turn_receipt(&mut reader, Some(session_branch::TurnReceipt::Feedback(&boundary.turn_id)))
+    let cursor = if boundary.cursor == 0 { 0 } else {
+        boundary.cursor.checked_sub(reader.stream_position().map_err(|e| e.to_string())?)
+            .ok_or("Invalid feedback delivery boundary")?
+    };
+    session_branch::turn_receipt(
+        &mut reader, Some(session_branch::TurnReceipt::Feedback(&boundary.turn_id)), cursor,
+    )
         .map_err(|error| format!("Feedback input differs from the recorded turn: {error}"))
 }
 

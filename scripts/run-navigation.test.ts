@@ -454,6 +454,26 @@ test("an unchanged response for another opaque version cannot acknowledge a newe
   assert.equal(store.latest(id)?.executions[0].outputBytes, 20);
 });
 
+test("late Stop recovery distinguishes a newer Run from an older cache and an evicted revision", () => {
+  const store = new RunSnapshotStore(snapshot("other"));
+  const run = "interrupted";
+  const since = store.capture();
+  const receipt = snapshot(run, "/here", 3);
+  store.commit(snapshot(run, "/here", 2));
+  assert.equal(store.commit(receipt, { since, view: "background" }), false);
+  assert.equal(store.receiptOwner(receipt, since), receipt, "an older concurrent read cannot drop a confirmed draft");
+  const revised = snapshot(run, "/here", 4);
+  assert.ok(store.commit(revised));
+  assert.equal(store.receiptOwner(receipt, since)?.eventCursor, 4);
+  for (let i = 0; i < 64; i++) store.commit(snapshot(`background-${i}`));
+  assert.equal(store.latest(run), undefined);
+  assert.equal(store.receiptOwner(receipt, since), undefined, "eviction cannot restore the old authority");
+  store.suspend(run);
+  assert.equal(store.receiptOwner(revised, since), undefined);
+  store.remove(run);
+  assert.equal(store.receiptOwner(revised, since), undefined);
+});
+
 test("a retired connection cannot navigate, acknowledge a push or publish even a higher receipt", async () => {
   const { store, reads, navigation } = fixture();
   const id = "initial";
@@ -471,6 +491,7 @@ test("a retired connection cannot navigate, acknowledge a push or publish even a
   assert.equal(store.latest("elsewhere"), undefined);
   store.push(id, "reused");
   store.finishPoll(ticket, { snapshot: snapshot(id, "/here", 8), version: "late", activity: [] });
+  assert.equal(store.receiptOwner(snapshot(id, "/here", 9), since), undefined);
   const receipt = publish(snapshot(id, "/here", 9), { runId: id, generation: 1 }, { since });
   assert.equal(receipt.status, "accepted");
   assert.equal(receipt.published, false);

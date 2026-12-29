@@ -157,8 +157,8 @@ pub(super) fn start(
         }
         InitialInput::Prepared => {
             let turn_id = match request.task {
-                ExecutionInput::NodeTurn { turn_id, .. } => Some(turn_id),
-                _ => None,
+                ExecutionInput::NodeTurn { turn_id, .. } | ExecutionInput::PlannerTurn { turn_id, .. } => Some(turn_id),
+                _ => return Err("A prepared input requires a bound user turn".into()),
             };
             Command::ResidentOpening { accept: true, turn_id }.command()
         }

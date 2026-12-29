@@ -282,21 +282,21 @@ function runtimeFixture(t) {
 test('Pi source resolution does not opt standalone processes into a disk compile cache', t => {
   const f = runtimeFixture(t);
   // V8's cache is process-wide and cannot be disabled after activation.
-  const code = `
+  const code = cacheSourceModules => `
     import { getCompileCacheDir } from 'node:module';
     import { installPiRuntimeResolver, verifyRuntimeBaseline } from ${JSON.stringify(new URL('./pi-baseline.mjs', import.meta.url).href)};
     const options = ${JSON.stringify({ installationRoot: f.root, baseline: f.baseline })};
     installPiRuntimeResolver(options);
     const resolver = getCompileCacheDir() ?? null;
-    const { cached } = verifyRuntimeBaseline(options);
+    const { cached } = verifyRuntimeBaseline({ ...options, cacheSourceModules: ${cacheSourceModules} });
     await import('@earendil-works/probe');
     console.log(JSON.stringify({ resolver, cached, runtime: getCompileCacheDir() ?? null }));
   `;
-  const probe = extra => {
+  const probe = (extra, cacheSourceModules = true) => {
     const env = { ...process.env, TMPDIR: f.root, TEMP: f.root, TMP: f.root };
     for (const key of ['NODE_COMPILE_CACHE', 'NODE_DISABLE_COMPILE_CACHE', 'PI_N_RUNTIME_CACHE_DIR',
       'PI_N_BASELINE_CONTEXT', 'PI_N_VERIFIED_BASELINE']) delete env[key];
-    return JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', code],
+    return JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', code(cacheSourceModules)],
       { env: { ...env, ...extra }, encoding: 'utf8' }));
   };
   assert.deepEqual(probe({}), { resolver: null, cached: false, runtime: null });
@@ -306,13 +306,15 @@ test('Pi source resolution does not opt standalone processes into a disk compile
   assert.equal(cold.cached, false);
   assert.ok(cold.runtime);
   assert.deepEqual(probe(host), { ...cold, cached: true });
+  assert.deepEqual(probe(host, false), { resolver: null, cached: true, runtime: null },
+    'skipping V8 cache writes must not disable verified baseline reuse');
   const cache = join(f.root, 'private-runtime');
-  const seed = probe({ PI_N_RUNTIME_CACHE_DIR: cache });
+  const seed = probe({ PI_N_RUNTIME_CACHE_DIR: cache }, false);
   assert.equal(seed.resolver, null);
   assert.equal(seed.cached, false);
   assert.ok(seed.runtime.startsWith(join(cache, 'compile')));
   assert.equal(probe({ ...host, NODE_DISABLE_COMPILE_CACHE: '1' }).runtime, null);
-  const explicit = probe({ NODE_COMPILE_CACHE: join(f.root, 'caller-cache') });
+  const explicit = probe({ ...host, NODE_COMPILE_CACHE: join(f.root, 'caller-cache') }, false);
   assert.ok(explicit.runtime);
   assert.equal(explicit.runtime, explicit.resolver);
 });

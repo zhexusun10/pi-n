@@ -28,14 +28,19 @@ function recordedTurns({ state, index }: ProjectionInput, branch: ConversationBr
     const local = matched.get(event.sequence);
     const edit = event.type === "conversation_edited";
     const versions = edit ? versionsForEdit(state, event, index) : undefined;
+    // Keep the durable queue identity even when the bubble uses an optimistic ID.
+    const pendingSequence = event.type === "invalidated" && event.human && !event.prepared_session &&
+      pending?.length === 1 && pending[0].sequence === event.sequence && state.nodes[node].status === "dirty"
+      ? event.sequence : undefined;
     return {
       id: local?.id ?? `event-${event.sequence}`, parentId: null, role: "user", timestamp: local?.timestamp ?? event.timestamp,
-      // A fast receipt can land in the same commit as the optimistic send.
-      animateAppear: local?.animateAppear,
+      // A fast send receipt may be the first paint. An edit gets a new event
+      // ID but replaces an already visible bubble, so never replay its entrance.
+      animateAppear: edit || event.replaces_sequence !== undefined ? false : local?.animateAppear,
       text: event.instruction || "", images: event.images, files: local?.files, node, runId: state.runId,
       ...(merger ? { conversationKind: "merger" } : {}),
       executionId: index.executionId(state.nodes, event), steerRequestId: event.request_id,
-      pendingExecution: pending && pendingSequences.has(event.sequence),
+      pendingExecution: pending && pendingSequences.has(event.sequence), pendingSequence,
       versions: versions ?? (serial ? undefined : local?.versions),
       currentVersionIndex: edit ? versionIndexForEdit(state, event, versions) : serial ? undefined : local?.currentVersionIndex,
       delivery: event.type === "node_messaged" || event.type === "steered" ? event.type : undefined,
@@ -64,6 +69,10 @@ function localUsers({ state, effectiveMessages }: ProjectionInput, branch: Conve
     }
     return (message.conversationKind === "merger") === merger;
   });
+}
+
+export function canEditFollowUp(message: ChatMessage) {
+  return message.delivery !== "node_messaged" && (!!message.executionId || message.pendingSequence !== undefined);
 }
 
 export function projectNodeMessages(input: ProjectionInput, node: string, merger: boolean,

@@ -16,6 +16,7 @@ impl PlannerEditDelivery {
         run: &str,
         workspace: &Path,
         cut: Option<&NodeSessionCut>,
+        turn_id: &str,
         instruction: &str,
         images: &[crate::model::ImageAttachment],
     ) -> Result<Self, String> {
@@ -92,6 +93,7 @@ impl PlannerEditDelivery {
                 .iter()
                 .map(|image| (Some(image.mime_type.as_str()), Some(image.data.as_str())));
             if row["type"] != "message"
+                || message[crate::session_metadata::TURN_ID] != turn_id
                 || user.request_id.is_some()
                 || !matches_user_text(&user.text, instruction, true)
                 || !attached.eq(expected)

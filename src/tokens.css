@@ -83,7 +83,7 @@
   --status-error: #EF4444;
   --status-danger-subtle: #FEF2F2;
   --status-danger-border: #FECACA;
-  --status-danger-text: #991B1B;
+  --status-danger-text: var(--status-danger-strong);
   --status-danger-strong: #B91C1C;
 
   /* 成功与告警扩展状态 */
@@ -137,7 +137,6 @@
   --user-bubble-border: var(--blue-card-border);
   --user-bubble-shadow: none;
   --user-bubble-edit-border: var(--brand-default);
-  --user-bubble-edit-shadow: 0 0 0 var(--border-width) var(--brand-default), 0 4px 12px rgb(var(--shadow-rgb) / 0.08);
   --composer-hover-bg: #F0F0F0;
   --composer-accent: var(--brand-default);
   --composer-accent-hover: var(--brand-hover);

@@ -1797,9 +1797,8 @@ test("SettingsModal launch-at-login reads OS state, survives unrelated config sa
     });
     assert.equal(await toggle.isChecked(), false);
 
-    // Enable launch-at-login immediately via OS plugin without flashing a transient status row.
+    // Enable launch-at-login immediately via OS plugin.
     await toggle.check();
-    assert.equal(await page.locator(".autostart-settings-status").count(), 0);
     await page.waitForFunction(() => {
       const el = document.querySelector('[data-testid="autostart-toggle"]');
       return el && !el.disabled && el.getAttribute("aria-busy") !== "true" && el.checked === true;
@@ -1825,7 +1824,6 @@ test("SettingsModal launch-at-login reads OS state, survives unrelated config sa
     // Clear failure, disable cleanly, and verify OS state.
     await page.evaluate(() => window.__TEST_TAURI__.setAutostart({ failDisable: null }));
     await toggle.uncheck();
-    assert.equal(await page.locator(".autostart-settings-status").count(), 0);
     await page.waitForFunction(() => {
       const el = document.querySelector('[data-testid="autostart-toggle"]');
       return el && !el.disabled && el.getAttribute("aria-busy") !== "true" && el.checked === false;

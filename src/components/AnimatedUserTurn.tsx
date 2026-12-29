@@ -1,5 +1,5 @@
 import React, { useLayoutEffect, useRef } from "react";
-import { MESSAGE_FADE_MS, useUserTurnAppear } from "../services/messageAnimations";
+import { animateUserBubble, useUserTurnAppear } from "../services/messageAnimations";
 
 /** One-shot entrance for a user turn that was just sent or appended. */
 export const AnimatedUserTurn = React.memo(function AnimatedUserTurn({ id, animateAppear, className, children }: {
@@ -12,13 +12,11 @@ export const AnimatedUserTurn = React.memo(function AnimatedUserTurn({ id, anima
     if (!appear || !row || row.closest(".conversation-preparing") ||
       window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
 
-    // The viewport already follows the new row. Moving the bubble as well
-    // makes it drift against the pinned Working indicator.
-    const entrance = row.querySelector(".chat-bubble-body")?.animate(
-      { opacity: [0, 1] },
-      { duration: MESSAGE_FADE_MS, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
-    );
-    return () => entrance?.cancel();
+    // Leave the queue actions, status and scroll anchor outside the transform.
+    const bubble = row.querySelector(".chat-bubble-body");
+    if (!bubble) return;
+    const entrance = animateUserBubble(bubble, "subsequent");
+    return () => entrance.cancel();
   }, [appear]);
 
   return <div ref={rowRef} className={className}>{children}</div>;

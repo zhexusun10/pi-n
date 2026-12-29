@@ -129,6 +129,9 @@ impl Runtime {
             let cut = evidence.cut(&self.state, &source, row, branch.as_ref())?;
             (cut, branch)
         };
+        if cut.first_turn {
+            self.state.graph.validate_task(node, instruction, self.state.plan_type.as_deref())?;
+        }
         Ok(EditPlan {
             request,
             intent,

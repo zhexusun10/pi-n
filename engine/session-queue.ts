@@ -3,7 +3,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AgentSession } from './pi-compat.ts';
 import { continuationMessage, type openingAdmission } from './execution-host.ts';
-import { reserveNodeTurn, sessionOpening, isExtensionCommand, startPreparedTurn } from './command-opening.ts';
+import { reserveInputTurn, sessionOpening, isExtensionCommand, startPreparedTurn } from './command-opening.ts';
 import { decodeMailboxFrame, isHomeControl, type MailboxAction, type MailboxInput } from './rpc-prompt.ts';
 import { editorRequest, editorSubmitted, tuiRequest } from './session-editor.ts';
 import { bindQueueAccess, type PiQueue, type QueueIdentity, type UserMessage } from './queue-access.ts';
@@ -237,7 +237,7 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
       // Reject misdirected controls before changing an idle writer's inbox.
       if (isHomeControl(frame) || frame?.kind === 'promote') throw new Error('Unexpected Pi session control');
       if (frame?.kind === 'residentCommand' || (!frame && text.startsWith('/')) ||
-          (frame?.kind === 'nodeTurn' && !frame.literal && frame.text.startsWith('/'))) editorSubmitted(session);
+          (frame && 'literal' in frame && !frame.literal && frame.text.startsWith('/'))) editorSubmitted(session);
       if (frame?.kind === 'park') {
         resident ??= sessionOpening(session);
         return cancelled();
@@ -280,12 +280,13 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
         return resident.command(() => admission.submit(() => markedPrompt(frame.text, options), cancelled));
       }
       if (frame?.kind === 'residentOpening') {
+        if (frame.accept && !frame.turnId) throw new Error('Missing prepared turn identity');
         const opening = resident;
         if (!opening?.pending) throw new Error('No suspended Pi command');
         resident = undefined;
         if (!frame.accept) { opening.cancel(); resident = sessionOpening(session); return cancelled(); }
         opening.seal(null);
-        return opening.resume(options, { kind: 'prepared', turnId: frame.turnId ?? undefined });
+        return opening.resume(options, { kind: 'prepared', turnId: frame.turnId! });
       }
       if (resident && !reserved && !options.streamingBehavior) {
         // A non-reserved attempt may not cancel an in-flight hook or
@@ -321,15 +322,19 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
       }
       const queued = !!options.streamingBehavior;
       if (frame?.kind === 'nodeTurn') policy.opening.nodeTurn(queued);
+      if (frame?.kind === 'mergerTurn') policy.opening.merger(queued);
       if (frame?.kind === 'plannerRework') {
-        policy.opening.planner(queued, frame.requestId !== null);
+        policy.opening.planner(queued, true);
         const { text, literal, note, requestId } = frame;
-        const plannerContext = { kind: 'rework', note } as const;
-        input = requestId === null ? { kind: 'text', text, literal, plannerContext }
-          : { kind: 'queue', text, literal, requestId, planner: true, plannerContext };
+        input = { kind: 'queue', text, literal, requestId, planner: true, plannerContext: { kind: 'rework', note } };
       } else if (frame?.kind === 'plannerReview') {
         policy.opening.planner(queued, false);
-        input = { kind: 'text', text: frame.text, literal: true, plannerContext: { kind: 'review' } };
+        input = { kind: 'plannerTurn', text: frame.text, turnId: frame.turnId, note: '', literal: true,
+          plannerContext: { kind: 'review' } };
+      } else if (frame?.kind === 'plannerTurn') {
+        policy.opening.planner(queued, false);
+        if (frame.note && !frame.note.trim()) throw new Error('Invalid Pi mailbox frame');
+        input = frame.note ? { ...frame, plannerContext: { kind: 'rework', note: frame.note } } : frame;
       } else input = frame;
       policy.opening.prompt(input?.kind === 'feedback' ? input.deliveryId : undefined, queued);
     }
@@ -351,10 +356,10 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
     // sendUserMessage itself returns before preflight.
     const parent = queueInput.getStore();
     const guidance = options?.source === 'extension' && parent?.agent === agent ? parent.guidance
-      : input?.kind === 'text' && !input.literal && input.plannerContext?.kind === 'rework'
+      : input?.kind === 'plannerTurn' && !input.literal && input.plannerContext?.kind === 'rework'
         ? { context: input.plannerContext } : undefined;
-    const scope: QueueInput | undefined = input?.kind === 'nodeTurn' || input?.kind === 'feedback'
-      ? { agent, turn: { release: reserveNodeTurn(session, input.turnId), deferred: false } }
+    const scope: QueueInput | undefined = input && 'turnId' in input
+      ? { agent, guidance, turn: { release: reserveInputTurn(session, input.turnId), deferred: false } }
       : guidance ? { agent, guidance } : undefined;
     const turn = scope?.turn;
     try {
@@ -374,8 +379,8 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
     const guidance = scope?.guidance;
     const identity: QueueIdentity | undefined = frame?.kind === 'queue'
       ? { requestId: frame.requestId, planner: frame.planner, plannerContext: frame.plannerContext }
-      : frame?.kind === 'nodeTurn' ? { turnId: frame.turnId }
       : frame?.kind === 'feedback' ? { feedbackId: frame.turnId }
+      : frame && 'turnId' in frame ? { turnId: frame.turnId, plannerContext: guidance ? undefined : frame.plannerContext }
       : !guidance && frame?.plannerContext ? { plannerContext: frame.plannerContext } : undefined;
     const input: QueueInput | undefined = scope ?? (identity || options?.streamingBehavior ? { agent } : undefined);
     if (input && identity) input.identity = identity;
@@ -390,7 +395,9 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
         // start can claim the note. A queued or handled prompt cannot.
         delete input.guidance;
         if (disposition === 'started' && guidance?.context) {
-          input.identity = { plannerContext: guidance.context };
+          input.identity = input.identity?.turnId
+            ? { turnId: input.identity.turnId, plannerContext: guidance.context }
+            : { plannerContext: guidance.context };
           delete guidance.context;
         }
         if (steer && disposition === 'queued') policy.steered(input.message?.deref());

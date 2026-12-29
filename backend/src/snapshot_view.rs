@@ -272,6 +272,10 @@ fn metadata_event(event: &Event, include_planning_goal: bool) -> Value {
             "type": "node_input_retried", "execution_id": execution_id,
             "sequence": seq, "timestamp": ts,
         }),
+        EventKind::MergerInputBound { execution_id, .. } => json!({
+            "type": "merger_input_bound", "execution_id": execution_id,
+            "sequence": seq, "timestamp": ts,
+        }),
         EventKind::NodeInputBound { execution_id, .. } => json!({
             "type": "node_input_bound", "execution_id": execution_id,
             "sequence": seq, "timestamp": ts,
@@ -415,14 +419,19 @@ fn metadata_event(event: &Event, include_planning_goal: bool) -> Value {
             "execution": { "id": execution.id, "node": execution.node },
             "sequence": seq, "timestamp": ts,
         }),
-        EventKind::QueueWithdrawalRecorded {
-            request_id, node, ..
-        } => json!({
-            "type": "queue_withdrawal_recorded",
-            "request_id": request_id,
-            "node": node,
-            "sequence": seq, "timestamp": ts,
-        }),
+        EventKind::QueueWithdrawalRecorded { request_id, node, scope, .. } => {
+            let mut receipt = json!({
+                "type": "queue_withdrawal_recorded",
+                "request_id": request_id, "node": node,
+                "sequence": seq, "timestamp": ts,
+            });
+            // Live withdrawals can share the same node, but cannot prove a
+            // stopped draft. Expose its exact attempt, never its payload.
+            if let crate::model::WithdrawalScope::RecoverStopped { execution_id } = scope {
+                receipt["execution_id"] = json!(execution_id);
+            }
+            receipt
+        }
         EventKind::EnvironmentInitialized { .. } => json!({
             "type": "environment_initialized",
             "sequence": seq, "timestamp": ts,
@@ -747,7 +756,7 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
             goals.insert(plan.planning_id.as_str(), event.sequence);
         }
     }
-    let mut deliveries = crate::model::DeliveryHistory::default();
+    let mut deliveries = crate::model::DeliveryProjection::new(state);
     let mut branch = state.initial_conversation();
     let mut previous_graph: Option<&crate::model::Graph> = None;
     let mut events = Vec::new();
@@ -897,7 +906,7 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
         events,
         planner_history: Some(branch.planner.facts(state)),
         execution_history: Some(branch.executions.facts(state)),
-        delivery_facts: Some(deliveries.facts()),
+        delivery_facts: Some(deliveries.finish(state)),
         approved: state.approved,
         paused: state.paused,
         phase: state.phase,

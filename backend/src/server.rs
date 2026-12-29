@@ -49,6 +49,7 @@ mod planning_history;
 mod planning_metrics;
 mod planning_preflight;
 mod planning_turn;
+mod publication_driver;
 mod run_cleanup;
 mod run_lifecycle;
 mod run_queries;
@@ -112,7 +113,7 @@ pub struct Service {
 /// successful publication's snapshot is asynchronous, so a plain folder whose
 /// snapshot vanished while reading resolves to "no snapshot".
 fn merger_continuation_before(worktree: &std::path::Path) -> Result<String, String> {
-    if crate::workspace::is_standard_git(worktree) {
+    if crate::workspace::has_private_git(worktree) || crate::workspace::is_standard_git(worktree) {
         return crate::workspace::repository_git(worktree, &["rev-parse", "HEAD"]);
     }
     let Some(shadow) = crate::workspace::shadow_repo_if_exists(worktree)? else {
@@ -587,9 +588,6 @@ fn reclaim_source_snapshot(service: &Arc<Service>, repository: &std::path::Path)
     }
 }
 
-#[path = "publication_driver.rs"]
-mod publication_driver;
-
 fn detect_repository(
     path: Option<String>,
 ) -> Result<Option<crate::workspace::WorkspaceDirectory>, String> {
@@ -645,10 +643,7 @@ fn get_merger_prompt(
                 .map(|n| n.task.clone())
                 .unwrap_or_else(|| runtime.state.original_goal.clone())
         };
-        let fallback = crate::graph_merge::merger_prompt(
-            &target_task,
-            crate::graph_merge::MergerConflicts::GIT,
-        );
+        let fallback = crate::graph_merge::merger_prompt(&target_task, false);
         (runtime.root.join("mergers"), fallback)
     };
     let prompt_path = mergers_root.join(&execution_id).join("system-prompt.md");

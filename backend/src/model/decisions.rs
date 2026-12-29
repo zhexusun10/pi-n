@@ -121,7 +121,8 @@ impl RunDecision<'_> {
                 EventKind::ConversationEdited { target, nodes, .. } => {
                     target == node || nodes.iter().any(|name| name == node)
                 }
-                EventKind::NodeTaskUpdated { node: target, .. } => target == node,
+                EventKind::Invalidated { target, replaces_sequence: Some(_), .. }
+                | EventKind::NodeTaskUpdated { node: target, .. } => target == node,
                 // Draft edits with no execution history can have an empty
                 // invalidation list. A delete/recreate or A -> B -> A still
                 // retires the original editor even when the final text matches.

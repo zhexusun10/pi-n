@@ -1,6 +1,7 @@
 import { runFixture } from "./run-snapshot.ts";
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
+import { WorkspaceBannerContext } from "../../src/components/ui/prompt-input/shared";
 import { PromptBox } from "../../src/components/ui/chatgpt-prompt-input";
 import { useWorkbenchRefs, useWorkbenchSession, WorkbenchSessionContext } from "../../src/hooks/useWorkbenchSession";
 import { ComposerModels, type ComposerModelPatch, type ComposerScope } from "../../src/services/composerCommands";
@@ -18,6 +19,7 @@ function Fixture() {
   const [node, setNode] = useState<string | undefined>(params.get("node") || undefined);
   const conversationModel = params.has("conversationModel");
   const [showComposer, setShowComposer] = useState(true);
+  const [bannerHost, setBannerHost] = useState<HTMLDivElement | null>(null);
   const [mode, setMode] = useState<"graph" | "serial">("graph");
   const [config, setConfig] = useState({ ...defaultConfig, repository: "/project", model: "test/one" });
   const composerRun = (runId: string) => runFixture(runId, 1, { active: true, live: true, activity: ["nodeRunning"] });
@@ -67,6 +69,8 @@ function Fixture() {
       <button onClick={() => setConfig(previous => updateRoleModelConfig(previous, "planner", { model: "test/two", thinkingLevel: "off" }))}>Apply newer settings</button>
     </div>
     <div style={{ margin: "320px auto 0", maxWidth: 700 }}>
+      <div className="floating-error-banner-container" ref={setBannerHost} />
+      <WorkspaceBannerContext.Provider value={bannerHost}>
       <WorkbenchSessionContext.Provider value={home}>
       {showComposer && <PromptBox repository={config.repository} runId={snapshot.runId || undefined} node={node}
         nodeSessionId={params.get("nodeSessionId") ?? undefined}
@@ -81,6 +85,7 @@ function Fixture() {
           return true;
         }} />}
       </WorkbenchSessionContext.Provider>
+      </WorkspaceBannerContext.Provider>
       {/* Keep test data out of layout so focusing a control cannot scroll the fixture sideways. */}
       <output hidden>{JSON.stringify({ calls, config, nodes: snapshot.nodes, title: snapshot.title })}</output>
     </div>

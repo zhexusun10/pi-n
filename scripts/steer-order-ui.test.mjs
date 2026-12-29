@@ -538,8 +538,9 @@ for (const mode of ["serial", "graph"]) {
     } finally { await context.close(); }
   });
 
-  test(`${mode}: Working stays in place as a steer is acknowledged and moves into the transcript`, { timeout: 30_000 }, async () => {
+  for (const behavior of ["steer", "followUp"]) test(`${mode}: Working stays in place as ${behavior} moves into the transcript`, { timeout: 30_000 }, async () => {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "no-preference" });
+    await context.addInitScript(value => localStorage.setItem("pi_n_streaming_behavior_v1", value), behavior);
     await routeFixtureApi(context, route => route.fulfill({ json: { result: {} } }));
     const page = await fixturePage(context);
     try {
@@ -553,7 +554,8 @@ for (const mode of ["serial", "graph"]) {
         Element.prototype.animate = function (...args) {
           const animation = animate.apply(this, args);
           if (this.matches(".chat-bubble-body")) {
-            window.bubbleEntrances.push({ text: this.textContent, duration: animation.effect.getTiming().duration });
+            const scales = animation.effect.getKeyframes().map(frame => Number(new DOMMatrix(frame.transform).a.toFixed(3)));
+            window.bubbleEntrances.push({ text: this.textContent, duration: animation.effect.getTiming().duration, scales });
           }
           return animation;
         };
@@ -565,7 +567,8 @@ for (const mode of ["serial", "graph"]) {
       const id = await page.evaluate(() => window.steerAudit.events[0].request_id);
       const top = () => page.locator(".working-indicator-inner").evaluate(el => el.getBoundingClientRect().top);
       const queued = await top();
-      const expectedEntrances = [{ text: "STEER NOW", duration: 300 }];
+      assert.equal(await page.evaluate(() => window.steerAudit.submissions[0].mode), behavior);
+      const expectedEntrances = [{ text: "STEER NOW", duration: 220, scales: [0.96, 1.006, 1] }];
       assert.deepEqual(await page.evaluate(() => window.bubbleEntrances), expectedEntrances);
       await page.evaluate(id => window.steerAudit.receive(id, "accepted"), id);
       await page.locator(".planner-steer-state").waitFor();

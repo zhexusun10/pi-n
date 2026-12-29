@@ -27,6 +27,7 @@ function hasPendingVisibleHistory(scroller: HTMLElement, foregroundId: string, l
 }
 
 export interface RevealOptions {
+  currentRunKey: string;
   foregroundExecution?: Pick<Execution, "id" | "status">;
   routeType: PlanRouteType;
   hasSelectedNode: boolean;
@@ -135,8 +136,11 @@ export function useConversationReveal(reader: ConversationReader, saved: ViewScr
   }, [reader, attempt, savedPlannerViewKey, isConversationReady, plannerReady, executionReady, syncPosition,
     foregroundExecutionId, timedOut, loadingExecutionIds]);
 
+  // The first local message already has its own entrance. Keep measuring
+  // layout normally, but don't hide the handoff behind the history fade.
+  const opening = generation === 0 && options.currentRunKey.startsWith("pending-");
   const conversationRevealStyle: React.CSSProperties = {
-    opacity: isConversationReady ? 1 : 0,
+    opacity: opening || isConversationReady ? 1 : 0,
     transition: isConversationReady && !reduceMotion
       ? `opacity ${MESSAGE_FADE_MS}ms cubic-bezier(0.4, 0, 0.2, 1), var(--scrollbar-fade)` : "none",
   };

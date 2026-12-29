@@ -256,7 +256,7 @@ fn dag_admission_failed_refresh_leaves_sealed_private_branch_runnable() {
                 break;
             };
             // The capture can finish before the driver refills the other slot.
-            probes.receive(work.run_background());
+            probes.receive(work.run_background()).unwrap();
         }
         workspace::TEST_DISK_SPACE.set(None);
         assert!(!rt.state.paused);

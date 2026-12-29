@@ -398,7 +398,7 @@ fn materialized_publication_conflict_preserves_parent_directory_metadata_and_suc
     let mut saw_conflict = false;
     let published = crate::graph_merge::merge_graph_with_workspace(&repo, &heads, |ws| {
         saw_conflict = true;
-        // Mirrors `resolve_with_merger_for_node_revision`: prepare the conflict
+        // Mirrors `MergerRequest::resolve`: prepare the conflict
         // project view before the Merger runs, resolve, commit and seal.
         prepare_conflicts(&repo, ws)?;
         let target_dir = ws.join("backend/target");

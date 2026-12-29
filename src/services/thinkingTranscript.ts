@@ -7,7 +7,6 @@ export interface ThinkingUpdate {
   type: (typeof DeltaType)["ThinkingStart" | "Thinking" | "ThinkingEnd"];
   contentIndex: number;
   delta?: string;
-  // Compact frames can carry the already-generated text on thinking_start.
   content?: string | MessageContent;
 }
 

@@ -749,6 +749,32 @@ fn a_stalled_history_edit_releases_runtime_and_rechecks_the_branch_before_commit
 }
 
 #[test]
+fn pending_followup_edit_uses_the_queue_receipt_and_never_moves_the_pi_leaf() {
+    let (_root, service, run, previous, path, prior) = editable_node();
+    let mut runtime = service.runtime.lock().unwrap();
+    runtime.pause(true).unwrap();
+    runtime.intervene("task", "work").unwrap();
+    let sequence = runtime.state.event_cursor();
+    drop(runtime);
+
+    let body = json!({"runId":run, "node":"task", "pendingSequence":sequence, "branchSequence":sequence,
+        "oldText":"work", "instruction":"revised", "detail":"metadata"});
+    let mut ambiguous = body.clone();
+    ambiguous["executionId"] = previous["executionId"].clone();
+    let (_, mut guard) = admit(&service, "edit_node", &ambiguous);
+    assert!(dispatch(&service, "edit_node", ambiguous, &mut guard).is_err());
+
+    let (_, mut guard) = admit(&service, "edit_node", &body);
+    let result = dispatch(&service, "edit_node", body.clone(), &mut guard).unwrap();
+    assert_eq!(result["executionHistory"]["removedInputSequences"], json!([sequence]));
+    assert_eq!(result["nodes"]["task"]["pendingMessages"][0]["instruction"], "revised");
+    let (_, mut guard) = admit(&service, "edit_node", &body);
+    let error = dispatch(&service, "edit_node", body, &mut guard).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(fs::read_to_string(path).unwrap(), prior);
+}
+
+#[test]
 fn node_marker_and_receipt_share_a_commit_and_keep_storage_failures_typed() {
     let (root, service, run, body, path, prior) = editable_node();
     let db = rusqlite::Connection::open(root.path().join("events.sqlite")).unwrap();

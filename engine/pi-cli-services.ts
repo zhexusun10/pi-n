@@ -275,7 +275,7 @@ export async function runPiCommandCli(args: string[], discover: CliDiscovery,
           // Promotion grants writer access, not the right to run another
           // input. Keep the gate across the gap up to real Pi preflight.
           if (promptOptions.streamingBehavior && (action?.kind === 'queue' ||
-              (action?.kind === 'plannerRework' && action.requestId !== null))) {
+              action?.kind === 'plannerRework')) {
             return opening.input(() => prompt.call(this, text, promptOptions));
           }
           const report = promptOptions.preflightResult;
@@ -285,11 +285,10 @@ export async function runPiCommandCli(args: string[], discover: CliDiscovery,
             detachInputs = undefined;
             report(disposition);
           } };
-          if (action?.kind === 'residentOpening' && action.accept && !options.images?.length) {
-            return opening.resume(options, { kind: 'prepared', turnId: action.turnId ?? undefined });
+          if (action?.kind === 'residentOpening' && action.accept && action.turnId && !options.images?.length) {
+            return opening.resume(options, { kind: 'prepared', turnId: action.turnId });
           }
-          if (action && action.kind !== 'nodeTurn' && action.kind !== 'text' &&
-              !(action.kind === 'plannerRework' && action.requestId === null)) {
+          if (action && action.kind !== 'nodeTurn' && action.kind !== 'plannerTurn' && action.kind !== 'text') {
             throw new Error('Expected the admitted Pi input');
           }
           return opening.resume(options, { kind: 'prompt', submit: input => prompt.call(this, text, input) });

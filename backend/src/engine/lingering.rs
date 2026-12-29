@@ -18,6 +18,9 @@ use std::{collections::BTreeMap, path::PathBuf, sync::{Arc, Mutex}, time::Instan
 pub(crate) trait LingeringWorker: Worker + Sized {
     /// Only positive evidence that the agent is alone permits automatic eviction.
     fn can_evict(&self) -> bool;
+    // Being unusable (for example, stopping) is not an exit witness.
+    fn exited(&mut self) -> bool;
+    fn finish_exited(self, checkout: &Checkout<'_, Self>) -> bool;
     fn evict_preserving_services(self, checkout: &Checkout<'_, Self>) -> bool;
     // Only a borrower of this exact parking interval may finish a return.
     // Neither the registry nor its nonblocking snapshots may run the IPC.
@@ -71,17 +74,32 @@ fn borrow_worker<W>(worker: &Interval<W>) -> std::sync::MutexGuard<'_, Option<W>
     worker.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Residency {
+    // Active turns hold the worker outside the pool but remain revocable.
+    Active,
+    Parked,
+    // An exclusive borrower holds the worker until enqueue or return.
+    // The session is still occupied, but this is not an idle agent.
+    CheckedOut,
+    // The pool already spent one excess slot. Keep the writer fence through
+    // the EOF exchange and any later maintenance passes until proven exit.
+    Closing,
+}
+
 struct Entry<W> {
     key: SessionKey,
     run_id: String,
     worker: Interval<W>,
     last_used: Instant,
-    // Active turns own their host outside the mutex. They remain revocable
-    // but are neither parked commands nor candidates for the soft budget.
-    active: bool,
+    state: Residency,
 }
 
 impl<W: LingeringWorker> Entry<W> {
+    fn resident(&self) -> bool {
+        matches!(self.state, Residency::Parked | Residency::Closing)
+    }
+
     fn take(&self) -> Option<W> {
         self.worker.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
@@ -89,7 +107,8 @@ impl<W: LingeringWorker> Entry<W> {
     // An empty slot still in the pool is checked out, not vacant. Neither
     // maintenance nor a failed lock attempt can revoke its right of return.
     fn live_worker(&self) -> Option<bool> {
-        self.worker.try_lock().map_or(Some(true), |mut slot| slot.as_mut().map(Worker::alive))
+        if !self.resident() { return None; }
+        self.worker.try_lock().map_or(Some(true), |mut slot| slot.as_mut().map(|host| !host.exited()))
     }
 
     fn alive(&self) -> bool { self.live_worker() != Some(false) }
@@ -110,7 +129,8 @@ impl<W: LingeringWorker> Checkout<'_, W> {
     // turn hidden from competing claims. Never recreate a revoked entry.
     pub(super) fn mark_enqueued(&self) {
         if let Some(entry) = self.pool.lock().iter_mut().find(|e| Arc::ptr_eq(&e.worker, &self.interval)) {
-            entry.active = true;
+            debug_assert!(entry.state == Residency::CheckedOut);
+            entry.state = Residency::Active;
         }
     }
 
@@ -120,12 +140,18 @@ impl<W: LingeringWorker> Checkout<'_, W> {
 
     /// Restoration can run under Runtime. Do not probe other sessions here.
     pub(crate) fn restore(&self, worker: W) {
-        self.publish(worker);
+        self.publish(worker, Residency::Parked);
+    }
+
+    /// EOF cannot be rolled back. Keep only cleanup and exit observation
+    /// available; never make this interval a command or launch target.
+    pub(super) fn hold_closing(&self, worker: W) {
+        self.publish(worker, Residency::Closing);
     }
 
     /// Settlement runs outside Runtime. Recheck pressure only after publication.
     pub(super) fn park(&self, worker: W) -> bool {
-        let Some((previous, over_budget)) = self.publish(worker) else { return false };
+        let Some((previous, over_budget)) = self.publish(worker, Residency::Parked) else { return false };
         if let Some(previous) = previous {
             // Replacement has no more authority to close a serving parent
             // than pressure does. Probe only the precise displaced interval.
@@ -136,7 +162,7 @@ impl<W: LingeringWorker> Checkout<'_, W> {
         true
     }
 
-    fn publish(&self, worker: W) -> Option<(Option<Interval<W>>, bool)> {
+    fn publish(&self, worker: W, state: Residency) -> Option<(Option<Interval<W>>, bool)> {
         let mut entries = self.pool.lock();
         let Some(index) = entries.iter().position(|e| Arc::ptr_eq(&e.worker, &self.interval)) else {
             // Cleanup already won. Do not resurrect a deleted Run or wait
@@ -153,9 +179,10 @@ impl<W: LingeringWorker> Checkout<'_, W> {
         let mut entry = entries.remove(index);
         entry.worker = interval.clone();
         entry.last_used = Instant::now();
-        let previous = entries.iter().find(|e| !e.active && e.key == entry.key)
+        let previous = entries.iter().find(|e| e.state == Residency::Parked && e.key == entry.key)
             .map(|e| e.worker.clone());
-        let active = std::mem::take(&mut entry.active);
+        let active = entry.state == Residency::Active;
+        entry.state = state;
         if active { entries.push(entry); } else { entries.insert(index, entry); }
         let over_budget = active && Lingering::parked(&entries) > super::resident::DEFAULT_MAX_PARKED_AGENTS;
         drop(entries);
@@ -196,7 +223,7 @@ impl<W: LingeringWorker> Lingering<W> {
     }
 
     fn parked(entries: &[Entry<W>]) -> usize {
-        entries.iter().filter(|e| !e.active).count()
+        entries.iter().filter(|e| e.state == Residency::Parked).count()
     }
 
     fn checkout<'a>(&'a self, entry: &Entry<W>) -> Checkout<'a, W> {
@@ -210,7 +237,7 @@ impl<W: LingeringWorker> Lingering<W> {
     /// activate its original checkout instead of acquiring a new right.
     pub(super) fn begin(&self, key: SessionKey, run_id: String) -> Checkout<'_, W> {
         let entry = Entry {
-            key, run_id, worker: Arc::new(Mutex::new(None)), last_used: Instant::now(), active: true,
+            key, run_id, worker: Arc::new(Mutex::new(None)), last_used: Instant::now(), state: Residency::Active,
         };
         let checkout = self.checkout(&entry);
         self.lock().push(entry);
@@ -220,10 +247,15 @@ impl<W: LingeringWorker> Lingering<W> {
     // Multiple live registrations are not permission to choose either
     // writer. Keep their process boundaries visible to explicit cleanup.
     fn unique(entries: &[Entry<W>], key: &SessionKey) -> Result<Option<usize>, String> {
-        let mut indices = entries.iter().enumerate().filter(|(_, entry)| !entry.active && &entry.key == key);
+        let mut indices = entries.iter().enumerate()
+            .filter(|(_, entry)| entry.state != Residency::Active && &entry.key == key);
         let index = indices.next().map(|(i, _)| i);
         if indices.next().is_some() { return Err("Multiple parked writers for this session".into()); }
-        Ok(index)
+        match index.map(|i| entries[i].state) {
+            Some(Residency::Closing) => Err("The previous Pi writer is still exiting".into()),
+            Some(Residency::CheckedOut) => Err("Pi session is reserved".into()),
+            _ => Ok(index),
+        }
     }
 
     #[cfg(test)]
@@ -241,7 +273,7 @@ impl<W: LingeringWorker> Lingering<W> {
             }
             entries
                 .iter()
-                .filter(|entry| !entry.active && matches(entry))
+                .filter(|entry| entry.state == Residency::Parked && matches(entry))
                 .map(|entry| (entry.key.session_id.clone(), entry.worker.clone()))
                 .collect::<Vec<_>>()
         };
@@ -261,10 +293,14 @@ impl<W: LingeringWorker> Lingering<W> {
             let Ok(mut slot) = worker.try_lock() else { continue };
             if !slot.as_ref().is_some_and(|w| !w.rollback_pending() && w.can_evict()) { continue; }
             let checkout = {
-                let entries = self.lock();
+                let mut entries = self.lock();
                 if Self::parked(&entries) <= limit { break; }
-                let Some(entry) = entries.iter().find(|entry| Arc::ptr_eq(&entry.worker, &worker))
+                let Some(entry) = entries.iter_mut().find(|entry| Arc::ptr_eq(&entry.worker, &worker))
                     else { continue };
+                // Reserve under the same lock as the quota check. A concurrent
+                // settlement cannot spend this slot while we wait for EOF.
+                if entry.state != Residency::Parked { continue; }
+                entry.state = Residency::Closing;
                 self.checkout(entry)
             };
             // A concurrent command may already have copied the Arc. Fence it
@@ -289,19 +325,43 @@ impl<W: LingeringWorker> Lingering<W> {
             .any(|entry| &entry.key == key && entry.alive())
     }
 
-    /// Borrow only the exact parked owner. Do not hold the pool mutex across
-    /// Pi RPC, and never remove the session from explicit cleanup's scope.
+    fn parked_interval(&self, run: Option<&str>, key: &SessionKey) -> Result<Option<Interval<W>>, String> {
+        let entries = self.lock();
+        let Some(index) = Self::unique(&entries, key)? else { return Ok(None) };
+        if run.is_some_and(|owner| entries[index].run_id != owner) {
+            return Err("Another Run owns this Pi session".into());
+        }
+        Ok(Some(entries[index].worker.clone()))
+    }
+
+    fn current_index(
+        entries: &[Entry<W>], key: &SessionKey, worker: &Interval<W>,
+    ) -> Result<usize, String> {
+        Self::unique(entries, key)?
+            .filter(|&i| Arc::ptr_eq(&entries[i].worker, worker))
+            .ok_or_else(|| "The parked Pi session changed during admission".into())
+    }
+
+    // Copying an Arc does not authorize a command. Cleanup removes the
+    // registration before waiting for the worker, so recheck after every
+    // blocking acquisition or rollback, without holding the pool over IPC.
+    fn borrow_current<'a>(
+        &self, key: &SessionKey, worker: &'a Interval<W>,
+    ) -> Result<std::sync::MutexGuard<'a, Option<W>>, String> {
+        let mut slot = borrow_worker(worker);
+        let host = slot.as_mut().ok_or("Pi session is reserved")?;
+        Self::current_index(&self.lock(), key, worker)?;
+        if host.rollback_pending() {
+            host.finish_rollback();
+            Self::current_index(&self.lock(), key, worker)?;
+        }
+        Ok(slot)
+    }
+
     pub(crate) fn with_parked<T>(&self, run: &str, key: &SessionKey, work: impl FnOnce(&mut W) -> T) -> Option<T> {
-        let worker = {
-            let entries = self.lock();
-            let entry = &entries[Self::unique(&entries, key).ok()??];
-            if entry.run_id != run { return None; }
-            entry.worker.clone()
-        };
-        let mut slot = borrow_worker(&worker);
-        let host = slot.as_mut()?;
-        host.finish_rollback();
-        Some(work(host))
+        let worker = self.parked_interval(Some(run), key).ok()??;
+        let mut slot = self.borrow_current(key, &worker).ok()?;
+        Some(work(slot.as_mut()?))
     }
 
     /// Validate and check out a single parking interval. The slot stays
@@ -309,33 +369,28 @@ impl<W: LingeringWorker> Lingering<W> {
     pub(crate) fn claim_checked(
         &self, run: Option<&str>, key: &SessionKey, check: impl FnOnce(&mut W) -> Result<(), String>,
     ) -> Result<Option<(W, Checkout<'_, W>)>, String> {
-        let worker = {
-            let entries = self.lock();
-            let Some(index) = Self::unique(&entries, key)? else { return Ok(None) };
-            if run.is_some_and(|owner| entries[index].run_id != owner) {
-                return Err("Another Run owns this Pi session".into());
-            }
-            entries[index].worker.clone()
-        };
-        let mut slot = borrow_worker(&worker);
-        let host = slot.as_mut().ok_or("Pi session is reserved")?;
-        host.finish_rollback();
-        check(host)?;
-        let entries = self.lock();
-        let entry = Self::unique(&entries, key)?.map(|i| &entries[i])
-            .filter(|e| Arc::ptr_eq(&e.worker, &worker))
-            .ok_or("The parked Pi session changed during admission")?;
+        // A user can return before the next sweep. Only actual exit may
+        // unblock admission; a closing host never reaches the check callback.
+        self.release_exited(|e| {
+            e.state == Residency::Closing && &e.key == key && run.is_none_or(|owner| e.run_id == owner)
+        });
+        let Some(worker) = self.parked_interval(run, key)? else { return Ok(None) };
+        let mut slot = self.borrow_current(key, &worker)?;
+        check(slot.as_mut().expect("borrowed resident"))?;
+        let mut entries = self.lock();
+        let index = Self::current_index(&entries, key, &worker)?;
         let owned = slot.take().expect("checked resident");
-        Ok(Some((owned, self.checkout(entry))))
+        entries[index].state = Residency::CheckedOut;
+        Ok(Some((owned, self.checkout(&entries[index]))))
     }
 
     #[cfg(test)]
     pub(crate) fn claim(&self, key: &SessionKey) -> Result<Option<W>, String> {
         let Some((mut worker, checkout)) = self.claim_checked(None, key, |_| Ok(()))? else { return Ok(None) };
-        if worker.alive() {
+        if !worker.exited() {
             Ok(Some(worker))
         } else {
-            worker.evict_preserving_services(&checkout);
+            worker.finish_exited(&checkout);
             Ok(None)
         }
     }
@@ -360,20 +415,22 @@ impl<W: LingeringWorker> Lingering<W> {
     fn release_exited(&self, predicate: impl Fn(&Entry<W>) -> bool) -> usize {
         // Even an exited leader can leave a service behind. Leave the
         // exact interval revocable while moving that boundary to services.
-        let dead = self.lock().iter().filter(|e| !e.active && predicate(e))
+        let dead = self.lock().iter_mut()
+            .filter(|e| e.resident() && predicate(e))
             .filter_map(|entry| {
                 let mut slot = entry.worker.try_lock().ok()?;
-                if slot.as_mut()?.alive() { return None; }
+                if !slot.as_mut()?.exited() { return None; }
+                entry.state = Residency::Closing;
                 Some((slot.take()?, self.checkout(entry)))
             }).collect::<Vec<_>>();
         dead.into_iter().map(|(worker, checkout)|
-            usize::from(worker.evict_preserving_services(&checkout))).sum()
+            usize::from(worker.finish_exited(&checkout))).sum()
     }
 
     /// Resident-only release must not cancel an executing turn or a Home
     /// launch. Deletion and shutdown have authority over those intervals too.
     pub(crate) fn retire_parked(&self, predicate: impl Fn(&str) -> bool) -> usize {
-        self.retire_entries(|entry| !entry.active && predicate(&entry.run_id))
+        self.retire_entries(|entry| entry.state != Residency::Active && predicate(&entry.run_id))
     }
 
     pub(crate) fn retire_where(&self, predicate: impl Fn(&str) -> bool) -> usize {
@@ -392,7 +449,7 @@ impl<W: LingeringWorker> Lingering<W> {
     pub(crate) fn snapshot_entries(&self) -> Vec<ParkedEntrySnapshot> {
         let now = Instant::now();
         self.lock()
-            .iter_mut()
+            .iter()
             .filter_map(|entry| {
                 entry.live_worker()?.then(|| ParkedEntrySnapshot {
                     run_id: entry.run_id.clone(),
@@ -583,6 +640,7 @@ mod tests {
     struct FakeWorker {
         protected: bool,
         slow_exit: bool,
+        hold_exit: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
         alive: Arc<AtomicBool>,
         retired: Arc<AtomicUsize>,
         evicted: Arc<AtomicUsize>,
@@ -601,22 +659,35 @@ mod tests {
         fn can_evict(&self) -> bool {
             !self.protected
         }
-        fn evict_preserving_services(self, checkout: &Checkout<'_, Self>) -> bool {
+        fn exited(&mut self) -> bool { !self.alive() }
+        fn finish_exited(self, checkout: &Checkout<'_, Self>) -> bool {
             assert!(checkout.current());
             self.evicted.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+        fn evict_preserving_services(mut self, checkout: &Checkout<'_, Self>) -> bool {
+            assert!(checkout.current());
+            self.evicted.fetch_add(1, Ordering::SeqCst);
+            if let Some((started, resume)) = self.hold_exit.take() {
+                started.send(()).unwrap();
+                resume.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            }
             if self.slow_exit && self.alive.load(Ordering::SeqCst) {
-                checkout.restore(self);
+                checkout.hold_closing(self);
                 return false;
             }
             true
         }
     }
 
-    fn key(session: &str) -> SessionKey {
-        SessionKey {
+    fn test_pool() -> (Lingering<FakeWorker>, impl Fn(&str) -> SessionKey) {
+        // Session gates are process-wide. Parallel tests must not make
+        // another pool skip its oldest candidate in try_lock().
+        let namespace = uuid::Uuid::new_v4();
+        (Lingering::new(), move |session| SessionKey {
             repository: PathBuf::from("C:/repo"),
-            session_id: session.into(),
-        }
+            session_id: format!("{namespace}:{session}"),
+        })
     }
 
     fn worker() -> (
@@ -632,6 +703,7 @@ mod tests {
             FakeWorker {
                 protected: false,
                 slow_exit: false,
+                hold_exit: None,
                 alive: alive.clone(),
                 retired: retired.clone(),
                 evicted: evicted.clone(),
@@ -644,7 +716,7 @@ mod tests {
 
     #[test]
     fn claim_returns_the_parked_worker_once() {
-        let pool = Lingering::new();
+        let (pool, key) = test_pool();
         let (worker, _alive, _retired, _evicted) = worker();
         pool.park(key("a"), "run-a".into(), worker);
         assert!(pool.claim(&key("a")).unwrap().is_some());
@@ -654,7 +726,7 @@ mod tests {
 
     #[test]
     fn lru_skips_services_and_reuses_the_most_recent_eight_slots() {
-        let pool = Lingering::new();
+        let (pool, key) = test_pool();
         let (mut first, _, retired, evicted) = worker();
         first.protected = true;
         pool.park(key("server"), "run-server".into(), first);
@@ -674,8 +746,47 @@ mod tests {
     }
 
     #[test]
+    fn checked_out_writer_blocks_replacement_without_spending_an_idle_slot() {
+        let (pool, key) = test_pool();
+        let id = key("reserved");
+        pool.park(id.clone(), "run".into(), worker().0);
+        let (held, checkout) = pool.claim_checked(Some("run"), &id, |_| Ok(())).unwrap().unwrap();
+        let limit = super::super::resident::DEFAULT_MAX_PARKED_AGENTS;
+        for i in 0..limit {
+            pool.park(key(&i.to_string()), format!("run-{i}"), worker().0);
+        }
+        assert_eq!(pool.snapshot_entries().len(), limit, "only idle writers spend the soft budget");
+        assert!(pool.has_live(&id));
+        assert!(pool.claim_checked(Some("run"), &id, |_| Ok(())).is_err());
+        assert!(pool.with_parked("run", &id, |_| ()).is_none());
+        checkout.restore(held);
+        assert_eq!(pool.reap_idle(), 1, "rollback returns the writer to the idle budget");
+        assert!(!pool.has_live(&id), "rollback must preserve LRU order");
+        assert_eq!(pool.snapshot_entries().len(), limit);
+    }
+
+    #[test]
+    fn checkout_is_revocable_until_enqueue_then_returns_as_a_new_idle_interval() {
+        let (pool, key) = test_pool();
+        let id = key("saved");
+        pool.park(id.clone(), "run".into(), worker().0);
+        let (host, checkout) = pool.claim_checked(Some("run"), &id, |_| Ok(())).unwrap().unwrap();
+        checkout.mark_enqueued();
+        assert_eq!(pool.retire_parked(|_| true), 0);
+        assert!(checkout.current());
+        assert!(checkout.park(host));
+        assert!(!checkout.current());
+        assert_eq!(pool.snapshot_entries().len(), 1);
+        let (host, pending) = pool.claim_checked(Some("run"), &id, |_| Ok(())).unwrap().unwrap();
+        pool.retire_where(|_| true);
+        assert!(!pending.current());
+        pending.restore(host);
+        assert!(!pool.has_live(&id));
+    }
+
+    #[test]
     fn slow_lru_exit_does_not_cascade_to_newer_writers() {
-        let pool = Lingering::new();
+        let (pool, key) = test_pool();
         let (mut oldest, alive, _, attempts) = worker();
         oldest.slow_exit = true;
         pool.park(key("old"), "old".into(), oldest);
@@ -692,8 +803,55 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_pressure_passes_reserve_only_one_exit_and_keep_the_session_fenced() {
+        let (pool, key) = test_pool();
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (resume, held) = std::sync::mpsc::channel();
+        let (mut oldest, alive, _, attempts) = worker();
+        oldest.hold_exit = Some((started, held));
+        oldest.slow_exit = true;
+        pool.park(key("old"), "old".into(), oldest);
+        let limit = super::super::resident::DEFAULT_MAX_PARKED_AGENTS;
+        for i in 1..limit {
+            pool.park(key(&i.to_string()), format!("run-{i}"), worker().0);
+        }
+        std::thread::scope(|scope| {
+            let settlement = scope.spawn(|| pool.park(key("new"), "new".into(), worker().0));
+            waiting.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let concurrent = pool.reap_idle();
+            resume.send(()).unwrap();
+            settlement.join().unwrap();
+            assert_eq!(concurrent, 0, "maintenance spent the same excess slot twice");
+        });
+        assert_eq!(pool.reap_idle(), 0);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "never send EOF twice");
+        assert!(pool.has_live(&key("old")));
+        assert!(pool.with_parked("old", &key("old"), |_| ()).is_none());
+        assert!(pool.claim_checked(Some("old"), &key("old"), |_| Ok(())).is_err());
+        alive.store(false, Ordering::SeqCst);
+        assert!(pool.claim_checked(Some("other"), &key("old"), |_| Ok(())).is_err());
+        assert!(pool.claim_checked(Some("old"), &key("old"), |_| Ok(())).unwrap().is_none());
+        assert_eq!(pool.len(), limit);
+    }
+
+    #[test]
+    fn agent_release_skips_closing_writers_but_full_cleanup_revokes_them() {
+        let (pool, key) = test_pool();
+        let (mut slow, _, retired, attempts) = worker();
+        slow.slow_exit = true;
+        pool.park(key("slow"), "run".into(), slow);
+        pool.park(key("peer"), "run".into(), worker().0);
+        assert_eq!(pool.evict_where(|run| run == "run"), 1);
+        assert_eq!(pool.evict_where(|run| run == "run"), 0);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.retire_parked(|run| run == "run"), 1);
+        assert_eq!(retired.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.len(), 0);
+    }
+
+    #[test]
     fn all_protected_sessions_can_exceed_the_budget_until_a_service_stops() {
-        let pool = Lingering::new();
+        let (pool, key) = test_pool();
         for i in 0..9 {
             let mut host = worker().0;
             host.protected = true;
@@ -710,7 +868,7 @@ mod tests {
     #[test]
     fn losing_an_agent_does_not_retire_its_background_services() {
         for maintenance in [false, true] {
-            let pool = Lingering::new();
+            let (pool, key) = test_pool();
             let (worker, alive, retired, evicted) = worker();
             pool.park(key("a"), "run-a".into(), worker);
             alive.store(false, Ordering::SeqCst);
@@ -727,7 +885,7 @@ mod tests {
 
     #[test]
     fn replacing_a_session_preserves_the_previous_shells_services() {
-        let pool = Lingering::new();
+        let (pool, key) = test_pool();
         let (first, _a, r1, e1) = worker();
         pool.park(key("a"), "run-a".into(), first);
         let (second, _b, _r2, _e2) = worker();
@@ -740,7 +898,7 @@ mod tests {
 
     #[test]
     fn duplicate_parking_does_not_close_a_protected_parent_or_guess_a_writer() {
-        let pool = Lingering::new();
+        let (pool, key) = test_pool();
         let (mut first, _, retired, evicted) = worker();
         first.protected = true;
         let id = key("collision");
@@ -759,7 +917,7 @@ mod tests {
 
     #[test]
     fn evict_where_preserves_services_while_retire_where_terminates() {
-        let pool = Lingering::new();
+        let (pool, key) = test_pool();
         let (first, _a, r1, e1) = worker();
         pool.park(key("a"), "run-a".into(), first);
         let (second, _b, r2, e2) = worker();
@@ -782,7 +940,7 @@ mod tests {
 
     #[test]
     fn shutdown_retires_everything() {
-        let pool = Lingering::new();
+        let (pool, key) = test_pool();
         let (first, _a, r1, _e1) = worker();
         pool.park(key("a"), "run-a".into(), first);
         let (second, _b, r2, _e2) = worker();
@@ -794,8 +952,33 @@ mod tests {
     }
 
     #[test]
+    fn waiting_command_cannot_borrow_a_revoked_interval_even_if_the_same_key_returns() {
+        let (pool, key) = test_pool();
+        let id = key("session");
+        pool.park(id.clone(), "run".into(), worker().0);
+        let old = pool.lock()[0].worker.clone();
+        let guard = old.lock().unwrap();
+        let (started, waiting) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let pending = scope.spawn(|| {
+                BEFORE_HOST_LOCK.with(|slot| slot.replace(Some(started)));
+                pool.with_parked("run", &id, |_| "ran")
+            });
+            waiting.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            // Cleanup removes the interval under the pool lock, then takes
+            // its worker outside the lock. Force the waiter to win that race.
+            let revoked = pool.lock().remove(0);
+            pool.park(id.clone(), "run".into(), worker().0);
+            drop(guard);
+            assert!(pending.join().unwrap().is_none());
+            revoked.take().unwrap().retire();
+        });
+        assert_eq!(pool.with_parked("run", &id, |_| "new"), Some("new"));
+    }
+
+    #[test]
     fn cleanup_revokes_the_active_interval_even_if_the_same_key_is_registered_again() {
-        let pool = Lingering::<FakeWorker>::new();
+        let (pool, key) = test_pool();
         let services = LingeringServices::new();
         let checkout = pool.begin(key("session"), "run".into());
         assert_eq!(pool.retire_parked(|_| true), 0);
@@ -813,7 +996,7 @@ mod tests {
     fn held_services_retire_only_with_their_run() {
         let pool = LingeringServices::new();
         let (first, _a, r1, _e1) = worker();
-        let source = Lingering::<FakeWorker>::new();
+        let (source, key) = test_pool();
         pool.hold_checked(&source.begin(key("a"), "run-a".into()), first);
         let (second, _b, r2, _e2) = worker();
         pool.hold_checked(&source.begin(key("b"), "run-b".into()), second);

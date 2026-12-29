@@ -22,7 +22,7 @@ import { DesktopTitlebar, useDesktopTitlebar } from "./components/layout/Desktop
 import { UpdateBanner } from "./components/UpdateBanner";
 import { ConversationBranches } from "./components/ConversationBranches";
 import { SessionLandingView } from "./components/views/LandingView";
-import { SubmissionErrorContext } from "./components/ui/prompt-input/shared";
+import { SubmissionErrorContext, WorkspaceBannerContext } from "./components/ui/prompt-input/shared";
 import { lazySurface } from "./components/ui/lazySurface";
 import { FloatingPathsBackground } from "./components/ui/floating-paths";
 import { TerminalDockBoundary } from "./components/terminal/TerminalDockBoundary";
@@ -126,6 +126,7 @@ export default function App() {
   }, session, planner.planningRecovery);
   const { workspaceTerminals, localProject, closeLocalChanges } = workspace;
   const stageRef = useRef<HTMLDivElement>(null);
+  const [bannerHost, setBannerHost] = useState<HTMLDivElement | null>(null);
   const settingsActions = useSettingsActions(settings, {
     setModal, setError, publishRunReceipt, foregroundGeneration,
     detachForeground: session.detachForeground, navigationPending: loadingRunId !== null,
@@ -292,7 +293,7 @@ export default function App() {
             onKeyDown={handleLayoutEnterKeyDown}
           >
             {/* 全局悬浮横幅 (居中于工作区主体，排除侧边栏) */}
-            <div className="floating-error-banner-container">
+            <div className="floating-error-banner-container" ref={setBannerHost}>
               {desktopBackend.isDesktop && modal !== "settings" && desktopBackend.phase === "error" && (
                 <div
                   className="workbench-module-status desktop-backend-status is-error"
@@ -427,8 +428,9 @@ export default function App() {
 
             {/* Shared inputs must stay opaque; only local content/decorations fade. */}
             <div className="main-view-stage" ref={stageRef}>
+              <WorkspaceBannerContext.Provider value={showLandingView && !modal && !confirmModal ? bannerHost : null}>
               <WorkbenchSessionContext.Provider value={home}>
-              <AnimatePresence initial={false} custom={!!opening || isPlanning}>
+              <AnimatePresence custom={!!opening || isPlanning}>
               {showLandingView && (
                 <SessionLandingView
                   key="landing-view"
@@ -506,6 +508,7 @@ export default function App() {
                 </div>
               )}
               </WorkbenchSessionContext.Provider>
+              </WorkspaceBannerContext.Provider>
               {showLandingView && <AnimatePresence>
                 {localReview && <LandingChangesPane key="local" review={localReview} stageRef={stageRef} />}
               </AnimatePresence>}

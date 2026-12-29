@@ -17,14 +17,14 @@ export function isExtensionCommand(session: AgentSession, text: string, options?
 // Close the interval between RPC admission and the durable user row.
 // Rejection releases the reservation; a completed delivery guards itself.
 const admitting = new WeakMap<AgentSession, Set<string>>();
-export function reserveNodeTurn(session: AgentSession, turnId: string) {
+export function reserveInputTurn(session: AgentSession, turnId: string) {
   let pending = admitting.get(session);
   if (!pending) admitting.set(session, pending = new Set());
   if (pending.has(turnId) || session.sessionManager.getBranch().some(entry =>
     entry.type === 'custom_message' ? Reflect.get(entry, SESSION.customTurnId) === turnId :
       entry.type === 'message' && entry.message.role === 'user' &&
         (Reflect.get(entry.message, SESSION.turnId) === turnId || Reflect.get(entry.message, SESSION.feedbackId) === turnId))) {
-    throw new Error('Node turn already delivered or in flight');
+    throw new Error('Input turn already delivered or in flight');
   }
   pending.add(turnId);
   let active = true;
@@ -35,8 +35,8 @@ export function reserveNodeTurn(session: AgentSession, turnId: string) {
 }
 
 type Start = (accepted?: () => void, turnId?: string) => Promise<void>;
-type Admission = { ack: Acknowledge; turnId?: string };
-type FirstInput = { kind: 'prepared'; turnId?: string }
+type Admission = { ack: Acknowledge; turnId: string };
+type FirstInput = { kind: 'prepared'; turnId: string }
   | { kind: 'prompt'; submit: (options: PromptOptions) => Promise<void> };
 type Trigger = { messageType: 'user'; prompt: string; images?: PromptOptions['images'] }
   | { messageType: 'custom'; message: CustomMessage };
@@ -196,7 +196,7 @@ export function sessionOpening(session: AgentSession) {
       rolledBack.clear();
       phase = 'sealed';
     },
-    async resume(options: PromptOptions | undefined, input: FirstInput = { kind: 'prepared' }) {
+    async resume(options: PromptOptions | undefined, input: FirstInput) {
       if (phase !== 'sealed' || !!pending !== (input.kind === 'prepared') || options?.source !== 'rpc' ||
           !options.preflightResult || options.streamingBehavior) {
         throw new Error('Expected the admitted Pi input');
@@ -216,13 +216,14 @@ export function sessionOpening(session: AgentSession) {
           return await delivering.run(true, () => input.submit({ ...options, preflightResult: ack }));
         }
         const { turnId } = input;
-        const release = turnId ? reserveNodeTurn(session, turnId) : undefined;
+        if (!turnId) throw new Error('Missing prepared turn identity');
+        const release = reserveInputTurn(session, turnId);
         try {
           const first = pending!;
           pending = undefined;
           first.release({ ack, turnId });
           await first.finished;
-        } finally { release?.(); }
+        } finally { release(); }
       } finally {
         if (phase === 'starting') cancel(true);
       }

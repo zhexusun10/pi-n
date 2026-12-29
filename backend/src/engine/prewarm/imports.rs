@@ -10,10 +10,40 @@ use std::{
 
 pub(crate) static SDK: Budget = Budget::new();
 
+struct Waiter {
+    id: u64,
+    priority: bool,
+    yielded: bool,
+}
+
 struct State {
     active: usize,
     next: u64,
-    waiting: VecDeque<u64>,
+    waiting: VecDeque<Waiter>,
+}
+
+impl State {
+    // Keep arrival order intact until a speculative import actually starts.
+    // Cancellation and foreground handoff do not consume a background turn.
+    fn admit_background(&mut self, id: Option<u64>) -> bool {
+        if self.active != 0 {
+            return false;
+        }
+        let mut queue = self.waiting.iter_mut();
+        let Some(head) = queue.next() else {
+            return id.is_none(); // cache seed
+        };
+        if !head.priority && !head.yielded {
+            if let Some(refill) = queue.find(|entry| entry.priority) {
+                if id != Some(refill.id) {
+                    return false;
+                }
+                head.yielded = true;
+                return true;
+            }
+        }
+        id == Some(head.id)
+    }
 }
 
 pub(crate) struct Budget {
@@ -67,21 +97,23 @@ impl Budget {
         label: &'static str,
         cancelled: impl Fn() -> bool,
     ) -> Option<Import<'_>> {
-        self.acquire(label, cancelled, None)
+        self.acquire(label, false, cancelled, None)
     }
 
     pub(crate) fn prepare(
         &self,
         label: &'static str,
+        depleted: bool,
         cancelled: impl Fn() -> bool,
         claimed: impl Fn() -> bool,
     ) -> Option<Import<'_>> {
-        self.acquire(label, cancelled, Some(&claimed))
+        self.acquire(label, depleted, cancelled, Some(&claimed))
     }
 
     fn acquire(
         &self,
         label: &'static str,
+        depleted: bool,
         cancelled: impl Fn() -> bool,
         claimed: Option<&dyn Fn() -> bool>,
     ) -> Option<Import<'_>> {
@@ -90,22 +122,25 @@ impl Budget {
         let id = claimed.map(|_| {
             state.next += 1;
             let id = state.next;
-            state.waiting.push_back(id);
+            state.waiting.push_back(Waiter {
+                id,
+                priority: depleted,
+                yielded: false,
+            });
             id
         });
         loop {
             if cancelled() {
                 if let Some(id) = id {
-                    state.waiting.retain(|&n| n != id);
+                    state.waiting.retain(|entry| entry.id != id);
                 }
                 self.changed.notify_all();
                 return None;
             }
             let demand = claimed.is_some_and(|is_claimed| is_claimed());
-            // No ticket (seed) matches only an empty queue.
-            if demand || (state.active == 0 && state.waiting.front().copied() == id) {
+            if demand || state.admit_background(id) {
                 if let Some(id) = id {
-                    state.waiting.retain(|&n| n != id);
+                    state.waiting.retain(|entry| entry.id != id);
                 }
                 state.active += 1;
                 drop(state);
@@ -151,14 +186,14 @@ mod tests {
     #[test]
     fn a_claim_bypasses_the_queue_but_refills_wait_for_every_foreground_import() {
         let budget = Budget::new();
-        let first = budget.prepare("first", || false, || false).unwrap();
+        let first = budget.prepare("first", false, || false, || false).unwrap();
         let claimed = AtomicBool::new(false);
         thread::scope(|scope| {
-            let next = scope.spawn(|| budget.prepare("next", || false, || false).unwrap());
+            let next = scope.spawn(|| budget.prepare("next", false, || false, || false).unwrap());
             queued(&budget, 1);
             let home = scope.spawn(|| {
                 budget
-                    .prepare("home", || false, || claimed.load(Ordering::Acquire))
+                    .prepare("home", false, || false, || claimed.load(Ordering::Acquire))
                     .unwrap()
             });
             queued(&budget, 2);
@@ -175,6 +210,81 @@ mod tests {
             drop(next.join().unwrap());
         });
         assert_eq!(budget.state.lock().unwrap().active, 0);
+    }
+
+    #[test]
+    fn empty_stock_gets_one_turn_before_an_older_speculative_role() {
+        let budget = Budget::new();
+        thread::scope(|scope| {
+            let busy = budget.foreground();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let gate = &budget;
+            let submit = |role, depleted| {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let permit = gate.prepare(role, depleted, || false, || false).unwrap();
+                    tx.send((role, permit)).unwrap();
+                });
+            };
+            submit("Planner", false);
+            queued(&budget, 1);
+            submit("Direct", true);
+            queued(&budget, 2);
+            assert!(rx.try_recv().is_err());
+            drop(busy);
+            let (role, first) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(role, "Direct");
+            submit("again", true);
+            queued(&budget, 2);
+            drop(first);
+            for expected in ["Planner", "again"] {
+                assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().0, expected);
+            }
+        });
+    }
+
+    #[test]
+    fn a_cancelled_or_foreground_startup_does_not_spend_the_refill_turn() {
+        for claimed in [false, true] {
+            let budget = Budget::new();
+            let timeout = Duration::from_secs(5);
+            let release = AtomicBool::new(false);
+            thread::scope(|scope| {
+                let busy = budget.foreground();
+                let (order, rx) = std::sync::mpsc::channel();
+                let gate = &budget;
+                let planner = order.clone();
+                scope.spawn(move || {
+                    let _permit = gate.prepare("Planner", false, || false, || false).unwrap();
+                    planner.send("Planner").unwrap();
+                });
+                queued(&budget, 1);
+                let first = scope.spawn(|| {
+                    budget.prepare(
+                        "Direct",
+                        true,
+                        || !claimed && release.load(Ordering::Acquire),
+                        || claimed && release.load(Ordering::Acquire),
+                    )
+                });
+                queued(&budget, 2);
+                release.store(true, Ordering::Release);
+                budget.wake();
+                assert_eq!(first.join().unwrap().is_some(), claimed);
+                scope.spawn(move || {
+                    let _permit = gate.prepare("Direct", true, || false, || false).unwrap();
+                    order.send("Direct").unwrap();
+                });
+                queued(&budget, 2);
+                drop(busy);
+                assert_eq!(
+                    rx.recv_timeout(timeout).unwrap(),
+                    "Direct",
+                    "claimed={claimed}"
+                );
+                assert_eq!(rx.recv_timeout(timeout).unwrap(), "Planner");
+            });
+        }
     }
 
     #[test]
@@ -197,7 +307,7 @@ mod tests {
             });
             waiting.recv_timeout(Duration::from_secs(5)).unwrap();
             scope.spawn(move || {
-                let _permit = gate.prepare("Planner", || false, || false).unwrap();
+                let _permit = gate.prepare("Planner", false, || false, || false).unwrap();
                 order.send("Planner").unwrap();
             });
             queued(&budget, 1);
@@ -220,7 +330,7 @@ mod tests {
                 let tx = tx.clone();
                 let gate = &budget;
                 scope.spawn(move || {
-                    let permit = gate.prepare(role, || false, || false).unwrap();
+                    let permit = gate.prepare(role, false, || false, || false).unwrap();
                     tx.send((role, permit)).unwrap();
                 });
                 queued(&budget, index + 1);
@@ -245,10 +355,16 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         thread::scope(|scope| {
             let busy = budget.foreground();
-            let stale = scope
-                .spawn(|| budget.prepare("stale", || cancelled.load(Ordering::Acquire), || false));
+            let stale = scope.spawn(|| {
+                budget.prepare(
+                    "stale",
+                    false,
+                    || cancelled.load(Ordering::Acquire),
+                    || false,
+                )
+            });
             queued(&budget, 1);
-            let next = scope.spawn(|| budget.prepare("next", || false, || false).unwrap());
+            let next = scope.spawn(|| budget.prepare("next", false, || false, || false).unwrap());
             queued(&budget, 2);
             cancelled.store(true, Ordering::Release);
             budget.wake();

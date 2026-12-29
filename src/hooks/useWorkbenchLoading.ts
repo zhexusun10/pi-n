@@ -2,13 +2,13 @@ import { useEffect, useState } from "react";
 import { loadWorkbench, preloadWorkbench } from "./workbenchLoader";
 
 type WorkbenchComponent = typeof import("../components/views/AppGraphWorkbench").AppGraphWorkbench;
-type WorkbenchLoadKind = "initial" | "navigation";
+type NavigationNotice = "idle" | "waiting" | "visible";
 const WORKBENCH_LOAD_NOTICE_DELAY_MS = 500;
 
 export function useWorkbenchLoading(isLandingView: boolean, navigationPending: boolean) {
   const [Workbench, setWorkbench] = useState<WorkbenchComponent | null>(null);
   const [workbenchLoadFailed, setWorkbenchLoadFailed] = useState(false);
-  const [workbenchLoadKind, setWorkbenchLoadKind] = useState<WorkbenchLoadKind>("initial");
+  const [navigationNotice, setNavigationNotice] = useState<NavigationNotice>("idle");
   useEffect(() => {
     if (isLandingView || Workbench) return;
     let active = true;
@@ -32,24 +32,25 @@ export function useWorkbenchLoading(isLandingView: boolean, navigationPending: b
   const waitingForWorkbench = !isLandingView && !Workbench;
   const waitingForConversation = navigationPending || waitingForWorkbench;
   const showLandingView = isLandingView || waitingForWorkbench;
-  // A warm cache resolves in a frame; announce the wait only once it is real.
-  const [showLoadNotice, setShowLoadNotice] = useState(false);
+  // Only an active history navigation owns the notice. Losing the read
+  // (including failure or cancellation on Home) ends it even if the module
+  // download continues and is reused by a subsequent send.
   useEffect(() => {
     if (!waitingForConversation) {
-      setShowLoadNotice(false);
+      setNavigationNotice("idle");
+      setWorkbenchLoadFailed(false);
       return;
     }
-    const timer = setTimeout(() => setShowLoadNotice(true), WORKBENCH_LOAD_NOTICE_DELAY_MS);
+    if (navigationNotice !== "waiting") return;
+    const timer = setTimeout(() => setNavigationNotice("visible"), WORKBENCH_LOAD_NOTICE_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [waitingForConversation]);
+  }, [waitingForConversation, navigationNotice]);
 
-  const showWorkbenchLoadStatus = workbenchLoadFailed ||
-    (showLoadNotice && workbenchLoadKind === "navigation");
-
+  const showWorkbenchLoadStatus = workbenchLoadFailed || navigationNotice === "visible";
   const beginNavigation = () => {
-    setWorkbenchLoadKind("navigation");
+    setNavigationNotice(current => current === "idle" ? "waiting" : current);
     setWorkbenchLoadFailed(false);
     preloadWorkbench();
   };
-  return { Workbench, workbenchLoadFailed, beginNavigation, beginNewConversation: () => setWorkbenchLoadKind("initial"), waitingForConversation, showLandingView, showWorkbenchLoadStatus };
+  return { Workbench, workbenchLoadFailed, beginNavigation, waitingForConversation, showLandingView, showWorkbenchLoadStatus };
 }

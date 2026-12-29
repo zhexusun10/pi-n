@@ -168,6 +168,14 @@ fn arguments(command: &mut Command, request: &PiRequest<'_>, file: Option<&Path>
     ]);
     if !rpc_agent {
         command.arg("--print");
+        // Scripted fixture actuators receive plain text rather than RPC.
+        #[cfg(feature = "fixture")]
+        if let super::ExecutionInput::PlannerTurn { turn_id, .. }
+            | super::ExecutionInput::PlannerReview { turn_id, .. }
+            | super::ExecutionInput::MergerTurn { turn_id, .. } = request.task
+        {
+            command.env("PI_N_FIXTURE_TURN_ID", turn_id);
+        }
     }
     if request.role == PiRole::Merger {
         // Continuity applies to Merger as an exception, so do not pass --no-extensions here.

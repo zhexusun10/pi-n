@@ -337,7 +337,17 @@ fn publication_merger_continuation_control_validates_phase_and_workspace() {
             error: "merge conflict".into(),
         })
         .unwrap();
-    let cont_res = attempt("merge:task", &failed_node_merger.id);
+    // A later unrelated block isn't evidence that this Merger still owns it.
+    assert!(attempt("merge:task", &failed_node_merger.id).is_err());
+    let repair = execution("node-merger-3", "merge:task", "running");
+    service.runtime.lock().unwrap().emit_outputs(vec![
+        EventKind::MergerStarted { execution: repair.clone() },
+        EventKind::MergerFailed {
+            execution_id: repair.id.clone(), error: "merge conflict".into(),
+            output_bytes: 0, metrics: None,
+        },
+    ]).unwrap();
+    let cont_res = attempt("merge:task", &repair.id);
     assert!(
         cont_res.is_ok(),
         "failed node merger must be continuable: {:?}",

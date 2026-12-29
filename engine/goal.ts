@@ -54,7 +54,7 @@ export function bindTaskCommand(session: AgentSession, submit: Submit) {
       if (options.images?.length) throw new Error('Goal commands cannot include attachments');
       const launch: Launch = {
         original: text, task: parsed.task, started: () => options.preflightResult?.('started'),
-        turn: input?.kind === 'nodeTurn' ? input : undefined,
+        turn: input && 'turnId' in input ? input : undefined,
       };
       const owner: { active?: Launch } = { active: launch };
       try {

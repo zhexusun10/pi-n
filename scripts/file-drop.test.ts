@@ -198,6 +198,27 @@ test('ComposerDrafts persists attachments per draft key across composer unmounts
   assert.deepEqual(drafts.attachments('bound'), [attachmentA]);
 });
 
+test('attachment ownership survives edits but ends on transfer or acceptance, not a late reply', () => {
+  const drafts = new ComposerDrafts();
+  const file = new File(['first'], 'first.txt');
+  const first = { file, imagePreview: null, attachmentId: 'first' };
+  drafts.addAttachments('home', [first]);
+  const generation = drafts.attachmentSlot('home').generation;
+  drafts.removeAttachment('home', 'first');
+  assert.equal(drafts.attachmentSlot('home').generation, generation);
+  drafts.addAttachments('home', [first]);
+  const sent = drafts.attachmentSlot('home');
+  const files = drafts.takeAttachments('home');
+  assert.notEqual(drafts.attachmentSlot('home').generation, generation);
+  drafts.addAttachments('home', [...files, { ...first, attachmentId: 'new' }]);
+  const next = drafts.attachmentSlot('home');
+  drafts.acceptAttachments('home', sent);
+  assert.equal(drafts.attachmentSlot('home'), next);
+  drafts.acceptAttachments('home', next);
+  assert.notEqual(drafts.attachmentSlot('home').generation, next.generation);
+  assert.equal(drafts.attachments('home').length, 0);
+});
+
 test('computeScaledDimensions scales oversized images proportionally and never upscales small ones', () => {
   assert.deepEqual(computeScaledDimensions(800, 600, 2000, 2000), { width: 800, height: 600, scaled: false });
   assert.deepEqual(computeScaledDimensions(5120, 2880, 2000, 2000), { width: 2000, height: 1125, scaled: true });

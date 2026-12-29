@@ -33,7 +33,7 @@ interface Options extends Pick<RunContext, "index" | "snapshots"> {
   planner: PlannerSession;
   settings: Settings;
   workspace: Pick<ReturnType<typeof useWorkspaceActions>, "findProject" | "selectProjectIdentity">;
-  workbench: Pick<ReturnType<typeof useWorkbenchLoading>, "beginNavigation" | "beginNewConversation">;
+  workbench: Pick<ReturnType<typeof useWorkbenchLoading>, "beginNavigation">;
 }
 
 export function useConversationActions({
@@ -44,7 +44,6 @@ export function useConversationActions({
   const { config, displayedRunIdRef, isBootstrapReady, selectConversation } = settings;
   const currentRepoPath = workspaceKey(config.repository);
   const { findProject, selectProjectIdentity } = workspace;
-  const { beginNavigation, beginNewConversation } = workbench;
   const { plannerRunId, setPlannerStream, isPlanning, recoveredPlanning, setRouteType, setGoal, setSelected } = planner;
   const { forgetRuns, detachForeground, showHome, restoreConversationEntries } = session;
   const { clearRunUnread } = snapshots.indicators;
@@ -132,7 +131,6 @@ export function useConversationActions({
   // A new conversation is only a view change. The backend may still be
   // executing the previous Run; never reset or terminate it from this button.
   const handleNewConversation = () => {
-    beginNewConversation();
     detachForeground(config.repository);
     selectConversation();
     showHome(config.repository);
@@ -156,7 +154,7 @@ export function useConversationActions({
       setSelected("");
       return;
     }
-    beginNavigation(); // Preload the workbench in parallel with the metadata read.
+    workbench.beginNavigation(); // Preload the workbench in parallel with the metadata read.
     if (id.startsWith("pending-")) {
       if (id === state.runId) { runNavigation.cancel(); return; }
       detachForeground(config.repository);

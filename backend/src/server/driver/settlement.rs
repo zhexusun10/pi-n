@@ -56,6 +56,12 @@ pub(super) fn finish(
     let mut restart = writer_ok;
     if let Ok(mut runtime) = service.runtime.lock() {
         if runtime.state.run_id == owner {
+            // The live transaction fence is authoritative even if a different
+            // failure reached the coordinator before the worker's receipt.
+            let result = match runtime.publication_verification() {
+                Some(reason) => Err(Halt::VerifyPublication(reason.to_owned())),
+                None => result,
+            };
             let status = match &result {
                 Ok(()) => "settled",
                 Err(Halt::Fault(_)) => "halted",

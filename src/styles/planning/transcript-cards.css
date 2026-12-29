@@ -649,8 +649,7 @@
 
 /* ==========================================================================
    Transcript Notice Card (Cache Miss / Reasoning Omitted / Cache Warming)
-   Distinct from TranscriptErrorCard: subtle amber or pure-white card,
-   never red error chrome.
+   Distinct from TranscriptErrorCard: never red error chrome.
    ========================================================================== */
 
 .transcript-notice-card {

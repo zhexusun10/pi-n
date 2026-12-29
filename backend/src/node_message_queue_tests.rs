@@ -740,6 +740,54 @@ fn literal_slash_follows_the_exact_direct_input_across_restart_and_retry() {
 }
 
 #[test]
+fn graph_opening_edit_cannot_replace_a_task_with_only_images() {
+    for route in ["graph", "serial"] {
+        let (_temp, _, mut runtime) = setup(true, single());
+        runtime.set_route(route).unwrap();
+        runtime.approve().unwrap();
+        let first = runtime.jobs().unwrap().remove(0);
+        prepare_edit_job(&mut runtime, &first);
+        finish_retained_turn(&mut runtime, &first);
+        let before = runtime.state.event_cursor();
+        let images = vec![image("replacement")];
+        let edit = runtime.edit_node_message_at(
+            "task", &first.execution.id, &first.task, "  ", Some(images.clone()), None, None,
+        );
+        if route == "graph" {
+            assert!(edit.is_err(), "Graph tasks must remain compilable");
+            assert_eq!(runtime.state.event_cursor(), before);
+            assert_eq!(runtime.state.graph.nodes[0].task, first.task);
+        } else {
+            edit.unwrap();
+            let job = runtime.jobs().unwrap().remove(0);
+            assert!(job.task.is_empty());
+            assert_eq!(job.images, Some(images));
+        }
+        assert!(runtime.state.plan.is_some());
+    }
+}
+
+#[test]
+fn graph_opening_edit_refreshes_plan_on_commit_and_replay() {
+    let (_temp, _, mut runtime) = setup(true, single());
+    runtime.set_route("graph").unwrap();
+    runtime.approve().unwrap();
+    let first = runtime.jobs().unwrap().remove(0);
+    prepare_edit_job(&mut runtime, &first);
+    finish_retained_turn(&mut runtime, &first);
+    let task = "Review the result and send <FEEDBACK>";
+    runtime.edit_node_message("task", &first.execution.id, &first.task, task, None).unwrap();
+    let replay = runtime.store.load(&runtime.state.run_id).unwrap();
+    for state in [&runtime.state, &replay] {
+        assert_eq!(state.graph.nodes[0].task, task);
+        let expected = compile(&state.graph, true).unwrap();
+        assert!(expected.warnings.iter().any(|warning| warning.starts_with("W302")));
+        assert_eq!(state.plan.as_ref().unwrap().warnings, expected.warnings);
+    }
+    assert_eq!(runtime.jobs().unwrap().remove(0).task, task);
+}
+
+#[test]
 fn image_only_direct_opening_does_not_require_a_graph_task_description() {
     let (_temp, _source, mut runtime) = setup(true, single());
     let mut graph = single();
@@ -788,6 +836,46 @@ fn image_only_followup_keeps_empty_text_and_delivers_images_once() {
 }
 
 #[test]
+fn pending_followup_edit_after_stop_replays_and_dispatches_only_the_replacement() {
+    let (_temp, _source, mut runtime) = existing_input_runtime("serial");
+    let first = runtime.jobs().unwrap().remove(0);
+    consume_input(&mut runtime, &first);
+    runtime.pause(true).unwrap();
+    runtime.request_execution_stop(Some("task")).unwrap();
+    runtime.finish(&first.execution, Err(ExecutionFailure::new(FailureKind::UserPaused, "stopped"))).unwrap();
+    runtime.intervene_with_images("task", "again", Some(vec![image("old")])).unwrap();
+    let original = runtime.state.nodes["task"].pending_messages[0].sequence;
+    let replacement = runtime.pending_followup_edit("task", original, "again", "again", None).unwrap();
+    runtime.emit(replacement).unwrap();
+    let current = runtime.state.nodes["task"].pending_messages[0].sequence;
+    assert_ne!(original, current);
+    assert!(runtime.pending_followup_edit("task", original, "again", "stale", None).is_err());
+    assert!(runtime.state.nodes["task"].instruction_images.is_none());
+    let images = Some(vec![image("new")]);
+    let edit = runtime.pending_followup_edit("task", current, "again", "/edited", images.clone()).unwrap();
+    runtime.emit(edit).unwrap();
+    let replay = runtime.store.load(&runtime.state.run_id).unwrap();
+    let queue = &replay.nodes["task"].pending_messages;
+    assert!(replay.paused);
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].instruction, "/edited");
+    assert!(queue[0].literal_slash);
+    assert_eq!(queue[0].images, images);
+    assert_eq!(replay.executions.len(), 1);
+    assert!(replay.superseded_execution_ids.is_empty());
+    let history = serde_json::to_value(replay.execution_branch().facts(&replay)).unwrap();
+    assert_eq!(history["removedInputSequences"], serde_json::json!([original, current]));
+
+    runtime.resume_after_intervention().unwrap();
+    let next = runtime.jobs().unwrap().remove(0);
+    assert_eq!(next.execution.session_id, first.execution.session_id);
+    assert_eq!(next.task, "/edited");
+    assert_eq!(next.images, images);
+    assert_eq!(claimed(&runtime.state, &next.execution.id), [queue[0].sequence]);
+    assert!(runtime.pending_followup_edit("task", queue[0].sequence, "/edited", "late", None).is_err());
+}
+
+#[test]
 fn node_message_queue_batches_fifo_text_images_and_identical_turns() {
     for route in ["serial", "graph"] {
         let (_temp, _source, mut runtime) = setup(true, single());
@@ -816,6 +904,7 @@ fn node_message_queue_batches_fifo_text_images_and_identical_turns() {
             .map(|message| message.sequence)
             .collect::<Vec<_>>();
         assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(runtime.pending_followup_edit("task", sequences[0], texts[0], "cut", None).is_err());
         assert_eq!(
             runtime.state.nodes["task"].instruction, texts[0],
             "later turns cannot overwrite the first pending instruction"

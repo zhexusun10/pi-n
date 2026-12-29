@@ -92,16 +92,6 @@ export function liveSteerConsumed(marker: LiveSteerMarker, window?: InlineUserTu
   return steerEvidence(marker, window).inline;
 }
 
-/** Pending controls are separate from visibility: an indexed turn outside
- * the loaded page still needs its card, but is no longer queued. */
-export function isPendingSteer(message: ChatMessage, windows: Record<string, InlineUserTurnWindow>): boolean {
-  if (!isExecutionSteer(message)) return false;
-  const window = windows[message.executionId];
-  if (!message.steerRequestId) return false;
-  const { inline, offset } = steerEvidence(message, window);
-  return !inline && offset === undefined;
-}
-
 export function steerFallbackPosition(
   message: ChatMessage,
   windows: Record<string, InlineUserTurnWindow>,

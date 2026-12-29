@@ -746,7 +746,7 @@ pub(crate) fn execute_bound(
     #[cfg(feature = "fixture")]
     if config.engine == crate::fixture::ENGINE {
         let text = match task {
-            ExecutionInput::PlannerRework { .. } | ExecutionInput::PlannerReview { .. } =>
+            ExecutionInput::PlannerTurn { .. } | ExecutionInput::PlannerReview { .. } | ExecutionInput::MergerTurn { .. } =>
                 return Err("Unexpected Planner input for a node".into()),
             ExecutionInput::Text { text, .. } | ExecutionInput::NodeTurn { text, .. }
             | ExecutionInput::Feedback { text, .. } => text,

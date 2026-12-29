@@ -22,6 +22,9 @@ fn execution_contract_cross_language_admission() {
             literal: true,
         },
         Input::NodeTurn { text: "unchanged", turn_id: id, literal: true },
+        Input::PlannerTurn { text: "same", turn_id: id, literal: false, note: "" },
+        Input::PlannerReview { text: "review", turn_id: id },
+        Input::MergerTurn { text: "same", turn_id: id, literal: true },
         Input::Feedback {
             text: "unchanged",
             delivery_id: "22222222-2222-4222-8222-222222222222",

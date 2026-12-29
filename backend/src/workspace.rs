@@ -83,8 +83,9 @@ pub(crate) use roots::{direct_only, host_cache_root, native_runtime_parent, vali
 pub use discovery::{detect, inspect_directory, pick_folder, pick_repository, PickResult, RepositoryInfo, WorkspaceDirectory};
 #[cfg(test)]
 use slot_git::graph_metadata_name;
-use slot_git::{allocate_private_git, private_slot_layout, SlotGitGuard};
-pub(crate) use slot_git::{check_private_slot, has_private_git, private_git_dir, reclaim_orphan_git_metadata, remove_private_git, MergerGitView};
+use slot_git::{allocate_private_git, SlotGitGuard};
+pub(crate) use slot_git::{check_private_slot, has_private_git, private_git_dir, private_slot_layout,
+    reclaim_orphan_git_metadata, remove_private_git, MergerGitView};
 use shadow::{bridge_plain_snapshot, capture_shadow_repo, ensure_graph_metadata, ensure_shadow_metadata, missing_shadow_error,
     rollback_shadow_head, MISSING_SHADOW_ERROR, STALE_SHADOW_ERROR};
 pub use shadow::{materialize_shadow_repo, remove_shadow_repo, shadow_repo_dir, shadow_repo_if_exists};

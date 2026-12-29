@@ -1,6 +1,111 @@
 use super::*;
 
 #[test]
+fn publication_rejects_an_event_bound_to_another_project_on_capture_and_retry() {
+    let (temp, _, mut runtime) = setup(true, single());
+    let foreign = temp.path().join("foreign");
+    fs::create_dir(&foreign).unwrap();
+    let run = runtime.state.run_id.clone();
+    runtime.emit(EventKind::PublicationStarted {
+        repository: foreign.to_string_lossy().into_owned(),
+        heads: vec!["one".into()],
+    }).unwrap();
+    let error = PublicationAttempt::capture(&runtime, &run).err().unwrap();
+    assert!(error.contains("original publication target"));
+    runtime.emit(EventKind::PublicationFailed { error }).unwrap();
+    let cursor = runtime.state.event_cursor();
+    assert!(runtime.retry_publication().unwrap_err().contains("original publication target"));
+    assert_eq!(runtime.state.event_cursor(), cursor);
+    assert_eq!(fs::read_dir(foreign).unwrap().count(), 0);
+}
+
+#[test]
+fn late_installation_cannot_save_evidence_for_an_identical_retry() {
+    let (_temp, source, mut runtime) = setup(true, single());
+    let run = runtime.state.run_id.clone();
+    let start = || EventKind::PublicationStarted {
+        repository: source.to_string_lossy().into_owned(), heads: vec!["same".into()],
+    };
+    runtime.emit(start()).unwrap();
+    let attempt = PublicationAttempt::capture(&runtime, &run).unwrap();
+    let delivery = attempt.open().unwrap();
+    runtime.emit_outputs(vec![
+        EventKind::PublicationFailed { error: "first failed".into() }, start(),
+    ]).unwrap();
+    let cursor = runtime.state.event_cursor();
+    let error = delivery.commit(&mut runtime, "old-result".into(), None, Default::default()).unwrap_err();
+    assert!(error.contains("Stale publication worker"), "{error}");
+    assert_eq!(runtime.state.event_cursor(), cursor);
+    assert!(runtime.publication_verification().is_none());
+    assert!(!runtime.root.join("file-changes").join(run).join("changes.json").exists());
+}
+
+#[test]
+fn installed_publication_rollback_blocks_redispatch_until_cold_verification() {
+    let (_temp, source, mut runtime) = setup(true, single());
+    runtime.approve().unwrap();
+    let job = runtime.jobs().unwrap().remove(0);
+    prepare_edit_job(&mut runtime, &job);
+    finish_prepared_turn(&mut runtime, &job, "delivered");
+    assert!(runtime.jobs().unwrap().is_empty());
+    let run = runtime.state.run_id.clone();
+    let attempt = PublicationAttempt::capture(&runtime, &run).unwrap();
+    let delivery = attempt.open().unwrap();
+    let branch = runtime.source_binding().unwrap().resolve(&source).unwrap();
+    let head = crate::graph_merge::merge_graph_scoped_at(
+        &source, &attempt.publication.heads, &runtime.exclusions().unwrap(),
+        delivery.workspace(), branch.as_deref(), |_| panic!("no conflict"),
+    ).unwrap();
+    // A wrong result cannot advance either the summary or the completion
+    // marker, even when a native descriptor would otherwise be available.
+    let descriptor = runtime.publication_descriptor(&head).unwrap();
+    let error = attempt.open().unwrap().commit(
+        &mut runtime, "wrong-result".into(), descriptor.clone(), Default::default(),
+    ).unwrap_err();
+    assert!(error.contains("Mismatched publication result"), "{error}");
+    assert!(runtime.publication_verification().is_none());
+    if let Some(mut foreign) = descriptor.clone() {
+        foreign.run_id = Uuid::new_v4().to_string();
+        let error = attempt.open().unwrap().commit(
+            &mut runtime, head.clone(), Some(foreign), Default::default(),
+        ).unwrap_err();
+        assert!(error.contains("descriptor does not belong"), "{error}");
+    }
+    let managed = descriptor.is_some();
+    #[cfg(not(feature = "fixture"))]
+    assert!(managed, "exercise atomic native descriptor and delivery");
+    let db = rusqlite::Connection::open(runtime.root.join("events.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER refuse_delivery AFTER INSERT ON events
+        WHEN NEW.kind='publication_completed'
+        BEGIN SELECT RAISE(ABORT,'lost publication acknowledgement'); END;").unwrap();
+    let cursor = runtime.state.event_cursor();
+    let result = delivery.commit(&mut runtime, head.clone(), descriptor, Default::default()).unwrap();
+    assert!(matches!(result, PublicationCommit::Pending(error) if error.contains("lost publication acknowledgement")));
+    db.execute_batch("DROP TRIGGER refuse_delivery").unwrap();
+    let before = runtime.store.load(&run).unwrap();
+    assert!(before.published_result.is_none());
+    assert_eq!(before.event_cursor(), cursor);
+    // Replacing the projection with the same outstanding receipt cannot
+    // manufacture permission. A delayed error must not replace it either.
+    runtime.replace_state(before).unwrap();
+    runtime.fail_publication_attempt(&run, attempt.start, "late worker error".into()).unwrap();
+    assert!(runtime.jobs().err().unwrap().contains("Restart to verify"));
+    assert_eq!(runtime.state.event_cursor(), cursor);
+    fs::write(source.join("task.txt"), "later user edit").unwrap();
+    let recovered = runtime.open_run(&run).unwrap();
+    assert_eq!(fs::read_to_string(source.join("task.txt")).unwrap(), "later user edit");
+    assert!(recovered.publication_verification().is_none());
+    assert!(recovered.state.published_result.is_none(), "Git alone cannot reconstruct a launch descriptor");
+    if managed {
+        assert_eq!(recovered.state.phase, crate::model::RunPhase::PublicationFailed);
+    } else {
+        assert_eq!(recovered.state.published_head.as_deref(), Some(head.as_str()));
+    }
+    assert_eq!(recovered.state.events.iter().filter(|event|
+        matches!(event.kind, EventKind::PublicationStarted { .. })).count(), 1);
+}
+
+#[test]
 fn stop_during_batch_publication_holds_downstream_until_resume() {
     let mut graph = single();
     for name in ["left", "right"] {

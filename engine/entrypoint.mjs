@@ -33,7 +33,12 @@ const trace = process.env.PI_N_RUNTIME_TRACE === '1';
 if (trace) performance.mark('pi-n:entry');
 let verified = false;
 try {
-  verifyRuntimeBaseline({ installationRoot: root });
+  // Windows source spares load thousands of small modules. Writing a
+  // per-module V8 cache can take longer than loading the SDK itself.
+  verifyRuntimeBaseline({
+    installationRoot: root,
+    cacheSourceModules: process.platform !== 'win32' || process.argv[2] !== '--pi-n-prewarm',
+  });
   if (trace) performance.mark('pi-n:verified');
   // Pi removes --agent-dir before parsing any other flags. Do it before
   // initializing models, filtering providers or discovering extensions too.

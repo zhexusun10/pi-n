@@ -13,6 +13,8 @@ for (const planType of ["serial", "graph"]) {
   test(`${planType}: an accepted edit follows the session bar above the composer, not the edited bubble`, { timeout: 60_000 },
     () => checkEditScroll({ planType }));
 }
+test("reduced motion follows an accepted edit without animating", { timeout: 60_000 },
+  () => checkEditScroll({ planType: "serial", reduceMotion: true }));
 test("opening a message editor pins the branch independently from its Save and recovery click", { timeout: 60_000 },
   () => checkEditScroll({ planType: "graph", ownership: true }));
 test("scrolling while an edit is pending preserves the new reading position across the execution swap", { timeout: 60_000 },
@@ -46,7 +48,7 @@ async function readEarlier(page) {
   }));
 }
 
-async function checkEditScroll({ planType, readWhilePending = false, withImage = false, newSend = false, ownership = false }) {
+async function checkEditScroll({ planType, readWhilePending = false, withImage = false, newSend = false, ownership = false, reduceMotion = false }) {
   const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 1, maxFeedback: 0, autoApprove: false };
   const output = text => JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } }) + "\n";
   const exec = (id, attempt, text, status = "completed") => ({ id, node: "task", status, revision: attempt, attempt,
@@ -64,7 +66,7 @@ async function checkEditScroll({ planType, readWhilePending = false, withImage =
   const sendGate = deferred(), editGate = deferred(), errors = [];
   let controls = 0, followUpSeq = 0, branchSequence, recoverySequence;
   const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US",
-    reducedMotion: planType === "serial" ? "no-preference" : "reduce" });
+    reducedMotion: reduceMotion || readWhilePending || ownership || newSend ? "reduce" : "no-preference" });
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
   await routeFixtureApi(context, async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
@@ -169,16 +171,16 @@ async function checkEditScroll({ planType, readWhilePending = false, withImage =
     const sentGap = await sessionGap();
     assert.ok(sentGap > 0, "the session bar is above the composer after a normal send");
 
-    // Pause following and place the turn low enough that restoring the bubble
-    // here would put the session bar behind the composer.
+    // The shorter replacement will pull the Direct viewport up and push
+    // the graph viewport down. Both should start at the preview position.
     await page.mouse.move(640, 450);
     await page.mouse.wheel(0, -6000);
     await page.waitForTimeout(250);
-    await page.evaluate(() => {
+    await page.evaluate(offset => {
       const rows = [...document.querySelectorAll(".chat-message-row.user")];
       rows.find(r => r.textContent.includes("Follow-up to edit")).scrollIntoView({ block: "center" });
-      document.querySelector(".initial-query-scroll").scrollTop -= 160;
-    });
+      document.querySelector(".initial-query-scroll").scrollTop -= offset;
+    }, planType === "serial" ? 60 : 160);
     await page.waitForTimeout(300);
 
     const position = () => page.evaluate(() => {
@@ -220,9 +222,36 @@ async function checkEditScroll({ planType, readWhilePending = false, withImage =
     const pending = await position();
     if (readWhilePending) assert.ok(pending.scrollTop < preview.scrollTop);
     if (withImage) await page.evaluate(() => window.finishConversion());
+    // The receipt can replace the preview with a new row. A final screenshot
+    // would miss a second entrance animation on that row.
+    await scroller.evaluate(el => {
+      window.editScroll = [];
+      const sample = () => {
+        if (el.dataset.transcriptScrollMode === "latest") window.editScroll.push(el.scrollTop);
+        const bubble = [...el.querySelectorAll(".chat-bubble-user")]
+          .find(el => el.textContent === "Edited follow-up");
+        const body = bubble?.closest(".chat-bubble-body");
+        window.editOpacity = body ? Number(getComputedStyle(body).opacity) : 0;
+        if (window.editOpacity === 1) window.editFrame = requestAnimationFrame(sample);
+      };
+      sample();
+    });
     editGate.resolve();
     await page.getByText("Edited response line 0", { exact: false }).first().waitFor();
     await page.waitForTimeout(500);
+    const { opacity, samples, end } = await scroller.evaluate(el => {
+      cancelAnimationFrame(window.editFrame);
+      return { opacity: window.editOpacity, samples: window.editScroll, end: el.scrollTop };
+    });
+    assert.equal(opacity, 1, "the edited bubble stays visible through acceptance");
+    if (readWhilePending || reduceMotion) {
+      assert.deepEqual(samples, [], "a reader gesture or reduced motion prevents animated follow");
+    } else {
+      const start = preview.scrollTop;
+      assert.ok(Math.abs(samples[0] - start) <= 1, "no jump before the first animation frame");
+      assert.ok(samples.some(top => top > Math.min(start, end) + 1 && top < Math.max(start, end) - 1),
+        `expected a smooth scroll from ${start} to ${end}, got ${samples}`);
+    }
 
     if (readWhilePending) {
       assert.deepEqual(await position(), pending, "the late receipt must not override a newer scroll gesture");

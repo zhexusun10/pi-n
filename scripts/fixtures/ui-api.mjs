@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { BROWSER_API_MEDIA_TYPE } from "../../src/services/apiContract.generated.ts";
+import { fixtureDeliveries } from "./delivery.ts";
 import { executionFixture } from "./execution.ts";
 import { fixtureConfig } from "./run-snapshot.ts";
 
@@ -23,7 +24,13 @@ const summary = plan => plan && { roles: {}, totalPlanningDuration: 0, modelDura
 export function fixtureSnapshot(snapshot) {
   if (!snapshot || !Object.hasOwn(snapshot, "eventCursor")) return snapshot;
   const { graph, nodes, executions, mergers, planning } = snapshot;
+  const events = snapshot.events ?? [];
+  const hasInputs = !snapshot.deliveryFacts && events.some(e => e.type === "steered" || e.type === "planner_steer_submitted");
+  const stopped = new Set(events.flatMap(e => e.execution_ids ?? []));
+  const owners = [...(executions ?? []), ...(mergers ?? [])].filter(e => e.status === "running" && !stopped.has(e.id)).map(e => e.id);
+  if (planning?.status === "running") owners.push(planning.planningId);
   return {
+    ...(hasInputs && { deliveryFacts: fixtureDeliveries(events, owners) }),
     base: "", feedbackCounts: {}, plan: null, approved: false, paused: false, originalGoal: "",
     ...snapshot,
     config: snapshot.config ? fixtureConfig(snapshot.config) : null,

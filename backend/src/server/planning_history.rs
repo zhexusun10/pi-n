@@ -137,6 +137,17 @@ pub(super) fn recover_plannings(service: &Arc<Service>) -> Result<(), String> {
                     continue;
                 }
             }
+            // The journal owns the binding even if shutdown interrupted
+            // the sidecar projection immediately after the dispatch commit.
+            let state = primary.store.load(&run_id)?;
+            summary.dispatch = state.planning_turns.get(&summary.planning_id)
+                .and_then(|attempt| attempt.dispatch)
+                .or_else(|| {
+                    // A continuation can crash while its request is still
+                    // provisional, before PlannerWorkspaceSelected.
+                    let previous = summary.continued_from.as_ref()?;
+                    state.planning_turns.get(previous)?.dispatch
+                });
             summary.fail(if request["backgroundReview"].as_bool() == Some(true) {
                 BACKEND_STOPPED_REVIEW_ERROR
             } else {

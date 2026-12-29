@@ -393,8 +393,6 @@ test("provider loading keeps Settings stable without a status panel or layout sh
   const save = page.locator(".save-config-btn");
   try {
     await waitFor(() => requests.length === 1);
-    assert.equal(await page.locator(".pi-auth-actions-row .compact-btn").count(), 0, "redundant refresh button is removed");
-    assert.equal(await page.locator(".provider-status-loading").count(), 0);
     assert.equal(await page.getByText("Communicating with Pi and syncing provider status...", { exact: true }).count(), 0);
     assert.equal(await save.isDisabled(), true, "catalog loading still prevents saving");
     assert.equal(await save.getAttribute("aria-busy"), "false", "catalog load is not a settings save");
@@ -414,7 +412,6 @@ test("provider loading keeps Settings stable without a status panel or layout sh
       return !transform || transform === "none" || transform === "matrix(1, 0, 0, 1, 0, 0)";
     });
     assert.equal(requests.length, 1, "reopening Settings reuses the catalog without a loading panel");
-    assert.equal(await page.locator(".provider-status-loading").count(), 0);
     assert.equal(await save.isDisabled(), false);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }

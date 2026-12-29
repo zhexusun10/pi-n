@@ -539,9 +539,10 @@ owner, request ID and selection.
 `recover_stopped` returns uncached `pending` while the execution drains.
 Recovery requires all of the following:
 
-1. `Snapshot::stop_boundary` finds the current attempt, an explicit stop
-   after launch and a matching failure after Stop with a recorded user
-   interruption and the same final byte count.
+1. Metadata and `Snapshot::stop_boundary` share the event evidence in
+   `model/delivery/stop.rs`: the current attempt, an explicit stop after
+   launch and a matching failure with a recorded user interruption and
+   the same final byte count. Only the draining state can return `pending`.
 2. `queued_at_stop` finds an unambiguous submission before the first stop,
    with a queued disposition by the terminal event.
 3. `store/logs.rs` verifies the contiguous sealed log on one SQLite snapshot.
@@ -552,9 +553,15 @@ Recovery requires all of the following:
    second draft.
 
 `ComposerDrafts` retries within the originating Run and attempt with the
-same action ID. It appends confirmed messages once without replacing new
-typing. Deletion cancels recovery. The receipt protects retries, not a
-browser draft after the page closes.
+same action ID, including after a truncated successful response. A Stop
+receipt must match both the node and execution, not a live withdrawal on
+that node. The draft owner checks the claim and appends messages in the
+same synchronous turn without replacing new typing. Deletion or a backend
+connection change cancels recovery. The receipt protects retries, not a
+browser draft after the page closes. Recovery is a separate read after Stop:
+compare its receipt against the latest durable Run, including the cursor
+of an evicted snapshot. A newer revision may revoke draft ownership before
+a replacement execution even exists. Switching views alone does not revoke it.
 
 ### Branch projections
 
@@ -564,7 +571,7 @@ not additional persisted records:
 
 | Field | What it describes |
 | --- | --- |
-| `deliveryFacts` | Withdrawn execution submissions and possible owners for Stop recovery. A candidate is not a receipt. |
+| `deliveryFacts` | Submission and receipt references, active display grants, withdrawn execution inputs and revision-scoped `stoppedQueues`. Only a matching `recoveredBy` request can install a late draft. A recovery candidate does not grant a queue action. |
 | `plannerHistory` | Retired attempts, inactive inputs, retained byte ranges and replacement bindings. |
 | `executionHistory` | Retired executions, active edits, excluded input and retained log windows. Editability is a hint; the server rechecks the writer. |
 
@@ -599,6 +606,37 @@ text. Retaining images and explicitly removing them are different requests.
 owner directory. Readers validate the format, Run and workspace on the
 opened file. A redirected, ambiguous or malformed session is not evidence
 that no session was created.
+
+The [session reader](../../backend/src/session_branch/entry.rs) classifies
+each JSONL entry once for edits, forks and recovery. Only user and feedback
+messages and receipted native inputs start conversation turns; a Planner
+review or plugin metadata does not. The [topology](../../backend/src/session_branch/topology.rs)
+links each entry to the previous input along its own parent path. Edits
+and forks use that link to identify the opening, including in an inherited
+prefix. The [delivery check](../../backend/src/session_branch/receipt.rs)
+additionally requires the authorized channel, exact turn ID and active
+ancestry at the recorded writer boundary. A visible turn is not a receipt.
+The reader indexes the full file, including startup metadata and the
+prefix before the cursor. A parent must already exist in that file.
+Only the first input after the cursor can acknowledge this turn. A later
+steer cannot become another opening. A missing receipt never authorizes
+an empty Continue.
+
+| Writer | Durable input binding | Recovery |
+| --- | --- | --- |
+| Direct / node | NodeInputBound or its immutable retry | Check the bound user or prepared receipt on the original writer. |
+| Feedback | Same turn plus the post-fork byte boundary | Accept only the feedback channel. |
+| Planner | PlanningSummary.dispatch committed before Pi dispatch | Continue carries the same UUID, channel and body offset across attempts. A reserved edit uses its replacement UUID and still checks the sealed cut, text and images. |
+| Merger | MergerInputBound before each prompt | The opening uses the execution UUID. Each validation repair gets a new UUID, checked before validation, another repair or a user follow-up. |
+
+A new Planner review checks the committed graph's dispatch. Later failed
+attempts can leave receipts in the same session without changing that graph.
+Each such receipt must match its own recorded byte boundary, turn ID and
+channel. Continuing a dispatched review instead requires its own review
+receipt, never a user prompt.
+A Direct transfer additionally pins the completed reply named by the
+branch lineage. That reply must remain inside the inherited prefix and
+on the current path. It cannot stand in for a later Planner dispatch.
 
 A node edit has three distinct owners:
 
@@ -1280,7 +1318,7 @@ committing the new call: refuse a required replay and include a verified
 late receipt in the claim transaction. Without the live host or delivery
 evidence, refuse replay rather than use the title.
 
-For a native Direct or node trigger, Pi may persist a `custom_message`
+For a native Direct, node or Planner trigger, Pi may persist a `custom_message`
 instead of a user. The queue binds the actual trigger object until
 `message_end`. After listeners return, the isolated manager stamps the
 synchronous append with `piNCustomTurnId` on the entry, never in its
@@ -1294,8 +1332,8 @@ deferred prompts during `agent_settled`. An extension can rewrite content
 but cannot transfer the private identifier. User and feedback receipts
 (`piNTurnId` and `piNFeedbackId`) are disjoint and stripped before model
 and display projection. Feedback also pins its post-fork file boundary
-to the current execution; that launch ID is not a turn ID. Planner and
-steer admissions have separate identities.
+to the current execution; that launch ID is not a turn ID. A queued
+Planner steer has its own request ID, not the Planner opening's turn ID.
 
 **Recovery decisions.** A request to continue is not proof that Pi
 received a prompt. [Recovery](../../backend/src/runtime/execution/recovery.rs)
@@ -1328,7 +1366,16 @@ can claim messages. A never-created opening or fork can be rebuilt.
 `model/recovery_hints.rs` indexes the active attempt and its blocking
 evidence for both commands and browser hints. A composition block must
 follow the matching failure or come from the failed Merger for that node
-revision. Equal diagnostic text cannot restore replaced evidence.
+revision. Equal diagnostic text cannot restore replaced evidence. A new
+block before dispatch can revoke the previous Merger's authority even
+when the node revision and checkout have not changed.
+
+Manual resolution and Merger completion repair a single node's inputs.
+Neither is a task result. Keep downstream results and independent failures
+until the repaired task finishes and its output can be compared with the
+original baseline. A private resolution retires that node’s failure, not
+the receipt of a failed write-back on another branch. Retrying publication
+replaces the receipt even when the same heads are selected.
 
 **Source capture.** A shared parent finishing after capture requires fresh
 source for its private consumer. `GraphRevised`, `ManualGraphRevised` and
@@ -1377,6 +1424,19 @@ holds the affected subgraph until writers drain and any publication using
 those results commits. Acceptance or an exhausted edge does not invalidate
 the subgraph.
 
+A worker return identifies its admitted execution. Runtime reads placement,
+revision, lineage and prepared inputs from that execution, never from a
+returned copy. A workspace conflict commits `Failed` and `Blocked` together:
+recovery must not see the failure without the evidence that owns the block.
+Merger failure text and its terminal also share a transaction. A rollback
+preserves real output without appending a diagnostic for an uncommitted event.
+
+The synchronous feedback callback acknowledges the recorded UTF-8 range;
+it cannot invent a verdict or substitute text. The reviewed execution must
+precede the sender. A new sender does not inherit pending work merely
+because both returned the same head. Pause and Stop defer application,
+and a blocked node can still have a live execution draining its slot.
+
 `runtime/feedback.rs` records sender execution IDs, heads, conversation
 anchors, budget consumption and invalidation in one transaction. Private
 repairs compose pinned heads, not live reviewer directories. Ready shared
@@ -1390,12 +1450,21 @@ A human follow-up after a delivered notice has its own user-channel ID.
 
 Keep user input separate from reviewer instructions. Removing a reviewer
 retracts its instruction and input, retaining other reviewers in order.
+Planner `read_graph` and event replay use the same withdrawal plan. Preview
+uses the candidate's affected writers but never spends or refunds budget,
+retires an execution or takes a queued message. A live repair or composition
+Merger still owns its node. Preview cannot restore a prior result until
+that writer drains and the revision can commit.
 A partially prepared checkout containing a retracted input cannot resume.
 Before invalidation or reviewer withdrawal restores a claim, reconcile
 late receipts in the same transaction. Only undelivered messages return
 to the queue, in order with their identities and attachments. Withdrawing
-all reviews before any repair starts can restore a completed join. Once a repair starts, even a
-failed attempt can leave writes and the join must be rechecked.
+all reviews before any repair starts can restore a completed join. Queued
+questions are ordinary follow-ups, not reasons to keep a withdrawn recheck.
+An old result remains provisional until its follow-up finishes. Dispatch
+and delivery still wait for the input, and a changed result invalidates
+consumers. Once a repair starts, even a failed attempt can leave writes
+and the join must be rechecked.
 
 ### Private checkout storage
 
@@ -1425,11 +1494,19 @@ the committed prefix. Only the scheduler assigns node slots. The driver
 tracks node executions, outstanding private probes and the publication
 attempt separately until it accepts their completions.
 
-A preflight worker receives an immutable request, not the driver's slot.
-Only the requesting slot can accept the result. Runtime still rechecks
-the Run, epoch, graph and physical inputs before using it. An unclaimed
-version owns its temporary manifest until a matching baseline commits;
-replacement or cancellation can discard that manifest, not shared blobs.
+The driver's [preflight registry](../../backend/src/runtime/preflight.rs)
+is the single record of outstanding private probes for both scheduling
+and drain. A launch offer borrows the registry. Only a successful spawn
+registers its immutable request. Even a panicking worker returns that exact
+identity; a different request with equal inputs cannot release the flight.
+Runtime rechecks the Run, epoch, graph and physical inputs before admission.
+
+A private admission carries its events, source and disk reservation together.
+Only the selected batch receives them. The unclaimed environment guard owns
+the new manifest, never shared blobs, until a matching baseline commits.
+Every pass finishes outside the Run lock, including pause, Planner hold and
+halt. Unconsumed results and manifests are released there, without waiting
+for unrelated workers or publication to drain.
 
 Completions enter the queue before the wakeup. The driver checks the
 queue, the work generation and the Planner hold under the signal mutex,
@@ -1462,11 +1539,46 @@ A durable terminal or replacement projection retires the hint. A driver
 that retires with publication still pending cannot authorize a retry:
 the Planner returns a verification error and leaves the delivery intact.
 
-A publication worker carries its `PublicationStarted` sequence from capture
-through completion. A later attempt can reuse the same repository and
-heads, but cannot inherit its predecessor's success or failure. If files
-were installed and the commit is uncertain, drain peers without emitting
-a failure for that delivery or automatically restarting the driver.
+**Merger ownership.** `graph_merge/merger.rs` distinguishes node
+composition (including its actual revision) from publication. Both use
+the same Pi turn and checkout validation as a continued repair. A new
+execution ID identifies each continuation; the original session ID owns
+the Pi history. Only the first launch gets a new Merger system prompt.
+Validation retries keep the original incoming head and conflict paths.
+A private repair cannot silently become a source follow-up if its Git
+input is missing or changes between admission and launch.
+
+`server/controls/merger.rs` evaluates the same route before Git inspection
+and under the admission lock. A new publication transition invalidates
+the selected target even if its status and heads match. A rename does not.
+The worker holds cancellation through execution, returning one result
+after the Git view closes. `runtime/merger.rs` rechecks Stop at the terminal
+commit. If success rolls back, record a persistence failure rather than
+waking the repaired node. An inline caller must also stop composing.
+Repairing a failed publication does not authorize write-back: that still
+requires an explicit publication retry.
+
+**Publication ownership.** `runtime/publication/attempt.rs` binds one
+`PublicationStarted` sequence to the data directory, Run, repository and
+heads. Capture, retry and cold verification check the same project binding.
+`server/publication_driver/worker.rs` freezes the source binding, diff bases and
+Merger context at dispatch. It checks live writers and obtains environment
+metadata and exclusions under one Run lock, then installs outside that
+lock. Each Merger and its events must still belong to the same attempt.
+
+An installed marker must match the prepared result before the worker
+saves the authoritative change summary. If that save fails, explicit retry
+can finish bookkeeping from the retained installation without overwriting
+subsequent edits. For files alone, record completion evidence bound to
+the exact SQLite start. For a managed result, commit its checked launch
+descriptor and delivery together; Git cannot reconstruct that descriptor.
+
+If SQLite does not acknowledge the transaction, Runtime fences that start
+before the worker returns. Drain committed peers but do not dispatch new
+work, record a publication failure or restart checkout, even on a later
+driver request. Replacing the projection with the same outstanding start
+does not release the fence. Cold recovery verifies the original evidence
+without replaying installation. Only confirmed success permits cleanup.
 
 Transcript writers batch bounded work and flush before completion. On
 persistence failure the driver stops admissions and drains outstanding

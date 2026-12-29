@@ -121,7 +121,7 @@ async function setupPage({ planType = "graph", running = false, twoRuns = false,
       case "get_execution_output": result = fixtureExecutionPage(body, Object.values(snapshots)); break;
       case "load_run": case "history": case "snapshot": result = snapshots[body.runId] ?? empty; break;
       case "snapshot_if_changed": result = { version: "1", snapshot: snapshots[body.runId] ?? null }; break;
-      case "repository_status": result = { repository, valid: true, error: null }; break;
+      case "repository_status": result = { repository: body.repository, valid: true, error: null }; break;
       case "detect_repository": result = repositoryInfo; break;
       case "list_plannings": result = []; break;
       case "list_files": result = { files: [] }; break;
@@ -733,6 +733,22 @@ for (const mode of ["Direct", "Compile"]) test(`${mode} keeps the Home bubble, W
   const { context, page, errors } = await setupPage();
   const selection = Promise.withResolvers(), submission = Promise.withResolvers();
   const requests = [];
+  // Session startup may itself need a reply. Only the Home address can
+  // deliver that question while the opening has no Run.
+  const role = mode === "Direct" ? "serial" : "graph";
+  const ask = { kind: "interaction", key: crypto.randomUUID(),
+    request: { type: "extension_ui_request", id: crypto.randomUUID(), method: "confirm", title: "Start session?" } };
+  await page.route("**/api/session_ui", async route => {
+    const { operation, key, response } = route.request().postDataJSON();
+    if (operation === "respond" && key === ask.key && response.confirmed) {
+      selection.resolve();
+      return route.fulfill({ json: { result: null } });
+    }
+    if (operation !== "home") return route.fallback();
+    await route.fulfill({ json: { result: {
+      version: "question", scopes: ["fixture"], display: { serial: [], graph: [], [role]: [ask] },
+    } } });
+  });
   await page.route("**/api/workbench_session", async route => {
     if (route.request().postDataJSON().operation === "select") await selection.promise;
     await route.fallback();
@@ -757,15 +773,142 @@ for (const mode of ["Direct", "Compile"]) test(`${mode} keeps the Home bubble, W
     assert.equal(requests.length, 0);
     const mounted = await page.evaluateHandle(() => [...document.querySelectorAll(
       ".chat-bubble-user, .working-indicator-dot, .pane-bottom-chat textarea")]);
-    selection.resolve();
+    await page.locator(".pane-bottom-chat").getByRole("group", { name: "Start session?" }).getByRole("button").first().click();
     await page.locator('.run-item[data-run-id^="pending-"]').waitFor();
     await page.getByRole("button", { name: "Click to interrupt execution" }).waitFor();
     assert.equal(await mounted.evaluate(nodes => nodes.length === 5 && nodes.every(node => node.isConnected)), true);
     assert.equal(await bubble.count(), 1);
     assert.equal(await dots.count(), 3);
-    assert.deepEqual(requests.map(body => [body.mode, body.goal]), [[mode === "Direct" ? "serial" : "graph", "Opening message"]]);
+    assert.deepEqual(requests.map(body => [body.mode, body.goal]), [[role, "Opening message"]]);
     assert.deepEqual(errors, []);
   } finally { selection.resolve(); submission.resolve(); await context.close(); }
+});
+
+test("the opening bubble grows as the conversation lifts, with both disabled for reduced motion", { timeout: 30000 }, async () => {
+  for (const [width, reduce] of [[1280, false], [640, false], [1280, true]]) {
+    const { context, page, errors } = await setupPage();
+    const selection = Promise.withResolvers();
+    await page.route("**/api/workbench_session", async route => {
+      if (route.request().postDataJSON().operation === "select") await selection.promise;
+      await route.fallback();
+    });
+    try {
+      await page.setViewportSize({ width, height: 800 });
+      if (reduce) await page.emulateMedia({ reducedMotion: "reduce" });
+      await page.goto(origin, { waitUntil: "domcontentloaded" });
+      const input = page.locator(".landing-screen textarea");
+      await input.fill("Send from here");
+      await page.evaluate(() => {
+        // Seek both layers on the same clock instead of racing wall-clock frames.
+        const animate = Element.prototype.animate;
+        Element.prototype.animate = function (...args) {
+          const animation = animate.apply(this, args);
+          if (this.matches(".chat-messages-stream, .chat-bubble-body")) animation.pause();
+          return animation;
+        };
+      });
+      await input.press("Enter");
+      const motion = await page.locator(".conversation-ready .chat-bubble-body").evaluate(bubble => {
+        const stream = bubble.closest(".chat-messages-stream");
+        const [lift] = stream.getAnimations();
+        const [grow] = bubble.getAnimations();
+        if (!lift && !grow) return null;
+        const duration = lift.effect.getTiming().duration;
+        const points = Array.from({ length: 21 }, (_, i) => {
+          lift.currentTime = grow.currentTime = duration * i / 20;
+          const { right, bottom, width } = bubble.getBoundingClientRect();
+          const top = stream.getBoundingClientRect().top;
+          return { right, bottom, width, top, opacity: Number(getComputedStyle(stream).opacity) };
+        });
+        return { points, duration, growDuration: grow.effect.getTiming().duration };
+      });
+      assert.deepEqual(errors, []);
+      if (reduce) { assert.equal(motion, null); continue; }
+      const { points, duration, growDuration } = motion;
+      const first = points[0], last = points.at(-1);
+      assert.equal(duration, 320);
+      assert.equal(growDuration, 280);
+      assert.equal(first.opacity, 0);
+      assert.equal(last.opacity, 1);
+      assert.ok(Math.abs(first.top - last.top - 20) < 0.5);
+      assert.ok(points.every(p => Math.abs(p.right - last.right) < 0.5 &&
+        Math.abs((p.bottom - p.top) - (last.bottom - last.top)) < 0.5),
+      "the bubble's lower-right anchor should travel only with the stream");
+      assert.ok(Math.abs(first.width / last.width - 0.9) < 0.005);
+      const peak = Math.max(...points.map(p => p.width / last.width));
+      assert.ok(peak > 1.005 && peak < 1.02, "the bubble should settle after a subtle overshoot");
+    } finally { selection.resolve(); await context.close(); }
+  }
+});
+
+for (const switchProject of [false, true]) test(
+  `leaving a Home preview retains the draft and fences late selection (switchProject=${switchProject})`,
+  { timeout: 30000 }, async () => {
+  const { context, page, errors } = await setupPage({ twoProjects: switchProject });
+  const selection = Promise.withResolvers();
+  const writes = [];
+  page.on("request", request => {
+    if (request.url().endsWith("/api/plan_goal_stream")) writes.push(request.postDataJSON());
+  });
+  await page.route("**/api/workbench_session", async route => {
+    const body = route.request().postDataJSON();
+    if (body.operation === "select" && body.repository === "/mock/lazy-project") await selection.promise;
+    await route.fallback();
+  });
+  try {
+    await page.goto(origin, { waitUntil: "domcontentloaded" });
+    const input = page.locator(".landing-screen textarea");
+    await input.fill("Not admitted");
+    await input.press("Enter");
+    await page.locator(".conversation-ready .chat-bubble-user").waitFor();
+    if (switchProject) await page.locator("button.project-workspace-item", { hasText: "Other" }).click();
+    else await page.getByRole("button", { name: "New conversation", exact: true }).click();
+    assert.equal(await input.inputValue(), switchProject ? "" : "Not admitted");
+    await input.fill("Newer text");
+    const selected = page.waitForResponse(response => response.url().endsWith("/api/workbench_session") &&
+      response.request().postDataJSON().repository === "/mock/lazy-project" &&
+      response.request().postDataJSON().operation === "select");
+    selection.resolve();
+    await selected;
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    assert.deepEqual(writes, []);
+    assert.equal(await input.inputValue(), "Newer text");
+    if (switchProject) {
+      await page.locator("button.project-workspace-item", { hasText: "Project" }).click();
+      await page.waitForFunction(() => document.querySelector(".landing-screen textarea")?.value === "Not admitted");
+      assert.deepEqual(writes, []);
+    }
+    assert.equal(await page.locator(".workbench").count(), 0);
+    assert.deepEqual(errors, []);
+  } finally { selection.resolve(); await context.close(); }
+});
+
+test("a failed history read cannot give a new Home send the navigation spinner", { timeout: 30000 }, async () => {
+  const { context, page, errors } = await setupPage();
+  const chunk = Promise.withResolvers(), submit = Promise.withResolvers();
+  await page.route(`**/${workbenchChunk().fileName}`, async route => {
+    await chunk.promise;
+    await route.continue().catch(() => {});
+  });
+  await page.route("**/api/snapshot", route => route.fulfill({ status: 503, json: { error: "History unavailable" } }));
+  await page.route("**/api/plan_goal_stream", async route => {
+    await submit.promise;
+    await route.abort().catch(() => {});
+  });
+  try {
+    await page.goto(origin, { waitUntil: "domcontentloaded" });
+    await page.locator('[data-run-id="lazy-run"]').click();
+    await page.getByRole("alert").filter({ hasText: "History unavailable" }).waitFor();
+    const input = page.locator(".landing-screen textarea");
+    await input.fill("New message after navigation failed");
+    await Promise.all([page.waitForRequest("**/api/plan_goal_stream"), input.press("Enter")]);
+    await page.waitForTimeout(650);
+    assert.equal(await page.locator(".workbench-module-loading").count(), 0);
+    chunk.resolve();
+    await page.locator(".chat-bubble-user", { hasText: "New message after navigation failed" }).waitFor();
+    await page.getByRole("status", { name: "Working…" }).waitFor();
+    assert.deepEqual(errors, []);
+  } finally { chunk.resolve(); submit.resolve(); await context.close(); }
 });
 
 test("navigation downloads the workbench while its snapshot is pending without adopting a late Run", { timeout: 30_000 }, async () => {

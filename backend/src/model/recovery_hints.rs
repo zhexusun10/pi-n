@@ -14,9 +14,10 @@ struct RecoveryIndex<'a> {
     interrupted: BTreeSet<&'a str>,
 }
 
+#[derive(Clone, Copy)]
 enum BlockOrigin<'a> {
     Attempt { id: &'a str, conflict: bool },
-    Merger,
+    Merger { id: &'a str },
 }
 
 /// Event evidence is rebuilt from the ordered log. Do not infer the current
@@ -77,7 +78,9 @@ impl<'a> FailureHistory<'a> {
                         ..
                     }) = state.events[..i].last().map(|e| &e.kind)
                     {
-                        if owner == node && error.kind() != FailureKind::UpstreamBlocked {
+                        if owner == node
+                            && !matches!(error.kind(), FailureKind::UpstreamBlocked | FailureKind::Admission)
+                        {
                             blocks.insert(
                                 node.as_str(),
                                 BlockOrigin::Attempt {
@@ -91,7 +94,7 @@ impl<'a> FailureHistory<'a> {
                 }
                 EventKind::MergerFailed { execution_id, .. } => {
                     if let Some(name) = mergers.remove(execution_id.as_str()) {
-                        blocks.insert(name, BlockOrigin::Merger);
+                        blocks.insert(name, BlockOrigin::Merger { id: execution_id });
                     }
                 }
                 _ => {}
@@ -179,7 +182,7 @@ impl<'a> RecoveryIndex<'a> {
                 Some(BlockOrigin::Attempt { id, conflict }) => {
                     *id == execution.id && (*conflict || (managed && preparation))
                 }
-                Some(BlockOrigin::Merger) => {
+                Some(BlockOrigin::Merger { .. }) => {
                     preparation
                         && (state.is_standalone(execution) || !failed_dependencies.contains(name))
                 }
@@ -216,9 +219,42 @@ impl Snapshot {
             && FailureHistory::new(self).preparation_only(execution)
     }
 
+    /// A preparation failure and its Merger can both record the same
+    /// conflict. A replacement block can revoke both without another Started.
+    /// Manual resolution, edits and Merger continuations use the same owner.
+    fn composition_origin(&self, name: &str) -> Option<BlockOrigin<'_>> {
+        let node = self.nodes.get(name)?;
+        if !matches!(node.status.as_str(), "failed" | "blocked")
+            || node.dependency_blocked() || node.admission_blocked()
+        {
+            return None;
+        }
+        let history = FailureHistory::new(self);
+        let origin = *history.blocks.get(name)?;
+        if let BlockOrigin::Attempt { id, .. } = origin {
+            let writer = self.latest_attempt(name)?;
+            if writer.id != id || self.stale_node_attempt(writer)
+                || history.failures.get(id) != Some(&FailureKind::WorkspaceConflict)
+            {
+                return None;
+            }
+        }
+        Some(origin)
+    }
+
     pub(crate) fn owns_composition_block(&self, writer: &Execution) -> bool {
-        matches!(FailureHistory::new(self).blocks.get(writer.node.as_str()),
-            Some(BlockOrigin::Attempt { id, conflict: true }) if *id == writer.id)
+        matches!(self.composition_origin(&writer.node),
+            Some(BlockOrigin::Attempt { id, conflict: true }) if id == writer.id)
+    }
+
+    pub(crate) fn owns_merger_conflict(&self, name: &str, merger: &Execution) -> bool {
+        match self.composition_origin(name) {
+            Some(BlockOrigin::Merger { id }) => id == merger.id,
+            // The enclosing worker may have closed after the Merger. Its
+            // dispatch and slot must still be checked against the Merger.
+            Some(BlockOrigin::Attempt { conflict, .. }) => conflict,
+            None => false,
+        }
     }
 
     fn retry_workspace_clear(
@@ -260,11 +296,9 @@ impl Snapshot {
         let execution = self.executions.iter().rev().find(|e| e.node == name)
             .filter(|e| e.status == "failed" && !self.stale_node_attempt(e))
             .ok_or("No current failed workspace to resolve")?;
-        let history = FailureHistory::new(self);
-        match history.blocks.get(name) {
-            Some(BlockOrigin::Attempt { id, .. }) if *id == execution.id
-                && history.failures.get(id) == Some(&FailureKind::WorkspaceConflict) => Ok(execution),
-            Some(BlockOrigin::Merger) if self.node_has_own_blocked_failure(name) => Ok(execution),
+        match self.composition_origin(name) {
+            Some(BlockOrigin::Attempt { id, .. }) if id == execution.id => Ok(execution),
+            Some(BlockOrigin::Merger { .. }) if self.node_has_own_blocked_failure(name) => Ok(execution),
             _ => Err("No recorded workspace conflict for this attempt"),
         }
     }

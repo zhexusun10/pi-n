@@ -52,7 +52,10 @@ interface Refined {
   PlannerEdit: Wire.BranchEdit & BranchSource & {
     requestId?: string; images?: App.ImageAttachment[]; messageTimestamp?: number; plannerSteerId?: string; hasImages?: boolean;
   };
-  NodeEdit: Wire.BranchEdit & { node: string; executionId: string; images?: App.ImageAttachment[]; userTurnOffset?: number };
+  NodeEdit: Wire.BranchEdit & { node: string; images?: App.ImageAttachment[] } & (
+    | { executionId: string; pendingSequence?: never; userTurnOffset?: number }
+    | { pendingSequence: number; executionId?: never; userTurnOffset?: never; versionIndex?: never }
+  );
   Fork: Run & { checkpoint?: App.ReplyCheckpoint; mode?: App.PlanMode };
   PlannerRequest: Wire.PlannerRequest & PlannerTarget;
   PlanOpening: Pick<Wire.PlannerRequest, "goal" | "config" | "mode" | "images" | "literalSlash">;

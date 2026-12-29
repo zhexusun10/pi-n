@@ -1,4 +1,4 @@
-import { fixtureFileChanges } from "./fixtures/current-api.mjs";
+import { fixtureExecutionPage, fixtureFileChanges } from "./fixtures/current-api.mjs";
 import { homeFixture, runFixture, settledFixture, workerActivity } from "./fixtures/run-snapshot.ts";
 import { fixturePoll, completeFrame, fixtureTrace, missingRun, routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
@@ -4712,10 +4712,21 @@ test("ambienthook Chinese Direct slash command retries and restores Windows arti
     else if (command === "ambient_hook_draft") result = hookDraft("direct", String.raw`D:\用户 数据`);
     else if (command === "ambient_hook_artifacts") result = [{ id: "hook-123", status:"active", directory, files: [definitionPath, `${directory}\\scripts\\检查.py`] }];
     else if (["history", "load_run", "snapshot", "control"].includes(command) && body.runId === "b") {
-      if (body.action === "intervene") existing.events = [{ type: "invalidated", human: true, sequence: 3, timestamp: 3,
-        target: "task", request_id: body.requestId, instruction: body.instruction }];
-      if (body.action === "intervene") Object.assign(existing, runFixture(existing.runId, 3));
+      if (body.action === "intervene") {
+        // The completed follow-up must have a writer that claimed its message.
+        const attempt = n => ({ id: "hook-" + n, node: "task", sessionId: "hook-session", attempt: n, revision: n,
+          status: "completed", worktree: repository, before: "", after: "", startedAt: n * 2, completedAt: n * 2 + 1, output: "" });
+        const execution = attempt(2);
+        existing.executions = [attempt(1), execution];
+        existing.nodes.task.revision = 2;
+        existing.events = [{ type: "invalidated", human: true, sequence: 3, timestamp: 3,
+          target: "task", request_id: body.requestId, instruction: body.instruction },
+          { type: "started", sequence: 4, timestamp: 4, execution, message_sequences: [3] }];
+        Object.assign(existing, runFixture(existing.runId, 4));
+      }
       result = existing;
+    } else if (command === "get_execution_output" && body.runId === "b") {
+      result = fixtureExecutionPage(body, [existing]);
     } else return false;
     await route.fulfill({ json: { result } });
     return true;

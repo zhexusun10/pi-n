@@ -4,7 +4,8 @@ import { useReducedMotion } from "motion/react";
 
 // Keep the beat fixed. A backlog changes the size of a phrase, not the
 // frequency of Markdown commits. Slow deliveries never bank missed beats.
-const BATCH_INTERVAL_MS = 110;
+const REPLY_BATCH_INTERVAL_MS = 91;
+const THINKING_BATCH_INTERVAL_MS = 110;
 const graphemes = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
 
 // A delta can start with a combining mark, skin tone or the other half of a
@@ -207,8 +208,11 @@ export function useSmoothStreamText(
     // 队列为空时立即停止 rAF，等生产者入队新字符时再唤醒，避免 60–120fps 空转。
     if (pending <= 0) return;
 
-    if (now - lastTickRef.current >= BATCH_INTERVAL_MS) {
-      lastTickRef.current = now;
+    const interval = thinking ? THINKING_BATCH_INTERVAL_MS : REPLY_BATCH_INTERVAL_MS;
+    if (now - lastTickRef.current >= interval) {
+      // Carry one frame of rounding error so 91 ms doesn't always round up to 100 ms at 60 Hz.
+      const lateBy = now - lastTickRef.current - interval;
+      lastTickRef.current = !thinking && lateBy <= 1000 / 60 ? now - lateBy : now;
       const start = queueIndexRef.current;
       let end = nextStreamBatch(paceRef.current, queue, start, thinking && !streamingRef.current);
       // A trailing emoji may receive a joiner or modifier in the next event.

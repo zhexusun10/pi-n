@@ -124,6 +124,44 @@ for (const mode of ["graph", "merger", "node-merger"]) {
   });
 }
 
+for (const [tail, previous] of [
+  ["tool", startTool("t1", "Read file") + endTool("t1", "ok")],
+  ["partial reply", line({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "So far" } })],
+  ["reply with actions", assistant("Previous reply")],
+]) {
+  test(`serial: Continue leaves Working in place after a ${tail} until the next visible row`, { timeout: 30_000 }, async () => {
+    const current = line({ type: "pi_n_process_started", pid: 123 });
+    const executions = [{ id: "previous", status: "paused", output: previous },
+      { id: "current", status: "running", output: current }];
+    const { context, page, errors } = await newPage(async route => {
+      if (!route.request().url().endsWith("/get_execution_output")) return route.fulfill({ json: { result: {} } });
+      const body = route.request().postDataJSON();
+      return route.fulfill({ json: { result: fixtureExecutionPage(body, [{ runId: body.runId, executions }]) } });
+    });
+    try {
+      await page.goto(`${ui.origin}/__workspace-footer?mode=serial&turn=follow-up`, { waitUntil: "domcontentloaded" });
+      await page.locator("[data-transcript-id]").waitFor();
+      const statusOffset = () => page.locator(".working-indicator-inner").evaluate(el => el.getBoundingClientRect().top -
+        document.querySelector("[data-transcript-id]").getBoundingClientRect().top);
+      const before = await statusOffset();
+      await page.evaluate(() => window.audit.setBatchSnapshot({ nodes: { task: { status: "dirty", revision: 1 } } }));
+      await page.locator(".working-indicator").waitFor();
+      assert.equal(await statusOffset(), before, "Working should replace Worked without moving the previous row");
+      await page.evaluate(bytes => {
+        window.audit.setBatchSnapshot({});
+        window.audit.startExecution(bytes);
+      }, Buffer.byteLength(current));
+      await page.locator('[data-execution-id="current"][aria-busy="false"]').waitFor({ state: "attached" });
+      assert.equal(await statusOffset(), before, "an attempt with only startup events should not add spacing");
+      executions[1].output += assistant("Resumed reply");
+      executions[1].status = "completed";
+      await page.evaluate(() => window.audit.finish());
+      await page.getByText("Resumed reply", { exact: true }).waitFor();
+      assert.deepEqual(errors, []);
+    } finally { await context.close(); }
+  });
+}
+
 test("serial: retries continue transcripts inline without attempt record headers", { timeout: 30_000 }, async () => {
   const outputs = {
     "first-failed": startTool("t1", "Run bash") + endTool("t1", "ok"),
@@ -733,8 +771,6 @@ for (const role of ["node", "planner"]) {
       if (role === "planner") await page.evaluate(() => { window.audit.setPlanningIds(["planner-latest"]); window.audit.selectHistory("planner"); });
       const card = page.locator('[data-transcript-id="bounded-output-tool"] .tool-call-card');
       await card.waitFor();
-      assert.equal(await card.locator(".tool-truncated-pill").count(), 0,
-        "a bounded display preview is not tool-reported truncation");
       assert.doesNotMatch(await card.locator(".tool-status").innerText(), /Truncated|已截断/,
         "a bounded display preview does not append the truncated label");
       assert.equal(await card.count(), 1, "keep the tool card, not just an ellipsis in place of it");

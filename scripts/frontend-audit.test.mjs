@@ -237,6 +237,40 @@ for (const [name, draft] of [["bubble", "你好"], ["bubbleWithImage", "更新�
   });
 }
 
+test("opening a partially visible sent message keeps its position and painted outline", async () => {
+  const { context, page, errors } = await fixture("bubble", undefined, "no-preference");
+  try {
+    const bubble = page.locator(".chat-bubble-user");
+    const editor = page.locator(".chat-bubble-edit-textarea");
+    await editor.press("Enter");
+    await editor.waitFor({ state: "detached" });
+    await page.evaluate(() => window.audit.resolve(true));
+    const edit = page.locator(".chat-message-edit-btn");
+    await edit.waitFor({ state: "attached" });
+
+    // Leave the action visible but clip the first line above the scrollport.
+    await page.addStyleTag({ content: `
+      #root { height: 250px; overflow: auto; padding: 0 !important; }
+      #root::before, #root::after { content: ""; display: block; height: 500px; }
+    ` });
+    await page.locator("#root").evaluate(root => { root.scrollTop = 518; });
+    const outline = () => bubble.evaluate(async el => {
+      await Promise.all(el.getAnimations().map(animation => animation.finished));
+      return {
+        top: el.getBoundingClientRect().top,
+        shadow: getComputedStyle(el).boxShadow.replace(/rgba?\([^)]+\)/g, "color"),
+      };
+    });
+    const before = await outline();
+    assert.ok(before.top < 0);
+    await edit.hover();
+    await edit.click();
+    await editor.waitFor();
+    assert.deepEqual(await outline(), before);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("unchanged inline edit can rewind by checkmark or Enter but an empty draft cannot", { timeout: 30_000 }, async () => {
   const { context, page, errors } = await fixture("unchangedBubble");
   try {

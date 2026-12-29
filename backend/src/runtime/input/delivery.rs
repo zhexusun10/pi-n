@@ -3,7 +3,6 @@
 //! the same session identity, cursor and channel rules.
 use super::*;
 use crate::session_branch;
-use std::io::Seek;
 
 /// Reconcile one turn at admission. A late receipt must be persisted with
 /// the new attempt, even if that attempt itself fails before dispatch.
@@ -55,10 +54,7 @@ impl Runtime {
             }
             return Err("Cannot admit a node turn without its retained Pi writer".into());
         };
-        let size = reader.get_ref().metadata().map_err(|e| e.to_string())?.len();
-        let header = reader.stream_position().map_err(|e| e.to_string())?;
-        let bytes = size.checked_sub(header).ok_or("Truncated Pi session header")?;
-        Ok(Some(bytes))
+        session_branch::body_bytes(&mut reader).map(Some)
     }
 
     /// The sole delivery proof for both channels. A user entry can be

@@ -280,6 +280,7 @@ fn merger_continuation_stale_or_duplicate_completion_does_not_revive_nodes() {
     };
     runtime
         .emit(EventKind::Invalidated {
+            replaces_sequence: None,
             prepared_session: None,
             nodes: vec!["task".into()],
             target: "task".into(),
@@ -400,6 +401,40 @@ fn node_merger_cannot_repair_a_recreated_target_blocked_before_dispatch() {
         view["executionHistory"]["retiredIds"],
         serde_json::json!([previous.id])
     );
+}
+
+#[test]
+fn node_merger_cannot_repair_a_replacement_block_without_a_new_dispatch() {
+    for kind in [FailureKind::Admission, FailureKind::UpstreamBlocked, FailureKind::WorkspaceConflict] {
+        let (_temp, service, run, previous, _source) = setup("merge:task");
+        {
+            let mut rt = service.runtime.lock().unwrap();
+            // The retry never reached Started. Neither the checkout nor the
+            // revision changed; the old Merger still exists in conversation history.
+            rt.emit(EventKind::RecoveryQueued {
+                nodes: vec!["task".into()],
+                continuation_nodes: vec!["task".into()],
+                resume_failed: true,
+                source_direct_nodes: vec![],
+            }).unwrap();
+            rt.emit(EventKind::Blocked {
+                node: "task".into(),
+                error: ExecutionFailure::new(kind, "original conflict"),
+            }).unwrap();
+            rt.emit(EventKind::Settled).unwrap();
+            rt.state = rt.store.load(&run).unwrap();
+            let outcome = rt.state.turn_outcome(rt.state.activity_facts());
+            assert_eq!(outcome.worker_failure, None, "no new writer failed");
+            assert_eq!(rt.state.nodes["task"].revision, previous.revision);
+            assert!(rt.state.execution_branch().position(&previous.id).is_some());
+        }
+        let result = continue_with(&service, &run, &previous, "stale repair".into());
+        wait_for_worker(&service);
+        assert!(result.is_err(), "replaced block: {kind:?}");
+        let rt = service.runtime.lock().unwrap();
+        assert_eq!(rt.state.mergers.len(), 1);
+        assert_eq!(rt.state.nodes["task"].failure(), Some(kind));
+    }
 }
 
 #[test]
@@ -2039,8 +2074,6 @@ if (input.trim() === "Resolve merge conflicts") {
     }).unwrap();
     assert_eq!(rt.state.nodes["join"].status, "dirty");
 
-    // Next dispatch must preserve `exec1`'s Pi session via `session_fork` and deliver the
-    // bound human follow-up instead of resetting with `fresh_restart = true`!
     let jobs = rt.jobs().unwrap();
     assert_eq!(jobs.len(), 1);
     let job = &jobs[0];

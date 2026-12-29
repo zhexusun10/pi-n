@@ -35,7 +35,7 @@ pub(in crate::server) fn live_planner(
     if summary.run_id.as_deref().is_some_and(other_run) || runtime.is_serial() {
         return Err(changed());
     }
-    if !active || summary.status.as_deref() != Some("running") {
+    if !active || state.delivery_planner() != Some(planning_id) {
         return Err(ApiError::planner_inactive());
     }
     check_planning_cancelled(&state.run_id).map_err(ApiError::conflict)?;

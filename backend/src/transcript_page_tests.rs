@@ -717,7 +717,7 @@ fn steer_offsets_handle_multibyte_utf8_split_oversized_images_and_quoted_tool_pa
     // Place multi-byte UTF-8 ("中文") within 16 bytes before a 32KB chunk boundary
     // that splits `"piNRequestId"` right between `piNRe` and `questId`.
     // `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"...中文"}]}}\n`
-    // followed by `{"piNRe` (11 bytes) ending right at byte 32_768.
+    // followed by `{"piNRe` ending right at byte 32_768.
     let suffix = "中文\"}]}}\n";
     let header = "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"";
     let target_before_split = 32_768 - "{\"piNRe".len();
@@ -725,7 +725,6 @@ fn steer_offsets_handle_multibyte_utf8_split_oversized_images_and_quoted_tool_pa
     let prefix = format!("{header}{}{suffix}", "x".repeat(pad_len));
     let split_offset = prefix.len();
     assert_eq!(split_offset + "{\"piNRe".len(), 32_768);
-    // Verify `chunk.len() - 16` inside chunk 0 lands on a non-char-boundary of "中文".
     let split_line = format!(
         "{{\"piNRequestId\":\"{req_split}\",\"type\":\"message_start\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}\n"
     );

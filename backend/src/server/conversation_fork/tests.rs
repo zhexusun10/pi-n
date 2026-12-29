@@ -137,7 +137,9 @@ fn compile_transfer_keeps_the_selected_history_without_importing_a_worker() {
         .unwrap();
     assert_eq!(session, run);
     let dir = file.parent().unwrap();
-    validate_planner_continuation_history(&mut crate::session_branch::session_file(dir, run).unwrap(), None).unwrap();
+    validate_planner_continuation_history(
+        &mut crate::session_branch::session_file(dir, run).unwrap(), planner_opening(&child.state),
+    ).unwrap();
     let saved = fs::read_to_string(&file).unwrap();
     assert!(saved.contains("Opening") && saved.contains("AAAA") && saved.contains("same"));
     assert!(!saved.contains("Follow-up") && !saved.contains("abandoned"));
@@ -419,6 +421,17 @@ fn custom_opening_source() -> (tempfile::TempDir, Runtime, PathBuf) {
         + &reply("a2", "u2", 20, "Second reply");
     fs::write(&path, records).unwrap();
     (temp, runtime, path)
+}
+
+#[test]
+fn direct_native_reply_alone_can_anchor_compile_after_reopen() {
+    let (_temp, runtime, _) = custom_opening_source();
+    let before_typed = Checkpoint { execution_id: None, timestamp: None, entry_id: Some("a1".into()) };
+    let fork = import(&runtime, Some(&before_typed), "graph").unwrap();
+    let child = runtime.open_run(&fork.run_id).unwrap();
+    let dir = child.root.join("planner-sessions").join(&fork.run_id);
+    let mut session = crate::session_branch::session_file(&dir, &fork.run_id).unwrap();
+    validate_planner_continuation_history(&mut session, planner_opening(&child.state)).unwrap();
 }
 
 #[test]

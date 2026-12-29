@@ -1,5 +1,4 @@
 import React, { useState } from "react";
-import { t } from "../../i18n";
 import { motion, useIsPresent, usePresenceData, useReducedMotion } from "motion/react";
 import type { SubmitMessage } from "../../features/conversation/application/submission";
 import { PromptBox } from "../ui/chatgpt-prompt-input";
@@ -7,13 +6,13 @@ import { MODE_OPTIONS } from "../ui/prompt-input/shared";
 import { PiBrandMark } from "../ui/PiBrandMark";
 import type { ComposerDrafts } from "../../services/composerDrafts";
 import type { LandingGoal } from "../../services/landingDraft";
+import { animateUserBubble } from "../../services/messageAnimations";
 import { useCompileModeHidden } from "../../services/displayPreferences";
 import type { PlanMode } from "../../types";
 
 interface LandingViewProps {
   goal: string;
   leaving?: boolean;
-  onDismissUnknown?: () => void;
   setGoal: (val: string) => void;
   onPlanGoal: SubmitMessage;
   isBusy: boolean;
@@ -28,19 +27,33 @@ interface LandingViewProps {
 
 export function SessionLandingView({ goal, ...props }: Omit<LandingViewProps, "goal"> & { goal: LandingGoal }) {
   const text = React.useSyncExternalStore(goal.subscribe, goal.getSnapshot, goal.getSnapshot);
-  const unknown = React.useSyncExternalStore(goal.subscribe, goal.deliveryUnknown, goal.deliveryUnknown);
   React.useLayoutEffect(() => goal.flush, [goal]);
-  return <LandingView {...props} goal={text} onDismissUnknown={unknown ? goal.dismissUnknown : undefined} />;
+  return <LandingView {...props} goal={text} />;
 }
 
 const TITLE_EXIT_DURATION = 0.2;
 const TITLE_ENTER_EASE: [number, number, number, number] = [0.22, 1, 0.36, 1];
 const TITLE_ENTER_DURATION = 0.42;
 
+// The transcript owns the lift and fade, leaving the shared composer
+// opaque. Only the opening bubble grows, settling just before the stream.
+function animateOpening(composer: HTMLElement) {
+  const stream = composer.closest(".main-view-stage")?.querySelector(".workspace-view-wrapper .chat-messages-stream");
+  const bubble = stream?.querySelector(".chat-bubble-body");
+  if (!stream || !bubble) return;
+  stream.animate([
+    { transform: "translateY(20px)", opacity: 0 },
+    { transform: "none", opacity: 1 },
+  ], { duration: 320, easing: "cubic-bezier(0.22, 0.8, 0.32, 1)" });
+  animateUserBubble(bubble, "opening");
+  // Fade the row only. The existing dots keep their own clock.
+  stream.querySelector(".working-indicator")?.animate([{ opacity: 0 }, { opacity: 1 }],
+    { delay: 120, duration: 160, easing: "ease-out", fill: "backwards" });
+}
+
 export const LandingView: React.FC<LandingViewProps> = React.memo(({
   goal,
   leaving,
-  onDismissUnknown,
   setGoal,
   onPlanGoal,
   isBusy,
@@ -61,6 +74,7 @@ export const LandingView: React.FC<LandingViewProps> = React.memo(({
   const composerRef = React.useRef<HTMLDivElement>(null);
 
   React.useLayoutEffect(() => {
+    if (!isPresent) return;
     const title = titleRef.current;
     const composer = composerRef.current;
     const mode = composer?.querySelector<HTMLElement>(".landing-mode-measure");
@@ -72,8 +86,10 @@ export const LandingView: React.FC<LandingViewProps> = React.memo(({
     // Anchor to the switch's natural position even when the switch is absent.
     const align = () => {
       const gap = parseFloat(getComputedStyle(actions).columnGap);
-      const inset = input.getBoundingClientRect().right - send.getBoundingClientRect().left + gap;
-      const offset = (composer.getBoundingClientRect().width - mode.offsetWidth) / 2 - inset;
+      const box = composer.getBoundingClientRect();
+      const button = send.getBoundingClientRect();
+      const inset = input.getBoundingClientRect().right - button.left + gap;
+      const offset = (box.width - mode.offsetWidth) / 2 - inset;
       title.style.setProperty("--mode-center-offset", `${offset}px`);
       composer.style.setProperty("--departure-height", `${composer.offsetHeight}px`);
     };
@@ -82,32 +98,31 @@ export const LandingView: React.FC<LandingViewProps> = React.memo(({
     observer.observe(composer);
     observer.observe(mode);
     observer.observe(send);
-    return () => {
-      observer.disconnect();
-      title.style.removeProperty("--mode-center-offset");
-    };
-  }, []);
+    return () => observer.disconnect();
+  }, [isPresent]);
 
-  // The outgoing title retains only the composer's measured space. Move
-  // the real opening card, never a duplicate layer or an interactive copy.
   React.useLayoutEffect(() => {
-    if (isPresent || !opening || reduceMotion) return;
-    const composer = composerRef.current;
-    const card = composer?.closest(".main-view-stage")?.querySelector<HTMLElement>(
-      ".workspace-view-wrapper .chat-user-message-card-wrapper");
-    if (!composer || !card) return;
-    const from = composer.getBoundingClientRect();
-    const to = card.getBoundingClientRect();
-    const x = Math.min(0, from.left + (from.width - to.width) / 2 - to.left);
-    const y = Math.max(0, from.top - to.bottom);
-    card.animate([
-      { transform: `translate3d(${x}px, ${y}px, 0) scale(.98)` },
-      { transform: "none" },
-    ], { duration: 360, easing: "cubic-bezier(0.22, 0.8, 0.32, 1)" });
+    if (!isPresent && opening && !reduceMotion && composerRef.current) {
+      animateOpening(composerRef.current);
+    }
   }, [isPresent, opening, reduceMotion]);
 
-  const lineInitial = reduceMotion ? false : { opacity: 0, y: 10 };
-  const lineAnimate = { opacity: 1, y: 0 };
+  const titleLine = (index: 0 | 1 | 2) => {
+    const exit = {
+      opacity: 0, y: reduceMotion ? 0 : -16 + index * 4,
+      transition: {
+        duration: reduceMotion || !opening ? 0 : index === 2 ? 0.16 : 0.18,
+        delay: reduceMotion || !opening ? 0 : [0, 0.025, 0.045][index],
+        ease: TITLE_ENTER_EASE,
+      },
+    };
+    return {
+      initial: reduceMotion ? false as const : { opacity: 0, y: 10 },
+      animate: leaving ? exit : { opacity: 1, y: 0 },
+      transition: { duration: reduceMotion ? 0 : TITLE_ENTER_DURATION, delay: reduceMotion ? 0 : (index + 1) * 0.06, ease: TITLE_ENTER_EASE },
+      exit,
+    };
+  };
   return (
     <div
       className="landing-screen"
@@ -115,10 +130,7 @@ export const LandingView: React.FC<LandingViewProps> = React.memo(({
       inert={!isPresent}
     >
       <div className="landing-center-content">
-        <motion.div className="landing-title-space"
-          animate={{ opacity: leaving ? 0 : 1, y: leaving && !reduceMotion ? -12 : 0 }}
-          exit={{ opacity: 0, y: reduceMotion ? 0 : -12 }}
-          transition={{ duration: reduceMotion || (!isPresent && !opening) ? 0 : 0.16, ease: TITLE_ENTER_EASE }}>
+        <div className="landing-title-space">
           <div ref={titleRef} className="landing-title-container">
             <motion.div
               className="landing-title-copy"
@@ -136,18 +148,14 @@ export const LandingView: React.FC<LandingViewProps> = React.memo(({
             >
               <motion.p
                 className="landing-title"
-                initial={lineInitial}
-                animate={lineAnimate}
-                transition={{ duration: reduceMotion ? 0 : TITLE_ENTER_DURATION, delay: reduceMotion ? 0 : 0.06, ease: TITLE_ENTER_EASE }}
+                {...titleLine(0)}
               >
                 Build Anything
               </motion.p>
               <motion.p
                 className="landing-title"
                 aria-label="With Pi^n."
-                initial={lineInitial}
-                animate={lineAnimate}
-                transition={{ duration: reduceMotion ? 0 : TITLE_ENTER_DURATION, delay: reduceMotion ? 0 : 0.12, ease: TITLE_ENTER_EASE }}
+                {...titleLine(1)}
               >
                 With{" "}
                 <PiBrandMark monochrome className="landing-brand-mark" />
@@ -170,9 +178,7 @@ export const LandingView: React.FC<LandingViewProps> = React.memo(({
               >
                 <motion.p
                   className="landing-subtitle"
-                  initial={lineInitial}
-                  animate={lineAnimate}
-                  transition={{ duration: reduceMotion ? 0 : TITLE_ENTER_DURATION, delay: reduceMotion ? 0 : 0.18, ease: TITLE_ENTER_EASE }}
+                  {...titleLine(2)}
                 >
                   <span className="landing-subtitle-key">Direct</span> with one pi.
                   {" "}<span className="landing-subtitle-key">Compile</span> into many.
@@ -180,16 +186,12 @@ export const LandingView: React.FC<LandingViewProps> = React.memo(({
               </motion.div>
             </motion.div>
           </div>
-        </motion.div>
+        </div>
         <div ref={composerRef} className="landing-composer" style={isPresent ? undefined : { height: "var(--departure-height)" }}>
           {isPresent && <>
           <div className="landing-mode-measure" aria-hidden="true">
             {MODE_OPTIONS.map(({ id, label }) => <span key={id} data-label={label} />)}
           </div>
-          {onDismissUnknown && <div role="alert" className="landing-delivery-warning">
-            {t("送达状态未知；请检查对话后再重试")}
-            <button type="button" aria-label={t("关闭错误提示")} onClick={onDismissUnknown}>×</button>
-          </div>}
           <PromptBox
             layoutId="conversation-composer"
             expandDelay={TITLE_EXIT_DURATION}

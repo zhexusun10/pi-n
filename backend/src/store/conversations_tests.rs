@@ -184,6 +184,7 @@ fn sidebar_order_stays_at_creation_order_when_appending_to_older_conversation() 
         .append(
             &mut first,
             EventKind::Invalidated {
+                replaces_sequence: None,
                 prepared_session: None,
                 nodes: vec!["task".into()],
                 target: "task".into(),
@@ -306,6 +307,7 @@ fn sidebar_status_matches_reducer_including_standalone_mergers_and_dirty_nodes()
             head: "published".into(),
         },
         EventKind::Invalidated {
+            replaces_sequence: None,
             prepared_session: None,
             nodes: vec!["worker".into()],
             target: "worker".into(),
@@ -347,6 +349,7 @@ fn sidebar_image_only_followup_does_not_replace_a_running_turn() {
     fixture.check(&state);
     for len in [128, 8192] {
         fixture.store.append(&mut state, EventKind::Invalidated {
+            replaces_sequence: None,
             prepared_session: None,
             nodes: vec!["task".into()], target: "task".into(), literal_slash: false,
             instruction: String::new(), human: true, request_id: None,

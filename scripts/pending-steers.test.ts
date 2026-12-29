@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { executionWithdrawals, inlineSteerRows, projectLiveSteerWithdrawals, projectWithdrawnSteers, isPendingSteer, liveSteerConsumed, steerFallbackPosition, type InlineUserTurnWindow, type LiveSteerMarker } from "../src/lib/pendingSteers.ts";
+import { executionWithdrawals, inlineSteerRows, projectLiveSteerWithdrawals, projectWithdrawnSteers, liveSteerConsumed, steerFallbackPosition, type InlineUserTurnWindow, type LiveSteerMarker } from "../src/lib/pendingSteers.ts";
 import { stripPiImageDimensionHints } from "../src/services/plannerText.ts";
 import { parseTranscriptChunkLines } from "../src/services/transcriptParser.ts";
 import { ComposerDrafts, RunComposerDrafts, WithdrawalUnconfirmed } from "../src/services/composerDrafts.ts";
@@ -9,7 +9,7 @@ import { jsonRequest, requestPolicy } from "../src/services/apiClient.ts";
 import { conversationApi } from "../src/services/backend/conversation.ts";
 import { RequestTimeoutError } from "../src/services/requestTimeout.ts";
 import { ambientHookSummary } from "../src/services/ambientHookMessage.ts";
-import { inlineSteerKey, newExecutionSteer } from "../src/lib/steerDelivery.ts";
+import { inlineSteerKey, newExecutionSteer, ownsStoppedDraft } from "../src/lib/steerDelivery.ts";
 import { indexExecutionEvents, plannerSteerReceipt } from "../src/services/executionIndex.ts";
 import { runFixture } from "./fixtures/run-snapshot.ts";
 import { advanceCursor, wireExecution, wireSnapshot } from "./fixtures/wire-snapshot.ts";
@@ -30,24 +30,24 @@ test("a node admission needs an identity and withdrawal references alone have no
   assert.equal(indexExecutionEvents(events).withdrawals, undefined);
 });
 
-test("an empty server decision beats withdrawal inference and a new decision invalidates only its own index", () => {
-  const base = validateSnapshot({ ...wireSnapshot("run", 3), deliveryFacts: { withdrawnSequences: [], queueOwners: [] }, events: [
+test("only the scoped withdrawal receipt retires the submission and invalidates its index", () => {
+  const base = validateSnapshot({ ...wireSnapshot("run", 3), deliveryFacts: { rows: [{ submission: 1 }, { submission: 2 }], withdrawnSequences: [], stoppedQueues: [] }, events: [
     { sequence: 1, timestamp: 0, type: "steered", execution_id: "a", request_id: "same" },
     { sequence: 2, timestamp: 0, type: "steered", execution_id: "b", request_id: "same" },
-    { sequence: 3, timestamp: 0, type: "node_steer_status", execution_id: "a", request_id: "same", status: "withdrawn" },
+    { sequence: 3, timestamp: 0, type: "steers_withdrawn", execution_id: "a", message_sequences: [1] },
   ] });
   const current = indexExecutionEvents(base);
   assert.equal(current.withdrawals, undefined);
-  assert.equal(current.queueOwners.size, 0);
+  assert.deepEqual(base.deliveryFacts?.stoppedQueues, []);
   const next = applySnapshotDelta(base, "a", "b", { baseVersion: "a", version: "b", afterSequence: 3,
-    set: { ...advanceCursor("run", 4), deliveryFacts: { withdrawnSequences: [2], queueOwners: ["a"] } }, events: [], removed: [] });
-  assert.equal(next.events, base.events);
+    set: { ...advanceCursor("run", 4), deliveryFacts: { rows: [{ submission: 1 }, { submission: 2, receipt: 4 }], withdrawnSequences: [2], stoppedQueues: [] } },
+    events: [{ type: "node_steer_status", execution_id: "b", request_id: "same", sequence: 4, timestamp: 1, status: "withdrawn" }], removed: [] });
   const index = indexExecutionEvents(next);
-  assert.deepEqual([...index.queueOwners], ["a"]);
-  assert.deepEqual(index.visibleEvents.map(e => e.sequence), [1, 3]);
+  assert.deepEqual(next.deliveryFacts?.stoppedQueues, []);
+  assert.deepEqual(index.visibleEvents.map(e => e.sequence), [1, 3, 4]);
   assert.equal(indexExecutionEvents(next), index);
   assert.equal(indexExecutionEvents(base).withdrawals, undefined);
-  assert.deepEqual(indexExecutionEvents(base.events).visibleEvents.map(e => e.sequence), [2, 3]);
+  assert.deepEqual(indexExecutionEvents(base.events).visibleEvents.map(e => e.sequence), [1, 2, 3]);
 });
 
 test("verified deliveries, claims and withdrawal projections share one event pass across output updates", () => {
@@ -80,7 +80,7 @@ test("verified deliveries, claims and withdrawal projections share one event pas
     assert.equal(visible.planner, index.planner);
     assert.equal(executionWithdrawals(visible.visibleEvents).removed.size, 0);
     assert.deepEqual([...executionWithdrawals(snapshot.events).removed], [3]);
-    assert.deepEqual([...index.queueOwners], ["worker"]);
+    assert.equal(index.deliveryFor(submitted[1])?.display, undefined, "raw logs cannot authorize queue actions");
     for (const [i, message] of cards.entries()) {
       const expected = i ? submitted[i] : undefined;
       assert.equal(indexExecutionEvents(snapshot.events).lookup(message), expected);
@@ -190,15 +190,15 @@ test("mutable and shallow-frozen fixtures never inherit a same-length delivery i
   Object.freeze(events);
   events[1].execution_id = "b";
   assert.equal(indexExecutionEvents(events).visibleEvents, events);
-  assert.deepEqual([...indexExecutionEvents(events).queueOwners], ["a"]);
+  assert.equal(indexExecutionEvents(events).deliveryFor(events[0])?.display, undefined);
 
   const message = steer("card", "same", "a", { steerRequestId: "same" });
   const visibleRequests = new Set(["wrong"]);
   const windows = { a: { start: 0, visibleRequests } };
-  assert.equal(isPendingSteer(message, windows), true);
+  assert.equal(steerFallbackPosition(message, windows, true), "after");
   visibleRequests.delete("wrong");
   visibleRequests.add("same");
-  assert.equal(isPendingSteer(message, windows), false);
+  assert.equal(steerFallbackPosition(message, windows, true), null);
 });
 
 test("node receipts correlate by execution and request, including late confirmations", () => {
@@ -231,23 +231,58 @@ test("a delimiter in a request cannot forge another execution's receipt or withd
   ];
   const message = steer("visible", "same", b.execution_id, { steerRequestId: b.request_id });
   assert.equal(indexExecutionEvents(events).receiptFor(message)?.status, "queued");
-  assert.deepEqual([...indexExecutionEvents(events).queueOwners], [b.execution_id]);
+  assert.equal(indexExecutionEvents(events).deliveryFor(message)?.display, undefined);
   assert.equal(executionWithdrawals(events).requests.has(inlineSteerKey(message)!), false);
 });
 
-test("stop confirmation scopes only executions with potential queue input, not ordinary or historical text", () => {
-  const submission = (execution_id: string, sequence: number) => ({
-    type: "steered", sequence, timestamp: sequence, execution_id, request_id: "same", instruction: "same",
+test("only server receipt references and grants drive a queue, including a facts-only delta", () => {
+  const sent = { type: "steered", sequence: 1, timestamp: 1, execution_id: "a", request_id: "same", node: "task" };
+  const receipt = { ...sent, type: "node_steer_status", sequence: 2, status: "queued" };
+  const events = [sent, receipt, { ...sent, execution_id: "b", sequence: 3 },
+    { ...receipt, execution_id: "b", sequence: 4, status: "unknown" }];
+  const other = { submission: 3, receipt: 4 };
+  const facts = { withdrawnSequences: [], stoppedQueues: [], rows: [{ submission: 1, receipt: 2, display: "queued" }, other] };
+  const base = validateSnapshot({ ...wireSnapshot("run", 4), events, deliveryFacts: facts });
+  const row = steer("card", "same", "a", { steerRequestId: "same" });
+  const index = indexExecutionEvents(base);
+  assert.equal(index.receiptFor(row), receipt, "do not replace the selected receipt with the last event");
+  assert.equal(index.deliveryFor(row)?.display, "queued");
+  const patch = (rows: import("../src/services/apiContract.generated.ts").JsonValue[]) => applySnapshotDelta(base, "a", "b", {
+    baseVersion: "a", version: "b", afterSequence: 4, events: [], removed: [],
+    set: { ...advanceCursor("run", 5), deliveryFacts: { ...facts, rows } },
   });
-  const statuses = ["queued", "unknown", "accepted", "consumed", "failed", "handled", "withdrawn"];
-  const events = statuses.flatMap((status, i) => [submission(status, 2 * i + 1),
-    { ...submission(status, 2 * i + 2), type: "node_steer_status", status }]);
-  assert.deepEqual([...indexExecutionEvents([...events, submission("in-flight", 15),
-    { ...submission("passive", 17), type: "node_messaged" },
-    { ...submission("planner", 18), type: "planner_steer_submitted" },
-    submission("recalled", 19),
-    { type: "node_steer_status", sequence: 20, timestamp: 20, execution_id: "recalled", request_id: "same", status: "withdrawn" },
-  ]).queueOwners], ["queued", "unknown", "in-flight"]);
+  const stopped = patch([{ submission: 1, receipt: 2 }, other]);
+  assert.equal(stopped.events, base.events);
+  assert.equal(indexExecutionEvents(stopped).receiptFor(row), receipt);
+  assert.equal(indexExecutionEvents(stopped).deliveryFor(row)?.display, undefined);
+  assert.equal(indexExecutionEvents(base).deliveryFor(row)?.display, "queued");
+  for (const rows of [[], [facts.rows[0]], [{ submission: 1, receipt: 4 }, other],
+    [{ submission: 1, display: "queued" }, other], [facts.rows[0], { ...other, display: "unknown" }],
+    [{ submission: 1, receipt: 2, display: "failed" }, other], [{ submission: 2 }, other],
+    [facts.rows[0], facts.rows[0]], [{ submission: 1 }, other]]) {
+    assert.throws(() => patch(rows), /Invalid delivery facts/);
+  }
+  const consumed = { ...receipt, sequence: 5, status: "consumed" };
+  for (const set of [{}, { deliveryFacts: facts }, { deliveryFacts: structuredClone(facts) }]) {
+    assert.throws(() => applySnapshotDelta(base, "a", "b", { baseVersion: "a", version: "b", afterSequence: 4,
+      events: [consumed], removed: [], set: { ...advanceCursor("run", 5), ...set } }), /Invalid delivery facts/);
+  }
+  assert.throws(() => validateSnapshot({ ...base, deliveryFacts: { ...facts, withdrawnSequences: [1] } }),
+    /Invalid delivery facts/);
+});
+
+test("a Planner receipt cannot cross attempts or overwrite the original request", () => {
+  const sent = { type: "planner_steer_submitted", sequence: 1, timestamp: 1,
+    planning_id: "first", request_id: "same", receipt_in_metadata: true };
+  const receipt = { type: "planner_steer_status", sequence: 2, timestamp: 2,
+    planning_id: "first", request_id: "same", status: "queued" };
+  const facts = { withdrawnSequences: [], stoppedQueues: [], rows: [{ submission: 1, receipt: 2, display: "queued" }] };
+  const base = { ...wireSnapshot("run", 3), events: [sent, receipt], deliveryFacts: facts };
+  assert.equal(indexExecutionEvents(validateSnapshot(base)).planner.get("same")?.display, "queued");
+  assert.throws(() => validateSnapshot({ ...base, events: [sent, { ...receipt, planning_id: "second" }] }),
+    /Invalid delivery facts/);
+  assert.throws(() => validateSnapshot({ ...base, events: [...base.events, { ...sent, planning_id: "second", sequence: 3 }],
+    deliveryFacts: { ...facts, rows: [...facts.rows, { submission: 3 }] } }), /Invalid delivery facts/);
 });
 
 test("withdrawal can only claim an earlier steer from its own execution", () => {
@@ -375,9 +410,9 @@ test("queue retries belong to one Run, attempt, action and selection, not the mo
   for (const id of ["first", "second"]) {
     await assert.rejects(drafts.queueAction("view", executionOwner, lose, { id, action: "withdraw" }), /lost/);
   }
-  await assert.rejects(drafts.recoverStopped("view", executionOwner, (_, id) => lose(id)), /lost/);
+  await assert.rejects(drafts.recoverStopped("view", executionOwner, (_, id) => lose(id), () => assert.fail()), /lost/);
   assert.equal(new Set(ids).size, ids.length);
-  await drafts.recoverStopped("view", executionOwner, async (_, id) => { assert.equal(id, ids.at(-1)); return []; });
+  await drafts.recoverStopped("view", executionOwner, async (_, id) => { assert.equal(id, ids.at(-1)); return []; }, rows => rows);
   await drafts.queueAction("view", executionOwner, async id => { assert.equal(id, ids[0]); return []; });
 });
 
@@ -578,6 +613,31 @@ test("send, definite refusals and mismatched replies never restore a draft", asy
   assert.deepEqual(requests, ["send_queued", "withdraw", "withdraw", "recover_withdrawal"]);
 });
 
+test("the current Stop claim owns a late draft, not an unchanged execution ID", () => {
+  const owner = { node: "task", executionId: "exec", merger: false, recoveredBy: "claim" };
+  const view = { ...wireSnapshot("run", 2), executions: [wireExecution("exec", "task")],
+    events: [{ type: "queue_withdrawal_recorded", sequence: 2, timestamp: 1, node: "task", execution_id: "exec", request_id: "claim" }],
+    deliveryFacts: { rows: [], withdrawnSequences: [], stoppedQueues: [owner] } };
+  validateSnapshot(view);
+  for (const patch of [{ recoveredBy: "foreign" }, { merger: true }, { executionId: "other" }, { node: "other" }]) {
+    assert.throws(() => validateSnapshot({ ...view, deliveryFacts: {
+      ...view.deliveryFacts, stoppedQueues: [{ ...owner, ...patch }],
+    } }), /Invalid delivery facts/);
+  }
+  for (const execution_id of [undefined, "other"]) {
+    assert.throws(() => validateSnapshot({ ...view, events: [{ ...view.events[0], execution_id }] }),
+      /Invalid delivery facts/, "a live withdrawal or another execution cannot certify this Stop");
+  }
+  assert.equal(ownsStoppedDraft(view, "task", "exec", "claim", false), true);
+  assert.equal(ownsStoppedDraft(view, "task", "exec", "claim", true), false);
+  assert.equal(ownsStoppedDraft(view, "task", "exec", "other", false), false);
+  const revised = { ...view, deliveryFacts: { ...view.deliveryFacts, stoppedQueues: [] } };
+  assert.equal(ownsStoppedDraft(revised, "task", "exec", "claim", false), false);
+  assert.throws(() => validateSnapshot({ ...view, deliveryFacts: {
+    ...view.deliveryFacts, stoppedQueues: [owner, { ...owner, merger: true }],
+  } }), /Invalid delivery facts/);
+});
+
 test("stopped recovery rejects foreign and invalid receipts without retrying", async context => {
   const snapshot = { ...wireSnapshot("run", 2), executions: [wireExecution("exec", "task")] };
   const receipt = { pending: false, executionId: "exec", snapshot, messages: [{ text: "not ours" }] };
@@ -604,6 +664,26 @@ test("stopped recovery rejects foreign and invalid receipts without retrying", a
     await assert.rejects(conversationApi.recoverStopped("run", "task", "exec", new AbortController().signal));
     assert.equal(calls, i + 1);
   }
+});
+
+test("a truncated Stop reply recovers the committed draft with the same request, never a second claim", async context => {
+  const calls: { requestId: string; operation: string }[] = [];
+  context.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    calls.push(body);
+    if (calls.length === 1) return new Response('{"result":{"pending":false,"messages":[');
+    const snapshot = { ...wireSnapshot("run", 2), executions: [wireExecution("exec", "task")],
+      events: [{ type: "queue_withdrawal_recorded", sequence: 2, timestamp: 1, node: "task",
+        execution_id: "exec", request_id: calls[0].requestId }],
+      deliveryFacts: { rows: [], withdrawnSequences: [], stoppedQueues: [
+        { node: "task", executionId: "exec", merger: false, recoveredBy: calls[0].requestId },
+      ] } };
+    return Response.json({ result: { pending: false, executionId: "exec", snapshot, messages: [{ text: "once" }] } });
+  });
+  const result = await conversationApi.recoverStopped("run", "task", "exec", new AbortController().signal);
+  assert.deepEqual(result.messages, [{ text: "once" }]);
+  assert.equal(calls[0].operation, "recover_stopped");
+  assert.deepEqual(calls, [calls[0], calls[0]]);
 });
 
 test("stopped recovery backs off on pending or transient failures, is cancellable and exhausts a finite budget", async context => {
@@ -642,19 +722,19 @@ test("stopped recovery shares manual recall projection and appends each duplicat
   const messages = [{ text: "same", images: [image] }, { text: "same", images: [image] },
     { text: "Ambient Hook · Watch CI\n\n---\n\nhook.json: /data/ambient-hooks/owner/id/hook.json" }];
   const receipt = Promise.withResolvers<typeof messages>();
-  const pending = drafts.recoverStopped(key, executionOwner, () => receipt.promise);
+  const pending = drafts.recoverStopped(key, executionOwner, () => receipt.promise, rows => rows);
   assert.equal(drafts.recall(key).pending, false, "background confirmation must not lock a new draft");
   drafts.set(key, "new draft  ");
   drafts.setImages(key, [{ ...image, data: "new" }]);
   const file = { file: new File(["file"], "draft.txt"), attachmentId: "local", imagePreview: null };
   drafts.addAttachments(key, [file]);
-  const replay = () => drafts.recoverStopped(key, { ...executionOwner }, async () => { throw new Error("duplicate recovery"); });
+  const replay = () => drafts.recoverStopped(key, { ...executionOwner }, async () => { throw new Error("duplicate recovery"); }, () => assert.fail());
   await replay();
   // A stop in another attempt, node or Run must not be swallowed by this pending read.
   for (const owner of [{ ...executionOwner, executionId: "other" }, { ...executionOwner, node: "other" },
     { ...executionOwner, runId: "other" }]) {
     const other = JSON.stringify(owner);
-    await drafts.recoverStopped(other, owner, async () => [{ text: "other queue" }]);
+    await drafts.recoverStopped(other, owner, async () => [{ text: "other queue" }], rows => rows);
     assert.equal(drafts.get(other), "other queue");
   }
   receipt.resolve(messages);
@@ -666,6 +746,23 @@ test("stopped recovery shares manual recall projection and appends each duplicat
   assert.equal(drafts.recall(key).revision, 1);
 });
 
+test("Stop ownership is checked at draft installation, not when the request resolves", async () => {
+  const drafts = new ComposerDrafts();
+  drafts.set("view", "new typing");
+  let current = true;
+  const settled: boolean[] = [];
+  await drafts.recoverStopped("view", executionOwner, async (_, id) => {
+    queueMicrotask(() => { current = false; });
+    return { id, messages: [{ text: "old input" }] };
+  }, (result, id) => {
+    assert.equal(result.id, id);
+    settled.push(current);
+    return current ? result.messages : [];
+  });
+  assert.deepEqual(settled, [false]);
+  assert.equal(drafts.get("view"), "new typing");
+});
+
 test("deleting a Run cancels stopped recovery even if the transport delivers late", async () => {
   const runs = new RunComposerDrafts("demo");
   const drafts = runs.forRun("a", "ws");
@@ -674,7 +771,7 @@ test("deleting a Run cancels stopped recovery even if the transport delivers lat
   const pending = drafts.recoverStopped("main", executionOwner, async owner => {
     signal = owner;
     return receipt.promise;
-  });
+  }, () => assert.fail("a disposed Run cannot publish a receipt"));
   runs.remove("a");
   assert.equal(signal?.aborted, true);
   receipt.resolve([{ text: "stale" }]);
@@ -686,15 +783,15 @@ test("deleting a Run cancels stopped recovery even if the transport delivers lat
 test("anonymous extension text never takes ownership of a local queue request", () => {
   const message = steer("event-1", "run the tests", "exec-1");
   assert.equal(inlineSteerKey(message), null);
-  assert.equal(isPendingSteer(message, {}), false);
+  assert.equal(indexExecutionEvents([]).deliveryFor(message), undefined);
 });
 
 test("a different receipt with the same text never consumes a pending steer", () => {
   const second = steer("next", "same", "exec-1", { steerRequestId: "second" });
   const loaded = { start: 0, visibleRequests: new Set(["first"]) };
-  assert.equal(isPendingSteer(second, { "exec-1": loaded }), true);
+  assert.equal(steerFallbackPosition(second, { "exec-1": loaded }, true), "after");
   const tail = { "exec-1": { ...loaded, start: 30 } };
-  assert.equal(isPendingSteer(second, tail), true);
+  assert.equal(steerFallbackPosition(second, tail, true), "before");
   const marker = { key: inlineSteerKey(second)!, executionId: "exec-1", text: "same", requestId: "second" };
   const untagged = { start: 0, visibleRequests: new Set<string>() };
   assert.equal(liveSteerConsumed(marker, untagged), false, "an anonymous row does not acknowledge a request");
@@ -723,7 +820,6 @@ test("only a visible scoped user receipt releases a tagged card or inherits its 
     const page = { visibleRequests, start: complete ? 0 : 40 };
     const windows = { "exec-1": page };
     assert.equal(liveSteerConsumed(marker, page), false);
-    assert.equal(isPendingSteer(message, windows), true);
     assert.equal(steerFallbackPosition(message, windows, true, true, marker), "after");
     assert.notEqual(steerFallbackPosition(message, { "exec-1": { ...page, steerOffsets: { wanted: 90 } } }, true), null);
     const exact = { ...row, id: "receipt", content: "rewritten", steerRequestId: id, userTurnOffset: 90 };
@@ -759,7 +855,6 @@ test("reloaded attachment steers render inline when present and stay at tail whe
   const consumed: Record<string, InlineUserTurnWindow> = {
     "exec-1": { start: 0, visibleRequests: new Set(["image"]) },
   };
-  assert.equal(isPendingSteer(image, consumed), false);
   assert.equal(steerFallbackPosition(image, consumed, false, true), null,
     "a consumed image steer must render inline after reload instead of jumping above the transcript");
   assert.equal(steerFallbackPosition(text, consumed, true, true), "after",
@@ -917,7 +1012,6 @@ test("piNRequestId and authoritative steerOffsets place steers deterministically
   });
   const beyond = steer("e5", "original 5", "exec-1", { steerRequestId: reqBeyond });
 
-  assert.equal(isPendingSteer(earlier, partial), false, "an indexed turn outside the window has no queue actions");
   assert.equal(steerFallbackPosition(earlier, partial, true, true), "before");
   assert.equal(steerFallbackPosition(inWindow, partial, true, true), null);
   assert.equal(steerFallbackPosition(beyond, partial, true, true), "after");

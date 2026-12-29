@@ -216,8 +216,8 @@ export async function bindPreparedHost(role: string) {
   ]);
   const trace = process.env.PI_N_RUNTIME_TRACE === '1';
   if (trace) performance.mark('pi-n:prepared');
-  flushRuntimeCompileCache();
-  if (trace) performance.mark('pi-n:flushed');
+  const flushed = flushRuntimeCompileCache();
+  if (trace && flushed) performance.mark('pi-n:flushed');
   await respond(prepare, true);
   const line = await controlLine();
   return line === null ? null : acceptBinding(JSON.parse(line), role, cwd, extensions);

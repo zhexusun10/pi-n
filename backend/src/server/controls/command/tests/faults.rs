@@ -234,8 +234,6 @@ fn normal_exit_after_stop_is_not_an_observed_kill() {
         rt.approve().unwrap();
         (rt.jobs().unwrap().remove(0).execution, rt.state.config.clone().unwrap())
     };
-    // The real engine emits process_started before writing stdin. The
-    // synthetic provider cannot finish until after our Stop callback.
     let script = root.path().join("normal.cjs");
     fs::write(&script, r#"process.stdin.resume();
 process.stdin.on('end', () => console.log(JSON.stringify({

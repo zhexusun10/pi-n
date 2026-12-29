@@ -69,6 +69,7 @@ export const OpenEditorContext = React.createContext<OpenEditor | null>(null);
 export const SubmissionViewContext = React.createContext<CaptureSubmissionView | null>(null);
 
 // Delivery errors belong to the foreground, not to the draft or command popover.
+export const WorkspaceBannerContext = React.createContext<HTMLElement | null>(null);
 export const SubmissionErrorContext = React.createContext<(message: string) => void>(console.error);
 
 export interface SuggestionCandidate {
@@ -126,6 +127,7 @@ export interface SendButtonHandoffSnapshot {
 }
 
 export interface ComposerHandoffSnapshot {
+  borderRadius: string;
   left: number;
   bottom: number;
   width: number;
@@ -166,6 +168,7 @@ export function measureComposerSnapshot(
 ): ComposerHandoffSnapshot | null {
   const rect = element.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return null;
+  const style = getComputedStyle(element);
   const send = element.querySelector<HTMLButtonElement>(".prompt-box-send-btn");
   const controls = element.querySelector(".prompt-box-model-picker");
   const slot = element.querySelector(".prompt-box-mode-slot");
@@ -175,7 +178,8 @@ export function measureComposerSnapshot(
     bottom: rect.bottom,
     width: rect.width,
     height: rect.height,
-    backgroundColor: getComputedStyle(element).backgroundColor,
+    backgroundColor: style.backgroundColor,
+    borderRadius: style.borderRadius,
     selectorMode,
     // A quick reversal can catch the selector entering or its slot fading out.
     selectorOpacity: slot && selector ? Number(getComputedStyle(slot).opacity) * Number(getComputedStyle(selector).opacity) : 0,

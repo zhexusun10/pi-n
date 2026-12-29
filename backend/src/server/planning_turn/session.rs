@@ -1,31 +1,54 @@
 //! One Pi conversation per Run, one graph draft per attempt. Inspect without
 //! writing at admission, stage before publication, recheck at dispatch.
 use super::*;
+use crate::model::PlannerDispatch;
+use crate::session_branch::PlannerEditDelivery;
 use std::path::Path;
+
+/// A continuation has exactly one operation. An unread replacement may be
+/// submitted under its reserved UUID, never as an empty Continue. Once
+/// delivered, the dispatch itself is the identity across subsequent attempts.
+enum RetainedInput {
+    Continue { dispatch: PlannerDispatch, edit: Option<PlannerEditDelivery> },
+    SubmitEdit { turn_id: Uuid, edit: PlannerEditDelivery },
+}
 
 pub(super) struct RetainedDraft {
     session_dir: PathBuf,
     graph: Vec<u8>,
-    edit: Option<crate::session_branch::PlannerEditDelivery>,
+    input: RetainedInput,
 }
 
 impl Admitted {
-    /// Only a turn already in the Pi session can use the private continuation
-    /// prompt. The graph still belongs to the same draft in either case.
+    pub(super) fn continued_dispatch(&self) -> Option<PlannerDispatch> {
+        match &self.continuation.as_ref()?.input {
+            RetainedInput::Continue { dispatch, .. } => Some(*dispatch),
+            RetainedInput::SubmitEdit { .. } => None,
+        }
+    }
+
+    pub(super) fn replacement_turn_id(&self) -> Option<Uuid> {
+        match &self.continuation.as_ref()?.input {
+            RetainedInput::SubmitEdit { turn_id, .. } => Some(*turn_id),
+            RetainedInput::Continue { .. } => None,
+        }
+    }
+
     pub(super) fn continues_context(&self) -> bool {
-        self.continuation
-            .as_ref()
-            .is_some_and(RetainedDraft::continues_context)
+        self.continued_dispatch().is_some()
     }
 }
 
 impl RetainedDraft {
-    fn continues_context(&self) -> bool {
-        self.edit.as_ref().is_none_or(|edit| edit.delivered)
+    fn edit(&self) -> Option<&PlannerEditDelivery> {
+        match &self.input {
+            RetainedInput::Continue { edit, .. } => edit.as_ref(),
+            RetainedInput::SubmitEdit { edit, .. } => Some(edit),
+        }
     }
 
     pub(super) fn stage(&self, planning_id: &str) -> ApiResult<()> {
-        if !self.continues_context() {
+        if matches!(self.input, RetainedInput::SubmitEdit { .. }) {
             // An undelivered edit may not have created its first session.
             fs::create_dir_all(&self.session_dir).map_err(ApiError::internal)?;
         }
@@ -87,11 +110,14 @@ pub(super) fn retained_draft(
         return Ok(None);
     }
     let edit = if let Some((edit, attempts)) = saved {
-        let proof = crate::session_branch::PlannerEditDelivery::inspect(
+        let turn_id = Uuid::parse_str(&edit.input.planning_id)
+            .map_err(|_| ApiError::conflict("Invalid Planner edit identity"))?;
+        let proof = PlannerEditDelivery::inspect(
             &session_dir,
             &runtime.state.run_id,
             &workspace,
             edit.input.session_cut.as_ref(),
+            &edit.input.planning_id,
             edit.instruction,
             edit.input.images.as_deref().unwrap_or_default(),
         )
@@ -109,17 +135,18 @@ pub(super) fn retained_draft(
             return Ok(Some(RetainedDraft {
                 session_dir,
                 graph,
-                edit: Some(proof),
+                input: RetainedInput::SubmitEdit { turn_id, edit: proof },
             }));
         }
+        if previous.dispatch.is_none_or(|dispatch| turn_id != dispatch.turn_id) {
+            return Err(uncertain_edit("Wrong Planner turn identity".into()));
+        }
         Some(proof)
-    } else {
-        let mut session = session.ok_or("Cannot continue: the Planner session is missing")?;
-        validate_planner_continuation_history(&mut session, opening).map_err(|error| {
-            ApiError::internal(format!("Cannot continue Planner session: {error}"))
-        })?;
-        None
-    };
+    } else { None };
+    let dispatch = previous.dispatch.ok_or("Missing Planner input binding; cannot continue this attempt")?;
+    let mut session = session.ok_or("Cannot continue: the Planner session is missing")?;
+    validate_planner_continuation_history(&mut session, opening.for_continuation(dispatch))
+        .map_err(|error| ApiError::internal(format!("Cannot continue Planner session: {error}")))?;
     let graph = fs::read(draft_path(&session_dir, previous_id)).map_err(|error| {
         ApiError::internal(format!("Cannot read retained Planner draft: {error}"))
     })?;
@@ -129,7 +156,7 @@ pub(super) fn retained_draft(
     Ok(Some(RetainedDraft {
         session_dir,
         graph,
-        edit,
+        input: RetainedInput::Continue { dispatch, edit },
     }))
 }
 
@@ -179,6 +206,7 @@ pub(super) struct PlannerSession {
     pub directory: PathBuf,
     pub id: String,
     pub graph_path: PathBuf,
+    pub session_bytes: u64,
 }
 
 impl Turn {
@@ -201,21 +229,25 @@ impl Turn {
             .input
             .continuation
             .as_ref()
-            .and_then(|draft| draft.edit.as_ref());
+            .and_then(RetainedDraft::edit);
         if let Some(edit) = edit {
             edit.recheck(&directory, &id, repository)
                 .map_err(uncertain_edit)?;
         }
-        if let Some(mut session) = session {
-            if self.input.kind == TurnKind::Review
-                || (self.input.continues_context() && edit.is_none())
-            {
-                validate_planner_continuation_history(&mut session, opening)
+        let session_bytes = if let Some(mut session) = session {
+            let proof = match self.input.continued_dispatch() {
+                Some(dispatch) => Some(opening.for_continuation(dispatch)),
+                None if self.input.kind == TurnKind::Review => Some(opening),
+                None => None,
+            };
+            if let Some(proof) = proof {
+                validate_planner_continuation_history(&mut session, proof)
                     .map_err(|error| format!("Cannot resume Planner session: {error}"))?;
             }
+            crate::session_branch::body_bytes(&mut session.1)?
         } else if self.input.continues_context() {
             return Err("Cannot continue: the Planner session is missing".into());
-        }
+        } else { 0 };
         fs::create_dir_all(&directory).map_err(ApiError::internal)?;
         let graph_path = draft_path(&directory, &self.running.planning_id);
         // A continuation's draft was already copied before publishing the turn.
@@ -229,6 +261,7 @@ impl Turn {
             directory,
             id,
             graph_path,
+            session_bytes,
         })
     }
 }

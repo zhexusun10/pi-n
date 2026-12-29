@@ -25,7 +25,11 @@ export interface ComposerDraftAttachment {
 }
 interface RecallState { revision: number; images: ImageAttachment[]; pending: boolean; pendingAction?: QueuedMessageAction }
 const EMPTY: RecallState = { revision: 0, images: [], pending: false };
-const EMPTY_ATTACHMENTS: readonly ComposerDraftAttachment[] = [];
+interface AttachmentSlot {
+  readonly generation: number;
+  readonly items: readonly ComposerDraftAttachment[];
+}
+const EMPTY_SLOT: AttachmentSlot = { generation: 0, items: [] };
 
 export function revokePreview(attachment: ComposerDraftAttachment | null | undefined) {
   if (
@@ -106,7 +110,20 @@ export class ComposerDrafts {
   }
 
   private recalls = new Map<string, RecallState>();
-  private attachmentLists = new Map<string, ComposerDraftAttachment[]>();
+  // An explicit removal belongs to the current slot. A send, transfer or
+  // replacement ends its lifetime, even when the same component stays mounted.
+  private attachmentSlots = new Map<string, AttachmentSlot>();
+  private generation = 0;
+  private replaceSlot(key: string, items: readonly ComposerDraftAttachment[]) {
+    if (items.length) this.attachmentSlots.set(key, { generation: ++this.generation, items });
+    else this.attachmentSlots.delete(key);
+  }
+  private editSlot(key: string, items: readonly ComposerDraftAttachment[]) {
+    const prior = this.attachmentSlots.get(key);
+    if (prior) this.attachmentSlots.set(key, { generation: prior.generation, items });
+    else this.replaceSlot(key, items);
+    this.notify();
+  }
   private listeners = new Set<() => void>();
   private requests = new Map<string, { id: string; promise?: Promise<void> }>();
 
@@ -118,15 +135,16 @@ export class ComposerDrafts {
     for (const listener of this.listeners) listener();
   }
   recall = (key: string): RecallState => this.recalls.get(key) ?? EMPTY;
-  attachments = (key: string): readonly ComposerDraftAttachment[] => this.attachmentLists.get(key) ?? EMPTY_ATTACHMENTS;
-  attachment = (key: string): ComposerDraftAttachment | null => this.attachmentLists.get(key)?.[0] ?? null;
+  attachmentSlot = (key: string): AttachmentSlot => this.attachmentSlots.get(key) ?? EMPTY_SLOT;
+  attachments = (key: string) => this.attachmentSlot(key).items;
+  attachment = (key: string): ComposerDraftAttachment | null => this.attachments(key)[0] ?? null;
   private update(key: string, patch: Partial<RecallState>) {
     this.recalls.set(key, { ...this.recall(key), ...patch });
     this.notify();
   }
   setImages(key: string, images: ImageAttachment[]) { this.update(key, { images }); }
   setAttachments(key: string, next: readonly ComposerDraftAttachment[], options?: { revokeReplaced?: boolean }) {
-    const prev = this.attachmentLists.get(key) ?? [];
+    const prev = this.attachments(key);
     const shouldRevoke = options?.revokeReplaced !== false;
     if (shouldRevoke && prev.length > 0) {
       const retainedUrls = new Set(next.map(item => item.imagePreview).filter(Boolean));
@@ -136,22 +154,16 @@ export class ComposerDrafts {
         }
       }
     }
-    if (next.length > 0) {
-      this.attachmentLists.set(key, [...next]);
-    } else if (!this.attachmentLists.delete(key)) {
-      return;
-    }
+    if (!next.length && !this.attachmentSlots.has(key)) return;
+    this.replaceSlot(key, [...next]);
     this.notify();
   }
   addAttachments(key: string, items: readonly ComposerDraftAttachment[]) {
     if (items.length === 0) return;
-    const prev = this.attachmentLists.get(key) ?? [];
-    this.attachmentLists.set(key, [...prev, ...items]);
-    this.notify();
+    this.editSlot(key, [...this.attachments(key), ...items]);
   }
   updateAttachment(key: string, attachmentId: string, patch: Partial<ComposerDraftAttachment>) {
-    const prev = this.attachmentLists.get(key);
-    if (!prev) return;
+    const prev = this.attachments(key);
     const index = prev.findIndex(item => item.attachmentId === attachmentId);
     if (index === -1) return;
     const current = prev[index];
@@ -161,29 +173,38 @@ export class ComposerDrafts {
     }
     const next = [...prev];
     next[index] = updated;
-    this.attachmentLists.set(key, next);
-    this.notify();
+    this.editSlot(key, next);
   }
   removeAttachment(key: string, attachmentId: string, options?: { revoke?: boolean }): ComposerDraftAttachment | null {
-    const prev = this.attachmentLists.get(key);
-    if (!prev) return null;
+    const prev = this.attachments(key);
     const index = prev.findIndex(item => item.attachmentId === attachmentId);
     if (index === -1) return null;
     const removed = prev[index];
     if (options?.revoke !== false) revokePreview(removed);
     const next = prev.filter((_, i) => i !== index);
-    if (next.length > 0) this.attachmentLists.set(key, next);
-    else this.attachmentLists.delete(key);
-    this.notify();
+    this.editSlot(key, next);
     return removed;
+  }
+  takeAttachments(key: string): ComposerDraftAttachment[] {
+    const items = [...this.attachments(key)];
+    this.clearAttachments(key, { revoke: false });
+    return items;
+  }
+  acceptAttachments(key: string, submitted: AttachmentSlot) {
+    // A rollback can return the same file objects to a new owner. Match
+    // the original slot as well as the exact IDs, not object or file names.
+    if (!submitted.items.length || this.attachmentSlot(key).generation !== submitted.generation) return;
+    const ids = new Set(submitted.items.map(item => item.attachmentId));
+    const current = this.attachments(key);
+    const retained = current.filter(item => !ids.has(item.attachmentId));
+    if (retained.length !== current.length) this.setAttachments(key, retained);
   }
   moveAttachments(fromKey: string, toKey: string) {
     if (fromKey === toKey) return;
-    const source = this.attachmentLists.get(fromKey);
-    if (!source || source.length === 0) return;
-    const target = this.attachmentLists.get(toKey) ?? [];
-    this.attachmentLists.set(toKey, [...target, ...source]);
-    this.attachmentLists.delete(fromKey);
+    const source = this.attachments(fromKey);
+    if (!source.length) return;
+    this.replaceSlot(toKey, [...this.attachments(toKey), ...source]);
+    this.attachmentSlots.delete(fromKey);
     this.notify();
   }
   setAttachment(key: string, attachment: ComposerDraftAttachment | null) {
@@ -196,18 +217,21 @@ export class ComposerDrafts {
     this.clearAttachment(key, options);
   }
   clearAllAttachments(options?: { revoke?: boolean }) {
-    if (this.attachmentLists.size === 0) return;
+    if (this.attachmentSlots.size === 0) return;
     if (options?.revoke !== false) {
-      for (const items of this.attachmentLists.values()) {
+      for (const { items } of this.attachmentSlots.values()) {
         for (const item of items) revokePreview(item);
       }
     }
-    this.attachmentLists.clear();
+    this.attachmentSlots.clear();
     this.notify();
   }
   // A stopped execution has one final queue. Coalesce repeated controls
   // through completion without ever locking the interactive composer.
-  async recoverStopped(key: string, owner: ExecutionQueue, work: (signal: AbortSignal, requestId: string) => Promise<RecalledMessage[]>) {
+  async recoverStopped<T>(key: string, owner: ExecutionQueue,
+    work: (signal: AbortSignal, requestId: string) => Promise<T>,
+    settle: (receipt: T, requestId: string) => RecalledMessage[],
+  ) {
     const { signal } = this.lifetime;
     const scope = JSON.stringify([owner.runId, owner.node, owner.executionId]);
     const request = this.stopRecoveries.get(scope);
@@ -217,7 +241,11 @@ export class ComposerDrafts {
     const id = request?.id ?? createUuid();
     this.stopRecoveries.set(scope, { id, active: true });
     try {
-      const messages = await work(signal, id);
+      const receipt = await work(signal, id);
+      if (signal.aborted) return;
+      // A poll or navigation can commit between the HTTP continuation and
+      // this one. Check the claim and append in the same synchronous turn.
+      const messages = settle(receipt, id);
       if (!signal.aborted && messages.length) this.appendRecall(key, messages);
     } catch (error) {
       this.stopRecoveries.set(scope, { id, active: false });

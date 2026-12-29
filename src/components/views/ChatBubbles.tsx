@@ -345,7 +345,8 @@ export function EditableUserBubble({
   useLayoutEffect(() => {
     const textarea = textareaRef.current;
     if (!showEditor || !textarea) return;
-    textarea.focus();
+    // The edit button can be visible while the first line is above the viewport.
+    textarea.focus({ preventScroll: true });
     const end = textarea.value.length;
     textarea.setSelectionRange(end, end);
   }, [showEditor]);

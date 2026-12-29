@@ -1,5 +1,5 @@
 import { t } from "../i18n";
-import { executionQueueKind } from "../lib/steerDelivery";
+import { ownsStoppedDraft } from "../lib/steerDelivery";
 import { createUuid } from "../lib/uuid";
 import type { PlanMode, ReplyCheckpoint } from "../types";
 import { WithdrawalUnconfirmed, type QueueOwner, type QueuedMessageSelection } from "./composerDrafts";
@@ -57,7 +57,7 @@ export function createConversationCommands(request: Send) {
             break;
           } catch (failure) {
             if (failure instanceof ApiRequestError && failure.code === "OPERATION_OUTCOME_UNKNOWN") {
-              throw new WithdrawalUnconfirmed(t("撤回结果未确认。请先检查对话，下一次撤回将针对当前队列。"), { cause: failure });
+              throw new WithdrawalUnconfirmed(t("请先检查对话，下一次撤回将针对当前队列。"), { cause: failure });
             }
             if (attempt >= 2 || !(hasUnknownOutcome(failure) || isTransientReadError(failure))) throw failure;
             await new Promise(resolve => setTimeout(resolve, 200 * (attempt + 1)));
@@ -83,16 +83,16 @@ export function createConversationCommands(request: Send) {
         try {
           result = await request("composer_command", body, signal, 3_000);
         } catch (error) {
-          // A lost POST response carries the original fetch error as its cause.
-          // Only this operation can replay the durable receipt by requestId.
-          const lost = hasUnknownOutcome(error) && error.cause instanceof TypeError;
-          if (signal.aborted || (!lost && !isTransientReadError(error))) throw error;
+          // Retry the same receipt lookup, never the original Stop or send.
+          if (signal.aborted || !isTransientReadError(error)) throw error;
           continue;
         }
         if (result.pending === true) continue;
         if (result.pending !== false || result.executionId !== executionId || result.snapshot?.runId !== runId ||
-            !executionQueueKind(result.snapshot, node, executionId) ||
-            !Array.isArray(result.messages)) throw new Error(t("执行记录与请求不匹配"));
+            !Array.isArray(result.messages) ||
+            (result.messages.length && !ownsStoppedDraft(result.snapshot, node, executionId, requestId))) {
+          throw new Error(t("执行记录与请求不匹配"));
+        }
         return result;
       }
       throw new RequestTimeoutError(t("后端响应超时，请稍后重试。"));

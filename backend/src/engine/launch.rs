@@ -123,8 +123,14 @@ pub(super) fn run_pi_inner(
     request.binding.validate(request.role)
         .map_err(|message| ExecutionFailure::new(FailureKind::Protocol, message))?;
     match request.task {
-        ExecutionInput::PlannerRework { .. } | ExecutionInput::PlannerReview { .. }
-            if request.role != PiRole::Planner => return Err("Expected a Planner input".into()),
+        ExecutionInput::PlannerTurn { turn_id, .. } | ExecutionInput::PlannerReview { turn_id, .. }
+            if request.role != PiRole::Planner || planning_id.is_none() || uuid::Uuid::parse_str(turn_id).is_err()
+            => return Err("Invalid Planner turn identity".into()),
+        ExecutionInput::MergerTurn { turn_id, .. }
+            if request.role != PiRole::Merger || uuid::Uuid::parse_str(turn_id).is_err()
+            => return Err("Invalid Merger turn identity".into()),
+        ExecutionInput::Text { .. } if planning_id.is_some() =>
+            return Err("Admitted Planner input requires a turn identity".into()),
         ExecutionInput::NodeTurn { turn_id, .. } if request.role != PiRole::NodeAgent
             || uuid::Uuid::parse_str(turn_id).is_err() => {
             return Err("Invalid node turn identity".into());
@@ -436,7 +442,8 @@ pub(super) fn run_pi_inner(
         });
     } else {
         let task = match request.task {
-            ExecutionInput::Text { text, .. } | ExecutionInput::NodeTurn { text, .. } => text.as_bytes().to_vec(),
+            ExecutionInput::Text { text, .. } | ExecutionInput::NodeTurn { text, .. }
+            | ExecutionInput::MergerTurn { text, .. } | ExecutionInput::PlannerTurn { text, note: None, .. } => text.as_bytes().to_vec(),
             input => mailbox::rpc_prompt(input).into_owned().into_bytes(),
         };
         // Large tasks can fill the pipe before an unresponsive child reads stdin.

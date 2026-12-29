@@ -1,7 +1,8 @@
 //! Real loopback admission, asynchronous publication and SQLite outbox.
 //! No watcher consumes the queue. The only actuator is the offline fixture.
 use super::*;
-use crate::{fixture, workspace};
+use crate::{fixture, model::RunPhase, workspace};
+use std::path::Path;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::net::TcpStream;
@@ -331,8 +332,21 @@ fn restart(cut: Cut) {
             .find(|e| matches!(e.kind, EventKind::Finished { .. }))
             .unwrap();
         assert_eq!(queue, [(finished.sequence, None)]);
+        // Once storage recovers, even a fresh scheduling request must
+        // leave installation and the unresolved event transaction alone.
         if cut != Cut::Installed {
             db.execute_batch("DROP TRIGGER offline").unwrap();
+        }
+        {
+            let runtime = service.runtime.lock().unwrap();
+            assert!(runtime.publication_verification().is_some());
+            assert!(!runtime.publication_ready(false));
+            assert!(PublicationTask::capture(&runtime, run).is_err());
+            drive_locked(&service, runtime);
+            assert!(!service.driving.load(Ordering::SeqCst));
+            let runtime = service.runtime.lock().unwrap();
+            assert_eq!(runtime.state.event_cursor(), cursor);
+            assert_eq!(runtime.store.load(run).unwrap().event_cursor(), cursor);
         }
         interrupt(&service, &db, &before, cut)
     };

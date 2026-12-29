@@ -309,6 +309,14 @@ async function dispatchJson<T>(command: JsonCommand, body: Record<string, unknow
       if (signal?.aborted) throw signal.reason ?? error;
       // A media-type refusal is final, even if the error body was truncated.
       if (response?.status === 415) throw responseError(null, response.status, requestId, operationId);
+      // A Stop poll can lose the body after the withdrawal committed. Only
+      // the original business request can recover that draft. Never retry
+      // a decoded but invalid receipt, a refusal or a general write here.
+      if (operation.contract.retry === 'SameStoppedQueuePoll' &&
+          ((!response && error instanceof TypeError) ||
+           (response?.ok && (error instanceof TypeError || error instanceof SyntaxError)))) {
+        throw new ReadTransportError(t('连接已中断，请刷新查看最新内容，避免重复操作。'), { cause: error });
+      }
       // A lost conflict can hide a receipt for a different request. Without
       // a verified binding (or on 409), require an original response with
       // matching status. Repeating an unknown token is never evidence.
@@ -330,7 +338,7 @@ async function dispatchJson<T>(command: JsonCommand, body: Record<string, unknow
       } else if (!response) {
         if (error instanceof DesktopBackendError || error instanceof ReadTransportError) throw error;
         if (read) throw new ReadTransportError(t('无法连接后端，请在终端运行 npm run backend。'), { cause: error });
-        throw new Error(t('请求连接中断，操作结果尚未确认，请刷新检查后再重试。'), { cause: error });
+        throw new Error(t('连接已中断，请刷新查看最新内容，避免重复操作。'), { cause: error });
       } else if (read && !response.ok) throw responseError(null, response.status, requestId);
       else if (read && error instanceof TypeError) throw new ReadTransportError(t('无法连接后端，请在终端运行 npm run backend。'), { cause: error });
       else throw new Error(isTauriDesktop()

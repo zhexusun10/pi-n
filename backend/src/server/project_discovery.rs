@@ -175,7 +175,6 @@ pub(super) fn resolve_repo_path(
 
 pub(super) fn is_excluded_project_path(rel_path: &str) -> bool {
     let lower = rel_path.to_lowercase();
-    // 排除技能目录、内部框架目录、版本控制和编译产物，不把 skill 规则文档当做项目文件
     if lower.starts_with(".agents/")
         || lower == ".agents"
         || lower.starts_with(".pi/")

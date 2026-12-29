@@ -1,22 +1,23 @@
 //! Append-only evidence index. Store attempt keys and positions, never
 //! duplicate graph or transcript payloads. Rebuilt with review
 //! ownership, not when a browser, Hook or adapter asks for an outcome.
-use super::super::{Event, EventKind, FailureKind};
+use super::super::{Event, EventKind, FailureKind, RunPhase, Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::model) struct TurnHistory {
-    pub terminal: Option<usize>,
+    terminal: Option<usize>,
     pub reply: Option<usize>,
     pub planner: Option<usize>,
     pub late_planner: bool,
     pub cut: Option<usize>,
     attempts: BTreeMap<String, Attempt>,
-    pub worker_failure: Option<FailureKind>,
     pub delivered: bool,
     pub retired: BTreeSet<String>,
     // Node IDs are literal. A task named "merger" can run alongside
     // the publication Merger; neither start retires the other writer.
+    // Each writer owns either its Started or its accepted failure until
+    // replacement. Success removes only that writer, not a failed sibling.
     workers: BTreeMap<String, usize>,
     mergers: BTreeMap<String, usize>,
     result: Option<usize>,
@@ -33,6 +34,44 @@ struct Attempt {
 }
 
 impl TurnHistory {
+    /// A private recovery resets worker evidence, not the outstanding
+    /// publication. Keep its receipt until another delivery takes ownership.
+    pub(super) fn evidence<'a>(&self, state: &'a Snapshot) -> Option<&'a Event> {
+        if let Some(index) = self.terminal {
+            return state.events.get(index);
+        }
+        let publication = state.events.get(self.publication?)?;
+        (state.phase == RunPhase::PublicationFailed
+            && matches!(publication.kind, EventKind::PublicationFailed { .. }))
+            .then_some(publication)
+    }
+
+    /// Settlement owns the sequence, not the failure. Select the last
+    /// accepted failure still blocking this graph; a retry or an invalidation
+    /// can retire it before the remaining branches finish.
+    pub(super) fn worker_failure(&self, state: &Snapshot, terminal: &EventKind) -> Option<FailureKind> {
+        use EventKind::*;
+        match terminal {
+            Failed { execution_id: Some(_), error, .. } | MergerFailed { error, .. } =>
+                return Some(error.kind()),
+            Settled => {}
+            _ => return None,
+        }
+        let workers = self.workers.iter().filter_map(|(name, &index)| {
+            let Failed { error, .. } = &state.events[index].kind else { return None };
+            let node = state.nodes.get(name)?;
+            (node.failure() == Some(error.kind()) && !node.dependency_blocked() && !node.admission_blocked())
+                .then_some((index, error.kind()))
+        });
+        let mergers = self.mergers.iter().filter_map(|(name, &index)| {
+            let MergerFailed { error, .. } = &state.events[index].kind else { return None };
+            let node = state.nodes.get(name.strip_prefix("merge:")?)?;
+            (node.status == "blocked" && !node.dependency_blocked() && !node.admission_blocked())
+                .then_some((index, error.kind()))
+        });
+        workers.chain(mergers).max_by_key(|&(index, _)| index).map(|(_, kind)| kind)
+    }
+
     /// A cut retires the preceding answer, including an empty or unavailable
     /// prefix. The replacement must first appear after this boundary.
     fn accept_planner(&mut self, events: &[Event], event: &Event) -> bool {
@@ -91,7 +130,10 @@ impl TurnHistory {
                 }
                 self.reset();
             }
+            // Recovery takes ownership before Started. A new admission
+            // block must not inherit the failure of the replaced writer.
             ConversationEdited { nodes, .. } | Invalidated { nodes, .. }
+            | RecoveryQueued { nodes, .. } | WorkspaceResolved { nodes, .. }
             | ManualGraphRevised { invalidated: nodes, .. } => {
                 for node in nodes {
                     self.workers.remove(node);
@@ -115,8 +157,8 @@ impl TurnHistory {
             }
             PlannerReviewStarted { .. } => self.stop_during_review = false,
             StopRequested => self.stop_during_review = true,
-            PlanningStarted { .. } | Approved { .. } | RecoveryQueued { .. }
-            | DraftEdited { .. } | NodeTaskUpdated { .. } => self.reset(),
+            PlanningStarted { .. } | Approved { .. } | DraftEdited { .. }
+            | NodeTaskUpdated { .. } => self.reset(),
             Finished { execution_id, .. } | MergerFinished { execution_id, .. }
             | Failed { execution_id: Some(execution_id), .. }
             | MergerFailed { execution_id, .. } => {
@@ -134,13 +176,18 @@ impl TurnHistory {
                     };
                     (&attempt.id == execution_id).then(|| name.clone())
                 }) else { return false };
-                writers.remove(&owner);
+                if matches!(event.kind, Failed { .. } | MergerFailed { .. }) {
+                    writers.insert(owner, index);
+                } else {
+                    writers.remove(&owner);
+                }
             }
             BatchHandoffRequested { .. } => self.handoff = true,
             PublicationStarted { .. } => {
                 self.publication = None;
                 self.settled = false;
             }
+            PublicationFailed { .. } => self.publication = Some(index),
             PublicationCompleted { head } => {
                 if self.publication.is_some_and(|i| matches!(&events[i].kind,
                     PublicationCompleted { head: prior } if prior == head)) {
@@ -172,11 +219,6 @@ impl TurnHistory {
             if !matches!(event.kind, Settled) {
                 self.delivered = matches!(event.kind,
                     PublicationCompleted { .. } | ResultExecutionFinished { .. });
-                self.worker_failure = match &event.kind {
-                    Failed { execution_id: Some(_), error, .. } | MergerFailed { error, .. } =>
-                        Some(error.kind()),
-                    _ => None,
-                };
             }
             match event.kind {
                 Finished { .. } | MergerFinished { .. } | Created { .. }
@@ -191,7 +233,6 @@ impl TurnHistory {
     fn reset(&mut self) {
         self.terminal = None;
         self.reply = None;
-        self.worker_failure = None;
         self.delivered = false;
         self.settled = false;
     }

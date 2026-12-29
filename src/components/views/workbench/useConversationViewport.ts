@@ -13,7 +13,6 @@ import { useRecordExpansion } from "./useRecordExpansion";
 interface ConversationViewportOptions extends RevealOptions {
   state: Snapshot;
   conversationViewKey: string;
-  currentRunKey: string;
   selected: string;
   isUnrunNode: boolean;
   isPlanning: boolean;

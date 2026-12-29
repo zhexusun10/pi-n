@@ -95,7 +95,11 @@ resume = os.environ['PI_N_CONTINUE_INTERRUPTED'] == 'true'
 if not resume:
     sid = arg('--session-id')
     header = dict(type='session', version=3, piNFormat=1, piNRunId=os.environ['PI_N_ACTIVE_RUN_ID'], id=sid, cwd=os.getcwd())
-    turn = dict(type='message', id='revision', parentId=None, message=dict(role='user',content=opening['message']))
+    frame = json.loads(opening['message'].removeprefix('\0pi-n-v1:'))
+    assert frame['kind'] == 'plannerTurn'
+    message = dict(role='user', content=frame['text'], piNTurnId=frame['turnId'])
+    if frame['note']: message['piNPlannerContext'] = dict(kind='rework', note=frame['note'])
+    turn = dict(type='message', id='revision', parentId=None, message=message)
     pathlib.Path(arg('--session-dir'), 'test_'+sid+'.jsonl').write_text(json.dumps(header)+'\n'+json.dumps(turn)+'\n')
 trace = pathlib.Path(__file__).with_name('B' if resume else 'A')
 emit(type='tool_execution_start', toolName='bash', toolCallId='ready')

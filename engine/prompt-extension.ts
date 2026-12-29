@@ -62,6 +62,11 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
   // that once at factory time so the shell scrub still applies after any tool-time
   // env restoration, while the unmanaged compatibility process stays a no-op.
   const managedShell = !!process.env.PI_N_MODE || !!process.env.PI_N_EXECUTION_KIND;
+  // Receipts are writer metadata for every role, including Merger, whose
+  // context otherwise has no interrupted-turn or background-job policy.
+  if (managedShell || continuation) {
+    pi.on('context', event => ({ messages: feedbackInputContext(event.messages) }));
+  }
   if (continuation || process.env.PI_N_MODE === 'node' || process.env.PI_N_MODE === 'planner') {
     // bindExtensions emits session_start again even for the same live owner.
     // Only receipts inherited at startup can represent a lost process.
@@ -77,7 +82,7 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
       // its associated tool results from this request, not from saved history.
       // Leave ordinary tool-use turns, including missing results, untouched so
       // Pi's provider adapter performs its own native normalization.
-      const messages = plannerModelContext(feedbackInputContext(goalContext(event.messages))).filter(message =>
+      const messages = plannerModelContext(goalContext(event.messages)).filter(message =>
         !(message.role === 'custom' && message.customType === 'pi-n-interrupted-continuation'));
       const lastAssistant = findLastIndex(messages, message => message.role === 'assistant');
       const lastUser = findLastIndex(messages, message => message.role === 'user');

@@ -130,8 +130,8 @@ inputs! {
     PlannerEdit { runId: Id, branchSequence: Cursor, oldText: Text, instruction: Text; versionIndex: Uint,
         requestId: Uuid, images: Array, messageTimestamp: Uint, plannerSteerId: Id, hasImages: Bool,
         planningId: Id, userTurnOffset: Uint }
-    NodeEdit { runId: Id, branchSequence: Cursor, node: Node, executionId: Id, oldText: Text, instruction: Text;
-        versionIndex: Uint, images: Array, userTurnOffset: Uint }
+    NodeEdit { runId: Id, branchSequence: Cursor, node: Node, oldText: Text, instruction: Text;
+        executionId: Id, pendingSequence: Cursor, versionIndex: Uint, images: Array, userTurnOffset: Uint }
     Fork { runId: Id; checkpoint: Object, mode: Mode }
     PlannerRequest { goal: Text, config: Object; mode: Mode, images: Array, literalSlash: Bool,
         revisionRunId: Id, continuePlanningId: Id, editSequence: Cursor,

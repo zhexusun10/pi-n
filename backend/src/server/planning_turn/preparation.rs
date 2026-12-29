@@ -72,6 +72,7 @@ pub(super) fn prepare_turn(
     .map_err(ApiError::internal)?;
     let mut running = PlanningSummary {
         workbench_input: pending.workbench_input(),
+        dispatch: input.continued_dispatch(),
         planning_id,
         literal_slash: request.literal_slash,
         status: Some("running".into()),

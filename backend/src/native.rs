@@ -1152,7 +1152,7 @@ pub fn command(role: PiRole, repository: &Path, cwd: &Path) -> Result<Command, S
     if !crate::path_identity::same_path(&repository, &cwd) {
         return Err("Private workspaces require execution_command and its platform context".into());
     }
-    let mut command = source_cli_command(Some(&cwd))?;
+    let mut command = source_cli_command(Some(&cwd), &[])?;
     bind_source_case(&mut command, &repository);
     Ok(command)
 }
@@ -1161,7 +1161,10 @@ pub fn command(role: PiRole, repository: &Path, cwd: &Path) -> Result<Command, S
 /// as a user project. The ordinary execution path validates the project at claim.
 #[cfg(not(feature = "fixture"))]
 pub(crate) fn direct_prewarm_command() -> Result<Command, String> {
-    let mut command = source_cli_command(None)?;
+    // A Direct spare imports a large graph, then parks. Bound the nursery
+    // left by that burst, not old-space capacity for later conversation turns.
+    // Pass the flag to this process only, never through the project environment.
+    let mut command = source_cli_command(None, &["--max-semi-space-size=8"])?;
     for key in ["PI_N_ORIGINAL_ROOT", "PI_N_WORKSPACE_ROOT", "PI_N_SOURCE_ALIAS", "PI_N_SOURCE_CASE_INSENSITIVE"] {
         command.env_remove(key);
     }
@@ -1171,10 +1174,10 @@ pub(crate) fn direct_prewarm_command() -> Result<Command, String> {
 /// An unbound Home uses only global resources, never the installation's cwd.
 #[cfg(not(feature = "fixture"))]
 pub(crate) fn global_home_command() -> Result<Command, String> {
-    source_cli_command(Some(&agent_dir()?))
+    source_cli_command(Some(&agent_dir()?), &[])
 }
 
-fn source_cli_command(cwd: Option<&Path>) -> Result<Command, String> {
+fn source_cli_command(cwd: Option<&Path>, node_args: &[&str]) -> Result<Command, String> {
     // Under npm run dev, the checkout itself may be the project being edited.
     // Startup prewarm, Home and later turns must import the same engine as
     // one another, even partway through an edit to the execution contract.
@@ -1184,7 +1187,7 @@ fn source_cli_command(cwd: Option<&Path>) -> Result<Command, String> {
         installation_root()
     };
     let mut command = Command::new(trusted_node()?);
-    command.arg(host_path(&root.join("engine/entrypoint.mjs")));
+    command.args(node_args).arg(host_path(&root.join("engine/entrypoint.mjs")));
     command.current_dir(host_path(cwd.unwrap_or(&root.join("engine"))));
     command.env("PI_CODING_AGENT_DIR", host_path(&agent_dir()?));
     command.env_remove("PI_N_EXECUTION_KIND");
@@ -2252,7 +2255,10 @@ export default function () {
             return;
         }
         let warm = direct_prewarm_command().unwrap();
-        let entry = warm.get_args().next().unwrap();
+        let mut args = warm.get_args();
+        assert_eq!(args.next().unwrap(), "--max-semi-space-size=8");
+        let entry = args.next().unwrap();
+        assert!(args.next().is_none());
         let runtime = prepared_runtime().unwrap();
         assert_ne!(runtime, installation_root());
         assert_eq!(entry, host_path(&runtime.join("engine/entrypoint.mjs")).as_os_str());

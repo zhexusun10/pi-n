@@ -19,6 +19,10 @@ def catalog(expire=False):
     if expire: emit(type='tool_execution_start', toolCallId='expire')
     reply(cmd, commands=[dict(name='probe',description=role,source='extension',path='private'),dict(name='quit')])
 role = expect('prompt')['message']
+if role.startswith('\0pi-n-v1:'):
+    frame = json.loads(role.removeprefix('\0pi-n-v1:'))
+    assert frame['kind'] == 'plannerTurn' and frame['turnId']
+    role = frame['text']
 emit(type='tool_execution_start', toolCallId='ready')
 catalog()
 if role == 'NodeAgent':
@@ -64,8 +68,16 @@ fn start_rpc(
             "repository":root, "model":"mock/model", "piArgs":["-u","-c",script],
             "piCommand": if cfg!(windows) { "python" } else { "python3" },
         })).unwrap();
+        let turn_id = Uuid::new_v4().to_string();
+        let task = if role == PiRole::Planner {
+            crate::engine::ExecutionInput::PlannerTurn {
+                text: role.name(), literal_slash: false, note: None, turn_id: &turn_id,
+            }
+        } else {
+            role.name().into()
+        };
         let request = PiRequest {
-            role, config: &config, cwd: &root, task: role.name().into(),
+            role, config: &config, cwd: &root, task,
             session_dir: &root.join(&id), extension: None, tools: None, session_id: None,
             thinking: None, system_prompt: None, images: None,
             binding: crate::engine::ExecutionBinding {

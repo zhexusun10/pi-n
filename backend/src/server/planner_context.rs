@@ -82,28 +82,43 @@ pub(super) fn validate_planner_cwd(
     Ok(())
 }
 
-/// A retry or review replaces state.planning. Only the original admission
-/// can establish that this Planner was opened by a prepared Pi invocation.
-pub(super) fn planner_opening(state: &Snapshot) -> Option<WorkbenchInput> {
-    let first = state.events.iter().find_map(|event| match &event.kind {
-        EventKind::PlanningStarted { planning, .. } => Some(planning),
-        _ => None,
-    })?;
-    if first.run_id.as_deref() != Some(&state.run_id) || first.plan_type.as_deref() != Some("graph") {
-        return None;
+/// A fresh review belongs to the committed graph. A continuation replaces
+/// this dispatch with the exact failed turn, never with an earlier prompt.
+pub(super) fn planner_opening(state: &Snapshot) -> session_branch::PlannerOpening {
+    let mut opening = session_branch::PlannerOpening::default();
+    for event in &state.events {
+        match &event.kind {
+            EventKind::ConversationBranched { planner_history_bytes: Some(_), lineage, .. } => {
+                opening.transfer = Some(lineage.last().map(|point| point.entry_id.clone()).unwrap_or_default());
+            }
+            EventKind::Created { planning: Some(plan), .. } | EventKind::GraphRevised { planning: plan, .. } => {
+                opening.dispatch = plan.dispatch;
+                opening.aborted.clear();
+            }
+            // A failed revision leaves the committed graph intact, even
+            // when Pi has already appended that revision's input.
+            EventKind::PlannerTurnAborted { planning }
+            | EventKind::PlannerReviewFinished { planning, .. }
+                if planning.status.as_deref() == Some("failed") =>
+            {
+                opening.aborted.extend(planning.dispatch);
+            }
+            _ => {}
+        }
     }
-    first.workbench_input
+    opening
 }
 
 /// A header or admission alone does not prove Pi received the task.
 pub(super) fn validate_planner_continuation_history(
     session: &mut session_branch::Session,
-    opening: Option<WorkbenchInput>,
+    opening: session_branch::PlannerOpening,
 ) -> Result<(), String> {
     use std::io::Seek;
     let reader = &mut session.1;
     let start = reader.stream_position().map_err(|e| e.to_string())?;
-    let input = session_branch::planner_input_received(reader, opening == Some(WorkbenchInput::Prepared));
+    let inherited = session.2.get("parentSession").and_then(|_| session.2["piNInheritedEntries"].as_u64());
+    let input = session_branch::planner_input_received(reader, &opening, inherited);
     reader.seek(std::io::SeekFrom::Start(start)).map_err(|e| e.to_string())?;
     if !input? {
         return Err("Planner session is missing its original user turn or is ambiguous".into());

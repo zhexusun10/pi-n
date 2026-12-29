@@ -11,18 +11,22 @@ use uuid::Uuid;
 
 pub(crate) mod conversation;
 mod edit_tree;
-pub(crate) use edit_tree::{planner_input_received, PlannerEditDelivery};
+mod entry;
 pub(crate) mod files;
 mod lineage;
 mod node_marker;
-pub(crate) use node_marker::NodeMarker;
+mod receipt;
+mod topology;
 
 use edit_tree::{EditTree, SessionPin};
 #[cfg(not(feature = "fixture"))]
 pub(crate) use edit_tree::{session_stamp, SessionStamp};
-pub(crate) use edit_tree::{ensure_planner_marker, read_session_entry, turn_receipt, verify_edit_retry, verify_edited_session, writer_seal};
+pub(crate) use edit_tree::{ensure_planner_marker, verify_edit_retry, verify_edited_session, writer_seal, PlannerEditDelivery};
+pub(crate) use entry::read_session_entry;
 pub(crate) use files::find_session_path;
 pub(crate) use lineage::prepare_execution_user_branch;
+pub(crate) use node_marker::NodeMarker;
+pub(crate) use receipt::{planner_input_received, turn_receipt, PlannerOpening, TurnReceipt};
 
 pub struct PreparedBranch {
     #[cfg(test)]
@@ -183,47 +187,47 @@ fn read_header_line(
     Ok((header, first))
 }
 
-/// Receipt namespaces are disjoint even when the underlying UUID matches.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TurnReceipt<'a> {
-    Node(&'a str),
-    /// Pi can resume either a user or a custom trigger for this admission.
-    NativeNode(&'a str),
-    Feedback(&'a str),
-}
-
-/// Inspect only entries after the dispatch boundary, not the inherited
-/// prefix (whose header is rewritten on a fork). Never interpret a damaged
-/// or truncated session as proof that sending the prompt again is safe.
+/// Byte cursors exclude the header, which may be rebound during a fork.
+/// Prefix rows establish ancestry but can never acknowledge a new turn.
 pub(crate) fn input_delivered(
     mut reader: std::io::BufReader<fs::File>,
     cursor: u64,
     turn: Option<TurnReceipt<'_>>,
 ) -> Result<bool, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let start = reader.stream_position().map_err(|e| e.to_string())?;
-    let offset = start.checked_add(cursor).ok_or("Invalid Pi input boundary")?;
-    let size = reader.get_ref().metadata().map_err(|e| e.to_string())?.len();
-    if size < offset {
-        return Err("Pi session truncated before the input boundary".into());
+    turn_receipt(&mut reader, turn, cursor)
+}
+
+pub(crate) fn body_bytes(reader: &mut std::io::BufReader<fs::File>) -> Result<u64, String> {
+    use std::io::Seek;
+    let header = reader.stream_position().map_err(|e| e.to_string())?;
+    reader.get_ref().metadata().map_err(|e| e.to_string())?.len()
+        .checked_sub(header).ok_or_else(|| "Truncated Pi session header".into())
+}
+
+#[cfg(not(feature = "fixture"))]
+pub(crate) fn verify_merger_input(
+    directory: &Path, session: &str, turn_id: &str, cursor: u64,
+) -> Result<(), String> {
+    let (_, reader, _) = session_file(directory, session)?;
+    if !input_delivered(reader, cursor, Some(TurnReceipt::Merger(turn_id)))? {
+        return Err("Missing Merger input receipt; cannot continue this session".into());
     }
-    if size == offset {
-        return Ok(false);
-    }
-    reader.seek(SeekFrom::Start(offset - 1)).map_err(|e| e.to_string())?;
-    let mut last = [0];
-    reader.read_exact(&mut last).map_err(|e| e.to_string())?;
-    if last != *b"\n" {
-        return Err("Invalid Pi input boundary".into());
-    }
-    turn_receipt(&mut reader, turn)
+    Ok(())
 }
 
 pub(crate) fn startup_metadata(entry: &Value) -> bool {
-    match entry["type"].as_str() {
-        Some("model_change" | "thinking_level_change" | "session_info") => true,
-        Some("custom") => entry["customType"] != "pi-n-edit",
-        Some("message") => entry["message"]["role"] == "system",
+    is_startup_metadata(
+        entry["type"].as_str().unwrap_or_default(),
+        entry["customType"].as_str(),
+        entry["message"]["role"].as_str(),
+    )
+}
+
+fn is_startup_metadata(kind: &str, custom_type: Option<&str>, role: Option<&str>) -> bool {
+    match kind {
+        "model_change" | "thinking_level_change" | "session_info" => true,
+        "custom" => custom_type != Some("pi-n-edit"),
+        "message" => role == Some("system"),
         _ => false,
     }
 }
@@ -930,7 +934,6 @@ pub struct UserBranch {
     pub(crate) active: bool,
     /// Nearest editable user ancestor, excluding an inherited Direct prefix.
     pub(crate) previous_user: Option<PlannerUser>,
-    previous_user_index: Option<usize>,
     parent: Option<String>,
     pub first_user_turn: bool,
     pub first_in_execution: bool,
@@ -993,7 +996,6 @@ fn retain_tip(tree: EditTree, run: &str, first_turn: bool) -> Result<UserBranch,
         retained_requests: HashSet::new(),
         active: true,
         previous_user: None,
-        previous_user_index: None,
         parent: leaf,
         first_user_turn: first_turn,
         first_in_execution: true,
@@ -1171,17 +1173,14 @@ fn prepare_user_branch(
     // A native opening also owns the original task, even without a user row.
     let mut retained_requests = HashSet::new();
     let mut previous_user = None;
-    let mut previous_user_index = None;
-    for index in std::iter::successors(parent, |&index| entries[index].parent) {
-        let user = users.remove(&index).filter(|user| user.has_content);
-        if user.is_none() && !tree.custom_turns.contains(&index) { continue; }
-        previous_user_index.get_or_insert(index);
-        if !planner { break; }
-        if let Some(user) = user.and_then(|user| user.planner).filter(|_| index >= inherited) {
-            if let Some(request) = &user.request_id {
-                retained_requests.insert(request.clone());
+    if planner {
+        for index in tree.index.topology.inputs_before(candidate).take_while(|&i| i >= inherited) {
+            if let Some(user) = users.remove(&index).and_then(|user| user.planner) {
+                if let Some(request) = &user.request_id {
+                    retained_requests.insert(request.clone());
+                }
+                previous_user.get_or_insert(user);
             }
-            previous_user.get_or_insert(user);
         }
     }
     let user = users.remove(&candidate).unwrap();
@@ -1197,9 +1196,8 @@ fn prepare_user_branch(
         retained_requests,
         active: selected.active,
         previous_user,
-        previous_user_index,
         parent: parent.map(|index| entries[index].id.to_string()),
-        first_user_turn: previous_user_index.is_none(),
+        first_user_turn: selected.opens_conversation(),
         first_in_execution: first == Some(candidate),
         writer_index: tree.index,
     })
@@ -1212,9 +1210,9 @@ impl UserBranch {
         let Ok(marker) = serde_json::from_str::<Value>(marker) else { return false };
         let Some(id) = marker["id"].as_str() else { return false };
         let entries = &self.writer_index.topology.entries;
-        let parent = self.selected_index.and_then(|index| entries[index].parent);
-        std::iter::successors(parent, |&index| entries[index].parent)
-            .take_while(|&index| Some(index) != self.previous_user_index)
+        let Some(selected) = self.selected_index.map(|index| &entries[index]) else { return false };
+        std::iter::successors(selected.parent, |&index| entries[index].parent)
+            .take_while(|&index| Some(index) != selected.previous_input)
             .any(|index| entries[index].id.as_ref() == id)
     }
 
@@ -1300,12 +1298,12 @@ mod tests {
     #[test]
     fn only_an_exact_native_turn_can_claim_a_custom_receipt() {
         let custom = json!({"type":"custom_message","customType":"plugin","content":"private",
-            "display":false,"id":"call","parentId":"prior","piNCustomTurnId":"one"});
+            "display":false,"id":"call","parentId":null,"piNCustomTurnId":"one"});
         let reply = json!({"type":"message","id":"reply","parentId":"call","message":{"role":"assistant"}});
         let native = TurnReceipt::NativeNode("one");
         let received = |rows: &[&Value], expected| {
             let data: String = rows.iter().map(|row| format!("{row}\n")).collect();
-            turn_receipt(&mut data.as_bytes(), Some(expected))
+            turn_receipt(&mut data.as_bytes(), Some(expected), 0)
         };
         assert!(received(&[&custom, &reply], native).unwrap());
         for other in [TurnReceipt::Node("one"), TurnReceipt::Feedback("one"), TurnReceipt::NativeNode("two")] {
@@ -1333,24 +1331,32 @@ mod tests {
     }
 
     #[test]
-    fn planner_input_received_requires_an_active_invocation_not_setup_or_an_abandoned_branch() {
+    fn planner_input_received_requires_the_bound_active_invocation() {
+        use crate::model::{PlannerChannel, PlannerDispatch};
+        let turn_id = Uuid::new_v4();
         let custom = json!({"type":"custom_message","customType":"plugin","content":"hidden",
-            "display":false,"id":"call","parentId":null});
+            "display":false,"id":"call","parentId":null,"piNCustomTurnId":turn_id});
         let reply = json!({"type":"message","id":"reply","parentId":"call","message":{"role":"assistant"}});
         let other = json!({"type":"custom","customType":"settings","id":"reset","parentId":null});
-        let received = |rows: &[&Value], prepared| {
+        let received = |rows: &[&Value], channel| {
             let data: String = rows.iter().map(|row| format!("{row}\n")).collect();
-            planner_input_received(&mut data.as_bytes(), prepared)
+            let opening = PlannerOpening { aborted: vec![], transfer: None, dispatch: Some(PlannerDispatch {
+                channel, turn_id, session_bytes: 0,
+            }) };
+            planner_input_received(&mut data.as_bytes(), &opening, None)
         };
-        assert!(!received(&[], true).unwrap());
-        assert!(!received(&[&custom], true).unwrap());
-        assert!(!received(&[&custom, &reply], false).unwrap());
-        assert!(received(&[&custom, &reply], true).unwrap());
-        assert!(!received(&[&custom, &reply, &other], true).unwrap());
-        assert!(received(&[&custom, &reply, &reply], true).is_err());
-        let mut invalid = custom.clone();
-        invalid.as_object_mut().unwrap().remove("content");
-        assert!(received(&[&invalid, &reply], true).is_err());
+        let prepared = PlannerChannel::Prepared;
+        assert!(!received(&[], prepared).unwrap());
+        assert!(received(&[&custom], prepared).unwrap(), "provider output is not delivery evidence");
+        assert!(received(&[&custom, &reply], PlannerChannel::User).is_err());
+        assert!(received(&[&custom, &reply], prepared).unwrap());
+        assert!(received(&[&custom, &reply, &other], prepared).is_err());
+        assert!(received(&[&custom, &reply, &reply], prepared).is_err());
+        for field in ["piNCustomTurnId", "content"] {
+            let mut invalid = custom.clone();
+            invalid.as_object_mut().unwrap().remove(field);
+            assert!(received(&[&invalid, &reply], prepared).is_err());
+        }
     }
 
     #[test]

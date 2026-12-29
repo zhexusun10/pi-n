@@ -1,5 +1,5 @@
 import { isRunPhase } from '../lib/runPhases.generated';
-import { requireExecutionDelivery } from '../lib/steerRecords';
+import { isSteerReceipt, requestKey, requireExecutionDelivery } from '../lib/steerRecords';
 import type { DisplayFields, GraphEvent, HistoryTrace, HomeSnapshot, Snapshot, WireSnapshot } from '../types';
 import type { PlanningSummary, SnapshotDelta, SnapshotPollResponse } from './apiContract.generated';
 import { shareJson } from './structuralSharing';
@@ -138,6 +138,87 @@ function remember(snapshot: WireSnapshot) {
   return snapshot;
 }
 
+// Metadata contains only admitted events. Check complete, scoped references
+// without deciding which transitions Pi permits or granting any actions.
+function validDeliveryRows(rows: unknown, withdrawn: unknown, events: unknown) {
+  if (!Array.isArray(rows) || !Array.isArray(withdrawn) || !Array.isArray(events)) return false;
+  const references = new Map<string, {
+    owner: string; submission: number; receipt?: number; display?: string; withdrawn?: boolean;
+  }>();
+  let next = 0, removed = 0;
+  for (const event of events) {
+    if (!record(event)) return false;
+    const planner = event.type === 'planner_steer_submitted' || event.type === 'planner_steer_status';
+    if (!planner && event.type !== 'steered' && event.type !== 'node_steer_status') continue;
+    const owner = planner ? event.planning_id : event.execution_id;
+    if (!identifier(owner) || !identifier(event.request_id) || !sequence(event.sequence)) return false;
+    // Planner IDs are unique across attempts, but each receipt must still
+    // belong to its own attempt. Executions have separate request namespaces.
+    const key = planner ? 'p' + event.request_id : 'e' + requestKey(owner, event.request_id);
+    if (event.type === 'steered' || event.type === 'planner_steer_submitted') {
+      const row = rows[next++];
+      if (!record(row) || row.submission !== event.sequence || references.has(key)) return false;
+      const { receipt, display } = row;
+      if (receipt !== undefined && (!sequence(receipt) || receipt <= event.sequence)) return false;
+      if (display !== undefined && (!identifier(display) || (receipt === undefined && display !== 'submitted'))) return false;
+      references.set(key, { owner, submission: event.sequence, receipt, display });
+      continue;
+    }
+    const row = references.get(key);
+    if (!row?.receipt || row.owner !== owner || event.sequence > row.receipt || !isSteerReceipt(event.status)) return false;
+    if (event.sequence !== row.receipt) continue;
+    if (row.display !== undefined &&
+        (row.display !== event.status || event.status === 'unknown' || event.status === 'withdrawn')) return false;
+    row.receipt = undefined;
+    row.withdrawn = !planner && event.status === 'withdrawn';
+  }
+  if (rows.length !== next) return false;
+  for (const row of references.values()) {
+    if (row.receipt !== undefined || (row.withdrawn && withdrawn[removed++] !== row.submission)) return false;
+  }
+  return removed === withdrawn.length;
+}
+
+// Validate addresses, not eligibility. The server decides current revisions,
+// terminal causes and whether a queue may be recovered.
+function validStoppedQueues(queues: unknown, snapshot: Record<string, unknown>) {
+  if (!Array.isArray(queues)) return false;
+  if (!queues.length) return true;
+  const pending = new Map<string, { node: string; merger: boolean; found: boolean }>();
+  const claims = new Map<string, { node: string; executionId: string; found: boolean }>();
+  let remaining = queues.length;
+  for (const row of queues) {
+    if (!record(row) || !identifier(row.node) || !identifier(row.executionId) || pending.has(row.executionId) ||
+        typeof row.merger !== 'boolean') return false;
+    pending.set(row.executionId, { node: row.node, merger: row.merger, found: false });
+    if (row.recoveredBy !== undefined) {
+      if (!identifier(row.recoveredBy) || claims.has(row.recoveredBy)) return false;
+      claims.set(row.recoveredBy, { node: row.node, executionId: row.executionId, found: false });
+    }
+  }
+  for (const [rows, merger] of [[snapshot.executions, false], [snapshot.mergers ?? [], true]] as const) {
+    if (!Array.isArray(rows)) return false;
+    for (const item of rows) {
+      const owner = pending.get(item?.id);
+      if (!owner) continue;
+      if (owner.found || owner.merger !== merger || owner.node !== item.node) return false;
+      owner.found = true;
+      remaining--;
+    }
+  }
+  if (claims.size && Array.isArray(snapshot.events)) {
+    for (const event of snapshot.events) {
+      if (event?.type !== 'queue_withdrawal_recorded') continue;
+      const claim = claims.get(event.request_id);
+      if (!claim) continue;
+      if (claim.found || claim.node !== event.node || claim.executionId !== event.execution_id) return false;
+      claim.found = true;
+    }
+  }
+  for (const claim of claims.values()) if (!claim.found) return false;
+  return !remaining;
+}
+
 // History windows are optional on unabridged reads. A delta cannot
 // discard an existing cut and reopen the abandoned part of a log.
 function checkHistory(value: Record<string, unknown>, base?: Evidence) {
@@ -155,7 +236,8 @@ function checkHistory(value: Record<string, unknown>, base?: Evidence) {
         !validPrefixes(execution.prefixes, 'executionId', row => sequence(row.editSequence) &&
           offset(row.endOffset) && typeof row.editable === 'boolean'))) throw new Error('Invalid execution history');
   if (delivery !== base?.deliveryFacts &&
-      (!record(delivery) || !list(delivery.withdrawnSequences, sequence) || !list(delivery.queueOwners, identifier))) {
+      (!record(delivery) || !list(delivery.withdrawnSequences, sequence) || !validStoppedQueues(delivery.stoppedQueues, value) ||
+        !validDeliveryRows(delivery.rows, delivery.withdrawnSequences, value.events))) {
     throw new Error('Invalid delivery facts');
   }
   // Home may serialize empty fact lists, but owns no cut, receipt or pending edit.
@@ -533,6 +615,14 @@ export function applySnapshotDelta(input: Snapshot, baseVersion: string, version
     throw new Error('Invalid snapshot delta base or payload');
   }
   const last = checkEvents(delta.events, base.eventCursor, base.runId);
+  // Reusing an old projection after a receipt append could leave an expired
+  // queue action enabled. Ordinary output patches still reuse the full index.
+  const reuseDelivery = !Object.hasOwn(delta.set, 'deliveryFacts') || delta.set.deliveryFacts === base.deliveryFacts;
+  if (base.deliveryFacts && reuseDelivery && delta.events.some(event =>
+      event.type === 'steered' || event.type === 'node_steer_status' ||
+      event.type === 'planner_steer_submitted' || event.type === 'planner_steer_status')) {
+    throw new Error('Invalid delivery facts');
+  }
   const events = delta.events.length ? [...base.events, ...delta.events] : base.events;
   // Spread defines own properties even for a literal __proto__ key.
   const next: Record<string, unknown> = { ...base, ...delta.set, events,

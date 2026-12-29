@@ -123,7 +123,7 @@ function MessageProjectionFixture() {
     attemptId: "", pendingRequest: false, compactingAttempts: {}, config: defaultConfig, envOverrides: {} });
   audit.message = nodeTurns[0]?.steerMessages?.[0];
   audit.updateDelivery = (withdrawnSequences: number[]) => setState(previous => ({
-    ...previous, deliveryFacts: { withdrawnSequences, queueOwners: [] },
+    ...previous, deliveryFacts: { rows: [{ submission: 1 }], withdrawnSequences, stoppedQueues: [] },
   }));
   audit.updateAttempt = (patch: Partial<Execution>) => setState(previous => ({
     ...previous, executions: [{ ...previous.executions[0], ...patch }],

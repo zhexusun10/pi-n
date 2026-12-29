@@ -24,7 +24,7 @@ export function needsReadBack(error: unknown) {
 }
 
 type Delivery =
-  | { outcome: "unknown"; error: unknown }
+  | { outcome: "unknown" }
   | { outcome: "rejected"; message: string }
   | { outcome: "accepted"; receipt: Snapshot; sent?: GraphEvent; recovered: boolean };
 
@@ -42,7 +42,7 @@ export async function deliverExecutionInput(
   if (!requestId) throw new Error(t("执行记录与请求不匹配"));
   const fields = { requestId, instruction: submission.text, images: submission.images, literalSlash, streamingBehavior: mode };
   let receipt: Snapshot;
-  let failure: { error: unknown } | undefined;
+  let recovered = false;
   try {
     receipt = kind === "intervene"
       ? await conversation.control("intervene", { ...target, ...fields, ...(commandInstance && { commandInstance }) })
@@ -52,16 +52,16 @@ export async function deliverExecutionInput(
   } catch (error) {
     if (!needsReadBack(error)) throw error;
     const snapshot = await readBack(target.runId).catch(() => undefined);
-    if (snapshot?.runId !== target.runId) return { outcome: "unknown", error };
+    if (snapshot?.runId !== target.runId) return { outcome: "unknown" };
     receipt = snapshot;
-    failure = { error };
+    recovered = true;
   }
   const index = indexExecutionEvents(receipt);
   const sent = kind === "continue" ? mergerContinuationReceipt(receipt, target, submission) : index.lookup(submission);
-  if (failure && !sent) return { outcome: "unknown", error: failure.error };
+  if (recovered && !sent) return { outcome: "unknown" };
   const status = sent && index.receiptFor(sent);
   if (status?.status === "failed") {
     return { outcome: "rejected", message: status.error ? t("提交失败：{0}", localizeError(status.error)) : t("提交失败") };
   }
-  return { outcome: "accepted", receipt, sent, recovered: !!failure };
+  return { outcome: "accepted", receipt, sent, recovered };
 }

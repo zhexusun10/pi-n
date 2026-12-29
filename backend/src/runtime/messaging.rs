@@ -349,6 +349,7 @@ impl Runtime {
         let standalone = self.validate_node_turn(node, NodeUpdate::Followup)? == TurnIntent::Standalone;
         let mut events: Vec<_> = self.failed_node_models_event(Some(&[node.to_string()])).into_iter().collect();
         events.push(EventKind::Invalidated {
+            replaces_sequence: None,
             prepared_session,
             nodes: vec![node.into()],
             target: node.into(),
@@ -361,6 +362,46 @@ impl Runtime {
             source_direct: standalone,
         });
         Ok(events)
+    }
+
+    /// Replace an unclaimed follow-up, never the preceding session turn. Only
+    /// the sole directive can be reissued without changing FIFO batch order.
+    pub(crate) fn pending_followup_edit(
+        &mut self, node: &str, sequence: i64, old_text: &str, instruction: &str,
+        images: Option<Vec<ImageAttachment>>,
+    ) -> Result<EventKind, String> {
+        if !has_message_content(instruction, images.as_deref()) {
+            return Err("Enter a replacement message".into());
+        }
+        self.check_opening_recovery(node, true)?;
+        self.validate_node_turn(node, NodeUpdate::HistoryEdit)?;
+        let state = &self.state.nodes[node];
+        let changed = "Conversation changed. Reload before editing this message.";
+        let [pending] = state.pending_messages.as_slice() else { return Err(changed.into()) };
+        if pending.sequence != sequence || pending.instruction != old_text.trim()
+            || state.status != "dirty" || state.edit_execution_id.is_some()
+            || !state.feedback_inputs.is_empty() || state.feedback_continuation.is_some()
+            || !self.state.events.iter().rev().any(|event| event.sequence == sequence && matches!(
+                &event.kind, EventKind::Invalidated {
+                    target, human: true, prepared_session: None, workspace: None, ..
+                } if target == node
+            ))
+        {
+            return Err(changed.into());
+        }
+        Ok(EventKind::Invalidated {
+            nodes: vec![node.into()],
+            target: node.into(),
+            replaces_sequence: Some(sequence),
+            prepared_session: None,
+            request_id: None,
+            human: true,
+            literal_slash: crate::session_branch::literal_slash_for_edit(None, instruction, images.is_some()),
+            instruction: instruction.trim().into(),
+            images,
+            workspace: None,
+            source_direct: pending.source_direct,
+        })
     }
 
     /// Re-edit a settled Pi user turn, keeping the abandoned conversation as
@@ -523,11 +564,8 @@ impl Runtime {
         Ok(vec![EventKind::WorkspaceResolved {
             execution_id: execution.id.clone(),
             head,
-            nodes: if self.state.is_standalone(execution) {
-                vec![node.to_owned()]
-            } else {
-                downstream(&self.state.graph, node).into_iter().collect()
-            },
+            // This receipt only replaces the selected writer's recovery decision.
+            nodes: vec![node.to_owned()],
         }])
     }
 }

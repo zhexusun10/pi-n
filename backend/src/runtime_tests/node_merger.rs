@@ -114,6 +114,77 @@ fn node_merger_events_do_not_enter_publication_phase() {
     assert!(runtime.state.publication.is_none());
 }
 
+fn running_repair(runtime: &mut Runtime) -> String {
+    let id = Uuid::new_v4().to_string();
+    let execution = serde_json::from_value(serde_json::json!({
+        "id": id, "node":"merge:task","attempt":1,"revision":runtime.state.nodes["task"].revision,
+        "sessionId":id,"worktree":"merging","before":"base","status":"running","startedAt":1
+    })).unwrap();
+    runtime.emit_outputs(vec![
+        EventKind::Blocked { node: "task".into(), error: "merge conflict".into() },
+        EventKind::MergerStarted { execution },
+    ]).unwrap();
+    id
+}
+
+#[test]
+fn stop_after_validation_cannot_release_a_repaired_node_or_overwrite_a_failure() {
+    let (_temp, _source, mut runtime) = setup(false, single());
+    runtime.approve().unwrap();
+    let revision = runtime.state.nodes["task"].revision;
+    for inline in [true, false] {
+        for failed in [false, true] {
+            let id = running_repair(&mut runtime);
+            runtime.emit(EventKind::ExecutionStopRequested { execution_ids: vec![id.clone()] }).unwrap();
+            let result = if failed {
+                Err(ExecutionFailure::new(FailureKind::Authentication, "provider failure"))
+            } else {
+                Ok("repaired".into())
+            };
+            if inline {
+                let event = crate::graph_merge::merger_terminal(id.clone(), result);
+                assert_eq!(runtime.emit_inline_merger(event).is_err(), !failed);
+            } else {
+                runtime.finish_merger(&id, result).unwrap();
+            }
+            let state = runtime.store.load(&runtime.state.run_id).unwrap();
+            assert_eq!(state.nodes["task"].revision, revision);
+            assert_eq!(state.nodes["task"].status, "blocked");
+            let EventKind::MergerFailed { error, .. } = &state.events.last().unwrap().kind else {
+                panic!("unexpected successful handoff");
+            };
+            if failed {
+                assert_eq!(error.kind(), FailureKind::Authentication);
+            } else {
+                assert_eq!(error.kind(), FailureKind::UserPaused);
+                assert!(!error.user_interrupted());
+            }
+            let before = runtime.state.event_cursor();
+            assert!(runtime.finish_merger(&id, Ok("late".into())).is_err());
+            assert_eq!(runtime.state.event_cursor(), before);
+        }
+    }
+}
+
+#[test]
+fn inline_terminal_rollback_does_not_release_the_parent_to_continue() {
+    let (_temp, _source, mut runtime) = setup(false, single());
+    runtime.approve().unwrap();
+    let id = running_repair(&mut runtime);
+    let revision = runtime.state.nodes["task"].revision;
+    let db = rusqlite::Connection::open(runtime.root.join("events.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_success BEFORE INSERT ON events WHEN NEW.kind='merger_finished'
+        BEGIN SELECT RAISE(ABORT, 'lost merge terminal'); END;").unwrap();
+    let event = crate::graph_merge::merger_terminal(id, Ok("repaired".into()));
+    let error = runtime.emit_inline_merger(event).unwrap_err();
+    assert!(error.contains("lost merge terminal"));
+    let state = runtime.store.load(&runtime.state.run_id).unwrap();
+    assert_eq!(state.nodes["task"].revision, revision);
+    assert_eq!(state.mergers.last().unwrap().status, "failed");
+    assert!(matches!(&state.events.last().unwrap().kind,
+        EventKind::MergerFailed { error, .. } if error.kind() == FailureKind::Persistence));
+}
+
 #[test]
 fn running_merger_reserves_its_workspace() {
     let (_temp, source, mut runtime) = setup(true, single());

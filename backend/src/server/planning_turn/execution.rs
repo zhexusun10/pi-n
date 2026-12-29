@@ -94,6 +94,9 @@ fn run_planner(
             ));
         }
     }
+    let turn_id =
+        task.bind_dispatch(lifecycle, &turn.input, &mut turn.running, session.session_bytes)?;
+    write_planning_summary(&turn.directory, &turn.running).map_err(ApiError::internal)?;
     let mut progress = PlannerProgress::new(&turn.running, &planner_config.model);
     let start = std::time::Instant::now();
     // From here on even an error cannot prove that Pi did not receive input.
@@ -103,7 +106,7 @@ fn run_planner(
             role: PiRole::Planner,
             config: &planner_config,
             cwd: &turn.input.repository,
-            task: task.input(),
+            task: task.input(&turn_id),
             session_dir: &session.directory,
             extension: Some(&lifecycle.service.extension),
             tools: None,

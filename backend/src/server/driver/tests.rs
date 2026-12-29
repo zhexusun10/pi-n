@@ -83,17 +83,17 @@ fn stale_publication_error_cannot_fail_a_retry_of_identical_heads() {
         start(),
     ]).unwrap();
     let current = PublicationTask::capture(&rt, &owner).unwrap();
-    assert_ne!(current.start, old.start);
+    assert_ne!(current.start(), old.start());
     let service = service(rt);
-    let stale = old.start;
-    let result = publication_driver::publish_batch(&service, temp.path(), &owner, old);
+    let stale = old.start();
+    let result = old.publish(&service);
     assert!(result.unwrap_err().contains("Stale publication worker"));
     let mut rt = service.runtime.lock().unwrap();
     let cursor = rt.state.event_cursor();
     rt.fail_publication_attempt(&owner, stale, "stale completion".into()).unwrap();
     assert_eq!(rt.state.event_cursor(), cursor);
     assert_eq!(rt.state.phase, RunPhase::Publishing);
-    rt.fail_publication_attempt(&owner, current.start, "current failure".into()).unwrap();
+    rt.fail_publication_attempt(&owner, current.start(), "current failure".into()).unwrap();
     let replay = rt.store.load(&owner).unwrap();
     assert_eq!(replay.phase, RunPhase::PublicationFailed);
     assert_eq!(replay.publication.unwrap().error.as_deref(), Some("current failure"));
@@ -115,7 +115,7 @@ fn pending_publication_dominates_a_parallel_driver_failure_during_drain() {
     driver.flights.publication = Some(start);
     driver.halt("sibling failed".into());
     driver.complete(Completion::Publication(Ok(
-        publication_driver::PublicationCommit::Pending("confirm installation".into()),
+        crate::runtime::PublicationCommit::Pending("confirm installation".into()),
     ))).unwrap();
     driver.halt("another failure".into());
     assert!(driver.flights.idle());
@@ -228,6 +228,29 @@ fn private_preflight_rechecks_revision_and_commits_one_baseline_before_started()
     let baseline = state.environment_baseline.unwrap();
     assert!(versions.join(format!("{}.json", baseline.environment_ref)).is_file());
     assert_eq!(fs::read_dir(versions).unwrap().count(), 1, "superseded baseline leaked");
+}
+
+#[cfg(feature = "fixture")]
+#[test]
+fn halted_driver_releases_completed_preflight_before_unrelated_work_drains() {
+    let temp = tempfile::tempdir().unwrap();
+    let rt = private_run(temp.path(), None);
+    let owner = rt.state.run_id.clone();
+    let versions = rt.root.join("environments").join(&owner).join("files/versions");
+    let service = service(rt);
+    let (output, _reader) = output_channel();
+    let mut driver = Driver::new(&service, &owner, temp.path().to_owned(), output, WriterFailure::default());
+    let pass = driver.collect();
+    assert!(pass.dispatch.jobs.is_empty());
+    assert!(driver.flights.preflight.run_pending());
+    assert_eq!(fs::read_dir(&versions).unwrap().count(), 1);
+    driver.flights.publication = Some(42);
+    driver.halt("independent writer failed".into());
+    let pass = driver.collect();
+    assert!(!driver.launch(pass.dispatch, pass.publication));
+    assert!(!driver.flights.idle(), "publication has not drained");
+    assert_eq!(fs::read_dir(versions).unwrap().count(), 0);
+    assert!(service.runtime.lock().unwrap().state.environment_baseline.is_none());
 }
 
 #[cfg(feature = "fixture")]

@@ -3,6 +3,7 @@ import { conversationApi } from "../../src/services/backend/conversation";
 import { ComposerDrafts } from "../../src/services/composerDrafts";
 import { createRoot } from "react-dom/client";
 import { GraphWorkbench } from "../../src/components/views/GraphWorkbench";
+import { fixtureDeliveries } from "./delivery";
 import { runFixture, workerActivity } from "./run-snapshot";
 import { executionFixture } from "./execution";
 import { workbenchDefaults } from "./workbench";
@@ -64,6 +65,7 @@ function Fixture() {
     settle: () => { setCursor(n => n + 1); setRunning(false); },
   };
   const state: Snapshot = { ...emptySnapshot, ...runFixture("steer-run", cursor, running ? workerActivity : {}), config, phase: running ? "running" : "completed", approved: true,
+    deliveryFacts: fixtureDeliveries(events, running ? ["exec"] : []),
     planType: graph ? "graph" : "serial", events, originalGoal: "Original task", graph: { nodes: [{ id: "task", task: "Original task" }], edges: [] },
     nodes: { task: { canResume: false, status: running ? "running" : "completed", revision: 1, head: null, instruction: "", error: null } },
     executions: [executionFixture({ id: "exec", node: "task", status: running ? "running" : "completed", revision: 1, attempt: 1,

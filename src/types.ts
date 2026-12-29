@@ -116,6 +116,8 @@ export interface GraphEvent {
   approval_required?: boolean;
   previous_execution_id?: string;
   writer_execution_id?: string;
+  replaces_sequence?: number;
+  prepared_session?: string;
   // The backend owns verification of the edit's session boundary.
   session_cut?: object;
   invalidated?: string[]; removed_nodes?: string[]; retained_steer_sequences?: number[]; planner_cut?: PlannerCut; user_turn_offset?: number; path?: string; required_bytes?: number; available_bytes?: number | null; opening_timestamp?: number; planner_history_bytes?: number; lineage?: { parent: string; ordinal: number; entry_id: string }[]; sequence: number; timestamp: number; type: string; node?: string; nodes?: string[]; heads?: string[]; consumers?: string[]; from?: string; to?: string; accepted?: boolean; count?: number; limit?: number; error?: string; execution?: Pick<Execution, "id" | "node">; instruction?: string; images?: ImageAttachment[]; target?: string; execution_id?: string; execution_ids?: string[]; reason?: string; queued?: boolean; message_sequences?: number[]; from_execution_id?: string; from_event_sequence?: number; from_output_offset?: number; old_instruction?: string; literal_slash?: boolean; from_message_timestamp?: number; from_occurrence?: number; first_turn?: boolean; fresh_restart?: boolean; selected_version?: number; human?: boolean; planning_id?: string; request_id?: string; receipt_in_metadata?: boolean; status?: string; planning?: PlanningSummary; plan_type?: string }
@@ -285,6 +287,7 @@ export interface ChatMessage {
   piMessageTimestamp?: number;
   /** A durable turn that has not yet been claimed by an execution. */
   pendingExecution?: boolean;
+  pendingSequence?: number;
   delivery?: "node_messaged" | "steered";
   /** Stable transport identity for Node/Merger steers. */
   steerRequestId?: string;

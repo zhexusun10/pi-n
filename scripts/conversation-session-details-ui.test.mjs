@@ -174,8 +174,6 @@ test("Compile shows publication progress and retry controls in the topology foot
       assert.equal(await footer.locator(":scope > span").innerText(), label);
       assert.equal(await footer.getByRole("button", { name: "Retry publication", exact: true }).count(),
         status === "failed" ? 1 : 0);
-      assert.equal(await page.locator(".publication-panel").count(), 0,
-        "write-back must not render as a separate banner");
     }
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
@@ -246,7 +244,7 @@ for (const mode of ["serial", "planner", "merger"]) {
         };
         if (mode === "planner") window.audit.setPlannerRoles({
           // Other planning roles must not leak into the Planner's own counters.
-          partition: { ...metrics, model: "partition/model", usage: { ...usage, totalTokens: 999_999 } },
+          merger: { ...metrics, model: "merger/model", usage: { ...usage, totalTokens: 999_999 } },
           ...(usage ? { planner: { ...metrics, model: "planner/model" } } : {}),
         });
         else window.audit.setExecutionMetrics(usage || context ? metrics : null);

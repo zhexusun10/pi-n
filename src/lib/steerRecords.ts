@@ -1,5 +1,12 @@
 import type { ChatMessage, GraphEvent } from "../types";
 
+export type SteerReceipt = Exclude<NonNullable<ChatMessage["plannerSteerStatus"]>, "submitting" | "submitted">;
+
+export function isSteerReceipt(status: unknown): status is SteerReceipt {
+  return status === "queued" || status === "accepted" || status === "consumed" || status === "handled"
+    || status === "failed" || status === "unknown" || status === "withdrawn";
+}
+
 /** Applies to both wire snapshots and standalone execution histories. */
 export function requireExecutionDelivery<T extends { execution_id?: unknown; request_id?: unknown }>(
   event: T,

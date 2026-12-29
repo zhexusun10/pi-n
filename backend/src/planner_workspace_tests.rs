@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 let input = ''; for await (const chunk of process.stdin) input += chunk;
   if (process.env.PI_N_MODE === 'planner') {
   const frame = input.startsWith('\0pi-n-v1:') ? JSON.parse(input.slice('\0pi-n-v1:'.length)) : undefined;
-  const withRework = frame?.kind === 'plannerRework' && !!frame.note && frame.requestId === null;
+  const withRework = frame?.kind === 'plannerTurn' && !!frame.note && !!frame.turnId;
   if (input.includes('Current graph node status:') || input.includes('You are now at '))
     throw Error('Planner follow-up must not inject workspace announcements or node status lists');
   if ((withRework ? frame.text : input) !== 'additional information')

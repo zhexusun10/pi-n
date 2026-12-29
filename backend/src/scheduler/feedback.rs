@@ -32,18 +32,10 @@ pub(crate) fn scope(state: &Snapshot, source: &str) -> BTreeSet<String> {
 }
 
 pub(crate) fn scope_has_running(state: &Snapshot, scope: &BTreeSet<String>) -> bool {
-    scope.iter().any(|name| {
-        state
-            .nodes
-            .get(name)
-            .is_some_and(|state| state.status == "running")
-    }) || state.mergers.iter().any(|merger| {
-        merger.status == "running"
-            && merger
-                .node
-                .strip_prefix("merge:")
-                .is_some_and(|target| scope.contains(target))
-    })
+    // A failed inline Merger can mark a node blocked before the enclosing
+    // execution returns. Its physical writer still owns the slot.
+    state.live_graph_writers().any(|(node, _)| node.is_some_and(|id| scope.contains(id)))
+        || scope.iter().any(|id| state.nodes.get(id).is_some_and(|n| n.status == "running"))
 }
 
 pub(super) fn held_nodes(

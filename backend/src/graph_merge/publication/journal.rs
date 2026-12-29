@@ -73,17 +73,32 @@ pub(super) fn prepared(journal: &Path) -> Result<Option<Prepared>, String> {
     Ok(Some(prepared))
 }
 
-pub(crate) struct RunDelivery {
-    pub(crate) path: PathBuf,
-    sequence: i64,
+/// Created only after checking the current journal binding, preparation,
+/// installed marker and result. Publishing it is separate: the Run must
+/// first persist its change summary and decide whether Git alone suffices.
+pub(crate) struct Installation {
+    journal: PathBuf,
+    completion: Vec<u8>,
 }
 
-impl RunDelivery {
+impl Installation {
+    pub(crate) fn ready(self) -> Result<(), String> {
+        save_once(&self.journal.join("completion.json"), &self.completion)
+    }
+}
+
+pub(crate) struct RunDelivery<'a> {
+    pub(crate) path: PathBuf,
+    sequence: i64,
+    publication: &'a Publication,
+}
+
+impl<'a> RunDelivery<'a> {
     pub(crate) fn new(
         root: &Path,
         run: &str,
         sequence: i64,
-        publication: &Publication,
+        publication: &'a Publication,
     ) -> Result<Self, String> {
         let id = uuid::Uuid::parse_str(run).map_err(|e| e.to_string())?;
         if id.to_string() != run {
@@ -94,10 +109,11 @@ impl RunDelivery {
             .join(".pi-n-worktrees")
             .join(run)
             .join(workspace.file_name().ok_or("Invalid publication workspace")?);
-        Ok(Self { path, sequence })
+        Ok(Self { path, sequence, publication })
     }
 
-    fn attempt(&self, publication: &Publication) -> Result<(PathBuf, Prepared), String> {
+    fn attempt(&self) -> Result<(PathBuf, Prepared), String> {
+        let publication = self.publication;
         let root = self.path.with_extension("publication");
         let parent = root
             .parent()
@@ -113,22 +129,23 @@ impl RunDelivery {
         Ok((journal, prepared))
     }
 
-    pub(crate) fn ready(&self, publication: &Publication, head: &str) -> Result<(), String> {
-        let (journal, prepared) = self.attempt(publication)?;
+    pub(crate) fn installation(&self, head: &str) -> Result<Installation, String> {
+        let (journal, prepared) = self.attempt()?;
         if prepared.result != head {
             return Err("Mismatched publication result".into());
         }
-        save_once(&journal.join("completion.json"), &self.completion(&prepared)?)
+        Ok(Installation { journal, completion: self.completion(&prepared)? })
     }
 
     fn completion(&self, prepared: &Prepared) -> Result<Vec<u8>, String> {
         serde_json::to_vec(&(self.sequence, prepared)).map_err(|e| e.to_string())
     }
 
-    pub(crate) fn verify(&self, publication: &Publication, branch: Option<&str>) -> Result<String, String> {
+    pub(crate) fn verify(&self, branch: Option<&str>) -> Result<String, String> {
+        let publication = self.publication;
         let repository = Path::new(&publication.repository);
         workspace::validate_binding(repository)?;
-        let (journal, prepared) = self.attempt(publication)?;
+        let (journal, prepared) = self.attempt()?;
         if read_optional(&journal.join("completion.json"))? != Some(self.completion(&prepared)?) {
             return Err("Missing or mismatched publication completion evidence".into());
         }

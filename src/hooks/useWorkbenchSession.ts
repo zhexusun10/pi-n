@@ -7,7 +7,7 @@ import { ApiRequestError } from "../services/apiErrors";
 import type { WorkbenchSessionRef } from "../services/apiContract.generated";
 import { conversationApi } from "../services/backend/conversation";
 import { watchWorkbenchPage } from "../services/workbenchPage";
-import { sessionProblem, WorkbenchRefs, type SelectionIntent, type WorkbenchOpening } from "../features/conversation/application/workbenchRefs";
+import { isExpiredSession, sessionProblem, WorkbenchRefs, type SelectionIntent, type WorkbenchOpening } from "../features/conversation/application/workbenchRefs";
 import { useBackendLifetime } from "./useBackendLifetime";
 
 export function useWorkbenchRefs() {
@@ -27,7 +27,11 @@ export function useWorkbenchRefs() {
   return refs;
 }
 
-type View = { id?: string; ref?: WorkbenchSessionRef; problem?: string; retryable?: boolean };
+type View = {
+  id?: string;
+  ref?: WorkbenchSessionRef;
+  problem?: "expired" | { message: string; retryable: boolean };
+};
 
 // A scope is one visible selection, not just a project or mode string.
 // The command menu, display and ordinary submit all observe the same scope.
@@ -53,9 +57,7 @@ export function useWorkbenchSession(refs: WorkbenchRefs, config: Config, env: Re
     const current = (ref: WorkbenchSessionRef) =>
       active && view.ref === ref && refs.owns(repository, ref);
     const report = (error: unknown, ref: WorkbenchSessionRef) => {
-      const message = sessionProblem(error);
-      if (message && current(ref) && error instanceof ApiRequestError &&
-          error.code !== "SESSION_IN_USE" && error.code !== "SESSION_INPUT_CHANGED") update({ problem: message });
+      if (current(ref) && isExpiredSession(error)) update({ problem: "expired" });
     };
     const start = (intent: SelectionIntent) => {
       if (!active || refs.lifetime.aborted) return Promise.reject(new Error(t("会话已切换，请重试。")));
@@ -65,12 +67,15 @@ export function useWorkbenchSession(refs: WorkbenchRefs, config: Config, env: Re
       const task = refs.select(repository, { mode, model, thinkingLevel }, revision, display, intent, () => active)
         .then(ref => {
           if (!active || !ref || task !== pending) throw new Error(t("会话已切换，请重试。"));
-          update({ ref, problem: undefined, retryable: false });
+          update({ ref, problem: undefined });
           return ref;
         }, error => {
           if (task === pending) update({
-            ref: undefined, problem: sessionProblem(error) ?? t("无法打开会话，输入已保留。"),
-            retryable: !!view.id && error instanceof ApiRequestError && error.code === "SESSION_IN_USE",
+            ref: undefined,
+            problem: isExpiredSession(error) ? "expired" : {
+              message: sessionProblem(error) ?? t("无法打开会话，输入已保留。"),
+              retryable: !!view.id && error instanceof ApiRequestError && error.code === "SESSION_IN_USE",
+            },
           });
           throw error;
         });
@@ -109,11 +114,11 @@ export function useWorkbenchSession(refs: WorkbenchRefs, config: Config, env: Re
         };
       },
       retry() {
-        if (!active || !view.retryable) return;
+        if (!active || view.problem === "expired" || !view.problem?.retryable) return;
         // Only a definitive busy response may be retried in place. Do
         // not reload Pi resources or let an observer retry it implicitly.
         pending = undefined;
-        update({ retryable: false, problem: undefined });
+        update({ problem: undefined });
         void ready().catch(() => {});
       },
       restart() {

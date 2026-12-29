@@ -206,6 +206,7 @@ function getCompiledErrorTemplates(): CompiledTemplate[] {
 const APP_ERRORS_ZH: Record<string, string> = {
   "This message is no longer queued": "这条消息已不在队列中。",
   "Pi did not start the queued message": "Pi 未能发送这条排队消息。",
+  "Conversation changed. Reload before editing this message.": "对话已更新，请重新加载后再编辑这条消息。",
   "Pi did not withdraw the queued message": "Pi 未能撤回这条排队消息。",
   "Graph changed while editing; reopen the editor and review the current draft": "编辑期间执行图已变更，请重新打开编辑器并检查最新草稿。",
   "Reload the graph before saving this draft": "请重新加载执行图后再保存草稿。",

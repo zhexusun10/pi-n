@@ -4,8 +4,13 @@
 use super::{Event, EventKind, Execution, RecalledMessage, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
+
+mod projection;
+mod stop;
+use stop::Stops;
+pub(crate) use projection::{DeliveryDisplay, DeliveryFacts, DeliveryProjection, DeliveryRow, StoppedQueueOwner};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -335,32 +340,105 @@ impl DeliveryIndex {
     }
 }
 
-/// Browser read model derived from accepted per-request statuses.
-#[derive(Serialize, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct DeliveryFacts {
-    #[ts(type = "number[]")]
-    withdrawn_sequences: Vec<i64>,
-    queue_owners: BTreeSet<String>,
+/// One pass over the two role histories, not a scan for every queued input.
+/// IDs must be unique across roles; node names need only be unique within one.
+struct DeliveryWriters<'a> {
+    planner: Option<&'a str>,
+    executions: HashMap<&'a str, Writer<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct Writer<'a> {
+    execution: &'a Execution,
+    merger: bool,
+    stopped: bool,
+}
+
+impl<'a> DeliveryWriters<'a> {
+    fn new(state: &'a Snapshot) -> Self {
+        let superseded: HashSet<_> = state.superseded_execution_ids.iter().map(String::as_str).collect();
+        let stopped: HashSet<_> = state.execution_stop_requests.iter().map(String::as_str).collect();
+        let mut seen = HashSet::new();
+        let mut executions = HashMap::new();
+        for (history, merger) in [(&state.executions, false), (&state.mergers, true)] {
+            let mut latest = HashMap::new();
+            for writer in history.iter().rev() {
+                let id = writer.id.as_str();
+                let node = writer.node.as_str();
+                let unique = seen.insert(id);
+                if !unique { executions.remove(id); }
+                let live = writer.status == "running" && !superseded.contains(id);
+                if let Some(&newer) = latest.get(node) {
+                    // An older running attempt makes the latest one ambiguous.
+                    if live { executions.remove(newer); }
+                    continue;
+                }
+                latest.insert(node, id);
+                // Stop fences live RPC immediately, but a draining writer or
+                // its terminal failure may still own the original draft slot.
+                let interrupted = stopped.contains(id);
+                if !unique || superseded.contains(id)
+                    || !(live || interrupted && writer.status == "failed") { continue; }
+                let current = if merger {
+                    node.strip_prefix("merge:").is_none_or(|target| {
+                        state.nodes.get(target).is_some_and(|n| n.revision == writer.revision)
+                    })
+                } else {
+                    state.nodes.get(node).is_some_and(|n| {
+                        n.revision == writer.revision && (interrupted || n.status == "running")
+                    })
+                };
+                if current {
+                    executions.insert(id, Writer { execution: writer, merger, stopped: interrupted });
+                }
+            }
+        }
+        Self { planner: state.delivery_planner(), executions }
+    }
+
+    fn writer(&self, node: &str, id: &str) -> Option<Writer<'a>> {
+        self.executions.get(id).copied().filter(|w| w.execution.node == node)
+    }
+
+    fn role(&self, node: &str, id: &str) -> Option<bool> {
+        self.writer(node, id).filter(|w| !w.stopped).map(|w| w.merger)
+    }
+
+    fn stopped(&self, node: &str, id: &str) -> Option<Writer<'a>> {
+        self.writer(node, id).filter(|w| w.stopped)
+    }
+
+    fn owns(&self, submission: &EventKind) -> bool {
+        match submission {
+            EventKind::PlannerSteerSubmitted { planning_id, .. } => self.planner == Some(planning_id.as_str()),
+            EventKind::Steered { execution_id, node, .. } => self.role(node, execution_id).is_some(),
+            _ => false,
+        }
+    }
+}
+
+impl Snapshot {
+    /// A registered RPC is additionally required at dispatch.
+    pub(crate) fn current_delivery_writer(&self, node: &str, id: &str) -> Option<bool> {
+        DeliveryWriters::new(self).role(node, id)
+    }
+
+    pub(crate) fn delivery_planner(&self) -> Option<&str> {
+        let plan = self.current_planning()?;
+        let id = plan.planning_id.as_str();
+        (self.planner_workspaces() && self.current_planning_id() == Some(id)
+            && plan.status.as_deref() == Some("running")
+            && plan.run_id.as_deref().is_none_or(|owner| owner == self.run_id)).then_some(id)
+    }
+}
+
+impl DeliveryRecord<&str, &Event> {
+    fn can_target(&self, writers: &DeliveryWriters<'_>) -> bool {
+        self.status == DeliveryStatus::Queued && writers.owns(&self.submission.kind)
+    }
 }
 
 impl<'a> History<'a> {
-    pub(crate) fn facts(&self) -> DeliveryFacts {
-        let mut withdrawn_sequences = Vec::new();
-        let mut queue_owners = BTreeSet::new();
-        for (&sequence, row) in &self.records {
-            let DeliveryTarget::Execution(id) = row.target else { continue };
-            if row.status == DeliveryStatus::Withdrawn {
-                withdrawn_sequences.push(sequence);
-            } else if matches!(row.status, DeliveryStatus::Submitted | DeliveryStatus::Queued | DeliveryStatus::Unknown)
-            {
-                // An accepted prompt is not a pending queue entry.
-                queue_owners.insert(id.to_owned());
-            }
-        }
-        DeliveryFacts { withdrawn_sequences, queue_owners }
-    }
-
     pub(crate) fn read(&mut self, event: &'a Event) -> bool {
         self.observe(event.sequence, &event.kind, event)
     }
@@ -376,11 +454,6 @@ impl<'a> History<'a> {
     pub(crate) fn submissions(self) -> impl Iterator<Item = (&'a Event, Option<&'a Event>)> {
         self.records.into_values().filter(DeliveryRecord::included)
             .map(|record| (record.submission, record.receipt))
-    }
-
-    pub(crate) fn withdrawn(&self, owner: &str, sequence: i64) -> bool {
-        self.records.get(&sequence).is_some_and(|record|
-            record.target == DeliveryTarget::Execution(owner) && record.status == DeliveryStatus::Withdrawn)
     }
 
     fn lookup(&mut self, key: DeliveryKey<'_>) -> Option<&mut DeliveryRecord<&'a str, &'a Event>> {
@@ -422,83 +495,15 @@ impl Snapshot {
         id: &'a str,
     ) -> Result<Option<StopBoundary<'a>>, &'static str> {
         const INVALID: &str = "No matching user interruption for this execution";
-        // A literal node named merger (or merge:...) has a separate attempt history.
-        let same_node = |e: &&Execution| e.node == node;
-        let (execution, merger) = match (
-            self.executions.iter().rfind(same_node).filter(|e| e.id == id),
-            self.mergers.iter().rfind(same_node).filter(|e| e.id == id),
-        ) {
-            (Some(e), None) if self.nodes.contains_key(node) && !self.stale_node_attempt(e) => (e, false),
-            (None, Some(e)) if !self.superseded_execution_ids.contains(&e.id) => {
-                if let Some(target) = node.strip_prefix("merge:") {
-                    if self.nodes.get(target).is_none_or(|n| n.revision != e.revision) {
-                        return Err(INVALID);
-                    }
-                }
-                (e, true)
-            }
-            _ => return Err(INVALID),
-        };
-        let mut started = None;
-        let mut stopped = None;
-        let mut terminal = None;
+        let writer = DeliveryWriters::new(self).stopped(node, id).ok_or(INVALID)?;
+        let mut stops = Stops::new(std::iter::once(id));
         for event in &self.events {
-            let (error, bytes) = match &event.kind {
-                EventKind::Started { execution, .. } | EventKind::MergerStarted { execution }
-                    if execution.id == id =>
-                {
-                    if execution.node != node
-                        || execution.status != "running"
-                        || merger != matches!(event.kind, EventKind::MergerStarted { .. })
-                        || started.replace(event.sequence).is_some()
-                    {
-                        return Err(INVALID);
-                    }
-                    continue;
-                }
-                EventKind::ExecutionStopRequested { execution_ids }
-                    if execution_ids.contains(&execution.id) =>
-                {
-                    if terminal.is_some() {
-                        return Err(INVALID);
-                    }
-                    stopped.get_or_insert(event.sequence);
-                    continue;
-                }
-                EventKind::Failed { execution_id: Some(owner), node: name, error, output_bytes, .. }
-                    if owner == id =>
-                {
-                    if merger || name != node {
-                        return Err(INVALID);
-                    }
-                    (error, *output_bytes)
-                }
-                EventKind::MergerFailed { execution_id, error, output_bytes, .. } if execution_id == id => {
-                    if !merger {
-                        return Err(INVALID);
-                    }
-                    (error, *output_bytes)
-                }
-                EventKind::Finished { execution_id, .. } | EventKind::MergerFinished { execution_id, .. }
-                    if execution_id == id =>
-                {
-                    return Err(INVALID);
-                }
-                _ => continue,
-            };
-            if !error.user_interrupted() || terminal.replace((event.sequence, bytes)).is_some() {
-                return Err(INVALID);
-            }
+            stops.read(event);
         }
-        let started = started.ok_or(INVALID)?;
-        let stopped = stopped.filter(|seq| *seq > started).ok_or(INVALID)?;
-        match (execution.status.as_str(), terminal) {
-            ("running", None) => Ok(None),
-            ("failed", Some((terminal, bytes))) if terminal > stopped && bytes == execution.output_bytes => {
-                Ok(Some(StopBoundary { node, execution_id: id, started, stopped, terminal, bytes }))
-            }
-            _ => Err(INVALID),
-        }
+        let proof = stops.interrupted(writer).ok_or(INVALID)?;
+        Ok(proof.terminal.map(|(terminal, bytes)| StopBoundary {
+            node, execution_id: id, started: proof.started, stopped: proof.stopped, terminal, bytes,
+        }))
     }
 
     /// Bind the actual admissions, not Pi's possibly rewritten text. A
@@ -602,6 +607,18 @@ impl DeliveryKey<'_> {
 
     pub(crate) fn status(self, state: &Snapshot) -> Option<DeliveryStatus> {
         Some(self.record(&state.events)?.status)
+    }
+
+    // The caller holds the live writer lock. A pending or lost reply can
+    // be reconciled by a whole-queue drain, but never grants a targeted RPC.
+    pub(crate) fn queued_for(self, state: &Snapshot, node: Option<&str>) -> bool {
+        self.record(&state.events).is_some_and(|record| {
+            record.can_target(&DeliveryWriters::new(state)) && match &record.submission.kind {
+                EventKind::Steered { node: owner, .. } => node == Some(owner.as_str()),
+                EventKind::PlannerSteerSubmitted { .. } => node.is_none(),
+                _ => false,
+            }
+        })
     }
 
     pub(crate) fn failure(self, state: &Snapshot) -> Option<&str> {
@@ -936,6 +953,96 @@ mod tests {
     }
 
     #[test]
+    fn delivery_projection_grants_only_live_confirmed_queues_and_keeps_late_evidence() {
+        use crate::model::{NodeState, PlanningSummary};
+        use serde_json::json;
+        let mut state = Snapshot {
+            planning_id: Some("plan".into()),
+            planning: Some(PlanningSummary {
+                planning_id: "plan".into(), status: Some("running".into()), ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.nodes.insert("task".into(), NodeState {
+            status: "running".into(), revision: 1, ..Default::default()
+        });
+        let worker: Execution = serde_json::from_value(json!({
+            "id":"worker", "sessionId":"s", "node":"task", "attempt":1, "revision":1,
+            "worktree":"project", "before":"", "status":"running", "startedAt":1
+        })).unwrap();
+        state.executions.push(worker.clone());
+        append(&mut state, EventKind::Started {
+            execution: worker.clone(), message_sequences: None, fresh_restart: false,
+        });
+        state.mergers.push(Execution { id: "merge".into(), ..worker });
+        for target in [DeliveryTarget::Planner("plan"), DeliveryTarget::Execution("worker"),
+            DeliveryTarget::Execution("merge")] {
+            admit(&mut state, target);
+        }
+        let rows = |s: &Snapshot| crate::snapshot_view::snapshot_metadata(s).unwrap()["deliveryFacts"]["rows"].take();
+        let request = DeliveryTarget::Execution("worker").request("same");
+        assert_eq!(rows(&state)[1]["display"], "submitted");
+        assert!(!request.queued_for(&state, Some("task")));
+        let receipt = |id: &str, status| EventKind::NodeSteerStatus {
+            execution_id: id.into(), request_id: "same".into(), status, error: None,
+        };
+        append(&mut state, receipt("worker", DeliveryStatus::Unknown));
+        append(&mut state, receipt("merge", DeliveryStatus::Queued));
+        append(&mut state, EventKind::PlannerSteerStatus {
+            planning_id: "plan".into(), request_id: "same".into(), status: DeliveryStatus::Queued,
+            error: None, user_turn_offset: None,
+        });
+        assert_eq!(rows(&state), json!([
+            {"submission":2,"receipt":7,"display":"queued"}, {"submission":3,"receipt":5},
+            {"submission":4,"receipt":6,"display":"queued"}
+        ]));
+        assert!(!request.queued_for(&state, Some("task")));
+        append(&mut state, receipt("worker", DeliveryStatus::Queued));
+        assert_eq!(rows(&state)[1]["display"], "queued");
+        assert!(request.queued_for(&state, Some("task")));
+        assert!(!request.queued_for(&state, Some("other")));
+        let planner = DeliveryTarget::Planner("plan").request("same");
+        let merger = DeliveryTarget::Execution("merge").request("same");
+        assert!(planner.queued_for(&state, None));
+        assert!(merger.queued_for(&state, Some("task")));
+        let mut ambiguous = state.clone();
+        ambiguous.executions.push(Execution { id: "newer".into(), ..state.executions[0].clone() });
+        assert_eq!(ambiguous.current_delivery_writer("task", "worker"), None);
+        assert_eq!(ambiguous.current_delivery_writer("task", "newer"), None);
+        assert_eq!(ambiguous.current_delivery_writer("task", "merge"), Some(true));
+        ambiguous.superseded_execution_ids.push("worker".into());
+        assert_eq!(ambiguous.current_delivery_writer("task", "newer"), Some(false));
+        ambiguous.mergers[0].id = "newer".into();
+        assert_eq!(ambiguous.current_delivery_writer("task", "newer"), None);
+        state.execution_stop_requests.push("worker".into());
+        let queues = |s: &Snapshot| crate::snapshot_view::snapshot_metadata(s).unwrap()
+            ["deliveryFacts"]["stoppedQueues"].take();
+        assert_eq!(queues(&state), json!([]), "the checkpoint alone cannot prove a stop");
+        append(&mut state, EventKind::ExecutionStopRequested { execution_ids: vec!["worker".into()] });
+        assert_eq!(queues(&state), json!([{ "node": "task", "executionId": "worker", "merger": false }]));
+        state.planning.as_mut().unwrap().status = Some("failed".into());
+        assert!(!request.queued_for(&state, Some("task")));
+        assert!(!planner.queued_for(&state, None));
+        assert!(merger.queued_for(&state, Some("task")));
+        let stopped = rows(&state);
+        assert_eq!(stopped[0], json!({"submission":2,"receipt":7}));
+        assert_eq!(stopped[1], json!({"submission":3,"receipt":8}));
+        assert_eq!(stopped[2]["display"], "queued");
+        state.superseded_execution_ids.push("merge".into());
+        assert!(!merger.queued_for(&state, Some("task")));
+        append(&mut state, receipt("worker", DeliveryStatus::Consumed));
+        assert_eq!(rows(&state)[1]["display"], "consumed");
+        assert!(!request.queued_for(&state, Some("task")));
+        assert_eq!(rows(&state)[2], json!({"submission":4,"receipt":6}));
+        assert_eq!(queues(&state), json!([]));
+        append(&mut state, EventKind::Steered {
+            execution_id: "worker".into(), node: "task".into(), request_id: "after".into(),
+            instruction: "too late".into(), images: None,
+        });
+        assert_eq!(queues(&state), json!([]), "no recovery candidate for input after Stop");
+    }
+
+    #[test]
     fn withdrawal_references_never_replace_a_request_receipt() {
         use DeliveryStatus::*;
         let owner = DeliveryTarget::Execution("owner");
@@ -961,7 +1068,8 @@ mod tests {
         assert!(state.withdrawn_steer_sequences().is_empty());
         let view = crate::snapshot_view::snapshot_metadata(&state).unwrap();
         assert_eq!(view["deliveryFacts"], serde_json::json!({
-            "withdrawnSequences": [], "queueOwners": ["other"],
+            "withdrawnSequences": [], "stoppedQueues": [],
+            "rows": [{"submission":1, "receipt":4, "display":"consumed"}, {"submission":2}, {"submission":7}],
         }));
         let references = EventKind::SteersWithdrawn {
             execution_id: "other".into(), message_sequences: vec![2, 7, 7],
@@ -985,7 +1093,8 @@ mod tests {
         assert_eq!(state.withdrawn_steer_sequences(), BTreeSet::from([2]));
         let view = crate::snapshot_view::snapshot_metadata(&state).unwrap();
         assert_eq!(view["deliveryFacts"], serde_json::json!({
-            "withdrawnSequences": [2], "queueOwners": ["other"],
+            "withdrawnSequences": [2], "stoppedQueues": [],
+            "rows": [{"submission":1, "receipt":4, "display":"consumed"}, {"submission":2, "receipt":9}, {"submission":7}],
         }));
     }
 

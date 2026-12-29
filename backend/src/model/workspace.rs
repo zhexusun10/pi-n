@@ -21,6 +21,20 @@ impl WorkspaceCheck {
 }
 
 impl Snapshot {
+    /// An execution and its composition Merger share one node slot. The
+    /// publication Merger has no node; task IDs themselves are always literal.
+    pub(crate) fn live_graph_writers(&self) -> impl Iterator<Item = (Option<&str>, &Execution)> {
+        let nodes = self.executions.iter().filter(|e| e.status == "running")
+            .map(|e| (Some(e.node.as_str()), e));
+        let mergers = self.mergers.iter().filter(|e| e.status == "running")
+            .map(|e| (e.node.strip_prefix("merge:"), e));
+        nodes.chain(mergers)
+    }
+
+    pub(crate) fn occupied_nodes(&self) -> std::collections::BTreeSet<&str> {
+        self.live_graph_writers().filter_map(|(node, _)| node).collect()
+    }
+
     pub(crate) fn workspace_owner(&self, target: &Execution) -> Option<&Execution> {
         // Superseding a node's conversation does not hand its physical slot
         // back to an older execution. Ownership changes only when a later

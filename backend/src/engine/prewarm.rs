@@ -32,16 +32,23 @@ pub(crate) trait Worker: Send + 'static {
 #[derive(Clone)]
 pub(crate) struct Ticket {
     label: &'static str,
+    priority: bool,
     claimed: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
     generation: u64,
 }
 
 impl Ticket {
+    /// A consumed Direct spare should refill before other queued speculation.
+    pub(super) fn prioritized(mut self) -> Self {
+        self.priority = true;
+        self
+    }
+
     // Only full SDK processes queue. Command construction (including a
     // dev-pinned runtime copy) and the Provider/Auth bridge do not.
     fn import_sdk(&self) -> Result<imports::Import<'static>, String> {
-        imports::SDK.prepare(self.label, || self.cancelled(), || self.claimed.load(Ordering::Acquire))
+        imports::SDK.prepare(self.label, self.priority, || self.cancelled(), || self.claimed.load(Ordering::Acquire))
             .ok_or_else(|| "Superseded prewarm".into())
     }
 
@@ -295,6 +302,7 @@ impl<K: Clone + Eq + Send + 'static, W: Worker> Pool<K, W> {
             };
             let ticket = Ticket {
                 label: shared.label,
+                priority: false,
                 claimed,
                 epoch: shared.epoch.clone(),
                 generation: pending.generation,
@@ -1146,7 +1154,7 @@ mod tests {
     fn rpc_readiness_preserves_startup_and_post_probe_output() {
         let epoch = Arc::new(AtomicU64::new(0));
         let ticket = Ticket {
-            label: "test", claimed: Arc::new(AtomicBool::new(true)), epoch, generation: 0,
+            label: "test", priority: false, claimed: Arc::new(AtomicBool::new(true)), epoch, generation: 0,
         };
         let mut command = Command::new("node");
         command.args(["-e", r#"const r=require('node:readline').createInterface({input:process.stdin});console.log(JSON.stringify({type:'startup'}));r.on('line',line=>{const v=JSON.parse(line);console.log(JSON.stringify({type:'response',id:v.id,success:true}));console.log(JSON.stringify({type:'after_probe'}));});"#]);
@@ -1173,7 +1181,7 @@ mod tests {
         ] {
             let epoch = Arc::new(AtomicU64::new(0));
             let ticket = Ticket {
-                label: "test", claimed: Arc::new(AtomicBool::new(true)), epoch: epoch.clone(), generation: 0,
+                label: "test", priority: false, claimed: Arc::new(AtomicBool::new(true)), epoch: epoch.clone(), generation: 0,
             };
             let mut command = Command::new("node");
             command.args(["-e", script]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());

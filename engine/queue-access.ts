@@ -14,7 +14,7 @@ export type QueueIdentity =
   | { requestId: string; planner: boolean; feedbackId?: never; plannerContext?: PlannerContext; turnId?: never }
   | { feedbackId: string; requestId?: never; planner?: never; plannerContext?: never; turnId?: never }
   | { plannerContext: PlannerContext; requestId?: never; planner?: never; feedbackId?: never; turnId?: never }
-  | { turnId: string; requestId?: never; planner?: never; feedbackId?: never; plannerContext?: never };
+  | { turnId: string; requestId?: never; planner?: never; feedbackId?: never; plannerContext?: PlannerContext };
 
 function modes(agent: Modes, steering: Modes['steeringMode'], followUp: Modes['followUpMode']) {
   if (agent.steeringMode !== steering) agent.steeringMode = steering;

@@ -8,6 +8,7 @@ import type { ContextMenuAnchor } from "../context-menu";
 import type { ImageAttachment } from "../../../types";
 
 interface PromptAttachmentsPreviewProps {
+  attachmentGeneration: number;
   isAwaitingAcceptance: boolean;
   draftAttachments: readonly ComposerDraftAttachment[];
   visionDraftAttachments: readonly ComposerDraftAttachment[];
@@ -27,6 +28,7 @@ interface PromptAttachmentsPreviewProps {
 }
 
 export const PromptAttachmentsPreview: React.FC<PromptAttachmentsPreviewProps> = ({
+  attachmentGeneration,
   isAwaitingAcceptance,
   draftAttachments,
   visionDraftAttachments,
@@ -45,11 +47,10 @@ export const PromptAttachmentsPreview: React.FC<PromptAttachmentsPreviewProps> =
   setRestoredImages,
 }) => (
   <>
-    {/* Keep the preview mounted during manual removal so the box can shrink
-        smoothly, but tear down immediately on submit so its exit animation
-        never fights the follow-up message and Working… reveal. */}
+    {/* Transfers change the owner key immediately. Only a manual edit keeps
+        the same presence boundary long enough to animate the last removal. */}
     {!isAwaitingAcceptance && (
-      <AnimatePresence initial={false}>
+      <AnimatePresence key={JSON.stringify([draftKey, attachmentGeneration])} initial={attachmentGeneration !== 0}>
         {draftAttachments.length > 0 && (
         <motion.div
           key="attachment-preview"

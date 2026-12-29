@@ -13,6 +13,11 @@ pub(in crate::server) enum EditTarget {
     Unstarted {
         node: String,
     },
+    Pending {
+        node: String,
+        sequence: i64,
+        images: Option<Vec<ImageAttachment>>,
+    },
     Node {
         node: String,
         execution_id: String,
@@ -49,7 +54,8 @@ impl RunCommand<'_> {
         })?;
         let decision = match &target {
             EditTarget::Planner { .. } => RunDecision::PlannerEdit,
-            EditTarget::Node { node, .. } | EditTarget::Unstarted { node } => RunDecision::NodeEdit(node),
+            EditTarget::Node { node, .. } | EditTarget::Pending { node, .. }
+            | EditTarget::Unstarted { node } => RunDecision::NodeEdit(node),
         };
         check_branch(&runtime, &edit, decision)?;
         match target {
@@ -73,6 +79,13 @@ impl RunCommand<'_> {
                 // A task that started since opening the editor cannot become a history cut.
                 let events = runtime.node_task_events(&node, &edit.old_text, &edit.instruction)?;
                 self.publish(runtime, events, AfterCommit::Return)
+            }
+            EditTarget::Pending { node, sequence, images } => {
+                // Admission and commit share the Run lock with Started.
+                let replacement = runtime.pending_followup_edit(
+                    &node, sequence, &edit.old_text, &edit.instruction, images,
+                )?;
+                self.publish(runtime, vec![replacement], AfterCommit::Drive)
             }
             EditTarget::Node { node, execution_id, images, user_turn_offset } => {
                 let plan = runtime.prepare_node_edit(

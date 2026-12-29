@@ -45,6 +45,9 @@ export function nodeEditTarget(state: Snapshot, node: string, message: ChatMessa
     }
     return { node, executionId: first.id, oldText: state.originalGoal };
   }
+  if (versionIndex === undefined && message.pendingSequence !== undefined) {
+    return { node, pendingSequence: message.pendingSequence, oldText: original };
+  }
   const superseded = (id: string) => state.supersededExecutionIds?.includes(id);
   let id: string | undefined;
   if (versionIndex !== undefined) {

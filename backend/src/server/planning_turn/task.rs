@@ -13,27 +13,58 @@ pub(super) enum PlannerTask {
 }
 
 impl PlannerTask {
-    pub(super) fn input(&self) -> crate::engine::ExecutionInput<'_> {
+    pub(super) fn input<'a>(&'a self, turn_id: &'a str) -> crate::engine::ExecutionInput<'a> {
         use crate::engine::ExecutionInput;
         match self {
             Self::Continue => ExecutionInput::Continue,
-            Self::Review(text) => ExecutionInput::PlannerReview { text },
+            Self::Review(text) => ExecutionInput::PlannerReview { text, turn_id },
             Self::User {
                 text,
                 literal_slash,
                 rework,
-            } => match rework {
-                Some(note) => ExecutionInput::PlannerRework {
-                    text,
-                    literal_slash: *literal_slash,
-                    note,
-                },
-                None => ExecutionInput::Text {
-                    text,
-                    literal_slash: *literal_slash,
-                },
+            } => ExecutionInput::PlannerTurn {
+                text, literal_slash: *literal_slash, note: *rework, turn_id,
             },
         }
+    }
+
+    /// Commit the logical identity and writer cursor before any host can
+    /// receive the prompt. A failed Continue keeps the original binding.
+    pub(super) fn bind_dispatch(
+        &self,
+        lifecycle: &Lifecycle,
+        input: &Admitted,
+        running: &mut PlanningSummary,
+        session_bytes: u64,
+    ) -> ApiResult<String> {
+        use crate::model::{PlannerChannel, PlannerDispatch};
+        let channel = match self {
+            Self::Continue => {
+                return running.dispatch.map(|d| d.turn_id.to_string())
+                    .ok_or_else(|| ApiError::conflict("Missing Planner continuation binding"));
+            }
+            Self::Review(_) => PlannerChannel::Review,
+            Self::User { rework: Some(_), .. } => PlannerChannel::Rework,
+            Self::User { .. } if running.workbench_input == Some(WorkbenchInput::Prepared)
+                || matches!(input.request.target, TurnTarget::CommandRevision { .. }) => PlannerChannel::Prepared,
+            Self::User { .. } => PlannerChannel::User,
+        };
+        let turn_id = match input.replacement_turn_id() {
+            Some(id) => id,
+            None => Uuid::parse_str(&running.planning_id).map_err(|_| ApiError::conflict("Invalid Planner turn"))?,
+        };
+        let mut runtime = lifecycle.service.runtime.lock()?;
+        lifecycle.check_cancelled()?;
+        if runtime.state.run_id != lifecycle.owner || runtime.state.planning_id.as_ref() != Some(&running.planning_id) {
+            return Err(ApiError::conflict("Planner changed before input dispatch"));
+        }
+        // A refused append cannot leave an apparent dispatch on the
+        // failure summary or sidecar.
+        let mut bound = running.clone();
+        bound.dispatch = Some(PlannerDispatch { turn_id, channel, session_bytes });
+        runtime.emit(EventKind::PlannerTurnProgress { planning: bound.clone() })?;
+        *running = bound;
+        Ok(turn_id.to_string())
     }
 }
 

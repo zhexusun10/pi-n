@@ -28,7 +28,7 @@ const hidden = 'private Pi payload not present in the display title';
 const image = { type: 'image', mimeType: 'image/png',
   data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' };
 
-function scenario(name, run, afterRestart, { timeout = 120_000, trace = false, createGraph = false, rejectCustomOnce = false } = {}) {
+function scenario(name, run, afterRestart, { timeout = 120_000, trace = false, createGraph = false, createGraphAt = 1, rejectCustomOnce = false } = {}) {
   test(name, { timeout }, async t => {
     const home = await realpath(await mkdtemp(join(tmpdir(), 'pi-n-first-turn-')));
     const source = join(home, 'source'), agent = join(home, 'agent');
@@ -89,7 +89,7 @@ function scenario(name, run, afterRestart, { timeout = 120_000, trace = false, c
         choices: [{ index: 0, delta, finish_reason }],
       }) + '\n\n';
       res.writeHead(200, { 'content-type': 'text/event-stream' });
-      if (createGraph && requests.length === 1) {
+      if (createGraph && requests.length === createGraphAt) {
         const ids = Array.isArray(createGraph) ? createGraph : ['worker'];
         const edit = { nodes: ids.map(id => ({ id, task: 'Return Completed' })) };
         const delta = { role: 'assistant', tool_calls: [{ index: 0, id: 'create', type: 'function',
@@ -351,6 +351,25 @@ scenario('Admitting Compile detaches late Direct preparation without touching th
     assert.deepEqual(requests.map(r => r.probe), [{ nonce, session: runId }]);
   });
 
+scenario('A Direct Home that misses an outdated spare replaces it before the first turn',
+  async ({ t, read, open, select, source, agent, requests, starts, spares, imports, stages }) => {
+    const ready = () => spares.filter(role => role === 'NodeAgent').length;
+    await t.waitFor(() => assert.equal(ready(), 1), { timeout: 35000 });
+    const base = await open();
+    // Change startup inputs on disk, without an HTTP settings save or any Run.
+    await writeFile(join(agent, 'extensions.json'), JSON.stringify({ overrides: { 'pi-n:fast': true } }));
+    const selected = await select(base);
+    // A maintenance pass can also notice the invalidation before select.
+    // In either case the new Home must not adopt the stale process.
+    assert.ok([...stages.values()].every(row => row.bind_spare === undefined || ready() > 1));
+    await t.waitFor(() => assert.ok(imports.filter(item => item.role === 'NodeAgent').length >= 2,
+      'a cold Home must not leave a stale Direct worker in the slot'), { timeout: 10000 });
+    await t.waitFor(() => assert.ok(ready() >= 2), { timeout: 35000 });
+    assert.deepEqual(starts(), []);
+    assert.equal(requests.length, 0);
+    await read('workbench_session', { operation: 'release', ...selected, repository: source });
+  }, undefined, { trace: true });
+
 // Isolate the dialog from unrelated work: do not start Planner or
 // Graph cache preparation while checking Direct's refill.
 scenario('An unanswered Direct startup question lets the next spare finish',
@@ -408,8 +427,9 @@ scenario('Prepared Home keeps startup UI, role isolation and the same Pi through
       assert.deepEqual(requests.at(-1).probe, { nonce, session: runId });
       const trace = stages.get(runId);
       assert.ok(Number.isFinite(trace?.bind_spare), JSON.stringify(trace));
-      assert.ok(Number.isFinite(trace.prepare_imports) && Number.isFinite(trace.compile_flush),
-        'an idle spare must finish transport and cache preparation before publication');
+      assert.ok(Number.isFinite(trace.prepare_imports), 'idle spares must finish transport preparation');
+      assert.equal(Number.isFinite(trace.compile_flush), process.platform !== 'win32',
+        'Windows source spares must not write an implicit compile cache before Ready');
       assert.equal(trace.spawn, undefined);
     }
     assert.equal(requests.length, 2);
@@ -875,6 +895,62 @@ for (const stage of ['settled', 'saved']) {
       await t.waitFor(() => assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }), { timeout: 10_000 });
     });
 }
+
+scenario('Direct native transfer can review a graph after restart without a typed user turn',
+  async fixture => {
+    const { open, select, plan, config, api, read } = fixture;
+    const ref = await select(await open());
+    const turn = await prepareOpening(fixture, ref);
+    const source = await frames(await plan(ref, turn.goal, { openingTicket: turn.ticket, literalSlash: true,
+      config: { ...config, postTaskReview: true } }));
+    await completed(api, source.runId, 1);
+    const { runId } = await read('branch_conversation', { runId: source.runId, mode: 'graph' });
+    const next = await prepareOpening(fixture, { sessionRunId: runId }, 'graph');
+    await frames(await plan({}, next.goal, { mode: 'graph', revisionRunId: runId, commandInstance: next.instance,
+      requestId: next.ticket, literalSlash: true, config: { ...config, postTaskReview: true } }));
+    const draft = await api('snapshot', { runId });
+    assert.equal(draft.phase, 'awaiting_approval');
+    assert.equal(draft.config.postTaskReview, true);
+    return runId;
+  }, async ({ api, read, requests, calls, t }, runId) => {
+    const draft = await api('snapshot', { runId });
+    await read('control', { action: 'approve', ...graphDraft(draft) });
+    await completed(api, runId, 1);
+    await t.waitFor(async () => {
+      const state = await api('snapshot', { runId });
+      assert.ok(state.events.some(e => e.type === 'planner_review_finished'));
+      assert.equal(state.planning.status, 'success', state.planning.error);
+      assert.equal(state.phase, 'completed');
+    }, { timeout: 25000 });
+    assert.equal(requests.at(-1).probe.session, runId);
+    assert.equal((await readFile(calls, 'utf8')).trim().split('\n').length, 2);
+  }, { createGraph: true, createGraphAt: 2 });
+
+scenario('Planner custom receipt survives provider failure and restart without replaying its title',
+  async fixture => {
+    const { open, select, plan, api, requests, calls, starts } = fixture;
+    const ref = await select(await open(), 'graph');
+    const { ticket, goal } = await prepareOpening(fixture, ref, 'graph');
+    const failed = await (await plan(ref, goal, { mode: 'graph', openingTicket: ticket, literalSlash: true })).text();
+    assert.match(failed, /explicit validation failure/);
+    const [runId] = starts();
+    const state = await api('snapshot', { runId });
+    assert.equal(state.planning.status, 'failed');
+    assert.equal(requests.length, 1);
+    return { runId, planningId: state.planningId, calls: await readFile(calls, 'utf8') };
+  }, async ({ plan, api, requests, calls }, saved) => {
+    const { runId, planningId } = saved;
+    const next = await frames(await plan({}, '', { mode: 'graph', revisionRunId: runId, continuePlanningId: planningId }));
+    assert.equal(next.runId, runId);
+    const state = await api('snapshot', { runId });
+    assert.equal(state.planning.status, 'success');
+    assert.equal(state.planning.continuedFrom, planningId);
+    assert.equal(requests.length, 2);
+    const messages = JSON.stringify(requests[1].messages);
+    assert.equal(messages.split(hidden).length, 2);
+    assert.doesNotMatch(messages, /piNTurnId|piNCustomTurnId|\/native/);
+    assert.equal(await readFile(calls, 'utf8'), saved.calls);
+  }, { rejectCustomOnce: true });
 
 scenario('Compile reviews a delivered graph after a custom opening and restart without rerunning the extension',
   async fixture => {

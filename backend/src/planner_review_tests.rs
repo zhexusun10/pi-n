@@ -50,12 +50,23 @@ if (process.env.PI_N_MODE === 'planner') {
   fs.appendFileSync(new URL('./feedback-enabled.jsonl', import.meta.url), JSON.stringify(process.env.PI_N_FEEDBACK_ENABLED)+'\n');
   const frame = task.startsWith('\0pi-n-v1:') ? JSON.parse(task.slice('\0pi-n-v1:'.length)) : undefined;
   const text = frame?.text ?? task;
-  const modelText = frame?.kind === 'plannerRework' ? frame.note + '\n\n' + text : text;
+  const modelText = frame?.kind === 'plannerTurn' && frame.note ? frame.note + '\n\n' + text : text;
   fs.appendFileSync(new URL('./planner-tasks.jsonl', import.meta.url), JSON.stringify(modelText)+'\n');
   if (text === 'Follow up') { say('Follow-up reply'); process.exit(0); }
-  if (!fs.existsSync('first.txt')) throw Error('review ran before publication');
   const message = {role:'user',content:[{type:'text',text}]};
-  if (frame?.kind === 'plannerReview') message.piNPlannerContext = {kind:'review'};
+  if (frame?.kind === 'plannerReview' || text === 'Abort revision') {
+    if (frame?.kind === 'plannerReview') message.piNPlannerContext = {kind:'review'};
+    else if (frame?.note) message.piNPlannerContext = {kind:'rework',note:frame.note};
+    message.piNTurnId = frame?.turnId ?? process.env.PI_N_FIXTURE_TURN_ID;
+    const dir = process.argv[process.argv.indexOf('--session-dir')+1];
+    const file = dir + '/original_' + process.env.PI_N_ACTIVE_RUN_ID + '.jsonl';
+    if (fs.existsSync(file)) {
+      const parentId = JSON.parse(fs.readFileSync(file, 'utf8').trim().split('\n').at(-1)).id;
+      fs.appendFileSync(file, JSON.stringify({type:'message',id:'review-'+message.piNTurnId,parentId,message})+'\n');
+    }
+    if (text === 'Abort revision') throw Error('revision failed after delivery');
+  }
+  if (!fs.existsSync('first.txt')) throw Error('review ran before publication');
   emit({type:'message_start',message});
   emit({type:'message_end',message});
   if (fs.existsSync('second.txt')) {
@@ -938,23 +949,61 @@ fn post_task_review_failure_preserves_published_graph_and_source_writes() {
     ));
 }
 
+fn seed_committed_planner_session(repo: &Path, service: &Service) -> (String, Config) {
+    let mut runtime = service.runtime.lock().unwrap();
+    let run = runtime.state.run_id.clone();
+    let id = Uuid::new_v4();
+    let graph = runtime.state.graph.clone();
+    runtime.revise_graph(graph, PlanningSummary {
+        planning_id: id.to_string(), status: Some("success".into()), plan_type: Some("graph".into()),
+        dispatch: Some(crate::model::PlannerDispatch {
+            turn_id: id, session_bytes: 0, channel: crate::model::PlannerChannel::User,
+        }),
+        ..Default::default()
+    }).unwrap();
+    let dir = runtime.root.join("planner-sessions").join(&run);
+    fs::create_dir_all(&dir).unwrap();
+    let header = serde_json::json!({
+        "type": "session", "version": 3, "piNFormat": 1, "piNRunId": run,
+        "id": run, "cwd": crate::session_branch::session_cwd(repo).unwrap()
+    });
+    let user = serde_json::json!({"type":"message", "id":"original", "parentId":null,
+        "message":{"role":"user", "content":"Original user goal","piNTurnId":id}});
+    fs::write(dir.join(format!("original_{run}.jsonl")), format!("{header}\n{user}\n")).unwrap();
+    (run, runtime.state.effective_config().unwrap())
+}
+
+#[test]
+fn post_task_review_survives_a_delivered_but_aborted_revision() {
+    let (temp, repo, service) = setup(true, true);
+    let (run, config) = seed_committed_planner_session(&repo, &service);
+    fs::write(repo.join("second.txt"), "continued").unwrap();
+    let failed = fixture_graph("Abort revision".into(), config)
+        .revision(Some(run.clone()))
+        .run(&service).unwrap_err().1.unwrap();
+    let revision = failed.dispatch.unwrap();
+    drive(service.clone());
+    wait_for_driver_exit(&service);
+    let runtime = service.runtime.lock().unwrap();
+    let replay = runtime.store.load(&run).unwrap();
+    assert_eq!(replay.phase, "completed");
+    let review = replay.planning.as_ref().unwrap();
+    assert_eq!(review.status.as_deref(), Some("success"), "{:?}", review.error);
+    assert!(review.review.is_some());
+    assert_eq!(planner_tasks(&temp).len(), 2);
+    let file = runtime.root.join("planner-sessions").join(&run).join(format!("original_{run}.jsonl"));
+    let session = fs::read_to_string(file).unwrap();
+    let receipts: Vec<_> = session.lines().skip(1).map(|line| {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        row["message"]["piNTurnId"].as_str().unwrap().to_owned()
+    }).collect();
+    assert_eq!(&receipts[1..], &[revision.turn_id.to_string(), review.dispatch.unwrap().turn_id.to_string()]);
+}
+
 #[test]
 fn post_task_review_approval_survives_repeated_continuation() {
     let (_temp, repo, service) = setup(true, false);
-    let (run, config) = {
-        let runtime = service.runtime.lock().unwrap();
-        let run = runtime.state.run_id.clone();
-        let dir = runtime.root.join("planner-sessions").join(&run);
-        fs::create_dir_all(&dir).unwrap();
-        let header = serde_json::json!({
-            "type": "session", "version": 3, "piNFormat": 1, "piNRunId": run,
-            "id": run, "cwd": crate::session_branch::session_cwd(&repo).unwrap()
-        });
-        let user = serde_json::json!({"type":"message", "id":"original", "parentId":null,
-            "message":{"role":"user", "content":"Original user goal"}});
-        fs::write(dir.join(format!("original_{run}.jsonl")), format!("{header}\n{user}\n")).unwrap();
-        (run, runtime.state.effective_config().unwrap())
-    };
+    let (run, config) = seed_committed_planner_session(&repo, &service);
     fs::write(repo.join("fail-review"), "fail").unwrap();
     drive(service.clone());
     wait_for_driver_exit(&service);
@@ -1067,6 +1116,10 @@ fn post_task_review_rejects_header_only_history_and_preserves_failure_after_rest
                 graph.clone(),
                 PlanningSummary {
                     planning_id: planning_id.clone(),
+                    dispatch: Some(crate::model::PlannerDispatch {
+                        turn_id: Uuid::parse_str(&planning_id).unwrap(), session_bytes: 0,
+                        channel: crate::model::PlannerChannel::User,
+                    }),
                     status: Some("success".into()),
                     plan_type: Some("graph".into()),
                     ..Default::default()
@@ -1094,7 +1147,7 @@ fn post_task_review_rejects_header_only_history_and_preserves_failure_after_rest
         "{}\n",
         serde_json::json!({
             "type": "message", "id": "original", "parentId": null,
-            "message": { "role": "user", "content": "Original user goal" }
+            "message": { "role": "user", "content": "Original user goal", "piNTurnId": planning_id }
         })
     );
     let history = format!("{header}{turn}");
@@ -1199,7 +1252,7 @@ fn post_task_review_rejects_header_only_history_and_preserves_failure_after_rest
         planner_tasks(&temp),
         vec![POST_TASK_REVIEW_PROMPT.to_string()]
     );
-    assert_eq!(fs::read_to_string(&session_file).unwrap(), expected_history);
+    assert!(fs::read_to_string(&session_file).unwrap().starts_with(&expected_history));
 }
 
 #[test]

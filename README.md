@@ -65,7 +65,7 @@ Same Pi<sup>n</sup> repo, same GPT-6 Luna model (`max`), same `Hi` in a fresh se
   </tbody>
 </table>
 
-<sub>The Pi<sup>n</sup> image shows the previously published readings in the current UI, not a new measurement.</sub>
+<sub>The Pi<sup>n</sup> screenshot shows the previously published readings, not a new measurement.</sub>
 
 </details>
 
@@ -269,7 +269,7 @@ Outside Code Mode, when `pi-simple-timeout` is enabled, foreground and backgroun
 
 | Plugin | Default | Gap in bare Pi | How Pi<sup>n</sup> solves it |
 | --- | --- | --- | --- |
-| **[`pi-trim`](https://github.com/zhexusun10/pi-trim)** | Always on | System prompt repeats tool descriptions and includes Pi's own documentation index | *"Less Pi in Pi."* `aggressive` mode cuts Pi 1.9.0's default system text from **459 to 124 tokens (−73.0%)** while preserving tool schemas, `<rules>`, and your instructions. |
+| **[`pi-trim`](https://github.com/zhexusun10/pi-trim)** | Always on | System prompt repeats tool descriptions and includes Pi's own documentation index | *"Less Pi in Pi."* `aggressive` mode shortens Pi's default system prompt while preserving tool schemas, `<rules>`, and your instructions. |
 | **[`pi-continuity`](https://github.com/zhexusun10/pi-continuity)** | On | Output-limit truncations, dropped streams, and transient errors fail turns with no clean recovery | Resumes output-cap truncations, dropped streams, retry cooldowns, quota polling, empty replies, and dangling tool tails cleanly via Pi's public session boundaries—zero synthetic `"Continue"` prompts. |
 | **[`pi-goal-rail`](https://github.com/zhexusun10/pi-goal-rail)** | On | The agent can stop before verifying the result | `/goal <task>` rechecks the original requirements after the first completion claim. The loop stops after two consecutive confirmations or six rounds by default. Available in Direct and the Compile Planner. |
 | **[`pi-simple-timeout`](https://github.com/zhexusun10/pi-timeout)** | On | Models that omit timeouts can hang test suites or shell commands indefinitely | Foreground `bash` commands default to **120s**. Use `/timeout` to change the current session and the default for new sessions. Outside Code Mode, Direct, Planner and graph nodes support background Bash jobs. In the Direct or Planner composer, use `/bg` to list jobs, `/bg stop <id>` to stop one, or `/bg on` and `/bg off` to change the default for new sessions. |

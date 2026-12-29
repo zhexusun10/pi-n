@@ -8,8 +8,7 @@ export function claimPlannerDraft(drafts: ComposerDrafts, repository: string, la
   const key = landingDraftKey(repository);
   const claim = landing.claim(repository);
   const text = claim.text;
-  const attachments = [...drafts.attachments(key)];
-  drafts.clearAttachments(key, { revoke: false });
+  const attachments = drafts.takeAttachments(key);
   const images = drafts.recall(key).images;
   if (images.length) drafts.setImages(key, []);
   const destination = ComposerDrafts.viewKey();
@@ -28,8 +27,7 @@ export function claimPlannerDraft(drafts: ComposerDrafts, repository: string, la
     if (!carry && images.length) drafts.setImages(key, images);
     if (carry) {
       drafts.setImages(key, carry.recall(destination).images);
-      attachments.push(...carry.attachments(destination));
-      carry.clearAttachments(destination, { revoke: false });
+      attachments.push(...carry.takeAttachments(destination));
     }
     if (attachments.length) drafts.setAttachments(key, attachments.splice(0), { revokeReplaced: false });
   }
@@ -44,7 +42,6 @@ export function claimPlannerDraft(drafts: ComposerDrafts, repository: string, la
           // discard the user's unsent input with the provisional conversation.
           if (!transferred) restore();
         } else if (outcome === "rejected") restore(fallback);
-        else if (outcome === "unknown") claim.uncertain();
       } finally {
         claim.release();
         for (const item of attachments.splice(0)) revokePreview(item);

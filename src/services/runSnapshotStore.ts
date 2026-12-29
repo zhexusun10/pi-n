@@ -117,6 +117,19 @@ export class RunSnapshotStore {
     return this.projections.get(id) ?? (this.viewedDurable?.snapshot.runId === id ? this.viewedDurable : undefined);
   }
   latest = (id: string) => this.durable(id)?.snapshot;
+
+  /** A detached operation cannot overwrite a concurrent read. Its verified
+   * receipt may still prove ownership of a local effect if no later Run
+   * commit has revoked it. Never fall back past an evicted newer snapshot. */
+  receiptOwner(receipt: WireSnapshot, since: number) {
+    const { runId, eventCursor } = receipt;
+    if (!this.connected(since) || this.isDeleted(runId)) return;
+    const { sequence, suspended } = this.status(runId);
+    if (suspended) return;
+    const latest = this.latest(runId);
+    if (latest && latest.eventCursor >= eventCursor) return latest;
+    return sequence <= eventCursor ? receipt : undefined;
+  }
   isDeleted = (id: string) => this.deleted.has(id);
   getView = () => this.view;
   getActivity = () => this.shards.get(this.view.runId)?.activity ?? noActivity;

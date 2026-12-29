@@ -180,7 +180,7 @@ export function useConversationEdits({
           if (!await requireEditRepository()) return false;
           const delivery = await deliverExecutionInput(conversation, destination, submission,
             { literalSlash: instruction.startsWith("/") || undefined });
-          if (delivery.outcome === "unknown") return reportEditError(delivery.error);
+          if (delivery.outcome === "unknown") return reportEditError(t("请刷新对话以查看最新内容。"));
           if (delivery.outcome === "rejected") return reportEditError(delivery.message);
           const { receipt, sent } = delivery;
           if (!acceptReceipt(receipt)) return false;
@@ -282,6 +282,9 @@ export function useConversationEdits({
         if (!await requireEditRepository()) return false;
         const snapshot = await conversation.editNode({ runId, branchSequence, ...target, instruction, images });
         if (!acceptReceipt(snapshot)) return false;
+        // Queue replacements are projected directly from their receipt. They
+        // do not create a Pi branch or a selectable historical version.
+        if (target.pendingSequence !== undefined) return finishAcceptedEdit(snapshot);
         if (isInitialGoal) setGoal(body);
         if (isInitialGoal && !selectedVersion) {
           setSessionEntries([opening(snapshot, target.executionId)]);

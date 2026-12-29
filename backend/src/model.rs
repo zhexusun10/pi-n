@@ -32,10 +32,14 @@ pub(crate) use outcome::{TurnOutcome, TurnStatus};
 mod delivery;
 mod failure;
 mod feedback;
+pub(crate) use feedback::FeedbackPreview;
 mod metrics;
 mod planner_history;
 pub use delivery::{DeliveryStatus, WithdrawalScope};
-pub(crate) use delivery::{DeliveryFacts, DeliveryEvidence, DeliveryIndex, DeliveryKey, DeliveryTarget, History as DeliveryHistory, RemovedInput};
+pub(crate) use delivery::{
+    DeliveryDisplay, DeliveryEvidence, DeliveryFacts, DeliveryIndex, DeliveryKey, DeliveryProjection,
+    DeliveryRow, DeliveryTarget, History as DeliveryHistory, RemovedInput, StoppedQueueOwner,
+};
 pub use failure::{ExecutionFailure, FailureKind};
 pub(crate) use planner_history::{
     ConversationBranch, ExecutionHistoryFacts, ExecutionWindow, LogExtent, PlannerBranch, PlannerEditTarget,
@@ -106,9 +110,24 @@ pub enum WorkbenchInput {
     Prepared,
 }
 
+/// A Planner continuation owns the original dispatch, not a new prompt.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PlannerDispatch {
+    pub turn_id: uuid::Uuid,
+    pub channel: PlannerChannel,
+    pub session_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PlannerChannel { User, Prepared, Rework, Review }
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlanningSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<PlannerDispatch>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workbench_input: Option<WorkbenchInput>,
     pub planning_id: String,
@@ -1300,6 +1319,9 @@ pub enum EventKind {
         target: String,
         instruction: String,
         human: bool,
+        /// A replacement of the sole unclaimed follow-up. No Pi leaf moves.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        replaces_sequence: Option<i64>,
         /// A saved Pi invocation is not a replayable prompt. Its request_id
         /// identifies the call; this identifies the only eligible writer.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1401,6 +1423,12 @@ pub enum EventKind {
     },
     MergerStarted {
         execution: Execution,
+    },
+    /// Each validation repair is a distinct input on the same execution.
+    MergerInputBound {
+        execution_id: String,
+        turn_id: uuid::Uuid,
+        session_bytes: u64,
     },
     /// An opening on a new execution, committed alongside MergerStarted.
     /// The request is replayable but never enters a live Steer queue.

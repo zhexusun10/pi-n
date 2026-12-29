@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { enableCompileCache, flushCompileCache, registerHooks } from "node:module";
+import { enableCompileCache, flushCompileCache, getCompileCacheDir, registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { extname, join, resolve, sep } from "node:path";
@@ -271,7 +271,8 @@ export function installPiRuntimeResolver({ installationRoot = root } = {}) {
 // Resident hosts may not exit for hours. Publish imported code now so later
 // hosts can reuse it; unavailable/read-only caches must never prevent startup.
 export function flushRuntimeCompileCache() {
-  try { flushCompileCache(); } catch {}
+  if (!getCompileCacheDir()) return false;
+  try { flushCompileCache(); return true; } catch { return false; }
 }
 
 function resolvePiGitDir(piDir) {
@@ -374,7 +375,7 @@ function fastBaselineFingerprint(installationRoot = root, baseline = lock) {
 const waitBuffer = new Int32Array(new SharedArrayBuffer(4));
 const sleepSync = ms => { try { Atomics.wait(waitBuffer, 0, 0, ms); } catch {} };
 
-export function verifyRuntimeBaseline({ installationRoot = root, baseline = lock } = {}) {
+export function verifyRuntimeBaseline({ installationRoot = root, baseline = lock, cacheSourceModules = true } = {}) {
   const contextKey = process.env.PI_N_BASELINE_CONTEXT?.trim();
   const cacheRoot = process.env.PI_N_RUNTIME_CACHE_DIR;
   const result = verifyRuntimeInputs(installationRoot, baseline, contextKey, cacheRoot);
@@ -384,7 +385,7 @@ export function verifyRuntimeBaseline({ installationRoot = root, baseline = lock
   // Cold standalone processes (including ACP and its worker) otherwise each
   // flush the SDK to temporary storage on exit, delaying EOF shutdown.
   // Node still honors an explicit NODE_COMPILE_CACHE supplied by the caller.
-  if (cacheRoot || contextKey) {
+  if (cacheRoot || (contextKey && cacheSourceModules)) {
     try { enableCompileCache(cacheRoot ? join(cacheRoot, "compile") : undefined); } catch {}
   }
   return result;

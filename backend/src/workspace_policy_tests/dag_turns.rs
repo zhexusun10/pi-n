@@ -387,17 +387,31 @@ fn dag_turn_resolving_private_conflict_preserves_failed_handoff_across_restart()
         error: "source changed".into(),
     })
     .unwrap();
+    let failure = rt.state.event_cursor();
     rt.resolved("b").unwrap();
     assert!(rt.state.paused && rt.state.batch_handoff.is_some());
+    let assert_failed_delivery = |state: &Snapshot| {
+        assert!(state.run_projection().capabilities.retry_publication.allowed);
+        let outcome = state.turn_outcome(state.activity_facts());
+        assert_eq!(outcome.status, crate::model::TurnStatus::Failed);
+        assert_eq!(outcome.sequence, Some(failure));
+        assert_eq!(outcome.worker_failure, None);
+    };
+    assert_failed_delivery(&rt.state);
+    rt.store.check_replay_cuts(&rt.state, |_, replay| assert_failed_delivery(replay));
     let root = rt.root.clone();
     drop(rt);
     let mut rt = Runtime::open(&root).unwrap();
     assert_eq!(rt.state.phase, "publication_failed");
+    assert_failed_delivery(&rt.state);
     assert_eq!(
         rt.state.publication.as_ref().unwrap().error.as_deref(),
         Some("source changed")
     );
     rt.retry_publication().unwrap();
+    let in_flight = rt.state.turn_outcome(rt.state.activity_facts());
+    assert_eq!(in_flight.status, crate::model::TurnStatus::Pending);
+    assert_eq!(in_flight.sequence, None);
     assert_eq!(rt.state.publication.as_ref().unwrap().heads, pinned);
     deliver_batch(&mut rt);
     // The publication driver retires idle slots before the next dispatch.
@@ -413,6 +427,10 @@ fn dag_turn_resolving_private_conflict_preserves_failed_handoff_across_restart()
     assert!(rt.jobs().unwrap().is_empty());
     deliver_batch(&mut rt);
     assert!(source.join("resolution.txt").exists());
+    assert!(rt.jobs().unwrap().is_empty());
+    let delivered = rt.state.turn_outcome(rt.state.activity_facts());
+    assert_eq!(delivered.status, crate::model::TurnStatus::Completed);
+    assert!(delivered.sequence.is_some_and(|sequence| sequence > failure));
     rt.retire_idle_workspace_slots().unwrap();
     assert!(
         !path.exists(),
@@ -1057,6 +1075,55 @@ fn dag_turn_retry_waits_for_provisional_inputs_through_completed_nodes() {
     rt.resume_node("child").unwrap();
     let next = rt.jobs().unwrap().remove(0);
     assert_eq!(next.execution.worktree, child.execution.worktree);
+}
+
+#[test]
+fn dag_turn_manual_resolution_waits_for_the_actual_parent_result() {
+    for changed in [false, true] {
+        let plan = private_graph(&["owner", "middle", "child"], &[("owner", "middle"), ("middle", "child")]);
+        let (_temp, _source, mut rt) = adaptive(false, plan, true, 1);
+        for name in ["owner", "middle"] {
+            let mut job = rt.jobs().unwrap().remove(0);
+            prepare_private(&mut rt, &mut job);
+            finish_private(&mut rt, &job, &format!("{name}.txt"), "");
+        }
+        let head = rt.state.nodes["owner"].head.clone().unwrap();
+        let mut child = rt.jobs().unwrap().remove(0);
+        prepare_private(&mut rt, &mut child);
+        fs::write(Path::new(&child.execution.worktree).join("partial.txt"), "keep me").unwrap();
+        rt.finish(&child.execution, Err("child failure".into())).unwrap();
+        assert!(rt.jobs().unwrap().is_empty());
+
+        rt.intervene("owner", "check the input").unwrap();
+        let mut question = rt.jobs().unwrap().remove(0);
+        prepare_private(&mut rt, &mut question);
+        rt.finish(&question.execution, Err(ExecutionFailure::new(
+            FailureKind::WorkspaceConflict, "preparation conflict",
+        ))).unwrap();
+        assert!(rt.jobs().unwrap().is_empty());
+        rt.resolved("owner").unwrap();
+        rt.state = rt.store.load(&rt.state.run_id).unwrap();
+        assert_eq!(rt.state.nodes["middle"].status, "completed");
+        assert_eq!(rt.state.nodes["child"].status, "failed");
+        assert!(!rt.state.can_resume_node("child"));
+
+        let mut retry = rt.jobs().unwrap().remove(0);
+        assert_eq!(retry.execution.node, "owner");
+        prepare_private(&mut rt, &mut retry);
+        if changed {
+            finish_private(&mut rt, &retry, "new-input.txt", "changed");
+            assert_eq!(rt.state.nodes["child"].status, "dirty");
+            assert_eq!(rt.jobs().unwrap()[0].execution.node, "middle");
+        } else {
+            rt.finish(&retry.execution, Ok((head, "unchanged".into()))).unwrap();
+            assert!(rt.jobs().unwrap().is_empty());
+            assert_eq!(rt.state.nodes["child"].status, "failed");
+            rt.resume_node("child").unwrap();
+            let next = rt.jobs().unwrap().remove(0);
+            assert_eq!(next.execution.worktree, child.execution.worktree);
+            assert!(Path::new(&next.execution.worktree).join("partial.txt").exists());
+        }
+    }
 }
 
 #[test]

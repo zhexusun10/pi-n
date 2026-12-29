@@ -1,7 +1,8 @@
 //! Publication is a driver-owned worker, not a blocking scheduler turn.
-use crate::model::RunPhase;
 use super::*;
-use std::path::Path;
+
+mod worker;
+pub(super) use worker::PublicationTask;
 
 /// Choose context by the purpose of this delivery, independently of its cwd.
 /// Intermediate handoffs prepare downstream work; final publication keeps the
@@ -71,34 +72,6 @@ pub(super) fn merger_query_at_start(state: &Snapshot, execution_id: &str) -> Str
     merger_query(&historical)
 }
 
-/// Capture attempt identity before spawning. A later retry may use exactly
-/// the same heads and even the same timestamp, never the same event sequence.
-pub(super) struct PublicationTask {
-    pub(super) start: i64,
-    config: Config,
-    query: String,
-    publication: crate::model::Publication,
-}
-
-impl PublicationTask {
-    pub(super) fn capture(runtime: &Runtime, run: &str) -> Result<Self, String> {
-        let state = &runtime.state;
-        let publication = state.publication.as_ref().ok_or("Missing publication state")?;
-        Ok(Self {
-            start: runtime.publication_start(run, publication)?,
-            config: state.effective_config().ok_or("Missing config")?,
-            query: merger_query(state),
-            publication: publication.clone(),
-        })
-    }
-}
-
-#[derive(Debug)]
-pub(super) enum PublicationCommit {
-    Saved,
-    Pending(String),
-}
-
 impl Runtime {
     // Cold owner construction recovers before run_services::attach installs
     // the producer. Use the same turn transaction and seal as a live driver.
@@ -121,165 +94,8 @@ impl Runtime {
     }
 }
 
-pub(super) fn publish_batch(
-    service: &Arc<Service>,
-    root: &Path,
-    run_id: &str,
-    task: PublicationTask,
-) -> Result<PublicationCommit, String> {
-    let PublicationTask { start, config, query, publication } = task;
-    let repository = PathBuf::from(&publication.repository);
-    let (preflight, base_commit, fallback_base, source_binding) = {
-        let runtime = service.runtime.lock().map_err(|e| e.to_string())?;
-        if runtime.publication_start(run_id, &publication)? != start {
-            return Err("Stale publication worker cannot start another receipt".into());
-        }
-        // Recovery captures belonged to an older scheduler. New handoffs publish
-        // completed inputs only and retain unfinished writers in their own slots.
-        if runtime
-            .state
-            .batch_handoff
-            .as_ref()
-            .is_some_and(|handoff| !handoff.recovery_execution_ids.is_empty())
-        {
-            return Err("Unsupported batch recovery handoff format".into());
-        }
-        if let Some(layout) = runtime.publication_live_writer()? {
-            return Err(format!("Cannot publish over a live writer: {layout}"));
-        }
-        let latest = runtime.latest_source_head().to_owned();
-        let base = if !runtime.state.base.is_empty() {
-            runtime.state.base.clone()
-        } else if !latest.is_empty() {
-            latest.clone()
-        } else {
-            runtime.state.publication_base().to_owned()
-        };
-        (
-            runtime.publication_environment_input(),
-            base,
-            latest,
-            runtime.source_binding().ok_or("Missing original source binding")?,
-        )
-    };
-    let delivery = crate::graph_merge::RunDelivery::new(root, run_id, start, &publication)?;
-    let source_branch = source_binding.resolve(&repository)?;
-    let (head, descriptor) =
-        crate::process_control::with_owner(&crate::process_control::publication_owner(run_id), || {
-        let exclusions = service
-            .runtime
-            .lock()
-            .map_err(|e| e.to_string())?
-            .exclusions()?;
-        let head = crate::graph_merge::merge_graph_scoped_at(
-            &repository,
-            &publication.heads,
-            &exclusions,
-            &delivery.path,
-            source_branch.as_deref(),
-            |publication_workspace| {
-                let attempt = service
-                    .runtime
-                    .lock()
-                    .map_err(|e| e.to_string())?
-                    .state
-                    .mergers
-                    .iter()
-                    .filter(|merger| merger.node == "merger")
-                    .count()
-                    + 1;
-                crate::graph_merge::resolve_with_merger_scoped(
-                    publication_workspace,
-                    &query,
-                    &config,
-                    root,
-                    attempt,
-                    &exclusions,
-                    |event| service.commit_worker(|runtime| {
-                        if runtime.publication_start(run_id, &publication)? != start {
-                            return Err("Stale publication Merger".into());
-                        }
-                        runtime.emit(event)
-                    }),
-                )
-            },
-        )
-        .map_err(|error| super::annotate_concurrent_source_writer_error(&repository, run_id, error))?;
-        let descriptor = match preflight {
-            Ok(Some(job)) => match job.validate().and_then(|_| job.descriptor(&head)) {
-                Ok(descriptor) => Some(descriptor),
-                Err(error) => {
-                    eprintln!("[Pi^n] Result descriptor unavailable; publishing code without it: {error}");
-                    None
-                }
-            },
-            Ok(None) => None,
-            Err(error) => {
-                eprintln!("[Pi^n] Environment preflight unavailable; publishing code without it: {error}");
-                None
-            }
-        };
-        Ok::<_, String>((head, descriptor))
-    })?;
-    // Read immutable objects outside the Run mutex while publication still owns them.
-    // A plain folder's earlier base commit may have been reclaimed after a prior
-    // publication; fall back to the latest source snapshot when available.
-    let summary = crate::file_changes::compute_git_changes(&repository, &base_commit, Some(&head), "", "")
-        .or_else(|| {
-            (!fallback_base.is_empty() && fallback_base != base_commit).then(|| {
-                crate::file_changes::compute_git_changes(
-                    &repository,
-                    &fallback_base,
-                    Some(&head),
-                    "",
-                    "",
-                )
-            })?
-        })
-        .ok_or("Files delivered. Could not read the publication diff. Retry publication to finish saving the change summary.")?;
-    let mut runtime = service.runtime.lock().map_err(|e| e.to_string())?;
-    if runtime.publication_start(run_id, &publication)? != start {
-        return Err("Stale publication worker cannot commit to this Run".into());
-    }
-    eprintln!("[Pi^n] [Publication] Files installed for Run {run_id}; result {head} awaits event commit");
-    // PublicationCompleted makes the shadow eligible for every GC path. On a
-    // save error the retained journal can finish an already installed delivery.
-    crate::file_changes::persist_publication_changes(root, run_id, summary)
-        .map_err(|error| format!("Files delivered. Could not save the publication change summary. Retry publication after resolving the storage error: {error}"))?;
-    let mut events = Vec::new();
-    if let Some(descriptor) = descriptor {
-        // Git evidence alone cannot authorize native launch metadata.
-        events.push(EventKind::ResultPublished { descriptor });
-    } else {
-        delivery.ready(&publication, &head)?;
-    }
-    events.push(EventKind::PublicationCompleted { head });
-    if let Err(error) = runtime.emit_outputs(events) {
-        return Ok(PublicationCommit::Pending(format!(
-            "Run {run_id}: files installed; publication commit unknown. Restart to verify: {error}"
-        )));
-    }
-    if let Err(error) = runtime.defer_cleanup_worktrees() {
-        eprintln!("Cannot retire completed run worktrees: {error}");
-    }
-    if runtime.batch_workspaces() && runtime.state.phase != RunPhase::Completed {
-        if let Err(error) = runtime.retire_idle_workspace_slots() {
-            eprintln!("Cannot retire idle batch workspace slots: {error}");
-        }
-    }
-    let env_prune_plan = if runtime.state.phase == RunPhase::Completed {
-        runtime.plan_stale_environment_snapshot_prune()
-    } else {
-        None
-    };
-    drop(runtime);
-    RunLifecycle::prune_snapshots(env_prune_plan);
-    reclaim_source_snapshot(service, &repository);
-    Ok(PublicationCommit::Saved)
-}
-
 #[cfg(all(test, feature = "fixture"))]
-#[path = "server/publication_http_tests.rs"]
+#[path = "publication_http_tests.rs"]
 mod publication_http_tests;
 
 #[cfg(test)]
@@ -441,7 +257,7 @@ mod tests {
             );
         }
         let prompt =
-            crate::graph_merge::merger_prompt(&query, crate::graph_merge::MergerConflicts::GIT);
+            crate::graph_merge::merger_prompt(&query, false);
         assert!(prompt.contains("context, not a task to execute"));
         assert!(prompt.contains(&format!(
             "<workspace_objective>\n{query}\n</workspace_objective>"
@@ -575,15 +391,11 @@ mod tests {
         let query = merger_query(&state);
         assert_eq!(query, "Refactor login\n\n<user further request>\nKeep the old API\n\n不要修改数据库 schema\n\nPreserve the source-side validation\n</user further request>");
         assert_eq!(state.original_goal, "Refactor login");
-        let prompt =
-            crate::graph_merge::merger_prompt(&query, crate::graph_merge::MergerConflicts::GIT);
+        let prompt = crate::graph_merge::merger_prompt(&query, false);
         assert!(prompt.contains(&query));
         assert!(prompt.contains("context, not a task to execute"));
         // Node preparation still gets only its own Job.task, even in a Run with steers.
-        let node_prompt = crate::graph_merge::merger_prompt(
-            "Prepare node C",
-            crate::graph_merge::MergerConflicts::GIT,
-        );
+        let node_prompt = crate::graph_merge::merger_prompt("Prepare node C", false);
         assert!(!node_prompt.contains("<user further request>"));
         assert!(
             node_prompt.contains("<workspace_objective>\nPrepare node C\n</workspace_objective>")

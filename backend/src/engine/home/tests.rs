@@ -782,6 +782,7 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             }
         }
         let extension = crate::native::installation_root().join("backend/resources/planner.ts");
+        let attempt = Uuid::new_v4().to_string();
         let mut request = PiRequest {
             role,
             config: &config,
@@ -802,12 +803,15 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
                 test_environment: vec![("PI_CODING_AGENT_DIR", agent.to_string_lossy().into())],
                 ..Default::default()
             },
-            task: goal.into(),
+            task: if planner {
+                crate::engine::ExecutionInput::PlannerTurn { text: goal, literal_slash: false, note: None, turn_id: &attempt }
+            } else {
+                crate::engine::ExecutionInput::NodeTurn { text: goal, literal_slash: false, turn_id: &attempt }
+            },
             system_prompt: planner.then_some("HOME PLANNER POLICY"),
             images: None,
         };
         let mut started = None;
-        let attempt = Uuid::new_v4().to_string();
         assert!(planner_registration(&session).unwrap().is_none());
         let owner = match &current_execution {
             Some(id) => process_control::execution_owner(&session, "task", id),

@@ -38,6 +38,7 @@ mod first_turn;
 mod feedback;
 mod input;
 mod messaging;
+mod merger;
 mod planning;
 pub(crate) use planning::{
     PlannerIntent, PlannerTargetError, PlannerTurnKind, RevisionGate, RevisionPlan, RevisionPolicy,
@@ -46,6 +47,7 @@ mod plan;
 mod preflight;
 pub(crate) use preflight::{BatchPreflight, PreflightResult};
 mod publication;
+pub(crate) use publication::{LiveDelivery, PublicationAttempt, PublicationCommit, PublicationJob};
 mod result;
 mod review;
 mod slots;
@@ -220,6 +222,9 @@ pub struct Runtime {
     /// Waiters observe this Runtime only. Neither field is replay evidence.
     pub(crate) changes: Arc<RunChanges>,
     unconfirmed_writers: BTreeSet<String>,
+    // A lost SQLite acknowledgement outlives the worker and its driver.
+    // Only a fresh projection can resolve the exact installed attempt.
+    unconfirmed_publication: Option<(i64, String)>,
     /// Optional live subscriber for the driver's post-task Planner turns.
     pub(crate) review_output: Option<fn(&str)>,
     // Changes whenever the in-memory snapshot changes. The epoch prevents a
@@ -305,6 +310,7 @@ impl Runtime {
             planner_batch_gate: Default::default(),
             changes: Default::default(),
             unconfirmed_writers: Default::default(),
+            unconfirmed_publication: None,
             review_output: None,
             root: app.root.clone(),
             app,
@@ -338,9 +344,13 @@ impl Runtime {
             self.retire_launches();
             self.cache.replies = Default::default();
             self.disk_permits.clear();
+            self.unconfirmed_publication = None;
         }
         self.projection.state = next;
         self.unconfirmed_writers.clear();
+        if self.publication_verification().is_none() {
+            self.unconfirmed_publication = None;
+        }
         self.changes.notify();
     }
 
@@ -521,21 +531,31 @@ impl Runtime {
             }
         }
         crate::cleanup::remember_event(&self.root, &self.store, &self.state, &kind)?;
-        if let EventKind::MergerFailed {
-            execution_id,
-            error,
-            ..
-        } = &kind
-        {
-            self.store.append(
-                &mut self.projection.state,
-                EventKind::Output {
-                    execution_id: execution_id.clone(),
-                    text: format!("\nMerger failed: {error}\n"),
-                },
-            )?;
+        let diagnostic = match &kind {
+            EventKind::MergerFailed { execution_id, error, .. } => {
+                Some((execution_id.clone(), format!("\nMerger failed: {error}\n")))
+            }
+            _ => None,
+        };
+        self.fill_terminal(&mut kind, diagnostic.as_ref().map_or("", |(_, text)| text.as_str()))?;
+        if let EventKind::Failed { execution_id: Some(id), error, .. } = &kind {
+            // A late checkout denial and its scheduling barrier must replay
+            // together. Do not replace a user pause or a publication lifecycle.
+            if error.kind() == FailureKind::WorkspaceDisk && !self.state.paused
+                && !self.state.phase.owns_publication()
+            {
+                if let Some(shortage) = self.disk_permits.get(id).and_then(disk::Permit::shortage) {
+                    return self.append_committed(vec![kind, shortage.event()], None, Default::default(), None);
+                }
+            }
         }
-        let terminal = match &mut kind {
+        self.append_committed(vec![kind], None, Default::default(), diagnostic)
+    }
+
+    /// Include the staged suffix in both metrics and byte counts without
+    /// appending it separately from the terminal that owns it.
+    fn fill_terminal(&self, kind: &mut EventKind, tail: &str) -> Result<(), String> {
+        let terminal = match kind {
             EventKind::Failed {
                 execution_id: Some(id),
                 output_bytes,
@@ -569,22 +589,12 @@ impl Runtime {
                     .max(execution.output_bytes)
                     .max(execution.output.len());
                 if metrics.is_none() {
-                    *metrics = Some(self.store.terminal_metrics(&self.state.run_id, execution, *output_bytes, "")?);
+                    *metrics = Some(self.store.terminal_metrics(&self.state.run_id, execution, *output_bytes, tail)?);
                 }
             }
+            *output_bytes += tail.len();
         }
-        if let EventKind::Failed { execution_id: Some(id), error, .. } = &kind {
-            // A late checkout denial and its scheduling barrier must replay
-            // together. Do not replace a user pause or a publication lifecycle.
-            if error.kind() == FailureKind::WorkspaceDisk && !self.state.paused
-                && !self.state.phase.owns_publication()
-            {
-                if let Some(shortage) = self.disk_permits.get(id).and_then(disk::Permit::shortage) {
-                    return self.append_committed(vec![kind, shortage.event()], None, Default::default());
-                }
-            }
-        }
-        self.append_committed(vec![kind], None, Default::default())
+        Ok(())
     }
 
     pub fn emit_outputs(&mut self, events: Vec<EventKind>) -> Result<(), String> {
@@ -626,7 +636,7 @@ impl Runtime {
         }
         if events.iter().all(|kind| matches!(kind, EventKind::Output { .. })) {
             // The streaming channel has no repository or cleanup ownership.
-            return self.append_committed(events, baselines, options);
+            return self.append_committed(events, baselines, options, None);
         }
         // A durable binding is already covered by the deletion path's identity
         // reservation and live-owner check. Requiring a second permit here can
@@ -667,7 +677,7 @@ impl Runtime {
                 batch_plan_type,
             )?;
         }
-        self.append_committed(events, baselines, options)
+        self.append_committed(events, baselines, options, None)
     }
 
     /// Defer only reconstructible display data. SQLite, ownership records,
@@ -687,9 +697,14 @@ impl Runtime {
         events: Vec<EventKind>,
         baselines: Option<&mut crate::file_changes::DeferredBaselines>,
         options: crate::store::CommitOptions<'_>,
+        diagnostic: Option<(String, String)>,
     ) -> Result<(), String> {
         let events = self.with_input_decisions(events)?;
-        let events = engine::mailbox::with_delivery_evidence(&self.state, events);
+        let mut events = engine::mailbox::with_delivery_evidence(&self.state, events);
+        // Host diagnostics are transcript bytes, never Pi delivery receipts.
+        if let Some((execution_id, text)) = diagnostic {
+            events.insert(0, EventKind::Output { execution_id, text });
+        }
         let mut has_non_output = false;
         let mut targets = BTreeMap::<String, (usize, bool)>::new();
         for kind in &events {

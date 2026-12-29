@@ -269,21 +269,24 @@ fn planner_replacement_survives_unclaimed_and_claimed_restarts() {
         assert_eq!(input.request.goal, goal);
         assert_eq!(input.request.images.as_ref().unwrap()[0].data, data);
         assert_eq!(input.request.literal_slash, compiled);
-        let replay = preparation::prepare(&turn, input).unwrap();
-        let task::PlannerTask::User { text: task, literal_slash, .. } = replay.task(&turn).unwrap()
+        let mut replay = preparation::prepare(&turn, input).unwrap();
+        let replay_task = replay.task(&turn).unwrap();
+        let task::PlannerTask::User { text: task, literal_slash, .. } = &replay_task
             else { panic!("undelivered edit must prepare user input") };
-        assert_eq!(literal_slash, compiled);
+        assert_eq!(*literal_slash, compiled);
         assert!(task.contains("attachment-inputs") && task.ends_with(goal));
         assert!(!task.contains("untrusted"));
         let retried = replay.running.planning_id.clone();
         assert_eq!(replay.running.continued_from.as_ref(), Some(&reserved));
         let delivered = json!({"type":"message","id":"sent","parentId":"metadata",
-            "message":{"role":"user","content":[{"type":"text","text":task},
+            "message":{"role":"user","piNTurnId":reserved,"content":[{"type":"text","text":task},
                 {"type":"image","data":data,"mimeType":"image/png"}]}});
         after(&[startup.clone(), delivered.clone()]);
         assert!(replay.session(&turn).is_err(), "recheck before dispatch");
         after(std::slice::from_ref(&startup));
-        replay.session(&turn).unwrap();
+        replay.select_workspace(&turn).unwrap();
+        let session = replay.session(&turn).unwrap();
+        replay_task.bind_dispatch(&turn, &replay.input, &mut replay.running, session.session_bytes).unwrap();
         // This retry stops after Pi persisted its user. A second retry must
         // continue that turn rather than sending its text/images twice.
         after(&[startup, delivered]);
@@ -325,7 +328,7 @@ if (n === 3) {
     piNRunId:id,id,cwd:process.cwd()})+'\n');
   const parentId = opening ? null : JSON.parse(fs.readFileSync(session,'utf8').trim().split('\n').at(-1)).id;
   const content = opening ? [{type:'text',text:input},{type:'image',data:'AAAA',mimeType:'image/png'}] : input;
-  const row = {type:'message',id:'delivered',parentId,message:{role:'user',content,timestamp:Date.now()}};
+  const row = {type:'message',id:'delivered',parentId,message:{role:'user',piNTurnId:process.env.PI_N_FIXTURE_TURN_ID,content,timestamp:Date.now()}};
   fs.appendFileSync(session,JSON.stringify(row)+'\n');
   // The session stores an entry; the live transport publishes a turn.
   console.log(JSON.stringify({type:'message_start',message:{...row.message,id:row.id}}));

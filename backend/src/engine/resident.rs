@@ -145,6 +145,12 @@ impl LingeringWorker for ParkedHost {
             && idle()
     }
 
+    fn exited(&mut self) -> bool { ParkedHost::exited(self) }
+
+    fn finish_exited(self, checkout: &lingering::Checkout<'_, Self>) -> bool {
+        finish_exited(self, checkout).is_ok()
+    }
+
     fn evict_preserving_services(self, checkout: &lingering::Checkout<'_, Self>) -> bool {
         reclaim_agent_preserving_services(self, checkout).is_ok()
     }
@@ -179,7 +185,12 @@ fn reclaim_with_probe(
                 thread::sleep(Duration::from_millis(10));
             }
             ChildState::Running | ChildState::Unknown => {
-                checkout.restore(host);
+                if host.channels.rpc_sender.is_none() {
+                    checkout.hold_closing(host);
+                } else {
+                    // No EOF yet. A borrower can retry the retirement RPC.
+                    checkout.restore(host);
+                }
                 return Err("Cannot prove Pi exited; retaining the writer fence".into());
             }
         }

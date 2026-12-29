@@ -693,7 +693,7 @@ mod tests {
 
         // 2. Inserting `mid` between `a` and `b` + modifying `a` prunes `a -> b`,
         //    emits live W304 rerun risk, writes graph_path, persists
-        //    PlannerPreviewProgress, and fires on_graph_preview synchronously.
+        //    PlannerPreviewProgress.
         let ok = execute_edit_graph(
             &session,
             compiler::GraphPatch {

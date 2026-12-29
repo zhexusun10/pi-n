@@ -24,9 +24,10 @@ pub enum ExecutionInput<'a> {
     /// One logical node turn can outlive multiple worker attempts.
     NodeTurn { text: &'a str, literal_slash: bool, turn_id: &'a str },
     /// User input and model-only guidance have separate provenance.
-    PlannerRework { text: &'a str, literal_slash: bool, note: &'a str },
+    PlannerTurn { text: &'a str, literal_slash: bool, note: Option<&'a str>, turn_id: &'a str },
+    MergerTurn { text: &'a str, literal_slash: bool, turn_id: &'a str },
     /// Entirely host-authored. Never a user command or an editable turn.
-    PlannerReview { text: &'a str },
+    PlannerReview { text: &'a str, turn_id: &'a str },
     Feedback { text: &'a str, delivery_id: &'a str, turn_id: &'a str },
     Continue,
 }
@@ -70,8 +71,10 @@ commands! {
     // One frame seals the Direct resident's queue reservation and supplies
     // the immutable turn. No gate-open interval precedes the real prompt.
     ReservedNodeTurn => "reservedNodeTurn" { reservation_id: uuid => "reservationId", text: text => "text", literal: flag => "literal", turn_id: uuid => "turnId" },
-    PlannerRework => "plannerRework" { text: text => "text", literal: flag => "literal", note: note => "note", request_id: queueId => "requestId" },
-    PlannerReview => "plannerReview" { text: note => "text" },
+    PlannerTurn => "plannerTurn" { text: text => "text", literal: flag => "literal", note: text => "note", turn_id: uuid => "turnId" },
+    PlannerRework => "plannerRework" { text: text => "text", literal: flag => "literal", note: note => "note", request_id: uuid => "requestId" },
+    PlannerReview => "plannerReview" { text: note => "text", turn_id: uuid => "turnId" },
+    MergerTurn => "mergerTurn" { text: text => "text", literal: flag => "literal", turn_id: uuid => "turnId" },
     Feedback => "feedback" { text: text => "text", delivery_id: uuid => "deliveryId", turn_id: uuid => "turnId" },
     Continue => "continue" {},
     Queue => "queue" { text: text => "text", literal: flag => "literal", request_id: uuid => "requestId", planner: flag => "planner" },

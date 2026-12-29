@@ -101,7 +101,9 @@ fn drain_revision(
             RevisionGate::WaitForPublication => {
                 // Files may already be installed even though the final
                 // SQLite commit is unconfirmed. No worker remains to wake us.
-                if !lifecycle.service.driving.load(Ordering::SeqCst) {
+                if runtime.publication_verification().is_some()
+                    || !lifecycle.service.driving.load(Ordering::SeqCst)
+                {
                     return Err(ApiError::conflict(
                         "Publication outcome is unconfirmed; restart to verify it before revising the graph",
                     ));

@@ -52,16 +52,7 @@ fn decide(
         .values()
         .filter(|s| s.status == "running")
         .count();
-    let live: BTreeSet<_> = state
-        .executions
-        .iter()
-        .filter(|e| e.status == "running")
-        .map(|e| e.node.as_str())
-        // A composition Merger owns its node until it settles. A concurrent
-        // retry must neither take that slot twice nor write the same input.
-        .chain(state.mergers.iter().filter(|e| e.status == "running")
-            .filter_map(|e| e.node.strip_prefix("merge:")))
-        .collect();
+    let live = state.occupied_nodes();
     let inputs = DependencyIndex::parents(&state.graph);
     // A post-delivery conversation is not a new evaluation of the graph.
     // Cut its incoming edges for readiness, failure propagation and binding.

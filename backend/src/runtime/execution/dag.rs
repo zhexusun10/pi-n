@@ -220,7 +220,7 @@ impl Runtime {
             }
             Selection::Batch(batch) => batch,
         };
-        let mut events = Vec::new();
+        let mut admission = None;
         let outcome = if batch.has_private() {
             if !self.private_recovery_available(&batch.window.ready)? {
                 return Ok(DagPass::Wait);
@@ -235,10 +235,9 @@ impl Runtime {
                 slot,
             ) {
                 Ok(preflight::Availability::Ready(prepared)) => {
-                    events = prepared;
-                    ProbeResult::Ready {
-                        limited: slot.budget.as_ref().is_some_and(|budget| budget.limited),
-                    }
+                    let limited = prepared.budget.limited;
+                    admission = Some(prepared);
+                    ProbeResult::Ready { limited }
                 }
                 Ok(preflight::Availability::Fallback(fallback)) => ProbeResult::Fallback(fallback),
                 Ok(preflight::Availability::Pending) => slot.pending_dag(),
@@ -261,6 +260,10 @@ impl Runtime {
             Err(_) if self.active() => return Ok(DagPass::Wait),
             result => result?,
         };
+        let (mut events, budget, pinned_source) = match admission {
+            Some(quote) => (quote.events, Some(quote.budget), quote.pinned_source),
+            None => (Vec::new(), None, None),
+        };
         if !batch::publishing(&self.state) {
             events.push(EventKind::ExecutionBatchStarted {
                 nodes: ready.iter().map(|n| n.id.clone()).collect(),
@@ -273,7 +276,7 @@ impl Runtime {
                 resumed: !batch.capture,
             });
         }
-        if let Some(source) = slot.pinned_source.take() {
+        if let Some(source) = pinned_source {
             self.remember_source(&self.state.run_id, &repository)?;
             self.record_source_snapshot(&mut events, source)?;
         }
@@ -285,7 +288,7 @@ impl Runtime {
             dependencies: batch.window.parents,
             resolved_repository: repository,
             placement: Placement::Dag(batch.private),
-            budget: slot.budget.take(),
+            budget,
         }))
     }
 }

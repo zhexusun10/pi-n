@@ -1,13 +1,12 @@
 import type { ChatMessage, Snapshot } from "../types";
 import { isExecutionSteer, requestKey } from "./steerRecords";
 import { createUuid } from "./uuid";
-import { inactiveConversationExecutions } from "./runPhase";
 
 export { isExecutionSteer, requestKey };
 
 /** A new turn cannot also be a receipt, log cursor or occurrence of the old one. */
 const deliveryFields = ["plannerSteerId", "plannerAttemptId", "plannerSteerStatus", "plannerSteerError", "steerRequestId",
-  "executionId", "userTurnOffset", "piMessageTimestamp", "plannerSource", "delivery", "pendingExecution"] as const;
+  "executionId", "userTurnOffset", "piMessageTimestamp", "plannerSource", "delivery", "pendingExecution", "pendingSequence"] as const;
 
 export function withoutSteerIdentity(message: ChatMessage): ChatMessage {
   if (!deliveryFields.some(key => key in message)) return message;
@@ -26,17 +25,11 @@ export function plannerSteerOwner(send: { recorded: boolean; status?: string }):
   return send.recorded && send.status === "failed" ? "composer" : "pending";
 }
 
-/** Select the current attempt in each role independently. A literal node
- * called "merger" can have the same wire name as a publication Merger. */
-export function executionQueueKind(snapshot: Snapshot, node: string, id: string) {
-  if (inactiveConversationExecutions(snapshot).has(id)) return;
-  const owns = (items: Snapshot["executions"] = []) => {
-    for (let i = items.length - 1; i >= 0; i--) if (items[i].node === node) return items[i].id === id;
-    return false;
-  };
-  const worker = owns(snapshot.executions);
-  if (worker === owns(snapshot.mergers)) return;
-  return worker ? "node" : "merger";
+/** A late HTTP reply carries the text, not permission to install it in a
+ * newer revision. Only the current projection can bind this exact claim. */
+export function ownsStoppedDraft(snapshot: Snapshot, node: string, id: string, requestId: string, merger?: boolean) {
+  return snapshot.deliveryFacts?.stoppedQueues.some(owner => owner.executionId === id && owner.node === node &&
+    owner.recoveredBy === requestId && (merger === undefined || owner.merger === merger)) === true;
 }
 
 export function sameImages(first: ChatMessage["images"], second: ChatMessage["images"]): boolean {

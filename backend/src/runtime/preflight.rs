@@ -59,7 +59,7 @@ struct Request {
 }
 
 enum Prepared {
-    Ready(Vec<EventKind>, disk::Budget, Option<workspace::RunSource>),
+    Ready(PrivateAdmission),
     // The private source is immutable now. Shared workers can run during
     // native initialization without entering the private checkout's inputs.
     Sealed(Vec<EventKind>, workspace::RunSource),
@@ -67,6 +67,14 @@ enum Prepared {
 }
 
 type Events = Result<Prepared, String>;
+
+/// A quote can only reach the batch that consumed its events. In particular,
+/// a rejected batch cannot leave its budget or source on the next pass.
+pub(super) struct PrivateAdmission {
+    pub events: Vec<EventKind>,
+    pub budget: disk::Budget,
+    pub pinned_source: Option<workspace::RunSource>,
+}
 
 // Only the freshly allocated UUID manifest belongs to this preparation. Blobs
 // and launch records are content-addressed and may be shared with older inputs.
@@ -106,7 +114,9 @@ pub(crate) struct PreflightWork(Arc<Request>);
 
 pub(crate) struct PreflightResult {
     request: Arc<Request>,
-    result: Events,
+    // A worker panic halts the driver; an ordinary probe error can fall back.
+    // Both still return the exact flight identity, including during drain.
+    result: Result<Events, &'static str>,
     provisional: Unclaimed,
 }
 
@@ -116,15 +126,26 @@ impl PreflightWork {
     }
 
     fn execute(self, background: bool) -> PreflightResult {
+        self.execute_with(|request, provisional| request.execute(provisional, background))
+    }
+
+    fn execute_with(
+        self, run: impl FnOnce(&Request, &mut Option<ProvisionalVersion>) -> Events,
+    ) -> PreflightResult {
+        // The guard lives outside the unwind boundary. No baseline can
+        // commit on this thread, so even a failed worker can return it.
         let mut provisional = Unclaimed::default();
-        let started = std::time::Instant::now();
-        let result = self.0.execute(&mut provisional.0, background);
-        if trace_enabled() {
-            eprintln!(
-                "[Pi^n] [Dispatch] run={} preflight_us={} ok={}",
-                self.0.run, started.elapsed().as_micros(), result.is_ok()
-            );
-        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let started = std::time::Instant::now();
+            let result = run(&self.0, &mut provisional.0);
+            if trace_enabled() {
+                eprintln!(
+                    "[Pi^n] [Dispatch] run={} preflight_us={} ok={}",
+                    self.0.run, started.elapsed().as_micros(), result.is_ok()
+                );
+            }
+            result
+        })).map_err(|_| "Private workspace preflight panicked");
         PreflightResult { request: self.0, result, provisional }
     }
 }
@@ -216,7 +237,7 @@ impl Request {
             };
         }
         let pinned_source = self.pin(policy)?;
-        Ok(Prepared::Ready(events, budget, pinned_source))
+        Ok(Prepared::Ready(PrivateAdmission { events, budget, pinned_source }))
     }
 }
 
@@ -233,8 +254,8 @@ enum Stage {
 pub(crate) struct BatchPreflight {
     stage: Stage,
     active: Vec<Arc<Request>>,
-    pub(super) budget: Option<disk::Budget>,
-    pub(super) pinned_source: Option<workspace::RunSource>,
+    // Keep filesystem cleanup outside the Run lock, even when a pass
+    // returns before it reaches the batch transaction.
     provisional: Unclaimed,
 }
 
@@ -242,10 +263,7 @@ impl BatchPreflight {
     pub(super) fn inline() -> Self {
         Self {
             stage: Stage::Inline,
-            active: Vec::new(),
-            budget: None,
-            pinned_source: None,
-            provisional: Unclaimed::default(),
+            ..Self::default()
         }
     }
 
@@ -257,17 +275,11 @@ impl BatchPreflight {
         }
     }
 
-    fn discard_unclaimed(&mut self) {
-        self.budget = None;
-        self.pinned_source = None;
-        self.provisional = Unclaimed::default();
-    }
-
     pub(super) fn capturing(&self) -> bool {
         self.active.iter().any(|request| request.owns_source())
     }
 
-    pub(super) fn busy(&self) -> bool {
+    pub(crate) fn busy(&self) -> bool {
         !self.active.is_empty()
     }
 
@@ -357,37 +369,54 @@ impl BatchPreflight {
     /// End the admission pass outside the Run lock. A pause or Planner hold
     /// can skip consumption entirely: drop the prepared result (including
     /// its disk lease) and any unclaimed version before the driver waits.
-    pub(crate) fn take_background(&mut self) -> Option<PreflightWork> {
-        self.discard_unclaimed();
+    pub(crate) fn finish_pass(&mut self) -> Option<PendingProbe<'_>> {
+        self.provisional = Unclaimed::default();
         let Stage::Requested(request) = std::mem::take(&mut self.stage) else { return None };
-        self.active.push(Arc::clone(&request));
-        Some(PreflightWork(request))
+        Some(PendingProbe { request, active: &mut self.active })
     }
 
-    pub(crate) fn receive(&mut self, completed: PreflightResult) {
-        let Some(index) = self.active.iter().position(|active| Arc::ptr_eq(active, &completed.request)) else {
-            // A result from another dispatch loop has no reservation here.
-            return;
-        };
+    #[cfg(all(test, feature = "fixture"))]
+    pub(crate) fn take_background(&mut self) -> Option<PreflightWork> {
+        Some(self.finish_pass()?.launch(Ok).unwrap())
+    }
+
+    pub(crate) fn receive(&mut self, completed: PreflightResult) -> Result<(), String> {
+        let index = self.active.iter().position(|active| Arc::ptr_eq(active, &completed.request))
+            .ok_or("Unexpected private preflight completion")?;
         self.active.swap_remove(index);
-        // A pause, Planner hold or drain may have skipped consumption of
-        // the previous result. Its unclaimed version drops on replacement.
-        self.discard_unclaimed();
-        self.stage = Stage::Prepared(completed.request, completed.result);
+        self.stage = Stage::Prepared(completed.request, completed.result?);
         self.provisional = completed.provisional;
+        Ok(())
     }
 
     #[cfg(all(test, feature = "fixture"))]
     pub(crate) fn run_pending(&mut self) -> bool {
         let Some(work) = self.take_background() else { return false };
-        self.receive(work.execute(false));
+        self.receive(work.execute(false)).unwrap();
         true
+    }
+}
+
+/// A request is not a flight until the worker was successfully started.
+/// Dropping this offer (for example on halt) leaves no outstanding owner.
+pub(crate) struct PendingProbe<'a> {
+    request: Arc<Request>,
+    active: &'a mut Vec<Arc<Request>>,
+}
+
+impl PendingProbe<'_> {
+    pub(crate) fn launch<T>(
+        self, start: impl FnOnce(PreflightWork) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let started = start(PreflightWork(Arc::clone(&self.request)))?;
+        self.active.push(self.request);
+        Ok(started)
     }
 }
 
 pub(super) enum Availability {
     Pending,
-    Ready(Vec<EventKind>),
+    Ready(PrivateAdmission),
     Fallback(dag::Fallback),
 }
 
@@ -462,7 +491,6 @@ impl Runtime {
                 if let Err(error) = result {
                     eprintln!("[Pi^n] [Dispatch] Deferring private work: {error}");
                 }
-                slot.discard_unclaimed();
                 return Ok(Availability::Fallback(fallback));
             }
         }
@@ -483,11 +511,7 @@ impl Runtime {
                     slot,
                 )
             }
-            Prepared::Ready(events, budget, pinned_source) => {
-                slot.budget = Some(budget);
-                slot.pinned_source = pinned_source;
-                Ok(Availability::Ready(events))
-            }
+            Prepared::Ready(admission) => Ok(Availability::Ready(admission)),
             Prepared::Deferred(shortage) => {
                 // Let active siblings drain and release their reservations.
                 // Never switch a private node to source to fit the budget.
@@ -548,6 +572,32 @@ mod ownership_tests {
     }
 
     #[test]
+    fn preflight_start_failure_and_panic_leave_no_phantom_flights() {
+        let (temp, mut rt, _, mut probes) = queued();
+        let rejected = probes.finish_pass().unwrap().launch(|_| {
+            Err::<(), _>(std::io::Error::other("no worker thread"))
+        });
+        assert!(rejected.is_err());
+        assert!(!probes.busy() && !probes.capturing());
+
+        assert!(rt.driver_pass(false, &mut probes).jobs.is_empty());
+        let work = probes.take_background().unwrap();
+        let path = temp.path().join("worker-version");
+        let result = work.execute_with(|_, version| {
+            fs::write(&path, "unclaimed").unwrap();
+            *version = Some(ProvisionalVersion {
+                root: temp.path().to_owned(), path: path.clone(), id: "worker".into(),
+            });
+            panic!("interrupted after preparation");
+        });
+        assert!(probes.busy(), "only the original driver may consume a flight");
+        assert!(probes.receive(result).unwrap_err().contains("panicked"));
+        assert!(!probes.busy() && !probes.capturing());
+        assert!(!path.exists());
+        assert!(probes.finish_pass().is_none());
+    }
+
+    #[test]
     fn only_the_original_probe_can_replace_an_unclaimed_baseline() {
         let (temp, mut rt, _, mut probes) = queued();
         let active = probes.take_background().unwrap();
@@ -566,15 +616,15 @@ mod ownership_tests {
         };
         // The last pass was interrupted before it consumed this version.
         probes.provisional = version("previous");
-        probes.receive(PreflightResult {
-            request: foreign.0, result: Err("foreign".into()), provisional: version("foreign"),
-        });
+        assert!(probes.receive(PreflightResult {
+            request: foreign.0, result: Ok(Err("foreign".into())), provisional: version("foreign"),
+        }).is_err());
         assert!(probes.busy());
         assert!(temp.path().join("previous").exists());
         assert!(!temp.path().join("foreign").exists());
         probes.receive(PreflightResult {
-            request: active.0, result: Err("current".into()), provisional: version("current"),
-        });
+            request: active.0, result: Ok(Err("current".into())), provisional: version("current"),
+        }).unwrap();
         assert!(!probes.busy());
         assert!(!temp.path().join("previous").exists());
         assert!(temp.path().join("current").exists());
@@ -597,7 +647,7 @@ mod ownership_tests {
             assert!(stale.capturing && stale.preparing.contains("first"));
             assert!(stale.reserved.is_empty() && stale.sealed.is_empty());
         }
-        probes.receive(task.run_background());
+        probes.receive(task.run_background()).unwrap();
         let completed = probes.dag_probes(&rt.state, rt.epoch, normal, &nodes);
         let quote = completed.quote.unwrap();
         assert!(quote.selected.contains("first") && quote.alternatives.contains("next"));

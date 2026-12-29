@@ -64,6 +64,23 @@ saved-session pool enforce their own admission rules.
    interval, even when no worker is visible in resident status. An EOF
    request, timeout or failed process query cannot release the writer.
    Without confirmed exit, keep the child and its non-reusable slot.
+
+   Only **parked** intervals spend the idle budget. A **checked-out**
+   writer still blocks replacement but belongs to the borrower. Enqueue
+   makes it **active**; rollback restores its original place in the idle
+   queue. Full cleanup can revoke the checkout before either transition.
+   Checking the soft limit and moving a parked interval to closing are one
+   operation under the pool lock. Concurrent sweeps cannot both spend the
+   same excess slot. Closing no longer counts against the target, but still
+   blocks a second writer and remains subject to deletion. After EOF it
+   accepts neither commands nor another eviction. A failed query before EOF
+   leaves the retirement channel available for a retry. Maintenance or the
+   next claim can complete a close on positive child exit evidence.
+
+   A copied interval pointer only lets a borrower wait for the worker.
+   Recheck the exact registration after acquiring it and after any pending
+   rollback. A replacement with the same Run and session IDs does not
+   authorize work on the detached worker.
 4. A refused prepared call returns its existing delegation without invoking
    the handler again. A refused ordinary reservation publishes a rollback
    barrier before scheduling IPC. The rollback worker or the first borrower
@@ -130,6 +147,9 @@ not a delivery assertion.
 | Switch projects before a plugin's provisional view is promoted | Return the latest unsent text, images and files to the original project, not the currently visible composer | [Landing drafts](../../scripts/landing-draft.test.ts), `a detached plugin` |
 | Navigate A → B → A under cache pressure | A consumes its original launch once. B retains its writer and HTTP counter. | HTTP, `A B A navigation` |
 | Edit while an active, parked or retired parent serves requests | Old inference cancelled, fresh session context, same parent PID and increasing parent or child HTTP counter until Run deletion | HTTP, `Direct history edit preserves` |
+| A writer is checked out while another settles | Keep all idle slots available and preserve the original LRU order on rollback | [Pool](../../backend/src/engine/lingering.rs), `checked_out_writer_blocks_replacement` |
+| Settlement and maintenance overlap | Reserve one close per excess agent; keep its session fenced until exit | [Pool](../../backend/src/engine/lingering.rs), `overlapping_pressure_passes` |
+| Reopen a session while a command waits for its old worker | The waiter cannot run on the removed interval or its replacement | [Pool](../../backend/src/engine/lingering.rs), `waiting_command_cannot_borrow` |
 | Delete during LRU shutdown | Child born at EOF cannot be retained after deletion | HTTP, `LRU cannot publish` |
 | Child status fails before or after EOF | Original child stays fenced and revocable, never classified as a service | [Host](../../backend/src/engine/resident/tests.rs), `an_unknown_exit` |
 | Active writer stalls during an edit | No second writer or process-tree signal | [Processes](../../backend/src/process_control.rs), `session_edit_timeout` |

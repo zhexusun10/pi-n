@@ -1,6 +1,6 @@
 import { t, localizeError } from "../../../i18n";
 import type { GraphEvent, RuntimeActivity, Snapshot } from "../../../types";
-import type { PlannerSteerRow } from "../../../services/plannerSteers";
+import type { SteerDisplayStatus } from "../../../services/plannerSteers";
 
 export function diskPauseText(events: GraphEvent[]): string | undefined {
   for (let i = events.length - 1; i >= 0; i--) {
@@ -30,19 +30,16 @@ export function checkoutSpaceErrorText(nodes: Snapshot["nodes"]): string | undef
   }
 }
 
-export function plannerSteerLabel(row: PlannerSteerRow): string | undefined {
-  switch (row.status) {
-    case "submitting": return t("正在提交消息…");
-    case "submitted": return t("已提交，等待 Planner 确认…");
-    case "queued": return undefined; // The bubble toolbar owns the queued indicator.
-    case "accepted": return t("Planner 已接收，等待处理");
-    case "consumed": return t("Planner 已取出，正在显示对话…");
+export function steerLabel(owner: "planner" | "execution", status: SteerDisplayStatus, error?: string) {
+  const planner = owner === "planner";
+  switch (status) {
+    case "submitting": return planner ? t("正在提交消息…") : undefined;
+    case "submitted": return planner ? t("已提交，等待 Planner 确认…") : undefined;
+    case "accepted": return planner ? t("Planner 已接收，等待处理") : t("Agent 已接收，等待处理");
+    case "consumed": return planner ? t("Planner 已取出，正在显示对话…") : undefined;
     case "handled": return t("已由扩展处理，未必进入对话");
-    case "failed": return row.error ? t("提交失败：{0}", localizeError(row.error)) : t("提交失败");
-    case "unknown": return t("送达状态未知；请检查对话后再重试");
-    // A newer backend may report a state this build does not name yet; never
-    // leave the status line silently blank.
-    default: return t("送达状态未知；请检查对话后再重试");
+    case "failed": return error ? t("提交失败：{0}", localizeError(error)) : t("提交失败");
+    default: return undefined;
   }
 }
 

@@ -1,10 +1,10 @@
-//! One file-order Pi topology for conversation forks and verified edits.
-//! Only selection projects user text; commit parses just the drained suffix.
+//! Pin and verify Pi writers for edits. Only selection projects user text;
+//! commit parses just the drained suffix.
 use super::*;
-use serde::de::{self, DeserializeSeed};
+use super::entry::{Message, Projection, Row};
+use super::topology::Topology;
 use sha1_checked::{Digest, Sha1};
 use std::{
-    borrow::Cow,
     collections::BTreeMap,
     io::{BufRead, BufReader, Read},
     sync::Arc,
@@ -51,50 +51,6 @@ pub(super) struct SessionFile {
     pub inherited_count: Option<u64>,
 }
 
-/// Conversation exports can borrow IDs from their input. Streaming edits
-/// share each decoded ID between the forward lookup and file-order links.
-#[derive(Default)]
-pub(super) struct Topology<Id> {
-    positions: HashMap<Id, usize>,
-    pub entries: Vec<Entry<Id>>,
-}
-
-pub(super) struct Entry<Id> {
-    pub id: Id,
-    pub parent: Option<usize>,
-    pub active: bool,
-}
-
-impl<Id: std::borrow::Borrow<str> + Clone + Eq + std::hash::Hash> Topology<Id> {
-    pub fn push(&mut self, kind: &str, id: Id, parent: Option<&str>) -> Result<(), String> {
-        if kind.is_empty() || kind == "session" || id.borrow().is_empty() {
-            return Err("Invalid Pi session entry".into());
-        }
-        // Only explicit null starts a path. Resolve before inserting to
-        // exclude self-links, cycles and links outside a copied prefix.
-        let parent = parent
-            .map(|id| self.positions.get(id).copied().ok_or("Pi session contains a missing parent"))
-            .transpose()?;
-        if self.positions.insert(id.clone(), self.entries.len()).is_some() {
-            return Err("Pi session contains duplicate entry identities".into());
-        }
-        self.entries.push(Entry { id, parent, active: false });
-        Ok(())
-    }
-
-    pub fn mark_active(&mut self) {
-        // Appended progress may have switched branches since selection.
-        for entry in &mut self.entries {
-            entry.active = false;
-        }
-        let mut cursor = self.entries.len().checked_sub(1);
-        while let Some(index) = cursor {
-            self.entries[index].active = true;
-            cursor = self.entries[index].parent;
-        }
-    }
-}
-
 #[derive(Default)]
 pub(super) struct WriterIndex {
     pub topology: Topology<Arc<str>>,
@@ -114,8 +70,6 @@ pub(super) struct EditTree {
     pub prefix: Option<History>,
     pub index: WriterIndex,
     pub users: BTreeMap<usize, User>,
-    // Native inputs are ancestors of editable users, never edit candidates.
-    pub custom_turns: HashSet<usize>,
     body: Sha1,
     pub handle: fs::File,
     pub len: u64,
@@ -132,191 +86,6 @@ pub(super) enum ReadFor<'a> {
     Commit(&'a SessionPin, WriterIndex),
 }
 
-#[derive(Default)]
-pub(crate) struct Row<'a> {
-    id: Option<Cow<'a, str>>,
-    parent: Option<Option<Cow<'a, str>>>,
-    kind: Option<Cow<'a, str>>,
-    timestamp: Option<Cow<'a, str>>,
-    message: Option<Message<'a>>,
-    custom_turn: Option<Cow<'a, str>>,
-}
-
-impl<'a> Row<'a> {
-    pub(super) fn parse(line: &'a str, messages: bool) -> Result<Self, String> {
-        let mut row = Self::default();
-        let mut json = serde_json::Deserializer::from_str(line);
-        Pick::Row(&mut row, messages)
-            .deserialize(&mut json)
-            .and_then(|_| json.end())
-            .map_err(|_| "Invalid Pi session entry")?;
-        if row.custom_turn.is_some() {
-            if row.kind.as_deref() != Some("custom_message") || row.message.is_some() {
-                return Err("Misplaced Pi custom turn receipt".into());
-            }
-            validate_custom_message(line)?;
-        }
-        Ok(row)
-    }
-
-    pub(super) fn is_custom_turn(&self) -> bool {
-        self.custom_turn.is_some()
-    }
-
-    pub fn role(&self) -> Option<&str> {
-        if self.kind.as_deref() != Some("message") {
-            return None;
-        }
-        self.message.as_ref()?.role.as_deref()
-    }
-
-    fn verify_turn(&self, expected: TurnReceipt<'_>) -> Result<(), String> {
-        if let Some(id) = self.custom_turn.as_deref() {
-            if expected != TurnReceipt::NativeNode(id) {
-                return Err("Pi custom receipt does not match the bound turn".into());
-            }
-            return Ok(());
-        }
-        let expected = match expected {
-            TurnReceipt::NativeNode(id) => TurnReceipt::Node(id),
-            other => other,
-        };
-        let message = self.message.as_ref().ok_or(CHANGED)?;
-        let receipt = match (message.turn.as_deref(), message.feedback.as_deref()) {
-            (Some(id), None) => Some(TurnReceipt::Node(id)),
-            (None, Some(id)) => Some(TurnReceipt::Feedback(id)),
-            _ => None,
-        };
-        if self.role() != Some("user") || self.id.as_deref().is_none_or(str::is_empty)
-            || message.invalid_receipt || message.request.is_some() || message.planner_context.is_some()
-            || receipt != Some(expected)
-        {
-            return Err("Pi user receipt does not match the bound turn".into());
-        }
-        Ok(())
-    }
-}
-
-/// Both channels use the same proof after positioning the writer at its
-/// dispatch boundary. The first opening must be unique and an ancestor of
-/// the current tip. A later steer is not another opening.
-pub(crate) fn turn_receipt(
-    reader: &mut impl BufRead,
-    expected: Option<TurnReceipt<'_>>,
-) -> Result<bool, String> {
-    let mut line = String::new();
-    let mut suffix = Topology::<Arc<str>>::default();
-    while let Some(row) = read_session_entry(reader, &mut line)? {
-        let first = suffix.entries.is_empty();
-        if first {
-            if row.role() != Some("user") && row.custom_turn.is_none() {
-                let entry = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-                if startup_metadata(&entry) { continue; }
-                return Err("Unexpected Pi activity after the input boundary".into());
-            }
-            let Some(expected) = expected else { return Ok(true) };
-            row.verify_turn(expected)?;
-        } else if row.custom_turn.is_some()
-            || row.message.as_ref().is_some_and(|m| m.turn.is_some() || m.feedback.is_some())
-        {
-            return Err("Multiple Pi opening receipts after the input boundary".into());
-        }
-        // The receipt's parent can predate the cursor. A later branch to
-        // that prefix cannot prove delivery on the active conversation.
-        let parent = row.parent.ok_or("Missing Pi session parent")?;
-        suffix.push(
-            row.kind.as_deref().ok_or(CHANGED)?,
-            Arc::from(row.id.as_deref().ok_or(CHANGED)?),
-            if first { None } else { parent.as_deref() },
-        )?;
-    }
-    if suffix.entries.is_empty() { return Ok(false); }
-    suffix.mark_active();
-    if !suffix.entries[0].active {
-        return Err("The Pi turn receipt is no longer on the active branch".into());
-    }
-    Ok(true)
-}
-
-fn validate_custom_message(line: &str) -> Result<(), String> {
-    let message: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
-    if message["customType"].as_str().is_none_or(str::is_empty)
-        || !message["display"].is_boolean()
-        || !(message["content"].is_string() || message["content"].is_array())
-    {
-        return Err("Invalid Pi custom message".into());
-    }
-    Ok(())
-}
-
-/// A triggered Pi custom message has no user row. Unlike ordinary extension
-/// metadata it can establish a conversation, but only with a prepared
-/// admission and an assistant response on the same active branch.
-pub(crate) fn planner_input_received(reader: &mut impl BufRead, prepared: bool) -> Result<bool, String> {
-    let mut line = String::new();
-    let mut user = false;
-    let mut tree = Topology::<Arc<str>>::default();
-    #[derive(Clone, Copy)]
-    enum Evidence { Empty, Custom, Confirmed }
-    let mut inputs = Vec::new();
-    while let Some(row) = read_session_entry(reader, &mut line)? {
-        user |= row.role() == Some("user");
-        if !prepared { continue; }
-        let kind = row.kind.as_deref().ok_or(CHANGED)?;
-        tree.push(kind, Arc::from(row.id.as_deref().ok_or(CHANGED)?),
-            row.parent.as_ref().ok_or("Missing Pi session parent")?.as_deref())?;
-        let prior = tree.entries.last().and_then(|entry| entry.parent)
-            .map_or(Evidence::Empty, |parent| inputs[parent]);
-        let evidence = match (prior, row.role(), kind) {
-            (_, Some("user"), _) | (Evidence::Custom, Some("assistant"), _) => Evidence::Confirmed,
-            (Evidence::Empty, _, "custom_message") => {
-                validate_custom_message(&line)?;
-                Evidence::Custom
-            }
-            _ => prior,
-        };
-        inputs.push(evidence);
-    }
-    if !prepared { return Ok(user); }
-    Ok(matches!(inputs.last(), Some(Evidence::Confirmed)))
-}
-
-/// Feedback and Planner recovery need complete records, not a DOM of every
-/// tool result and image. Only tree readers require a full parent chain.
-pub(crate) fn read_session_entry<'a>(
-    reader: &mut impl BufRead,
-    line: &'a mut String,
-) -> Result<Option<Row<'a>>, String> {
-    line.clear();
-    if reader.read_line(line).map_err(|e| e.to_string())? == 0 {
-        return Ok(None);
-    }
-    if !line.ends_with('\n') {
-        return Err("Incomplete Pi session entry".into());
-    }
-    let row = Row::parse(line, true)?;
-    if matches!(row.kind.as_deref(), None | Some("" | "session"))
-        || row.id.as_deref().is_none_or(str::is_empty)
-        || (row.kind.as_deref() == Some("message") && row.role().is_none_or(str::is_empty))
-    {
-        return Err("Invalid Pi session entry".into());
-    }
-    Ok(Some(row))
-}
-
-#[derive(Default)]
-struct Message<'a> {
-    role: Option<Cow<'a, str>>,
-    parts: Option<Vec<Cow<'a, str>>>,
-    timestamp: Option<u64>,
-    request: Option<Cow<'a, str>>,
-    feedback: Option<Cow<'a, str>>,
-    turn: Option<Cow<'a, str>>,
-    invalid_receipt: bool,
-    planner_context: Option<crate::session_metadata::PlannerContext>,
-    goal: bool,
-}
-
 impl Message<'_> {
     // This is a retention proof, not a text search. Every persisted user
     // must agree with an earlier delivery in order, including its identity.
@@ -325,11 +94,6 @@ impl Message<'_> {
         id: &str,
         delivered: &mut std::slice::Iter<'_, ExecutionUser>,
     ) -> Result<(), String> {
-        match self.role.as_deref() {
-            Some("user") => {}
-            None | Some("") => return Err(CHANGED.into()),
-            _ => return Ok(()),
-        }
         let expected = delivered.next().ok_or(CHANGED)?;
         let user = self.project(expected.session_text(), false);
         if !user.matched
@@ -365,187 +129,10 @@ impl Message<'_> {
         });
         User {
             timestamp: self.timestamp,
-            goal: self.goal,
+            goal: self.goal.unwrap_or(false),
             has_content,
             matched,
             planner,
-        }
-    }
-}
-
-// Keep Cow directly on a borrowed field. Option<Cow<str>> alone would
-// allocate even for unescaped parent and tool IDs.
-#[derive(serde::Deserialize)]
-pub(super) struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
-
-impl std::ops::Deref for Text<'_> {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
-// serde_json's IgnoredAny skips range, surrogate and nesting checks. Walk
-// discarded values with deserialize_any instead, without building a DOM.
-// A message's content may precede its role; borrow text until both are known.
-enum Pick<'a, 'de> {
-    Row(&'a mut Row<'de>, bool),
-    Message(&'a mut Message<'de>),
-    Content(&'a mut Option<Vec<Cow<'de, str>>>),
-    Block(&'a mut Vec<Cow<'de, str>>),
-    Text(&'a mut Option<Cow<'de, str>>),
-    Time(&'a mut Option<u64>),
-    Goal(&'a mut bool),
-    Skip,
-}
-
-impl<'de> DeserializeSeed<'de> for Pick<'_, 'de> {
-    type Value = ();
-
-    fn deserialize<D: de::Deserializer<'de>>(mut self, d: D) -> Result<(), D::Error> {
-        // Like a JSON object, a later value replaces rather than merges
-        // the earlier one, including when the new value is not a string.
-        match &mut self {
-            Self::Text(value) => **value = None,
-            Self::Time(value) => **value = None,
-            Self::Goal(value) => **value = false,
-            Self::Content(value) => **value = None,
-            _ => {}
-        }
-        d.deserialize_any(self)
-    }
-}
-
-impl<'de> de::Visitor<'de> for Pick<'_, 'de> {
-    type Value = ();
-
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("a Pi session entry")
-    }
-
-    fn visit_map<M: de::MapAccess<'de>>(mut self, mut map: M) -> Result<(), M::Error> {
-        let (mut kind, mut text) = (None, None);
-        while let Some(Text(key)) = map.next_key()? {
-            match (&mut self, key.as_ref()) {
-                (Self::Row(row, _), "type") if row.kind.is_none() => {
-                    row.kind = Some(map.next_value::<Text>()?.0);
-                }
-                (Self::Row(row, _), "id") if row.id.is_none() => {
-                    row.id = Some(map.next_value::<Text>()?.0);
-                }
-                (Self::Row(row, _), "parentId") if row.parent.is_none() => {
-                    row.parent = Some(map.next_value::<Option<Text>>()?.map(|id| id.0));
-                }
-                (Self::Row(..), "type" | "id" | "parentId") => {
-                    return Err(de::Error::custom("Ambiguous Pi session entry"));
-                }
-                (Self::Row(row, _), "timestamp") => map.next_value_seed(Pick::Text(&mut row.timestamp))?,
-                (Self::Row(row, true), crate::session_metadata::CUSTOM_TURN_ID) => {
-                    if row.custom_turn.is_some() {
-                        return Err(de::Error::duplicate_field(crate::session_metadata::CUSTOM_TURN_ID));
-                    }
-                    row.custom_turn = Some(map.next_value::<Text>()?.0);
-                }
-                (Self::Row(row, true), "message") => {
-                    if row.message.is_some() { return Err(de::Error::duplicate_field("message")); }
-                    map.next_value_seed(Pick::Message(row.message.insert(Message::default())))?;
-                }
-                (Self::Message(msg), "role") => {
-                    if msg.role.is_some() {
-                        return Err(de::Error::duplicate_field("role"));
-                    }
-                    map.next_value_seed(Pick::Text(&mut msg.role))?;
-                }
-                (Self::Message(msg), "content") if msg.role.as_deref().is_none_or(|r| r == "user") => {
-                    map.next_value_seed(Pick::Content(&mut msg.parts))?;
-                }
-                (Self::Message(msg), "piNGoal") => map.next_value_seed(Pick::Goal(&mut msg.goal))?,
-                (Self::Message(msg), crate::session_metadata::PLANNER_CONTEXT) => {
-                    if msg.planner_context.is_some() {
-                        return Err(de::Error::duplicate_field(crate::session_metadata::PLANNER_CONTEXT));
-                    }
-                    let context: crate::session_metadata::PlannerContext = map.next_value()?;
-                    context.validate().map_err(de::Error::custom)?;
-                    msg.planner_context = Some(context);
-                }
-                (Self::Message(msg), "timestamp") => {
-                    map.next_value_seed(Pick::Time(&mut msg.timestamp))?;
-                    msg.invalid_receipt |= msg.timestamp.is_none();
-                }
-                (Self::Message(msg), crate::session_metadata::TURN_ID) => {
-                    if msg.turn.is_some() { return Err(de::Error::duplicate_field("piNTurnId")); }
-                    msg.turn = Some(map.next_value::<Text>()?.0);
-                    msg.invalid_receipt |= msg.request.is_some() || msg.feedback.is_some();
-                }
-                (Self::Message(msg), crate::session_metadata::FEEDBACK_ID) => {
-                    if msg.feedback.is_some() { return Err(de::Error::duplicate_field("piNFeedbackId")); }
-                    msg.feedback = Some(map.next_value::<Text>()?.0);
-                    msg.invalid_receipt |= msg.request.is_some() || msg.turn.is_some();
-                }
-                (Self::Message(msg), crate::session_metadata::PLANNER_ID) => {
-                    msg.invalid_receipt |= msg.request.is_some() || msg.feedback.is_some() || msg.turn.is_some();
-                    map.next_value_seed(Pick::Text(&mut msg.request))?;
-                    msg.invalid_receipt |= msg.request.is_none();
-                }
-                (Self::Block(_), "type") => map.next_value_seed(Pick::Text(&mut kind))?,
-                (Self::Block(_), "text") => map.next_value_seed(Pick::Text(&mut text))?,
-                _ => map.next_value_seed(Pick::Skip)?,
-            }
-        }
-        if let (Self::Block(parts), Some("text"), Some(text)) = (self, kind.as_deref(), text) {
-            parts.push(text);
-        }
-        Ok(())
-    }
-
-    fn visit_seq<S: de::SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
-        if let Self::Content(content) = self {
-            let parts = content.insert(Vec::new());
-            while seq.next_element_seed(Pick::Block(parts))?.is_some() {}
-        } else {
-            while seq.next_element_seed(Pick::Skip)?.is_some() {}
-        }
-        Ok(())
-    }
-
-    fn visit_borrowed_str<E>(self, s: &'de str) -> Result<(), E> {
-        self.string(Cow::Borrowed(s));
-        Ok(())
-    }
-
-    fn visit_str<E>(self, s: &str) -> Result<(), E> {
-        if matches!(self, Self::Text(_) | Self::Content(_)) {
-            self.string(Cow::Owned(s.into()));
-        }
-        Ok(())
-    }
-
-    fn visit_u64<E>(self, n: u64) -> Result<(), E> {
-        if let Self::Time(time) = self {
-            *time = Some(n);
-        }
-        Ok(())
-    }
-
-    fn visit_bool<E>(self, value: bool) -> Result<(), E> {
-        if let Self::Goal(goal) = self {
-            *goal = value;
-        }
-        Ok(())
-    }
-
-    fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
-    fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
-    fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
-}
-
-impl<'de> Pick<'_, 'de> {
-    fn string(self, s: Cow<'de, str>) {
-        match self {
-            Self::Text(target) => *target = Some(s),
-            Self::Content(parts) => *parts = Some(vec![s]),
-            _ => {}
         }
     }
 }
@@ -699,7 +286,11 @@ impl EditTree {
         }
         let mut prefix = None;
         let mut users = BTreeMap::new();
-        let mut custom_turns = HashSet::new();
+        let projection = if selection.is_some() || followup.is_some() {
+            Projection::Selection
+        } else {
+            Projection::Metadata
+        };
         let mut line = String::new();
         loop {
             line.clear();
@@ -712,25 +303,15 @@ impl EditTree {
             }
             len += size as u64;
             hash.update(line.as_bytes());
-            let row = Row::parse(&line, selection.is_some() || followup.is_some())?;
-            if selection.is_some() && row.is_custom_turn() {
-                custom_turns.insert(index.topology.entries.len());
-            }
-            let kind = row.kind.as_deref().ok_or("Missing Pi session entry type")?;
-            let id = row.id.ok_or("Pi session entry has no identity")?;
-            let parent = row.parent.ok_or("Invalid Pi session parent")?;
+            let row = Row::parse(&line, projection)?;
             let position = index.topology.entries.len();
-            index.topology.push(kind, Arc::from(id.as_ref()), parent.as_deref())?;
+            index.topology.push(&row)?;
             if let Some((delivered, _)) = &mut followup {
-                if kind == "message" {
-                    row.message.ok_or(CHANGED)?.verify_delivery(&id, delivered)?;
+                if row.input.persisted_user() {
+                    row.message.ok_or(CHANGED)?.verify_delivery(&row.id, delivered)?;
                 }
-            } else if let (Some((text, planner)), Some(message)) = (selection, row.message) {
-                if kind == "message" && message.role.as_deref() == Some("user")
-                    && !message.planner_context.as_ref().is_some_and(|context| context.is_review())
-                {
-                    users.insert(position, message.project(text, planner));
-                }
+            } else if let Some((text, planner)) = selection.filter(|_| row.input.user_message()) {
+                users.insert(position, row.message.ok_or(CHANGED)?.project(text, planner));
             }
             index.leaf_timestamp.clear();
             index.leaf_timestamp.push_str(
@@ -772,7 +353,6 @@ impl EditTree {
             prefix,
             index,
             users,
-            custom_turns,
             handle: input.into_inner(),
             len,
         })
@@ -783,8 +363,7 @@ impl EditTree {
     }
 
     pub fn require_active(&self, id: &str) -> Result<(), String> {
-        let topology = &self.index.topology;
-        if !topology.positions.get(id).is_some_and(|&i| topology.entries[i].active) {
+        if !self.index.topology.is_active(id) {
             return Err("The selected user turn is no longer active".into());
         }
         Ok(())

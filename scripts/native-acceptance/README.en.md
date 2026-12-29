@@ -1,4 +1,4 @@
-# 10b native acceptance checks for 10-final
+# 10b native acceptance checks
 
 [Chinese original](README.md)
 

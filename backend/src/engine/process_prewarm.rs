@@ -81,7 +81,7 @@ fn schedule_direct(pool: &Pool<u64, ReadyProcess>, timeout: Duration) {
             native::direct_prewarm_command()?,
             PiRole::NodeAgent,
             "direct",
-            &ticket,
+            &ticket.prioritized(),
             timeout,
         )?;
         Ok((generation, process))
@@ -240,15 +240,19 @@ pub(super) fn take_home(
     let generation = super::current_resource_generation();
     let key = Key { repository: repository.to_owned(), generation };
     let (preparation, candidate) = match role {
-        PiRole::NodeAgent => ("direct", home_process(DIRECT.get(), &generation, detached)?),
+        PiRole::NodeAgent => {
+            let candidate = home_process(DIRECT.get(), &generation, detached)?;
+            // A miss can leave a dead or outdated slot even without a Run.
+            // Reconcile it on Home demand; the pool coalesces an active refill.
+            warm_direct();
+            ("direct", candidate)
+        }
         PiRole::Planner => ("planner", home_process(PLANNER.get(), &key, detached)?),
         PiRole::Merger => return Err(()),
     };
     let Some((process, stage)) = candidate else { return Ok(None) };
     if generation != super::current_resource_generation() { return Err(()); }
-    if role == PiRole::NodeAgent {
-        warm_direct();
-    } else {
+    if role == PiRole::Planner {
         // A late claim cannot replace another project's spare.
         super::with_compile_prewarm(|| schedule_project(key, role, true, READINESS));
     }

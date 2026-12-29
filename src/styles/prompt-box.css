@@ -39,7 +39,7 @@
   background: var(--bg-canvas);
 }
 
-/* 输入框保持中性轮廓，hover 边框变黑 */
+/* 输入框保持中性轮廓 */
 .prompt-box-container:focus,
 .prompt-box-container:focus-within,
 .prompt-box-container:focus-visible,

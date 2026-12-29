@@ -152,7 +152,6 @@ export function usePromptSuggestions({
       const q = triggerQuery.toLowerCase();
       const items: SuggestionCandidate[] = [];
 
-      // 项目工作区源码文件（严格排除技能内部文件与隐藏目录）
       const validFiles = (catalog.files ?? []).filter((file) => {
         const lower = file.toLowerCase();
         return (

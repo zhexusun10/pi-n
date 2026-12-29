@@ -7,12 +7,16 @@ import { t } from "../../../i18n";
 import { createUuid } from "../../../lib/uuid";
 import type { PlanningDisposition } from "../../../lib/plannerAdmission";
 
+export function isExpiredSession(error: unknown) {
+  return error instanceof ApiRequestError && (
+    error.code === "SESSION_NOT_FOUND" || error.code === "SESSION_BINDING_STALE" || error.code === "SESSION_CONTINUITY_LOST"
+  );
+}
+
 export function sessionProblem(error: unknown) {
+  if (isExpiredSession(error)) return t("当前会话已失效，输入已保留。");
   if (!(error instanceof ApiRequestError)) return;
   switch (error.code) {
-    case "SESSION_NOT_FOUND":
-    case "SESSION_BINDING_STALE":
-    case "SESSION_CONTINUITY_LOST": return t("当前会话已失效，输入已保留。");
     case "SESSION_IN_USE": return t("会话暂时繁忙，请稍后重试。");
     case "SESSION_INPUT_CHANGED": return t("会话输入已变化，请检查待处理消息。");
   }

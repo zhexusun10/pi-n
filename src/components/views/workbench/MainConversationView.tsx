@@ -30,11 +30,11 @@ import { AnimatedUserTurn } from "../../AnimatedUserTurn";
 import { plannerContinuation } from "../../../services/planningRecovery";
 import type { ComposerDestination } from "../../../features/conversation/domain/composerTarget";
 import type { ComposerDrafts } from "../../../services/composerDrafts";
-import type { SerialTurn } from "../../../features/workbench/selectors/conversationProjection";
+import { canEditFollowUp, type SerialTurn } from "../../../features/workbench/selectors/conversationProjection";
 import type { SteersForExecution } from "../../../features/workbench/selectors/transcriptSteers";
 import { WorkspaceDetailsPanel } from "./WorkspaceDetailsPanel";
 import { PlannerSessionDetails } from "./PlannerSessionDetails";
-import { isWaitingForBackgroundJobs, nodeCompletionStatusText, plannerSteerLabel } from "./workbenchLabels";
+import { isWaitingForBackgroundJobs, nodeCompletionStatusText, steerLabel } from "./workbenchLabels";
 
 export interface MainConversationViewProps extends EditActions {
   state: Snapshot;
@@ -298,7 +298,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
                         editSession={editingMessage} editing={editingMessage?.message.id === turn.userMessage.id}
                         draft={editPrefillText ?? ""}
                         onDraftChange={onEditPrefillTextChange ?? (() => { })}
-                        onEdit={onEditMessageSubmit && onEditMessage && turn.userMessage.delivery !== "node_messaged" && !(turn.isInitial && inherited)
+                        onEdit={onEditMessageSubmit && onEditMessage && (turn.isInitial ? !inherited : canEditFollowUp(turn.userMessage))
                           ? () => onEditMessage(turn.userMessage!) : undefined}
                         onCancel={() => onCancelEditMessage?.()}
                         onSend={(value, edit) => onEditMessageSubmit ? onEditMessageSubmit(turn.userMessage!, value, edit) : false}
@@ -502,10 +502,10 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
             {pendingPlannerSteers.length > 0 && (
               <div className="planner-steer-list" aria-label={t("Planner 待处理消息")} aria-live="polite">
                 {pendingPlannerSteers.map(row => {
-                  const label = plannerSteerLabel(row);
-                  const notice = row.status === "failed" || row.status === "unknown" || row.status === "handled";
+                  const label = steerLabel("planner", row.status, row.error);
+                  const notice = row.status === "failed" || row.status === "handled";
                   return (
-                    <div className={`planner-steer-entry ${row.status}`} key={row.id}>
+                    <div className={row.status ? `planner-steer-entry ${row.status}` : "planner-steer-entry"} key={row.id}>
                       <AnimatedUserTurn id={`msg-${row.id}`} animateAppear={row.message.animateAppear}
                         className="chat-message-row user planner-steer-message">
                         <EditableUserBubble text={row.message.text.trim()} timestamp={row.message.timestamp}

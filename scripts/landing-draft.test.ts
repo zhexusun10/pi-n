@@ -197,7 +197,7 @@ test("one admission result settles the original Home and its submitted draft, in
     assert.equal(refs.owns(repo, ref), outcome === "rejected", scenario);
     assert.equal(leases.length, outcome === "accepted" ? 0 : 1, scenario);
     assert.equal(landing.getSnapshot(), outcome === "rejected" ? "question" : "", scenario);
-    assert.equal(landing.deliveryUnknown(), outcome === "unknown", scenario);
+    assert.equal(loadLandingDraft(repo), outcome === "rejected" ? "question" : "", scenario);
   }
 });
 
@@ -419,39 +419,35 @@ for (const mode of ["edited", "attached", "memory-only"]) test(
     assert.equal(loadLandingDraft(""), "");
   });
 
-test("a newer edit retires rollback but not the pending submission's delivery notice", t => {
+test("a newer edit or clear retires rollback of the pending submission", t => {
   useDraftStorage(t);
   const goal = new LandingGoal("/a");
   const pending = goal.claim("/a");
   goal.edit("/a", "new draft", true);
-  pending.uncertain();
-  assert.equal(goal.getSnapshot(), "new draft");
-  assert.equal(goal.deliveryUnknown(), true);
   assert.equal(pending.restore("old"), false);
+  assert.equal(goal.getSnapshot(), "new draft");
   const removed = goal.claim("/a");
   goal.clear("/a");
-  removed.uncertain();
-  assert.equal(goal.deliveryUnknown(), false);
+  assert.equal(removed.restore("old"), false);
+  assert.equal(goal.getSnapshot(), "");
 });
 
-test("uncertain Home sends remain notices in their own workspace, never editable retries", t => {
+test("a lost Home reply never rearms a draft or notifies a different workspace", t => {
   useDraftStorage(t);
   const drafts = new ComposerDrafts();
   const goal = new LandingGoal("/a");
-  const pending = goal.claim("/a");
+  goal.edit("/a", "original", true);
+  const pending = claimPlannerDraft(drafts, "/a", goal);
   goal.open("/b", drafts);
-  pending.uncertain();
-  assert.equal(goal.deliveryUnknown(), false);
+  goal.edit("/b", "new draft", true);
+  const notices: string[] = [];
+  goal.subscribe(() => notices.push(goal.getSnapshot()));
+  pending.settle("unknown");
+  assert.deepEqual(notices, []);
+  assert.equal(goal.getSnapshot(), "new draft");
   goal.open("/a", drafts);
-  assert.equal(goal.deliveryUnknown(), true);
-  assert.equal(pending.restore("do not resend"), false);
   assert.equal(goal.getSnapshot(), "");
-  const notices: boolean[] = [];
-  goal.subscribe(() => notices.push(goal.deliveryUnknown()));
-  goal.dismissUnknown();
-  goal.claim("/a").uncertain();
-  goal.clear("/a");
-  assert.deepEqual(notices, [false, true, false], "attachment-only drafts still publish notice changes");
+  assert.equal(loadLandingDraft("/a"), "");
 });
 
 test("save and load drafts per repository", () => {
@@ -540,8 +536,6 @@ test("clearLandingDraft cleans up the workspace draft", () => {
 
   clearLandingDraft(repo, store);
   assert.equal(loadLandingDraft(repo, store), "");
-  assert.equal(store.getItem(LANDING_GOAL_STORAGE_KEY), null);
-  assert.equal(store.getItem(LEGACY_LANDING_GOAL_STORAGE_KEY), null);
 });
 
 test("only a submitted draft can be restored, and a newer edit takes precedence", () => {
@@ -570,38 +564,22 @@ test("saving empty string clears draft", () => {
 
   saveLandingDraft(repo, "   ", store);
   assert.equal(loadLandingDraft(repo, store), "");
-  assert.equal(store.getItem(LANDING_GOAL_STORAGE_KEY), null);
 });
 
-test("clearing drafts leaves retired storage untouched", () => {
+test("a failed draft-storage read cannot erase other workspaces during save", () => {
   const store = new MemoryStorage();
-  store.setItem(LANDING_GOAL_STORAGE_KEY, "null");
-  store.setItem(LEGACY_LANDING_GOAL_STORAGE_KEY, "Already submitted draft");
-  clearLandingDraft("/current", store);
-  assert.equal(loadLandingDraft("/current", store), "");
-  assert.equal(store.getItem(LEGACY_LANDING_GOAL_STORAGE_KEY), "Already submitted draft");
+  saveLandingDraft("/other", "Keep the other workspace's draft", store);
+  const getItem = store.getItem.bind(store);
+  store.getItem = key => {
+    if (key === `${LANDING_GOAL_STORAGE_KEY}:/current`) throw new Error("Storage temporarily unreadable");
+    return getItem(key);
+  };
+  saveLandingDraft("/current", "New draft", store);
+  store.getItem = getItem;
+  saveLandingDraft("/current", "Recovered write", store);
+  assert.equal(loadLandingDraft("/other", store), "Keep the other workspace's draft");
+  assert.equal(loadLandingDraft("/current", store), "Recovered write");
 });
-
-for (const operation of ["save", "clear"] as const) {
-  test(`a failed draft-storage read cannot erase other workspaces during ${operation}`, () => {
-    const store = new MemoryStorage();
-    saveLandingDraft("/other", "Keep the other workspace's draft", store);
-    const getItem = store.getItem.bind(store);
-    const before = [getItem(LANDING_GOAL_STORAGE_KEY), getItem(LEGACY_LANDING_GOAL_STORAGE_KEY)];
-    store.getItem = key => {
-      if (key === `${LANDING_GOAL_STORAGE_KEY}:/current`) throw new Error("Storage temporarily unreadable");
-      return getItem(key);
-    };
-    if (operation === "save") saveLandingDraft("/current", "New draft", store);
-    else clearLandingDraft("/current", store);
-    assert.deepEqual([getItem(LANDING_GOAL_STORAGE_KEY), getItem(LEGACY_LANDING_GOAL_STORAGE_KEY)], before,
-      "a failed read is not evidence that the draft map is empty");
-    store.getItem = getItem;
-    saveLandingDraft("/current", "Recovered write", store);
-    assert.equal(loadLandingDraft("/other", store), "Keep the other workspace's draft");
-    assert.equal(loadLandingDraft("/current", store), "Recovered write");
-  });
-}
 
 test("retired single-draft key is never read or written", () => {
   const store = new MemoryStorage();

@@ -314,7 +314,7 @@ impl Commands {
     pub(super) fn check_resume(&self, request: &PiRequest<'_>) -> Result<(), String> {
         if !self.pending() { return Ok(()); }
         if let (true, Some(Ok(turn)), ExecutionInput::Text { text, .. } | ExecutionInput::NodeTurn { text, .. }
-            | ExecutionInput::PlannerRework { text, .. }) =
+            | ExecutionInput::PlannerTurn { text, .. }) =
             (self.admitted(), self.inbox.opening.get(), request.task)
         {
             if turn.goal == text && turn.images.as_deref() == request.images {

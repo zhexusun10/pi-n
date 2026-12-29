@@ -169,6 +169,9 @@ impl Runtime {
         baselines: Option<&mut crate::file_changes::DeferredBaselines>,
         preflight: Option<&mut BatchPreflight>,
     ) -> Result<bool, String> {
+        if let Some(reason) = self.publication_verification() {
+            return Err(reason.to_owned());
+        }
         let path = batch::route(&self.state, mode, self.result_writer_active());
         if path == batch::Path::Wait {
             return Ok(false);
@@ -1048,21 +1051,24 @@ impl Runtime {
     ) -> Result<(Option<(String, String)>, Option<SlotReclaimPlan>), String> {
         // A late completion can arrive after recovery has already sealed
         // this ID. Never let it overwrite a successor's node or terminal.
-        let live = self.state.executions.iter().find(|live| {
+        let index = self.state.executions.iter().position(|live| {
             live.id == execution.id && live.node == execution.node && live.session_id == execution.session_id
         }).ok_or("Execution no longer belongs to this Run")?;
-        if live.status != "running" {
+        if self.state.executions[index].status != "running" {
             return Ok((None, None));
         }
-        self.commit_node_terminal(execution, result)
+        // The return identifies a writer; only Started/Prepared own its
+        // revision, checkout, lineage, input evidence and transcript cursor.
+        self.commit_node_terminal(index, result)
             .inspect_err(|_| self.mark_unconfirmed_writer(&execution.id))
     }
 
     fn commit_node_terminal(
         &mut self,
-        execution: &Execution,
+        index: usize,
         result: NodeResult,
     ) -> Result<(Option<(String, String)>, Option<SlotReclaimPlan>), String> {
+        let execution = &self.state.executions[index];
         crate::process_control::clear_owner_stop(&crate::process_control::execution_owner(
             &self.state.run_id,
             &execution.node,
@@ -1106,15 +1112,7 @@ impl Runtime {
                         {
                             return Err("Completion composite evidence differs from the frozen native domain".into());
                         }
-                        if input.code_ref
-                            != self
-                                .state
-                                .executions
-                                .iter()
-                                .find(|e| e.id == execution.id)
-                                .ok_or("Missing live execution")?
-                                .before
-                            || result.code_ref != head
+                        if input.code_ref != execution.before || result.code_ref != head
                         {
                             return Err(
                                 "Composite evidence does not match actual execution code".into()
@@ -1125,7 +1123,7 @@ impl Runtime {
                     match evidence {
                         Ok(records) => composite = Some(records),
                         Err(error) => {
-                            return self.commit_node_terminal(execution, Err(error))
+                            return self.commit_node_terminal(index, Err(error))
                         }
                     }
                 }
@@ -1138,20 +1136,16 @@ impl Runtime {
                     // The worker and completion must agree even across a pause
                     // or another node starting while this conversation runs.
                     .filter(|_| !self.state.is_standalone(execution));
-                let feedback_source = feedback_edge.is_some();
-                if feedback_source {
-                    if let Err(error) = engine::feedback(&output) {
-                        self.emit(EventKind::Failed {
-                            node: execution.node.clone(),
-                            execution_id: Some(execution.id.clone()),
-                            error: ExecutionFailure::new(FailureKind::Protocol, error),
-                            output_bytes: 0,
-                            metrics: None,
-                        })?;
-                        self.sync_failed_node_models(Some(std::slice::from_ref(&execution.node)))?;
-                        return Ok((None, None));
-                    }
-                }
+                let verdict = match feedback_edge {
+                    Some(edge) => match engine::feedback(&output) {
+                        Ok(rejected) => Some((edge, !rejected)),
+                        Err(error) => return self.commit_node_terminal(
+                            index, Err(ExecutionFailure::new(FailureKind::Protocol, error)),
+                        ),
+                    },
+                    None => None,
+                };
+                let feedback_source = verdict.is_some();
                 let mut terminal = if stale {
                     Vec::new()
                 } else {
@@ -1159,7 +1153,7 @@ impl Runtime {
                         Ok(receipts) => receipts,
                         Err(error) => {
                             return self.commit_node_terminal(
-                                execution,
+                                index,
                                 Err(ExecutionFailure::new(FailureKind::Protocol, error)),
                             );
                         }
@@ -1170,18 +1164,12 @@ impl Runtime {
                 // without another writer ACK or a separate output transaction.
                 let prefix = format!("\n{}\n", crate::transcript::FINAL_RESPONSE_MARKER);
                 let tail = format!("{prefix}{output}\n");
-                let live = self
-                    .state
-                    .executions
-                    .iter()
-                    .find(|item| item.id == execution.id)
-                    .ok_or("Execution not found")?;
-                let previous_bytes = live.output_bytes.max(live.output.len());
+                let previous_bytes = execution.output_bytes.max(execution.output.len());
                 let output_offset = previous_bytes + prefix.len();
                 let output_bytes = previous_bytes + tail.len();
                 let metrics = Some(self.store.terminal_metrics(
                     &self.state.run_id,
-                    live,
+                    execution,
                     previous_bytes,
                     &tail,
                 )?);
@@ -1190,7 +1178,7 @@ impl Runtime {
                     text: tail,
                 });
                 if let Some((input, result)) = composite {
-                    if live.input.is_none() {
+                    if execution.input.is_none() {
                         terminal.push(EventKind::ExecutionInputRecorded {
                             execution_id: execution.id.clone(),
                             input,
@@ -1208,7 +1196,7 @@ impl Runtime {
                     output_bytes,
                     metrics,
                 });
-                if let Some(edge) = feedback_edge {
+                if let Some((edge, accepted)) = verdict {
                     let target = &self.state.nodes[&edge.to];
                     terminal.push(EventKind::FeedbackQueued {
                         feedback: PendingFeedback {
@@ -1225,7 +1213,7 @@ impl Runtime {
                             target_execution_id: self
                                 .reviewed_execution(&execution.id, &edge.to)
                                 .map(|target| target.id.clone()),
-                            accepted: !engine::feedback(&output)?,
+                            accepted,
                             output_offset,
                             output_bytes: output.len(),
                         },
@@ -1234,6 +1222,7 @@ impl Runtime {
                 // Tail bytes, completion and the pending verdict either all
                 // commit or all roll back, including their projection/cursors.
                 self.emit_outputs(terminal)?;
+                let execution = &self.state.executions[index];
                 let reclaim = match self.plan_reclaim_workspace_slots(execution) {
                     Ok(plan) => plan,
                     Err(error) => {
@@ -1243,24 +1232,16 @@ impl Runtime {
                 };
                 #[cfg(not(feature = "fixture"))]
                 self.warm_completed_serial_node();
-                if let Some(exec) = self
-                    .state
-                    .executions
-                    .iter()
-                    .chain(&self.state.mergers)
-                    .find(|item| item.id == execution.id)
-                {
-                    if let Some(m) = &exec.metrics {
-                        eprintln!(
-                            "[Pi^n] [Execution] Node '{}' finished in {:.2}s (head: {}, tokens: in={}, out={}, tools: {}, errors: {})",
-                            exec.node, m.duration_seconds, head, m.usage.input, m.usage.output, m.tools, m.tool_errors
-                        );
-                    } else {
-                        eprintln!(
-                            "[Pi^n] [Execution] Node '{}' finished (head: {})",
-                            exec.node, head
-                        );
-                    }
+                if let Some(m) = &execution.metrics {
+                    eprintln!(
+                        "[Pi^n] [Execution] Node '{}' finished in {:.2}s (head: {}, tokens: in={}, out={}, tools: {}, errors: {})",
+                        execution.node, m.duration_seconds, head, m.usage.input, m.usage.output, m.tools, m.tool_errors
+                    );
+                } else {
+                    eprintln!(
+                        "[Pi^n] [Execution] Node '{}' finished (head: {})",
+                        execution.node, head
+                    );
                 }
                 Ok((
                     if feedback_source {
@@ -1287,26 +1268,29 @@ impl Runtime {
                     "[Pi^n] [Execution] Node '{}' failed: {failure}",
                     execution.node
                 );
-                let kind = failure.kind();
-                let block = (!stale && kind == FailureKind::WorkspaceConflict)
-                    .then(|| ExecutionFailure::new(kind, failure.as_str()));
-                self.emit(EventKind::Failed {
-                    node: execution.node.clone(),
+                let node = execution.node.clone();
+                let block = !stale && failure.kind() == FailureKind::WorkspaceConflict;
+                let mut terminal = EventKind::Failed {
+                    node: node.clone(),
                     execution_id: Some(execution.id.clone()),
-                    error: failure,
+                    error: failure.clone(),
                     output_bytes: 0,
                     metrics: None,
-                })?;
-                if stale {
-                    return Ok((None, None));
+                };
+                if block {
+                    // Recovery derives conflict ownership from the adjacent
+                    // Failed/Blocked pair. No checkpoint may see only half.
+                    self.fill_terminal(&mut terminal, "")?;
+                    self.emit_outputs(vec![
+                        terminal,
+                        EventKind::Blocked { node: node.clone(), error: failure },
+                    ])?;
+                } else {
+                    self.emit(terminal)?;
                 }
-                if let Some(error) = block {
-                    self.emit(EventKind::Blocked {
-                        node: execution.node.clone(),
-                        error,
-                    })?;
+                if !stale {
+                    self.sync_failed_node_models(Some(std::slice::from_ref(&node)))?;
                 }
-                self.sync_failed_node_models(Some(std::slice::from_ref(&execution.node)))?;
                 Ok((None, None))
             }
         }

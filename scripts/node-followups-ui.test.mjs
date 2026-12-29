@@ -1,4 +1,5 @@
 import { completed, homeFixture, planningActivity, runFixture, settledFixture, workerActivity } from "./fixtures/run-snapshot.ts";
+import { fixtureDeliveries } from "./fixtures/delivery.ts";
 import { fixturePoll, fixtureSnapshot, routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -452,6 +453,12 @@ async function stopFixture(t, { direct = false, nodes = ["task"], merger, behavi
   const stopped = (...workers) => {
     if (workers.length === current.executions.length && !merger) Object.assign(current, { paused: true, phase: "paused" });
     event("execution_stop_requested", { execution_ids: workers.map(item => item.id) });
+    const live = [...current.executions, ...current.mergers].filter(item => !workers.includes(item));
+    current.deliveryFacts = fixtureDeliveries(current.events, live.map(e => e.id));
+    current.deliveryFacts.stoppedQueues = workers.filter(worker => current.events.some(e =>
+      e.type === "steered" && e.execution_id === worker.id)).map(worker => ({
+        executionId: worker.id, node: worker.node, merger: current.mergers.includes(worker),
+      }));
     if (canPause) Object.assign(current, runFixture(current.runId, current.eventCursor, workerActivity));
     return current;
   };
@@ -461,6 +468,11 @@ async function stopFixture(t, { direct = false, nodes = ["task"], merger, behavi
     event(merger ? "merger_failed" : "failed", { execution_id: execution.id, node: execution.node, error: "Execution paused by user" });
     for (const message of messages) receipt(message, "withdrawn");
     event("steers_withdrawn", { execution_id: execution.id, message_sequences: messages.map(m => m.sequence) });
+    const recoveredBy = recoveries.find(r => r.body.executionId === execution.id).body.requestId;
+    event("queue_withdrawal_recorded", { node: execution.node, execution_id: execution.id, request_id: recoveredBy });
+    const stoppedQueues = current.deliveryFacts.stoppedQueues.map(owner =>
+      owner.executionId === execution.id ? { ...owner, recoveredBy } : owner);
+    current.deliveryFacts = { ...fixtureDeliveries(current.events, []), stoppedQueues };
     if (merger) {
       // The task workers remain live after only the Merger exits.
       Object.assign(current, runFixture(current.runId, current.eventCursor, workerActivity));
@@ -727,9 +739,12 @@ for (const direct of [true, false]) for (const interrupt of [false, true]) for (
     await replace(b, "worker-C");
     await second.route.fulfill({ status: 409, json: { error: "lost receipt", errorInfo: {
       code: "OPERATION_OUTCOME_UNKNOWN", status: 409, retryable: false, message: "lost receipt" } } });
-    await page.getByRole("alert").filter({ hasText: "Delivery unknown" }).waitFor();
     await preview.waitFor({ state: "detached" });
     await draft("");
+    assert.equal(await page.getByRole("alert").filter({ hasText: /unknown|lost receipt/i }).count(), 0);
+    const retained = page.locator(".queued-steer-message", { hasText: original.trim() });
+    assert.equal(await retained.count(), 1);
+    assert.equal(await retained.locator(".planner-steer-state, .chat-message-edit-btn").count(), 0);
     await composer.press("Alt+s");
     assert.equal(await page.locator(".chat-message-queue-btn").count(), 0);
     assert.equal(controls.length, 2);
@@ -794,6 +809,54 @@ test("a rejected queued send reports the error outside the composer", { timeout:
   assert.equal(await page.locator('.prompt-box-container [role="alert"]').count(), 0);
   assert.equal(await composer.isEnabled(), true);
   assert.equal(await composer.inputValue(), "");
+  assert.deepEqual(errors, []);
+});
+
+test("Direct followUp does not flash Delivery unknown while awaiting its receipt", async t => {
+  const { current, page, open, composer, draft, steer, event, receipt, controls, errors } =
+    await stopFixture(t, { direct: true, behavior: "followUp" });
+  const worker = current.executions[0];
+  const delayed = steer(worker, "Earlier uncertain input", "unknown");
+  await watchAttempts(page, current);
+  await open();
+  const card = text => page.locator(".queued-steer-message", { hasText: text });
+  const earlier = card("Earlier uncertain input");
+  await earlier.waitFor();
+  await composer.fill("Follow up now");
+  await composer.press("Enter");
+  await waitFor(() => controls.length === 1);
+  const [{ body, reply }] = controls;
+  assert.equal(body.streamingBehavior, "followUp");
+  const pending = card("Follow up now");
+  await pending.waitFor();
+  assert.doesNotMatch(await pending.textContent(), /Delivery unknown/);
+  assert.equal(await earlier.locator(".planner-steer-state, .chat-message-queue-btn, .chat-message-edit-btn").count(), 0);
+  // The control response proves submission, not Pi's later acknowledgement.
+  const sent = event("steered", { node: worker.node, execution_id: worker.id,
+    request_id: body.requestId, instruction: body.instruction });
+  await reply(current);
+  await draft("");
+  assert.doesNotMatch(await pending.textContent(), /Delivery unknown/);
+  receipt(sent, "queued");
+  await pending.locator(".chat-message-queue-btn").first().waitFor();
+  assert.doesNotMatch(await pending.textContent(), /Delivery unknown/);
+
+  // A late receipt still belongs to the original message.
+  receipt(delayed, "queued");
+  await earlier.locator(".chat-message-queue-btn").first().waitFor();
+  assert.equal(await earlier.count(), 1);
+
+  // A missing receipt can neither label a message nor authorize another send.
+  await composer.fill("Missing receipt");
+  await composer.press("Enter");
+  await waitFor(() => controls.length === 2);
+  await controls[1].reply(current);
+  await draft("");
+  const missing = card("Missing receipt");
+  await missing.waitFor();
+  assert.equal(await missing.locator(".planner-steer-state, .chat-message-queue-btn, .chat-message-edit-btn").count(), 0);
+  assert.equal(await page.getByRole("alert").count(), 0);
+  assert.equal(controls.length, 2);
   assert.deepEqual(errors, []);
 });
 
@@ -984,7 +1047,10 @@ test("pausing a node returns an unread steer to the composer and removes its car
   assert.equal(await card("Unread steer instruction").count(), 0);
   assert.equal(await card("Consumed while stopping").count(), 1, "a late receipt survives even with no transcript row");
   assert.doesNotMatch(await card("Consumed while stopping").textContent(), /Delivery unknown/);
-  for (const title of ["Previous steer", "Uncertain steer"]) assert.match(await card(title).textContent(), /Delivery unknown/);
+  for (const title of ["Previous steer", "Uncertain steer"]) {
+    assert.equal(await card(title).count(), 1);
+    assert.equal(await card(title).locator(".planner-steer-state, .chat-message-queue-btn, .chat-message-edit-btn").count(), 0);
+  }
   assert.equal(controls.length, 2, "no automatic resend");
   assert.deepEqual(errors, []);
 });
@@ -1027,11 +1093,40 @@ test("Direct Stop rejection leaves the queue alone; a delayed receipt follows it
   await open();
   await draft("typed while waiting\n\nDuplicate\n\nDuplicate");
   assert.equal(await page.locator(".prompt-box-preview-img").count(), 2);
-  assert.match(await plain.textContent(), /Delivery unknown/, "a queued request outside the withdrawal remains visible");
+  assert.equal(await plain.count(), 1, "a queued request outside the withdrawal remains visible");
+  assert.equal(await plain.locator(".planner-steer-state, .chat-message-queue-btn").count(), 0);
   await page.reload({ waitUntil: "networkidle" });
   await open();
   await plain.waitFor();
   assert.equal(recoveries.length, 1, "returning to historical Stop evidence must not initiate recovery");
+  assert.deepEqual(errors, []);
+});
+
+test("a late Stop draft cannot cross a revision before the next Direct execution starts", async t => {
+  const { current, page, open, interrupt, composer, event, steer, stopped, withdraw, controls, recoveries, errors } =
+    await stopFixture(t, { direct: true });
+  const [worker] = current.executions;
+  const queued = steer(worker, "old pending input");
+  await watchAttempts(page, current);
+  await open();
+  await interrupt();
+  await waitFor(() => controls.length === 1);
+  await controls[0].reply(stopped(worker));
+  await waitFor(() => recoveries.length === 1);
+  const late = structuredClone(withdraw(worker, queued));
+  // Another view revises the task. No new execution exists to fence the reply.
+  const replacement = event("invalidated", { nodes: ["task"], target: "task", human: true, instruction: "Revised task" });
+  current.deliveryFacts.stoppedQueues = [];
+  Object.assign(current.nodes.task, { revision: 2, status: "dirty",
+    pendingMessages: [{ sequence: replacement.sequence, instruction: replacement.instruction }] });
+  await page.getByText("Revised task", { exact: true }).waitFor();
+  await composer.fill("keep new draft");
+  const response = page.waitForResponse(r => r.url().endsWith("/composer_command"));
+  await recoveries[0].reply(late);
+  await (await response).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await composer.inputValue(), "keep new draft");
+  assert.equal(recoveries.length, 1);
   assert.deepEqual(errors, []);
 });
 
@@ -1109,7 +1204,7 @@ test("a partially loaded transcript never rolls back a repeated consumed steer",
     [lastId]: bytes.indexOf(line("user", "again", lastId)),
   };
   const live = { id: "live-exec", node: "task", status: "running", revision: 1, attempt: 1, sessionId: "s", worktree: "/a", before: "", after: null, startedAt: 1, completedAt: null, output: "", outputBytes: bytes.length };
-  let current = { ...runFixture("tail-steer-run", 3, workerActivity), deliveryFacts: { withdrawnSequences: [], queueOwners: [] }, config, planType: "graph", approved: true, paused: false, phase: "running",
+  let current = { ...runFixture("tail-steer-run", 3, workerActivity), deliveryFacts: { rows: [{ submission: 2 }, { submission: 3 }], withdrawnSequences: [], stoppedQueues: [] }, config, planType: "graph", approved: true, paused: false, phase: "running",
     originalGoal: "Tail steer goal", graph: { nodes: [{ id: "task", task: "Tail steer task" }], edges: [] },
     nodes: { task: { status: "running", revision: 1, head: "", instruction: "", error: null, pendingMessages: [] } },
     executions: [live], plan: null, base: "", feedbackCounts: {},

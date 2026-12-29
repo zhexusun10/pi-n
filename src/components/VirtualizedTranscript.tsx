@@ -1173,15 +1173,17 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
     steerAttachments={steerRowAttachments.get(item)} />,
     [streamingTextId, revealInitialId, cardsTransition, animateNotices, effectiveShowNotices, getChildExpanded, handleExpandedChange, handleChildExpandedChange, onUserResize, editingUser, userDraft, cancelEdit, onEditUser, steerRowAttachments]);
 
-  const isEmptyTranscript = settled && items.length === 0 && !awaitingOutput;
-  // A virtual window or a partial history page can hide earlier cards.
-  const isStandaloneReply = startOffset === 0 && items.length === 1 &&
+  // Report projected rows, not raw bytes: startup events alone add no content.
+  const emptyState = items.length ? undefined : settled && !awaitingOutput ? "true" : "pending";
+  // Only the live reply shares its tools' slot with Working, not paused text
+  // from a previous attempt. A partial history page can hide earlier cards.
+  const isStandaloneReply = pendingReply && startOffset === 0 && items.length === 1 &&
     items[0].type === "text" && items[0].role === "assistant";
 
   return (
     <div
       className={`virtualized-transcript-container ${inline ? "transcript-inline" : ""} ${compact ? "transcript-compact" : ""} ${className}`}
-      data-transcript-empty={isEmptyTranscript ? "true" : undefined}
+      data-transcript-empty={emptyState}
       data-standalone-reply={isStandaloneReply || undefined}
     >
       <div

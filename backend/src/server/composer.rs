@@ -361,7 +361,9 @@ fn queue_action(
         // a sealed stop belongs to a process that has already exited.
         let LiveAddress { owner, rpc_id, instance } = request.live(service, &runtime)?;
         if let Some(id) = selected.as_deref() {
-            if !owner.request(id).status(&runtime.state).is_some_and(DeliveryStatus::pending) {
+            // Whole-queue recovery may reconcile missing replies. An individual
+            // send/withdraw needs the same confirmed grant as the workbench.
+            if !owner.request(id).queued_for(&runtime.state, node) {
                 return Err(ApiError::conflict("This message is no longer queued"));
             }
         }
@@ -1167,6 +1169,11 @@ pub(super) mod tests {
         assert!(command(&body, &service).is_err(), "a running queue does not prove a stop");
         let stopped = control("stop".into(), None, None, Some(run.clone()), None, None, &service).unwrap();
         let count = stopped.events.len();
+        let queues = |state: &Snapshot| crate::snapshot_view::snapshot_metadata(state).unwrap()
+            ["deliveryFacts"]["stoppedQueues"].take();
+        assert_eq!(queues(&stopped), json!([{
+            "executionId": e.id, "node": e.node, "merger": false,
+        }]));
         for _ in 0..2 {
             assert_eq!(command(&body, &service).unwrap(), json!({"pending":true}));
             assert_eq!(queue_http(&service, &body, false).unwrap(), json!({"pending":true}));
@@ -1216,6 +1223,21 @@ pub(super) mod tests {
         let mut rt = service.runtime.lock().unwrap();
         assert_eq!(result["snapshot"], run_queries::versioned_metadata(&rt).unwrap());
         let replay = rt.store.load(&run).unwrap();
+        let claim = json!([{
+            "executionId": e.id, "node": e.node, "merger": false, "recoveredBy": body["requestId"],
+        }]);
+        assert_eq!(result["snapshot"]["deliveryFacts"]["stoppedQueues"], claim);
+        let withdrawal = result["snapshot"]["events"].as_array().unwrap().last().unwrap();
+        assert_eq!(withdrawal["type"], "queue_withdrawal_recorded");
+        assert_eq!(withdrawal["execution_id"], e.id);
+        assert_eq!(withdrawal["request_id"], body["requestId"]);
+        assert!(withdrawal.get("messages").is_none());
+        assert_eq!(queues(&replay), claim);
+        // A replacement has not started yet: same execution ID, new revision.
+        let mut revised = replay.clone();
+        revised.nodes.get_mut(&e.node).unwrap().revision += 1;
+        assert!(revised.stop_boundary(&e.node, &e.id).is_err());
+        assert_eq!(queues(&revised), json!([]));
         rt.replace_state(replay).unwrap();
         assert_eq!(rt.state.withdrawn_steer_sequences(), BTreeSet::from([first_seq, last_seq]));
         let mut deliveries = rt.state.deliveries();
@@ -1349,6 +1371,10 @@ pub(super) mod tests {
                 }
                 _ => {}
             }
+            if !matches!(reason, "lost output" | "gap") {
+                assert_eq!(crate::snapshot_view::snapshot_metadata(&rt.state).unwrap()
+                    ["deliveryFacts"]["stoppedQueues"], json!([]), "{reason}");
+            }
             let count = rt.state.events.len();
             drop(rt);
             assert!(command(&body, &service).is_err(), "{reason}");
@@ -1388,6 +1414,8 @@ pub(super) mod tests {
         let stopped = stop(merger.id.clone()).unwrap();
         assert!(!stopped.stop_requested);
         assert_eq!(stopped.execution_stop_requests, [merger.id.clone()]);
+        assert_eq!(crate::snapshot_view::snapshot_metadata(&stopped).unwrap()["deliveryFacts"]["stoppedQueues"],
+            json!([{ "node": merger.node, "executionId": merger.id, "merger": true }]));
         assert!(command(&body, &service).is_err());
         body["executionId"] = json!(merger.id);
         assert_eq!(command(&body, &service).unwrap(), json!({"pending":true}));
@@ -1436,6 +1464,9 @@ pub(super) mod tests {
         drop(rt);
         let result = command(&body, &service).unwrap();
         assert_eq!(result["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(result["snapshot"]["deliveryFacts"]["stoppedQueues"], json!([{
+            "executionId": merger.id, "node": merger.node, "merger": true, "recoveredBy": body["requestId"],
+        }]), "the draft remains bound after the last queued input is withdrawn");
         assert_eq!(result["messages"][0]["images"][0]["data"], "repair");
         assert_eq!(result["messages"][1]["images"][0]["data"], "repeat");
         assert_eq!(command(&body, &service).unwrap()["messages"], result["messages"]);

@@ -684,7 +684,7 @@ mod turn_lifecycle {
         let git = |args: &[&str]| crate::workspace::git(&repo, args).unwrap();
         let old_ref = git(&["symbolic-ref", "HEAD"]);
         let old_oid = git(&["rev-parse", "HEAD"]);
-        let (root, publication) = {
+        let publication = {
             let mut rt = service.runtime.lock().unwrap();
             rt.approve().unwrap();
             let job = rt.jobs().unwrap().remove(0);
@@ -710,7 +710,7 @@ mod turn_lifecycle {
             assert!(rt.jobs().unwrap().is_empty());
             assert_eq!(rt.state.phase, "publishing");
             assert_eq!(repo, PathBuf::from(&rt.state.publication.as_ref().unwrap().repository));
-            (root, publication_driver::PublicationTask::capture(&rt, &run).unwrap())
+            publication_driver::PublicationTask::capture(&rt, &run).unwrap()
         };
         // The receipt is durable. Change only the branch before its worker
         // captures the checkout. There is no explicit Retry or re-approval.
@@ -718,7 +718,7 @@ mod turn_lifecycle {
         assert_ne!(git(&["symbolic-ref", "HEAD"]), old_ref);
         assert_eq!(git(&["rev-parse", "HEAD"]), old_oid);
         assert!(!repo.join("task.md").exists());
-        let publish = |task| publication_driver::publish_batch(&service, &root, &run, task);
+        let publish = |task: publication_driver::PublicationTask| task.publish(&service);
         let retry = |error: String| {
             assert!(error.contains("Source branch changed"), "{error}");
             assert!(!repo.join("task.md").exists());

@@ -5,13 +5,21 @@ import { applyPlannerUserMessageStart, initialPlannerStream } from "../src/servi
 import { freshSegmentState } from "../src/services/planningSegments.ts";
 import { parseTranscriptChunkLines } from "../src/services/transcriptParser.ts";
 import { plannerMessageSteerId, plannerContentText } from "../src/services/plannerText.ts";
-import { plannerSteerReceipt } from "../src/services/executionIndex.ts";
+import { fixtureDeliveries } from "./fixtures/delivery.ts";
+import { indexExecutionEvents, plannerSteerReceipt } from "../src/services/executionIndex.ts";
 import { plannerSteerOwner, withoutSteerIdentity } from "../src/lib/steerDelivery.ts";
-import { plannerRowKey, plannerSteerRows } from "../src/services/plannerSteers.ts";
+import { plannerRowKey, plannerSteerRows as projectPlannerSteers } from "../src/services/plannerSteers.ts";
 import { plannerModelContext } from "../engine/planner-steer.ts";
 import { plannerConversationMessages, plannerHistoryMessage, plannerHistoryMessageSources, projectPlannerFollowUps, recordedPlannerTurns, skipsFirstPersistedTurn, withoutLiveFirstTurn } from "../src/services/plannerUserTurns.ts";
 import type { TranscriptWindow } from "../src/services/transcriptWindow.ts";
-import type { ChatMessage } from "../src/types.ts";
+import type { ChatMessage, GraphEvent } from "../src/types.ts";
+
+function plannerSteerRows(events: readonly GraphEvent[], messages: readonly ChatMessage[],
+  options: Omit<Parameters<typeof projectPlannerSteers>[2], "deliveries">) {
+  const deliveryFacts = fixtureDeliveries(events, options.planning && options.activePlanningId ? [options.activePlanningId] : []);
+  const { planner } = indexExecutionEvents({ events, deliveryFacts });
+  return projectPlannerSteers(events, messages, { ...options, deliveries: planner });
+}
 
 const plannerUserTurns = (...args: Parameters<typeof recordedPlannerTurns>) => recordedPlannerTurns(...args).map(row => row.text);
 
@@ -331,12 +339,28 @@ test("repeated Planner steers hand off by ID, not by equal text", () => {
   const options = { planning: true, activePlanningId: "turn", visibleIds: new Set([plannerRowKey("turn", ids[0])]) };
   assert.deepEqual(plannerSteerRows(events, messages, options).map(row => [row.id, row.status]), [[ids[1], "queued"]]);
   assert.deepEqual(plannerSteerRows(events, [], { ...options, planning: false, visibleIds: new Set<string>() })
-    .map(row => [row.id, row.status]), [[ids[1], "unknown"]], "reload/stop never silently retries an uncertain steer");
+    .map(row => [row.id, row.status]), [[ids[1], undefined]], "reload/stop preserves the message without a stale queue status");
   assert.deepEqual(plannerSteerRows(events, messages, { ...options, visibleIds: new Set<string>() })
     .map(row => row.status), ["consumed", "queued"], "a consumed optimistic turn remains until its own row appears");
   assert.deepEqual(plannerSteerRows(events, messages, { ...options, planning: false, visibleIds: new Set<string>() })
-    .map(row => row.status), ["unknown"],
+    .map(row => row.status), [undefined],
     "a settled turn's consumed handoff card does not outlive a tail window that starts later");
+});
+
+test("Planner delivery evidence stays internal until the matching receipt arrives", () => {
+  const options = { planning: true, activePlanningId: "turn", visibleIds: new Set<string>() };
+  const source = { planning_id: "turn", request_id: "a", timestamp: 1 };
+  const log: GraphEvent[] = [
+    { ...source, type: "planner_steer_submitted", sequence: 1, instruction: "one" },
+    { ...source, type: "planner_steer_status", sequence: 2, status: "unknown", error: "internal detail" },
+  ];
+  const [row] = plannerSteerRows(log, [], options);
+  assert.equal(row.message.text, "one");
+  assert.equal(row.status, undefined);
+  assert.equal(row.error, undefined);
+  assert.equal(log[1].status, "unknown");
+  const late = { ...source, type: "planner_steer_status", sequence: 3, status: "queued" };
+  assert.deepEqual(plannerSteerRows([...log, late], [], options).map(item => item.status), ["queued"]);
 });
 
 test("a Planner receipt belongs to the attempt that submitted it, even during recovery", () => {

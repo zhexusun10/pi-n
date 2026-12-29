@@ -806,9 +806,6 @@ fn interrupted_fan_in_merger_handoff_continues_and_resolves_after_restart() {
         },
         |_| Ok(()),
     );
-    // The conflict resolver in perform_with_merger invokes resolve_with_merger_for_node;
-    // verify that prepare_with_merger_expected_for_run_scoped itself succeeds when
-    // the Merger resolves the conflict on retry.
     let _ = result;
     let resolved_head = workspace::prepare_with_merger_expected_for_run(
         &source,

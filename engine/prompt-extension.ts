@@ -15,7 +15,7 @@ import {
 import { stoppedBackgroundJobs } from './session-owner.ts';
 import type { BashTimeoutBridge, BashTimeoutPolicy } from './bash-timeout.ts';
 
-const NODE_HANDOFF_RULE = 'Be concise in your responses. Whoever picks up the work can see the files but not this conversation. Document decisions, constraints, or known issues they need to understand your work in the relevant files.';
+const NODE_HANDOFF_RULE = 'Be concise in your responses. Others can see the files but not this conversation. Document non-obvious decisions, constraints, or known issues in the relevant files when needed to understand or continue your work.';
 const FEEDBACK_RULE = 'End your response with exactly one standalone final line:\n<ACCEPT>\nor\n<FEEDBACK>\nIf sending <FEEDBACK>, clearly describe the additional instruction for the target before the marker.';
 
 function findLastIndex<T>(items: readonly T[], predicate: (item: T) => boolean): number {
@@ -148,11 +148,14 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
     ? createWorkspacePaths(cwd, project, process.env.PI_N_SOURCE_ALIAS || project)
     : undefined;
   const view = (value: any): any => activePaths ? activePaths.view(value) : value;
-  const pathGuideline = 'Use project-root-relative paths when working with files';
   const graphNode = process.env.PI_N_MODE === 'node' &&
     (graph || process.env.PI_N_AGENT_KIND === 'node');
   const nodePathGuidance = graphNode && process.env.PI_N_ISOLATED_WORKSPACES_ENABLED === 'true';
   const merger = process.env.PI_N_MODE === 'merger';
+  const pathGuideline = merger
+    ? 'Use project-root-relative paths when working with files'
+    : 'Use project-root-relative paths when referencing files.';
+  const nativePathRule = /^- Show file paths clearly when working with files(?=\r?$)/gm;
   if (graphNode) {
     // Project Node rules into model requests, including mid-session updates,
     // without rewriting Pi's stored rules or project context.
@@ -162,7 +165,7 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
         if (message.role !== 'system' || typeof message.sections?.rules !== 'string') return message;
         let rules = message.sections.rules.replace(/^- Be concise in your responses(?=\r?$)/gm, `- ${NODE_HANDOFF_RULE}`);
         if (nodePathGuidance) {
-          rules = rules.replace(/^- Show file paths clearly when working with files\r?$/gm, `- ${pathGuideline}`);
+          rules = rules.replace(nativePathRule, `- ${pathGuideline}`);
         }
         if (rules === message.sections.rules) return message;
         changed = true;
@@ -206,9 +209,7 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
       // Extension-supplied rules replace Pi's defaults entirely. In that case
       // the request-time default-rule replacement has nothing to match.
       if (nodePathGuidance && !options.customPrompt && options.forceSystemPrompt === undefined && options.sections?.rules) {
-        let rules = options.sections.rules.replace(
-          /^- Show file paths clearly when working with files\r?$/gm, `- ${pathGuideline}`,
-        );
+        let rules = options.sections.rules.replace(nativePathRule, `- ${pathGuideline}`);
         if (!rules.split(/\r?\n/).includes(`- ${pathGuideline}`)) {
           const existing = rules.trimEnd();
           rules = `${existing ? `${existing}\n` : ''}- ${pathGuideline}`;

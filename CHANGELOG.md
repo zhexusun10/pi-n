@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The Planner and Node agents now use Pi’s default file path guidance unless isolated workspaces are enabled. With isolation enabled, both ask for project-root-relative paths.
 - Task, Planner and Merger file ownership now uses typed identities. A task can share an agent's display name without selecting its files, workspace or conversation.
 - Both Planner transports use the Rust graph editor. Compile reuses a revision's execution plan and projects graph layers, publication links and manual insertion impact for the workbench.
 - Direct and Compile now hold separate mode data. Node phase, turn intent and recovery are validated independently within V1.

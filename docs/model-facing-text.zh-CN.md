@@ -142,12 +142,12 @@
 - 只保留模型显示名，省去内部 ID 和服务商。
   - 原版：`You are powered by the model Faux Model (id: faux-1, provider: faux).`
   - 改后：`You are powered by the model Faux Model.`
-- 后续节点看不到前序对话，需要从文件了解决策、约束和已知问题。
+- 后续节点看不到前序对话。只在文件中补充理解或继续工作所需、但并不显而易见的信息。
   - 原版：`- Be concise in your responses`
-  - 改后：`- Be concise in your responses. Whoever picks up the work can see the files but not this conversation. Document decisions, constraints, or known issues they need to understand your work in the relevant files.`
-- 开启隔离工作区时，Graph 节点统一使用项目根相对路径，便于跨工作区定位。
+  - 改后：`- Be concise in your responses. Others can see the files but not this conversation. Document non-obvious decisions, constraints, or known issues in the relevant files when needed to understand or continue your work.`
+- Planner 和 Graph 节点默认使用 Pi 原生路径规则。开启隔离工作区后，两者都要求使用相对于项目根目录的路径。
   - 原版：`- Show file paths clearly when working with files`
-  - 改后：`- Use project-root-relative paths when working with files`
+  - 改后：`- Use project-root-relative paths when referencing files.`
 - Merger 也需要跨工作区定位文件，因此在 Pi 原有规则外追加这句。
   - 原版：无
   - 改后：`Use project-root-relative paths when working with files`

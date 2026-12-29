@@ -352,10 +352,12 @@ test('mandatory workspace policy reuses native ESM code but binds fresh tools an
 test('execution path guidance directly follows existing prompts without a blank line', async () => {
   const keys = ['PI_N_MODE', 'PI_N_EXECUTION_KIND', 'PI_N_ORIGINAL_ROOT', 'PI_N_SOURCE_ALIAS', 'PI_N_FEEDBACK_SOURCE', 'PI_N_ISOLATED_WORKSPACES_ENABLED'];
   const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
-  const guideline = 'Use project-root-relative paths when working with files';
   try {
     process.env.PI_N_ISOLATED_WORKSPACES_ENABLED = 'true';
     for (const role of ['node', 'merger', 'planner']) {
+      const guideline = role === 'merger'
+        ? 'Use project-root-relative paths when working with files'
+        : 'Use project-root-relative paths when referencing files.';
       for (const kind of ['source', 'graph']) {
         Object.assign(process.env, { PI_N_MODE: role, PI_N_EXECUTION_KIND: kind,
           PI_N_ORIGINAL_ROOT: process.cwd(), PI_N_SOURCE_ALIAS: process.cwd() });
@@ -442,8 +444,8 @@ test('graph node projects the handoff rule and replaces the path rule only with 
   const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
   const oldRule = '- Show file paths clearly when working with files';
   const conciseRule = '- Be concise in your responses';
-  const handoffRule = `${conciseRule}. Whoever picks up the work can see the files but not this conversation. Document decisions, constraints, or known issues they need to understand your work in the relevant files.`;
-  const newRule = '- Use project-root-relative paths when working with files';
+  const handoffRule = `${conciseRule}. Others can see the files but not this conversation. Document non-obvious decisions, constraints, or known issues in the relevant files when needed to understand or continue your work.`;
+  const newRule = '- Use project-root-relative paths when referencing files.';
   try {
     delete process.env.PI_N_PREVIOUS_AGENT_ENVIRONMENT_HINTS;
     for (const [role, kind, agentKind, isolate] of [
@@ -559,7 +561,7 @@ test('feedback protocol is a per-turn system rule, scoped to the feedback source
 test('extension-supplied rules follow workspace isolation and retain the feedback protocol', async () => {
   const keys = ['PI_N_MODE', 'PI_N_EXECUTION_KIND', 'PI_N_ISOLATED_WORKSPACES_ENABLED', 'PI_N_ORIGINAL_ROOT', 'PI_N_SOURCE_ALIAS', 'PI_N_FEEDBACK_SOURCE'];
   const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
-  const pathRule = '- Use project-root-relative paths when working with files';
+  const pathRule = '- Use project-root-relative paths when referencing files.';
   const oldPathRule = '- Show file paths clearly when working with files';
   const feedbackRule = 'End your response with exactly one standalone final line:';
   try {

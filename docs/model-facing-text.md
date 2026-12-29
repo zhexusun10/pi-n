@@ -142,12 +142,12 @@
 - Keep the model’s display name and omit its internal ID and provider.
   - Upstream: `You are powered by the model Faux Model (id: faux-1, provider: faux).`
   - Piⁿ: `You are powered by the model Faux Model.`
-- Downstream nodes cannot see earlier conversations. Record decisions, constraints and known issues in files they can read.
+- Downstream nodes cannot see earlier conversations. Record non-obvious details they need to understand or continue the work.
   - Upstream: `- Be concise in your responses`
-  - Piⁿ: `- Be concise in your responses. Whoever picks up the work can see the files but not this conversation. Document decisions, constraints, or known issues they need to understand your work in the relevant files.`
-- With private workspaces enabled, graph nodes use project-root-relative paths so other workspaces can resolve them.
+  - Piⁿ: `- Be concise in your responses. Others can see the files but not this conversation. Document non-obvious decisions, constraints, or known issues in the relevant files when needed to understand or continue your work.`
+- The Planner and graph nodes keep Pi’s default path rule unless private workspaces are enabled. With isolation enabled, both use project-root-relative paths.
   - Upstream: `- Show file paths clearly when working with files`
-  - Piⁿ: `- Use project-root-relative paths when working with files`
+  - Piⁿ: `- Use project-root-relative paths when referencing files.`
 - The Merger also needs to locate files across workspaces. Append this instruction to Pi’s existing rules.
   - Upstream: None.
   - Piⁿ: `Use project-root-relative paths when working with files`

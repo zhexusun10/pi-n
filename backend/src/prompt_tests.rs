@@ -59,6 +59,10 @@ fn planner_system_prompt_only_changes_workspace_guidance_between_modes() {
     let (_, rest) = rest.split_once(" You work in the source workspace:").unwrap();
     let (rules, end) = rest.split_once("- Choose shared or isolated workspaces").unwrap();
     let (_, end) = end.split_once('\n').unwrap();
+    let isolated_rule = "- Use project-root-relative paths when referencing files.";
+    let shared_rule = "- Show file paths clearly when working with files";
+    assert!(end.starts_with(isolated_rule));
+    let end = end.replacen(isolated_rule, shared_rule, 1);
     let shared_workspace = "Dependency edges determine execution order, not file visibility, and do not pass node IDs, tasks, or conversations. You and all nodes share the source workspace:";
     assert_eq!(shared, format!("{intro} {shared_workspace}{rules}{end}"));
     assert!(!shared.contains("isolated"));

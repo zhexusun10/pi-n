@@ -859,7 +859,13 @@ test('UI contracts: Sidebar cards/controls omit native title tooltips; modals us
   assert.equal(componentsJson.aliases?.ui, '@/components/ui');
 
   const modalDir = join(root, 'src/components/modals');
-  for (const file of readdirSync(modalDir).filter(f => f.endsWith('Modal.tsx'))) {
+  const confirmations = new Set(['ConfirmModal.tsx', 'UpgradeNotice.tsx']);
+  for (const file of confirmations) {
+    const content = readFileSync(join(modalDir, file), 'utf8');
+    assert.match(content, /<ConfirmSurface\b/, `${file} must delegate focus to ConfirmSurface`);
+  }
+  const focusOwners = readdirSync(modalDir).filter(f => f.endsWith('Modal.tsx') && !confirmations.has(f));
+  for (const file of [...focusOwners, 'ConfirmSurface.tsx']) {
     const content = readFileSync(join(modalDir, file), 'utf8');
     assert.match(content, /\buseDialogFocus\b/, `src/components/modals/${file} must use useDialogFocus`);
   }

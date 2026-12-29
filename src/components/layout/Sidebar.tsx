@@ -387,7 +387,7 @@ const RunTitle = React.memo(function RunTitle({ id, text, working }: { id: strin
 
 type RunLight = "working" | "unread" | undefined;
 
-// The light borrows the pin's color and slot. Only a read, idle pin shows the icon.
+// A pinned conversation keeps its colored dot and glow after reading.
 const RunStatus = React.memo(function RunStatus({ pinColor, light, hookTarget, reduceMotion }: {
   pinColor?: PinDotColor;
   light: RunLight;
@@ -397,6 +397,9 @@ const RunStatus = React.memo(function RunStatus({ pinColor, light, hookTarget, r
   const showMarker = !!pinColor || !!light;
   const slideClock = hookTarget && !reduceMotion;
   const pinTransition = { duration: pinColor && !reduceMotion ? 0.2 : 0, ease: CARD_EASE };
+  const exitTransition = light === "unread" && !reduceMotion
+    ? { duration: 0.16, ease: CARD_COLLAPSE_EASE }
+    : hookTarget ? { duration: 0 } : pinTransition;
   const dot = (
     <AnimatePresence initial={false}>
       {showMarker && (
@@ -406,26 +409,22 @@ const RunStatus = React.memo(function RunStatus({ pinColor, light, hookTarget, r
           aria-hidden="true"
           initial={slideClock || pinTransition.duration ? { opacity: 0, scale: 0 } : false}
           animate={{ opacity: 1, scale: 1 }}
-          exit={{ opacity: 0, scale: 0, transition: hookTarget ? { duration: 0 } : pinTransition }}
+          exit={{ opacity: 0, scale: 0, transition: exitTransition }}
           transition={slideClock ? { duration: 0.16, delay: 0.05, ease: CARD_EASE } : pinTransition}
         >
-          {light ? (
-            <span
-              className={pinColor
-                ? `run-dot run-pin-dot is-color-${pinColor} is-${light}`
-                : light === "working" ? "run-dot running-pulse" : "run-dot is-unread"}
-              data-pin-color={pinColor}
-            />
-          ) : (
-            <Pin className={`run-pin-icon is-color-${pinColor}`} data-pin-color={pinColor} size={12} />
-          )}
+          <span
+            className={pinColor
+              ? `run-dot run-pin-dot is-color-${pinColor}${light ? ` is-${light}` : ""}`
+              : light === "working" ? "run-dot running-pulse" : "run-dot is-unread"}
+            data-pin-color={pinColor}
+          />
         </motion.span>
       )}
     </AnimatePresence>
   );
   if (!hookTarget) return dot;
   return (
-    <span className={`run-hook-status${showMarker ? " has-dot" : ""}`}>
+    <span className="run-hook-status">
       <svg width="15" height="15" viewBox="0 0 14 14" fill="none" stroke="currentColor"
         strokeLinecap="round" strokeLinejoin="round" role="img" aria-label={t("由 Ambient Hook 触发")}>
         <circle cx="7" cy="7" r="6" />

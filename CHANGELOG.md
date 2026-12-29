@@ -42,7 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Task, Planner and Merger file ownership now uses typed identities. A task can share an agent's display name without selecting its files, workspace or conversation.
 - Both Planner transports use the Rust graph editor. Compile reuses a revision's execution plan and projects graph layers, publication links and manual insertion impact for the workbench.
 - Direct and Compile now hold separate mode data. Node phase, turn intent and recovery are validated independently within V1.
-- Sidebar lights pulse while a conversation is working, glow steadily for unread results and disappear when opened. Read, idle pins show a pin icon in the chosen color.
+- Sidebar dots pulse while a conversation is working. Unread results and idle pinned conversations share a steady 25% glow. Opening an unpinned conversation shrinks and fades its unread dot unless reduced motion is enabled.
 - Opening history and rejecting a stale command leave interrupted work untouched. Continue checks the current writer and saves recovery together with the command receipt.
 - Direct runs one source task without compiling a graph. The workbench keeps the same task card, editing, Stop and Continue controls. Compile still requires an approved plan, including for a single task.
 - The `edit_graph` tool icon now uses a softer rose red to match the other tool icons.

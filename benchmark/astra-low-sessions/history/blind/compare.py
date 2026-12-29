@@ -5,6 +5,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import statistics
 
 HERE = Path(__file__).resolve().parent
@@ -59,6 +60,10 @@ def rebuild(patch_dir=None):
         cell = item["cell"]
         row, raw = sessions[cell], usage[cell]
         check(raw["harness"] == row["harness"] and raw["repetition"] == int(row["repetition"]), "Wrong run")
+        seconds = raw.get("seconds")
+        check(type(seconds) in (int, float) and math.isfinite(seconds) and seconds > 0
+              and round(seconds, 3) == seconds and row.get("seconds") == f"{seconds:.3f}",
+              "Session duration mismatch")
         diff = work[cell]["patch"].encode()
         check(hashlib.sha256(diff).hexdigest() == item["sha256"], "Patch mismatch")
         if patch_dir:
@@ -77,7 +82,8 @@ def rebuild(patch_dir=None):
               values["total_tokens"] == sum(c.get("totalTokens",c.get("total_tokens")) for c in raw["calls"]),
               "Token totals mismatch")
         output.append(dict(cell=cell, candidate=letter, harness=raw["harness"], repetition=raw["repetition"],
-                           blind_score=f"{avg:.1f}", **values, **{f"panel_{n}":v for n,v in enumerate(per_panel,1)}))
+                           blind_score=f"{avg:.1f}", **values, **{f"panel_{n}":v for n,v in enumerate(per_panel,1)},
+                           seconds=row["seconds"]))
     check({(r["harness"],r["repetition"]) for r in output} ==
           {(h,n) for h in HARNESS for n in range(1,4)}, "Incomplete groups")
     return sorted(output, key=lambda r:(HARNESS.index(r["harness"]),r["repetition"]))

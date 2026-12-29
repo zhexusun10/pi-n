@@ -3,9 +3,10 @@ import argparse
 import csv
 import io
 import json
+from math import fsum
 from pathlib import Path
 from statistics import median
-from export import CX_KEYS, PI_KEYS, STOCK, check_codex_tools, require, usage_only
+from export import CX_KEYS, PI_KEYS, STOCK, check_codex_tools, elapsed_seconds, require, usage_only
 from run import MODEL, schedule, history_schedule
 
 HERE = Path(__file__).resolve().parent
@@ -53,7 +54,7 @@ def summarize(records):
                            cache_write=written, output=outputs, reasoning=reasoning,
                            total_tokens=sum(inputs)+cached+written+outputs, scripts=record.get("scripts", ""),
                            scripts_with_api=record.get("scripts_with_api", ""),
-                           web_search_runs=record.get("web_search_runs", "")))
+                           web_search_runs=record.get("web_search_runs", ""), seconds=elapsed_seconds(record)))
     return result
 
 
@@ -61,12 +62,13 @@ def to_csv(rows):
     f = io.StringIO()
     writer = csv.DictWriter(f, fieldnames=rows[0].keys(), lineterminator="\n")
     writer.writeheader()
-    writer.writerows(rows)
+    for row in rows:
+        writer.writerow({**row, "seconds": format(row["seconds"], ".3f")})
     return f.getvalue()
 
 
 def show(rows):
-    print("Task     Harness    Pass    Calls  First*   Input   Cached   Output    Total")
+    print("Task     Harness    Pass    Calls  First*   Input   Cached   Output    Total   Mean(s)    Sum(s)")
     for task in ("all", "small", "read", "fix", "feature", "pytest"):
         for arm in ARMS:
             selected = [r for r in rows if r["harness"] == arm and (task in ("all", r["task"]) or
@@ -76,9 +78,12 @@ def show(rows):
             def total(k):
                 return sum(r[k] for r in selected)
             first = median(r["first_input"] for r in selected)
+            seconds = fsum(r["seconds"] for r in selected)
             print(f"{task:8s} {arm:10s} {total('passed')}/{len(selected)} {total('model_calls'):8} "
                   f"{first:7} {total('input'):7} {total('cached_input'):8} "
-                  f"{total('output'):8} {total('total_tokens'):8}")
+                  f"{total('output'):8} {total('total_tokens'):8} "
+                  f"{seconds / len(selected):9.3f} {seconds:9.3f}")
+    print("Mean(s) and Sum(s) use per-session durations, including sessions that ran concurrently.")
     print("* Median first-request input. Input excludes separately reported cache reads and writes.")
 
 

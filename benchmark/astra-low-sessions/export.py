@@ -1,6 +1,7 @@
 """Validate private traces, then emit only usage, test outcomes and harness metadata."""
 import argparse
 import json
+import math
 from pathlib import Path
 import re
 from run import MODEL, read_jsonl, schedule
@@ -15,6 +16,14 @@ CODEX_EXEC = {"type": "custom_tool_call", "name": "exec"}
 def require(value, message):
     if not value:
         raise ValueError(message)
+
+
+def elapsed_seconds(row):
+    """Use the runner's monotonic subprocess duration at millisecond precision."""
+    value = row.get("seconds")
+    require(type(value) in (int, float) and math.isfinite(value) and value > 0
+            and round(value, 3) == value, "Missing or invalid session seconds")
+    return value
 
 
 def usage_only(data, keys):
@@ -160,7 +169,7 @@ def extract(root, index, task, rep, arm, archive=False):
     events = list(read_jsonl(root / "events.jsonl"))
     data = codex(root, events) if arm == "codex" else pi(root, events, arm, archive)
     return dict(cell=index, task=task["id"], repetition=rep, harness=arm, model=MODEL, effort="low",
-                fixture_tree=result["fixture_tree"], passed=result["passed"], **data)
+                fixture_tree=result["fixture_tree"], passed=result["passed"], **data, seconds=elapsed_seconds(result))
 
 
 def main():

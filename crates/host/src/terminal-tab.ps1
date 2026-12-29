@@ -1,9 +1,10 @@
 # Run only in the embedded shell, after the user's profile.
 & {
-    # Windows PowerShell 5.1 expands brackets in its initial location as a
-    # wildcard, even though ConPTY supplied the correct process directory.
-    if ($PSVersionTable.PSVersion.Major -le 5 -and [Environment]::CurrentDirectory.Contains('[')) {
-        Set-Location -LiteralPath ([Environment]::CurrentDirectory) -ErrorAction SilentlyContinue
+    # Windows PowerShell 5.1 interprets brackets and backtick escapes in
+    # its initial location even when ConPTY supplied the literal directory.
+    $cwd = [Environment]::CurrentDirectory
+    if ($PSVersionTable.PSVersion.Major -le 5 -and ($cwd.Contains('[') -or $cwd.Contains('`'))) {
+        Set-Location -LiteralPath $cwd -ErrorAction SilentlyContinue
     }
     try {
         $fallback = (Get-PSReadLineKeyHandler -Chord Tab -ErrorAction Stop).Function

@@ -176,7 +176,7 @@ Start with one diagnosis of an OAuth refresh race. Implement in-process `single-
 </p>
 
 - **Session forks** — From a completed Direct reply or the sidebar, choose **Branch** to stay in Direct or **Switch to Compile** to continue with the Planner. Both open an independent session with the message and tool history up to that point. Each conversation keeps its own text draft.
-- **Workspace organization** — Move conversations into named sections in bulk, collapse groups, drag to reorder, and pin threads with colored dots. Search across conversations with `⌘G` / `Ctrl+G`. Drag the sidebar edge to resize or collapse it. [Branches and sections →](docs/user-guide.md#branch-and-organize-conversations)
+- **Workspace organization** — Move conversations into named sections in bulk, collapse groups, drag to reorder, and pin threads with color. Search across conversations with `⌘G` / `Ctrl+G`. Drag the sidebar edge to resize or collapse it. [Branches and sections →](docs/user-guide.md#branch-and-organize-conversations)
 
 ### Live Codex and Claude Plan Quotas
 

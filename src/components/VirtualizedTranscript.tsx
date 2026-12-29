@@ -481,8 +481,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
       lastRawOutputRef.current = rawOutput;
       parseOptionsRef.current = parseOptions;
       inputStartRef.current = startOffset;
-      // Compaction is per-session and each planning revision owns a session, so
-      // only the newest revision can be compacting right now.
+      // Only the newest revision can be compacting right now.
       lastSegmentSourceRef.current = segments.at(-1)?.source ?? "";
       return changed || shared !== previousCombined;
     }

@@ -270,6 +270,10 @@ impl TerminalManager {
                 cmd.env_remove(&key);
             }
         }
+        #[cfg(windows)]
+        if let Some(path) = std::env::var_os("PATH") {
+            configure_terminal_path(&mut cmd, &path)?;
+        }
         cmd.cwd(&cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
@@ -594,6 +598,27 @@ pub fn validate_workspace_dir(raw: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+// portable-pty 0.9 replaces the inherited PATH with the machine/user
+// registry values. Keep the launcher's tool order (e.g. an active venv)
+// and still pick up tools installed since the host started.
+#[cfg(windows)]
+fn configure_terminal_path(
+    cmd: &mut CommandBuilder,
+    inherited: &std::ffi::OsStr,
+) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    let dirs = std::iter::once(inherited)
+        .chain(cmd.get_env("PATH"))
+        .flat_map(std::env::split_paths)
+        .filter(|dir| {
+            !dir.as_os_str().is_empty() && seen.insert(dir.as_os_str().to_ascii_lowercase())
+        });
+    let path = std::env::join_paths(dirs)
+        .map_err(|error| format!("Cannot build terminal PATH: {error}"))?;
+    cmd.env("PATH", path);
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn find_executable_in_path(candidate: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
@@ -800,6 +825,62 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_terminal_keeps_the_launchers_tool_path() {
+        // Restrict PATH only in a child test process. This selects cmd and
+        // keeps the probe out of both the registry PATH and the shell cwd.
+        if std::env::var_os("PI_N_TEST_TERMINAL_PATH").is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let bin = temp.path().join("中文 tools & (bin)");
+            std::fs::create_dir(&bin).unwrap();
+            std::fs::write(bin.join("pi-n-path-probe.tool"), "").unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "terminal::tests::windows_terminal_keeps_the_launchers_tool_path",
+                ])
+                .current_dir(temp.path())
+                .env("PATH", bin)
+                .env("PI_N_TEST_TERMINAL_PATH", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let sink = Arc::new(TestSink::default());
+        let manager = TerminalManager::new();
+        let info = manager
+            .create_session(Arc::clone(&sink), ".", None, None)
+            .unwrap();
+        assert_eq!(info.shell, "cmd");
+        prepare_test_terminal(&manager, &sink, &info);
+        manager
+            .write_session(
+                &info.session_id,
+                "for %i in (pi-n-path-probe.tool) do @if not \"%~$PATH:i\"==\"\" exit 42\rexit 3\r",
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while sink.exits.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "cmd startup timed out");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(sink.exits.lock().unwrap()[0].exit_code, Some(42));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_terminal_appends_only_new_registry_tools_after_session_tools() {
+        let mut cmd = CommandBuilder::new("cmd.exe");
+        cmd.env("Path", r"C:\system;C:\New Tools");
+        configure_terminal_path(&mut cmd, r"C:\中文 项目\bin;;C:\SYSTEM".as_ref()).unwrap();
+        assert_eq!(
+            cmd.get_env("PATH").unwrap(),
+            r"C:\中文 项目\bin;C:\SYSTEM;C:\New Tools"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn conpty_opens_the_selected_windows_workspace() {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path().join("中文 项目 [test]");
@@ -833,6 +914,37 @@ mod tests {
                 "{} started outside {}",
                 info.shell,
                 path.display()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_powershell_opens_literal_workspace_instead_of_matching_sibling() {
+        // Exercise Windows PowerShell even when the default shell is pwsh.
+        let Some(powershell) = find_executable_in_path("powershell.exe") else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let probe = concat!(
+            include_str!("terminal-tab.ps1"),
+            "\nif ($PWD.Path -cne [Environment]::CurrentDirectory) { exit 3 }; exit 0"
+        );
+        for (literal, sibling) in [("a``b", "a`b"), ("a`]b", "a]b"), ("[xy]", "x")] {
+            let cwd = temp.path().join(literal);
+            std::fs::create_dir(&cwd).unwrap();
+            std::fs::create_dir(temp.path().join(sibling)).unwrap();
+            let output = Command::new(&powershell)
+                .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", probe])
+                .current_dir(&cwd)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "PowerShell failed to open {} ({}): {}",
+                cwd.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
             );
         }
     }

@@ -184,8 +184,7 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
       // Normalize existing prompt paths only. Planner gets no extra addendum,
       // cwd announcement, environment hint or instruction to re-read files.
       if (planner) return;
-      // Serial is the ordinary source-project Pi session. It has no path
-      // adapter, so its prompt stays exactly as Pi and the project defined it.
+      // Serial is the ordinary source-project Pi session. It has no path adapter.
       if (!graphNode && !merger) return;
       if (process.env.PI_N_MODE === 'node' && process.env.PI_N_FEEDBACK_SOURCE === 'true') {
         // A custom rules section replaces Pi's generated rules, even when the
@@ -233,7 +232,6 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
       }
     });
   } else {
-    // A home Planner has no workspace adapter hook; still shorten its model section.
     pi.on('before_agent_start', event => {
       if (event.systemPromptOptions) applyModelNameSection(event.systemPromptOptions);
     });

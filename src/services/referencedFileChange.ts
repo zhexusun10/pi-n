@@ -44,6 +44,8 @@ function reviewPath(state: Snapshot, path: string, executionIds?: string[]) {
   const key = (value: string) => windows ? foldWindowsSpelling(normalizeWorkspacePath(value).replaceAll("\\", "/")) : value;
   if (path.startsWith("~/")) return;
   const name = key(path);
+  // A leading .\ anchors the reference at the workspace root, even for one file.
+  if (windows && name.startsWith("./")) return { name: name.slice(2), key, windows, bare: false };
   if (!/^(?:[a-z]:)?\//i.test(name)) return { name, key, windows, bare: !name.includes("/") };
   const allowed = executionIds && new Set(executionIds);
   const roots = [state.config?.repository];

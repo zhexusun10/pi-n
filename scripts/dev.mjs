@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { isCliEntry } from './cli-entry.mjs';
 import { ensureDependencies, findCargoExecutable, root } from './ensure-deps.mjs';
 import { toolchainEnv, prependPath } from './cargo.mjs';
 import { cleanStaleArtifacts } from './clean-stale-artifacts.mjs';
@@ -387,11 +387,7 @@ export async function runDev({
   return handle;
 }
 
-const cliPath = value => {
-  const resolvedPath = resolve(value);
-  return process.platform === 'win32' ? resolvedPath.toLowerCase() : resolvedPath;
-};
-if (process.argv[1] && cliPath(process.argv[1]) === cliPath(fileURLToPath(import.meta.url))) {
+if (isCliEntry(import.meta)) {
   const dev = await runDev();
   process.exitCode = await dev.completed;
 }

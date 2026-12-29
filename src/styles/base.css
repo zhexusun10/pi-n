@@ -430,6 +430,10 @@ h3 {
   background: transparent;
 }
 
+:where(html[data-windows-titlebar-mica][data-windows-theme-ready]:not(.dark)) .desktop-titlebar.is-windows {
+  background-image: linear-gradient(rgb(255 255 255 / 10%), rgb(255 255 255 / 50%));
+}
+
 :where(html[data-windows-titlebar-mica]) .desktop-window-control {
   color: var(--text-primary);
 }

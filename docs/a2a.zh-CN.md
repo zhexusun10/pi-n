@@ -19,7 +19,7 @@
 }
 ```
 
-按上方 JSON 示例创建 `~/.pi-n/pi-agent/a2a.json`，把 `url` 换为对方的 HTTPS 站点或完整 Agent Card 地址。公开服务可省略 `tokenEnv`；否则在启动 Piⁿ 的环境中设置对应变量，文件中只放变量名。只允许回环地址使用 HTTP，不接受跳转或跨源调用。配置至少一个有效 Agent 后，新会话才会注册 `a2a`。Code Mode 生效时该工具为 `deferred`，不会默认向模型声明或内联参数，可通过 `api("a2a")` 查询和 `await tools.a2a({ action: "list" })` 调用。非 Code Mode 下优先使用工具搜索，否则直接声明。新建 Direct、Planner 或图节点会话后可要求模型“用 a2a 工具把这段摘要交给 reviewer 审查”。节点若限制工具列表，需包含 `a2a`。只向可信服务发送允许外传的内容。
+按上方 JSON 示例创建 `~/.pi-n/pi-agent/a2a.json`，把 `url` 换为对方的 HTTPS 站点或完整 Agent Card 地址。公开服务可省略 `tokenEnv`；否则在启动 Piⁿ 的环境中设置对应变量，文件中只放变量名。只允许回环地址使用 HTTP，不接受跳转或跨源调用。配置至少一个有效 Agent 后，新会话才会注册 `a2a`。Code Mode 生效时该工具为 `deferred`，不会默认向模型声明或内联参数，可通过 `api("a2a")` 查询和 `await tools.a2a({ action: "list" })` 调用。非 Code Mode 下优先使用工具搜索，否则直接声明。新建 Direct、Planner 或图节点会话后可要求模型“用 a2a 工具把这段摘要交给 reviewer 审查”。只向可信服务发送允许外传的内容。
 
 通过 ACP 使用 Direct 时，拒绝 `a2a` 工具调用会阻止本次获取远端名片或发送任务，但不会撤销模型推理或取消已提交的远端任务。ACP 的 Compile 模式按整轮授权，不逐次询问工具权限。
 

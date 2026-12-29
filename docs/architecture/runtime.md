@@ -107,7 +107,7 @@ inputs. A graph job carries its workspace decision separately. The Direct
 worker has no isolation decision, feedback flag or Planner selection.
 
 A second transaction binds the logical input and records `Started` only
-after the scheduler rechecks pause, Stop, capacity and dependencies.
+after the scheduler rechecks pause, Stop and capacity.
 A Stop between these commits preserves the input without starting Pi.
 Only the original writer's delivery evidence proves input consumption.
 A Direct fork imports the verified prefix through `DirectOpened` with
@@ -1926,7 +1926,7 @@ cargo test --manifest-path backend/Cargo.toml --features fixture --lib recover_s
 | --- | --- |
 | Dependencies and Pi access | `scripts/repo-contracts.test.mjs`: `Run replay depends`, `scheduling decisions`, `browser HTTP and IPC`. `scripts/engine-boundaries.test.mjs`: `private Pi members`, `Pi inheritance`, `public Pi methods`, `CLI links follow`. |
 | Store admission and integrity | Rust `--lib`: `store::schema::`, `store::settings::`, `store::checkpoint::`, `unsupported_checkpoint_is_reported`, `run_heads_`. |
-| Controls, review and partial dispatch | Rust `--features fixture --lib`: `model::decisions::`, `capabilities::tests::`, `post_task_review_passive_message`, `partial_graph_dispatch_drains`. |
+| Controls, review and partial dispatch | Rust `--features fixture --lib`: `model::decisions::`, `capabilities::tests::`, `partial_graph_dispatch_drains`. |
 | Snapshots and receipts | Rust `--features fixture --lib`: `browser_poll_`, `operation_receipts_`. `scripts/api-protocol.test.ts`: `Graph controls`, `a truncated 409`, `never infers admission`. |
 | Connection and navigation | `scripts/desktop-api-transport.test.ts`: `desktop readiness`, `Tauri SSE`. `scripts/planner-handoff-ui.test.mjs`: `same Run already has a later revision`. |
 | Queue identity and edits | Rust `--features fixture --lib`: `delivery_identity_sdk_branch_contract`, `recover_stopped_`, `inherited_edits_cut`, `server::planning_turn::replacement_tests::`. |

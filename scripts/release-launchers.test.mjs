@@ -1,7 +1,9 @@
 // Generated release launchers must guide a first-time user without hiding
 // failures: prerequisite checks, the opened URL, and visible exit codes.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { launcherScripts, packageRelease, releaseExecutable } from './package-release.mjs';
@@ -50,6 +52,28 @@ test('Windows launcher keeps the console open, verifies Node 22.19+ and Git, and
   assert.match(bat, /pi-n\.exe\r\n/);
   assert.match(bat, /pause\r\n/);
   assert.match(bat, /exit \/b %CODE%\r\n/);
+});
+
+test('Windows launcher runs its own binary in a literal path without implicit cwd search', { skip: process.platform !== 'win32' }, t => {
+  const cwd = mkdtempSync(join(tmpdir(), '发布 & Pi^n (x64)!-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const release = join(cwd, 'release');
+  const system = join(process.env.SystemRoot, 'System32');
+  mkdirSync(release);
+  writeFileSync(join(release, 'start.bat'), launcherScripts('windows', version).files['start.bat']);
+  writeFileSync(join(cwd, 'node.cmd'), '@echo 24.0.0\r\n');
+  writeFileSync(join(cwd, 'git.cmd'), '@echo git\r\n');
+  // A harmless stand-in, available only next to the batch file.
+  copyFileSync(join(system, 'hostname.exe'), join(release, 'pi-n.exe'));
+  const result = spawnSync(join(system, 'cmd.exe'), ['/d', '/v:on', '/c', '.\\release\\start.bat'], {
+    cwd, encoding: 'utf8', input: '\r\n', timeout: 10000,
+    env: {
+      SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec,
+      PATH: `${cwd};${system}`, PATHEXT: '.EXE;.CMD;.BAT', NoDefaultCurrentDirectoryInExePath: '1',
+    },
+  });
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+  assert.match(result.stdout, /Pi\^n exited with code 0\./);
 });
 
 test('in-package guide covers prerequisites, start, data and troubleshooting per platform', () => {

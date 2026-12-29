@@ -270,6 +270,32 @@ test("assistant file previews retain inert targets, including streamed table row
   ]);
 });
 
+test("Windows relative references retain their spelling and location for the host", () => {
+  const path = ".\\src\\中文 guide.ts";
+  const cache = new StreamingMarkdownCache(true, true);
+  const html = cache.render("[源码](<" + path + "#L42>)", false);
+  assert.ok(html.includes('data-file-ref="' + path + '#L42"'));
+  assert.doesNotMatch(html, /href=/);
+  assert.deepEqual(fileReference(path + "#L42", true), { path, line: 42 });
+  assert.deepEqual([...proseFileReferences("见 .\\src\\应用.ts:7。")].map(link => link.reference),
+    [{ path: ".\\src\\应用.ts", line: 7 }]);
+  assert.deepEqual(fileReference(".\\src\\Dockerfile"), { path: ".\\src\\Dockerfile" });
+  for (const unsafe of [".\\..\\outside.ts", ".\\.git\\config.ts", ".\\.pi-n\\state.json", ".\\C:\\outside.ts",
+    ".\\src\\..\\file.ts", ".\\.\\file.ts", "./.\\file.ts", ".%5C..%5Coutside.ts",
+    ".\\\\server\\share\\file.ts", ".\\/outside.ts", "\\\\server\\share\\file.ts", "\\\\?\\C:\\file.ts"]) {
+    assert.equal(fileReference(unsafe, true), undefined, unsafe);
+    assert.equal(fileReference(unsafe), undefined, unsafe);
+  }
+});
+
+test("Windows code spans allow spaces inside relative paths but not command prefixes", () => {
+  for (const path of ["src\\中文 guide.ts", ".\\src\\中文 guide.ts", "src\\my docs/说明.md"]) {
+    assert.deepEqual(fileReference(path + ":7:3"), { path, line: 7 });
+  }
+  assert.equal(fileReference("cat src\\guide.ts"), undefined);
+  assert.equal(fileReference(".\\build.ps1 src\\guide.ts"), undefined);
+});
+
 test("prose previews preserve Unicode paths and never link a rejected path's suffix", () => {
   const text = "参见~/Desktop/报告.md和/tmp/结果/report.md:42，另见 C:\\输出\\log.txt。";
   const links = [...proseFileReferences(text)];

@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isCliEntry } from './cli-entry.mjs';
 import { root } from './pi-baseline.mjs';
 import { acpPackages } from './bundled-extensions.mjs';
 
@@ -84,8 +84,9 @@ export function launcherScripts(platform, version) {
   if (platform === 'windows') {
     const bat = [
       '@echo off',
-      'setlocal',
-      'cd /d "%~dp0"',
+      // Preserve literal ! in the package path even under cmd /v:on.
+      'setlocal DisableDelayedExpansion',
+      'cd /d "%~dp0" || (pause & exit /b 1)',
       'title Pi^^n',
       '',
       'where node >nul 2>nul || goto node-missing',
@@ -102,7 +103,7 @@ export function launcherScripts(platform, version) {
       'if not "%PI_N_PORT%"=="" set "PORT=%PI_N_PORT%"',
       'echo Pi^^n: http://127.0.0.1:%PORT%  (press Ctrl+C or close this window to stop)',
       'echo.',
-      'pi-n.exe',
+      '.\\pi-n.exe',
       'set "CODE=%ERRORLEVEL%"',
       'echo.',
       'echo Pi^^n exited with code %CODE%.',
@@ -250,7 +251,7 @@ export function packageRelease(platform, arch, artifact, options = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
+if (isCliEntry(import.meta)) {
   const args = process.argv.slice(2);
   let rustTarget = '';
   const positional = [];

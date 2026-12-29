@@ -753,7 +753,7 @@ export default function(pi) {
         assert.ok(['node', 'edge'].every(tool => !tools.includes(tool)), 'retired mutation tools are not advertised');
         assert.ok(['ls', 'find', 'grep'].every(tool => !tools.includes(tool)));
         const edgeDescription = body.tools.find(tool => tool.function.name === 'edit_graph').function.description;
-        assert.match(system, /Nodes do not inherit this conversation\./);
+        assert.match(system, /Nodes do not inherit this conversation and cannot communicate with you during execution\./);
         assert.doesNotMatch(system, /after your planning turn ends/);
         assert.match(edgeDescription, /Edits update the draft immediately and take effect after your planning turn ends\./,
           'Custom prompts still receive the tool contract through the normal provider declaration');

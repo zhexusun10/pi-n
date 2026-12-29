@@ -1174,7 +1174,6 @@ for (const reducedMotion of ["no-preference"]) {
       await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
       await page.waitForFunction(() => !!window.graphFixture);
       await page.locator(".graph-pane").waitFor({ state: "attached" });
-      // The pane mounts before the first node tool result arrives.
       assert.equal(await page.locator(".react-flow__node").count(), 0);
       await update({ runId: "planned-run", graph: graph([]) }, true);
       await assertFitted(page, [["a", "b", "c", "d"]]);

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -11,6 +11,33 @@ import { runDesktopDev } from './desktop-dev.mjs';
 
 const binaryName = process.platform === 'win32' ? 'pi-n.exe' : 'pi-n';
 const backendMedia = `application/vnd.pi-n.v1.${'a'.repeat(64)}+json`;
+
+// npm runs the relative script in the checkout's cwd. Through a Windows
+// junction, Node keeps that spelling in argv but resolves the ESM filename.
+for (const [script, args, status, expected] of [
+  ['dev', [], 1, /PI_N_PORT must be an integer/],
+  ['desktop-dev', [], 1, /Rust\/Cargo is not usable/],
+  ['desktop-stage', ['--help'], 0, /Usage: node scripts\/desktop-stage/],
+  ['desktop-build', ['--help'], 0, /Usage: node scripts\/desktop-build/],
+  ['package-release', [], 1, /Package target must match host/],
+]) {
+  test(`${script} executes through a Windows junction`, { skip: process.platform !== 'win32' }, t => {
+    const dir = mkdtempSync(join(tmpdir(), 'pi-n-cli-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const cwd = join(dir, '项目 & Pi^n');
+    symlinkSync(join(import.meta.dirname, '..'), cwd, 'junction');
+    // Stop at validation, before setup, builds or any application launch.
+    const result = spawnSync(process.execPath, [`scripts/${script}.mjs`, ...args], {
+      cwd, encoding: 'utf8', timeout: 10000,
+      env: {
+        SystemRoot: process.env.SystemRoot, PATH: process.env.PATH,
+        PI_N_PORT: 'invalid', PI_N_FRONTEND_PORT: '1420', CARGO: join(dir, 'missing-cargo.exe'),
+      },
+    });
+    assert.equal(result.status, status, result.error?.message ?? result.stderr);
+    assert.match(result.stdout + result.stderr, expected);
+  });
+}
 
 async function freePort() {
   const server = createServer();

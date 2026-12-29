@@ -273,6 +273,21 @@ fn covers_shell_writes(command: &str, scan: &super::BashChanges) -> bool {
             && matches!(program, "rm" | "unlink" | "tee" | "touch" | "cp" | "mv"))
 }
 
+#[cfg(windows)]
+fn windows_outputs_overlap(root: &Path, left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    // Separators are already normalized. Use Git review's ASCII case folding.
+    if !left.eq_ignore_ascii_case(right) {
+        return false;
+    }
+    // Two live files can be distinct in a case-sensitive Windows directory.
+    // For missing outputs we cannot disprove a collision before creation.
+    let resolve = |path: &str| crate::path_safety::real_child_path(root, &root.join(path), true);
+    !matches!((resolve(left), resolve(right)), (Ok(Some(a)), Ok(Some(b))) if a != b)
+}
+
 impl ToolEvidence {
     /// False means a simple read-only command needs no post-execution probe.
     pub(crate) fn begin(&mut self, root: &Path, id: &str, tool: &str, args: &Value) -> bool {
@@ -397,9 +412,16 @@ impl ToolEvidence {
         }
         // A checkout diff cannot attribute concurrent writes to either tool.
         for pending in self.pending.values_mut() {
-            if let Some((_, snapshot)) = pending.paths.get_mut(&item.path) {
+            #[cfg(not(windows))]
+            let overlaps = pending.paths.get_mut(&item.path).into_iter();
+            #[cfg(windows)]
+            let overlaps = pending.paths.values_mut().filter(|(other, _)| {
+                windows_outputs_overlap(root, &other.path, &item.path)
+            });
+            for (other, snapshot) in overlaps {
                 *snapshot = None;
-                pending.ambiguous.insert(item.path.clone());
+                // Replay matches each call's own spelling, not a folded lookup key.
+                pending.ambiguous.insert(other.path.clone());
                 before.ambiguous.insert(item.path.clone());
             }
         }

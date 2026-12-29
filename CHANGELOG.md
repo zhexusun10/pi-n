@@ -35,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- In light mode, the Windows Mica titlebar brightens slightly toward the white workspace while keeping the wallpaper tint visible. The Windows gallery shows the updated titlebar in both languages.
+- Both built-in Planner prompts now clarify that nodes cannot communicate with the Planner during execution.
 - The Planner and Node agents now use Pi’s default file path guidance unless isolated workspaces are enabled. With isolation enabled, both ask for project-root-relative paths.
 - Task, Planner and Merger file ownership now uses typed identities. A task can share an agent's display name without selecting its files, workspace or conversation.
 - Both Planner transports use the Rust graph editor. Compile reuses a revision's execution plan and projects graph layers, publication links and manual insertion impact for the workbench.
@@ -127,6 +129,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On Windows, the embedded terminal keeps the launcher's PATH order. Windows PowerShell opens the selected directory even when its name contains brackets or backticks.
+- Git Bash now handles Cygwin drive paths and extended Windows paths in the active workspace. Markdown file links recognize Windows relative paths, and overlapping tools no longer both claim a change to the same file under different capitalization.
+- Windows development and packaging scripts run through directory junctions. The packaged launcher starts its own executable even when the package path contains `!` or the current directory is excluded from executable search.
 - The composer switches directly from Continue to Stop without flashing a spinner.
 - Planner recovery follows the current Run and attempt even after clock changes. A failure reported on disk waits for confirmation from the Run, and revising a draft hides the previous proposal's approval buttons.
 - Compile can send messages to an active Planner or continue an eligible Merger during an unrelated write-back.

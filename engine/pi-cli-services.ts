@@ -58,7 +58,7 @@ export async function createAgentSessionFromServices(options: CreateAgentSession
   return created;
 }
 
-// Pi chooses the session directory and trust before requesting services.
+// Pi chooses the session directory before requesting services.
 // Merge only host policy into public SDK options. Pi constructs and reloads
 // its own loader, resolves built-in replacements and applies CLI exclusions.
 const launches = new WeakMap<InlineExtension, {

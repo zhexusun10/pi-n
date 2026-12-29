@@ -1697,7 +1697,7 @@ for (const scenario of ["publication", "node", "failed-handoff"]) {
         "reload preserves merger continuation and steer ordering",
       );
       // Editing a consumed turn of a live Merger sends a new steer. Its local
-      // version card must share that fresh ID so Alt+Q removes only the new turn.
+      // card must share that fresh ID so Alt+Q removes only the new turn.
       const consumedRow = page.locator(".chat-message-row.user", { hasText: "Steer running continuation" });
       await consumedRow.locator(".chat-bubble-user").hover();
       await consumedRow.locator(".chat-message-edit-btn").click();

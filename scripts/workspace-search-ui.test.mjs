@@ -54,7 +54,7 @@ const runOne = {
     edges: [],
   },
   nodes: {
-    "db-node": { status: "completed", revision: 1, attempts: 1, head: "abc", error: null },
+    "db-node": { status: "completed", revision: 1, head: "abc", error: null },
   },
   executions: [
     {

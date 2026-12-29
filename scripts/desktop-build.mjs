@@ -17,7 +17,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isCliEntry } from './cli-entry.mjs';
 import { macosDesktopToolchainEnv, toolchainEnv } from './cargo.mjs';
 import { root } from './ensure-deps.mjs';
 import { resolveTauriCliEntry } from './tauri-cli.mjs';
@@ -832,7 +832,7 @@ function parseCliArgs(argv) {
   return options;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
+if (isCliEntry(import.meta)) {
   try {
     const options = parseCliArgs(process.argv.slice(2));
     await buildDesktopBundle(options);

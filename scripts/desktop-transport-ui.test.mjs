@@ -1572,6 +1572,9 @@ test("Windows Mica titlebar exposes the native backdrop and keeps the canvas opa
     await page.emulateMedia({ colorScheme: "light" });
     const control = bar.getByRole("button", { name: "Minimize" });
     const lightControlColor = await control.evaluate(el => getComputedStyle(el).color);
+    const titlebarImage = () => bar.evaluate(el => getComputedStyle(el).backgroundImage);
+    assert.equal(await titlebarImage(), "linear-gradient(rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.5))",
+      "light Mica keeps the wallpaper tint and brightens toward the canvas");
     assert.equal(await bar.evaluate(el => getComputedStyle(el).backgroundColor), "rgba(0, 0, 0, 0)");
     assert.equal(await bar.evaluate(el => getComputedStyle(el).borderBottomWidth), "0px", "Mica titlebar has no bottom divider");
     await page.locator('[data-run-id="run-desktop-1"]').first().click();
@@ -1583,6 +1586,7 @@ test("Windows Mica titlebar exposes the native backdrop and keeps the canvas opa
     assert.notEqual(darkCanvas, "rgb(255, 255, 255)");
     assert.notEqual(darkCanvas, "rgba(0, 0, 0, 0)");
     assert.equal(await bar.evaluate(el => getComputedStyle(el).backgroundColor), "rgba(0, 0, 0, 0)", "dark Mica remains visible");
+    assert.equal(await titlebarImage(), "none", "dark Mica has no white highlight");
     await page.waitForFunction(light => getComputedStyle(document.querySelector('.desktop-window-control')).color !== light, lightControlColor);
     await page.emulateMedia({ colorScheme: "light" });
     await page.waitForFunction(() => !document.documentElement.classList.contains("dark"));
@@ -1611,6 +1615,7 @@ test("Windows Mica titlebar exposes the native backdrop and keeps the canvas opa
     await page.waitForFunction(() => window.__TEST_WINDOW__.state.themes.at(-1) === "light");
     await page.locator("html:not([data-windows-theme-ready])").waitFor();
     assert.equal(await bar.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(255, 255, 255)", "fall back to an opaque bar on IPC failure");
+    assert.equal(await titlebarImage(), "none", "the fallback stays solid");
     await page.evaluate(() => window.__TEST_WINDOW__.setFullscreen(true));
     await bar.waitFor({ state: "hidden" });
     assert.equal(await canvas.evaluate(el => el.getBoundingClientRect().top), 0);

@@ -2,8 +2,8 @@
 // intact while running Vite (without opening a browser tab) alongside the Tauri
 // v2 shell and debug backend binary.
 import { spawn } from 'node:child_process';
-import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+import { isCliEntry } from './cli-entry.mjs';
 import { macosDesktopToolchainEnv } from './cargo.mjs';
 import { loadDevEnvironment, prepareDevBackend } from './dev.mjs';
 import { ensureDependencies, root } from './ensure-deps.mjs';
@@ -74,7 +74,7 @@ export async function runDesktopDev(extraArgs, {
   return spawnInherited(tauriCli.command, [...tauriCli.prefixArgs, 'dev', ...extraArgs], tauriEnv, installationRoot);
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
+if (isCliEntry(import.meta)) {
   const args = process.argv.slice(2);
   try {
     const code = args.includes('--vite-only')

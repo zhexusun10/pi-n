@@ -577,6 +577,33 @@ test('commands map nested source paths once and preserve active workspace paths'
   } finally { rmSync(project, { recursive: true, force: true }); }
 });
 
+test('Git Bash can open active workspace files via cygdrive and extended Windows paths', { skip: process.platform !== 'win32' }, t => {
+  const project = realpathSync.native(mkdtempSync(join(tmpdir(), 'pi-n-bash-')));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const workspace = join(project, '工作 目录');
+  mkdirSync(workspace);
+  const marker = join(workspace, '标 记.txt');
+  writeFileSync(marker, 'active\n');
+  const drive = `/${workspace[0].toLowerCase()}${workspace.slice(2).replaceAll('\\', '/')}`;
+  const cygdrive = `/cygdrive${drive}`;
+  const extendedRoot = `\\\\?\\${workspace}`;
+  const extended = `\\\\?\\${marker}`;
+  const gitExec = execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim();
+  const bash = join(gitExec, '../../../bin/bash.exe');
+  const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+  for (const source of [project, workspace]) {
+    const paths = createWorkspacePaths(workspace, source);
+    const command = paths.command(`cat ${quote(cygdrive + '/标 记.txt')} ${quote(cygdrive)}/*.txt ${quote(extended)} ${quote(extendedRoot)}/*.txt`);
+    assert.equal(execFileSync(bash, ['--noprofile', '--norc', '-c', command], {
+      cwd: workspace, encoding: 'utf8', env: { ...process.env, BASH_ENV: '' },
+    }), 'active\nactive\nactive\nactive\n');
+    for (const unchanged of [drive, extended + '.', extended + ':stream']) {
+      const original = `cat ${quote(unchanged)}`;
+      assert.equal(paths.command(original), original);
+    }
+  }
+});
+
 test('Git Bash expands native Windows globs in the active workspace', { skip: process.platform !== 'win32' }, t => {
   const parent = realpathSync.native(mkdtempSync(join(tmpdir(), 'pi-n-glob-')));
   t.after(() => rmSync(parent, { recursive: true, force: true }));

@@ -1,7 +1,7 @@
 import { isProxy } from 'node:util/types';
 import { FAILURE_KINDS } from '../contracts/run-vocabulary.generated.ts';
 
-// Only the immutable payload travels from a v1 rejection through turnError
+// Only the immutable payload travels through turnError
 // to the in-process A2A runner. A lookalike provider .data or a deserialized
 // wire error has no authority to suggest a remedy.
 const failures = new WeakSet();

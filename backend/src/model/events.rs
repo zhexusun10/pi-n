@@ -397,12 +397,11 @@ run_events! {
             instruction: String,
             first_turn: bool,
             /// Pi message timestamp of the abandoned user turn. The replayed
-            /// transcript row carries the same value, so it identifies the turn
-            /// even when its text repeats.
+            /// transcript row carries the same value.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             from_message_timestamp: Option<u64>,
-            /// Chronological position of the abandoned turn among equal-text user
-            /// turns of the whole session tree; a fallback when no timestamp exists.
+            /// Chronological position of the abandoned turn among equal-text
+            /// user turns in the selected range.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             from_occurrence: Option<usize>,
             /// A log reader must never reconstruct a cut from display text or clocks.

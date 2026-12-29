@@ -55,7 +55,6 @@ impl Runtime {
             || self.retained_private_continuation(&node.id).is_some()
     }
 
-    /// Recycling a slot and visiting it with Planner are different rights.
     /// Retain failed partial work against allocation without hiding it from repair.
     pub(super) fn allocation_workspace_reserved(&self, path: &Path, owner: Option<&str>) -> bool {
         let feedback_senders = self.state.resolved_feedback_sender_ids();

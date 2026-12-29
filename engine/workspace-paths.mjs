@@ -835,7 +835,15 @@ export function createWorkspacePaths(
       }
       const extendedPrefix = process.platform === 'win32' && /^(?:\\\\\?\\|\/\/\?\/)/.test(value) ? 4 : 0;
       const hasGlob = hasShellGlob(word, prefix.length + extendedPrefix);
-      if (active && !word.unquotedWindowsSeparator && !dotSegments.test(value)) {
+      // An active path needs no rebasing, but Git Bash doesn't mount
+      // /cygdrive or reliably accept native extended names. Only convert
+      // spellings recognized by the host contract, never opaque namespaces.
+      // For a glob we replace only the matched root. Its shell pattern
+      // isn't a literal filename and must not enter host path validation.
+      const literal = hasGlob && active ? active : value;
+      const needsShellPath = word.unquotedWindowsSeparator
+        || ((value.startsWith('/cygdrive/') || value.startsWith('\\\\?\\')) && toHostInput(literal) !== literal);
+      if (active && !needsShellPath && !dotSegments.test(value)) {
         edits.push(word);
         continue;
       }
@@ -866,7 +874,7 @@ export function createWorkspacePaths(
         match = matchCommandPath(resolved, projectRoots);
         if (!match && actualProjectRoots) match = matchCommandPath(actualPath(resolved), actualProjectRoots);
       }
-      if (!match || (match.active && !word.unquotedWindowsSeparator)) {
+      if (!match || (match.active && !needsShellPath)) {
         // Preserve external and already-active operands as whole words so
         // the contextual pass cannot reinterpret a source-looking prefix.
         edits.push(word);

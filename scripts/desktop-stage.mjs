@@ -24,7 +24,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isCliEntry } from './cli-entry.mjs';
 import { acpPackages, bundledExtensionNames, verifyBundledExtensions } from './bundled-extensions.mjs';
 import { toolchainEnv } from './cargo.mjs';
 import { findCargoExecutable, root } from './ensure-deps.mjs';
@@ -1054,7 +1054,7 @@ function parseCliArgs(argv) {
   return options;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
+if (isCliEntry(import.meta)) {
   try {
     const options = parseCliArgs(process.argv.slice(2));
     await stageDesktopResources(options);

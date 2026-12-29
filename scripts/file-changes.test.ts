@@ -42,6 +42,20 @@ test("Markdown changes prefer exact paths and avoid ambiguous or outside matches
   assert.equal(await resolve("other/only.ts"), undefined);
 });
 
+test("Windows dot-relative references select exact changes without losing POSIX backslashes", async () => {
+  const scope = { isLoaded: true, summary: fixtureFileChangeSummary(
+    ["src/中文 Guide.ts", ".\\literal.ts"].map(path => ({ path, status: "deleted" as const, additions: 0, deletions: 1 })),
+  ) };
+  const resolve = async (repository: string, path: string) => {
+    const state = { ...emptySnapshot, runId: "run", config: { ...defaultConfig, repository } };
+    return (await referencedFileChange(state, scope, path, new AbortController().signal))?.path;
+  };
+  assert.equal(await resolve("C:\\项目 files", ".\\SRC\\中文 guide.ts"), "src/中文 Guide.ts");
+  assert.equal(await resolve("C:\\项目 files", ".\\中文 Guide.ts"), undefined);
+  assert.equal(await resolve("/repo", ".\\src\\中文 Guide.ts"), undefined);
+  assert.equal(await resolve("/repo", ".\\literal.ts"), ".\\literal.ts");
+});
+
 test("absolute Markdown links never borrow a path from another node's worktree", async () => {
   const state = { ...emptySnapshot, runId: "run", config: { ...defaultConfig, repository: "/repo" },
     executions: ["a", "b"].map(id => executionFixture({ id, worktree: "/work/" + id })) };

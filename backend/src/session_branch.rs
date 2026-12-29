@@ -35,11 +35,10 @@ pub struct PreparedBranch {
     old_len: u64,
     pub(crate) session_cut: crate::model::NodeSessionCut,
     pub first_user_turn: bool,
-    /// Pi message timestamp of the edited user turn: a durable identity the
-    /// replayed transcript row carries too, so equal text cannot alias it.
+    /// Pi message timestamp of the edited user turn.
     pub selected_timestamp: Option<u64>,
-    /// Chronological position of the edited turn among every user turn in the
-    /// session tree whose text matched, abandoned branches included.
+    /// Chronological position among matching turns in the selected range,
+    /// abandoned branches included.
     pub selected_occurrence: usize,
     /// The invocation recorded by a marked task, including Pi's disambiguator.
     selected_task: Option<String>,

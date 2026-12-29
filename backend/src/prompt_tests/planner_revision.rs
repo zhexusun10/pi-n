@@ -772,8 +772,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     let run_id = runtime.state.run_id.clone();
     let running_job = runtime.jobs().unwrap().remove(0);
     let running = running_job.execution;
-    // An active writer already has a prepared directory; Planner must be able
-    // to launch there without draining it.
+    // An active writer already has a prepared directory.
     crate::workspace::prepare(
         &repo,
         std::path::Path::new(&running.worktree),

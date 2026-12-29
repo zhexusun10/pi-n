@@ -176,7 +176,7 @@ Pi 和 Codex CLI 都会向 GPT-6.3 Astra 发送一段描述脚本输入格式的
 </p>
 
 - **会话级 Fork** — 在 Direct 对话中，悬停在任意已完成的回复上，点击「分支」继续使用 Direct，或点击右侧的「转到 Compile」让 Planner 接手。也可以从侧栏右键菜单操作。新对话继承截至该回复的消息与工具记录，原对话不变。每条对话单独保留文字草稿。
-- **工作区级组织** — 批量将对话移入自定义分区，按组折叠、组内拖拽排序、彩色圆点置顶。`⌘G` / `Ctrl+G` 跨对话检索，拖动侧栏边缘即可调整宽度或收起。[分支与分区 →](docs/user-guide.md#branch-and-organize-conversations)
+- **工作区级组织** — 批量将对话移入自定义分区，按组折叠、组内拖拽排序、彩色置顶。`⌘G` / `Ctrl+G` 跨对话检索，拖动侧栏边缘即可调整宽度或收起。[分支与分区 →](docs/user-guide.md#branch-and-organize-conversations)
 
 ### Codex 和 Claude 的实时套餐额度
 

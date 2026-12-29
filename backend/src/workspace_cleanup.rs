@@ -53,7 +53,7 @@ pub(crate) fn planning_ids(root: &Path, state: &Snapshot) -> Result<BTreeSet<Str
         }
     }
     // Failed/cancelled revisions may have no GraphRevised event. Their durable
-    // requests still identify the owning Run, including reused Planner copies.
+    // requests still identify the owning Run.
     if let Some(directory) = real_child_path(root, &root.join("planning"), false)? {
         for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
             let entry = entry.map_err(|error| error.to_string())?;

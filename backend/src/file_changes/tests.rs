@@ -651,6 +651,41 @@ fn bash_reuses_pending_leads_without_counting_overlapping_writers_twice() {
     assert_eq!(acc.into_settled_summary().total_additions, 0);
 }
 
+#[cfg(windows)]
+#[test]
+fn overlapping_tools_cannot_claim_the_same_windows_file_under_different_case() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("Docs")).unwrap();
+    fs::write(root.join("Docs/Notes.md"), "base\n").unwrap();
+    if !root.join("docs/notes.md").exists() {
+        return; // This directory opted into case-sensitive names.
+    }
+
+    for existing in [true, false] {
+        if !existing {
+            fs::remove_file(root.join("Docs/Notes.md")).unwrap();
+        }
+        let mut evidence = operations::ToolEvidence::default();
+        let args = json!({"command": "echo late >> docs/notes.md", "background": true});
+        evidence.begin(root, "bg", "bash", &args);
+        evidence.begin(root, "fg", "write", &json!({"path": r"Docs\Notes.md"}));
+        fs::write(root.join("Docs/Notes.md"), "foreground\n").unwrap();
+        evidence.finish(root, "fg");
+        fs::write(root.join("docs/notes.md"), "foreground\nlate\n").unwrap();
+        evidence.finish(root, "bg");
+
+        // Replay suppresses the original tool arguments by their exact normalized spelling.
+        for (id, path) in [("bg", "docs/notes.md"), ("fg", "Docs/Notes.md")] {
+            let observed = evidence.take(id).unwrap();
+            assert_eq!(observed, json!({ (path): null }), "{id}, existing={existing}");
+            assert!(!evidence.take_complete(id));
+        }
+    }
+}
+
 #[test]
 fn background_bash_releases_pending_paths_on_process_restart() {
     let mut acc = ChangeAccumulator::default();

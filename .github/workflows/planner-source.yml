@@ -32,7 +32,6 @@ jobs:
         with:
           submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
-      # Compiling the backend cold is the slowest part of every suite below.
       # The cache key follows Cargo.lock and the active toolchain, so a
       # dependency change still rebuilds while a re-run of the same code does not.
       - uses: Swatinem/rust-cache@v2

@@ -34,9 +34,12 @@ export function fileReference(source: string, explicit = false): FileReference |
   // POSIX; validate both interpretations but pass the input to the host.
   const path = (/^[a-z]:[/\\]/i.test(target) ? target.replaceAll("\\", "/") : target).replace(/^\.\//, "");
   const relative = path.replace(/^(?:[a-z]:|~)?\//i, "");
+  const parts = relative.split(/[\\/]/);
+  // Ignore a single Windows current-directory prefix for validation only.
+  if (target.startsWith(".\\")) parts.shift();
   if (!relative || /[\x00-\x1f\x7f:?#<>"|*`]/.test(relative) ||
-      relative.split(/[\\/]/).some(part => !part || /^(?:\.{1,2}|\.git|\.pi-n.*)$/i.test(part))) return;
-  const name = path.slice(path.lastIndexOf("/") + 1);
+      parts.some(part => !part || /^(?:\.{1,2}|\.git|\.pi-n.*)$/i.test(part))) return;
+  const name = parts.at(-1)!;
   if (explicit) {
     if (/\.(?:png|jpe?g|gif|webp|bmp|avif|ico|svg)$/i.test(name)) return;
     if (!/\.[\w-]+$/.test(name) && !specialName.test(name)) return;
@@ -45,7 +48,7 @@ export function fileReference(source: string, explicit = false): FileReference |
     if (path === "console.log" || /^(?:node|vue|next|nuxt|express|react|three|d3)\.js$/i.test(path)) return;
     // Permit spaces inside a path in a code span, but not a command followed
     // by a filename (e.g. `npm test src/app.ts` or `cat README.md`).
-    if (path.split("/", 1)[0].includes(" ") || !/^[\p{L}\p{N}_.@/\\+ -]+$/u.test(relative)) return;
+    if ((path === relative && parts[0].includes(" ")) || !/^[\p{L}\p{N}_.@/\\+ -]+$/u.test(relative)) return;
   }
   return suffix ? { path, line: suffix.line } : { path };
 }

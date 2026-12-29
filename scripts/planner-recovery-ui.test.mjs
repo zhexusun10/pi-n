@@ -17,7 +17,7 @@ for (const [approved, inFlight] of [[false, false], [false, true], [true, false]
     });
     const draft = { ...(approved ? runFixture("draft-run", 38, { allow: ["resume"] }) : proposal(38)), config, planType: "graph",
       originalGoal: "Draft goal", graph: { nodes: [{ id: "task", task: "Draft task" }], edges: [] },
-      nodes: { task: { status: "waiting", revision: 1, attempts: 0, instruction: "", error: null } },
+      nodes: { task: { status: "waiting", revision: 1, instruction: "", error: null } },
       plan: null, executions: [], events: [{ type: "created", sequence: 38, timestamp: 8 }], approved, paused: approved,
       phase: approved ? "paused" : "awaiting_approval", base: "", feedbackCounts: {} };
     const replaceDraft = (sequence, task) => {

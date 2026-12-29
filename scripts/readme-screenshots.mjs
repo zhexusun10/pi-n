@@ -1,6 +1,6 @@
-// Run `node scripts/readme-screenshots.mjs` for macOS or add `--platform windows`
-// for the Windows gallery (lossless WebP via cwebp, available with `brew install webp`).
-// Both use the real frontend with synthetic Tauri, PTY and API data.
+// Run `node scripts/readme-screenshots.mjs` for macOS, add `--platform windows`
+// for Windows or `--platform iphone` for the Radius phone pair.
+// All scenes use the real frontend with synthetic data. Requires cwebp or Pillow.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -12,11 +12,17 @@ import { completed, homeFixture, runFixture, workerActivity } from './fixtures/r
 import { fixturePoll, missingRun, routeFixtureApi } from './fixtures/ui-api.mjs';
 import { connectOrLaunchBrowser } from './fixtures/ui-browser.mjs';
 import { createDesktopCapture, createDesktopContext } from './fixtures/readme-desktop.mjs';
+import { captureRadius, createPhoneContext, phoneDemo } from './fixtures/readme-iphone.mjs';
 
-const { values: { platform } } = parseArgs({ options: { platform: { type: 'string', default: 'macos' } } });
-assert.ok(['windows', 'macos'].includes(platform), 'Expected --platform windows or --platform macos');
-const macos = platform === 'macos';
-const outputDir = `assets/${platform}`;
+const { values: { platform, 'output-dir': destination } } = parseArgs({ options: {
+  platform: { type: 'string', default: 'macos' },
+  'output-dir': { type: 'string' },
+} });
+assert.ok(['windows', 'macos', 'iphone'].includes(platform), 'Expected --platform windows, macos or iphone');
+const iphone = platform === 'iphone';
+const outputDir = destination ?? (iphone ? 'assets' : `assets/${platform}`);
+// The phone connects to a synthetic Mac.
+const macos = iphone || platform === 'macos';
 const paths = macos ? posix : win32;
 const home = macos ? '/Users/alex' : String.raw`C:\Users\Alex`;
 const repository = paths.join(home, 'Projects', 'pulse-cloud');
@@ -46,7 +52,7 @@ const finishedDemo = runId => ({
   events: [{ sequence: 1, timestamp: 1, type: 'direct_opened' }, { sequence: 2, timestamp: 2, type: 'settled' }],
 });
 // Fix local noon so quota resets, conversation dates and graph timers stay reproducible.
-const captureTime = new Date('2026-12-14T12:00:00').getTime();
+const captureTime = new Date(iphone ? '2026-12-14T20:10:00' : '2026-12-14T12:00:00').getTime();
 const quotaWindow = (remaining, hours) => ({ remaining, resetsAt: captureTime / 1000 + hours * 3600 });
 const updatedAtByRun = {
   'demo-graph': captureTime,
@@ -232,6 +238,21 @@ async function checkReply(page, { rowCount, example }) {
     `Keep the entire example visible above the composer: ${JSON.stringify(bounds)}`);
 }
 
+function losslessWebp(png) {
+  try {
+    return execFileSync('cwebp', ['-quiet', '-lossless', '-exact', '-m', '5', '-o', '-', '--', '-'], { input: png });
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    // Pillow also provides a lossless WebP encoder on machines without cwebp.
+    return execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', [
+      'import io, sys',
+      'from PIL import Image',
+      'image = Image.open(io.BytesIO(sys.stdin.buffer.read()))',
+      'image.save(sys.stdout.buffer, format="WEBP", lossless=True, method=4)',
+    ].join('\n')], { input: png });
+  }
+}
+
 const server = await createServer({
   cacheDir: `node_modules/.vite-readme-capture-${platform}`,
   server: { host: '127.0.0.1', port: 0, strictPort: false, hmr: false, open: false, watch: null },
@@ -261,7 +282,8 @@ try {
       'demo-terminal': terminalTitle,
     };
 
-    const landingGoal = zh
+    const phone = iphone ? phoneDemo(zh) : null;
+    const landingGoal = phone ? phone.goal : zh
       ? '/goal 修复 OAuth 令牌刷新竞态，补上这两条回归测试：\n同一会话的 10 个并发请求只刷新一次，两个会话各刷新一次。'
       : '/goal Fix the OAuth refresh race. Test both cases:\n10 requests in one session → 1 refresh. Two sessions → 2.';
 
@@ -278,14 +300,8 @@ try {
       : 'Add Stripe upgrades and usage tracking. Test that dashboard quotas match worker limits. Include a release checklist.';
 
     // -------------------------------------------------------------------------
-    // 1) Collapsed activities, a Markdown benchmark report and two file diffs.
+    // 1) Expanded file and test cards, a benchmark report and two file diffs.
     // -------------------------------------------------------------------------
-    const minimalIntro = zh
-      ? '我先看事件列表的查询和表上的索引，确认慢在哪里。'
-      : "I'll check the event query and the indexes on the table first.";
-    const minimalFinding = zh
-      ? '查询按组织筛选、按时间排序。我会补一个联合索引，再跑回归测试。'
-      : 'A composite index can cover the organization filter and date sort.';
     const minimalSummary = [
       zh ? '### 200 并发下，p99 延迟降低了 91%' : '### 91% lower p99 latency at 200 concurrent users',
       zh
@@ -306,106 +322,26 @@ try {
     ].join('\n\n');
     const assistantText = text => ({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text }] } });
 
+    const migrationPath = 'db/migrations/009_events_idx.sql';
+    const routePath = 'src/routes/events.ts';
+    const toolEvents = (id, steps, nested = false) => steps.flatMap(([toolName, args, text], index) => {
+      const call = { toolName, toolCallId: `${id}/${index + 1}`, ...(nested && { parentToolCallId: id }) };
+      return [
+        { type: 'tool_execution_start', ...call, args },
+        { type: 'tool_execution_end', ...call, isError: false, result: { content: [{ type: 'text', text }] } },
+      ];
+    });
     const minimalEvents = [
-      assistantText(minimalIntro),
-      {
-        type: 'message_end',
-        message: { role: 'assistant', content: [{ type: 'thinking', thinking: zh ? '先检查 /v1/events 路由与 SQL 查询计划，定位全表排序瓶颈并补充索引与 LRU 缓存。' : 'Inspect the /v1/events route and Postgres EXPLAIN plan to remove the filesort bottleneck with a composite index and bounded LRU cache.' }] },
-      },
-      {
-        type: 'tool_execution_start',
-        toolCallId: 'min-read-1',
-        toolName: 'read',
-        args: { path: 'src/routes/events.ts' },
-      },
-      {
-        type: 'tool_execution_end',
-        toolCallId: 'min-read-1',
-        toolName: 'read',
-        isError: false,
-        durationMs: 19,
-        result: { content: [{ type: 'text', text: 'export async function listEvents(orgId: string, limit = 50) { ... }' }] },
-      },
-      {
-        type: 'tool_execution_start',
-        toolCallId: 'min-read-2',
-        toolName: 'read',
-        args: { path: 'db/migrations/004_events.sql' },
-      },
-      {
-        type: 'tool_execution_end',
-        toolCallId: 'min-read-2',
-        toolName: 'read',
-        isError: false,
-        durationMs: 16,
-        result: { content: [{ type: 'text', text: 'CREATE TABLE events (id uuid PRIMARY KEY, org_id text NOT NULL, created_at timestamptz NOT NULL);' }] },
-      },
-      {
-        type: 'tool_execution_start',
-        toolCallId: 'min-web',
-        toolName: 'web_search',
-        args: { query: 'PostgreSQL composite index DESC keyset pagination' },
-      },
-      {
-        type: 'tool_execution_end',
-        toolCallId: 'min-web',
-        toolName: 'web_search',
-        isError: false,
-        durationMs: 490,
-        result: { content: [{ type: 'text', text: 'CREATE INDEX CONCURRENTLY idx_events_org_created ON events (org_id, created_at DESC) enables index-only backward scans.' }] },
-      },
-      assistantText(minimalFinding),
-      {
-        type: 'tool_execution_start',
-        toolCallId: 'min-edit-1',
-        toolName: 'edit',
-        args: { path: 'db/migrations/009_events_idx.sql', oldText: '', newText: 'CREATE INDEX CONCURRENTLY idx_events_org_created ON events (org_id, created_at DESC);' },
-      },
-      {
-        type: 'tool_execution_end',
-        toolCallId: 'min-edit-1',
-        toolName: 'edit',
-        isError: false,
-        durationMs: 26,
-        result: { content: [{ type: 'text', text: 'Updated db/migrations/009_events_idx.sql' }] },
-      },
-      {
-        type: 'tool_execution_start',
-        toolCallId: 'min-edit-2',
-        toolName: 'edit',
-        args: { path: 'src/routes/events.ts', oldText: 'return db.query(sql, [orgId, limit]);', newText: 'return eventsCache.getOrLoad(cacheKey, () => db.query(sql, [orgId, limit]));' },
-      },
-      {
-        type: 'tool_execution_end',
-        toolCallId: 'min-edit-2',
-        toolName: 'edit',
-        isError: false,
-        durationMs: 24,
-        result: { content: [{ type: 'text', text: 'Updated src/routes/events.ts' }] },
-      },
-      {
-        type: 'tool_execution_start',
-        toolCallId: 'min-bash',
-        toolName: 'bash',
-        args: { command: 'npx vitest run tests/events.test.ts' },
-      },
-      {
-        type: 'tool_execution_end',
-        toolCallId: 'min-bash',
-        toolName: 'bash',
-        isError: false,
-        durationMs: 1620,
-        result: {
-          content: [{ type: 'text', text: '24 passed (24)' }],
-          details: { exitCode: 0 },
-        },
-      },
+      ...toolEvents('events', [
+        ['write', { path: migrationPath, content: 'CREATE INDEX CONCURRENTLY idx_events_org_created ON events (org_id, created_at DESC);' }, 'Created index migration'],
+        ['edit', { path: routePath, oldText: 'return db.query(sql, [orgId, limit]);', newText: 'return eventsCache.getOrLoad(`events:${orgId}:${limit}`, () => db.query(sql, [orgId, limit]));' }, 'Updated events route'],
+        ['bash', { command: 'npx vitest run tests/events.test.ts' }, '24 passed (24)'],
+      ]),
       assistantText(minimalSummary),
     ];
     const minimalOutput = minimalEvents.map(item => JSON.stringify(item)).join('\n') + '\n';
     const minimalOutputBytes = Buffer.byteLength(minimalOutput);
 
-    const migrationPath = 'db/migrations/009_events_idx.sql';
     const migrationDiff = {
       runId: 'demo-minimal', path: migrationPath, oldPath: null, binary: false, truncated: false, hiddenLines: 0,
       lines: [
@@ -415,7 +351,6 @@ try {
         { kind: 'added', text: '    ON events (org_id, created_at DESC);' },
       ],
     };
-    const routePath = 'src/routes/events.ts';
     const routeDiff = {
       runId: 'demo-minimal', path: routePath, oldPath: null, binary: false, truncated: false, hiddenLines: 0,
       lines: [
@@ -503,7 +438,7 @@ try {
     };
 
     // -------------------------------------------------------------------------
-    // 2) Detailed tool cards followed by a copyable TypeScript test and case matrix.
+    // 2) Collapsed thought and Code Mode steps around an OAuth progress update.
     // -------------------------------------------------------------------------
     const refreshTest = [
       'it("refreshes once per session", async () => {',
@@ -512,7 +447,7 @@ try {
       '  expect(rotationMock).toHaveBeenCalledTimes(1);',
       '});',
     ];
-    const directSummary = [
+    const directSummary = phone ? phone.reply : [
       zh
         ? '已修复 `src/auth/session.ts` 的竞态。同一会话的 **10 个并发请求只刷新一次**。'
         : 'Fixed `src/auth/session.ts`. **Ten requests** now share **one refresh**.',
@@ -527,37 +462,37 @@ try {
     ].join('\n\n');
 
     const directEnd = updatedAtByRun['demo-direct'];
+    const directIntro = zh
+      ? '我会按会话合并刷新请求，再用并发测试确认不同会话互不影响。'
+      : "I'll group refreshes by session and test that separate sessions stay independent.";
+    const script = { toolCallId: 'direct-script', toolName: 'codemode' };
+    const steps = [
+      ['read', { path: 'src/auth/session.ts' }, 'return refresh(sessionId);'],
+      ['edit', {
+        path: 'src/auth/session.ts', oldText: 'return refresh(sessionId);',
+        newText: 'return refreshFlight.run(sessionId, () => refresh(sessionId));',
+      }, 'Updated session.ts'],
+      ['edit', {
+        path: 'tests/auth/session.test.ts', oldText: '// Refresh tests', newText: refreshTest.join('\n'),
+      }, 'Added concurrency test'],
+      ['bash', { command: 'vitest run tests/auth/session' }, '18 passed (18)'],
+    ];
     const directEvents = [
       {
-        type: 'tool_execution_start',
-        toolCallId: 'direct-edit-session',
-        toolName: 'edit',
-        args: { path: 'src/auth/session.ts', oldText: 'return refresh(sessionId);', newText: 'return refreshFlight.run(sessionId, () => refresh(sessionId));' },
+        type: 'message_end',
+        message: { role: 'assistant', content: [{
+          type: 'thinking', thinking: zh ? '检查同一会话的并发刷新行为。' : 'Check concurrent refreshes within a session.',
+        }] },
       },
+      assistantText(directIntro),
       {
-        type: 'tool_execution_end',
-        toolCallId: 'direct-edit-session',
-        toolName: 'edit',
-        isError: false,
-        durationMs: 34,
-        result: { content: [{ type: 'text', text: 'Successfully updated src/auth/session.ts' }] },
+        type: 'tool_execution_start', ...script,
+        args: { code: steps.map(([name, args]) => `text(await tools.${name}(${JSON.stringify(args)}));`).join('\n') },
       },
+      ...toolEvents(script.toolCallId, steps, true),
       {
-        type: 'tool_execution_start',
-        toolCallId: 'direct-vitest',
-        toolName: 'bash',
-        args: { command: 'vitest run tests/auth/session' },
-      },
-      {
-        type: 'tool_execution_end',
-        toolCallId: 'direct-vitest',
-        toolName: 'bash',
-        isError: false,
-        durationMs: 312,
-        result: {
-          content: [{ type: 'text', text: ' ✓ tests/auth/session.test.ts (18 tests) 312ms\n Test Files  1 passed (1)\n      Tests  18 passed (18)' }],
-          details: { exitCode: 0 },
-        },
+        type: 'tool_execution_end', ...script, isError: false,
+        result: { content: steps.map(([, , text]) => ({ type: 'text', text })) },
       },
       {
         type: 'message_end',
@@ -1195,9 +1130,11 @@ try {
 
     // Use smaller logical windows at 2× so text stays readable when GitHub scales the images down.
     const viewportSize = { width: 1408, height: 792 };
-    const context = await createDesktopContext(browser, lang, platform, {
-      terminalOutput: terminalOutputSample, viewport: viewportSize, deviceScaleFactor: 2,
-    });
+    const context = iphone
+      ? await createPhoneContext(browser, lang)
+      : await createDesktopContext(browser, lang, platform, {
+          terminalOutput: terminalOutputSample, viewport: viewportSize, deviceScaleFactor: 2,
+        });
     await context.addInitScript(({
       repository,
       secondaryRepository,
@@ -1448,14 +1385,14 @@ try {
     page.setDefaultNavigationTimeout(90_000);
     page.on('pageerror', error => errors.push(String(error)));
 
+    const navigate = () => page.goto(`http://127.0.0.1:${server.httpServer.address().port}`, { waitUntil: 'domcontentloaded' });
     const openHome = async () => {
-      await page.goto(`http://127.0.0.1:${server.httpServer.address().port}`, { waitUntil: 'domcontentloaded' });
+      await navigate();
       await page.locator('.sidebar-bottom-btn').waitFor();
       await page.locator('.landing-page-grid').waitFor();
       await page.waitForFunction(() => getComputedStyle(document.querySelector('.landing-background')).opacity === '1');
       return createDesktopCapture(page, platform);
     };
-    let captureFrame = await openHome();
     // Use the app's explicit preference: Chromium can coalesce consecutive system
     // theme changes while a menu or dialog is open.
     const setTheme = async theme => {
@@ -1465,20 +1402,37 @@ try {
       }, theme);
       await page.waitForFunction(dark => document.documentElement.classList.contains('dark') === dark, theme === 'dark');
     };
+    const save = (name, colorScheme, png) => {
+      const path = `${outputDir}/readme-${name}${zh ? '-zh' : ''}${colorScheme === 'dark' ? '-dark' : ''}.webp`;
+      screenshots.set(path, losslessWebp(png));
+      console.log(`Captured ${path}`);
+    };
+    if (phone) {
+      await navigate();
+      const pairs = await captureRadius(page, { draft: phone.draft, setTheme });
+      for (const [theme, png] of pairs) save('radius', theme, png);
+      assert.deepEqual(errors, []);
+      await context.close();
+      continue;
+    }
+
+    let captureFrame = await openHome();
     const capture = async (name, { highlight, ...options } = {}) => {
       if (highlight) await highlight.hover();
       else await page.mouse.move(10, 10);
       await page.evaluate(() => document.fonts.ready);
       for (const colorScheme of ['light', 'dark']) {
         await setTheme(colorScheme);
-        const path = `${outputDir}/readme-${name}${zh ? '-zh' : ''}${colorScheme === 'dark' ? '-dark' : ''}.webp`;
+        if (name === 'minimal' || name === 'direct') {
+          const buttons = page.locator('.initial-query-scroll .reply-actions button');
+          assert.ok(await buttons.evaluateAll(els => els.length > 0 && els.every(el => getComputedStyle(el).opacity === '0')),
+            'keep the reply toolbar out of both workbench examples');
+        }
         const png = await captureFrame(options);
         if (!options.target && !options.clip) {
           assert.equal(png.readUInt32BE(16) * 9, png.readUInt32BE(20) * 16, `${name} must be 16:9 including the frame`);
         }
-        const image = execFileSync('cwebp', ['-quiet', '-lossless', '-exact', '-m', '5', '-o', '-', '--', '-'], { input: png });
-        screenshots.set(path, image);
-        console.log(`Captured ${path}`);
+        save(name, colorScheme, png);
       }
       await setTheme('light');
     };
@@ -1566,7 +1520,7 @@ try {
     await menu.waitFor({ state: 'hidden' });
 
     // -------------------------------------------------------------------------
-    // Keep both activity rows and the text separating them visible in the capture.
+    // Show the events endpoint tool cards alongside both file diffs.
     // -------------------------------------------------------------------------
     // Keep both panes legible at README width by using the app's sidebar handle.
     const collapseSidebar = async () => {
@@ -1576,11 +1530,10 @@ try {
     await page.locator('[data-run-id="demo-minimal"]').click();
     await collapseSidebar();
     const collapseCards = page.getByTestId('collapse-cards-trigger');
-    await collapseCards.click();
     const rows = page.getByTestId('activity-summary-row');
-    const finalLine = page.locator('.initial-query-scroll blockquote');
-    await finalLine.waitFor();
-    assert.equal(await rows.count(), 2);
+    await page.locator('.initial-query-scroll blockquote').waitFor();
+    assert.equal(await collapseCards.getAttribute('aria-pressed'), 'false');
+    assert.equal(await page.locator('.initial-query-scroll .tool-call-card').count(), 3);
     const changes = page.getByTestId('workspace-changes-trigger');
     await changes.click();
     const pane = page.getByTestId('workspace-changes-pane');
@@ -1597,20 +1550,11 @@ try {
       return rect.height > 0 && rect.bottom <= innerHeight && el.scrollWidth <= el.clientWidth + 1;
     })), 'both file diffs must fit without clipping');
     await checkReply(page, { rowCount: 4 });
-    const viewport = await page.locator('.initial-query-scroll').boundingBox();
-    let bottom = viewport.y;
-    for (const part of [page.getByText(minimalIntro, { exact: true }), rows.first(), page.getByText(minimalFinding, { exact: true }), rows.last(), finalLine]) {
-      const box = await part.boundingBox();
-      assert.ok(box && box.y >= bottom && box.y + box.height <= viewport.y + viewport.height, 'all five transcript parts must be visible in order');
-      bottom = box.y + box.height;
-    }
-    assert.equal(await collapseCards.getAttribute('aria-pressed'), 'true');
     assert.equal(await page.locator('.initial-query-scroll img').count(), 0);
     await captureComposer('minimal');
     await page.locator('.sidebar-expand').click();
     await changes.click();
     await pane.waitFor({ state: 'hidden' });
-    await collapseCards.click(); // Show the detailed transcript behind Settings.
 
     // -------------------------------------------------------------------------
     // Shot 2: Settings -> Enabled extensions, including opt-in Fast
@@ -1753,10 +1697,7 @@ try {
     // Shot 4: Direct with the complete test, case matrix and footer.
     // -------------------------------------------------------------------------
     await page.locator('[data-run-id="demo-direct"]').click();
-    await collapseCards.click();
-    const bashHeader = page.locator('.tool-call-header').filter({ hasText: 'vitest run tests/auth/session' });
-    await bashHeader.waitFor();
-    assert.equal(await bashHeader.getAttribute('aria-expanded'), 'false');
+    await rows.last().waitFor();
     await page.mouse.move(10, 10);
     assert.equal(await pane.isVisible(), false);
     await page.waitForTimeout(450);
@@ -1766,10 +1707,18 @@ try {
     });
     await page.waitForTimeout(200);
     await checkReply(page, { rowCount: 3, example: refreshTest.join('\n') });
-    // Hover the row, not a button: keep the tooltip off the last table row.
-    const replyActions = page.locator('.initial-query-scroll .reply-actions');
-    await replyActions.getByRole('button', { name: zh ? '转到 Compile' : 'Switch to Compile' }).waitFor();
-    await captureComposer('direct', { highlight: replyActions });
+    assert.equal(await collapseCards.getAttribute('aria-pressed'), 'true');
+    assert.equal(await rows.count(), 2);
+    assert.match(await rows.first().innerText(), zh ? /思考/ : /Thought/);
+    assert.match(await rows.last().innerText(), zh ? /Code Mode.*修改 2 个文件/ : /Code Mode.*Edited 2 files/);
+    const viewport = await page.locator('.initial-query-scroll').boundingBox();
+    let bottom = viewport.y;
+    for (const part of [rows.first(), page.getByText(directIntro, { exact: true }), rows.last(), page.locator('.markdown-table-scroll')]) {
+      const box = await part.boundingBox();
+      assert.ok(box && box.y >= bottom && box.y + box.height <= viewport.y + viewport.height, 'show thought, progress, Code Mode and final reply in order');
+      bottom = box.y + box.height;
+    }
+    await captureComposer('direct');
 
     // Give the regression test and its implementation the full window width.
     await collapseSidebar();
@@ -1786,6 +1735,7 @@ try {
       'show the entire session.ts diff');
     await checkReply(page, { rowCount: 3, example: refreshTest.join('\n') });
     await captureComposer('review');
+    await collapseCards.click(); // Show individual cards in the Compile graph.
     await changes.click();
     await pane.waitFor({ state: 'hidden' });
     await page.locator('.sidebar-expand').click();

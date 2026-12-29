@@ -105,17 +105,17 @@ Designed for all-day engineering, Pi<sup>n</sup> lets **deep execution inspectio
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-direct-dark.webp">
-    <img src="assets/macos/readme-direct.webp" width="100%" alt="Direct on macOS shows tool calls, a TypeScript test and three regression cases. Below the table, the reply actions let you copy the answer, create a branch or switch to Compile.">
+    <img src="assets/macos/readme-direct.webp" width="100%" alt="Collapsed thought, progress update and Code Mode summary above a TypeScript concurrency test and three OAuth refresh cases.">
   </picture>
-  <br><sub><strong>Detailed view:</strong> Expand a tool call, copy the TypeScript test from the reply, or compare refresh counts across sessions in the table.</sub>
+  <br><sub><strong>Collapsed cards:</strong> Thought and Code Mode each take one line, with a progress update in between. The regression table shows how often each session refreshes its token.</sub>
 </p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-minimal-dark.webp">
-    <img src="assets/macos/readme-minimal.webp" width="100%" alt="Collapsed activity summaries and an example table comparing latency, throughput and database CPU before and after the fix, alongside SQL and TypeScript diffs.">
+    <img src="assets/macos/readme-minimal.webp" width="100%" alt="Expanded tool cards and benchmarks for /v1/events alongside the SQL index and TypeScript cache diffs.">
   </picture>
-  <br><sub><strong>Collapsed cards:</strong> Compare the warm-cache benchmark results with the index and cache edits in <strong>File changes</strong>.</sub>
+  <br><sub><strong>Expanded cards:</strong> Inspect the file edits and test command, then compare the benchmarks with the SQL and TypeScript changes on the right.</sub>
 </p>
 
 - **Structured Transcripts & Inline Diffs** — Inspect collapsible Chain of Thought, tool cards with status badges and exit codes, **Compacted** context cards (token savings, billing, and retained files), and non-error cache/reasoning notices. Open **File changes** in Direct or Compile mode for per-file `+/-` stats, inline syntax-highlighted diffs, and one-click external-editor launch.

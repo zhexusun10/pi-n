@@ -35,21 +35,21 @@ Three of seven billing tasks are complete. The dashboard and usage worker are ru
 
 ## Choose how much detail to show
 
-The tool cards show which file changed and which test command ran.
+Collapse the cards. Thought and Code Mode each take one line, with a progress update in between. The regression table shows how often each session refreshes its token.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="readme-direct-dark.webp">
-    <img src="readme-direct.webp" width="100%" alt="Direct shows tool cards, a concurrency test and a regression table, followed by the Copy, Branch and Switch to Compile actions.">
+    <img src="readme-direct.webp" width="100%" alt="Collapsed thought, progress update and Code Mode summary above a TypeScript concurrency test and three OAuth refresh cases.">
   </picture>
 </p>
 
-Collapse the cards to compare benchmark results with the SQL index and TypeScript cache changes.
+Expand the cards. Inspect the file edits and test command, then compare the benchmarks with the SQL and TypeScript changes on the right.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="readme-minimal-dark.webp">
-    <img src="readme-minimal.webp" width="100%" alt="Before and after measurements for the events endpoint alongside two file diffs.">
+    <img src="readme-minimal.webp" width="100%" alt="Expanded tool cards and benchmarks for /v1/events alongside the SQL index and TypeScript cache diffs.">
   </picture>
 </p>
 

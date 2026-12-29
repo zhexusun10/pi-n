@@ -105,17 +105,17 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-direct-zh-dark.webp">
-    <img src="assets/macos/readme-direct-zh.webp" width="100%" alt="macOS 版 Direct 详尽视图：工具卡片下方是 TypeScript 并发测试和三组回归用例。表格下方的回复操作可复制回答、创建分支或转到 Compile。">
+    <img src="assets/macos/readme-direct-zh.webp" width="100%" alt="Direct 收起卡片后，思考、进度说明和 Code Mode 操作摘要下方显示 OAuth 刷新竞态的 TypeScript 并发测试和三组回归用例。">
   </picture>
-  <br><sub><strong>详尽视图：</strong>展开卡片查看工具调用，直接复制回复中的 TypeScript 测试，或在表格中对照不同会话的刷新次数。</sub>
+  <br><sub><strong>收起卡片：</strong>思考和 Code Mode 操作各占一行，中间保留进度说明。下方的回归测试表列出了不同会话的令牌刷新次数。</sub>
 </p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-minimal-zh-dark.webp">
-    <img src="assets/macos/readme-minimal-zh.webp" width="100%" alt="收起卡片后，左侧用表格对比示例接口优化前后的延迟、吞吐量和数据库 CPU 占用，右侧展示 SQL 索引和 TypeScript 缓存的代码差异。">
+    <img src="assets/macos/readme-minimal-zh.webp" width="100%" alt="展开卡片后，左侧显示工具调用和 /v1/events 的压测结果，右侧展示 SQL 索引和 TypeScript 缓存的代码差异。">
   </picture>
-  <br><sub><strong>收起卡片：</strong>在回复中阅读压测结果和缓存条件，打开右侧的<strong>文件变更</strong>，对照索引和缓存的改动。</sub>
+  <br><sub><strong>展开卡片：</strong>查看文件操作和测试命令，对照右侧的文件变更，阅读接口优化前后的压测结果。</sub>
 </p>
 
 - **结构化过程卡片与实时内联 Diff** — 随时展开 Chain of Thought、带状态与退出码的工具卡片、展示 Token 节省与计费明细的 **Compacted** 卡片，以及非报错的缓存/推理诊断提示；在 Direct 与 Compile 模式下均可呼出 **文件变更** 面板查看 `+/-` 统计、语法高亮内联 Diff 或直达本机编辑器。

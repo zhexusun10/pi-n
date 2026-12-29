@@ -35,21 +35,21 @@
 
 ## 切换阅读方式
 
-工具卡片里可以看到修改的文件和运行的测试命令。
+收起卡片后，思考和 Code Mode 操作各占一行，中间保留进度说明。下方的回归测试表列出了不同会话的令牌刷新次数。
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="readme-direct-zh-dark.webp">
-    <img src="readme-direct-zh.webp" width="100%" alt="Direct 对话中的工具卡片、并发测试和回归用例表，表格下方显示「复制」「分支」和「转到 Compile」操作。">
+    <img src="readme-direct-zh.webp" width="100%" alt="Direct 收起卡片后，思考、进度说明和 Code Mode 操作摘要下方显示 OAuth 刷新竞态的 TypeScript 并发测试和三组回归用例。">
   </picture>
 </p>
 
-收起卡片后，可以一边读压测表，一边核对 SQL 索引和 TypeScript 缓存的改动。
+展开卡片，查看文件操作和测试命令，对照右侧的文件变更，阅读接口优化前后的压测结果。
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="readme-minimal-zh-dark.webp">
-    <img src="readme-minimal-zh.webp" width="100%" alt="事件列表接口的优化前后数据与两处文件变更。">
+    <img src="readme-minimal-zh.webp" width="100%" alt="展开卡片后，左侧显示工具调用和 /v1/events 的压测结果，右侧展示 SQL 索引和 TypeScript 缓存的代码差异。">
   </picture>
 </p>
 

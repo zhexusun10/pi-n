@@ -133,6 +133,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The 3.0 upgrade notice and Settings can retry a failed download independently of other dialogs.
 - If a queue recall cannot be confirmed, Piⁿ quietly refreshes the conversation without changing the draft or clearing the queue again.
 - On Windows, the embedded terminal keeps the launcher's PATH order. Windows PowerShell opens the selected directory even when its name contains brackets or backticks.
 - Git Bash now handles Cygwin drive paths and extended Windows paths in the active workspace. Markdown file links recognize Windows relative paths, and overlapping tools no longer both claim a change to the same file under different capitalization.

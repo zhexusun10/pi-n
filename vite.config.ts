@@ -103,8 +103,9 @@ export default defineConfig({
           // and the eager updater service. Keep them in the existing startup
           // chunk so dialogs can retry independently and the production entry
           // stays under Vite's chunk warning limit without a new request.
-          if (/\/src\/components\/ui\/(?:ComposerNotice|ExtensionCommandUI|prompt-input\/PromptSuggestions)\.tsx$/.test(path) ||
+          if (/\/src\/components\/ui\/(?:ComposerNotice|CopyButton|ExtensionCommandUI|prompt-input\/PromptSuggestions)\.tsx$/.test(path) ||
               path.endsWith("/src/hooks/useDialogFocus.ts") ||
+              path.endsWith("/src/components/modals/ConfirmSurface.tsx") ||
               path.endsWith("/src/components/CollapsibleCardBody.tsx") ||
               path.endsWith("/src/components/ui/GlslShaderCanvas.tsx") ||
               path.endsWith("/src/services/customBackground.ts") ||

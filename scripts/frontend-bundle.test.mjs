@@ -75,7 +75,7 @@ test("production entry keeps the graph and Markdown engines out of the initial J
     assert.ok(!modules.some(id => !/\.css(?:\?|$)/.test(id) && /\/node_modules\/(?:@xyflow|katex)\//.test(id)), name);
   }
   for (const chunk of chunks.values()) {
-    if (!/(?:Modal|WorkspaceTerminalHost|XtermSurface|SessionTui|xterm)-[\w-]+\.js$/.test(chunk.fileName)) continue;
+    if (!/(?:Modal|UpgradeNotice|WorkspaceTerminalHost|XtermSurface|SessionTui|xterm)-[\w-]+\.js$/.test(chunk.fileName)) continue;
     for (const dependency of chunk.imports) assert.ok(startup.has(dependency),
       `${chunk.fileName} cannot retry a cached failure of static dependency ${dependency}`);
   }

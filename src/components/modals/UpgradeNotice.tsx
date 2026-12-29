@@ -2,7 +2,7 @@ import { useId } from "react";
 import { t } from "../../i18n";
 import { CopyButton } from "../ui/CopyButton";
 import { PiBrandMark } from "../ui/PiBrandMark";
-import { ConfirmSurface } from "./ConfirmModal";
+import { ConfirmSurface } from "./ConfirmSurface";
 import "./upgrade-notice.css";
 
 export default function UpgradeNotice({ path, onClose }: { path: string; onClose: () => void }) {

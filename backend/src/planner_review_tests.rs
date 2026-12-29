@@ -420,6 +420,7 @@ fn continuation(auto: bool, followup_first: bool) {
             .unwrap();
         let mut runtime = service.runtime.lock().unwrap();
         let mut reopened = runtime.open_run(&run_id).unwrap();
+        reopened.recover_on_startup().unwrap();
         assert!(!planner_rework_note_pending(&reopened.state, Some(&run_id)));
         reopened.pause(false).unwrap();
         *runtime = reopened;
@@ -733,6 +734,8 @@ fn post_task_review_gap_after_restart_is_not_a_run_recovery() {
         before,
         "opening must be read-only"
     );
+    runtime.recover_on_startup().unwrap();
+    assert_eq!(runtime.state.event_cursor(), before, "no pending restart work");
     let browser = snapshot_metadata(&runtime.state).unwrap();
     assert_eq!(browser["turnOutcome"]["status"], "completed");
     assert!(!runtime.state.can_resume());
@@ -767,7 +770,12 @@ fn post_task_review_interruption_keeps_the_delivery_and_never_auto_retries() {
     assert!(runtime.start_review(planning, Some(&target)).unwrap());
     let live = snapshot_metadata(&runtime.state).unwrap();
     assert_eq!(live["turnOutcome"]["status"], "completed");
+    let before = runtime.state.event_cursor();
     *runtime = runtime.open_run(&run).unwrap();
+    assert_eq!(runtime.state.event_cursor(), before);
+    assert_eq!(runtime.store.load(&run).unwrap().event_cursor(), before);
+    assert_eq!(runtime.state.planning.as_ref().unwrap().status.as_deref(), Some("running"));
+    runtime.recover_on_startup().unwrap();
     assert!(runtime.pending_review().is_none());
     let stored = runtime.store.load(&run).unwrap();
     let browser = snapshot_metadata(&stored).unwrap();
@@ -1192,8 +1200,10 @@ fn post_task_review_rejects_header_only_history_and_preserves_failure_after_rest
     let failed_id = planning.planning_id.clone();
     drop(service);
 
+    let mut recovered = Runtime::open_lazy(&root).unwrap().open_run(&run_id).unwrap();
+    recovered.recover_on_startup().unwrap();
     let service = Arc::new(Service {
-        runtime: Mutex::new(Runtime::open(&root).unwrap().open_run(&run_id).unwrap()),
+        runtime: Mutex::new(recovered),
         driving: AtomicBool::new(false),
         drive_signal: (Mutex::new(0), Condvar::new()),
         planning: AtomicBool::new(false),
@@ -1346,7 +1356,10 @@ fn post_task_review_interruption_discards_candidate_and_never_retries_model() {
     let id = runtime.state.run_id.clone();
     drop(runtime);
     drop(service);
-    let reopened = Runtime::open(&root).unwrap().open_run(&id).unwrap();
+    let mut reopened = Runtime::open(&root).unwrap().open_run(&id).unwrap();
+    assert_eq!(reopened.state.review_graph.as_ref().unwrap().nodes.len(), 2);
+    assert_eq!(reopened.state.planning.as_ref().unwrap().status.as_deref(), Some("running"));
+    reopened.recover_on_startup().unwrap();
     assert!(reopened.state.review_graph.is_none());
     assert_eq!(reopened.state.graph.nodes.len(), 1);
     assert_eq!(
@@ -1562,6 +1575,7 @@ fn an_interrupted_review_does_not_change_a_followup_or_create_a_resume_action() 
     let seen = {
         let mut rt = service.runtime.lock().unwrap();
         *rt = rt.open_run(&run).unwrap();
+        rt.recover_on_startup().unwrap();
         assert!(rt.pending_review().is_none());
         assert!(!rt.state.can_resume());
         let view = snapshot_metadata(&rt.state).unwrap();

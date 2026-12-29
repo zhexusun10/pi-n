@@ -6,28 +6,32 @@ import { ambientHookSummary } from "../../services/ambientHookMessage";
 import { ComposerDrafts, RunComposerDrafts } from "../../services/composerDrafts";
 import { LandingGoal, landingDraftKey } from "../../services/landingDraft";
 import { isTauriDesktop } from "../../services/desktopPlatform";
-import { initialPlannerStream } from "../../services/plannerStream";
 import { useWorkbenchRefs } from "../../hooks/useWorkbenchSession";
 import { workspaceKey } from "../../services/workspaceConversations";
-import { emptySnapshot, type ChatMessage, type PlanningSummary, type Snapshot } from "../../types";
+import { emptySnapshot, type ChatMessage, type PlanMode, type Snapshot } from "../../types";
 import { parseMessageAttachmentsAndText } from "../../utils/messageAttachments";
-import type { PlannerSession } from "../planner/usePlannerSession";
+import type { ConversationWorkbench } from "./useConversationWorkbench";
 import type { RunForeground } from "../../hooks/useRunForeground";
 import type { RunContext } from "./application/runPublication";
 
 interface SessionInputs extends RunContext {
   foreground: Pick<RunForeground, "runNavigation" | "retire" | "setError">;
+  workbench: ConversationWorkbench;
+  fallbackRunId?: string;
+  fallbackGoal?: string;
+  onDetach(repository: string): void;
+  onSelect(pending?: { runId: string; mode: PlanMode }): void;
   closeDialogs: () => void;
 }
 
 export const workbenchKeyFor = (runId: string) => runId ? `workbench:${runId}` : "initial";
 
 /** Owns transient turns, editor state and drafts across navigation. */
-export function useConversationSession(state: Snapshot, inputs: SessionInputs, planner: PlannerSession,
-  dataPath: string) {
-  const { index, config, snapshots, foreground, closeDialogs } = inputs;
+export function useConversationSession(state: Snapshot, inputs: SessionInputs, dataPath: string) {
+  const { index, config, snapshots, foreground, closeDialogs, workbench } = inputs;
   const { runNavigation, setError } = foreground;
-  const { goal, setGoal, setSelected, recoveredPlanning, plannerRunId, stream, setPlannerStream, setRouteType, setPlanMode } = planner;
+  const { goal, setGoal, setSelected, setRouteType, setPlanMode, starts } = workbench;
+  const transcriptRunId = state.runId || inputs.fallbackRunId || "";
   const setState = snapshots.updateView;
   const workbenchIdentityRef = useRef({ runId: "", key: "initial" });
   const workbenchRefs = useWorkbenchRefs();
@@ -57,22 +61,13 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
   const setEditPrefillText = useCallback((draft: string) => {
     setEditor(current => current && current.draft !== draft ? { ...current, draft } : current);
   }, []);
-  // Planner steer requests whose send was rejected and whose text went back to
-  // the composer. Their durable submission must not rebuild the card as a
-  // second copy of that draft. The same ID in another Run is unrelated.
-  const [rejectedByRun, setRejectedByRun] = useState(() => new Map<string, ReadonlySet<string>>());
-  const revertPlannerSteer = (runId: string, id: string) => setRejectedByRun(previous => {
-    const ids = previous.get(runId);
-    return ids?.has(id) ? previous : new Map(previous).set(runId, new Set(ids).add(id));
-  });
-
   const resetSessionMessages = useCallback(() => {
     resetPresentedCardIds();
     setSessionEntries([]);
     setEditor(null);
   }, []);
   // Only the current card's fallback title can affect this transcript.
-  const knownGoal = state.originalGoal || goal || state.planning?.goal || recoveredPlanning?.goal;
+  const knownGoal = state.originalGoal || goal || inputs.fallbackGoal;
   const fallbackRunId = !knownGoal && !sessionEntries.length ? state.runId : "";
   const fallbackLabel = useSyncExternalStore(index.subscribe, () => fallbackRunId && index.getSnapshot().runLabels[fallbackRunId]);
   const initialGoal = knownGoal || fallbackLabel;
@@ -112,7 +107,7 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
   const handleCancelEditMessage = useCallback((expected?: EditSession) => {
     setEditor(current => expected && current?.session !== expected ? current : null);
   }, []);
-  useConversationTranscriptCache(planner.transcriptRunId);
+  useConversationTranscriptCache(transcriptRunId);
 
   const replaceProvisionalRunId = (oldId: string, newId: string, label: string, repository: string) => {
     if (snapshots.isDeleted(newId)) return;
@@ -124,14 +119,12 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
       messagesByRunRef.current.set(newId, cached.map(msg => ({ ...msg, runId: newId })));
       messagesByRunRef.current.delete(oldId);
     }
-    // A detached receipt still owns its cache, not the visible frame queue.
-    // Even a no-op immediate stream update drains the other Run's queued text.
+    // A detached receipt can only promote the matching cached draft.
     if (snapshots.getView().runId !== oldId) return;
     if (workbenchIdentityRef.current.runId === oldId) {
       workbenchIdentityRef.current = { ...workbenchIdentityRef.current, runId: newId };
     }
     setState(prev => ({ ...prev, runId: newId }));
-    if (stream.getSnapshot().runId === oldId) setPlannerStream(prev => ({ ...prev, runId: newId }));
     setSessionEntries((prev) => {
       if (!prev.some(msg => msg.runId === oldId)) return prev;
       const updated = prev.map(msg => msg.runId === oldId ? { ...msg, runId: newId } : msg);
@@ -140,36 +133,28 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
     });
   };
 
-  const removeProvisionalRunId = (provisionalId: string, failureSummary?: PlanningSummary) => {
+  const removeProvisionalRunId = (provisionalId: string, fallback?: (previous: Snapshot) => Snapshot) => {
     index.remove(new Set([provisionalId]));
     runDrafts.remove(provisionalId);
     messagesByRunRef.current.delete(provisionalId);
     if (snapshots.getView().runId !== provisionalId) return;
-    // Keep a failed foreground attempt visible; an aborted one returns home.
-    setState(prev => failureSummary ? {
-      ...prev,
-      runId: "",
-      planningId: "",
-      planType: "graph",
-      planning: failureSummary,
-      phase: "planning_failed",
-    } : emptySnapshot);
-    if (stream.getSnapshot().runId === provisionalId) setPlannerStream(initialPlannerStream);
+    setState(fallback ?? emptySnapshot);
     setSessionEntries(prev => prev.filter(msg => msg.runId !== provisionalId));
   };
 
   const detachForeground = (repository: string) => {
-    const runId = state.runId || plannerRunId;
+    const runId = transcriptRunId;
     if (runId && !snapshots.isDeleted(runId) && sessionEntries.length) messagesByRunRef.current.set(runId, sessionEntries);
     foreground.retire();
     closeDialogs();
-    return planner.detach(repository);
+    starts.detach();
+    inputs.onDetach(repository);
   };
 
   const showHome = (repository: string, { preserveError = false } = {}) => {
     resetSessionMessages();
     setState(emptySnapshot);
-    setPlannerStream(initialPlannerStream);
+    inputs.onSelect();
     setRouteType("undecided");
     // A refused native input can only resume on its original role.
     setPlanMode(workbenchRefs.refused(repository)?.mode ?? "serial");
@@ -179,7 +164,8 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
     if (!preserveError) setError("");
   };
 
-  const restoreConversationEntries = (id: string) => {
+  const restoreConversationEntries = (id: string, pendingMode?: PlanMode) => {
+    inputs.onSelect(pendingMode ? { runId: id, mode: pendingMode } : undefined);
     setSessionEntries(messagesByRunRef.current.get(id) ?? []);
     setEditor(null);
   };
@@ -213,10 +199,10 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
 
   const composerDrafts = runDrafts.forRun(state.runId, workspaceKey(config.repository));
   return {
+    workbench, transcriptRunId,
     landingGoal, handleLandingGoalChange, landingComposerDraftsRef, composerDrafts, runDrafts, workbenchRefs,
     sessionEntries, setSessionEntries, effectiveMessages, messagesByRunRef, workbenchKey: workbenchIdentityRef.current.key,
     editingMessage: editor?.session, editPrefillText: editor?.draft ?? "", setEditPrefillText, handleStartEditMessage, handleCancelEditMessage,
-    revertedPlannerSteers: rejectedByRun.get(state.runId), revertPlannerSteer,
     detachForeground, showHome, restoreConversationEntries, resetSessionMessages, replaceProvisionalRunId,
     removeProvisionalRunId, forgetRuns, clearWorkspaceDraft,
   };

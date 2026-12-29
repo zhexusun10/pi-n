@@ -11,7 +11,7 @@ impl Runtime {
         if self.state.is_standalone(source) || self.feedback_resolved(&source.id) {
             return Ok(());
         }
-        let pending = self.state.pending_feedback.iter()
+        let pending = self.state.feedback.pending.iter()
             .find(|item| item.execution_id == source.id && item.from == from)
             .ok_or("Feedback source has no committed verdict")?
             .clone();
@@ -41,7 +41,7 @@ impl Runtime {
     }
 
     pub(crate) fn drain_feedback(&mut self) -> Result<(), String> {
-        self.resolve_feedback(self.state.pending_feedback.clone())
+        self.resolve_feedback(self.state.feedback.pending.clone())
     }
 
     /// Executions are appended in dispatch order. Pin the target that existed
@@ -94,7 +94,7 @@ impl Runtime {
     ) -> Result<(), String> {
         // A synchronous receipt can arrive after Stop, outside the driver's
         // dispatch gate. Never let automatic Invalidated clear that decision.
-        if self.state.pending_feedback.is_empty() || self.state.paused || self.state.stop_requested {
+        if self.state.feedback.pending.is_empty() || self.state.paused || self.state.stop_requested {
             return Ok(());
         }
         if let Some(reason) = self.publication_verification() {
@@ -105,7 +105,7 @@ impl Runtime {
         // Stale entries never claim the current target's place in this pass.
         let mut visited = BTreeSet::new();
         for pending in requests {
-            if !self.state.pending_feedback.iter().any(|p| p.execution_id == pending.execution_id) {
+            if !self.state.feedback.pending.iter().any(|p| p.execution_id == pending.execution_id) {
                 continue;
             }
             if !self.feedback_request_is_current(&pending) {
@@ -123,7 +123,7 @@ impl Runtime {
     fn resolve_feedback_batch(&mut self, pending: &PendingFeedback) -> Result<(), String> {
         let batch = self
             .state
-            .pending_feedback
+            .feedback.pending
             .iter()
             .filter(|candidate| {
                 candidate.execution_id == pending.execution_id
@@ -158,7 +158,7 @@ impl Runtime {
                     execution_id: member.execution_id.clone(),
                     count: self
                         .state
-                        .feedback_counts
+                        .feedback.counts
                         .get(&crate::model::feedback_key(&member.from, &member.to))
                         .copied()
                         .unwrap_or(0),

@@ -99,6 +99,7 @@ fn feedback_delivery_image_normalization_survives_retry_and_restart() {
             let root = runtime.root.clone();
             drop(runtime);
             runtime = Runtime::open(&root).unwrap();
+            runtime.recover_on_startup().unwrap();
             runtime.pause(false).unwrap();
         } else {
             runtime.resume_node("review").unwrap();
@@ -196,6 +197,7 @@ fn feedback_delivery_prepared_fork_is_not_a_consumed_notice() {
             let root = runtime.root.clone();
             drop(runtime);
             runtime = Runtime::open(&root).unwrap();
+            runtime.recover_on_startup().unwrap();
             runtime.pause(false).unwrap();
         } else {
             runtime.resume_node("review").unwrap();
@@ -226,6 +228,7 @@ fn feedback_delivery_restart_after_fork_before_receipt_keeps_the_notice() {
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     runtime.pause(false).unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
     assert_eq!(retry.task, recheck.task);
@@ -355,6 +358,7 @@ fn feedback_delivery_retry_keeps_images_and_appends_new_ones_in_order() {
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     runtime.pause(false).unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
     assert_eq!(retry.task, recheck.task);
@@ -408,6 +412,7 @@ fn feedback_delivery_session_receipt_survives_crash_without_output_and_prevents_
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     runtime.pause(false).unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
     assert!(retry.is_continuation() && retry.task.is_empty());
@@ -443,9 +448,9 @@ fn feedback_delivery_late_receipt_is_committed_before_an_empty_continue() {
     let next = runtime.jobs().unwrap().remove(0);
     assert!(next.is_continuation());
     assert!(next.writer_seal.is_some());
-    assert_eq!(runtime.state.node_turns.delivery(&recheck.execution.id), Some(&InputDelivery::Delivered));
+    assert_eq!(runtime.state.indexes.node_turns.delivery(&recheck.execution.id), Some(&InputDelivery::Delivered));
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
-    assert_eq!(replay.node_turns.delivery(&recheck.execution.id), Some(&InputDelivery::Delivered));
+    assert_eq!(replay.indexes.node_turns.delivery(&recheck.execution.id), Some(&InputDelivery::Delivered));
 }
 
 #[test]

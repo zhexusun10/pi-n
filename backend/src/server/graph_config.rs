@@ -95,8 +95,8 @@ pub(super) fn save_settings_projection(
         // A Planner turn publishes its Run identity before it commits the Run's
         // configuration. The repository binding is validated at commit, so a
         // settings save may still proceed while that Run is planning.
-        if let Some(current) = runtime.state.config.as_ref() {
-            if !same_repository_binding(&current.repository, &config.repository) {
+        if let Some(current) = runtime.state.repository() {
+            if !same_repository_binding(current, &config.repository) {
                 return Err(ApiError::conflict("Settings repository does not match the selected Run"));
             }
         }
@@ -113,6 +113,7 @@ pub(super) fn save_settings_projection(
     }
     // A live turn will reconcile the saved toggle after releasing its slot.
     let draft = if run_id.is_some()
+        && !runtime.state.is_direct()
         && config.auto_approve
         && !service.planning.load(Ordering::SeqCst)
     {

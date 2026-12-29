@@ -31,11 +31,7 @@ pub(super) struct OpenFileContext {
 
 pub(super) fn open_file_context(state: &Snapshot) -> OpenFileContext {
     OpenFileContext {
-        repository: state
-            .config
-            .as_ref()
-            .map(|config| PathBuf::from(&config.repository))
-            .unwrap_or_default(),
+        repository: state.repository().map(PathBuf::from).unwrap_or_default(),
         planning_worktree: state
             .planning
             .as_ref()

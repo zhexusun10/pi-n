@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TurnIntent {
-    Graph,
+    /// A regular Direct or DAG turn. Standalone denotes a detached DAG follow-up.
+    Scheduled,
     Standalone,
 }
 
@@ -15,7 +16,7 @@ impl TurnIntent {
         if standalone {
             Self::Standalone
         } else {
-            Self::Graph
+            Self::Scheduled
         }
     }
 }
@@ -86,7 +87,7 @@ impl Snapshot {
         if baseline == head && !(head.is_empty() && self.planner_workspaces()) {
             return None;
         }
-        let mut descendants = crate::compiler::downstream(&self.graph, node);
+        let mut descendants = self.affected_nodes(node);
         descendants.remove(node);
         Some(descendants)
     }
@@ -204,7 +205,7 @@ impl Snapshot {
 
     /// Only unfinished graph work can keep a turn on a completed node in the graph.
     pub(crate) fn only_standalone_work(&self) -> bool {
-        self.pending_feedback.is_empty()
+        self.feedback.pending.is_empty()
             && self
                 .nodes
                 .iter()
@@ -218,7 +219,7 @@ impl Snapshot {
                         if node
                             .head
                             .as_ref()
-                            .is_none_or(|head| !self.needs_writeback(head)) =>
+                            .is_none_or(|head| !self.published.needs_writeback(head)) =>
                     {
                         true
                     }

@@ -1,5 +1,5 @@
 use crate::committed::{publish, CommittedEvent};
-use crate::model::{now, Event, EventKind, Snapshot};
+use crate::model::{now, EntryCheck, Event, EventKind, Snapshot};
 use crate::sqlite::probe_database;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
@@ -77,137 +77,6 @@ fn store_write_guard() -> Result<MutexGuard<'static, ()>, String> {
         .get_or_init(|| Mutex::new(()))
         .lock()
         .map_err(|error| error.to_string())
-}
-
-/// Entry validation is independent of the reducer. A checkpoint can cover the
-/// opening event, so replay reads the journal's identity before trusting it.
-#[derive(Default)]
-pub(crate) struct EntryCheck {
-    occupied: bool,
-    direct: Option<crate::model::DirectOrigin>,
-}
-
-impl EntryCheck {
-    fn from_state(state: &Snapshot) -> Self {
-        Self {
-            occupied: !state.events.is_empty() || state.entry != crate::model::RunEntry::Empty,
-            direct: state.direct_origin(),
-        }
-    }
-
-    pub(crate) fn observe(&mut self, kind: &EventKind) -> Result<(), String> {
-        if let EventKind::DirectOpened { origin, .. } = kind {
-            if self.occupied {
-                return Err("Direct opening must be the first Run event".into());
-            }
-            self.direct = Some(*origin);
-        } else if self.direct.is_some() {
-            if kind.compile_only() {
-                return Err(format!("Invalid Compile event on Direct Run: {}", event_kind_name(kind)));
-            }
-            if let EventKind::ConversationModelsUpdated { settings, .. } = kind {
-                validate_direct_models(settings)?;
-            }
-        }
-        self.occupied = true;
-        Ok(())
-    }
-}
-
-/// A conversation-scoped model save cannot add a Planner to a Direct Run.
-fn validate_direct_models(settings: &crate::model::RunModelConfig) -> Result<(), String> {
-    if settings.role_models.keys().any(|role| role != "nodeAgent") {
-        return Err("Unsupported model role in Direct conversation".into());
-    }
-    Ok(())
-}
-
-/// Serde tag of an event, stored as a column so maintenance and compaction can
-/// filter without parsing the payload it is stored next to.
-fn event_kind_name(kind: &EventKind) -> &'static str {
-    match kind {
-        EventKind::DirectOpened { .. } => "direct_opened",
-        EventKind::PlanningStarted { .. } => "planning_started",
-        EventKind::PlanningFailed { .. } => "planning_failed",
-        EventKind::PlannerReviewStarted { .. } => "planner_review_started",
-        EventKind::PlannerReviewProgress { .. } => "planner_review_progress",
-        EventKind::PlannerPreviewProgress { .. } => "planner_preview_progress",
-        EventKind::PlannerTurnProgress { .. } => "planner_turn_progress",
-        EventKind::PlannerSteerSubmitted { .. } => "planner_steer_submitted",
-        EventKind::PlannerSteerStatus { .. } => "planner_steer_status",
-        EventKind::PlannerReviewFinished { .. } => "planner_review_finished",
-        EventKind::PlannerTurnAborted { .. } => "planner_turn_aborted",
-        EventKind::PlannerWorkspaceSelected { .. } => "planner_workspace_selected",
-        EventKind::PlannerReworkNoteInjected => "planner_rework_note_injected",
-        EventKind::Created { .. } => "created",
-        EventKind::Routed { .. } => "routed",
-        EventKind::Approved { .. } => "approved",
-        EventKind::WorkspaceIsolationSelected { .. } => "workspace_isolation_selected",
-        EventKind::ExecutionBatchStarted { .. } => "execution_batch_started",
-        EventKind::BatchHandoffRequested { .. } => "batch_handoff_requested",
-        EventKind::SharedWorkspaceReviewRequested { .. } => "shared_workspace_review_requested",
-        EventKind::SourceBranchBound { .. } => "source_branch_bound",
-        EventKind::SourceSnapshotted { .. } => "source_snapshotted",
-        EventKind::EnvironmentPolicyRequested => "environment_policy_requested",
-        EventKind::EnvironmentPolicyResolved { .. } => "environment_policy_resolved",
-        EventKind::EnvironmentInitialized { .. } => "environment_initialized",
-        EventKind::ExecutionInputRecorded { .. } => "execution_input_recorded",
-        EventKind::ExecutionResultRecorded { .. } => "execution_result_recorded",
-        EventKind::ResultPublished { .. } => "result_published",
-        EventKind::ResultExecutionStarted { .. } => "result_execution_started",
-        EventKind::ResultExecutionPrepared { .. } => "result_execution_prepared",
-        EventKind::ResultExecutionFinished { .. } => "result_execution_finished",
-        EventKind::ResultExecutionFailed { .. } => "result_execution_failed",
-        EventKind::GraphRevised { .. } => "graph_revised",
-        EventKind::ManualGraphRevised { .. } => "manual_graph_revised",
-        EventKind::NodeTaskUpdated { .. } => "node_task_updated",
-        EventKind::DraftEdited { .. } => "draft_edited",
-        EventKind::ConversationRenamed { .. } => "conversation_renamed",
-        EventKind::ConversationBranched { .. } => "conversation_branched",
-        EventKind::Paused { .. } => "paused",
-        EventKind::WorkspaceDiskPaused { .. } => "workspace_disk_paused",
-        EventKind::DispatchPaused { .. } => "dispatch_paused",
-        EventKind::NodeModelOverrideUpdated { .. } => "node_model_override_updated",
-        EventKind::ConversationModelsUpdated { .. } => "conversation_models_updated",
-        EventKind::RecoveryQueued { .. } => "recovery_queued",
-        EventKind::StopRequested => "stop_requested",
-        EventKind::ExecutionStopRequested { .. } => "execution_stop_requested",
-        EventKind::Rejected => "rejected",
-        EventKind::Started { .. } => "started",
-        EventKind::Prepared { .. } => "prepared",
-        EventKind::NodeInputBound { .. } => "node_input_bound",
-        EventKind::NodeInputRetried { .. } => "node_input_retried",
-        EventKind::NodeInputObserved { .. } => "node_input_observed",
-        EventKind::NodeInputDeferred { .. } => "node_input_deferred",
-        EventKind::NodeInputDelivered { .. } => "node_input_delivered",
-        EventKind::Steered { .. } => "steered",
-        EventKind::NodeSteerStatus { .. } => "node_steer_status",
-        EventKind::SteersWithdrawn { .. } => "steers_withdrawn",
-        EventKind::QueueWithdrawalRecorded { .. } => "queue_withdrawal_recorded",
-        EventKind::NodeMessaged { .. } => "node_messaged",
-        EventKind::Output { .. } => "output",
-        EventKind::Finished { .. } => "finished",
-        EventKind::Failed { .. } => "failed",
-        EventKind::Blocked { .. } => "blocked",
-        EventKind::WorkspaceResolved { .. } => "workspace_resolved",
-        EventKind::Invalidated { .. } => "invalidated",
-        EventKind::FeedbackContinuationQueued { .. } => "feedback_continuation_queued",
-        EventKind::ConversationEdited { .. } => "conversation_edited",
-        EventKind::PlannerConversationEdited { .. } => "planner_conversation_edited",
-        EventKind::FeedbackQueued { .. } => "feedback_queued",
-        EventKind::FeedbackResolved { .. } => "feedback_resolved",
-        EventKind::Feedback { .. } => "feedback",
-        EventKind::FeedbackExhausted { .. } => "feedback_exhausted",
-        EventKind::PublicationStarted { .. } => "publication_started",
-        EventKind::PublicationCompleted { .. } => "publication_completed",
-        EventKind::PublicationFailed { .. } => "publication_failed",
-        EventKind::MergerStarted { .. } => "merger_started",
-        EventKind::MergerInputBound { .. } => "merger_input_bound",
-        EventKind::MergerContinued { .. } => "merger_continued",
-        EventKind::MergerFinished { .. } => "merger_finished",
-        EventKind::MergerFailed { .. } => "merger_failed",
-        EventKind::Settled => "settled",
-    }
 }
 
 fn event_execution_id(kind: &EventKind) -> Option<&str> {
@@ -501,12 +370,8 @@ impl Store {
 
     fn run_metadata_fields(state: &Snapshot) -> Option<(i64, &str, Option<&str>, &str, i64)> {
         let last = state.events.last()?;
-        let repository = state
-            .config
-            .as_ref()
-            .map(|c| c.repository.as_str())
-            .unwrap_or_default();
-        let undelivered = state.published_head.is_none()
+        let repository = state.repository().unwrap_or_default();
+        let undelivered = state.published.head.is_none()
             && state.nodes.values().any(|node| {
                 node.status == "completed"
                     && node.head.as_deref().is_some_and(|head| !head.is_empty())
@@ -788,12 +653,8 @@ impl Store {
             entry.observe(&event.kind)?;
             crate::model::project_event(&mut state, &event);
         }
-        let repository = state
-            .config
-            .as_ref()
-            .map(|c| c.repository.clone())
-            .unwrap_or_default();
-        let undelivered_result = state.published_head.is_none()
+        let repository = state.repository().unwrap_or_default().to_owned();
+        let undelivered_result = state.published.head.is_none()
             && state.nodes.values().any(|node| {
                 node.status == "completed"
                     && node.head.as_deref().is_some_and(|head| !head.is_empty())
@@ -1089,12 +950,12 @@ impl Store {
                     if restore_details {
                         // A checkpoint omits the input index. Fold the entire
                         // retained journal once, not just the reducer suffix.
-                        state.project_turn(&event.kind);
+                        state.indexes.index_input(&state.events, &state.executions, &event.kind);
                     }
                     state.events.push(event);
                 }
             }
-            state.node_turns.check()?;
+            state.indexes.node_turns.check()?;
             // Accounting and transcript lengths describe the current Run only.
             if restore_metrics {
                 state.warm_usage = self.warm_usage(run_id)?;
@@ -1489,12 +1350,12 @@ mod load_snapshot_tests {
         store.append(&mut state, progress("second", 3.0)).unwrap();
 
         let loaded = store.load("turns").unwrap();
-        assert_eq!(loaded.planning_turns, state.planning_turns);
+        assert_eq!(loaded.indexes.planning_turns, state.indexes.planning_turns);
         assert_eq!(loaded.run_metrics, state.run_metrics);
         assert_eq!(loaded.run_metrics.unwrap().planning_duration_seconds, 5.0);
         let (retained, heads) = store.load_for_retention("turns").unwrap();
         assert!(heads.is_empty());
-        assert!(retained.planning_turns.is_empty());
+        assert!(retained.indexes.planning_turns.is_empty());
         assert_eq!(retained.planning, loaded.planning);
         assert_eq!(serde_json::to_value(&loaded.events).unwrap(), serde_json::to_value(&state.events).unwrap());
         assert!(retained.events.is_empty(), "GC should not retain Planner progress history");

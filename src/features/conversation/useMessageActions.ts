@@ -31,7 +31,8 @@ interface MessageInputs extends RunContext {
   receipts: Pick<RunReceipts, "resumeAcceptedConversation" | "publishRunReceipt">;
 }
 
-export function useMessageActions(state: Snapshot, inputs: MessageInputs, planner: PlannerSession,
+export function useMessageActions(state: Snapshot, inputs: MessageInputs,
+  planner: Pick<PlannerSession, "isPlanning" | "plannerRunning" | "stream" | "revertPlannerSteer">,
   session: ConversationSession, startPlanGoal: StartPlanner, startDirect: StartDirect, isBootstrapReady: boolean) {
   const { config, snapshots, conversation, index } = inputs;
   const { run, setError, foregroundGeneration, runNavigation } = inputs.foreground;
@@ -40,15 +41,16 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
   const { beginLocalWork, endLocalWork } = snapshots.indicators;
   const { noteRunMessage } = index;
   const { setGoal, routeType, selected, selectedMergerId, setSelectedMergerId,
-    isPlanning, backendPlanning, plannerRunning, active } = planner;
+    backendPlanning, active } = session.workbench;
+  const { isPlanning, plannerRunning, revertPlannerSteer } = planner;
   const { sessionEntries, setSessionEntries, effectiveMessages, messagesByRunRef,
-    revertPlannerSteer, handleCancelEditMessage } = session;
+    handleCancelEditMessage } = session;
 
   const visit = foregroundGeneration.current;
   const observed = captureDecision(state, visit);
   const livePlanner = () => isPlanning ? planner.stream.getSnapshot() : undefined;
   const plannerView = (view: Snapshot) => plannerInputView(view, snapshots.latest(view.runId), livePlanner());
-  const queueView = plannerView(state);
+  const queueView = routeType === "serial" ? undefined : plannerView(state);
   const plannerSource = queueView && captureDecision(queueView, visit);
   // Recheck the conversation before dispatch, never reselect the attempt.
   // A live send can only reach its captured writer; a passive send must not

@@ -7,6 +7,8 @@ import { resetApiBaseForTest } from "../src/services/apiBase.ts";
 import { CompletedWithoutResultError } from "../src/services/apiErrors.ts";
 import { RunSnapshotStore } from "../src/services/runSnapshotStore.ts";
 import { createRunPublication } from "../src/features/conversation/application/runPublication.ts";
+import { captureNodeRecovery, createNodeExecutor, type NodeRecovery } from "../src/features/conversation/application/nodeCommands.ts";
+import type { RunCommandPorts } from "../src/features/conversation/application/runCommands.ts";
 import { createRunStarts } from "../src/features/conversation/application/runStarts.ts";
 import { createForeground } from "../src/features/conversation/application/foreground.ts";
 import { captureGraphCommands, createGraphExecutor, type GraphCommand } from "../src/features/planner/application/graphCommands.ts";
@@ -47,7 +49,7 @@ function running(runId: string) {
   return { approved, started };
 }
 
-function operation(action: GraphCommand["action"] = "approve", initial: Snapshot = draft("R")) {
+function operation(action: GraphCommand["action"] | NodeRecovery["action"] = "approve", initial: Snapshot = draft("R")) {
   const snapshots = new RunSnapshotStore(initial);
   const runNavigation = { pendingId: null as string | null };
   const errors: string[] = [], indexed: string[] = [], stops: Snapshot[] = [], bodies: unknown[] = [];
@@ -61,13 +63,13 @@ function operation(action: GraphCommand["action"] = "approve", initial: Snapshot
     sent.resolve();
     return reply.promise;
   };
-  const executor = createGraphExecutor({
+  const ports: RunCommandPorts & { recoverStopped(snapshot: Snapshot): void } = {
     ...foreground, publishRunReceipt, snapshots, runNavigation,
     async requireRepository() {}, recoverStopped: snapshot => stops.push(snapshot),
     control: (name, input) => send({ action: name, ...input }),
-  });
+  };
   const capture = captureGraphCommands(initial, "graph", "task", 0, repository);
-  const command = (): GraphCommand => {
+  const command = (): GraphCommand | NodeRecovery => {
     switch (action) {
       case "create_graph":
       case "save_graph":
@@ -75,12 +77,15 @@ function operation(action: GraphCommand["action"] = "approve", initial: Snapshot
       case "add_manual_node":
         return { owner: capture.owner, action, node: "task", send: () => send({ action }) };
       case "approve": return capture.review!;
+      case "resume_node": return captureNodeRecovery(initial, "task", 0, repository)!;
       default: return capture.prepare(action)!;
     }
   };
   const poll = (snapshot: WireSnapshot) => snapshots.finishPoll(snapshots.beginPoll(snapshot.runId)!,
     { snapshot, version: "poll", activity: [] });
-  const result = executor.execute(command());
+  const captured = command();
+  const result = captured.action === "resume_node" ? createNodeExecutor(ports).execute(captured)
+    : createGraphExecutor(ports).execute(captured);
   return { snapshots, runNavigation, foreground, sent: sent.promise, reply, result, errors, indexed, stops, bodies, poll };
 }
 
@@ -226,6 +231,49 @@ test("navigation releases the foreground without handing a detached Stop to the 
     { action: "stop", fields: { runId: "direct", directStartIndex: 0, directStartSequence: 0 } });
   current.finish();
   assert.equal(starts.pendingStarts.size, 0);
+});
+
+test("Direct node recovery needs no graph command and rechecks the live grant after preflight", async () => {
+  const paused = (action: "resume" | "wait" | "new" | "reinvoke" | "none"): WireSnapshot => ({
+    ...directSnapshot("D", 7), ...runFixture("D", 7, { direct: action, allow: ["resume"], canResume: true }),
+    phase: "paused", paused: true,
+    nodes: { task: { status: "waiting", revision: 1, head: null, instruction: "", error: null, canResume: true } },
+  });
+  const initial = paused("resume");
+  const command = captureNodeRecovery(initial, "task", 0, repository);
+  assert.ok(command);
+  assert.equal("approvalSequence" in command.owner, false);
+  assert.equal("editGraph" in command.owner, false);
+  for (const action of ["wait", "new", "reinvoke", "none", "resume"] as const) {
+    const snapshots = new RunSnapshotStore(initial);
+    const foreground = createForeground(() => {}, () => {}, () => {});
+    const runNavigation = { pendingId: null };
+    const publishRunReceipt = createRunPublication({
+      snapshots, repository: "/direct", recordRunToWorkspace() {},
+    }, foreground.foregroundGeneration, () => false, runNavigation);
+    const bodies: unknown[] = [];
+    const changed = paused(action);
+    const { execute } = createNodeExecutor({
+      ...foreground, snapshots, runNavigation, publishRunReceipt,
+      async requireRepository(path) {
+        assert.equal(path, "/direct");
+        if (action !== "resume") {
+          assert.ok(snapshots.commit(changed, action === "wait" ? { view: "background", since: snapshots.capture() } : {}));
+          if (action === "wait") assert.equal(snapshots.getView().workbench?.directRecovery?.action, "resume");
+        }
+      },
+      control: createRunControl(async body => {
+        bodies.push(body);
+        return directSnapshot("D", 8);
+      }),
+    });
+    assert.equal(!!captureNodeRecovery(changed, "task", 0, repository), action === "resume");
+    const result = await execute(command);
+    assert.equal(result.status, action === "resume" ? "accepted" : "skipped");
+    assert.deepEqual(bodies, action === "resume" ? [
+      { action: "resume_node", runId: "D", node: "task", recoverySequence: 7 },
+    ] : []);
+  }
 });
 
 test("Compile waits for review; Direct start cancellation never borrows the next attempt", () => {

@@ -1,8 +1,5 @@
 import { useCallback, useMemo, useRef } from "react";
 import { useStableCallback } from "../../hooks/useStableCallback";
-import { ownsStoppedDraft } from "../../lib/steerDelivery";
-import { ComposerDrafts } from "../../services/composerDrafts";
-import { combineAbortSignals } from "../../services/requestTimeout";
 import { deduceRouteType } from "../../services/executionRoute";
 import type { graphApi } from "../../services/backend/graph";
 import { editableGraphDraft, type GraphDraft } from "../../services/snapshotOrdering";
@@ -11,63 +8,23 @@ import { captureGraphCommands, createGraphExecutor, type Approval, type GraphCom
 import type { Graph, ManualNodeRequest, Snapshot } from "../../types";
 import type { RunForeground } from "../../hooks/useRunForeground";
 import type { RunContext } from "../conversation/application/runPublication";
-import type { RunReceipts } from "../conversation/useRunReceipts";
-import type { RepositoryAccess } from "../../hooks/useRepositoryStatus";
-import type { ConversationPort } from "../../services/conversationCommands";
-import type { PlannerSession } from "./usePlannerSession";
-
-import type { RunInterrupt } from "../conversation/useRunInterrupt";
-
-type StopScope = Parameters<RunInterrupt>;
+import type { ConversationWorkbench } from "../conversation/useConversationWorkbench";
 
 type GraphDialog = "approval" | "editor";
 interface GraphInputs extends Pick<RunContext, "config" | "snapshots" | "index"> {
   dialog: GraphDialog | null;
-  interruptRun: RunInterrupt;
-  foreground: Pick<RunForeground, "run" | "foregroundGeneration" | "runNavigation" | "setError">;
-  repository: Pick<RepositoryAccess, "requireRepository">;
-  receipts: Pick<RunReceipts, "publishRunReceipt">;
-  conversation: Pick<ConversationPort, "control" | "recoverStopped">;
+  ports: Parameters<typeof createGraphExecutor>[0];
+  setError: RunForeground["setError"];
   commands: Pick<typeof graphApi, "saveGraph" | "updateUnstartedNodeTask" | "addManualNode">;
   setModal: (modal: "approval" | null) => void;
 }
 
-export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts: ComposerDrafts, inputs: GraphInputs) {
-  const { config, snapshots, conversation, commands, receipts, setModal } = inputs;
-  const { run, foregroundGeneration, runNavigation, setError } = inputs.foreground;
-  const { requireRepository } = inputs.repository;
-  const { publishRunReceipt } = receipts;
-  const { routeType, selected, setSelected, setGoal, setRouteType } = planner;
-  // Capture attempts and draft addresses from the click's render. The Stop
-  // reply can already be terminal, or a new attempt can own the same node.
-  // Topology Pause stops workers, not the Planner or independent Mergers.
-  function recoverStopped(receipt: Snapshot, [target, executionId, kind]: StopScope = []) {
-    const { runId } = state;
-    if (!runId || receipt.runId !== runId || connection.aborted || snapshots.isDeleted(runId)) return;
-    const queues = receipt.deliveryFacts?.stoppedQueues;
-    if (!queues?.length) return;
-    const merger = kind === "merger";
-    const attempts = merger ? state.mergers ?? [] : state.executions;
-    const clicked = new Map(attempts.filter(e => e.status === "running").map(e => [e.id, e.node]));
-    for (const { node, executionId: id, merger: ownerRole, recoveredBy } of queues) {
-      if (recoveredBy || ownerRole !== merger || clicked.get(id) !== node ||
-          (target && target !== node) || (executionId && executionId !== id)) continue;
-      const key = merger ? ComposerDrafts.viewKey(selected, id) : ComposerDrafts.viewKey(routeType === "serial" ? "" : node);
-      // Recovery is a separate operation, dispatched after the Stop commit,
-      // but it must not poll another backend after a reconnect.
-      const since = snapshots.capture();
-      void drafts.recoverStopped(key, { runId, node, executionId: id },
-        (signal, requestId) => conversation.recoverStopped(runId, node, id, combineAbortSignals(signal, connection), requestId),
-        (result, requestId) => {
-          if (connection.aborted || snapshots.isDeleted(runId)) return [];
-          publishRunReceipt(result.snapshot, { runId, generation }, { mode: "metadata", since });
-          const latest = snapshots.receiptOwner(result.snapshot, since);
-          return latest && ownsStoppedDraft(latest, node, id, requestId, merger) ? result.messages : [];
-        },
-      ).catch(error => { if (!connection.aborted) console.warn("Stopped queue confirmation failed:", error); });
-    }
-  }
-
+export function useGraphActions(state: Snapshot,
+  workbench: Pick<ConversationWorkbench, "routeType" | "selected" | "setSelected" | "setGoal" | "setRouteType">,
+  inputs: GraphInputs) {
+  const { config, snapshots, commands, setModal, setError, ports } = inputs;
+  const { foregroundGeneration, runNavigation } = ports;
+  const { routeType, selected, setSelected, setGoal, setRouteType } = workbench;
   const generation = foregroundGeneration.current;
   const connection = snapshots.connection;
   const decisions = useMemo(() => captureGraphCommands(state, routeType, selected, generation, config.repository, connection),
@@ -88,21 +45,9 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
       if (!consumed) dialog.claimed = false;
     }
   };
-  const { current, execute } = createGraphExecutor({
-    foregroundGeneration, runNavigation, run, snapshots, requireRepository, control: conversation.control,
-    recoverStopped, publishRunReceipt,
-  });
+  const { current, execute } = createGraphExecutor(ports);
 
-  const interruptOwned = useStableCallback(async (source: typeof owner, stop: RunInterrupt, scope: StopScope) => {
-    if (!current(source)) return;
-    const stopped = await stop(...scope);
-    if (stopped) recoverStopped(stopped, scope);
-  });
-  const interrupt = useCallback((...scope: StopScope) => interruptOwned(owner, inputs.interruptRun, scope),
-    [interruptOwned, owner, inputs.interruptRun]);
-
-  // Only this dialog can authorize a Compile approval. Direct dispatch never
-  // goes through the dialog callback, even if the route changes while open.
+  // Approval stays bound to the proposal that opened the dialog.
   const review = useRef<Approval | undefined>(undefined);
   const open = useStableCallback((command?: Approval) => {
     if (!command || !current(command.owner)) return;
@@ -184,7 +129,7 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
   }, [owner, commands, dispatch]);
 
   return {
-    openApproval, save, interrupt, control, addManualNode,
+    openApproval, save, control, addManualNode,
     updateUnstartedNodeTask,
   };
 }

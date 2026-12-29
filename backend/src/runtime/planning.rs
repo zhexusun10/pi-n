@@ -170,7 +170,7 @@ impl Runtime {
             return Err("Node has already started; reload before editing its task".into());
         }
         let task = task.trim();
-        self.state.graph.validate_task(node, task, self.state.plan_type())?;
+        self.state.graph.validate_task(node, task)?;
         if current.task == task {
             return Ok(Vec::new());
         }
@@ -360,8 +360,8 @@ impl Runtime {
                 latest.insert(execution.node.as_str(), execution);
             }
         }
-        let published: BTreeSet<_> = self.state.published_heads.iter().collect();
-        let entry_result = self.state.result_execution.as_ref()
+        let published: BTreeSet<_> = self.state.published.heads.iter().collect();
+        let entry_result = self.state.published.execution.as_ref()
             .filter(|entry| entry.status == "completed")
             .and_then(|entry| entry.result.as_ref());
         // A later business entry can replace a result without rewriting
@@ -374,7 +374,7 @@ impl Runtime {
                 .or_else(|| attempt.and_then(|attempt| attempt.after.as_ref()));
             if head.is_some_and(|head| {
                 head.is_empty() || published.contains(head)
-                    || (entry.is_some() && self.state.published_head.as_ref() == Some(head))
+                    || (entry.is_some() && self.state.published.head.as_ref() == Some(head))
             }) {
                 "completed"
             } else {
@@ -440,16 +440,16 @@ impl Runtime {
 
     fn delivery_protected_nodes(&self, pinned: &[String]) -> Vec<String> {
         let dag = self.state.planner_workspaces();
-        if !dag && self.state.published_head.is_none() && pinned.is_empty() {
+        if !dag && self.state.published.head.is_none() && pinned.is_empty() {
             return Vec::new();
         }
-        let delivered = |head: &String| self.state.published_heads.contains(head) || pinned.contains(head);
+        let delivered = |head: &String| self.state.published.heads.contains(head) || pinned.contains(head);
         let mut published = BTreeSet::new();
         let mut delivered_attempts = BTreeSet::new();
         // The publication receipt need only name the repaired result.
         // Reverse feedback edges also carried files into that result.
-        let reviewers: BTreeSet<_> = self.state.published_heads.iter().chain(pinned)
-            .filter_map(|head| self.state.feedback_dependencies.get(head))
+        let reviewers: BTreeSet<_> = self.state.published.heads.iter().chain(pinned)
+            .filter_map(|head| self.state.feedback.dependencies.get(head))
             .flatten()
             .collect();
         for execution in &self.state.executions {
@@ -541,118 +541,5 @@ impl Runtime {
         self.state.live_graph_writers().filter_map(move |(node, writer)| {
             node.is_none_or(|name| self.affected_writer(name, affected)).then_some(writer)
         })
-    }
-
-    pub fn update_node_models(&mut self, config: &Config) -> Result<(), String> {
-        if let Some(event) = self.model_update_event(config)? {
-            self.emit(event)?;
-        }
-        Ok(())
-    }
-
-    /// Prepare one event for the selection and its affected nodes. A command can
-    /// seal its receipt in the same transaction without a second reconciliation.
-    pub(crate) fn model_update_event(&self, config: &Config) -> Result<Option<EventKind>, String> {
-        crate::runtime::validate_run_settings(config)?;
-        let Some(original) = self.state.config.as_ref() else {
-            return Ok(None);
-        };
-        // The event only records the conversation selection and never rewrites
-        // results, publication evidence, or already-executed nodes, so it is
-        // safe in every phase.
-        let mut settings = RunModelConfig::from_config(config);
-        if self.state.is_direct() {
-            settings.role_models.retain(|role, _| role == "nodeAgent");
-        }
-        let previous = self
-            .state
-            .model_config
-            .clone()
-            .unwrap_or_else(|| RunModelConfig::from_config(original));
-        if settings == previous {
-            // A previous save may have happened while a node was still running.
-            // Reconcile it once failed even when this save is otherwise unchanged.
-            return Ok(self.failed_node_models_event(None));
-        }
-        let node_settings = settings.node_agent_settings();
-        let previous_node = previous.node_agent_settings();
-        if node_settings.model.is_empty() && !previous_node.model.is_empty() {
-            return Ok(None);
-        }
-        let changed = (node_settings != previous_node).then_some(&previous_node);
-        let nodes = self.model_targets(&node_settings, changed, None);
-        Ok(Some(EventKind::ConversationModelsUpdated { settings, nodes }))
-    }
-
-    /// A model change saved while an attempt was running must take effect if
-    /// that attempt later fails, but never alter a live or completed writer.
-    pub(super) fn sync_failed_node_models(
-        &mut self,
-        only: Option<&[String]>,
-    ) -> Result<(), String> {
-        if let Some(event) = self.failed_node_models_event(only) {
-            self.emit(event)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn failed_node_models_event(&self, only: Option<&[String]>) -> Option<EventKind> {
-        let settings = self.state.model_config.clone()?;
-        let nodes = self.model_targets(&settings.node_agent_settings(), None, only);
-        (!nodes.is_empty()).then_some(EventKind::ConversationModelsUpdated { settings, nodes })
-    }
-
-    fn model_targets(
-        &self,
-        selection: &RoleModelConfig,
-        previous: Option<&RoleModelConfig>,
-        only: Option<&[String]>,
-    ) -> Vec<String> {
-        let Some(original) = self.state.config.as_ref() else { return Vec::new() };
-        if selection.model.is_empty() {
-            return Vec::new();
-        }
-        let original_node = original.node_agent_settings();
-        // Only a change in the execution model can affect unstarted nodes.
-        // Reconciliation alone considers failed attempts and their own blocks.
-        let started = previous.map(|prior| {
-            let names: BTreeSet<_> = self.state.executions.iter().map(|e| e.node.as_str()).collect();
-            (prior, names)
-        });
-        let preparation_failures = std::cell::OnceCell::new();
-        self.state
-            .nodes
-            .iter()
-            .filter_map(|(name, node)| {
-                if node.model_override || only.is_some_and(|names| !names.contains(name)) {
-                    return None;
-                }
-                if let Some((prior, names)) = &started {
-                    if matches!(node.status.as_str(), "waiting" | "blocked" | "dirty")
-                        && !names.contains(name.as_str())
-                        && node.model_config.as_ref().unwrap_or(prior) != selection
-                    {
-                        return Some(name.clone());
-                    }
-                }
-                let failed = node.status == "failed"
-                    && self
-                        .state
-                        .executions
-                        .iter()
-                        .rev()
-                        .find(|execution| {
-                            execution.node == *name
-                                && !self.state.superseded_execution_ids.contains(&execution.id)
-                        })
-                        .is_some_and(|execution| execution.status == "failed");
-                let blocked = node.status == "blocked" && preparation_failures
-                    .get_or_init(|| self.state.own_blocked_failures())
-                    .contains(name.as_str());
-                ((failed || blocked)
-                    && node.model_config.as_ref().unwrap_or(&original_node) != selection)
-                    .then(|| name.clone())
-            })
-            .collect()
     }
 }

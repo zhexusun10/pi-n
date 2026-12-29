@@ -1,39 +1,8 @@
 //! A ranked window belongs to one observation. Restrict it before quoting
 //! private work, then admit alternatives only under a limited disk budget.
-use crate::model::RunPhase;
-use super::{prioritize, Decision, DispatchMode, Node, NodeState, Snapshot};
+use crate::model::{Node, NodeState, Snapshot};
+use super::dag::{prioritize, Decision};
 use std::collections::{BTreeMap, BTreeSet};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Path {
-    Wait,
-    Dag,
-    Serial,
-}
-
-pub(crate) fn route(
-    state: &Snapshot,
-    mode: DispatchMode,
-    result_active: bool,
-) -> Path {
-    let serial = state.is_direct();
-    let publication_only = mode == DispatchMode::PublicationOnly;
-    let publishing = publishing(state);
-    if !state.execution_admitted()
-        || result_active
-        || state.paused
-        || state.stop_requested
-        || matches!(state.phase, RunPhase::PublicationFailed | RunPhase::Completed)
-        || (publishing && serial)
-        || (publication_only && (serial || !state.scheduling_in_progress()))
-    {
-        Path::Wait
-    } else if serial {
-        Path::Serial
-    } else {
-        Path::Dag
-    }
-}
 
 pub(crate) fn publishing(state: &Snapshot) -> bool {
     state.phase.publishing()
@@ -41,23 +10,30 @@ pub(crate) fn publishing(state: &Snapshot) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DispatchTarget {
-    Serial,
+    Direct,
     SharedSource,
     Private,
 }
 
 /// Direct always uses source. Compile binds each candidate independently.
 pub(crate) enum Placement {
-    Serial,
-    Dag(BTreeSet<String>),
+    Direct,
+    Dag { private: BTreeSet<String>, isolated_workspaces_enabled: bool },
 }
 
 impl Placement {
+    pub fn isolated_workspaces_enabled(&self) -> Option<bool> {
+        match self {
+            Self::Direct => None,
+            Self::Dag { isolated_workspaces_enabled, .. } => Some(*isolated_workspaces_enabled),
+        }
+    }
+
     pub fn target(&self, node: &str) -> DispatchTarget {
         match self {
-            Self::Serial => DispatchTarget::Serial,
-            Self::Dag(ids) if ids.contains(node) => DispatchTarget::Private,
-            Self::Dag(_) => DispatchTarget::SharedSource,
+            Self::Direct => DispatchTarget::Direct,
+            Self::Dag { private, .. } if private.contains(node) => DispatchTarget::Private,
+            Self::Dag { .. } => DispatchTarget::SharedSource,
         }
     }
 }
@@ -85,7 +61,7 @@ pub(super) fn pending_inputs<'a>(
         .iter()
         .map(|(id, head)| (Input::FeedbackSender(id), head));
     deps.chain(feedback)
-        .filter(|(_, head)| state.needs_writeback(head))
+        .filter(|(_, head)| state.published.needs_writeback(head))
 }
 
 pub(crate) fn admission_heads(
@@ -94,14 +70,15 @@ pub(crate) fn admission_heads(
     node: &str,
     target: DispatchTarget,
 ) -> Result<Vec<String>, String> {
+    if target == DispatchTarget::Direct {
+        return if parents.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err("A Direct slot cannot bind dependency inputs".into())
+        };
+    }
     if parents.iter().any(|id| state.nodes[id].head.is_none()) {
         return Err("Ready node has no completed parent head".into());
-    }
-    if target == DispatchTarget::Serial {
-        return Ok(parents
-            .iter()
-            .filter_map(|id| state.nodes[id].head.clone())
-            .collect());
     }
     let mut heads = Vec::new();
     for (source, head) in pending_inputs(state, parents, node) {
@@ -157,17 +134,4 @@ pub(crate) fn ordinary(node: &NodeState) -> bool {
         && !node.human_instruction
         && node.feedback_continuation.is_none()
         && node.edit_execution_id.is_none()
-}
-
-pub(crate) fn serial_settled(
-    state: &Snapshot,
-    mode: DispatchMode,
-    active: bool,
-    pending: bool,
-    dispatched: bool,
-) -> bool {
-    state.is_direct() && !state.paused && !state.stop_requested
-        && mode == DispatchMode::Normal && !publishing(state)
-        && !pending && state.pending_feedback.is_empty() && !dispatched && !active
-        && !matches!(state.phase, RunPhase::Completed | RunPhase::NeedsAttention)
 }

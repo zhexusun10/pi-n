@@ -95,7 +95,7 @@ impl Identity {
             _ => return Ok(false),
         };
         Ok(request.session_id == Some(self.session.as_str())
-            && self.same_project(Path::new(&request.config.repository))
+            && self.same_project(Path::new(request.config.repository()))
             && request.binding.run_id.as_deref() == Some(self.session.as_str())
             && process_control::current_owner().as_deref() == Some(owner.as_str())
             && request.session_dir == self.directory(request.role)?
@@ -316,7 +316,7 @@ fn selection(body: &Value) -> Result<(String, Option<String>), String> {
     }
     let thinking = body["thinkingLevel"].as_str();
     if let Some(level) = thinking {
-        if !Config::THINKING_LEVELS.contains(&level) {
+        if !crate::model::Config::THINKING_LEVELS.contains(&level) {
             return Err("Invalid thinking level".into());
         }
     }

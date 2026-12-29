@@ -129,7 +129,7 @@ impl Runtime {
         if planning.as_ref().and_then(|p| p.plan_type.as_deref()).is_some_and(|route| route != "graph") {
             return Err("Only Compile can create a draft".into());
         }
-        crate::compiler::compile_for_route(&graph, Some("graph"))
+        crate::compiler::compile(&graph, true)
             .map_err(|errors| serde_json::to_string(&errors).unwrap_or_default())?;
         #[cfg(feature = "fixture")]
         if !known_engine(&config.engine) {

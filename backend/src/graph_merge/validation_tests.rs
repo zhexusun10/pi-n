@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     engine::PiRole,
     graph_merge::{continue_merger_for_node, MergerRequest, MergerTarget},
-    model::{now, Config, EventKind, Graph, Node},
+    model::{now, Config, EventKind, ExecutionConfig, Graph, Node},
     runtime::Runtime,
     workspace,
 };
@@ -117,7 +117,7 @@ impl Fixture {
         let root = self.runtime.root.clone();
         MergerRequest {
             target: MergerTarget::Node { id: "join", revision: 1 },
-            repository: &self.target, query: "combine both results", config: &self.config,
+            repository: &self.target, query: "combine both results", config: &ExecutionConfig::from(&self.config),
             root: &root, attempt: 1, exclusions: &[],
         }.resolve(|event| self.runtime.emit(event))
     }
@@ -397,7 +397,7 @@ fn inline_worker_panic_after_start_always_records_one_failure() {
     let root = fixture.runtime.root.clone();
     let result = MergerRequest {
         target: MergerTarget::Node { id: "join", revision: 1 },
-        repository: &fixture.target, query: "combine", config: &fixture.config,
+        repository: &fixture.target, query: "combine", config: &ExecutionConfig::from(&fixture.config),
         root: &root, attempt: 1, exclusions: &[],
     }.resolve(|event| {
         if matches!(event, EventKind::Output { .. }) {
@@ -424,7 +424,7 @@ fn inline_merger_stop_records_the_cancelled_reservation_on_replay() {
     process_control::with_owner(&owner, || {
         MergerRequest {
             target: MergerTarget::Node { id: "join", revision: 1 },
-            repository: &fixture.target, query: "combine", config: &fixture.config,
+            repository: &fixture.target, query: "combine", config: &ExecutionConfig::from(&fixture.config),
             root: &root, attempt: 1, exclusions: &[],
         }.resolve(|event| {
                 if let EventKind::Output { execution_id, text } = &event {
@@ -460,6 +460,7 @@ fn exhausted_validation_retains_conflicts_and_continuation_repairs_after_restart
     let run = fixture.runtime.state.run_id.clone();
     drop(fixture.runtime);
     fixture.runtime = Runtime::open(&root).unwrap().open_run(&run).unwrap();
+    fixture.runtime.recover_on_startup().unwrap();
     let previous = fixture.runtime.state.mergers[0].clone();
     assert_eq!(previous.status, "failed");
     assert!(fixture.runtime.state.events.iter().any(|event| matches!(&event.kind,

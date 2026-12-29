@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::Config;
 use std::sync::Mutex;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -193,7 +194,7 @@ fn prewarm_never_follows_a_redirect_or_substitutes_another_workspace() {
     fs::create_dir_all(&dir).unwrap();
     fs::create_dir_all(redirect.parent().unwrap()).unwrap();
     let path = dir.join(format!("pi_n_{id}.jsonl"));
-    let config = serde_json::from_value(serde_json::json!({
+    let config: Config = serde_json::from_value(serde_json::json!({
         "repository":root, "model":"test/model"
     })).unwrap();
     let write = |cwd: &Path| fs::write(&path, format!("{}\n", serde_json::json!({
@@ -326,7 +327,7 @@ fn serial_node_prewarm_reuses_session_and_rejects_modified_history() {
     let inherited_feedback = std::env::var_os("PI_N_FEEDBACK_SOURCE");
     std::env::set_var("PI_N_FEEDBACK_SOURCE", "true");
     warm_node(
-        config.clone(),
+        ExecutionConfig::from(&config),
         repository.clone(),
         session_dir.clone(),
         session_id.clone(),
@@ -371,7 +372,7 @@ fn serial_node_prewarm_reuses_session_and_rejects_modified_history() {
     assert!(status.success(), "{status}: {stderr}");
 
     warm_node(
-        config.clone(),
+        ExecutionConfig::from(&config),
         repository.clone(),
         session_dir.clone(),
         session_id.clone(),
@@ -2619,6 +2620,21 @@ fn role_models_resolve_independently_and_environment_still_wins() {
         assert_eq!(resolved.thinking.as_deref(), Some(thinking));
         assert_eq!(resolved.effective_config(&config).model, model);
     }
+    let graph_worker = ExecutionConfig::from(&config);
+    assert_eq!(
+        PiModelConfig::resolve(PiRole::Merger, &graph_worker),
+        PiModelConfig::resolve(PiRole::Merger, &config)
+    );
+    let direct = crate::model::DirectConfig::from(&config);
+    let worker = ExecutionConfig::from(&direct);
+    let profiles: [&dyn PiConfig; 2] = [&direct, &worker];
+    for profile in profiles {
+        assert!(profile.role_model("planner").is_none());
+        assert!(profile.graph_isolation().is_none() && profile.planner_feedback().is_none());
+        let node = PiModelConfig::resolve(PiRole::NodeAgent, profile);
+        assert_eq!(node.model, "example/coder");
+        assert_eq!(node.thinking.as_deref(), Some("low"));
+    }
     let mut partial = config.clone();
     partial.role_models = serde_json::from_value(serde_json::json!({
         "planner": {"thinkingLevel": "max"}
@@ -2653,6 +2669,13 @@ fn role_models_resolve_independently_and_environment_still_wins() {
 
     std::env::set_var("NODE_AGENT_MODEL", "env/node");
     std::env::set_var("NODE_AGENT_THINKING", "off");
+    for profile in profiles {
+        let node = PiModelConfig::resolve(PiRole::NodeAgent, profile);
+        assert_eq!(node.model, "env/node");
+        assert_eq!(node.thinking.as_deref(), Some("off"));
+        assert_eq!(node.effective_config(&worker).model, "env/node");
+        assert_eq!(worker.model, "legacy/default");
+    }
     for (model, thinking, expected_model, expected_thinking) in [
         ("", "", "env/node", "off"),
         ("  ", "  ", "env/node", "off"),
@@ -2664,6 +2687,7 @@ fn role_models_resolve_independently_and_environment_still_wins() {
         std::env::set_var("MERGER_THINKING", thinking);
         for base in [&config, &partial] {
             let merger = PiModelConfig::resolve(PiRole::Merger, base);
+            assert_eq!(PiModelConfig::resolve(PiRole::Merger, &ExecutionConfig::from(base)), merger);
             assert_eq!(merger.model, expected_model);
             assert_eq!(merger.thinking.as_deref(), Some(expected_thinking));
             let node = PiModelConfig::resolve(PiRole::NodeAgent, base);
@@ -2835,7 +2859,7 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[
 #[test]
 fn generic_launch_rejects_run_scoped_planners_before_opening_the_session() {
     let temp = tempfile::tempdir().unwrap();
-    let config = serde_json::from_value(serde_json::json!({"repository": temp.path(), "model": "fake/model"})).unwrap();
+    let config: Config = serde_json::from_value(serde_json::json!({"repository": temp.path(), "model": "fake/model"})).unwrap();
     let session = temp.path().join("unopened");
     for binding in [
         ExecutionBinding { run_id: Some("scope".into()), ..Default::default() },
@@ -2868,7 +2892,7 @@ pub(super) fn register_test_rpc(
     planning_id: Option<&str>,
     pending: &PendingRpcReplies,
 ) -> (NodeRpcGuard, mpsc::Receiver<String>) {
-    let config = serde_json::from_value(serde_json::json!({"repository": ".", "model": "fake/model"})).unwrap();
+    let config: Config = serde_json::from_value(serde_json::json!({"repository": ".", "model": "fake/model"})).unwrap();
     let request = PiRequest {
         role,
         config: &config,

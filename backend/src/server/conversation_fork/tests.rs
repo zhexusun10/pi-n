@@ -70,7 +70,7 @@ fn compile_transfer_keeps_the_selected_history_without_importing_a_worker() {
     let (_temp, runtime, path) = source();
     let original = fs::read(&path).unwrap();
     let parent = runtime.state.run_id.clone();
-    let config = runtime.state.effective_config().unwrap();
+    let config = runtime.state.effective_execution_config().unwrap();
     runtime
         .save_default_config(&Config {
             model: "other/model".into(),
@@ -81,7 +81,8 @@ fn compile_transfer_keeps_the_selected_history_without_importing_a_worker() {
             role_models: [("planner".into(), RoleModelConfig {
                 model: "other/planner".into(), thinking_level: Some("high".into()),
             })].into(),
-            ..config.clone()
+            repository: config.repository.clone(),
+            ..Config::default()
         })
         .unwrap();
     let service = service(runtime);
@@ -922,14 +923,23 @@ fn fork_read_image_keeps_session_bytes_and_owns_its_display_snapshot() {
 }
 
 #[test]
-fn image_only_fork_rebuilds_its_direct_plan_without_a_planning_summary() {
+fn image_only_fork_projects_a_single_task_without_storing_a_compile_draft() {
     let (_temp, mut runtime, path) = source();
     runtime.state.original_goal.clear();
     let records = fs::read_to_string(&path).unwrap().replace("Opening", "");
     fs::write(path, records).unwrap();
     let fork = import(&runtime, None, "serial").unwrap();
     let mut child = runtime.open_run(&fork.run_id).unwrap();
-    assert!(child.state.plan.is_some());
+    assert!(child.state.original_goal.is_empty());
+    assert!(child.state.config.is_none() && child.state.direct_config().is_some());
+    assert!(child.state.graph.nodes.is_empty() && child.state.graph.edges.is_empty());
+    assert!(child.state.plan.is_none());
+    assert_eq!(child.state.projected_graph().nodes[0].id, "task");
+    assert!(child.state.projected_graph().nodes[0].task.is_empty());
+    assert_eq!(
+        child.state.projected_plan().as_ref().as_ref().unwrap().execution_batches,
+        vec![vec!["task"]]
+    );
     child.intervene("task", "Next").unwrap();
     let job = child.jobs().unwrap().remove(0);
     assert_eq!(job.task, "Next");
@@ -994,7 +1004,7 @@ fn sidebar_repeats_create_siblings_until_the_fork_has_progress() {
 fn api_branch_keeps_followups_searchable_and_attachments_independent() {
     let (_temp, runtime, path) = source();
     let parent = runtime.state.run_id.clone();
-    let repo = runtime.state.config.as_ref().unwrap().repository.clone();
+    let repo = runtime.state.repository().unwrap().to_owned();
     let root = runtime.root.clone();
     let attach = |name: &str| {
         crate::attachment_inputs::store(

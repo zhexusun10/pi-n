@@ -448,7 +448,7 @@ impl Snapshot {
     pub(crate) fn rebuild_run_metrics(&mut self) {
         let mut index = MetricContextIndex::default();
         self.run_metrics = Some(self.fold_run_metrics(&mut index));
-        self.metric_context_index = Some(index);
+        self.indexes.metric_context_index = Some(index);
     }
 
     fn fold_run_metrics(&self, index: &mut MetricContextIndex) -> RunMetrics {
@@ -465,12 +465,12 @@ impl Snapshot {
         let mut session_usage: BTreeMap<String, TokenUsage> = BTreeMap::new();
         let mut session_context: BTreeMap<String, SessionContext> = BTreeMap::new();
 
-        let mut planning_turns: Vec<&PlanningSummary> = self.planning_turns.values().collect();
+        let mut planning_turns: Vec<&PlanningSummary> = self.indexes.planning_turns.values().collect();
         if let Some(planning) = &self.planning {
             let missing_turn = if planning.planning_id.is_empty() {
                 planning_turns.is_empty()
             } else {
-                !self.planning_turns.contains_key(&planning.planning_id)
+                !self.indexes.planning_turns.contains_key(&planning.planning_id)
             };
             if missing_turn {
                 planning_turns.push(planning);

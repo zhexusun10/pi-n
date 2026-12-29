@@ -36,6 +36,7 @@ fn node_edit_reserves_the_marker_before_touching_pi_and_recovers_the_same_writer
         drop(runtime);
 
         let mut recovered = Runtime::open(&root).unwrap();
+        recovered.recover_on_startup().unwrap();
         let Some(EventKind::ConversationEdited { session_cut: Some(cut), .. }) =
             recovered.state.pending_node_edit("task") else { panic!("missing edit") };
         let marker = cut.marker.clone();
@@ -324,7 +325,7 @@ fn editing_a_repeated_steer_uses_its_log_cursor_and_can_reedit_the_retained_pref
             marker["parentId"], "answer",
             "the retained earlier message remains editable"
         );
-        assert_eq!(runtime.state.graph.nodes[0].task, "self-contained task");
+        assert_eq!(runtime.state.task_text("task"), Some("self-contained task"));
         assert!(
             matches!(&runtime.store.load(&runtime.state.run_id).unwrap().events.last().unwrap().kind,
             EventKind::ConversationEdited { from_output_offset: Some(end), first_turn: false, .. } if *end == earlier)
@@ -340,7 +341,7 @@ fn editing_a_repeated_steer_uses_its_log_cursor_and_can_reedit_the_retained_pref
                 None,
             )
             .unwrap();
-        assert_eq!(runtime.state.graph.nodes[0].task, "edited opening");
+        assert_eq!(runtime.state.task_text("task"), Some("edited opening"));
         assert!(matches!(
             &runtime
                 .store
@@ -878,7 +879,7 @@ fn editing_a_consumed_steer_keeps_the_opening_task_and_branches_at_the_steer() {
                     .unwrap();
             }
             let original_goal = runtime.state.original_goal.clone();
-            let original_task = runtime.state.graph.nodes[0].task.clone();
+            let original_task = runtime.state.task_text("task").unwrap().to_owned();
             runtime
                 .edit_node_message(
                     "task",
@@ -893,7 +894,7 @@ fn editing_a_consumed_steer_keeps_the_opening_task_and_branches_at_the_steer() {
                 replayed.original_goal, original_goal,
                 "{route}, running={running}"
             );
-            assert_eq!(replayed.graph.nodes[0].task, original_task);
+            assert_eq!(replayed.task_text("task"), Some(original_task.as_str()));
             assert!(matches!(&replayed.events.last().unwrap().kind,
                 EventKind::ConversationEdited { first_turn: false, retained_steer_sequences, .. }
                     if retained_steer_sequences == &retained));
@@ -1122,7 +1123,7 @@ fn editing_a_running_node_stops_its_execution_and_branches_from_the_start() {
         .superseded_execution_ids
         .contains(&second.execution.id));
     assert_eq!(runtime.state.nodes["task"].status, "dirty");
-    assert_eq!(runtime.state.graph.nodes[0].task, "new goal");
+    assert_direct_slot(&runtime.state, "new goal");
     let marker: serde_json::Value =
         serde_json::from_str(fs::read_to_string(&file).unwrap().lines().last().unwrap()).unwrap();
     assert_eq!(marker["parentId"], "root");
@@ -1158,9 +1159,7 @@ fn editing_serial_slash_turns_uses_the_selected_pi_entry_not_the_command_spellin
         ("/goal:2 discuss this", true, "/goal:2 revised", false),
         ("/goal:2 discuss this", true, "/goal:1 revised", true),
     ] {
-        let mut graph = single();
-        graph.nodes[0].task = text.into();
-        let (_temp, source, mut runtime, config) = runtime_fixture(true, &graph);
+        let (_temp, source, mut runtime, config) = runtime_project(true);
         runtime.open_direct_fixture(text.into(), config, None).unwrap();
         let first = runtime.jobs().unwrap().remove(0);
         runtime.finish(&first.execution, Ok((String::new(), "done".into()))).unwrap();
@@ -1208,7 +1207,8 @@ fn editing_serial_initial_turn_updates_goal_without_replacing_the_run() {
         .unwrap();
     assert_eq!(runtime.state.run_id, run_id);
     assert_eq!(runtime.state.original_goal, "new goal");
-    assert_eq!(runtime.state.graph.nodes[0].task, "new goal");
+    assert_direct_slot(&runtime.state, "new goal");
+    assert_direct_slot(&runtime.store.load(&run_id).unwrap(), "new goal");
     // A concurrent export can own the setup gate while reading this
     // already-complete marker. Admission only needs the verified seal.
     let access = crate::process_control::session_access(&first.execution.session_id).unwrap();

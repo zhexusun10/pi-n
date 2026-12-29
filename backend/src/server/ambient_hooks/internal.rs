@@ -626,8 +626,17 @@ console.log(JSON.stringify({wake:event.payload.status==='completed',data:{summar
             fs::write(path, first).unwrap();
         }
         enqueue(&root, "repo", &state, 1, "completed", &[]).unwrap();
-        state.entry = crate::model::RunEntry::Direct { origin: crate::model::DirectOrigin::Standalone };
-        enqueue(&root, "repo", &state, 2, "completed", &[]).unwrap();
+        let state = Snapshot {
+            run_id: state.run_id,
+            lifecycle: crate::model::RunState::direct_fixture("completed"),
+            direct: Some(crate::model::DirectState {
+                config: crate::model::DirectConfig { repository: "repo".into(), ..Default::default() },
+            }),
+            original_goal: "test".into(),
+            executions: state.executions,
+            ..Default::default()
+        };
+        enqueue(&root, state.repository().unwrap(), &state, 2, "completed", &[]).unwrap();
         for (seq, path) in [(1, &planner), (2, &direct)] {
             fs::write(path, format!("{first}{first}")).unwrap();
             let (body, context): (String, String) = db

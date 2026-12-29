@@ -5,7 +5,7 @@
 //! binding is then the Home bootstrap, never another task or a saved writer.
 use super::{
     prewarm::{Pool, ReadyProcess, Ticket, READINESS},
-    Config, PiRequest, PiRole, PREWARM_SHUTTING_DOWN,
+    PiConfig, PiRequest, PiRole, PREWARM_SHUTTING_DOWN,
 };
 use crate::{native, process_control};
 use serde_json::{json, Map, Value};
@@ -40,10 +40,10 @@ fn slot(role: PiRole) -> &'static OnceLock<Pool<Key, ReadyProcess>> {
         PiRole::Merger => unreachable!(),
     }
 }
-fn key(config: &Config) -> Result<Key, String> {
+fn key(config: &dyn PiConfig) -> Result<Key, String> {
     Ok(Key {
         generation: super::current_resource_generation(),
-        repository: crate::path_identity::actual_path(Path::new(&config.repository))
+        repository: crate::path_identity::actual_path(Path::new(config.repository()))
             .map_err(|e| e.to_string())?,
     })
 }
@@ -112,11 +112,11 @@ pub(super) fn request_for_turn(request: &PiRequest<'_>, refill: bool) {
     }
 }
 
-pub(super) fn request_project(config: &Config, role: PiRole, refill: bool) {
+pub(super) fn request_project(config: &dyn PiConfig, role: PiRole, refill: bool) {
     if cfg!(test)
         || matches!(role, PiRole::Merger)
         || PREWARM_SHUTTING_DOWN.load(Ordering::SeqCst)
-        || config.repository.trim().is_empty()
+        || config.repository().trim().is_empty()
     {
         return;
     }
@@ -131,7 +131,7 @@ pub(super) fn request_project(config: &Config, role: PiRole, refill: bool) {
 }
 
 fn schedule(
-    config: &Config,
+    config: &dyn PiConfig,
     role: PiRole,
     refill: bool,
     readiness_timeout: Duration,
@@ -168,7 +168,7 @@ pub(super) fn claim(request: &PiRequest<'_>) -> Option<ReadyProcess> {
     claim_source(request.config, request.role, request.cwd, is_direct(request))
 }
 
-fn claim_source(config: &Config, role: PiRole, cwd: &Path, direct: bool) -> Option<ReadyProcess> {
+fn claim_source(config: &dyn PiConfig, role: PiRole, cwd: &Path, direct: bool) -> Option<ReadyProcess> {
     if matches!(role, PiRole::Merger)
         || (direct && role != PiRole::NodeAgent)
         || PREWARM_SHUTTING_DOWN.load(Ordering::SeqCst)
@@ -398,6 +398,7 @@ pub(super) fn shutdown() {
 
 #[cfg(test)]
 mod tests {
+    use crate::model::Config;
     use super::*;
     use super::super::ChildReaper;
 

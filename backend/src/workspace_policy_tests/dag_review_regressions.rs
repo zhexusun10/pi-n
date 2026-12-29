@@ -60,6 +60,7 @@ fn reopen(rt: Runtime) -> Runtime {
     let root = rt.root.clone();
     drop(rt);
     let mut rt = Runtime::open(&root).unwrap();
+    rt.recover_on_startup().unwrap();
     if rt.state.paused {
         rt.resume_scheduling().unwrap();
     }
@@ -559,7 +560,7 @@ fn check_manual_resolution(graph: Graph, handoff: bool) {
     assert_eq!(fs::read_to_string(source.join("answer.txt")).unwrap(), retry.task);
     assert_eq!(fs::read_to_string(source.join("resolution.txt")).unwrap(), "manual");
     assert!(rt.jobs().unwrap().is_empty());
-    assert!(rt.state.pending_feedback.is_empty());
+    assert!(rt.state.feedback.pending.is_empty());
     assert_eq!(rt.state.phase, "completed");
 }
 
@@ -621,7 +622,7 @@ fn revised_reviewer_does_not_inherit_a_cancelled_standalone_retry() {
         replay.standalone_execution_ids
     );
     finish_private(&mut rt, &review, "new.txt", "fix it\n<FEEDBACK>");
-    assert_eq!(rt.state.pending_feedback.len(), 1);
+    assert_eq!(rt.state.feedback.pending.len(), 1);
     let repair = prepare_next(&mut rt, "owner");
     assert_eq!(repair.task, "Feedback:\nfix it");
 }
@@ -681,7 +682,7 @@ fn withdrawn_review_keeps_queued_questions_without_rechecking_unchanged_results(
     rt.revise_graph(plan, PlanningSummary::default()).unwrap();
     let mut rt = reopen(rt);
     assert_eq!(rt.planner_node_statuses(&rt.state.graph), preview);
-    assert!(rt.state.feedback_counts.is_empty());
+    assert!(rt.state.feedback.counts.is_empty());
     for (name, text) in questions {
         let job = prepare_next(&mut rt, name);
         assert_eq!(job.task, text, "only the user question survives withdrawal");
@@ -804,7 +805,7 @@ fn check_reviewer_removal_delivery(late: bool) {
     rt.state = rt.store.load(&rt.state.run_id).unwrap();
     assert_eq!(rt.state.nodes["owner"].status, "completed");
     assert!(rt.state.nodes["owner"].pending_messages.is_empty());
-    assert_eq!(rt.state.node_turns.delivery(&repair.execution.id), Some(&InputDelivery::Delivered));
+    assert_eq!(rt.state.indexes.node_turns.delivery(&repair.execution.id), Some(&InputDelivery::Delivered));
 }
 
 #[test]
@@ -915,7 +916,7 @@ fn reviewer_question_stays_standalone_after_failure_and_new_message() {
         followup.feedback_source, rt.state.nodes["review"].error
     );
     assert!(!followup.feedback_source);
-    assert!(rt.state.pending_feedback.is_empty());
+    assert!(rt.state.feedback.pending.is_empty());
 }
 
 #[test]

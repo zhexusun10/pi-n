@@ -623,7 +623,7 @@ fn runtime_completion_tail_and_feedback_roll_back_and_retry_together() {
         );
         let replayed = runtime.store.load("run").unwrap();
         assert_eq!(replayed.nodes["completed"].status, "running");
-        assert!(replayed.pending_feedback.is_empty());
+        assert!(replayed.feedback.pending.is_empty());
         assert_eq!(
             db.query_row(
                 "SELECT COUNT(*) FROM events WHERE kind='finished' AND execution_id='completed'",
@@ -655,7 +655,7 @@ fn runtime_completion_tail_and_feedback_roll_back_and_retry_together() {
             page.content, expected,
             "failed completion must not duplicate the tail"
         );
-        let pending = &runtime.state.pending_feedback[0];
+        let pending = &runtime.state.feedback.pending[0];
         assert_eq!(
             pending.output_offset,
             stream.len() + retry_prefix.len() + "\n── Final response ──\n".len()
@@ -693,8 +693,8 @@ fn runtime_completion_tail_and_feedback_roll_back_and_retry_together() {
             assert_eq!(restored.metrics, completed.metrics);
             assert!(restored.output.is_empty());
             assert_eq!(
-                serde_json::to_value(&replayed.pending_feedback).unwrap(),
-                serde_json::to_value(&runtime.state.pending_feedback).unwrap()
+                serde_json::to_value(&replayed.feedback.pending).unwrap(),
+                serde_json::to_value(&runtime.state.feedback.pending).unwrap()
             );
             // PID is observed checkpoint metadata, not a business event.
             if !without_checkpoint {
@@ -838,7 +838,7 @@ fn runtime_completion_rejects_an_incomplete_recovered_log_before_writing_its_tai
 
 #[test]
 fn terminal_checkpoint_is_written_once_and_resets_the_periodic_interval() {
-    for prefix_count in [0, 125] {
+    for cross_interval in [false, true] {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("events.db");
         let mut store = Store::open(&path).unwrap();
@@ -847,8 +847,13 @@ fn terminal_checkpoint_is_written_once_and_resets_the_periodic_interval() {
             ..Default::default()
         };
         store
-            .append(&mut state, created("repo", None, None))
+            .append_batch(&mut state, vec![
+                created("repo", None, None),
+                EventKind::Routed { plan_type: "graph".into(), images: None },
+                EventKind::Approved { base: String::new() },
+            ])
             .unwrap();
+        assert!(state.approved());
         store
             .append(
                 &mut state,
@@ -859,6 +864,9 @@ fn terminal_checkpoint_is_written_once_and_resets_the_periodic_interval() {
                 },
             )
             .unwrap();
+        // Leave exactly one event before the 128-event checkpoint interval
+        // so the two-event terminal batch straddles the same boundary.
+        let prefix_count = if cross_interval { 127 - state.events.last().unwrap().sequence as usize } else { 0 };
         let db = Connection::open(&path).unwrap();
         db.execute_batch("CREATE TABLE checkpoint_writes(id INTEGER PRIMARY KEY);
             CREATE TRIGGER checkpoint_insert AFTER INSERT ON checkpoints BEGIN INSERT INTO checkpoint_writes(id) VALUES(NULL); END;
@@ -1022,7 +1030,10 @@ fn interrupted_runtime_preserves_committed_logs_bytes_and_metrics() {
             .unwrap();
         // Drop without a terminal event to simulate interruption.
     }
-    let runtime = pi_n::runtime::Runtime::open(temp.path()).unwrap();
+    let mut runtime = pi_n::runtime::Runtime::open(temp.path()).unwrap();
+    assert_eq!(runtime.state.executions[0].status, "running");
+    assert_eq!(runtime.store.load("run").unwrap().executions[0].status, "running");
+    runtime.recover_on_startup().unwrap();
     let exec = &runtime.state.executions[0];
     assert_eq!(exec.status, "failed");
     assert!(exec.output.is_empty());

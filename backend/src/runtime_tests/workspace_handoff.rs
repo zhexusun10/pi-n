@@ -623,7 +623,7 @@ fn feedback_delivers_review_bytes_to_source_and_resumes_only_owner_history() {
             .as_ref(),
         Some(&review_head)
     );
-    assert!(runtime.state.pending_feedback.is_empty());
+    assert!(runtime.state.feedback.pending.is_empty());
 }
 
 #[test]
@@ -675,7 +675,7 @@ fn completed_shadow_graph_intervention_accepts_source_changes() {
     // The follow-up only recomputes downstream once its result changes.
     assert_eq!(runtime.state.nodes["child"].status, "completed");
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
-    assert_eq!(replay.published_head.as_deref(), Some(published.as_str()));
+    assert_eq!(replay.published.head.as_deref(), Some(published.as_str()));
     fs::remove_dir_all(workspace::shadow_repo_dir(&source).unwrap()).unwrap();
 }
 

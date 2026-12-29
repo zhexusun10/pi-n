@@ -85,9 +85,9 @@ impl RunDecision<'_> {
     /// Read the current owner, including for scheduling holds and saved approval.
     pub(crate) fn latest(self, state: &Snapshot) -> Option<&Event> {
         let position = match self {
-            Self::Draft => state.review_history.read(&state.events).draft,
-            Self::Scheduling => state.review_history.read(&state.events).scheduling,
-            Self::PlannerContinuation => state.review_history.read(&state.events).graph,
+            Self::Draft => state.indexes.review_history.read(&state.events).draft,
+            Self::Scheduling => state.indexes.review_history.read(&state.events).scheduling,
+            Self::PlannerContinuation => state.indexes.review_history.read(&state.events).graph,
             _ => return state.events.iter().rev().find(|event| self.replaced_by(state, event)),
         };
         position.and_then(|i| state.events.get(i))
@@ -200,7 +200,7 @@ impl Snapshot {
 
     pub(crate) fn approval_sequence(&self) -> Option<i64> {
         if !self.awaiting_approval() || !self.has_version()
-            || self.review_history.read(&self.events).turn.late_planner
+            || self.indexes.review_history.read(&self.events).turn.late_planner
             || self.planning.as_ref().and_then(|p| p.run_id.as_deref())
                 .is_some_and(|owner| owner != self.run_id)
         {

@@ -10,13 +10,11 @@ import { stripManagedAttachmentMentions } from "../../utils/attachmentPath";
 import { workspaceKey } from "../../services/workspaceConversations";
 import { deduceRouteType } from "../../services/executionRoute";
 import { prefetchFileChangeSummary } from "../../services/fileChanges";
-import { initialPlannerStream } from "../../services/plannerStream";
 import { conversationApi } from "../../services/backend/conversation";
 import { fileApi } from "../../services/backend/files";
 import { retentionApi } from "../../services/backend/retention";
 import { invalidateTranscriptCaches } from "../../services/transcriptCache";
 import { emptySnapshot, type PinDotColor, type PlanMode, type ProjectItem, type ReplyCheckpoint, type Snapshot } from "../../types";
-import type { PlannerSession } from "../planner/usePlannerSession";
 import type { Settings } from "../settings/useSettings";
 import type { useWorkspaceActions } from "../workspace/useWorkspaceActions";
 import type { ConversationSession } from "./useConversationSession";
@@ -33,21 +31,21 @@ interface Options extends Pick<RunContext, "index" | "snapshots"> {
   setModal: (modal: null) => void;
   publishRunReceipt: RunReceipts["publishRunReceipt"];
   session: ConversationSession;
-  planner: PlannerSession;
+  activePreview: boolean;
   settings: Settings;
   workspace: Pick<ReturnType<typeof useWorkspaceActions>, "findProject" | "selectProjectIdentity">;
   workbench: Pick<ReturnType<typeof useWorkbenchLoading>, "beginNavigation">;
 }
 
 export function useConversationActions({
-  state, snapshots, index, foreground, session, planner, settings, workspace, workbench,
+  state, snapshots, index, foreground, session, activePreview, settings, workspace, workbench,
   setConfirmModal, setModal, publishRunReceipt,
 }: Options) {
   const { runNavigation, foregroundGeneration, run, setError, loadingRunId } = foreground;
   const { config, displayedRunIdRef, isBootstrapReady, selectConversation } = settings;
   const currentRepoPath = workspaceKey(config.repository);
   const { findProject, selectProjectIdentity } = workspace;
-  const { plannerRunId, setPlannerStream, isPlanning, recoveredPlanning, setRouteType, setGoal, setSelected } = planner;
+  const { setRouteType, setGoal, setSelected } = session.workbench;
   const { forgetRuns, detachForeground, showHome, restoreConversationEntries } = session;
   const { clearRunUnread } = snapshots.indicators;
   const setState = snapshots.updateView;
@@ -64,7 +62,6 @@ export function useConversationActions({
     setRouteType(deduceRouteType(snapshot));
     setGoal(snapshot.originalGoal || index.getSnapshot().runLabels[snapshot.runId] || "");
     if (switched || project) {
-      setPlannerStream(initialPlannerStream);
       restoreConversationEntries(snapshot.runId);
     }
     setSelected("");
@@ -172,7 +169,7 @@ export function useConversationActions({
     const { workspaceRuns, runModes, runLabels } = index.getSnapshot();
     if (!id || snapshots.isDeleted(id) || ((source === "sidebar" || id.startsWith("pending-")) && !workspaceRuns[currentRepoPath]?.includes(id))) return;
     if (source === "notification") setModal(null);
-    if (source !== "sidebar" && id === state.runId && !isPlanning && !recoveredPlanning) {
+    if (source !== "sidebar" && id === state.runId && !activePreview) {
       runNavigation.cancel();
       clearRunUnread(id);
       setSelected("");
@@ -186,16 +183,14 @@ export function useConversationActions({
       const label = runLabels[id] || "";
       setState({ ...emptySnapshot, runId: id, planType: mode, config: mode === "serial" ? directConfig(config) : config,
         phase: mode === "serial" ? "" : "planning", originalGoal: label });
-      setPlannerStream(mode === "serial" ? initialPlannerStream
-        : { ...initialPlannerStream, runId: id, stage: "planning", startedAt: Date.now() });
-      restoreConversationEntries(id);
+      restoreConversationEntries(id, mode);
       setRouteType(mode);
       setGoal(label);
       setSelected("");
       setError("");
       return;
     }
-    if (id !== state.runId || isPlanning || recoveredPlanning) detachForeground(config.repository);
+    if (id !== state.runId || activePreview) detachForeground(config.repository);
     prefetchFileChangeSummary(id, () => fileApi.getFileChanges(id, undefined, undefined, { offset: 0, limit: 60 }));
     void runNavigation.open(id, {
       repository: config.repository,
@@ -241,7 +236,7 @@ export function useConversationActions({
   const archiveRun = useStableCallback((id: string) => {
     if (!id || id.startsWith("pending-")) return;
     index.archive(id, config.repository);
-    if (state.runId === id || loadingRunId === id || plannerRunId === id) handleNewConversation();
+    if (state.runId === id || loadingRunId === id || session.transcriptRunId === id) handleNewConversation();
   });
   const pinRun = useStableCallback((id: string, color: PinDotColor) => index.pin(id, config.repository, color));
   const unpinRun = useStableCallback((id: string) => index.pin(id, config.repository));

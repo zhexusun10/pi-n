@@ -101,7 +101,7 @@ pub(super) fn provider_catalog() -> Option<serde_json::Value> {
 
 /// Preserve role order and avoid a second catalog request during preflight.
 pub(super) fn validate_models(
-    config: &Config,
+    config: &dyn crate::engine::PiConfig,
     roles: &[PiRole],
     fetch_catalog: impl Fn() -> Option<serde_json::Value>,
 ) -> Result<(), String> {

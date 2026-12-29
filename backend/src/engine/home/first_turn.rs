@@ -28,14 +28,14 @@ fn changed() -> ApiError {
 
 pub(crate) fn reserve(
     workbench: &WorkbenchTurn,
-    config: &Config,
+    config: &dyn PiConfig,
     mode: &str,
     goal: &str,
     images: Option<&[crate::model::ImageAttachment]>,
 ) -> ApiResult<Reservation> {
     let started = Instant::now();
     let reference = &workbench.session;
-    let slot = Slot::lookup(&reference.workbench_session_id, Path::new(&config.repository))?;
+    let slot = Slot::lookup(&reference.workbench_session_id, Path::new(config.repository()))?;
     if slot.identity.repository.as_os_str().is_empty() { return Err(stale()); }
     let key = lingering::SessionKey::new(&slot.identity.repository, &slot.identity.session)?;
     let mut state = slot.lock(&reference.session_binding)?;

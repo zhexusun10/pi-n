@@ -34,11 +34,11 @@ pub(super) struct TurnOutcome {
 
 fn source_write_tracker(request: &PiRequest<'_>) -> Option<source_write_gate::SourceWriteTracker> {
     if !matches!(request.role, PiRole::NodeAgent | PiRole::Planner)
-        || request.config.repository.is_empty()
+        || request.config.repository().is_empty()
     {
         return None;
     }
-    let repository = Path::new(&request.config.repository);
+    let repository = Path::new(request.config.repository());
     if !crate::path_identity::same_path(request.cwd, repository) {
         return None;
     }

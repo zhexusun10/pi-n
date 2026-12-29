@@ -50,13 +50,13 @@ impl Runtime {
         self.require_current_batch_result()?;
         let descriptor = self
             .state
-            .published_result
+            .published.result
             .clone()
             .ok_or("No managed result has been published")?;
         descriptor.validate_format()?;
         if self
             .state
-            .published_head
+            .published.head
             .as_deref()
             .is_some_and(|head| head != descriptor.result.code_ref)
         {
@@ -111,7 +111,7 @@ impl Runtime {
     ) -> Result<(ResultJob, crate::process_control::ResultControl), String> {
         let retry = self
             .state
-            .result_execution
+            .published.execution
             .as_ref()
             .is_some_and(|e| e.status == "failed");
         if self.active()
@@ -128,13 +128,13 @@ impl Runtime {
         self.require_current_batch_result()?;
         let descriptor = self
             .state
-            .published_result
+            .published.result
             .clone()
             .ok_or("No managed result has been published")?
             .for_entry(entry)?;
         if self
             .state
-            .published_head
+            .published.head
             .as_deref()
             .is_some_and(|head| head != descriptor.result.code_ref)
         {
@@ -143,7 +143,7 @@ impl Runtime {
         if retry
             && self
                 .state
-                .result_execution
+                .published.execution
                 .as_ref()
                 .is_some_and(|execution| {
                     execution.input.layout.as_deref() != Some(&descriptor.workspace)
@@ -189,7 +189,7 @@ impl Runtime {
         outcome: Result<(String, crate::environment::ResultDescriptor), String>,
     ) -> Result<String, String> {
         if self.state.run_id != job.run_id
-            || !self.state.result_execution.as_ref().is_some_and(|e| {
+            || !self.state.published.execution.as_ref().is_some_and(|e| {
                 e.status == "running" && e.input.generation == job.input.generation
             })
         {

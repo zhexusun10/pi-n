@@ -183,7 +183,8 @@ impl<'a> Driver<'a> {
             }
         };
         let acquired = std::time::Instant::now();
-        let planning = self.service.planning.load(Ordering::SeqCst);
+        let dag = !runtime.state.is_direct();
+        let planning = dag && self.service.planning.load(Ordering::SeqCst);
         if let Some(error) = self.failure.get() {
             self.halt(error.to_string());
         }
@@ -198,7 +199,7 @@ impl<'a> Driver<'a> {
         } else {
             DispatchPass::default()
         };
-        let publication = if self.halt.is_none()
+        let publication = if dag && self.halt.is_none()
             && !matches!(pass.next, DispatchNext::Halt(_))
             && self.flights.publication.is_none()
             && runtime.publication_ready(!self.flights.idle())

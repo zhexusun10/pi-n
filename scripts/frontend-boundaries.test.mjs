@@ -54,3 +54,20 @@ test("application handlers and scroll coordination do not import React views or 
     }
   }
 });
+
+test("Direct and shared conversation controllers are independent of Planner modules and graph adapters", () => {
+  const entries = [
+    "features/direct/useDirectStart.ts", "features/direct/application/launch.ts",
+    "features/conversation/useConversationWorkbench.ts", "features/conversation/useConversationSession.ts",
+    "features/conversation/useConversationControls.ts", "features/conversation/useRunInterrupt.ts",
+    "features/conversation/application/openingLifecycle.ts", "features/conversation/application/nodeCommands.ts",
+    "features/conversation/application/runCommands.ts", "hooks/useConversationOpening.ts",
+  ];
+  for (const entry of entries) {
+    for (const dependency of imports(path.join(src, entry))) {
+      assert.doesNotMatch(dependency,
+        /^(features\/planner\/|hooks\/usePlanner|services\/(?:backend\/(?:graph|planner)\.ts|planning|planner))/,
+        `${entry} -> ${dependency}`);
+    }
+  }
+});

@@ -1,5 +1,6 @@
 //! Selection and ownership of warm workers. A claim revalidates the session stamp and source binding.
 use super::*;
+use crate::model::Config;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct NodeKey {
@@ -209,15 +210,15 @@ pub(super) fn startup_session_hash(
 }
 
 pub(super) fn node_key(
-    config: &Config,
+    config: &dyn PiConfig,
     cwd: &Path,
     session_dir: &Path,
     session_id: &str,
 ) -> Result<(NodeKey, SessionStamp), String> {
-    if config.environment.is_some() {
+    if config.environment().is_some() {
         return Err("Managed views require a fresh, exact environment binding".into());
     }
-    let repo = crate::path_identity::actual_path(Path::new(&config.repository))
+    let repo = crate::path_identity::actual_path(Path::new(config.repository()))
         .map_err(|e| e.to_string())?;
     let cwd = crate::path_identity::actual_path(cwd).map_err(|e| e.to_string())?;
     if !crate::path_identity::same_path(&cwd, &repo) {
@@ -232,21 +233,21 @@ pub(super) fn node_key(
             session_id: session_id.into(),
             model: model.model,
             thinking: model.thinking.unwrap_or_default(),
-            source_alias: config.repository.clone(),
+            source_alias: config.repository().to_owned(),
         },
         stamp,
     ))
 }
 
 /// Keep one idle RPC node for the next turn of a completed serial conversation.
-pub fn warm_node(config: Config, cwd: PathBuf, session_dir: PathBuf, session_id: String) {
+pub fn warm_node(config: ExecutionConfig, cwd: PathBuf, session_dir: PathBuf, session_id: String) {
     if PREWARM_SHUTTING_DOWN.load(Ordering::SeqCst) {
         return;
     }
     // A Serial conversation that just settled already has its live shell parked
     // in LINGER_POOL. Spawning a second Node.js process for the same session
     // would never be consumed and wastes memory/CPU.
-    if resident::has_live_lingering(Path::new(&config.repository), &session_id) {
+    if resident::has_live_lingering(Path::new(config.repository()), &session_id) {
         return;
     }
     match node_key(&config, &cwd, &session_dir, &session_id) {
@@ -264,7 +265,7 @@ pub fn warm_node(config: Config, cwd: PathBuf, session_dir: PathBuf, session_id:
 }
 
 fn prepare_warm_node(
-    config: &Config,
+    config: &ExecutionConfig,
     key: NodeKey,
     initial_hash: SessionStamp,
     ticket: &Ticket,
@@ -272,7 +273,7 @@ fn prepare_warm_node(
     if PREWARM_SHUTTING_DOWN.load(Ordering::SeqCst) || ticket.cancelled() {
         return Err("Backend prewarm stopped".into());
     }
-    crate::workspace::validate_binding(Path::new(&config.repository))?;
+    crate::workspace::validate_binding(Path::new(config.repository()))?;
     let mut command = crate::native::command(PiRole::NodeAgent, &key.cwd, &key.cwd)?;
     command.args([
         "--mode",
@@ -362,7 +363,7 @@ pub fn invalidate_warm_node() {
 }
 
 pub(super) fn claim_warm_node(
-    config: &Config,
+    config: &dyn PiConfig,
     cwd: &Path,
     session_dir: &Path,
     session_id: &str,

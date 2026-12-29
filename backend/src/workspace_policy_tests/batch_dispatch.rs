@@ -214,7 +214,8 @@ fn private_workspaces_require_graph_mode_and_opt_in() {
         if route == "serial" {
             runtime.open_direct_fixture(plan.nodes.remove(0).task, config, None).unwrap();
             assert_eq!(runtime.state.isolated_workspaces, Some(false));
-            assert!(runtime.state.graph.nodes[0].isolated_workspace.is_none());
+            assert!(runtime.state.graph.nodes.is_empty() && runtime.state.plan.is_none());
+            assert!(runtime.state.projected_graph().nodes[0].isolated_workspace.is_none());
         } else {
             runtime.create(plan, config).unwrap();
             runtime.set_route("graph").unwrap();
@@ -456,6 +457,7 @@ fn restored_private_selection_initializes_native_inputs_before_dispatch() {
     let root = runtime.root.clone();
     drop(runtime);
     let mut restored = Runtime::open(&root).unwrap();
+    restored.recover_on_startup().unwrap();
     restored.resume_scheduling().unwrap();
     let job = restored.jobs().unwrap().remove(0);
     assert!(!job.in_source());

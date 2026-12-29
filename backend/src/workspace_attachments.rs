@@ -34,8 +34,8 @@ fn validate_target(
     if id != runtime.state.run_id {
         return Err(ApiError::conflict("Run changed while preparing an attachment"));
     }
-    let config = runtime.state.config.as_ref().ok_or("Missing Run config")?;
-    if !same_repository_binding(&config.repository, &repository.to_string_lossy()) {
+    let binding = runtime.state.repository().ok_or("Missing Run repository")?;
+    if !same_repository_binding(binding, &repository.to_string_lossy()) {
         return Err(ApiError::conflict("Attachment repository does not match the selected Run"));
     }
     match node {

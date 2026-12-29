@@ -295,7 +295,7 @@ mod tests {
         let (sender, pipe) = mpsc::channel();
         let pending = PendingRpcReplies::default();
         let ui = Arc::new(Mutex::new(CommandUi::default()));
-        let config = serde_json::from_value(json!({"repository":".", "model":"fake/model"})).unwrap();
+        let config: crate::model::Config = serde_json::from_value(json!({"repository":".", "model":"fake/model"})).unwrap();
         let open = |id: &str| {
             let request = PiRequest {
                 role: PiRole::NodeAgent, config: &config, cwd: Path::new("."), task: "start".into(),
@@ -419,7 +419,7 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[
 print(json.dumps({'type':'agent_settled'}), flush=True)
 sys.stdin.read()
 "#).unwrap();
-        let config: Config = serde_json::from_value(serde_json::json!({
+        let config: crate::model::Config = serde_json::from_value(serde_json::json!({
             "repository":temp.path(), "model":"mock/model", "piCommand":if cfg!(windows) { "python" } else { "python3" },
             "piArgs":["-u", script], "maxParallel":1, "maxFeedback":0
         })).unwrap();

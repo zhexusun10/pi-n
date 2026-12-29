@@ -1049,7 +1049,9 @@ fn merger_stop_without_a_worker_terminal_is_host_interrupted_on_restart() {
         runtime.root.clone()
     };
     drop(service);
-    let recovered = Runtime::open(&root).unwrap().open_run(&run).unwrap();
+    let mut recovered = Runtime::open(&root).unwrap().open_run(&run).unwrap();
+    assert_eq!(recovered.state.mergers.last().unwrap().status, "running");
+    recovered.recover_on_startup().unwrap();
     assert!(recovered.state.events.iter().any(|event| matches!(&event.kind,
         EventKind::MergerFailed { execution_id, error, .. }
             if execution_id == &pending_merger.id && error.kind() == FailureKind::HostInterrupted
@@ -1469,11 +1471,11 @@ if (mode === "planner") {
     {
         let runtime = service.runtime.lock().unwrap();
         assert_eq!(runtime.state.phase, "completed");
-        assert!(runtime.state.published_head.is_some());
+        assert!(runtime.state.published.head.is_some());
         assert_eq!(
             runtime
                 .state
-                .feedback_counts
+                .feedback.counts
                 .get(&crate::model::feedback_key("reviewer", "integrator"))
                 .copied(),
             Some(1)
@@ -1496,7 +1498,7 @@ if (mode === "planner") {
             if execution.node.starts_with("worker_") {
                 assert!(!state.execution_in_source(execution));
                 let head = execution.after.as_ref().unwrap();
-                assert!(!head.is_empty() && state.published_heads.contains(head));
+                assert!(!head.is_empty() && state.published.heads.contains(head));
             } else {
                 assert!(state.execution_in_source(execution));
                 assert_eq!(execution.after.as_deref(), Some(""));
@@ -1518,11 +1520,11 @@ if (mode === "planner") {
         .nodes
         .values()
         .all(|node| node.status == "completed"));
-    assert!(replayed.state.published_head.is_some());
+    assert!(replayed.state.published.head.is_some());
     assert_eq!(
         replayed
             .state
-            .feedback_counts
+            .feedback.counts
             .get(&crate::model::feedback_key("reviewer", "integrator"))
             .copied(),
         Some(1)

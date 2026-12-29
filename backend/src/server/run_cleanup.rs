@@ -72,7 +72,18 @@ pub(super) fn delete_run(run_id: String, service: &Arc<Service>) -> ApiResult<()
     }
     let root = runtime.root.clone();
     let ids = std::slice::from_ref(&run_id);
-    receipts.forget_runs(Some(ids), || runtime.delete_runs_deferred(ids))?;
+    if runtime.state.run_id == run_id && cold_interrupted_owner(&runtime)? {
+        // The lookup did not start a worker. Transfer ownership to the
+        // cleanup queue directly without first committing a failure.
+        let manifest = crate::cleanup::manifest(&root, &runtime.store, &runtime.state, true)
+            .map_err(ApiError::internal)?;
+        receipts.forget_runs(Some(ids), || {
+            runtime.store.delete_runs_with_cleanup_deferred(&[(run_id.clone(), manifest)])
+        })?;
+        runtime.forget_deleted_runs(ids)?;
+    } else {
+        receipts.forget_runs(Some(ids), || runtime.delete_runs_deferred(ids))?;
+    }
     drop(runtime);
     invalidate_service_cache(&root, Some(&run_id));
     // Retire parked services only after deletion commits and Run locks are
@@ -85,9 +96,21 @@ pub(super) fn delete_run(run_id: String, service: &Arc<Service>) -> ApiResult<()
     Ok(())
 }
 
-/// Only for a reserved identity with no registered owner. Recognize the
-/// writers that opening the Run would interrupt, without actually opening it:
-/// recovery would append events even if the deletion transaction rolled back.
+/// A read-only lookup may have installed an owner for an interrupted Run.
+/// Any actual scheduling transition retires this exemption.
+fn cold_interrupted_owner(runtime: &Runtime) -> ApiResult<bool> {
+    if !runtime.replayed_interruption() || !interrupted_history(&runtime.state) {
+        return Ok(false);
+    }
+    let (seen, _) = run_queries::revision(&runtime.store, &runtime.state.run_id)?;
+    if runtime.state.event_cursor() != seen {
+        return Err(ApiError::conflict("Run changed before deletion"));
+    }
+    Ok(true)
+}
+
+/// Only for a reserved identity with no live worker. Recognize an abandoned
+/// attempt without acquiring its former scheduler or signalling its PID.
 fn interrupted_history(state: &Snapshot) -> bool {
     let facts = state.activity_facts();
     let review = state.review_graph.is_some() && state.planning.is_some();
@@ -132,8 +155,8 @@ pub(super) fn delete_workspace(repository: String, service: &Arc<Service>) -> Ap
     let mut cleanups = Vec::with_capacity(ids.len());
     let active = || ApiError::conflict("Cannot remove a workspace while one of its conversations is active");
     let mut prepare = |id: &str, state: &Snapshot| -> ApiResult<()> {
-        if state.run_id != id || !state.config.as_ref().is_some_and(|config| {
-            same_repository_binding(&config.repository, &repository)
+        if state.run_id != id || !state.repository().is_some_and(|owner| {
+            same_repository_binding(owner, &repository)
         }) {
             return Err(ApiError::conflict("Workspace ownership changed; refresh before removing it"));
         }
@@ -161,7 +184,7 @@ pub(super) fn delete_workspace(repository: String, service: &Arc<Service>) -> Ap
         })?;
         if target.driving.load(Ordering::SeqCst)
             || target.planning.load(Ordering::SeqCst)
-            || Runtime::is_run_active(&runtime.state)
+            || (Runtime::is_run_active(&runtime.state) && !cold_interrupted_owner(&runtime)?)
         {
             return Err(active());
         }
@@ -193,7 +216,7 @@ pub(super) fn service_is_active_graph_or_planning(service: &Service) -> bool {
     }
     let driving = service.driving.load(Ordering::SeqCst);
     match service.runtime.try_lock() {
-        Ok(runtime) => !runtime.is_serial() && (driving || runtime.active()),
+        Ok(runtime) => !runtime.state.is_direct() && (driving || runtime.active()),
         // Conservative when lock is contended (e.g. approve()/add_manual_node()
         // transitioning a Run to active before driving=true): defer shadow GC.
         Err(_) => true,
@@ -333,4 +356,55 @@ pub(super) fn enqueue_recovered_cleanup_tasks(service: &Arc<Service>) -> Result<
 pub(super) fn recover_cleanup_tasks(service: &Arc<Service>) -> Result<(), String> {
     enqueue_recovered_cleanup_tasks(service)?;
     retry_cleanup_tasks_with_gc(service, true)
+}
+
+#[test]
+fn deletion_only_ignores_writers_from_unclaimed_cold_replay() {
+    use crate::server::service_responsiveness_tests::primary;
+    for workspace in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let project = temp.path().join("source");
+        fs::create_dir_all(&project).unwrap();
+        let repository = project.to_string_lossy().into_owned();
+        let (run, seen) = {
+            let service = primary(&root);
+            let mut runtime = service.runtime.lock().unwrap();
+            let config = serde_json::from_value(serde_json::json!({
+                "repository":repository, "model":"test/model"
+            })).unwrap();
+            runtime.open_direct_fixture("work".into(), config, None).unwrap();
+            runtime.jobs().unwrap().remove(0);
+            let id = runtime.state.run_id.clone();
+            let seen = runtime.state.event_cursor();
+            drop(runtime);
+            // Even if the driver flag were not yet set, this live writer
+            // cannot be treated as a crashed process by the deletion path.
+            if workspace {
+                assert!(delete_workspace(repository.clone(), &service).is_err());
+            } else {
+                assert!(delete_run(id.clone(), &service).is_err());
+            }
+            (id, seen)
+        };
+        let service = primary(&root);
+        let owner = service_for_run(&service, &run, false).unwrap();
+        let delete = || {
+            if workspace {
+                delete_workspace(repository.clone(), &service).map(|_| ())
+            } else {
+                delete_run(run.clone(), &owner)
+            }
+        };
+        let db = rusqlite::Connection::open(root.join("events.sqlite")).unwrap();
+        db.execute_batch("CREATE TRIGGER abort_retirement BEFORE DELETE ON events
+            BEGIN SELECT RAISE(ABORT, 'interrupted retirement'); END;").unwrap();
+        assert!(delete().unwrap_err().message.contains("interrupted retirement"));
+        let old = owner.runtime.lock().unwrap().store.load(&run).unwrap();
+        assert_eq!(old.event_cursor(), seen);
+        assert_eq!(old.executions[0].status, "running");
+        db.execute_batch("DROP TRIGGER abort_retirement").unwrap();
+        delete().unwrap();
+        assert!(service.runtime.lock().unwrap().store.run_was_deleted(&run).unwrap());
+    }
 }

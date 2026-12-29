@@ -191,6 +191,39 @@ fn raw_and_data_url_uploads_store_externally_and_support_idempotent_retries() {
 }
 
 #[test]
+fn direct_attachments_pin_the_run_repository_without_a_graph() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("project");
+    let other = temp.path().join("other");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let service = service_with_root(&temp.path().join("data"));
+    let run = {
+        let mut runtime = service.runtime.lock().unwrap();
+        runtime.open_direct_fixture("work".into(), Config {
+            repository: repo.to_string_lossy().into_owned(),
+            model: "test/model".into(),
+            ..Default::default()
+        }, None).unwrap();
+        assert!(runtime.state.config.is_none() && runtime.state.graph.nodes.is_empty());
+        runtime.state.run_id.clone()
+    };
+    assert_eq!(super::resolve_repo_path(&service, None), repo);
+    assert!(dispatch(&service, UPLOAD, upload_body(&other, Some(&run), None, "YWI=")).is_err());
+    let uploaded = dispatch(&service, UPLOAD, upload_body(&repo, Some(&run), None, "YWI=")).unwrap();
+    let path = uploaded["path"].as_str().unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"ab");
+    let remove = |root: &Path| dispatch(&service, DELETE, serde_json::json!({
+        "runId": run, "repository": root, "filename": path,
+    }));
+    assert!(remove(&other).is_err());
+    assert!(Path::new(path).is_file());
+    remove(&repo).unwrap();
+    assert!(!Path::new(path).exists());
+    assert!(fs::read_dir(&repo).unwrap().next().is_none());
+}
+
+#[test]
 fn run_scoped_uploads_work_for_planner_node_and_merger_even_during_publication_without_touching_workspaces()
 {
     let temp = tempfile::tempdir().unwrap();
@@ -460,6 +493,7 @@ fn direct_opening_delivers_images_to_first_job_and_survives_replay() {
     // Replay from SQLite before dispatch must retain the initial images.
     drop(runtime);
     let mut replayed = Runtime::open(&root).unwrap().open_run(&run_id).unwrap();
+    replayed.recover_on_startup().unwrap();
     replayed.resume_scheduling().unwrap();
     assert_eq!(
         serde_json::to_value(&replayed.state.nodes["task"].instruction_images).unwrap(),

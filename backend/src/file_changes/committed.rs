@@ -61,10 +61,7 @@ pub(crate) fn on_committed(event: CommittedEvent<'_>, baselines: Option<&mut Def
         CommittedEvent::Projected { state, event, root } => (state, event, root),
     };
     let run = &state.run_id;
-    let repository = state
-        .config
-        .as_ref()
-        .map_or("", |config| config.repository.as_str());
+    let repository = state.repository().unwrap_or_default();
     match &event.kind {
         EventKind::PlanningStarted { planning, .. }
         | EventKind::PlannerReviewStarted { planning }

@@ -1,23 +1,31 @@
 import { useCallback } from "react";
 import { canDispatchFrom, captureDecision, currentObservation } from "../../lib/runCapabilities";
 import { directStopTarget, openingStop } from "../../services/runControls";
-import { stopPlannerStream } from "../../services/plannerStream";
-import { resolvePlannerQueue } from "../../services/planningRecovery";
 import type { RunForeground } from "../../hooks/useRunForeground";
 import type { Snapshot } from "../../types";
 import type { ConversationPort } from "../../services/conversationCommands";
-import type { PlannerSession } from "../planner/usePlannerSession";
+import type { PlannerQueue } from "../../services/composerDrafts";
 import type { RunSnapshotStore } from "../../services/runSnapshotStore";
-import type { RunStarts } from "./application/runStarts";
+import type { ConversationWorkbench } from "./useConversationWorkbench";
+
+interface PlannerInterrupt {
+  isPlanning: boolean;
+  captureStop(): {
+    current(): boolean;
+    target(view: Snapshot): PlannerQueue | undefined;
+    finish(): void;
+  };
+}
 
 /** Resolve a click against the submitted opening or its observed writer.
  * Planner cancellation additionally owns the live stream for its attempt. */
-export function useRunInterrupt(state: Snapshot, starts: RunStarts, snapshots: RunSnapshotStore,
+export function useRunInterrupt(state: Snapshot, workbench: Pick<ConversationWorkbench, "starts" | "routeType">, snapshots: RunSnapshotStore,
   conversation: Pick<ConversationPort, "control">, foreground: Pick<RunForeground, "foregroundGeneration" | "setError">,
-  planner: Pick<PlannerSession, "planningRecovery" | "isPlanning" | "setIsPlanning" | "setPlannerStream" | "routeType" | "recoveredPlanning">) {
+  planner?: PlannerInterrupt) {
+  const { starts, routeType } = workbench;
   const { attached, pendingStarts } = starts;
   const { foregroundGeneration, setError } = foreground;
-  const { planningRecovery, isPlanning, setIsPlanning, setPlannerStream, routeType, recoveredPlanning } = planner;
+  const isPlanning = planner?.isPlanning;
   const generation = foregroundGeneration.current;
   const observed = captureDecision(state, generation);
   const pending = isPlanning || state.runId.startsWith("pending-") ? pendingStarts.get(state.runId) : undefined;
@@ -32,7 +40,8 @@ export function useRunInterrupt(state: Snapshot, starts: RunStarts, snapshots: R
     if (start && pendingStarts.get(runId) !== start) return;
     const direct = (start?.mode ?? routeType) === "serial";
     const stoppingPlanner = !targetNode && !direct;
-    const turn = stoppingPlanner ? planningRecovery.capture() : null;
+    const turn = stoppingPlanner ? planner?.captureStop() : undefined;
+    if (stoppingPlanner && !turn) return;
     let stopped: Snapshot | undefined;
     let settleStop: (() => void) | undefined;
     try {
@@ -60,9 +69,9 @@ export function useRunInterrupt(state: Snapshot, starts: RunStarts, snapshots: R
           const fields = { runId, node: targetNode, executionId };
           stoppedSnapshot = kind === "merger" ? await conversation.control("stop_merger", fields)
             : await conversation.control("stop", fields);
-        } else if (stoppingPlanner) {
-          const target = resolvePlannerQueue(state, { recovered: recoveredPlanning });
-          if (!target || target.planningId !== resolvePlannerQueue(view, {})?.planningId) return;
+        } else if (turn) {
+          const target = turn.target(view);
+          if (!target) return;
           stoppedSnapshot = await conversation.control("stop_planner", target);
         } else {
           const target = directStopTarget(state);
@@ -71,13 +80,13 @@ export function useRunInterrupt(state: Snapshot, starts: RunStarts, snapshots: R
         }
       }
       // Keep the stream attached if the service rejects a stale Stop.
-      if (turn && controller && attached.current === controller && planningRecovery.current(turn)) {
+      if (turn && controller && attached.current === controller && turn.current()) {
         attached.current = null;
         controller.abort();
       }
       if (stoppedSnapshot?.runId === runId && !snapshots.isDeleted(runId)) {
         if (targetNode || direct) stopped = stoppedSnapshot;
-        if (turn && !planningRecovery.current(turn) && stoppedSnapshot.runId === snapshots.getView().runId) {
+        if (turn && !turn.current() && stoppedSnapshot.runId === snapshots.getView().runId) {
           // Reconcile against the current writer rather than publishing an old
           // turn's terminal status over its replacement.
           snapshots.push(stoppedSnapshot.runId);
@@ -88,7 +97,7 @@ export function useRunInterrupt(state: Snapshot, starts: RunStarts, snapshots: R
       }
     } catch (e) {
       if (start) start.stopping = undefined;
-      if (generation === foregroundGeneration.current && (!turn || planningRecovery.current(turn))) {
+      if (generation === foregroundGeneration.current && (!turn || turn.current())) {
         snapshots.push(runId);
         setError(e instanceof Error ? e.message : String(e));
       }
@@ -96,13 +105,10 @@ export function useRunInterrupt(state: Snapshot, starts: RunStarts, snapshots: R
     } finally {
       settleStop?.();
     }
-    if (turn && generation === foregroundGeneration.current && planningRecovery.current(turn) && isPlanning) {
-      setIsPlanning(false);
-      setPlannerStream(stopPlannerStream);
-    }
+    if (turn && generation === foregroundGeneration.current && turn.current()) turn.finish();
     return stopped;
-  }, [conversation, isPlanning, routeType, state, generation, observed, pending, recoveredPlanning, snapshots, setPlannerStream, planningRecovery,
-    attached, pendingStarts, foregroundGeneration, setError, setIsPlanning]);
+  }, [conversation, isPlanning, routeType, state, generation, observed, pending, snapshots, planner,
+    attached, pendingStarts, foregroundGeneration, setError]);
 }
 
 export type RunInterrupt = ReturnType<typeof useRunInterrupt>;

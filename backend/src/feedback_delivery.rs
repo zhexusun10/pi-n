@@ -104,7 +104,7 @@ pub(in crate::runtime) fn feedback_receipt(
     if let Some((_, _, header)) = &session {
         session_branch::validate_node_binding(header, &runtime.state.run_id, started)?;
     }
-    let activity = || runtime.state.node_turns.progress_since(started);
+    let activity = || runtime.state.indexes.node_turns.progress_since(started);
     let (_, receipt) = receipt(&runtime.root, id)?;
     let Some(receipt) = receipt else {
         // No boundary means no launch, unless evidence has been lost after

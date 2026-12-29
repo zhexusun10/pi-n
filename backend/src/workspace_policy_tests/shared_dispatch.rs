@@ -470,6 +470,7 @@ fn restart_during_invalid_source_wait_keeps_completed_and_unstarted_work_distinc
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     assert!(runtime.state.paused);
     assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.nodes["a"].status, "completed");
@@ -577,7 +578,7 @@ fn shared_failure_retry_and_feedback_repair_can_refill_beside_unrelated_work() {
                 runtime.jobs().unwrap().is_empty(),
                 "repair must drain its affected running scope"
             );
-            assert_eq!(runtime.state.pending_feedback.len(), 1);
+            assert_eq!(runtime.state.feedback.pending.len(), 1);
             let related = reviews
                 .iter()
                 .find(|job| job.execution.node == "related")
@@ -606,8 +607,8 @@ fn shared_failure_retry_and_feedback_repair_can_refill_beside_unrelated_work() {
         );
         if feedback {
             assert_eq!(retry.task, "Feedback:\ncorrect the owner");
-            assert_eq!(runtime.state.feedback_counts["review->owner"], 1);
-            assert!(runtime.state.pending_feedback.is_empty());
+            assert_eq!(runtime.state.feedback.counts["review->owner"], 1);
+            assert!(runtime.state.feedback.pending.is_empty());
         } else {
             assert_eq!(retry.execution.session_id, owner.execution.session_id);
             assert_eq!(
@@ -726,6 +727,7 @@ fn shared_replenishment_respects_pause_and_restart_recovery() {
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     assert!(runtime.state.paused);
     assert!(
         runtime.jobs().unwrap().is_empty(),

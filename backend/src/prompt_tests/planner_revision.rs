@@ -177,7 +177,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         assert_eq!(runtime.state.run_id, run_id);
         assert_eq!(runtime.state.phase, "completed");
         assert_eq!(runtime.state.isolated_workspaces, Some(false));
-        assert!(runtime.state.published_head.is_none());
+        assert!(runtime.state.published.head.is_none());
         for execution in &runtime.state.executions {
             assert_eq!(PathBuf::from(&execution.worktree), repo);
             assert!(repo.join(format!("node-{}.txt", execution.id)).is_file());
@@ -559,7 +559,7 @@ fn planner_source_availability_tracks_the_current_result_not_previous_publicatio
     .unwrap();
     runtime.state.graph = candidate.clone();
     runtime.state.entry = crate::model::RunEntry::Compile { approved: true };
-    runtime.state.published_heads.push("old".into());
+    runtime.state.published.heads.push("old".into());
     let node = runtime.state.nodes.entry("source".into()).or_default();
     node.status = "completed".into();
     node.head = Some("old".into());
@@ -575,7 +575,7 @@ fn planner_source_availability_tracks_the_current_result_not_previous_publicatio
         assert_eq!(runtime.planner_node_statuses(&candidate)["source"], "awaiting_integration");
         assert_eq!(runtime.state.nodes["source"].status, "completed");
     }
-    runtime.state.published_heads.push("new".into());
+    runtime.state.published.heads.push("new".into());
     assert_eq!(runtime.planner_node_statuses(&candidate)["source"], "completed");
     candidate.nodes[0].task = "Rework".into();
     assert_eq!(runtime.planner_node_statuses(&candidate)["source"], "waiting");

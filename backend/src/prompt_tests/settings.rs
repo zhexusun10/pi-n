@@ -23,17 +23,17 @@ fn direct_preflight_checks_model_format_without_a_planner() {
     };
 
     // 1. Empty model fails preflight
-    let err = direct::validate_models(&config, opening::provider_catalog).unwrap_err();
+    let err = direct::validate_models(&crate::model::ExecutionConfig::from(&config), opening::provider_catalog).unwrap_err();
     assert!(err.contains("is not configured"));
 
     // 2. Model without provider prefix fails preflight
     config.model = "qwen3.8-flash".into();
-    let err = direct::validate_models(&config, opening::provider_catalog).unwrap_err();
+    let err = direct::validate_models(&crate::model::ExecutionConfig::from(&config), opening::provider_catalog).unwrap_err();
     assert!(err.contains("provider/model"));
 
     // 3. Model with valid provider prefix passes preflight format check
     config.model = "openai/gpt-4o".into();
-    assert!(direct::validate_models(&config, opening::provider_catalog).is_ok());
+    assert!(direct::validate_models(&crate::model::ExecutionConfig::from(&config), opening::provider_catalog).is_ok());
 }
 
 #[cfg(not(feature = "fixture"))]
@@ -659,7 +659,7 @@ fn explicit_node_model_is_checked_even_in_serial_preflight() {
         "roleModels": {"nodeAgent": {"model": "missing-provider", "thinkingLevel": "off"}}
     }))
     .unwrap();
-    let error = direct::validate_models(&config, || None).unwrap_err();
+    let error = direct::validate_models(&crate::model::ExecutionConfig::from(&config), || None).unwrap_err();
     assert!(error.contains("provider/model"));
 }
 

@@ -72,6 +72,7 @@ fn paused_private_nodes_resume_in_place_before_delivery_or_new_work() {
                 let root = runtime.root.clone();
                 drop(runtime);
                 runtime = Runtime::open(&root).unwrap();
+                runtime.recover_on_startup().unwrap();
             }
             runtime.pause(false).unwrap();
             let mut resumed = runtime.jobs().unwrap();
@@ -257,6 +258,7 @@ fn paused_private_node_stop_holds_delivery_until_followup_finishes() {
         if restart {
             drop(runtime);
             runtime = Runtime::open(&root).unwrap();
+            runtime.recover_on_startup().unwrap();
             assert!(runtime.jobs().unwrap().is_empty());
             assert!(runtime.state.publication.is_none());
         }
@@ -272,6 +274,7 @@ fn paused_private_node_stop_holds_delivery_until_followup_finishes() {
         if restart {
             drop(runtime);
             runtime = Runtime::open(&root).unwrap();
+            runtime.recover_on_startup().unwrap();
             assert_eq!(runtime.state.nodes["a"].pending_messages.len(), 2);
         }
         runtime.resume_after_intervention().unwrap();
@@ -408,6 +411,7 @@ fn private_followup_runs_beside_disjoint_publication_without_changing_its_inputs
             let root = runtime.root.clone();
             drop(runtime);
             runtime = Runtime::open(&root).unwrap();
+            runtime.recover_on_startup().unwrap();
             assert_eq!(runtime.state.phase, "publication_failed");
             assert!(runtime.state.paused);
             assert_eq!(runtime.state.publication.as_ref().unwrap().heads, heads);
@@ -526,6 +530,7 @@ fn failed_private_retries_keep_partial_work_and_successful_siblings_private_acro
             assert!(source.join("deleted.txt").exists());
             drop(runtime);
             runtime = Runtime::open(&root).unwrap();
+            runtime.recover_on_startup().unwrap();
             match recovery {
                 "node" => runtime.resume_node("a").unwrap(),
                 "run" => runtime.pause(false).unwrap(),
@@ -539,6 +544,7 @@ fn failed_private_retries_keep_partial_work_and_successful_siblings_private_acro
             // The queued retry must survive a second restart without a handoff.
             drop(runtime);
             runtime = Runtime::open(&root).unwrap();
+            runtime.recover_on_startup().unwrap();
             runtime.resume_scheduling().unwrap();
             fs::write(source.join("external.txt"), "source edit while recovering").unwrap();
             let mut retry = runtime.jobs().unwrap().remove(0);
@@ -698,6 +704,7 @@ fn failed_private_retry_rejects_missing_or_rewritten_work_without_borrowing_sibl
             let root = runtime.root.clone();
             drop(runtime);
             runtime = Runtime::open(&root).unwrap();
+            runtime.recover_on_startup().unwrap();
             runtime.resume_scheduling().unwrap();
         }
         if missing {
@@ -808,6 +815,7 @@ fn crash_before_private_preparation_holds_successful_siblings_and_retries_in_the
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     assert_eq!(runtime.state.nodes["a"].status, "failed");
     assert!(runtime.state.paused && runtime.state.publication.is_none());
     runtime.pause(false).unwrap();
@@ -1044,8 +1052,8 @@ fn check_completed_edit(private: bool) {
     fs::write(&session_file, &history).unwrap();
     runtime.cleanup_worktrees().unwrap();
     assert_eq!(Path::new(&exec_a.worktree).exists(), !private);
-    let published = runtime.state.published_heads.clone();
-    let delivered = runtime.state.published_head.clone().unwrap();
+    let published = runtime.state.published.heads.clone();
+    let delivered = runtime.state.published.head.clone().unwrap();
     fs::write(source.join("a.txt"), "user edit after publication").unwrap();
     let original_a = fs::read_to_string(source.join("a.txt")).unwrap();
 
@@ -1121,8 +1129,8 @@ fn check_completed_edit(private: bool) {
         // standalone turn keeps the completed publication in the active slot.
         assert_eq!(runtime.state.publication.as_ref().map(|p| p.status.as_str()),
             (!private).then_some("completed"));
-        assert_eq!(runtime.state.published_heads, published);
-        assert_eq!(runtime.state.published_head.as_ref(), Some(&delivered));
+        assert_eq!(runtime.state.published.heads, published);
+        assert_eq!(runtime.state.published.head.as_ref(), Some(&delivered));
         assert!(runtime.state.batch_handoff.is_none());
         assert_eq!(fs::read_to_string(source.join("a.txt")).unwrap(), original_a);
     };

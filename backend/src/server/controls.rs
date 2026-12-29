@@ -235,9 +235,15 @@ impl ControlRequest {
         // Keep the business gate until receipt publication. A replay, conflict
         // or stale branch must not reserve Pi or create an external intent.
         let service = command.service;
-        let runtime = command.acquire(Some(&input.run_id), |_| Ok(()))?;
+        let runtime = command.acquire_owner(Some(&input.run_id), |_| Ok(()))?;
         if input.recorded(&runtime.state, &owner)? {
             return Ok(runtime.capture_snapshot());
+        }
+        if runtime.replayed_interruption()
+            && !(input.action == ControlAction::Intervene && execution.is_none()
+                && owner == "task" && runtime.direct_input_can_settle())
+        {
+            return Err(ApiError::conflict("Select or resume the interrupted Run before sending another message"));
         }
         if !planner && input.action != ControlAction::ContinueMerger {
             input.check_branch(&runtime.state, &owner)?;

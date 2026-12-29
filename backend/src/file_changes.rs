@@ -2944,7 +2944,7 @@ fn run_changes(
     if state.run_id.is_empty() {
         return None;
     }
-    let repo = state.config.as_ref().map_or("", |config| config.repository.as_str());
+    let repo = state.repository().unwrap_or_default();
     // Resolve branch-specific prefixes before taking the global cache lock.
     // A cut never falls back to the cached, uncut copy of its transcript.
     let mut prefixes: HashMap<_, _> = history.planner.iter()
@@ -3297,11 +3297,7 @@ pub(crate) fn warm_scoped_changes(
     if let Some(root) = root {
         hydrate_run(root, &state.run_id)?;
     }
-    let repo_str = state
-        .config
-        .as_ref()
-        .map(|c| c.repository.as_str())
-        .unwrap_or_default();
+    let repo_str = state.repository().unwrap_or_default();
     let repo_path = Path::new(repo_str);
 
     if let (None, Some(root)) = (scope, root) {

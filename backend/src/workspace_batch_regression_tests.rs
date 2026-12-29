@@ -49,6 +49,7 @@ fn batch_regression_source_prerequisite_retry_keeps_its_directory_and_refreshes_
             let root = runtime.root.clone();
             drop(runtime);
             runtime = Runtime::open(&root).unwrap();
+            runtime.recover_on_startup().unwrap();
             runtime.resume_scheduling().unwrap();
         }
         // A sealed sibling has no claim on the source writer's directory.
@@ -78,6 +79,7 @@ fn batch_regression_source_prerequisite_retry_keeps_its_directory_and_refreshes_
             let root = runtime.root.clone();
             drop(runtime);
             runtime = Runtime::open(&root).unwrap();
+            runtime.recover_on_startup().unwrap();
             runtime.resume_node("b").unwrap();
             recovery = runtime.jobs().unwrap().remove(0);
             assert!(recovery.in_source());
@@ -160,6 +162,7 @@ fn batch_regression_unrelated_revision_preserves_undelivered_members_across_rest
             let root = runtime.root.clone();
             drop(runtime);
             runtime = Runtime::open(&root).unwrap();
+            runtime.recover_on_startup().unwrap();
             runtime.resume_scheduling().unwrap();
         }
         let mut remaining = runtime.jobs().unwrap();

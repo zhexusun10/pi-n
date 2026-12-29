@@ -139,7 +139,7 @@ impl Store {
             kind.validate_current_format()?;
             entry.observe(kind)?;
         }
-        state.node_turns.validate_commit(&kinds, &state.executions)?;
+        state.indexes.node_turns.validate_commit(&kinds, &state.executions)?;
         let messages = match &self.producer {
             Some(producer) => producer.prepare(state, &kinds)?,
             None => Vec::new(),
@@ -225,7 +225,7 @@ impl Store {
                 blobs.persist(&tx, &state.run_id).map_err(|e| e.to_string())?;
                 let (direct, nested) = created_planning_ids(&kind);
                 let written = insert.execute(
-                    params![state.run_id, timestamp, payload, direct, nested, event_kind_name(&kind), event_execution_id(&kind)],
+                    params![state.run_id, timestamp, payload, direct, nested, kind.name(), event_execution_id(&kind)],
                 ).map_err(|e| e.to_string())?;
                 if written != 1 {
                     return Err("Run event was not inserted".into());
@@ -404,7 +404,7 @@ mod tests {
                 assert_eq!(reader.log_bytes("run", "exec").unwrap(), 3);
                 let (step, exec) = match change {
                     CommittedEvent::Projected { state, event, .. } => {
-                        (event_kind_name(&event.kind), &state.executions[0])
+                        (event.kind.name(), &state.executions[0])
                     }
                     CommittedEvent::Output { execution, .. } => ("output", execution),
                     _ => unreachable!(),

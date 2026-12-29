@@ -4,15 +4,23 @@ use super::*;
 use crate::engine::{idle, AgentKind, ExecutionBinding, PiModelConfig, PiRequest, PiRole};
 use std::path::Path;
 
+fn selected_profile<C: crate::engine::PiConfig + 'static>(
+    role: PiRole, config: C,
+) -> (PiModelConfig, Box<dyn crate::engine::PiConfig>) {
+    let selection = PiModelConfig::resolve(role, &config);
+    let launch = selection.effective_config(&config);
+    (selection, Box::new(launch))
+}
+
 pub(in crate::server) fn idle_command(primary: &Arc<Service>, body: &Value) -> ApiResult<Value> {
     let run = body["sessionRunId"].as_str().ok_or("Missing command Run")?;
     let service = service_for_run(primary, run, false)?;
     let runtime = service.runtime.lock()?;
     let state = &runtime.state;
-    let mut config = state.effective_config().ok_or("Missing conversation configuration")?;
+    let source = state.repository().ok_or("Missing conversation configuration")?;
     let repository = Path::new(body["repository"].as_str().ok_or("Missing command repository")?);
     let serial = runtime.is_serial();
-    if state.run_id != run || !crate::path_identity::same_path(Path::new(&config.repository), repository)
+    if state.run_id != run || !crate::path_identity::same_path(Path::new(source), repository)
         || (body["mode"] == "serial") != serial
     {
         return Err(ApiError::conflict("Pi command target changed"));
@@ -32,9 +40,6 @@ pub(in crate::server) fn idle_command(primary: &Arc<Service>, body: &Value) -> A
     let target = if let Some(node) = node {
         let writer = state.node_edit_writer(node).ok_or("Missing node session writer")?;
         let origin = state.node_session_origin(writer);
-        if let Some(settings) = state.nodes.get(node).filter(|n| n.model_override).and_then(|n| n.model_config.as_ref()) {
-            config.role_models.insert("nodeAgent".into(), settings.clone());
-        }
         session_export::MainSession {
             directory: crate::session_branch::files::node_directory(&runtime.root, &origin.id)?,
             id: &writer.session_id,
@@ -47,9 +52,20 @@ pub(in crate::server) fn idle_command(primary: &Arc<Service>, body: &Value) -> A
         return Err(ApiError::conflict("Pi command target changed"));
     }
     let role = if target.writer.is_some() { PiRole::NodeAgent } else { PiRole::Planner };
+    let (selection, profile) = if serial {
+        selected_profile(role, state.effective_execution_config().ok_or("Missing Direct configuration")?)
+    } else {
+        let mut config = state.effective_config().ok_or("Missing Compile configuration")?;
+        if let Some(settings) = node.and_then(|name| state.nodes.get(name))
+            .filter(|n| n.model_override).and_then(|n| n.model_config.as_ref())
+        {
+            config.role_models.insert("nodeAgent".into(), settings.clone());
+        }
+        selected_profile(role, config)
+    };
     let session = target.id.to_owned();
     let writer_node = target.writer.map(|writer| writer.node.clone());
-    let cwd = target.writer.map_or_else(|| PathBuf::from(&config.repository), |e| PathBuf::from(&e.worktree));
+    let cwd = target.writer.map_or_else(|| PathBuf::from(source), |e| PathBuf::from(&e.worktree));
     let binding = ExecutionBinding {
         run_id: Some(run.into()), execution_id: target.writer.map(|e| e.id.clone()),
         agent_kind: target.writer.map(|_| if serial { AgentKind::Serial } else { AgentKind::Node }),
@@ -87,10 +103,8 @@ pub(in crate::server) fn idle_command(primary: &Arc<Service>, body: &Value) -> A
             }
         }
         if let Some(file) = file {
-            let selection = PiModelConfig::resolve(role, &config);
-            let effective = selection.effective_config(&config);
             let publish = idle::restore(&PiRequest {
-                role, config: &effective, cwd: &cwd, task: "".into(), session_dir: &directory,
+                role, config: profile.as_ref(), cwd: &cwd, task: "".into(), session_dir: &directory,
                 extension: None, tools: None, session_id: Some(&session),
                 thinking: selection.thinking.as_deref(), binding, system_prompt: None, images: None,
             }, &file)?;

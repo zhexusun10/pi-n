@@ -1,7 +1,9 @@
 use super::*;
-use crate::model::{Edge, Plan, Publication};
+use crate::compiler::DependencyIndex;
+use crate::model::{Edge, Node, NodeState, Plan, Publication};
+use std::collections::BTreeSet;
 use batch::{DispatchTarget, Placement};
-use dag::{Action, Delivery, ProbeResult, Probes, Selection, Terminals, WorkspaceFacts};
+use dag::{decide, decide_pending, Action, Decision, Delivery, ProbeResult, Probes, Selection, Terminals, WorkspaceFacts};
 use DispatchMode::{PublicationOnly, DeferPublication, Normal};
 
 fn graph(names: &[&str], edges: &[(&str, &str)]) -> Snapshot {
@@ -37,7 +39,6 @@ fn decision(state: &Snapshot, slots: usize) -> Decision {
         &DependencyIndex::children(&state.graph),
         &BTreeSet::new(),
         slots,
-        false,
     )
 }
 
@@ -54,63 +55,107 @@ fn names(nodes: &[Node]) -> Vec<&str> {
     nodes.iter().map(|node| node.id.as_str()).collect()
 }
 
+fn append(state: &mut Snapshot, kind: crate::model::EventKind) {
+    let sequence = state.event_cursor() + 1;
+    crate::model::apply(state, &crate::model::Event { sequence, timestamp: 1, kind });
+}
+
+fn direct() -> Snapshot {
+    let mut state = Snapshot::default();
+    append(&mut state, crate::model::EventKind::DirectOpened {
+        goal: "same".into(),
+        config: serde_json::from_value(serde_json::json!({
+            "repository": "repo", "model": "mock/one"
+        })).unwrap(),
+        images: None,
+        literal_slash: false,
+        origin: crate::model::DirectOrigin::Standalone,
+    });
+    state
+}
+
 #[test]
 fn same_task_requires_its_own_entry_admission() {
-    use crate::model::{apply, Config, DirectOrigin, Event, EventKind};
-    use batch::Path::*;
-    fn append(state: &mut Snapshot, kind: EventKind) {
-        apply(state, &Event { sequence: state.event_cursor() + 1, timestamp: 1, kind });
-    }
-
-    let mut direct = Snapshot::default();
+    use crate::model::EventKind;
+    use ExecutionStrategy::*;
+    let mut direct = direct();
     let mut graph = Snapshot::default();
-    let route = |state: &Snapshot| batch::route(state, Normal, false);
-    let config: Config = serde_json::from_value(serde_json::json!({
-        "repository": "repo", "model":"mock/one"
-    })).unwrap();
-    assert_eq!(route(&direct), Wait);
-    append(&mut direct, EventKind::DirectOpened {
-        goal: "same".into(), config: (&config).into(), images: None,
-        literal_slash: false, origin: DirectOrigin::Standalone,
-    });
+    let route = |state: &Snapshot| ExecutionStrategy::select(state, Normal);
+    assert_eq!(route(&graph), Wait);
+    assert!(direct.graph.nodes.is_empty() && direct.plan.is_none());
+    let task = direct.direct_node().unwrap();
+    assert_eq!(task.id, "task");
+    assert_eq!(task.task, direct.original_goal);
+    assert_eq!(task.isolated_workspace, None);
     append(&mut graph, EventKind::Created {
-        goal: "same".into(), graph: direct.graph.clone(), config, planning_id: None, planning: None,
+        goal: "same".into(),
+        graph: crate::model::Graph { nodes: vec![task.clone()], edges: vec![] },
+        config: serde_json::from_value(serde_json::json!({
+            "repository": "repo", "model": "mock/one"
+        })).unwrap(),
+        planning_id: None, planning: None,
     });
     assert_eq!(route(&graph), Wait);
-    assert_eq!(route(&direct), Serial);
-    assert_eq!(names(&decision(&direct, 1).ready), ["task"]);
+    assert_eq!(route(&direct), Direct(DirectStep::Start(task.clone())));
     assert!(!direct.approved());
     append(&mut graph, EventKind::Approved { base: String::new() });
     assert_eq!(route(&graph), Dag);
     assert!(graph.approved());
     for state in [&mut graph, &mut direct] {
+        let allowed = route(state);
         append(state, EventKind::StopRequested);
         assert_eq!(route(state), Wait);
         append(state, EventKind::Paused { paused: true });
         assert_eq!(route(state), Wait);
         append(state, EventKind::Paused { paused: false });
-        assert_eq!(route(state), if state.is_direct() { Serial } else { Dag });
+        assert_eq!(route(state), allowed);
+    }
+}
+
+#[test]
+fn direct_slot_waits_for_retired_writers_and_settles_only_once() {
+    use ExecutionStrategy::*;
+    let mut state = direct();
+    let route = |state: &Snapshot| ExecutionStrategy::select(state, Normal);
+    state.nodes.get_mut("task").unwrap().status = "dirty".into();
+    state.executions.push(serde_json::from_value(serde_json::json!({
+        "id":"old", "node":"task", "sessionId":"s", "revision":1, "attempt":1,
+        "status":"running", "worktree":"repo", "before":"", "startedAt":1
+    })).unwrap());
+    state.superseded_execution_ids.push("old".into());
+    assert_eq!(route(&state), Wait);
+    state.executions[0].status = "failed".into();
+    assert_eq!(route(&state), Direct(DirectStep::Start(state.direct_node().unwrap())));
+    state.nodes.get_mut("task").unwrap().status = "running".into();
+    assert_eq!(route(&state), Wait);
+    for status in ["completed", "failed", "blocked"] {
+        let mut terminal = state.clone();
+        terminal.nodes.get_mut("task").unwrap().status = status.into();
+        assert_eq!(route(&terminal), Direct(DirectStep::Settle));
+        append(&mut terminal, crate::model::EventKind::Settled);
+        assert_eq!(route(&terminal), Wait);
     }
 }
 
 #[test]
 fn route_distinguishes_live_planner_delivery_from_new_work() {
+    use ExecutionStrategy::*;
+    let direct = direct();
+    for mode in [Normal, DeferPublication, PublicationOnly] {
+        assert_eq!(ExecutionStrategy::select(&direct, mode),
+            Direct(DirectStep::Start(direct.direct_node().unwrap())));
+    }
     let mut state = graph(&["root"], &[]);
-    for (mode, dag, result, paused, expected) in [
-        (Normal, true, false, false, batch::Path::Dag),
-        (PublicationOnly, true, false, false, batch::Path::Dag),
-        (PublicationOnly, false, false, false, batch::Path::Wait),
-        (Normal, false, false, false, batch::Path::Serial),
-        (Normal, true, true, false, batch::Path::Wait),
-        (Normal, true, false, true, batch::Path::Wait),
+    for (mode, phase, paused, expected) in [
+        (Normal, RunPhase::Running, false, Dag),
+        (PublicationOnly, RunPhase::Running, false, Dag),
+        (PublicationOnly, RunPhase::NeedsAttention, false, Wait),
+        (Normal, RunPhase::LaunchingResult, false, Wait),
+        (Normal, RunPhase::Running, true, Wait),
     ] {
         state.paused = paused;
-        state.entry = if dag {
-            crate::model::RunEntry::Compile { approved: true }
-        } else {
-            crate::model::RunEntry::Direct { origin: crate::model::DirectOrigin::Standalone }
-        };
-        assert_eq!(batch::route(&state, mode, result), expected);
+        state.phase = phase;
+        assert_eq!(ExecutionStrategy::select(&state, mode), expected);
     }
     state.paused = false;
     let ranked = dag::rank(
@@ -142,7 +187,7 @@ fn publication_consumes_only_ranked_readers_and_rechecks_all_private_heads() {
     let parents = vec!["producer".into()];
     for published in [false, true] {
         if published {
-            state.published_heads.push("input".into());
+            state.published.heads.push("input".into());
         }
         let check = batch::admission_heads(&state, &parents, "a", DispatchTarget::SharedSource);
         assert_eq!(check.is_ok(), published);
@@ -158,10 +203,8 @@ fn publication_consumes_only_ranked_readers_and_rechecks_all_private_heads() {
         batch::admission_heads(&state, &parents, "a", DispatchTarget::Private).unwrap(),
         ["review"]
     );
-    assert_eq!(
-        batch::admission_heads(&state, &parents, "a", DispatchTarget::Serial).unwrap(),
-        ["input"]
-    );
+    assert!(batch::admission_heads(&state, &parents, "a", DispatchTarget::Direct).is_err());
+    assert!(batch::admission_heads(&direct(), &[], "task", DispatchTarget::Direct).unwrap().is_empty());
 }
 
 #[test]
@@ -314,7 +357,10 @@ fn pending_and_failed_probes_do_not_hand_private_work_to_the_source() {
             Action::Admit(batch) => {
                 assert_eq!(names(&batch.window.ready), expected);
                 assert_eq!(batch.window.slots, 2);
-                let placement = Placement::Dag(batch.private);
+                let placement = Placement::Dag {
+                    private: batch.private,
+                    isolated_workspaces_enabled: true,
+                };
                 for node in batch.window.ready {
                     let bound = placement.target(&node.id);
                     assert_eq!(bound == DispatchTarget::Private, private.contains(&node.id));
@@ -442,7 +488,7 @@ fn pending_feedback_fences_only_possible_rework_and_its_readers() {
         (true, true, false, vec!["target", "free"]),
         (true, false, true, vec!["target", "free"]),
     ] {
-        state.pending_feedback = if queued {
+        state.feedback.pending = if queued {
             vec![crate::model::PendingFeedback {
                 accepted,
                 ..review.clone()
@@ -450,12 +496,12 @@ fn pending_feedback_fences_only_possible_rework_and_its_readers() {
         } else {
             vec![]
         };
-        state.feedback_counts.insert(
+        state.feedback.counts.insert(
             crate::model::feedback_key("review", "target"),
             usize::from(spent),
         );
         let pending = if queued { &[][..] } else { &["review"][..] };
-        let decision = decide_pending(&state, pending, 5, false);
+        let decision = decide_pending(&state, pending, 5);
         assert_eq!(names(&decision.ready), expected);
         let held = feedback::held_nodes(&state, &DependencyIndex::children(&state.graph), pending);
         assert!(held.contains("review") && held.contains("consumer"));

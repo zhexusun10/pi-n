@@ -1,7 +1,7 @@
 //! Hash the exact JSON before appending its checksum so ordinary reads can
 //! validate the streamed projection without rebuilding a JSON tree.
 use super::{images, Connection, Snapshot};
-use crate::model::{Config, DirectConfig};
+use crate::model::{DirectConfig, DirectState, RunEntry};
 use crate::snapshot_view::{Checkpoint, CHECKPOINT_VERSION};
 use git2::{ObjectType, Oid};
 
@@ -89,32 +89,40 @@ pub(super) fn decode(mut payload: String, source: Option<(&Connection, &str)>) -
         return Err("Checkpoint checksum mismatch".into());
     }
     let invalid = |error| format!("Unsupported checkpoint data: {error}");
-    let mut state: Snapshot = if payload.contains(images::REF) {
-        let mut value = serde_json::from_str::<serde_json::Value>(&payload).map_err(invalid)?;
+    // The V1 config slot has two schemas. Select from the durable entry
+    // before deserializing it, never by trying one shape after another.
+    #[derive(serde::Deserialize)]
+    struct Header {
+        entry: RunEntry,
+    }
+    let header: Header = serde_json::from_str(&payload).map_err(invalid)?;
+    let direct = matches!(header.entry, RunEntry::Direct { .. });
+    let blobs = payload.contains(images::REF);
+    if !direct && !blobs {
+        return serde_json::from_str(&payload).map_err(invalid);
+    }
+    let mut value = serde_json::from_str::<serde_json::Value>(&payload).map_err(invalid)?;
+    if blobs {
         images::restore(&mut value, source)?;
-        serde_json::from_value(value).map_err(invalid)?
+    }
+    let opening = if direct {
+        Some(serde_json::from_value::<DirectConfig>(value["config"].take()).map_err(invalid)?)
     } else {
-        serde_json::from_str(&payload).map_err(invalid)?
+        None
     };
-    if state.is_direct() {
-        // The shared Snapshot decoder supplies defaults for omitted graph
-        // settings. Read the original Direct payload strictly, then adapt it
-        // exactly as DirectOpened does on live reduction and full replay.
-        #[derive(serde::Deserialize)]
-        struct Opening {
-            config: DirectConfig,
-        }
-        let opening: Opening = serde_json::from_str(&payload).map_err(invalid)?;
-        state.config = Some(Config::from(&opening.config));
+    let mut state: Snapshot = serde_json::from_value(value).map_err(invalid)?;
+    if let Some(config) = opening {
         if let Some(settings) = &state.model_config {
-            super::validate_direct_models(settings)?;
+            settings.validate_direct_roles()?;
         }
-        // Entry selects the mode. A Direct checkpoint must still contain
-        // exactly its derived source slot, never a substituted graph.
+        state.direct = Some(DirectState { config });
+        // The V1 slot and plan are projections. Remove them from the
+        // execution state, then check both against the opening's own data.
+        let graph = std::mem::take(&mut state.graph);
+        let plan = state.plan.take();
         if state.isolated_workspaces != Some(false)
-            || !matches!(state.graph.nodes.as_slice(), [node] if node.id == "task"
-                && node.task == state.original_goal && node.isolated_workspace.is_none())
-            || !state.graph.edges.is_empty() || state.nodes.len() != 1 || !state.nodes.contains_key("task")
+            || graph != *state.projected_graph() || plan != *state.projected_plan()
+            || state.nodes.len() != 1 || !state.nodes.contains_key("task")
             || state.planning.is_some() || state.planning_id.is_some()
             || state.review_graph.is_some() || state.preview_graph.is_some()
         {
@@ -127,6 +135,7 @@ pub(super) fn decode(mut payload: String, source: Option<(&Connection, &str)>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Config;
 
     #[test]
     fn queued_graph_retry_preserves_the_scheduling_phase() {
@@ -152,8 +161,13 @@ mod tests {
         rt.resume_node("a").unwrap();
         rt.store.save_checkpoint(&rt.state, false);
         assert_eq!(rt.store.load(&rt.state.run_id).unwrap().phase, "running");
-        let recovered = rt.open_run(&rt.state.run_id).unwrap();
+        let mut recovered = rt.open_run(&rt.state.run_id).unwrap();
+        assert_eq!(recovered.state.phase, "running");
+        assert_eq!(recovered.state.event_cursor(), rt.state.event_cursor());
+        assert_eq!(recovered.store.load(&rt.state.run_id).unwrap().event_cursor(), rt.state.event_cursor());
+        recovered.recover_on_startup().unwrap();
         assert!(recovered.state.paused && recovered.state.nodes["a"].continuation);
+        assert_eq!(recovered.state.executions.len(), 1);
     }
 
     #[test]
@@ -221,9 +235,8 @@ mod tests {
         };
         let mut live = Snapshot { run_id: "direct-config".into(), ..Default::default() };
         let opening = DirectConfig::from(&configured);
-        let adapted = Config::from(&opening);
         store.append(&mut live, EventKind::DirectOpened {
-            goal: "work".into(), config: opening, origin: DirectOrigin::Standalone,
+            goal: "work".into(), config: opening.clone(), origin: DirectOrigin::Standalone,
             literal_slash: false, images: None,
         }).unwrap();
         let override_models = |settings| EventKind::ConversationModelsUpdated {
@@ -232,17 +245,23 @@ mod tests {
         let planner = RunModelConfig::from_config(&configured);
         assert!(store.append(&mut live, override_models(planner.clone())).is_err());
         assert_eq!(live.events.len(), 1);
-        let mut models = RunModelConfig::from_config(&adapted);
+        let mut models = planner.clone();
+        models.role_models.remove("planner");
         models.model = "mock/updated".into();
         store.append(&mut live, override_models(models.clone())).unwrap();
         let check = |state: &Snapshot| {
-            let config = state.config.as_ref().unwrap();
-            assert_eq!(json!(config), json!(adapted));
-            assert_eq!((config.max_parallel, config.max_feedback), (1, 0));
-            assert!(!config.auto_approve && !config.post_task_review && !config.feedback_enabled);
-            assert!(!config.isolated_workspaces_enabled && config.environment.is_none());
-            assert_eq!(config.node_agent_settings(), configured.node_agent_settings());
-            assert!(!config.role_models.contains_key("planner"));
+            assert!(state.config.is_none());
+            assert!(state.graph.nodes.is_empty() && state.graph.edges.is_empty());
+            assert!(state.plan.is_none());
+            assert_eq!(state.repository(), Some("source"));
+            assert_eq!(json!(state.direct_config()), json!(opening));
+            let execution = state.execution_config().unwrap();
+            assert_eq!(execution.model, configured.model);
+            assert_eq!(execution.node_agent_settings(), configured.node_agent_settings());
+            assert!(!execution.role_models.contains_key("planner") && execution.environment.is_none());
+            assert_eq!(state.effective_execution_config().unwrap().model, models.model);
+            assert!(state.effective_config().is_none());
+            assert_eq!(state.direct_node().unwrap().task, "work");
             assert_eq!(state.model_config.as_ref(), Some(&models));
             assert!(state.execution_admitted() && !state.approved());
         };
@@ -256,6 +275,8 @@ mod tests {
         let event = stored("SELECT payload FROM events WHERE run_id=?1 AND kind='direct_opened'");
         let checkpoint = stored("SELECT payload FROM checkpoints WHERE run_id=?1");
         assert_eq!(checkpoint["formatVersion"], 1);
+        assert_eq!(checkpoint["graph"], json!({"nodes":[{"id":"task","task":"work"}],"edges":[]}));
+        assert_eq!(checkpoint["plan"]["executionBatches"], json!([["task"]]));
         assert_eq!(event["config"], checkpoint["config"]);
         let direct = &checkpoint["config"];
         assert_eq!(direct["repository"], "source");
@@ -298,14 +319,24 @@ mod tests {
         });
         let (valid, _) = encode(&state).unwrap();
         assert!(decode(valid.clone(), None).is_ok());
-        // Even a value equal to Config's default is out of schema on Direct.
         let (prefix, _) = valid.rsplit_once(",\"checksum\":").unwrap();
-        let mut injected = prefix.replacen("\"config\":{", "\"config\":{\"autoApprove\":true,", 1);
-        injected.push('}');
-        let checksum = Oid::hash_object(ObjectType::Blob, injected.as_bytes()).unwrap();
-        injected.pop();
-        injected.push_str(&format!(",\"checksum\":\"{checksum}\"}}"));
-        assert!(decode(injected, None).unwrap_err().contains("autoApprove"));
+        let tamper = |before: &str, after: &str| {
+            let mut raw = prefix.replacen(before, after, 1);
+            assert_ne!(raw, prefix);
+            raw.push('}');
+            let checksum = Oid::hash_object(ObjectType::Blob, raw.as_bytes()).unwrap();
+            raw.pop();
+            raw.push_str(&format!(",\"checksum\":\"{checksum}\"}}"));
+            decode(raw, None).unwrap_err()
+        };
+        // Even a value equal to Config's default is out of schema on Direct.
+        assert!(tamper("\"config\":{", "\"config\":{\"autoApprove\":true,").contains("autoApprove"));
+        assert!(tamper("\"terminals\":[\"task\"]", "\"terminals\":[\"unapproved\"]")
+            .contains("Inconsistent Direct checkpoint"));
+        assert!(tamper(
+            "\"nodes\":[{\"id\":\"task\"",
+            "\"nodes\":[{\"id\":\"unapproved\",\"task\":\"extra\"},{\"id\":\"task\"",
+        ).contains("Inconsistent Direct checkpoint"));
         let invalid = |state: &Snapshot| {
             let (encoded, _) = encode(state).unwrap();
             assert!(decode(encoded, None).unwrap_err().contains("Inconsistent Direct checkpoint"));
@@ -314,11 +345,6 @@ mod tests {
         invalid(&state);
         state.planning_id = None;
         state.isolated_workspaces = Some(true);
-        invalid(&state);
-        state.isolated_workspaces = Some(false);
-        let mut second = state.graph.nodes[0].clone();
-        second.id = "unapproved".into();
-        state.graph.nodes.push(second);
         invalid(&state);
     }
 

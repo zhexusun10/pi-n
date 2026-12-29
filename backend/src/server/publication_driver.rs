@@ -73,8 +73,8 @@ pub(super) fn merger_query_at_start(state: &Snapshot, execution_id: &str) -> Str
 }
 
 impl Runtime {
-    // Cold owner construction recovers before run_services::attach installs
-    // the producer. Use the same turn transaction and seal as a live driver.
+    // Startup and explicit takeover do not own a live input. A verified
+    // installation alone needs the same transaction and seal as a live driver.
     pub(crate) fn commit_recovered_publication(&mut self, events: Vec<EventKind>) -> Result<(), String> {
         let temporary = self.store.producer.is_none();
         if temporary {

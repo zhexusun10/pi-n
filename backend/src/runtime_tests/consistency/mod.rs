@@ -171,7 +171,7 @@ fn run(graph: Graph, trace: &[Op]) -> Snapshot {
                 if held {
                     assert_eq!(rt.state.event_cursor(), cursor);
                 } else {
-                    assert!(rt.state.pending_feedback.is_empty());
+                    assert!(rt.state.feedback.pending.is_empty());
                 }
             }
             Pause => {
@@ -275,6 +275,9 @@ fn run(graph: Graph, trace: &[Op]) -> Snapshot {
                 let root = rt.root.clone();
                 drop(rt);
                 rt = Runtime::open(&root).unwrap();
+                assert_eq!(rt.state.event_cursor(), cursor, "replay cannot perform recovery");
+                assert_eq!(rt.store.load(&rt.state.run_id).unwrap().event_cursor(), cursor);
+                rt.recover_on_startup().unwrap();
             }
         }
         assert_eq!(

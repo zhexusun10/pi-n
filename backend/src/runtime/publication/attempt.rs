@@ -172,6 +172,7 @@ impl Runtime {
     /// Installation is durable but the event transaction may or may not
     /// have won. Do not let another driver infer permission from Publishing.
     pub(crate) fn publication_verification(&self) -> Option<&str> {
+        if self.state.is_direct() { return None; }
         let (pending, reason) = self.unconfirmed_publication.as_ref()?;
         let publication = self.state.publication.as_ref()?;
         (self.publication_start(&self.state.run_id, publication).ok() == Some(*pending))

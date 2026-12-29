@@ -20,8 +20,10 @@ fn reopen_service(service: Arc<Service>, run_id: &str) -> Arc<Service> {
         thread::sleep(Duration::from_millis(10));
     }
     drop(service);
+    let mut runtime = Runtime::open_lazy(&root).unwrap().open_run(run_id).unwrap();
+    runtime.recover_on_startup().unwrap();
     Arc::new(Service {
-        runtime: Mutex::new(Runtime::open(&root).unwrap().open_run(run_id).unwrap()),
+        runtime: Mutex::new(runtime),
         driving: AtomicBool::new(false),
         drive_signal: (Mutex::new(0), Condvar::new()),
         planning: AtomicBool::new(false),
@@ -1561,7 +1563,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     fs::write(temp.path().join("release-b"), "release").unwrap();
     let settled = wait_for_idle(&service);
     let during = result.unwrap();
-    assert!(during.published_head.is_some());
+    assert!(during.published.head.is_some());
     assert_eq!(during.nodes["join"].status, "waiting");
     assert_eq!(settled.phase, "completed");
     assert_eq!(settled.nodes["join"].status, "completed");

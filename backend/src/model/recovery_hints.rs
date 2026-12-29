@@ -51,7 +51,7 @@ impl<'a> FailureHistory<'a> {
         let mut prepared = BTreeSet::new();
         let mut failures = BTreeMap::new();
         let mut blocks = BTreeMap::new();
-        let positions = state.review_history.read(&state.events);
+        let positions = state.indexes.review_history.read(&state.events);
         for &i in &positions.recovery {
             match &state.events[i].kind {
                 EventKind::Started { execution, .. } => {
@@ -134,17 +134,17 @@ impl<'a> RecoveryIndex<'a> {
             }
         }
         let mut failed_dependencies = BTreeSet::new();
-        for edge in state.graph.edges.iter().filter(|edge| !edge.feedback) {
-            let parent = state.nodes.get(&edge.from).map(|node| node.status.as_str());
-            if matches!(parent, Some("failed" | "blocked")) {
-                failed_dependencies.insert(edge.to.as_str());
+        if !state.is_direct() {
+            for edge in state.graph.edges.iter().filter(|edge| !edge.feedback) {
+                let parent = state.nodes.get(&edge.from).map(|node| node.status.as_str());
+                if matches!(parent, Some("failed" | "blocked")) {
+                    failed_dependencies.insert(edge.to.as_str());
+                }
             }
         }
         let history = FailureHistory::new(state);
-        let managed = state
-            .config
-            .as_ref()
-            .is_some_and(|config| config.environment.is_some());
+        let managed = !state.is_direct()
+            && state.config.as_ref().is_some_and(|config| config.environment.is_some());
         let mut own_blocks = BTreeSet::new();
         let mut failed = BTreeSet::new();
         let mut interrupted = BTreeSet::new();
@@ -264,8 +264,7 @@ impl Snapshot {
         (!self.phase.publishing()
             || previous.is_some_and(|e| self.retry_beside_publication(e, check)))
             && !self.mergers.iter().filter(|m| m.status == "running").any(|merger| {
-                (!self.planner_workspaces() && self.isolated_workspaces != Some(true))
-                    || merger.node.strip_prefix("merge:") == Some(name)
+                merger.node.strip_prefix("merge:") == Some(name)
                     || latest.is_some_and(|execution| check.same(
                         std::path::Path::new(&execution.worktree),
                         std::path::Path::new(&merger.worktree),
@@ -274,6 +273,9 @@ impl Snapshot {
     }
 
     pub(crate) fn retry_workspace_available(&self, name: &str) -> bool {
+        if self.is_direct() {
+            return name == "task" && !self.activity_facts().has_active_executions();
+        }
         self.retry_workspace_clear(name, self.latest_attempt(name),
             self.executions.iter().rev().find(|e| e.node == name), WorkspaceCheck::Physical)
     }
@@ -347,22 +349,26 @@ impl Snapshot {
 pub(super) fn project(
     state: &Snapshot, activity: RunActivityFacts,
 ) -> (bool, BTreeSet<String>) {
-    if !state.has_version() || state.result_writer_active() || state.pending_planner_edit().is_some()
+    if !state.has_version() || !state.execution_admitted() || state.phase == RunPhase::Completed {
+        return (false, BTreeSet::new());
+    }
+    if state.is_direct() {
+        if activity.has_active_executions() {
+            return (false, BTreeSet::new());
+        }
+        let resumable = state.paused_direct_task()
+            || (state.nodes.get("task").is_some_and(|node| matches!(node.status.as_str(), "failed" | "blocked"))
+                && RecoveryIndex::new(state).roots().contains("task"));
+        return if resumable {
+            (true, BTreeSet::from(["task".into()]))
+        } else {
+            (false, BTreeSet::new())
+        };
+    }
+    if state.result_writer_active() || state.pending_planner_edit().is_some()
         || activity.planner_running || state.phase == RunPhase::Planning
-    {
-        return (false, BTreeSet::new());
-    }
-    if state.phase == RunPhase::Completed {
-        return (false, BTreeSet::new());
-    }
-    if state.paused_direct_task() {
-        return (true, BTreeSet::from(["task".into()]));
-    }
-    let publishing = state.phase.publishing();
-    let dag = state.planner_workspaces();
-    if !state.execution_admitted()
         || state.phase == RunPhase::PublicationFailed
-        || (publishing && (!dag || state.stop_requested || state.paused))
+        || (state.phase.publishing() && (state.stop_requested || state.paused))
         // Healthy work has no retry roots. In particular, never scan the
         // failure history on every progress tick of an ordinary execution.
         || !state.nodes.values().any(|node| matches!(node.status.as_str(), "failed" | "blocked"))

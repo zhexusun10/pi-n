@@ -217,9 +217,13 @@ fn direct_entry_owns_the_first_dispatch_without_a_proposal() {
         assert_eq!(state.phase, RunPhase::Running);
         assert_eq!(state.nodes["task"].status, "waiting");
         assert_eq!(state.isolated_workspaces, Some(false));
-        assert!(state.executions.is_empty() && state.plan.is_some());
+        assert!(state.executions.is_empty() && state.plan.is_none());
+        assert!(state.config.is_none() && state.graph.nodes.is_empty());
+        assert!(state.direct_config().is_some());
+        let projection = state.projected_plan();
+        assert_eq!(projection.as_ref().as_ref().unwrap().execution_batches, vec![vec!["task"]]);
         assert!(state.planning.is_none() && state.planning_id.is_none());
-        assert!(state.planning_turns.is_empty() && state.approval_sequence().is_none());
+        assert!(state.indexes.planning_turns.is_empty() && state.approval_sequence().is_none());
         assert!(!state.approvable_draft() && !state.editable_draft());
         let wire = snapshot_metadata(&state).unwrap();
         assert!(wire.get("approved").is_none() && wire.get("approvalSequence").is_none());

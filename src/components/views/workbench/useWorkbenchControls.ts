@@ -1,12 +1,13 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import type { Execution, RuntimeActivity, Snapshot } from "../../../types";
-import type { GraphAction } from "../../../services/runControls";
+import { nodeRecoveryAllowed } from "../../../features/conversation/domain/nodeRecovery";
+import type { WorkbenchAction } from "../../../services/runControls";
 import { graphControls } from "../../../features/workbench/selectors/graphControls";
 import { runCapabilities } from "../../../lib/runCapabilities";
 import { activityStatusText, publicationActivityStatusText } from "./workbenchLabels";
 
 export interface WorkbenchControls {
-  onControl: (action: GraphAction, extra?: { node?: string }) => boolean | void | Promise<boolean | void>;
+  onControl: (action: WorkbenchAction, extra?: { node?: string }) => boolean | void | Promise<boolean | void>;
   onOpenApproval: () => void;
   locked: boolean;
   isPlanning: boolean;
@@ -38,7 +39,7 @@ export function useWorkbenchControls({ state, activity, selectedNode, selectedSt
     setControlPending(null);
     return () => { owner.current = null; };
   }, [state.runId]);
-  const send = async (action: GraphAction, node?: string) => {
+  const send = async (action: WorkbenchAction, node?: string) => {
     if (locked || owner.current) return false;
     const operation = owner.current = Symbol(action);
     setControlPending(action === "pause" ? "pause" : "resume");
@@ -55,8 +56,7 @@ export function useWorkbenchControls({ state, activity, selectedNode, selectedSt
   const resumingPausedWork = state.workbench?.resumingPausedWork === true;
   const hasOtherFailures = state.workbench?.hasOtherFailures === true;
   const canContinueNode = (node?: { canResume?: boolean }) =>
-    !!projected && !isPlanning && controlPending === null && (state.planType === "serial"
-      ? state.workbench?.directRecovery?.action === "resume" : node?.canResume === true);
+    !!projected && !isPlanning && controlPending === null && nodeRecoveryAllowed(state, node);
   const continueNode = (node: string) => canContinueNode(state.nodes[node]) && send("resume_node", node);
   const publicationStatus = state.workbench?.publication;
   const publicationMerging = publicationStatus === "merging";

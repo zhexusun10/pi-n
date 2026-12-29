@@ -119,6 +119,9 @@ fn publication_is_durable_before_completed_and_merger_does_not_mutate_a_node_nam
 
     // Restart never reports success or automatically re-enters the old session.
     let mut runtime = Runtime::open(&root).unwrap();
+    assert_eq!(runtime.state.phase, RunPhase::Merging);
+    assert_eq!(runtime.state.mergers[0].status, "running");
+    runtime.recover_on_startup().unwrap();
     assert_eq!(runtime.state.phase, RunPhase::PublicationFailed);
     assert_eq!(runtime.state.mergers[0].status, "failed");
     assert!(!runtime.active());
@@ -196,9 +199,11 @@ fn load_run_recovers_publication_and_serial_has_no_publication_step() {
     let error = runtime.state.publication.as_ref().unwrap().error.as_deref().unwrap();
     assert!(error.contains("unknown") && error.contains("verify"), "{error}");
     let stored = runtime.store.load(&run).unwrap();
-    assert!(stored.published_head.is_none());
+    assert!(stored.published.head.is_none());
     drop(runtime);
-    let reopened = Runtime::open(&temp.path().join("runtime")).unwrap();
+    let mut reopened = Runtime::open(&temp.path().join("runtime")).unwrap();
+    assert_eq!(reopened.state.events.len(), stored.events.len());
+    reopened.recover_on_startup().unwrap();
     assert_eq!(reopened.state.events.len(), stored.events.len());
     assert_eq!(reopened.state.phase, RunPhase::PublicationFailed);
 }

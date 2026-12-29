@@ -35,7 +35,7 @@ impl Runtime {
             // An edit marker can narrow the seal even when the turn has a
             // receipt of its own. Verify both before authorizing any replay.
             let edit_seal = if let Some((writer, cut)) = edit
-                .filter(|_| missing || !self.state.node_turns.observed(&previous.id))
+                .filter(|_| missing || !self.state.indexes.node_turns.observed(&previous.id))
             {
                 let fork = (previous.session_id != writer.session_id).then_some(previous);
                 let dir = fork.map(|e| self.node_session_directory(e)).transpose()?;
@@ -77,7 +77,7 @@ impl Runtime {
                     && (e.status == "completed"
                         || node.feedback_continuation.as_ref().is_some_and(|input| {
                             input.anchor_execution_id == e.id
-                                && (self.state.node_turns.observed(&e.id)
+                                && (self.state.indexes.node_turns.observed(&e.id)
                                     || !self.node_session_missing(e))
                         }))
             });

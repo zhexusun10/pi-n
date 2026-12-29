@@ -494,25 +494,8 @@ pub(super) fn service_for_run(
     run_id: &str,
     create: bool,
 ) -> ApiResult<Arc<Service>> {
-    lookup_run_service(primary, run_id, create, |_| Ok(()))
-}
-
-/// Existing services decide under their Runtime lock. A cold lookup must
-/// validate immutable selectors before opening a recovering Runtime.
-pub(super) fn checked_run_service(
-    primary: &Arc<Service>,
-    run_id: &str,
-    check: impl FnOnce(&crate::store::Store) -> ApiResult<()>,
-) -> ApiResult<Arc<Service>> {
-    lookup_run_service(primary, run_id, false, check)
-}
-
-fn lookup_run_service(
-    primary: &Arc<Service>,
-    run_id: &str,
-    create: bool,
-    check: impl FnOnce(&crate::store::Store) -> ApiResult<()>,
-) -> ApiResult<Arc<Service>> {
+    // Lookup publishes a replayed owner only. Reading an address, even for
+    // a malformed or stale write, cannot take over an interrupted writer.
     let registry = lookup_context(primary).map_err(ApiError::internal)?;
     let root = &registry.root;
     if run_id.is_empty() {
@@ -555,9 +538,6 @@ fn lookup_run_service(
     let exists = exists()?;
     if !exists && (!create || deleted()?) {
         return Err(ApiError::run_not_found());
-    }
-    if exists {
-        check(&reader)?;
     }
     let app = registry
         .app

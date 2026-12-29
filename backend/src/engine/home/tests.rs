@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::Config;
 
 fn workbench(selected: &Value, opening: Option<&str>) -> WorkbenchTurn {
     WorkbenchTurn {
@@ -134,7 +135,7 @@ fn abandonment_during_a_reservation_retires_only_an_uncommitted_host() {
         };
         slots().lock().unwrap().insert(slot.id.clone(), slot.clone());
         let turn = WorkbenchTurn { session, opening_ticket: None };
-        let config = serde_json::from_value(json!({"repository":repo,"model":"test/model"})).unwrap();
+        let config: Config = serde_json::from_value(json!({"repository":repo,"model":"test/model"})).unwrap();
         let held = reserve(&turn, &config, "serial", "typed", None).unwrap();
         reap(); // The host is in the Reservation; its role slot now looks empty.
         assert!(slots().lock().unwrap().contains_key(&slot.id));
@@ -212,7 +213,7 @@ fn a_stalled_catalog_does_not_own_admission_or_receive_the_next_binding() {
         assert!(Instant::now() < deadline);
         thread::yield_now();
     }
-    let config = serde_json::from_value(json!({"repository":repo,"model":"test/model"})).unwrap();
+    let config: Config = serde_json::from_value(json!({"repository":repo,"model":"test/model"})).unwrap();
     let turn = WorkbenchTurn { session: reference, opening_ticket: None };
     let reserved = reserve(&turn, &config, "serial", "typed", None).unwrap();
     let result = catalog.join().unwrap();

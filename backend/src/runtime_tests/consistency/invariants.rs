@@ -10,7 +10,7 @@ fn projection(state: &Snapshot) -> Value {
             execution.as_object_mut().unwrap().remove("output");
         }
     }
-    value["planningTurns"] = json!(state.planning_turns);
+    value["planningTurns"] = json!(state.indexes.planning_turns);
     value["turns"] = Value::Array(
         state
             .executions
@@ -24,7 +24,7 @@ fn projection(state: &Snapshot) -> Value {
                     "retry": input.and_then(|i| i.replay_of),
                     "channel": input.map(|i| i.channel),
                     "cursor": input.and_then(|i| i.session_bytes),
-                    "observed": state.node_turns.observed(&e.id),
+                    "observed": state.indexes.node_turns.observed(&e.id),
                 })
             })
             .collect(),
@@ -100,7 +100,7 @@ pub(super) fn check(rt: &Runtime, receipts: &BTreeSet<Uuid>, first_cut: usize) {
         .unwrap()
         .max_feedback
         .min(MAX_FEEDBACK);
-    for (edge, count) in &state.feedback_counts {
+    for (edge, count) in &state.feedback.counts {
         assert!(*count <= limit, "budget exceeded on {edge}");
         assert!(
             *count <= applied[edge],
@@ -110,7 +110,7 @@ pub(super) fn check(rt: &Runtime, receipts: &BTreeSet<Uuid>, first_cut: usize) {
     assert_eq!(
         queued.keys().copied().collect::<BTreeSet<_>>(),
         state
-            .pending_feedback
+            .feedback.pending
             .iter()
             .map(|f| &f.execution_id)
             .collect()
@@ -123,7 +123,7 @@ pub(super) fn check(rt: &Runtime, receipts: &BTreeSet<Uuid>, first_cut: usize) {
             e.id
         );
         if matches!(
-            state.node_turns.delivery(&e.id),
+            state.indexes.node_turns.delivery(&e.id),
             Some(InputDelivery::Delivered | InputDelivery::Completed)
         ) {
             let input = state.turn_input(&e.id).unwrap();
@@ -140,8 +140,8 @@ pub(super) fn check(rt: &Runtime, receipts: &BTreeSet<Uuid>, first_cut: usize) {
     rt.store.check_replay_from(state, first_cut, |cut, replay| {
         for e in &state.executions {
             assert_eq!(
-                state.node_turns.delivery(&e.id),
-                replay.node_turns.delivery(&e.id),
+                state.indexes.node_turns.delivery(&e.id),
+                replay.indexes.node_turns.delivery(&e.id),
                 "delivery at cut {cut} for {}",
                 e.id
             );

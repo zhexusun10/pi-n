@@ -62,15 +62,15 @@ fn preflight(input: &DirectRequest) -> ApiResult<()> {
         }
     }
     crate::workspace::validate_binding(std::path::Path::new(&config.repository))?;
-    validate_models(&Config::from(config), opening::provider_catalog)?;
+    validate_models(&ExecutionConfig::from(config), opening::provider_catalog)?;
     Ok(())
 }
 
 pub(super) fn validate_models(
-    config: &Config,
+    config: &ExecutionConfig,
     fetch_catalog: impl Fn() -> Option<serde_json::Value>,
 ) -> Result<(), String> {
-    crate::runtime::validate_run_settings(config)?;
+    config.validate_model_selection()?;
     opening::validate_models(config, &[PiRole::NodeAgent], fetch_catalog)
 }
 
@@ -181,7 +181,7 @@ impl Launch {
         #[cfg(not(feature = "fixture"))]
         {
             let home = crate::engine::home::reserve(
-                &workbench, &Config::from(&input.config), "serial", &input.goal, input.images.as_deref(),
+                &workbench, &input.config, "serial", &input.goal, input.images.as_deref(),
             )?;
             Ok(Self { home: Some(home), first: None })
         }

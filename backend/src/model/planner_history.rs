@@ -128,7 +128,7 @@ impl Snapshot {
     /// A newer explicit edit supersedes an unstarted one. Only the attempt
     /// reserved by that edit can consume it, including after a process restart.
     pub(crate) fn pending_planner_edit(&self) -> Option<PendingPlannerEdit<'_>> {
-        let index = self.review_history.read(&self.events).pending_edit?;
+        let index = self.indexes.review_history.read(&self.events).pending_edit?;
         let event = &self.events[index];
         let EventKind::PlannerConversationEdited {
             instruction, literal_slash, planner_cut: cut, ..
@@ -768,7 +768,11 @@ mod tests {
                 }.for_attempt("replacement"),
             },
         };
-        let state = Snapshot { events: vec![send(1), edit, send(3)], ..Default::default() };
+        let state = Snapshot {
+            lifecycle: crate::model::RunState::fixture("planning", false),
+            events: vec![send(1), edit, send(3)],
+            ..Default::default()
+        };
         let branch = state.planner_branch();
         let view = crate::snapshot_view::snapshot_metadata(&state).unwrap();
         assert_eq!(view["plannerHistory"]["removedPlanningIds"], serde_json::json!(["plan"]));
@@ -794,7 +798,11 @@ mod tests {
                 from_occurrence: None, planner_cut: PlannerCut::default().for_attempt("reserved"),
             },
         };
-        let mut state = Snapshot { events: vec![summary(1, "first"), edit, summary(3, "other")], ..Default::default() };
+        let mut state = Snapshot {
+            lifecycle: crate::model::RunState::fixture("planning", false),
+            events: vec![summary(1, "first"), edit, summary(3, "other")],
+            ..Default::default()
+        };
         assert_eq!(state.pending_planner_edit().unwrap().sequence, 2);
         state.events.push(summary(4, "reserved"));
         let view = crate::snapshot_view::snapshot_metadata(&state).unwrap();

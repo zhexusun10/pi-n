@@ -136,7 +136,7 @@ fn prepare_planner(
     if edit.instruction.trim().is_empty() && !has_images {
         return Err("Enter a Planner message".into());
     }
-    let repository = PathBuf::from(&state.config.as_ref().ok_or("Missing config")?.repository);
+    let repository = PathBuf::from(state.repository().ok_or("Missing config")?);
     crate::workspace::validate_binding(&repository)?;
     crate::session_branch::ensure_planner_marker(&runtime.root, state)?;
     let (branch, cut) = planner_edit::prepare(runtime, &repository, edit.old_text.trim(), selector, edit.version_index)?;

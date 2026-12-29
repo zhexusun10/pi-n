@@ -11,8 +11,9 @@ fn stamp(snapshot: &mut Value, version: String) {
 }
 
 pub(super) fn versioned_metadata(runtime: &Runtime) -> Result<Value, String> {
-    let mut snapshot = Arc::unwrap_or_clone(runtime.browser_metadata()?);
-    stamp(&mut snapshot, runtime.snapshot_version());
+    let (metadata, version) = workbench_metadata(runtime)?;
+    let mut snapshot = Arc::unwrap_or_clone(metadata);
+    stamp(&mut snapshot, version);
     Ok(snapshot)
 }
 
@@ -212,8 +213,8 @@ pub(super) fn poll_reply(mut reply: SnapshotPollResponse) -> ApiResult<Value> {
     Ok(envelope)
 }
 
-/// Return None for live projections and interrupted Runs that need the normal
-/// owner/recovery path. Metadata navigation already has a durable fallback.
+/// A live writer needs its own cursor and mutex. A cold writer may offer
+/// recovery on the workbench, without taking ownership of historical work.
 pub(super) fn cold_snapshot(
     primary: &Arc<Service>,
     polling: bool,
@@ -254,33 +255,24 @@ pub(super) fn cold_snapshot(
     // A selected, interrupted Direct conversation needs a current check
     // of the exact owner. A history preview never enters this path. Avoid
     // giving a waiting projection a history version that will never expire.
-    if state.is_direct() && (state.paused || state.can_resume_node("task")) {
+    if needs_owner(&state) || (state.is_direct() && (state.paused || state.can_resume_node("task"))) {
         if polling { return Ok(None); }
         let owner = service_for_run(primary, id, false)?;
         let mut runtime = owner.runtime.lock()?;
         if runtime.state.run_id != id { return Err(ApiError::lookup_busy()); }
         runtime.refresh_direct_recovery();
-        let mut projected = if metadata {
-            Arc::unwrap_or_clone(runtime.browser_metadata().map_err(ApiError::internal)?)
+        let (mut projected, observed) = if metadata {
+            let (view, version) = workbench_metadata(&runtime).map_err(ApiError::internal)?;
+            (Arc::unwrap_or_clone(view), version)
         } else {
-            runtime.browser_wire().map_err(ApiError::internal)?
+            (runtime.browser_wire().map_err(ApiError::internal)?, runtime.snapshot_version())
         };
         if body["compact"] == true {
             if let Some(events) = projected["events"].as_array_mut() {
                 events.retain(|event| event["type"] != "output");
             }
         }
-        return if versioned { reply(runtime.snapshot_version(), Some(projected)) } else { Ok(Some(projected)) };
-    }
-    // An orphaned writer must still go through serialized crash recovery. Its
-    // output can advance without changing the business-event watermark.
-    if needs_owner(&state) {
-        if versioned && !polling {
-            // Same durable fallback as read_snapshot, but reuse this replay.
-            // Leave the first poll unversioned so it still routes to recovery.
-            return snapshot_metadata(&state).map(Some).map_err(ApiError::internal);
-        }
-        return Ok(None);
+        return if versioned { reply(observed, Some(projected)) } else { Ok(Some(projected)) };
     }
     let snapshot = snapshot_wire(&state, metadata).map_err(ApiError::internal)?;
     if polling || versioned {
@@ -288,4 +280,19 @@ pub(super) fn cold_snapshot(
     } else {
         Ok(Some(snapshot))
     }
+}
+
+/// A recovery preview is never part of the replay cache. History pages and
+/// diagnostics always see the actual event log and historical phase.
+pub(super) fn workbench_metadata(runtime: &Runtime) -> Result<(Arc<Value>, String), String> {
+    let version = runtime.snapshot_version();
+    if let Some((view, action)) = runtime.recovery_preview()? {
+        // A late Pi receipt can retire the original launch requirement
+        // without changing the journal. Recheck it on conditional reads.
+        let reason = action.as_ref().map_or("graph", |hint| hint.reason.as_str());
+        let version = format!("{version}:recovery:{reason}");
+        let value = crate::snapshot_view::metadata_with_recovery(&view, action)?;
+        return Ok((Arc::new(value), version));
+    }
+    Ok((runtime.browser_metadata()?, version))
 }

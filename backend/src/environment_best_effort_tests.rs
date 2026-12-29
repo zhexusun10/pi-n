@@ -585,7 +585,7 @@ fn unavailable_result_descriptor_does_not_block_code_publication() {
         .unwrap();
     assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.phase, "completed");
-    assert!(runtime.state.published_result.is_none());
+    assert!(runtime.state.published.result.is_none());
     assert!(runtime.result_descriptor().is_err());
 }
 
@@ -798,7 +798,7 @@ fn best_effort_independent_terminal_environments_publish_and_launch_named_entrie
     for entry in &descriptor.entries {
         assert_eq!(
             entry.result.code_ref,
-            runtime.state.published_head.clone().unwrap()
+            runtime.state.published.head.clone().unwrap()
         );
         assert!(Path::new(&entry.workspace).join("reports/A.txt").is_file());
         assert!(Path::new(&entry.workspace).join("reports/B.txt").is_file());
@@ -808,7 +808,7 @@ fn best_effort_independent_terminal_environments_publish_and_launch_named_entrie
         );
     }
     assert!(runtime.start_result(&[]).err().unwrap().contains("entryId"));
-    assert!(runtime.state.result_execution.is_none());
+    assert!(runtime.state.published.execution.is_none());
     assert!(descriptor.for_entry(Some("unknown")).is_err());
     let args = vec!["-c".into(), "import os,pathlib; print(pathlib.Path(os.environ['GTEST_STATE'],'.venv/marker').read_text())".into()];
     let (job, control) = runtime.start_result_entry(&args, Some("B")).unwrap();
@@ -820,7 +820,7 @@ fn best_effort_independent_terminal_environments_publish_and_launch_named_entrie
     assert_eq!(
         runtime
             .state
-            .published_result
+            .published.result
             .as_ref()
             .unwrap()
             .entries
@@ -1468,7 +1468,7 @@ fn best_effort_failed_entry_cannot_switch_to_another_terminal_on_retry() {
     drop(control);
     let generation = runtime
         .state
-        .result_execution
+        .published.execution
         .as_ref()
         .unwrap()
         .input
@@ -1482,7 +1482,7 @@ fn best_effort_failed_entry_cannot_switch_to_another_terminal_on_retry() {
     assert_eq!(
         runtime
             .state
-            .result_execution
+            .published.execution
             .as_ref()
             .unwrap()
             .input

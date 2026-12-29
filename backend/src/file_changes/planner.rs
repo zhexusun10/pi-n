@@ -27,14 +27,14 @@ fn planner_history_requires_a_recorded_turn_not_a_snapshot_label() {
 
 impl PlannerLog {
     pub(crate) fn for_run(state: &Snapshot) -> Vec<Self> {
-        if state.plan_type() == Some("serial") {
+        if state.is_direct() {
             return Vec::new();
         }
         let branch = state.planner_branch();
         let log = |id: &str, end| Self {
             id: id.to_owned(),
             worktree: state
-                .planning_turns
+                .indexes.planning_turns
                 .get(id)
                 .or_else(|| {
                     state

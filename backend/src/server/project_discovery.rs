@@ -142,10 +142,8 @@ pub(super) fn resolve_repo_path(
         return PathBuf::from(repo);
     }
     if let Ok(runtime) = service.runtime.lock() {
-        if let Some(config) = &runtime.state.config {
-            if !config.repository.trim().is_empty() {
-                return PathBuf::from(&config.repository);
-            }
+        if let Some(repository) = runtime.state.repository().filter(|path| !path.trim().is_empty()) {
+            return PathBuf::from(repository);
         }
     }
     if let Ok(Some(repo)) = crate::workspace::detect(None) {

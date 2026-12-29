@@ -218,37 +218,8 @@ impl Command {
         self.identity(body) == Ok(RequestIdentity::ConnectionToken)
     }
 
-    /// Opening a cold Runtime can settle interrupted work. Reject a selector
-    /// for the wrong mode before that side effect. Only the locked command
-    /// can authorize a write, including checks against the current writer.
-    fn check_cold_entry(&self, reader: &crate::store::Store, run: &str, body: &Value) -> ApiResult<()> {
-        use crate::api_contract::ControlAction::*;
-        let direct = match self.input {
-            Input::SaveGraph | Input::AddNode | Input::PlannerEdit | Input::UpdateTask => false,
-            Input::ModelSelection if body["role"] == "planner" => false,
-            Input::ControlRequest => {
-                let action = crate::api_contract::ControlAction::deserialize(&body["action"])
-                    .map_err(|error| ApiError::invalid(error.to_string()))?;
-                match action {
-                    Stop | StopMerger | StopPlanner | Cancel =>
-                        decode_request::<ControlRequest>(body)?.stop_requires_direct()?,
-                    Approve | Reject | SteerPlanner | InterruptSteerPlanner | ContinueMerger
-                    | Resolve | RetryPublication => false,
-                    _ => return Ok(()),
-                }
-            }
-            _ => return Ok(()),
-        };
-        if reader.direct_entry(run).map_err(ApiError::internal)? != direct {
-            return Err(ApiError::conflict("Command target does not match the Run mode"));
-        }
-        Ok(())
-    }
-
     pub(super) fn service(&self, primary: &Arc<Service>, body: &Value) -> ApiResult<Arc<Service>> {
-        let existing = |run: &str| checked_run_service(primary, run, |reader| {
-            self.check_cold_entry(reader, run, body)
-        });
+        let existing = |run: &str| service_for_run(primary, run, false);
         let new_run = || service_for_run(primary, &Uuid::new_v4().to_string(), true);
         match self.route {
             // Direct must acquire Home before it can select a unique child.

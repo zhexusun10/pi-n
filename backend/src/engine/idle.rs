@@ -517,7 +517,7 @@ pub(crate) fn restore(request: &PiRequest<'_>, file: &Path) -> Result<impl FnOnc
     request.binding.validate(request.role)?;
     let run = request.binding.run_id.as_deref().ok_or(EXPIRED)?;
     let session = request.session_id.ok_or(EXPIRED)?;
-    let key = lingering::SessionKey::new(Path::new(&request.config.repository), session)?;
+    let key = lingering::SessionKey::new(Path::new(request.config.repository()), session)?;
     let pool = lingering_pool();
     pool.prune_exited(&key);
     if pool.has_live(&key) { return Err("Another writer owns this Pi session".into()); }

@@ -354,7 +354,7 @@ fn run_metrics_count_each_planning_turn() {
     assert_eq!(replayed.compute_run_metrics(), (*metrics).clone());
 
     let mut loaded = state.clone();
-    loaded.planning_turns.clear();
+    loaded.indexes.planning_turns.clear();
     loaded.rebuild_planning_turns();
     assert_eq!(loaded.compute_run_metrics(), (*metrics).clone());
 }
@@ -421,7 +421,7 @@ fn session_usage_accumulates_across_a_resumed_session() {
         ..Snapshot::default()
     };
     for (id, input, stamp) in [("initial", 40, 1_000), ("review", 60, 2_000)] {
-        state.planning_turns.insert(
+        state.indexes.planning_turns.insert(
             id.into(),
             session_planning_turn(id, "planner-session", input, stamp),
         );

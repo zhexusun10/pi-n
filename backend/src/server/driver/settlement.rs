@@ -11,9 +11,7 @@ impl Driver<'_> {
             if runtime.state.run_id != self.owner { return Ok(false); }
             // A control may have committed after the empty pass. Do not
             // clean up or reserve a review on the basis of that stale pass.
-            if self.service.planning.load(Ordering::SeqCst)
-                || runtime.state.phase == RunPhase::Publishing
-                || *self.service.drive_signal.0.lock().map_err(|e| e.to_string())? != observed
+            if *self.service.drive_signal.0.lock().map_err(|e| e.to_string())? != observed
             {
                 return Ok(true);
             }
@@ -21,6 +19,11 @@ impl Driver<'_> {
             // source publication or post-delivery Planner review.
             if runtime.state.is_direct() {
                 return Ok(false);
+            }
+            if self.service.planning.load(Ordering::SeqCst)
+                || runtime.state.phase == RunPhase::Publishing
+            {
+                return Ok(true);
             }
             if runtime.batch_workspaces() && runtime.state.phase == RunPhase::Completed {
                 if let Err(error) = runtime.defer_cleanup_worktrees() {

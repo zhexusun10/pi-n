@@ -257,7 +257,7 @@ fn resolved_feedback_allows_ready_descendants_while_sibling_runs() {
             .collect::<Vec<_>>(),
         vec!["10", "13"]
     );
-    assert!(runtime.state.pending_feedback.is_empty());
+    assert!(runtime.state.feedback.pending.is_empty());
     for from in ["06", "09"] {
         assert!(runtime.state.events.iter().any(|event| matches!(
             &event.kind, EventKind::Feedback { from: source, accepted: true, .. } if source == from
@@ -273,9 +273,9 @@ fn resolved_feedback_allows_ready_descendants_while_sibling_runs() {
     // Replay the durable projection, without restarting/recovering live workers.
     runtime.state = runtime.store.load(&runtime.state.run_id).unwrap();
     assert_eq!(runtime.state.nodes["13"].status, "running");
-    assert!(runtime.state.pending_feedback.is_empty());
+    assert!(runtime.state.feedback.pending.is_empty());
     assert!(
-        runtime.state.feedback_counts.is_empty(),
+        runtime.state.feedback.counts.is_empty(),
         "acceptance does not exhaust the feedback budget"
     );
     let consumers = runtime.jobs().unwrap();
@@ -385,7 +385,7 @@ fn queued_feedback_keeps_scope_blocked_until_related_workers_drain() {
         runtime.state = runtime.store.load(&runtime.state.run_id).unwrap();
         assert_eq!(runtime.state.nodes["review"].status, "completed");
         assert_eq!(runtime.state.nodes["slow"].status, "running");
-        assert_eq!(runtime.state.pending_feedback.len(), 1);
+        assert_eq!(runtime.state.feedback.pending.len(), 1);
         let independent = runtime.jobs().unwrap();
         let dispatched = independent
             .iter()
@@ -396,7 +396,7 @@ fn queued_feedback_keeps_scope_blocked_until_related_workers_drain() {
             // than stalling ready descendants behind unrelated running siblings.
             assert_eq!(dispatched, vec!["after_other", "after_fast", "consumer"]);
             assert!(
-                runtime.state.pending_feedback.is_empty(),
+                runtime.state.feedback.pending.is_empty(),
                 "<ACCEPT> must resolve immediately without waiting for unrelated siblings"
             );
             assert_eq!(runtime.state.nodes["slow"].status, "running");
@@ -405,7 +405,7 @@ fn queued_feedback_keeps_scope_blocked_until_related_workers_drain() {
             assert_eq!(runtime.state.nodes["after_fast"].status, "waiting");
             assert_eq!(runtime.state.nodes["consumer"].status, "waiting");
             assert_eq!(
-                runtime.state.pending_feedback.len(),
+                runtime.state.feedback.pending.len(),
                 1,
                 "{verdict} must still wait for the related worker"
             );
@@ -452,7 +452,7 @@ fn rerun_verdict_waits_for_affected_worker_without_blocking_the_reviewer() {
     }
     let related = runtime.jobs().unwrap().remove(0);
     assert_eq!(related.execution.node, "after_related");
-    assert!(runtime.state.pending_feedback.is_empty());
+    assert!(runtime.state.feedback.pending.is_empty());
     runtime
         .intervene("review", "review the owner again")
         .unwrap();
@@ -461,7 +461,7 @@ fn rerun_verdict_waits_for_affected_worker_without_blocking_the_reviewer() {
     assert_eq!(review.execution.node, "review");
     assert!(review.feedback_source);
     runtime.finish_test_turn(&review, "fix\n<FEEDBACK>");
-    assert_eq!(runtime.state.pending_feedback.len(), 1);
+    assert_eq!(runtime.state.feedback.pending.len(), 1);
     assert!(runtime.jobs().unwrap().is_empty());
     runtime
         .finish(
@@ -470,8 +470,8 @@ fn rerun_verdict_waits_for_affected_worker_without_blocking_the_reviewer() {
         )
         .unwrap();
     runtime.drain_feedback().unwrap();
-    assert!(runtime.state.pending_feedback.is_empty());
-    assert_eq!(runtime.state.feedback_counts["review->owner"], 1);
+    assert!(runtime.state.feedback.pending.is_empty());
+    assert_eq!(runtime.state.feedback.counts["review->owner"], 1);
 }
 
 #[test]
@@ -492,7 +492,7 @@ fn feedback_budgets_isolate_literal_arrow_node_ids() {
         runtime.emit(EventKind::Feedback { from: from.into(), to: to.into(), accepted: false }).unwrap();
     }
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
-    assert_eq!(replay.feedback_counts.values().copied().collect::<Vec<_>>(), vec![1, 1]);
+    assert_eq!(replay.feedback.counts.values().copied().collect::<Vec<_>>(), vec![1, 1]);
 }
 
 #[test]
@@ -547,7 +547,7 @@ fn accepted_verdict_resolves_and_dispatches_descendants_while_unrelated_sibling_
     // Sibling is still running, but the acceptance invalidates nothing and must
     // resolve immediately so `after_review` can dispatch without waiting.
     let next = runtime.jobs().unwrap();
-    assert!(runtime.state.pending_feedback.is_empty());
+    assert!(runtime.state.feedback.pending.is_empty());
     assert_eq!(runtime.state.nodes["sibling"].status, "running");
     assert_eq!(
         next.iter()

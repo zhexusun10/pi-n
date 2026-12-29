@@ -103,7 +103,7 @@ fn live_window_changes_match_full_metadata_on_output_deltas() {
         .as_mut()
         .unwrap()
         .advance_execution(
-            state.metric_context_index.as_mut().unwrap(),
+            state.indexes.metric_context_index.as_mut().unwrap(),
             0,
             &state.executions[0],
             &old,
@@ -122,7 +122,7 @@ fn live_window_changes_match_full_metadata_on_output_deltas() {
             .as_mut()
             .unwrap()
             .advance_execution(
-                state.metric_context_index.as_mut().unwrap(),
+                state.indexes.metric_context_index.as_mut().unwrap(),
                 0,
                 &state.executions[0],
                 &old,

@@ -59,7 +59,7 @@ fn desktop_allows_direct_but_not_compile() {
         "repository": info.path, "model": "test/model"
     })).unwrap();
     #[cfg(feature = "fixture")]
-    direct::validate_models(&config, opening::provider_catalog).unwrap();
+    direct::validate_models(&ExecutionConfig::from(&config), opening::provider_catalog).unwrap();
     let error = validate_planning_preflight(&config).unwrap_err();
     assert!(error.contains("Direct") && error.contains("Compile"));
     assert_eq!(materialize_shadow_repo(binding, &[]).unwrap_err(), error);

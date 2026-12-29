@@ -305,11 +305,7 @@ fn read_definition(
 }
 
 fn target_mode(repository: &str, state: &Snapshot) -> Result<Mode, String> {
-    if !state
-        .config
-        .as_ref()
-        .is_some_and(|c| same_repository_binding(repository, &c.repository))
-    {
+    if !state.repository().is_some_and(|bound| same_repository_binding(repository, bound)) {
         return Err("Target conversation belongs to a different project".into());
     }
     match state.plan_type() {
@@ -378,10 +374,7 @@ pub(super) fn draft(body: &Value, service: &Arc<Service>) -> Result<Value, Strin
         .and_then(|run| {
             let state = history(run.into(), service).ok()?;
             (state.run_id == run
-                && state
-                    .config
-                    .as_ref()
-                    .is_some_and(|c| same_repository_binding(&repository, &c.repository)))
+                && state.repository().is_some_and(|bound| same_repository_binding(&repository, bound)))
             .then_some(state)
         });
     let mut db = initialize_database(&root)?;
@@ -445,10 +438,16 @@ fn validate_binding(
             history(target.clone(), service).map_err(|_| "Target conversation unavailable")?;
         let mode = target_mode(repository, &state)?;
         if let Some(catalog) = catalog {
-            let mut config = state
-                .effective_config()
-                .ok_or("Target project unavailable")?;
-            definition.apply_models(&mut config, mode, catalog)?;
+            match mode {
+                Mode::Direct => {
+                    let mut config = state.effective_execution_config().ok_or("Target project unavailable")?;
+                    definition.apply_execution_models(&mut config, catalog)?;
+                }
+                Mode::Compile => {
+                    let mut config = state.effective_config().ok_or("Target project unavailable")?;
+                    definition.apply_models(&mut config, mode, catalog)?;
+                }
+            }
         }
     } else if let Some(catalog) = catalog {
         let mut config = bootstrap_projection(service, true, false, false)?.config;
@@ -991,7 +990,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
             let state = history(id.clone(), &service).unwrap();
             assert_eq!(state.plan_type(), Some(route));
             assert_eq!(state.run_id, id);
-            let initial = state.effective_config().unwrap();
+            let initial = state.effective_execution_config().unwrap();
             assert_eq!(initial.model, "mock/model");
             assert_eq!(initial.node_agent_settings().model, "mock/worker");
             assert_eq!(
@@ -999,6 +998,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
                 Some("low")
             );
             if route == "graph" {
+                let initial = state.effective_config().unwrap();
                 assert_eq!(initial.role_models["planner"].model, "mock/planner");
                 assert_eq!(
                     initial.role_models["planner"].thinking_level.as_deref(),
@@ -1033,6 +1033,9 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
                 assert_eq!(updated.node_agent_settings(), initial.node_agent_settings());
             } else {
                 assert!(state.execution_admitted() && !state.approved());
+                assert!(state.direct_config().is_some() && state.config.is_none());
+                assert!(state.plan.is_none() && state.graph.nodes.is_empty());
+                assert!(!initial.role_models.contains_key("planner"));
                 assert!(matches!(state.events[0].kind, EventKind::DirectOpened { .. }));
                 assert!(!state.events.iter().any(|e| e.kind.compile_only()));
                 let direct = service_for_run(&service, &id, false).unwrap();
@@ -1198,11 +1201,19 @@ fn deliver(
                 return Err("Target conversation changed".into());
             }
             let mode = target_mode(repo, &rt.state)?;
+            if matches!(mode, Mode::Direct) {
+                if let Some(catalog) = catalog {
+                    let mut config = rt.state.effective_execution_config().ok_or("Target project unavailable")?;
+                    definition.apply_execution_models(&mut config, catalog)?;
+                    rt.update_execution_models(&config)?;
+                }
+                let wake = DirectWake::capture(&rt.state);
+                drop(rt);
+                return submit_direct_wake(&target, wake, prompt, note_wake);
+            }
             // Choose between a new revision and input to this exact turn once.
             // A busy slot without an admitted attempt cannot accept a Hook yet.
-            let planning_id = if matches!(mode, Mode::Compile)
-                && target.planning.load(Ordering::SeqCst)
-            {
+            let planning_id = if target.planning.load(Ordering::SeqCst) {
                 Some(active_planning_id(&rt)?.ok_or_else(ApiError::planner_inactive)?)
             } else {
                 None
@@ -1214,11 +1225,6 @@ fn deliver(
             if let Some(catalog) = catalog {
                 definition.apply_models(&mut config, mode, catalog)?;
                 rt.update_node_models(&config)?;
-            }
-            if matches!(mode, Mode::Direct) {
-                let wake = DirectWake::capture(&rt.state);
-                drop(rt);
-                return submit_direct_wake(&target, wake, prompt, note_wake);
             }
             (config, planning_id)
         };

@@ -89,7 +89,7 @@ impl<'a> Access<'a> {
     ) -> ApiResult<T> {
         let owner = Self {
             service, session: session.into(), run: runtime.state.run_id.clone(), purpose,
-            repository: runtime.state.config.as_ref().ok_or_else(changed)?.repository.clone(),
+            repository: runtime.state.repository().ok_or_else(changed)?.to_owned(),
             writer: Writer::capture(service, &runtime, session, node, purpose)?,
         };
         let gate = crate::process_control::session_access(session)?;
@@ -104,7 +104,7 @@ impl<'a> Access<'a> {
             Writer::Planner { .. } => None,
         };
         if runtime.state.run_id != self.run
-            || runtime.state.config.as_ref().is_none_or(|config| config.repository != self.repository)
+            || runtime.state.repository() != Some(self.repository.as_str())
             || Writer::capture(self.service, runtime, &self.session, node, self.purpose)? != self.writer
         {
             return Err(changed());

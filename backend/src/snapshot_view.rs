@@ -526,22 +526,21 @@ fn metadata_event(event: &Event, include_planning_goal: bool) -> Value {
 
 pub(crate) const CHECKPOINT_VERSION: u32 = 1;
 
-/// Only the shared execution adapter ever needs a broad Config for Direct.
-/// Persist and expose the same narrow configuration as the opening event.
+/// The V1 config slot is shared on the wire. Its value belongs to the
+/// opening mode and never pulls defaults from the other mode.
 #[derive(Serialize)]
 #[serde(untagged)]
 enum RunConfigView<'a> {
-    Direct(crate::model::DirectConfig),
+    Direct(&'a crate::model::DirectConfig),
     Compile(&'a crate::model::Config),
 }
 
 fn run_config(state: &Snapshot) -> Option<RunConfigView<'_>> {
-    let config = state.config.as_ref()?;
-    Some(if state.is_direct() {
-        RunConfigView::Direct(config.into())
+    if state.is_direct() {
+        state.direct_config().map(RunConfigView::Direct)
     } else {
-        RunConfigView::Compile(config)
-    })
+        state.config.as_ref().map(RunConfigView::Compile)
+    }
 }
 
 /// Borrow the durable projection directly. Only nodes can contain attachment
@@ -574,10 +573,10 @@ impl<N: Serialize> Serialize for Checkpoint<'_, N> {
         map.serialize_entry("planningId", &state.planning_id)?;
         map.serialize_entry("planning", &state.planning)?;
         map.serialize_entry("originalGoal", &state.original_goal)?;
-        map.serialize_entry("graph", &state.graph)?;
+        map.serialize_entry("graph", state.projected_graph().as_ref())?;
         map.serialize_entry("config", &run_config(state))?;
         map.serialize_entry("modelConfig", &state.model_config)?;
-        map.serialize_entry("plan", &state.plan)?;
+        map.serialize_entry("plan", state.projected_plan().as_ref())?;
         map.serialize_entry("nodes", &self.nodes)?;
         map.serialize_entry("executions", &Attempts(&state.executions))?;
         map.serialize_entry("mergers", &Attempts(&state.mergers))?;
@@ -592,17 +591,17 @@ impl<N: Serialize> Serialize for Checkpoint<'_, N> {
         map.serialize_entry("base", &state.base)?;
         map.serialize_entry("latestSourceBase", &state.latest_source_base)?;
         map.serialize_entry("sourceBranch", &state.source_branch)?;
-        map.serialize_entry("publishedHead", &state.published_head)?;
-        map.serialize_entry("publishedHeads", &state.published_heads)?;
-        map.serialize_entry("feedbackDependencies", &state.feedback_dependencies)?;
-        map.serialize_entry("feedbackCounts", &state.feedback_counts)?;
-        map.serialize_entry("pendingFeedback", &state.pending_feedback)?;
+        map.serialize_entry("publishedHead", &state.published.head)?;
+        map.serialize_entry("publishedHeads", &state.published.heads)?;
+        map.serialize_entry("feedbackDependencies", &state.feedback.dependencies)?;
+        map.serialize_entry("feedbackCounts", &state.feedback.counts)?;
+        map.serialize_entry("pendingFeedback", &state.feedback.pending)?;
         map.serialize_entry("reviewGraph", &state.review_graph)?;
         map.serialize_entry("previewGraph", &state.preview_graph)?;
         map.serialize_entry("environmentPolicy", &state.environment_policy)?;
         map.serialize_entry("environmentBaseline", &state.environment_baseline)?;
-        map.serialize_entry("publishedResult", &state.published_result)?;
-        map.serialize_entry("resultExecution", &state.result_execution)?;
+        map.serialize_entry("publishedResult", &state.published.result)?;
+        map.serialize_entry("resultExecution", &state.published.execution)?;
         map.serialize_entry("runMetrics", &state.run_metrics)?;
         map.end()
     }
@@ -744,6 +743,8 @@ pub(crate) fn project_entry(state: &Snapshot, wire: &mut Value) {
     row.remove("entry");
     if state.is_direct() {
         row.insert("config".into(), json!(run_config(state)));
+        row.insert("graph".into(), json!(state.projected_graph()));
+        row.insert("plan".into(), json!(state.projected_plan()));
         row.remove("isolatedWorkspaces");
     }
     if let Some(mode) = state.plan_type() {
@@ -937,22 +938,21 @@ pub(crate) fn metadata_with_recovery(state: &Snapshot, recovery: Option<DirectRe
         .iter()
         .map(|execution| execution_metadata(execution, &failures, &composers, false))
         .collect();
-    let compiled_override_plan: Option<crate::model::Plan>;
-    let (effective_graph, effective_plan) = if let Some(graph) = &state.review_graph {
-        compiled_override_plan = crate::compiler::compile(graph, false).ok();
-        (graph, compiled_override_plan.as_ref())
-    } else if let Some(graph) = state
-        .preview_graph
-        .as_ref()
-        .filter(|_| !state.has_live_work())
-    {
-        // The foreground Planner draft is display-only, so a reload rebuilds
-        // the incremental topology from the durable projection. Running work
-        // keeps the committed graph; a commit, failure or abort clears it.
-        compiled_override_plan = crate::compiler::compile(graph, false).ok();
-        (graph, compiled_override_plan.as_ref())
+    // Compile previews can replace only the displayed topology. Direct's
+    // single visible slot comes from its opening, without invoking a compiler.
+    let preview = if state.is_direct() {
+        None
     } else {
-        (&state.graph, state.plan.as_ref())
+        state.review_graph.as_ref().or_else(|| {
+            state.preview_graph.as_ref().filter(|_| !state.has_live_work())
+        })
+    };
+    let (effective_graph, effective_plan) = match preview {
+        Some(graph) => (
+            std::borrow::Cow::Borrowed(graph),
+            std::borrow::Cow::Owned(crate::compiler::compile(graph, false).ok()),
+        ),
+        None => (state.projected_graph(), state.projected_plan()),
     };
     let planning = state.current_planning().map(planner_summary);
     serde_json::to_value(SnapshotProjection {
@@ -965,10 +965,10 @@ pub(crate) fn metadata_with_recovery(state: &Snapshot, recovery: Option<DirectRe
         batch_handoff: state.batch_handoff.as_ref(),
         planning_id: state.current_planning_id(),
         planning,
-        graph: effective_graph,
+        graph: effective_graph.as_ref(),
         config: run_config(state),
         model_config: state.model_config.as_ref(),
-        plan: effective_plan,
+        plan: effective_plan.as_ref().as_ref(),
         nodes,
         executions,
         mergers: Some(state.mergers.iter().map(|e| execution_metadata(e, &failures, &composers, true)).collect()),
@@ -985,11 +985,11 @@ pub(crate) fn metadata_with_recovery(state: &Snapshot, recovery: Option<DirectRe
         paused: state.paused,
         phase: state.phase,
         base: &state.base,
-        feedback_counts: &state.feedback_counts,
+        feedback_counts: &state.feedback.counts,
         environment_policy: &state.environment_policy,
         environment_baseline: &state.environment_baseline,
-        published_result: &state.published_result,
-        result_execution: state.result_execution.as_ref(),
+        published_result: &state.published.result,
+        result_execution: state.published.execution.as_ref(),
         run_metrics: state.run_metrics.as_ref(),
         plan_type: state.plan_type(),
         // File changes are read on demand through `get_file_changes`: a
@@ -1045,10 +1045,24 @@ mod tests {
             },
         });
         assert!(serde_json::to_value(&state.events[2]).unwrap()["identity"].is_object());
+        assert!(state.config.is_none() && state.graph.nodes.is_empty() && state.plan.is_none());
+        assert_eq!(state.repository(), Some("/project"));
+        let checkpoint = checkpoint_projection(&state);
+        assert_eq!(checkpoint["graph"], json!({"nodes":[{"id":"task","task":""}],"edges":[]}));
+        assert_eq!(checkpoint["plan"]["executionBatches"], json!([["task"]]));
+        assert_eq!(checkpoint["config"], json!(state.direct_config()));
+        let mut trace = json!(&state);
+        project_entry(&state, &mut trace);
+        for key in ["graph", "plan", "config"] {
+            assert_eq!(trace[key], checkpoint[key], "{key}");
+        }
         for metadata in [false, true] {
             let cold = snapshot_wire(&state, metadata).unwrap();
             assert_eq!(cold["planType"], "serial");
-            for key in ["approved", "approvalSequence", "entry", "planningId", "planning", "plannerHistory"] {
+            for key in ["graph", "plan", "config"] {
+                assert_eq!(cold[key], checkpoint[key], "{key}");
+            }
+            for key in ["approved", "approvalSequence", "entry", "direct", "planningId", "planning", "plannerHistory"] {
                 assert!(cold.get(key).is_none(), "unexpected {key}");
             }
             assert_eq!(cold["events"][0]["type"], "direct_opened");
@@ -1066,7 +1080,8 @@ mod tests {
             assert_eq!(live["workbench"]["directRecovery"]["action"], "new");
             assert_eq!(cold["eventCursor"], live["eventCursor"]);
         }
-        assert!(checkpoint_projection(&state).get("workbench").is_none());
+        assert!(checkpoint.get("workbench").is_none());
+        assert!(state.config.is_none() && state.graph.nodes.is_empty() && state.plan.is_none());
     }
 
     #[test]

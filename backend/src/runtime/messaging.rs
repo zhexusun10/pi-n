@@ -42,13 +42,18 @@ impl Runtime {
             })
             .cloned()
             .collect();
-        let graph_roots = roots
-            .iter()
-            .filter(|name| !source_direct_nodes.contains(name))
-            .map(String::as_str);
-        let mut recovery = crate::compiler::DependencyIndex::children(&self.state.graph)
-            .reachable(graph_roots);
-        recovery.extend(source_direct_nodes.iter().cloned());
+        let mut recovery = if self.state.is_direct() {
+            // A Direct retry keeps the original slot and its input claims.
+            roots.iter().cloned().collect::<BTreeSet<_>>()
+        } else {
+            let graph_roots = roots.iter()
+                .filter(|name| !source_direct_nodes.contains(name))
+                .map(String::as_str);
+            let mut scope = crate::compiler::DependencyIndex::children(&self.state.graph)
+                .reachable(graph_roots);
+            scope.extend(source_direct_nodes.iter().cloned());
+            scope
+        };
         let continuation_nodes = roots;
         // A paused upstream turn can have a previously failed child. Only a
         // retry of all failures may reset that child's own attempt. If the
@@ -94,10 +99,7 @@ impl Runtime {
             return self.scheduling_events(false, None);
         }
         self.check_opening_recovery(node, false)?;
-        resolve_repository(
-            &self.root,
-            self.state.config.as_ref().ok_or("Missing config")?,
-        )?;
+        self.source_repository()?.ok_or("Missing config")?;
         let mut events = self.recovery_events(vec![node.to_string()], true, true);
         if self.state.paused {
             events.push(EventKind::Paused { paused: false });
@@ -198,10 +200,7 @@ impl Runtime {
                 .filter(|(_, state)| matches!(state.status.as_str(), "waiting" | "dirty"))
                 .map(|(name, _)| name.clone()).collect();
             for name in scheduled { self.check_opening_recovery(&name, false)?; }
-            resolve_repository(
-                &self.root,
-                self.state.config.as_ref().ok_or("Missing config")?,
-            )?;
+            self.source_repository()?.ok_or("Missing config")?;
         }
         events.push(EventKind::Paused { paused });
         Ok(events)
@@ -314,7 +313,14 @@ impl Runtime {
             return Err("No previous node session to continue; revise the plan instead".into());
         }
         let standalone = self.validate_node_turn(node, NodeUpdate::Followup)? == TurnIntent::Standalone;
-        let mut events: Vec<_> = self.failed_node_models_event(Some(&[node.to_string()])).into_iter().collect();
+        let mut events = Vec::new();
+        if self.direct_input_can_settle() {
+            // Seal the previous reply and accept this input atomically. Any
+            // stale branch, invalid attachment or failed append keeps both out.
+            self.check_recovery_head()?;
+            events.push(EventKind::Settled);
+        }
+        events.extend(self.failed_node_models_event(Some(&[node.to_string()])));
         let (request_id, identity) = request.unzip();
         events.push(EventKind::Invalidated {
             literal_slash: identity.as_ref().is_some_and(|receipt| receipt.literal_slash),
@@ -414,21 +420,18 @@ impl Runtime {
         node: &str,
         update: NodeUpdate,
     ) -> Result<TurnIntent, String> {
-        if self
-            .state
-            .result_execution
-            .as_ref()
-            .is_some_and(|e| e.status == "running")
-        {
-            return Err("Wait for the native result writer or recover its interrupted execution before editing nodes".into());
-        }
-        if self.state.phase == RunPhase::Planning {
-            return Err("Wait for planning to finish".into());
-        }
-        if self.state.phase.owns_publication()
-            && (update != NodeUpdate::Followup || !self.private_continuation_during_publication(node))
-        {
-            return Err("This node shares publication inputs or has no retained private workspace; wait for delivery or retry failed publication".into());
+        if !self.state.is_direct() {
+            if self.state.result_writer_active() {
+                return Err("Wait for the native result writer or recover its interrupted execution before editing nodes".into());
+            }
+            if self.state.phase == RunPhase::Planning {
+                return Err("Wait for planning to finish".into());
+            }
+            if self.state.phase.owns_publication()
+                && (update != NodeUpdate::Followup || !self.private_continuation_during_publication(node))
+            {
+                return Err("This node shares publication inputs or has no retained private workspace; wait for delivery or retry failed publication".into());
+            }
         }
         if !self.state.execution_admitted() {
             return Err("Approve the graph before updating a node".into());
@@ -436,10 +439,14 @@ impl Runtime {
         if !self.state.nodes.contains_key(node) {
             return Err("Select a node".into());
         }
-        if self.batch_workspaces() && self.state.message_intent(node) == TurnIntent::Standalone {
+        if self.state.is_direct() {
+            self.source_repository()?.ok_or("Missing Direct configuration")?;
+            return Ok(TurnIntent::Scheduled);
+        }
+        if self.state.message_intent(node) == TurnIntent::Standalone {
             return Ok(TurnIntent::Standalone);
         }
-        let affected = downstream(&self.state.graph, node);
+        let affected = self.state.affected_nodes(node);
         if self.state.executions.iter().any(|execution| {
             execution.status == "running"
                 && execution.node != node
@@ -457,7 +464,7 @@ impl Runtime {
             return Err("Wait for running mergers in this branch before updating this node".into());
         }
         self.validate_graph_turn_workspace(node, update)?;
-        Ok(TurnIntent::Graph)
+        Ok(TurnIntent::Scheduled)
     }
 
     pub fn resolved(&mut self, node: &str) -> Result<(), String> {
@@ -477,10 +484,7 @@ impl Runtime {
 
     fn resolution_events(&self, execution: &Execution) -> Result<Vec<EventKind>, String> {
         let node = execution.node.as_str();
-        let repository = resolve_repository(
-            &self.root,
-            self.state.config.as_ref().ok_or("Missing config")?,
-        )?;
+        let repository = self.source_repository()?.ok_or("Missing config")?;
         let path = Path::new(&execution.worktree);
         if Self::same_workspace_path(path, &repository) {
             return Err("Source-native nodes have no private Git composition to resolve; retry the node instead".into());
@@ -519,8 +523,7 @@ impl Runtime {
         {
             return Err("Resolve all conflicts and commit the merge in this worktree first".into());
         }
-        let config = self.state.config.as_ref().ok_or("Missing config")?;
-        let repository = resolve_repository(&self.root, config)?;
+        let repository = self.source_repository()?.ok_or("Missing config")?;
         workspace::verify_prepared_ancestor(path, base)?;
         let head = workspace::snapshot_node_scoped(
             path,

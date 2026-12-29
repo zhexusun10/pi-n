@@ -266,7 +266,7 @@ impl NodeTurns {
         Ok((*turn_id, turn.channel, Some(parent)))
     }
 
-    fn append(&mut self, history: &[Event], event: &EventKind, executions: &[Execution]) {
+    pub(super) fn append(&mut self, history: &[Event], event: &EventKind, executions: &[Execution]) {
         use EventKind::*;
         let position = history.len();
         if let Some((planner, request)) = event.request_owner() {
@@ -448,17 +448,10 @@ impl NodeTurns {
 }
 
 impl Snapshot {
-    /// Both SQL replay and the live reducer call this before retaining the
-    /// event. The checkpoint contains executions, never cached event offsets.
-    pub(crate) fn project_turn(&mut self, event: &EventKind) {
-        self.node_turns
-            .append(&self.events, event, &self.executions);
-    }
-
     /// A request is scoped to a Run and input family. A branch edit, later
     /// execution or replay must never free its ID for a second submission.
     pub(crate) fn recorded_input(&self, planner: bool, request: &str) -> Result<Option<&Event>, String> {
-        let requests = if planner { &self.node_turns.planner_requests } else { &self.node_turns.node_requests };
+        let requests = if planner { &self.indexes.node_turns.planner_requests } else { &self.indexes.node_turns.node_requests };
         let Some(position) = requests.get(request) else { return Ok(None) };
         let event = position.and_then(|i| self.events.get(i))
             .filter(|event| event.kind.request_owner() == Some((planner, request)))
@@ -468,15 +461,15 @@ impl Snapshot {
 
     /// A binding and Started are adjacent in one admission transaction.
     pub(crate) fn turn_admission(&self, id: &str) -> Option<(&Event, &Event)> {
-        let index = self.node_turns.attempts.get(id)?.binding;
+        let index = self.indexes.node_turns.attempts.get(id)?.binding;
         let start = self.events.get(index + 1)?;
         matches!(&start.kind, EventKind::Started { execution, .. } if execution.id == id)
             .then_some((self.events.get(index)?, start))
     }
 
     pub(crate) fn turn_input(&self, id: &str) -> Option<DispatchInput<'_>> {
-        let attempt = self.node_turns.attempts.get(id)?;
-        let turn = self.node_turns.turns.get(&attempt.turn_id)?;
+        let attempt = self.indexes.node_turns.attempts.get(id)?;
+        let turn = self.indexes.node_turns.turns.get(&attempt.turn_id)?;
         let EventKind::NodeInputBound {
             turn_id,
             channel,
@@ -509,7 +502,7 @@ impl Snapshot {
         // Authorization must survive a Delivered decision. opening_claim()
         // deliberately returns nothing once the launch has been consumed.
         let native = turn.saved_call.is_some() || (self.direct_origin() == Some(DirectOrigin::HomePrepared)
-            && self.executions.first().and_then(|first| self.node_turns.attempts.get(&first.id))
+            && self.executions.first().and_then(|first| self.indexes.node_turns.attempts.get(&first.id))
                 .is_some_and(|first| first.turn_id == *turn_id));
         Some(DispatchInput {
             turn_id: *turn_id,
@@ -536,7 +529,7 @@ impl Snapshot {
             return Some((claim, None));
         };
         while let Some(next) = self.next_input(owner) { owner = next; }
-        match self.node_turns.delivery(&owner.id) {
+        match self.indexes.node_turns.delivery(&owner.id) {
             Some(InputDelivery::Delivered | InputDelivery::Completed) => None,
             _ => Some((claim, Some(owner))),
         }
@@ -545,7 +538,7 @@ impl Snapshot {
     /// Follow the original queue claim, including retries that reference
     /// the immutable turn without taking its messages a second time.
     pub(crate) fn prepared_call(&self, node: &str) -> Option<(&str, &str, Option<&Execution>)> {
-        let position = *self.node_turns.prepared_calls.get(node)?;
+        let position = *self.indexes.node_turns.prepared_calls.get(node)?;
         let event = self.events.get(position)?;
         let EventKind::Invalidated {
             prepared_session: Some(session), request_id: Some(ticket), target, ..
@@ -556,13 +549,13 @@ impl Snapshot {
             return Some((session, ticket, None));
         }
         let owner = self.latest_attempt(node)?;
-        let turn = self.node_turns.owned(&owner.id)?;
+        let turn = self.indexes.node_turns.owned(&owner.id)?;
         if matches!(turn.delivery, InputDelivery::Completed | InputDelivery::Delivered) { return None; }
         (turn.saved_call == Some(position)).then_some((session, ticket, Some(owner)))
     }
 
     pub(crate) fn deferred_seal(&self, id: &str) -> Result<Option<&[u8; 20]>, String> {
-        let Some(InputDelivery::Deferred { decision }) = self.node_turns.delivery(id) else {
+        let Some(InputDelivery::Deferred { decision }) = self.indexes.node_turns.delivery(id) else {
             return Ok(None);
         };
         match self.events.get(*decision).map(|e| &e.kind) {
@@ -576,17 +569,17 @@ impl Snapshot {
 
     pub(crate) fn turn_execution(&self, id: &str) -> Option<&Execution> {
         self.executions
-            .get(*self.node_turns.positions.get(id)?)
+            .get(*self.indexes.node_turns.positions.get(id)?)
             .filter(|e| e.id == id)
     }
 
     pub(crate) fn active_input(&self, previous: &Execution) -> Result<Option<&Execution>, String> {
-        self.node_turns.check()?;
-        let Some(id) = self.node_turns.active.get(&previous.session_id) else {
+        self.indexes.node_turns.check()?;
+        let Some(id) = self.indexes.node_turns.active.get(&previous.session_id) else {
             return Ok(None);
         };
         if self
-            .node_turns
+            .indexes.node_turns
             .continuations
             .get(&previous.id)
             .unwrap_or(&previous.id)
@@ -607,7 +600,7 @@ impl Snapshot {
     }
 
     pub(crate) fn next_input(&self, owner: &Execution) -> Option<&Execution> {
-        let next = self.node_turns.attempts.get(&owner.id)?.next.as_deref()?;
+        let next = self.indexes.node_turns.attempts.get(&owner.id)?.next.as_deref()?;
         self.turn_execution(next)
     }
 }

@@ -1,9 +1,13 @@
 //! Immutable DAG planning. Repository identity, executable paths and probe
 //! ownership are facts provided by the executor. No filesystem or event writes.
-use crate::model::RunPhase;
-use super::{
-    batch, prioritize, Decision, DependencyIndex, DispatchMode, EventKind, Node, Snapshot,
-};
+mod ready;
+pub(crate) use ready::{decide_pending, Decision};
+pub(super) use ready::prioritize;
+#[cfg(test)]
+pub(super) use ready::decide;
+use crate::compiler::DependencyIndex;
+use crate::model::{EventKind, Node, RunPhase, Snapshot};
+use super::{batch, DispatchMode};
 use std::collections::BTreeSet;
 
 type Ids = BTreeSet<String>;
@@ -125,7 +129,7 @@ pub(crate) fn terminals(
         || state.executions.iter().any(|e| e.status == "running")
         || state.paused
         || state.stop_requested
-        || !state.pending_feedback.is_empty()
+        || !state.feedback.pending.is_empty()
         || mode == DispatchMode::DeferPublication
     {
         return Terminals::Wait;

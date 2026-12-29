@@ -183,7 +183,7 @@ fn cleanup_uses_physical_source_parent_and_preserves_alias_parent_workspaces() {
     fs::create_dir(&alias_parent).unwrap();
     let alias = alias_parent.join("source-alias");
     crate::path_safety::directory_link(&source, &alias);
-    runtime.state.config.as_mut().unwrap().repository = alias.to_string_lossy().into();
+    runtime.state.direct.as_mut().unwrap().config.repository = alias.to_string_lossy().into();
     let actual = temp
         .path()
         .join(".pi-n-worktrees")
@@ -629,7 +629,7 @@ fn check_publication_reclaims_shadow(git: bool) {
     assert_eq!(runtime.state.phase, "completed");
     // A launchable result owns its code snapshot until the Run is deleted.
     let pinned = git && !cfg!(feature = "fixture");
-    assert_eq!(runtime.state.published_result.is_some(), pinned);
+    assert_eq!(runtime.state.published.result.is_some(), pinned);
     assert_eq!(runtime.shadow_reclaimable(&source).unwrap(), !pinned);
     runtime.reclaim_shadow(&source).unwrap();
     if pinned {
@@ -708,12 +708,18 @@ fn completed_runs_release_only_snapshots_with_no_pending_downstream() {
     // A Graph Run that completed without publishing keeps its only copy.
     runtime.state.phase = "completed".into();
     assert!(!runtime.shadow_reclaimable(&source).unwrap());
-    // Serial must not reclaim a Graph snapshot on the same source, including
-    // when old persisted state happens to carry a publication head.
-    runtime.state.entry = crate::model::RunEntry::Direct { origin: crate::model::DirectOrigin::Standalone };
-    runtime.state.published_head = Some("legacy-head".into());
-    assert!(!runtime.shadow_reclaimable(&source).unwrap());
-    runtime.reclaim_shadow(&source).unwrap();
+    // A Direct Run cannot reclaim another Run's graph snapshot, even if
+    // its projection carries an unrelated publication head.
+    let mut direct = runtime.open_run("").unwrap();
+    direct.open_direct_fixture("work".into(), runtime.state.config.clone().unwrap(), None).unwrap();
+    let task = direct.jobs().unwrap().remove(0);
+    direct.finish(&task.execution, Ok((String::new(), "done".into()))).unwrap();
+    assert!(direct.jobs().unwrap().is_empty());
+    assert_eq!(direct.state.phase, "completed");
+    assert_direct_slot(&direct.state, "work");
+    direct.state.published.head = Some("unrelated-head".into());
+    assert!(!direct.shadow_reclaimable(&source).unwrap());
+    direct.reclaim_shadow(&source).unwrap();
     assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_some());
 }
 

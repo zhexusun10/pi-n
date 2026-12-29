@@ -114,6 +114,7 @@ fn open_service(request: &Request) -> Result<Arc<Service>, String> {
         .map_err(|_| "ACP Compile is already initialized")?;
     let mut runtime = Runtime::open(&root)?;
     crate::native::check_retired_leases(&root)?;
+    runtime.recover_on_startup()?;
     runtime.review_output = Some(planner_output);
     let service = Arc::new(Service {
         runtime: Mutex::new(runtime),

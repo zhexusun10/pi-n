@@ -45,7 +45,7 @@ impl Snapshot {
     }
 
     pub(crate) fn path_is_running(&self, path: &Path) -> bool {
-        self.result_execution.as_ref().is_some_and(|e| {
+        self.published.execution.as_ref().is_some_and(|e| {
             e.status == "running"
                 && e.input
                     .layout

@@ -105,7 +105,7 @@ fn check_edited_reviewer_receipt(delivered: bool) {
     if delivered {
         assert!(rt.state.nodes["a"].pending_messages.is_empty());
         assert_eq!(rt.state.nodes["a"].status, "completed");
-        assert_eq!(rt.state.node_turns.delivery(&repair.execution.id), Some(&InputDelivery::Delivered));
+        assert_eq!(rt.state.indexes.node_turns.delivery(&repair.execution.id), Some(&InputDelivery::Delivered));
     } else {
         let next = rt.jobs().unwrap().remove(0);
         assert_eq!(next.execution.node, "a");
@@ -143,7 +143,7 @@ fn feedback_interruption_before_prepared_preserves_queued_text_and_image() {
     assert_eq!(worker.images.as_deref(), Some(std::slice::from_ref(&image)));
     finish_shared(&mut rt, &children[0], "please fix\n<FEEDBACK>");
     assert!(rt.jobs().unwrap().is_empty());
-    assert_eq!(rt.state.pending_feedback.len(), 1);
+    assert_eq!(rt.state.feedback.pending.len(), 1);
     // The sibling's checkout was stopped before Prepared or any model activity.
     rt.finish(&worker.execution, Err("stopped during preparation".into()))
         .unwrap();
@@ -207,7 +207,7 @@ fn withdrawing_the_only_review_does_not_restart_an_unchanged_completed_sibling()
     assert_eq!(rt.state.nodes["worker"].status, "dirty", "preview must not commit");
     rt.revise_graph(plan, PlanningSummary::default()).unwrap();
     rt.state = rt.store.load(&rt.state.run_id).unwrap();
-    assert!(rt.state.feedback_counts.is_empty());
+    assert!(rt.state.feedback.counts.is_empty());
     assert_eq!(rt.state.nodes["a"].status, "completed");
     assert!(rt.state.nodes["a"].feedback_inputs.is_empty());
     let next = rt.jobs().unwrap();

@@ -224,6 +224,12 @@ fn direct_rejects_second_opening_stale_owner_and_compile_events() {
     assert!(store.append(&mut stale, opening()).is_err());
     assert!(store.append(&mut stale, approval.clone()).is_err());
     assert!(store.append(&mut state, approval.clone()).is_err());
+    let mut projection = state.clone();
+    crate::model::apply(&mut projection, &Event {
+        sequence: state.event_cursor() + 1, timestamp: 1, kind: approval.clone()
+    });
+    assert_eq!(projection.event_cursor(), state.event_cursor());
+    assert!(projection.is_direct() && !projection.approved());
     assert!(store.append(&mut state, EventKind::Rejected).is_err());
     assert_eq!(store.load("direct").unwrap().events.len(), 1);
     store.save_checkpoint(&state, false);

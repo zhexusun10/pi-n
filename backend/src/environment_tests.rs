@@ -942,7 +942,7 @@ fn shared_batch_cannot_launch_an_older_private_result() {
         .emit(EventKind::PublicationCompleted { head })
         .unwrap();
     runtime.jobs().unwrap();
-    assert!(runtime.state.published_result.is_some());
+    assert!(runtime.state.published.result.is_some());
     let shadow = workspace::shadow_repo_dir(&source).unwrap();
     assert!(runtime.store.is_shadow_repo_referenced(&shadow).unwrap());
     runtime.reclaim_shadow(&source).unwrap();
@@ -966,7 +966,7 @@ fn shared_batch_cannot_launch_an_older_private_result() {
     };
     assert!(error.contains("source"), "{error}");
     assert!(
-        runtime.state.result_execution.is_none(),
+        runtime.state.published.execution.is_none(),
         "refuse before reserving a result launch"
     );
     assert!(runtime
@@ -1002,7 +1002,7 @@ fn batch_business_result_republishes_code_and_remains_launchable_after_restart()
             |_| Err("unexpected publication conflict".into()),
         )
         .unwrap();
-        if runtime.state.result_execution.is_some() {
+        if runtime.state.published.execution.is_some() {
             // Accept an unchanged prior publication in another private entry,
             // but still reject unrecorded mutations of that sealed project.
             let sibling = Path::new(job.inputs.last().unwrap().1.layout.as_deref().unwrap());
@@ -1063,11 +1063,12 @@ fn batch_business_result_republishes_code_and_remains_launchable_after_restart()
         let outcome = crate::runtime::perform_result(&job, &control, |input|
             runtime.emit(EventKind::ResultExecutionPrepared { input }));
         runtime.finish_result(&job, &control, outcome).unwrap();
-        let result_head = runtime.state.result_execution.as_ref().unwrap()
+        let result_head = runtime.state.published.execution.as_ref().unwrap()
             .result.as_ref().unwrap().code_ref.clone();
         let root = runtime.root.clone();
         drop(runtime);
         runtime = Runtime::open(&root).unwrap();
+        runtime.recover_on_startup().unwrap();
         runtime.resume_scheduling().unwrap();
         assert!(runtime.jobs().unwrap().is_empty());
         assert_eq!(runtime.state.phase, "publishing");
@@ -1079,6 +1080,7 @@ fn batch_business_result_republishes_code_and_remains_launchable_after_restart()
 
         drop(runtime);
         runtime = Runtime::open(&root).unwrap();
+        runtime.recover_on_startup().unwrap();
         assert_eq!(runtime.state.phase, "publication_failed");
         runtime.retry_publication().unwrap();
         assert_eq!(runtime.state.publication.as_ref().unwrap().heads, [result_head]);
@@ -2003,7 +2005,7 @@ fs.writeFileSync(process.env.GTEST_STATE+'/.cache/runtime','cache should not for
     runtime
         .emit(EventKind::PublicationCompleted { head })
         .unwrap();
-    assert!(runtime.state.published_result.is_some());
+    assert!(runtime.state.published.result.is_some());
     assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.phase, "completed");
     assert!(
@@ -2127,6 +2129,7 @@ fn compile_audit_retry_transient_admission_error() {
     let root = rt.root.clone();
     drop(rt);
     let mut rt = Runtime::open(&root).unwrap();
+    rt.recover_on_startup().unwrap();
     assert!(rt.state.executions.is_empty());
     assert!(rt.state.can_resume());
     assert!(rt.state.can_resume_node("A"));
@@ -2452,7 +2455,7 @@ if (!process.env.GTEST_STATE) {
     run(&mut runtime, &b);
     history(&runtime, &b, "REVIEW PRIVATE HISTORY");
     let b0 = runtime.state.executions[1].result.clone().unwrap();
-    assert_eq!(runtime.state.pending_feedback.len(), 1);
+    assert_eq!(runtime.state.feedback.pending.len(), 1);
     assert!(
         runtime.jobs().unwrap().is_empty(),
         "private feedback waits for batch delivery"
@@ -2507,7 +2510,7 @@ if (!process.env.GTEST_STATE) {
     .unwrap();
     assert!(history.contains("REVIEW PRIVATE HISTORY"));
     assert!(!history.contains("OWNER PRIVATE HISTORY"));
-    assert_eq!(runtime.state.feedback_counts["B->A"], 1);
+    assert_eq!(runtime.state.feedback.counts["B->A"], 1);
 }
 
 #[cfg(feature = "fixture")]
@@ -2553,7 +2556,7 @@ fn stale_result_events_do_not_advance_current_aliases_or_stop_a_new_generation()
         .unwrap();
     assert_eq!(runtime.state.nodes["A"].result.as_ref().unwrap(), &next);
     assert_eq!(
-        runtime.state.result_execution.as_ref().unwrap().args,
+        runtime.state.published.execution.as_ref().unwrap().args,
         vec!["entry-arg"]
     );
     assert_eq!(
@@ -2696,7 +2699,7 @@ fn snapshot_then_transaction_failure_never_commits_half_a_composite_result() {
     assert!(runtime.state.nodes["A"].result.is_none());
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
     assert!(replay.executions[0].result.is_none());
-    assert!(replay.pending_feedback.is_empty());
+    assert!(replay.feedback.pending.is_empty());
     assert!(Environments::new(&root, &runtime.state.run_id, &policy())
         .unwrap()
         .load_record(&job.execution.id, "after")
@@ -2704,7 +2707,8 @@ fn snapshot_then_transaction_failure_never_commits_half_a_composite_result() {
     drop(db);
     let run = runtime.state.run_id.clone();
     drop(runtime);
-    let recovered = Runtime::open(&root).unwrap();
+    let mut recovered = Runtime::open(&root).unwrap();
+    recovered.recover_on_startup().unwrap();
     assert_eq!(recovered.state.run_id, run);
     assert_eq!(recovered.state.nodes["A"].status, "failed");
     assert!(recovered.state.executions[0].result.is_none());
@@ -2735,6 +2739,7 @@ if (name === 'A') {
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     assert!(runtime.state.can_resume_interrupted());
     runtime.pause(false).unwrap();
     let a_retry = runtime.jobs().unwrap().remove(0);
@@ -2760,6 +2765,7 @@ if (name === 'A') {
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     assert!(runtime.state.can_resume_interrupted());
     runtime.pause(false).unwrap();
     let b_retry = runtime.jobs().unwrap().remove(0);

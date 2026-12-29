@@ -873,7 +873,7 @@ fn exhausted_feedback_continues_downstream_without_rework_or_text_injection() {
             )
             .unwrap()
             .unwrap();
-        let counts = runtime.state.feedback_counts.clone();
+        let counts = runtime.state.feedback.counts.clone();
         let event_count = runtime.state.events.len();
         let frontend_head = runtime.state.nodes["frontend"].head.clone();
         runtime.apply_feedback(&from, &final_output).unwrap();
@@ -882,11 +882,11 @@ fn exhausted_feedback_continues_downstream_without_rework_or_text_injection() {
         assert_eq!(runtime.state.nodes["frontend"].head, frontend_head);
         assert_eq!(runtime.state.nodes["frontend"].status, "completed");
         assert_eq!(runtime.state.nodes["backend"].status, "completed");
-        assert_eq!(runtime.state.feedback_counts, counts);
+        assert_eq!(runtime.state.feedback.counts, counts);
         assert_eq!(
             runtime
                 .state
-                .feedback_counts
+                .feedback.counts
                 .get("review->frontend")
                 .copied()
                 .unwrap_or(0),
@@ -940,7 +940,7 @@ fn exhausted_feedback_continues_downstream_without_rework_or_text_injection() {
                 )
                 .unwrap();
         }
-        assert_eq!(runtime.state.feedback_counts, counts);
+        assert_eq!(runtime.state.feedback.counts, counts);
         assert_eq!(
             runtime
                 .state
@@ -1011,7 +1011,7 @@ fn exhausted_feedback_does_not_wait_for_running_siblings() {
     assert_eq!(consumer.task, "consumer");
     assert_eq!(runtime.state.nodes["owner"].status, "completed");
     assert_eq!(runtime.state.nodes["related"].status, "running");
-    assert!(runtime.state.feedback_counts.is_empty());
+    assert!(runtime.state.feedback.counts.is_empty());
 }
 
 #[test]
@@ -1074,7 +1074,7 @@ fn acceptance_at_exhausted_budget_is_not_a_skipped_feedback_warning() {
     finish_wave(&mut runtime, "<ACCEPT>");
     finish_wave(&mut runtime, "Summary\n<ACCEPT>");
     assert_eq!(runtime.state.nodes["review"].status, "completed");
-    assert!(runtime.state.feedback_counts.is_empty());
+    assert!(runtime.state.feedback.counts.is_empty());
     assert!(!runtime
         .state
         .events
@@ -1309,8 +1309,12 @@ fn sqlite_replay_restores_state_and_crash_marks_running_attempt_failed() {
         serde_json::to_value(&runtime.state).unwrap(),
         serde_json::to_value(replay).unwrap()
     );
+    let expected = serde_json::to_value(&runtime.state).unwrap();
     drop(runtime);
-    let recovered = Runtime::open(temp.path()).unwrap();
+    let mut recovered = Runtime::open(temp.path()).unwrap();
+    assert_eq!(serde_json::to_value(&recovered.state).unwrap(), expected);
+    assert_eq!(serde_json::to_value(recovered.store.load(&recovered.state.run_id).unwrap()).unwrap(), expected);
+    recovered.recover_on_startup().unwrap();
     assert!(recovered.state.paused);
     assert_eq!(recovered.state.nodes["spec"].status, "failed");
     assert_eq!(recovered.state.executions[0].status, "failed");

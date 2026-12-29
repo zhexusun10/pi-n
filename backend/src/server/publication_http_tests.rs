@@ -211,7 +211,7 @@ fn assert_outcome(
     if matches!(cut, Cut::Installed | Cut::Completed | Cut::CompletionOnly) {
         assert_eq!(state.phase, RunPhase::Completed);
         assert_eq!(completions, [result]);
-        assert_eq!(state.published_head.as_deref(), Some(result));
+        assert_eq!(state.published.head.as_deref(), Some(result));
         assert_eq!(outbox, [(state.event_cursor(), Some("completed".into()))]);
         if cut != Cut::Completed {
             assert!(matches!(
@@ -237,7 +237,7 @@ fn assert_outcome(
         assert!(outbox.is_empty());
     } else {
         assert_eq!(state.phase, RunPhase::PublicationFailed);
-        assert!(completions.is_empty() && state.published_head.is_none());
+        assert!(completions.is_empty() && state.published.head.is_none());
         let error = state.publication.as_ref().unwrap().error.as_deref().unwrap();
         assert!(error.contains("unknown") && error.contains("verify"), "{error}");
         assert!(outbox.is_empty());
@@ -245,6 +245,10 @@ fn assert_outcome(
 }
 
 fn restart(cut: Cut) {
+    restart_with_selection(cut, false);
+}
+
+fn restart_with_selection(cut: Cut, selected_first: bool) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("runtime");
     let service = service_responsiveness_tests::primary(&root);
@@ -320,7 +324,7 @@ fn restart(cut: Cut) {
             before.events.last().unwrap().kind,
             EventKind::PublicationStarted { .. }
         ));
-        assert!(before.published_head.is_none());
+        assert!(before.published.head.is_none());
         assert!(!before
             .events
             .iter()
@@ -367,9 +371,11 @@ fn restart(cut: Cut) {
     if cut == Cut::Installed {
         // Fail the first cold recovery too, now on the final Settled
         // candidate. Neither event, nor the outbox replacement may escape.
-        let failed = Runtime::open(&root)
-            .err()
-            .expect("recovery transaction should fail");
+        let mut replay = Runtime::open(&root).unwrap();
+        assert_eq!(replay.state.event_cursor(), cursor);
+        assert_eq!(turns(&db, run), queue);
+        let failed = replay.recover_on_startup().expect_err("recovery transaction should fail");
+        drop(replay);
         assert!(failed.contains("offline after installation"), "{failed}");
         assert_eq!(
             history_reader(&root).unwrap().load(run).unwrap().event_cursor(),
@@ -380,11 +386,33 @@ fn restart(cut: Cut) {
         db.execute_batch("DROP TRIGGER offline").unwrap();
     }
     let mut evidence = None;
-    for _ in 0..2 {
-        let reopened = service_responsiveness_tests::primary(&root);
+    for selected in [selected_first, !selected_first] {
+        let at_start = history_reader(&root).unwrap().load(run).unwrap().event_cursor();
+        let reopened = if selected {
+            // A selected Run is recovered before registering the live producer.
+            let mut runtime = Runtime::open(&root).unwrap();
+            assert_eq!(runtime.state.run_id, *run);
+            assert_eq!(runtime.state.event_cursor(), at_start);
+            assert_eq!(runtime.store.load(run).unwrap().event_cursor(), at_start);
+            runtime.recover_on_startup().unwrap();
+            let service = Arc::new(Service {
+                runtime: Mutex::new(runtime),
+                driving: AtomicBool::new(false),
+                drive_signal: (Mutex::new(0), Condvar::new()),
+                planning: AtomicBool::new(false),
+                extension: root.join("unused.ts"),
+            });
+            register_primary(&service).unwrap();
+            service
+        } else {
+            service_responsiveness_tests::primary(&root)
+        };
         assert_ne!(receipt_owner(&reopened).unwrap().epoch(), epoch);
-        // Run the watcher's startup recovery without starting a consumer.
+        // The watcher owns old candidates before any lazy Run can be selected.
         ambient_hooks::internal::recover(&reopened.runtime.lock().unwrap().store, &root).unwrap();
+        let owner = service_for_run(&reopened, run, false).unwrap();
+        assert_eq!(Arc::ptr_eq(&owner, &reopened), selected);
+        assert!(!owner.driving.load(Ordering::SeqCst));
         let cursor_before_read = history_reader(&root).unwrap().load(run).unwrap().event_cursor();
         let status = receipt(&reopened, &token);
         assert_eq!(status["state"], "completed");
@@ -397,8 +425,20 @@ fn restart(cut: Cut) {
             history_reader(&root).unwrap().load(run).unwrap().event_cursor(),
             cursor_before_read
         );
+        if !selected {
+            assert_eq!(cursor_before_read, at_start);
+            let raw = response(post(&reopened, "snapshot", json!({"runId":run}), None), 200);
+            assert_eq!(raw["eventCursor"], at_start);
+            assert_eq!(history_reader(&root).unwrap().load(run).unwrap().event_cursor(), at_start);
+            let load = format!("{}:{}:{}", receipt_owner(&reopened).unwrap().epoch(), now(), Uuid::new_v4());
+            response(post(&reopened, "load_run", json!({"runId":run}), Some(&load)), 200);
+        }
+        let recovered = owner.runtime.lock().unwrap().state.event_cursor();
         let snapshot = response(post(&reopened, "snapshot", json!({"runId":run}), None), 200);
         let state = history_reader(&root).unwrap().load(run).unwrap();
+        assert_eq!(state.event_cursor(), recovered);
+        assert!(owner.runtime.lock().unwrap().store.producer.is_some());
+        assert!(!owner.driving.load(Ordering::SeqCst));
         assert_eq!(snapshot["runId"], *run);
         assert_eq!(snapshot["phase"], state.phase.to_string());
         let outbox = turns(&db, run);
@@ -433,6 +473,13 @@ fn restart(cut: Cut) {
             assert_eq!(previous, &observed);
         }
         evidence = Some(observed);
+    }
+}
+
+#[test]
+fn selected_startup_and_later_lazy_selection_keep_the_same_publication_seal() {
+    for cut in [Cut::NoJournal, Cut::Installed] {
+        restart_with_selection(cut, true);
     }
 }
 

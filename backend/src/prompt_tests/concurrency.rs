@@ -402,7 +402,7 @@ fn feedback_drains_its_component_then_exhaustion_releases_consumers() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "Timed out waiting for {label}: phase={}, driving={}, nodes={nodes:?}, executions={executions:?}, feedback={:?}",
-                state.phase, service.driving.load(Ordering::SeqCst), state.feedback_counts
+                state.phase, service.driving.load(Ordering::SeqCst), state.feedback.counts
             );
             thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -562,7 +562,7 @@ if (task.startsWith('review')) {
     let first = repaired.executions.iter().find(|e| e.node == "related").unwrap();
     assert_eq!(first.status, "failed");
     fs::write(&release, "release").unwrap();
-    assert_eq!(repaired.feedback_counts.get("review->owner"), Some(&1));
+    assert_eq!(repaired.feedback.counts.get("review->owner"), Some(&1));
     fs::write(&release_related, "release").unwrap();
     wait_for_state(
         &service,
@@ -618,7 +618,7 @@ if (task.startsWith('review')) {
     );
     assert_eq!(consumers[0].status, "completed");
     assert_eq!(runtime.state.nodes["review"].status, "completed");
-    assert_eq!(runtime.state.feedback_counts.get("review->owner"), Some(&1));
+    assert_eq!(runtime.state.feedback.counts.get("review->owner"), Some(&1));
     let skipped = runtime.state.events.iter().find(|event| matches!(&event.kind,
         EventKind::FeedbackExhausted { from, to, count: 1, limit: 1, .. } if from == "review" && to == "owner"
     )).expect("exhaustion must be recorded, not accepted or failed");

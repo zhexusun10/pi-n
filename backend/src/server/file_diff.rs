@@ -61,11 +61,7 @@ fn build_diff_context(state: &Snapshot, store_root: PathBuf) -> FileDiffContext 
 
 fn scoped_diff_context(state: &Snapshot, store_root: PathBuf, scope: Option<&[String]>) -> FileDiffContext {
     let history = ChangeHistory::capture(state, scope);
-    let repository = state
-        .config
-        .as_ref()
-        .map(|config| PathBuf::from(&config.repository))
-        .unwrap_or_default();
+    let repository = state.repository().map(PathBuf::from).unwrap_or_default();
     let has_store_db = store_root.join("events.sqlite").is_file();
     FileDiffContext {
         run_id: state.run_id.clone(),
@@ -795,6 +791,23 @@ mod tests {
     use std::{fs, process::Command};
     use tempfile::TempDir;
 
+    fn direct_state(run: &str, repo: &Path) -> Snapshot {
+        Snapshot {
+            run_id: run.to_owned(),
+            lifecycle: crate::model::RunState::direct_fixture("running"),
+            direct: Some(crate::model::DirectState {
+                config: crate::model::DirectConfig {
+                    repository: repo.to_string_lossy().into_owned(),
+                    model: "test".into(),
+                    ..Default::default()
+                },
+            }),
+            isolated_workspaces: Some(false),
+            nodes: [("task".into(), Default::default())].into(),
+            ..Default::default()
+        }
+    }
+
     fn git_commit(repo: &Path, file: &str, content: &str, msg: &str) -> String {
         fs::write(repo.join(file), content).unwrap();
         let add = Command::new("git")
@@ -901,9 +914,8 @@ mod tests {
         fs::write(repo.join("pending.txt"), "unrelated pending edit\n").unwrap();
         fs::write(repo.join("unknown.txt"), "unrelated new file\n").unwrap();
         let context = build_diff_context(&Snapshot {
-            run_id: run.clone(), executions: vec![exec],
-            config: Some(serde_json::from_value(serde_json::json!({ "repository": work, "model": "test" })).unwrap()),
-            ..Default::default()
+            executions: vec![exec],
+            ..direct_state(&run, &repo)
         }, temp.path().into());
         let ids = [String::from("direct")];
         for scope in [None, Some(ids.as_slice())] {
@@ -958,7 +970,7 @@ mod tests {
         crate::file_changes::persist_run(temp.path(), &run).unwrap();
         crate::file_changes::invalidate_run(&run);
         let context = build_diff_context(&Snapshot {
-            run_id: run.clone(), lifecycle: crate::model::RunState::direct_fixture("running"), executions, ..Default::default()
+            executions, ..direct_state(&run, &repo)
         }, temp.path().into());
         let selected = ["exec-3".into(), "exec-1".into()];
         for (scope, expected) in [(None, vec!["first", "second", "third"]), (Some(selected.as_slice()), vec!["first", "third"])] {
@@ -990,11 +1002,7 @@ mod tests {
         changes::record_direct_snapshot_start(&run, &exec, work, None);
         git(&["worktree", "add", "--detach", ".tmp/ci fix", "HEAD"]);
         let path = ".tmp/ci fix/app.txt";
-        let config = serde_json::from_value(json!({"repository":work,"model":"test"})).unwrap();
-        let state = Snapshot {
-            run_id: run.clone(), lifecycle: crate::model::RunState::direct_fixture("running"), config: Some(config),
-            ..Default::default()
-        };
+        let state = direct_state(&run, &repo);
         // A pending tool has a path but no post-execution measurement yet.
         let pending = json!({"type":"tool_execution_start", "toolCallId":"edit",
                              "toolName":"edit", "args":{"path":path}});
@@ -1067,13 +1075,7 @@ mod tests {
         let data = TempDir::new().unwrap();
         let store = Store::open(&data.path().join("events.sqlite")).unwrap();
         let run = uuid::Uuid::new_v4().to_string();
-        let mut state = Snapshot {
-            run_id: run.clone(),
-            lifecycle: crate::model::RunState::direct_fixture("running"),
-            config: Some(serde_json::from_value(json!({"repository":root, "model":"test"})).unwrap()),
-            nodes: [("task".into(), Default::default())].into_iter().collect(),
-            ..Default::default()
-        };
+        let mut state = direct_state(&run, &root);
         let execution = serde_json::from_value(json!({
             "id":"exec", "node":"task", "revision":1, "attempt":1, "sessionId":"s",
             "startedAt":1, "worktree":root, "before":"", "status":"running"
@@ -1183,14 +1185,7 @@ mod tests {
         let data = TempDir::new().unwrap();
         let store = Store::open(&data.path().join("events.sqlite")).unwrap();
 
-        let make_serial = |run_id: &str| Snapshot {
-            run_id: run_id.to_owned(),
-            isolated_workspaces: Some(false),
-            lifecycle: crate::model::RunState::direct_fixture("running"),
-            config: Some(serde_json::from_value(json!({"repository":root, "model":"test"})).unwrap()),
-            nodes: [("task".into(), Default::default())].into_iter().collect(),
-            ..Default::default()
-        };
+        let make_serial = |run_id: &str| direct_state(run_id, &root);
         let make_exec = |id: &str| {
             serde_json::from_value(json!({
                 "id":id, "node":"task", "revision":1, "attempt":1, "sessionId":id,
@@ -1310,14 +1305,7 @@ mod tests {
         crate::workspace::git(&root, &["init", "-q"]).unwrap();
         let store = Store::open(&data.join("events.sqlite")).unwrap();
 
-        let make_serial = |run_id: &str| Snapshot {
-            run_id: run_id.to_owned(),
-            isolated_workspaces: Some(false),
-            lifecycle: crate::model::RunState::direct_fixture("running"),
-            config: Some(serde_json::from_value(json!({"repository":root, "model":"test"})).unwrap()),
-            nodes: [("task".into(), Default::default())].into_iter().collect(),
-            ..Default::default()
-        };
+        let make_serial = |run_id: &str| direct_state(run_id, &root);
 
         // 1. An isolated worktree under `.pi-n` does not overlap the direct root.
         let run_solo = uuid::Uuid::new_v4().to_string();
@@ -1456,12 +1444,11 @@ mod tests {
         let path = root.join("notes.txt");
         let mut evidence = ToolEvidence::default();
         let mut state = Snapshot {
-            run_id: uuid::Uuid::new_v4().to_string(),
             executions: vec![serde_json::from_value(serde_json::json!({
                 "id":"exec", "node":"task", "revision":1, "attempt":1, "sessionId":"s",
                 "startedAt":1, "worktree":root, "before":"", "status":"running"
             })).unwrap()],
-            ..Default::default()
+            ..direct_state(&uuid::Uuid::new_v4().to_string(), root)
         };
         fs::write(&path, "user's original\n").unwrap();
         for (id, contents) in [
@@ -1525,13 +1512,11 @@ mod tests {
         let end = json!({"type":"tool_execution_end", "toolName":"bash", "toolCallId":"large",
             (FIELD):observation, "piNFileCoverageIncomplete":true});
         let mut state = Snapshot {
-            run_id: uuid::Uuid::new_v4().to_string(),
-            config: Some(serde_json::from_value(json!({"repository":root, "model":"test"})).unwrap()),
             executions: vec![serde_json::from_value(json!({
                 "id":"exec", "node":"task", "revision":1, "attempt":1, "sessionId":"s",
                 "startedAt":1, "worktree":root, "before":"", "status":"running"
             })).unwrap()],
-            ..Default::default()
+            ..direct_state(&uuid::Uuid::new_v4().to_string(), root)
         };
         let preview = |state: &Snapshot| {
             let context = build_diff_context(state, root.into());
@@ -1593,9 +1578,8 @@ mod tests {
             }).collect();
         let context = build_diff_context(
             &Snapshot {
-                run_id: uuid::Uuid::new_v4().to_string(),
                 executions,
-                ..Default::default()
+                ..direct_state(&uuid::Uuid::new_v4().to_string(), root)
             },
             root.into(),
         );
@@ -1631,12 +1615,11 @@ mod tests {
         let work = repo.to_str().unwrap();
         let run = uuid::Uuid::new_v4().to_string();
         let mut state = Snapshot {
-            run_id: run.clone(),
             executions: vec![serde_json::from_value(serde_json::json!({
                 "id": "exec", "node": "task", "revision": 1, "attempt": 1, "sessionId": "s",
                 "startedAt": 1, "worktree": work, "before": "", "status": "running"
             })).unwrap()],
-            ..Default::default()
+            ..direct_state(&run, &repo)
         };
         let mut evidence = ToolEvidence::default();
         let mut measured_event = |id: &str, content: &str| {

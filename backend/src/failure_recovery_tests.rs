@@ -43,6 +43,7 @@ fn user_pause_resume_keeps_attempt_number_across_restarts() {
                     let root = runtime.root.clone();
                     drop(runtime);
                     runtime = Runtime::open(&root).unwrap();
+                    runtime.recover_on_startup().unwrap();
                     if run_wide {
                         runtime.pause(false).unwrap();
                     } else {
@@ -227,16 +228,61 @@ fn targeted_continue_retries_only_the_selected_failure_even_with_another_writer(
 }
 
 fn direct_run(images: Option<Vec<ImageAttachment>>) -> (TempDir, Runtime) {
-    let graph = single();
-    let (temp, _, mut runtime, config) = runtime_fixture(false, &graph);
-    runtime.open_direct_fixture(graph.nodes[0].task.clone(), config, images).unwrap();
+    let (temp, _, mut runtime, config) = runtime_project(false);
+    runtime.open_direct_fixture(OPENING_TEXT.into(), config, images).unwrap();
     (temp, runtime)
 }
 
 fn restart_direct(runtime: Runtime) -> Runtime {
     let root = runtime.root.clone();
+    let run = runtime.state.run_id.clone();
+    let cursor = runtime.state.event_cursor();
+    let phase = runtime.state.phase;
+    let attempts = runtime.state.executions.len();
     drop(runtime);
-    Runtime::open(&root).unwrap()
+
+    // Opening the selected Run or a scoped view is a read, even with an
+    // orphaned writer or a dispatchable first turn. Only startup owns recovery.
+    let mut primary = Runtime::open(&root).unwrap();
+    for view in [&primary, &primary.open_run(&run).unwrap()] {
+        assert_eq!(view.state.phase, phase);
+        assert_eq!(view.state.event_cursor(), cursor);
+        assert_eq!(view.state.executions.len(), attempts);
+        assert_eq!(view.store.load(&run).unwrap().event_cursor(), cursor);
+        assert_eq!(view.store.selected_run().unwrap().as_deref(), Some(run.as_str()));
+    }
+    primary.recover_on_startup().unwrap();
+    assert_eq!(primary.state.executions.len(), attempts, "recovery cannot dispatch");
+    let recovered = primary.state.event_cursor();
+    primary.recover_on_startup().unwrap();
+    assert_eq!(primary.state.event_cursor(), recovered, "recovery must be idempotent");
+    primary
+}
+
+#[test]
+fn direct_recovery_preview_cannot_take_over_a_newer_writer() {
+    let (_temp, mut owner) = direct_run(None);
+    let run = owner.state.run_id.clone();
+    let cursor = owner.state.event_cursor();
+    let mut reader = owner.open_run(&run).unwrap();
+    let (view, hint) = reader.recovery_preview().unwrap().unwrap();
+    let hint = hint.unwrap();
+    assert!(view.paused && view.can_resume_node("task"));
+    assert_eq!(view.event_cursor(), cursor);
+    assert_eq!(hint.recovery_sequence, cursor);
+    assert_eq!(hint.action, crate::model::DirectRecoveryAction::Resume);
+    assert_eq!(reader.state.phase, "running");
+    assert!(reader.state.executions.is_empty());
+    assert_eq!(reader.store.load(&run).unwrap().event_cursor(), cursor);
+
+    let job = owner.jobs().unwrap().remove(0);
+    assert!(reader.recover_on_startup().is_err());
+    let saved = owner.store.load(&run).unwrap();
+    assert_eq!(saved.event_cursor(), owner.state.event_cursor());
+    assert_eq!(saved.executions.len(), 1);
+    assert_eq!(saved.executions[0].id, job.execution.id);
+    assert_eq!(saved.executions[0].status, "running");
+    assert!(!saved.paused && !saved.stop_requested);
 }
 
 #[test]
@@ -269,7 +315,7 @@ fn direct_restart_before_dispatch_can_continue_the_saved_turn_once() {
             assert_eq!(job.task, "saved question");
             assert_eq!(job.execution.session_id, first.session_id);
         } else {
-            assert_eq!(job.task, single().nodes[0].task);
+            assert_eq!(job.task, OPENING_TEXT);
         }
         assert!(runtime.state.nodes["task"].pending_messages.is_empty());
         assert!(runtime.jobs().unwrap().is_empty());
@@ -314,7 +360,7 @@ fn direct_restart_after_prepared_only_reissues_an_unstarted_opening() {
         let retry = runtime.jobs().unwrap().remove(0);
         assert!(retry.recovers_initial() && !retry.is_continuation());
         assert_eq!(retry.execution.session_id, first.session_id);
-        assert_eq!(retry.task, single().nodes[0].task);
+        assert_eq!(retry.task, OPENING_TEXT);
         assert_eq!(retry.images, Some(images));
     }
 }
@@ -436,6 +482,7 @@ fn unknown_failure_continue_replays_and_retains_session_and_partial_work() {
         let root = runtime.root.clone();
         drop(runtime);
         let mut runtime = Runtime::open(&root).unwrap();
+        runtime.recover_on_startup().unwrap();
         assert!(
             runtime.state.can_resume(),
             "the error remains retryable after restart"
@@ -449,6 +496,7 @@ fn unknown_failure_continue_replays_and_retains_session_and_partial_work() {
         assert_eq!(replay.executions[0].status, "failed");
         drop(runtime);
         let mut runtime = Runtime::open(&root).unwrap();
+        runtime.recover_on_startup().unwrap();
         assert!(
             runtime.state.paused,
             "restart never dispatches a queued retry automatically"
@@ -648,6 +696,7 @@ fn check_unstarted_private_followup(fork_created: bool) {
     runtime.jobs().unwrap();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     runtime.pause(false).unwrap();
     if !fork_created {
         // Losing both the uncreated fork and its only anchor must not
@@ -737,6 +786,7 @@ fn unstarted_followup_in_an_existing_session_replays_only_its_original_instructi
         let root = runtime.root.clone();
         drop(runtime);
         let mut runtime = Runtime::open(&root).unwrap();
+        runtime.recover_on_startup().unwrap();
         runtime.pause(false).unwrap();
         let retry = runtime.jobs().unwrap().remove(0);
         assert!(!retry.recovers_initial());
@@ -822,6 +872,7 @@ fn missing_feedback_fork_uses_the_target_session_and_original_instruction() {
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     runtime.pause(false).unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
     assert!(!retry.recovers_initial());
@@ -869,6 +920,7 @@ fn missing_session_after_observed_activity_never_restarts_the_original_task() {
         let root = runtime.root.clone();
         drop(runtime);
         let mut runtime = Runtime::open(&root).unwrap();
+        runtime.recover_on_startup().unwrap();
         assert_eq!(runtime.state.executions[0].pid, Some(1234));
         assert!(runtime.state.can_resume());
         runtime.pause(false).unwrap();
@@ -950,6 +1002,7 @@ fn pause_before_session_persisted_recovers_initial_task_despite_startup_output()
             let root = runtime.root.clone();
             drop(runtime);
             runtime = Runtime::open(&root).unwrap();
+            runtime.recover_on_startup().unwrap();
             assert_eq!(runtime.state.executions[0].pid, Some(4321));
             assert!(runtime.state.executions[0].output_bytes > 0);
             if run_wide {
@@ -1019,6 +1072,7 @@ fn unmanaged_composition_failure_can_retry_without_forking_a_missing_session() {
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     assert!(runtime.state.can_resume());
     runtime.pause(false).unwrap();
     assert_eq!(runtime.state.nodes["after"].status, "waiting");

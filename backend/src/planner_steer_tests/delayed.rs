@@ -294,6 +294,11 @@ fn delayed_planner_commands_cannot_cross_attempts_or_replay_on_a_new_owner() {
     for body in &records {
         post(&s, "control", body.clone()).unwrap();
         if body == &records[0] {
+            // Submission releases the Runtime before Pi confirms queue ownership.
+            // Withdraw only after this exact attempt and request have a receipt.
+            let request = DeliveryTarget::Planner(a.plan.as_str())
+                .request(body["requestId"].as_str().unwrap());
+            wait_until(|| request.status(&s.runtime.lock().unwrap().state) == Some(DeliveryStatus::Queued));
             let recall = post(&s, "composer_command", withdrawal.clone()).unwrap();
             assert_eq!(recall["messages"], json!([{"text":"recall"}]));
         }

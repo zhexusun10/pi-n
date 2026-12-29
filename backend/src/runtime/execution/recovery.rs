@@ -45,7 +45,6 @@ impl<'a> Recovery<'a> {
         &self,
         state: &Snapshot,
         worktree: &Path,
-        workspace: &Workspace<'_>,
         home: Option<&str>,
     ) -> (SessionPlan, String) {
         let fork = match self.history {
@@ -55,11 +54,7 @@ impl<'a> Recovery<'a> {
             }
             History::Fork(anchor) => anchor,
             History::Resume(writer) => {
-                let moved = !Runtime::same_workspace_path(Path::new(&writer.worktree), worktree)
-                    || workspace.feedback.as_ref().is_some_and(|input| {
-                        input.additional_sources.is_empty()
-                            || !matches!(workspace.plan, WorkspacePlan::Retain(_))
-                    });
+                let moved = !Runtime::same_workspace_path(Path::new(&writer.worktree), worktree);
                 if !moved || matches!(self.input, InputPlan::RecoverInitial(_)) {
                     let origin = state.node_session_origin(writer);
                     return (SessionPlan::Existing(origin.id.clone()), writer.session_id.clone());
@@ -128,8 +123,8 @@ impl Runtime {
     pub(super) fn select_recovery(&self, request: &Request<'_>) -> Result<Recovery<'_>, String> {
         let node = &request.node.id;
         let state = &self.state.nodes[node];
-        let resolved = self.retained_private_continuation(node)
-            .is_some_and(|previous| previous.status == "resolved");
+        let resolved = request.target == DispatchTarget::Private
+            && self.retained_private_continuation(node).is_some_and(|previous| previous.status == "resolved");
         let repaired_merger = (request.target == DispatchTarget::Private)
             .then(|| self.repaired_node_merger(node)).flatten();
         let intent = intent(state, resolved, self.state.node_has_pending_followup(node), repaired_merger.is_some())?;

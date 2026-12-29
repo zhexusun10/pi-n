@@ -63,7 +63,7 @@ impl Fixture {
             .filter(|title| !title.is_empty())
             .unwrap_or(&loaded.original_goal);
         assert_eq!(summary.title, expected_title);
-        assert_eq!(summary.repository, loaded.config.unwrap().repository);
+        assert_eq!(summary.repository, loaded.repository().unwrap());
         let active = loaded
             .executions
             .iter()
@@ -71,7 +71,7 @@ impl Fixture {
             .any(|e| e.status == "running")
             || loaded.nodes.values().any(|n| n.status == "running")
             || loaded
-                .result_execution
+                .published.execution
                 .as_ref()
                 .is_some_and(|e| e.status == "running");
         assert_eq!(summary.has_active_executions, active);
@@ -116,7 +116,7 @@ fn sidebar_cache_ages_unchanged_runs_and_preserves_live_planner_revisions() {
         assert!(catalog.runs["idle-0"].state.is_none());
         let projected = catalog.runs["revision"].state.as_ref().unwrap();
         assert_eq!(projected.events.capacity(), 0, "no history allocation for the sidebar");
-        assert!(projected.planning_turns.is_empty());
+        assert!(projected.indexes.planning_turns.is_empty());
         assert!(projected.run_metrics.is_none());
         assert_eq!(catalog.runs.values().filter(|e| e.state.is_some()).count(), RECENT_STATES + 1);
         let mut heavy = catalog.runs["revision"].clone();
@@ -420,6 +420,12 @@ fn sidebar_title_edits_use_the_canonical_reducer() {
         fixture.check(&state);
     }
     assert_eq!(fixture.summaries()[0].title, "Edited");
+    assert_eq!(state.direct_node().unwrap().task, "Edited");
+    fixture.store.check_replay_cuts(&state, |_, loaded| {
+        assert_eq!(loaded.repository(), Some("/repo"));
+        assert!(loaded.graph.nodes.is_empty() && loaded.plan.is_none() && loaded.config.is_none());
+        assert_eq!(loaded.direct_node().unwrap().task, "Edited");
+    });
     let mut state = fixture.create("graph", "/repo", "Original");
     fixture
         .store

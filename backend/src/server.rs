@@ -547,7 +547,7 @@ fn reclaim_source_snapshot(service: &Arc<Service>, repository: &std::path::Path)
                 Some((
                     runtime.app.clone(),
                     runtime.state.run_id.clone(),
-                    runtime.state.published_head.is_some(),
+                    runtime.state.published.head.is_some(),
                 ))
             } else {
                 None
@@ -920,7 +920,8 @@ pub fn run_with_options(options: ServerOptions) -> Result<(), String> {
     // Recovery and every later path (including child engines) must already
     // observe the selected root, rather than the incompatible configured one.
     std::env::set_var("PI_N_DATA_DIR", &directory.root);
-    let runtime = directory.open(!lazy_primary)?;
+    let mut runtime = directory.open(!lazy_primary)?;
+    runtime.recover_on_startup()?;
     #[cfg(not(feature = "fixture"))]
     crate::engine::set_compile_prewarm_enabled(!runtime.store.settings()?.is_some_and(|s| s.hide_compile_mode));
     let root = runtime.root.clone();
@@ -1088,6 +1089,10 @@ pub fn run_with_options(options: ServerOptions) -> Result<(), String> {
                     loop {
                         match svc.runtime.try_lock() {
                             Ok(mut runtime) => {
+                                if runtime.replayed_interruption() {
+                                    // A lookup during this session did not start these writers.
+                                    break;
+                                }
                                 if runtime.state.phase.publishing() {
                                     let _ = runtime.emit(EventKind::PublicationFailed {
                                         error: "Backend stopped during publication; inspect and retry publication."

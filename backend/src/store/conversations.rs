@@ -302,8 +302,7 @@ fn read_single_run_summary_from(
         .query(params![id, after_sequence])
         .map_err(|e| e.to_string())?;
     let mut latest = None;
-    let mut entry = super::EntryCheck::from_state(&state);
-    entry.occupied |= after_sequence > 0;
+    let mut entry = super::EntryCheck::after_checkpoint(&state, after_sequence);
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
         let sequence = row.get(0).map_err(|e| e.to_string())?;
         let timestamp = row.get(1).map_err(|e| e.to_string())?;
@@ -355,8 +354,8 @@ pub(crate) fn truncate_summary_title(raw: &str) -> String {
 }
 
 fn build_summary(state: &Snapshot, updated_at: u64, last_sequence: i64) -> Option<ConversationSummary> {
-    let config = state.config.as_ref()?;
-    if state.run_id.is_empty() || config.repository.is_empty() {
+    let repository = state.repository()?;
+    if state.run_id.is_empty() || repository.is_empty() {
         return None;
     }
     let facts = state.activity_facts();
@@ -369,7 +368,7 @@ fn build_summary(state: &Snapshot, updated_at: u64, last_sequence: i64) -> Optio
     let title = truncate_summary_title(raw_title);
     Some(ConversationSummary {
         run_id: state.run_id.clone(),
-        repository: config.repository.clone(),
+        repository: repository.to_owned(),
         title,
         updated_at,
         last_sequence,

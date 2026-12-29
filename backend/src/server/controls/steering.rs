@@ -108,7 +108,7 @@ impl Input {
         if let Some(writer) = runtime.state.node_edit_writer(node) {
             use crate::engine::{idle, AgentKind};
             let session = writer.session_id.clone();
-            let repository = PathBuf::from(&runtime.state.config.as_ref().ok_or("Missing configuration")?.repository);
+            let repository = PathBuf::from(runtime.state.repository().ok_or("Missing configuration")?);
             let kind = if runtime.is_serial() { AgentKind::Serial } else { AgentKind::Node };
             return saved_session::Access::with(service, runtime, &session, Some(node), |access| {
                 // Reserve directly. A separate presence probe would race the

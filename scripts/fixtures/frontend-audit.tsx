@@ -151,7 +151,7 @@ function ModePromptFixture({ compact = false }: { compact?: boolean }) {
   if (compact) return <PromptBox compact value={goal} onChange={event => setGoal(event.target.value)}
     planMode={planMode} onPlanModeChange={setPlanMode} />;
   return <div style={{ position: "fixed", inset: 0 }}>
-    <LandingView goal={goal} setGoal={setGoal} onPlanGoal={() => true} isBusy={false} repository="/a"
+    <LandingView goal={goal} setGoal={setGoal} onOpenConversation={() => true} isBusy={false} repository="/a"
       planMode={planMode} onPlanModeChange={setPlanMode} />
   </div>;
 }

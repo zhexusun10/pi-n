@@ -30,12 +30,7 @@ fn filter_checkout_rows(summary: FileChangeSummary, state: &Snapshot) -> FileCha
     if summary.files.is_empty() {
         return summary;
     }
-    let Some(repo_str) = state
-        .config
-        .as_ref()
-        .map(|config| config.repository.as_str())
-        .filter(|p| !p.is_empty())
-    else {
+    let Some(repo_str) = state.repository().filter(|p| !p.is_empty()) else {
         return summary;
     };
     let repo = Path::new(repo_str);
@@ -145,10 +140,7 @@ fn is_safe_relative_path(path: &str) -> bool {
 /// Live rows prefer the newest owning execution's worktree over the repository
 /// root. Settled snapshots and frozen commit rows retain their original version.
 pub fn refresh_live_content_versions(summary: &mut FileChangeSummary, state: &Snapshot) {
-    let repo = state
-        .config
-        .as_ref()
-        .map(|config| Path::new(&config.repository))
+    let repo = state.repository().map(Path::new)
         .filter(|path| !path.as_os_str().is_empty() && path.exists());
     let executions: HashMap<_, _> = state
         .executions

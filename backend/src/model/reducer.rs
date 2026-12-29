@@ -1,43 +1,10 @@
 //! Replay ordered run events into the authoritative snapshot.
 
 use super::{
-    append_live_output, feedback_key, FailureKind,
+    append_live_output, FailureKind,
     BatchHandoff, Event, EventKind, NodeState, PendingNodeMessage, Publication, ResultExecution,
     RunEntry, RunPhase, Snapshot, Transition, TurnIntent,
 };
-
-impl EventKind {
-    /// These events belong to the Compile lifecycle. Both the journal and
-    /// the reducer use this boundary, independent of graph size or node IDs.
-    pub(crate) fn compile_only(&self) -> bool {
-        use EventKind::*;
-        matches!(self,
-            PlanningStarted { .. } | PlanningFailed { .. }
-            | PlannerSteerSubmitted { .. } | PlannerSteerStatus { .. }
-            | PlannerWorkspaceSelected { .. } | PlannerReviewStarted { .. }
-            | PlannerReviewProgress { .. } | PlannerPreviewProgress { .. }
-            | PlannerTurnProgress { .. } | PlannerReviewFinished { .. }
-            | PlannerReworkNoteInjected | PlannerTurnAborted { .. }
-            | PlannerConversationEdited { .. } | SharedWorkspaceReviewRequested { .. }
-            | Created { .. } | Routed { .. } | Approved { .. } | Rejected
-            | GraphRevised { .. } | ManualGraphRevised { .. }
-            | DraftEdited { .. } | NodeTaskUpdated { .. }
-            | WorkspaceIsolationSelected { .. } | EnvironmentPolicyRequested
-            | EnvironmentPolicyResolved { .. } | EnvironmentInitialized { .. }
-            | ExecutionBatchStarted { .. } | ExecutionInputRecorded { .. }
-            | ExecutionResultRecorded { .. } | WorkspaceResolved { .. }
-            | FeedbackQueued { .. } | FeedbackResolved { .. } | Feedback { .. }
-            | FeedbackContinuationQueued { .. } | FeedbackExhausted { .. }
-            | BatchHandoffRequested { .. } | PublicationStarted { .. }
-            | PublicationCompleted { .. } | PublicationFailed { .. }
-            | MergerStarted { .. } | MergerFinished { .. } | MergerFailed { .. }
-            | MergerInputBound { .. } | MergerContinued { .. }
-            | ResultPublished { .. } | ResultExecutionStarted { .. }
-            | ResultExecutionPrepared { .. } | ResultExecutionFinished { .. }
-            | ResultExecutionFailed { .. }
-        )
-    }
-}
 
 pub fn apply(state: &mut Snapshot, event: &Event) {
     if apply_without_metrics(state, event) {
@@ -49,14 +16,15 @@ pub fn apply(state: &mut Snapshot, event: &Event) {
 /// Returns `true` when `state.run_metrics` may have changed and should be
 /// recomputed once at the end of a batch or replay.
 pub fn apply_without_metrics(state: &mut Snapshot, event: &Event) -> bool {
-    let changed = project_event(state, event);
-    if let Some(planning) = event.planning_summary() {
-        state.record_planning_turn(planning);
+    // A rejected transition cannot advance the cursor or contaminate derived
+    // indexes, even when a caller feeds the live reducer an uncommitted event.
+    if super::EntryCheck::from_state(state).observe(&event.kind).is_err() {
+        return false;
     }
+    let changed = project_event(state, event);
     // Streaming logs must never accumulate a second copy in business history.
     if !matches!(event.kind, EventKind::Output { .. }) {
-        state.project_turn(&event.kind);
-        state.review_history.append(&state.events, event);
+        state.indexes.observe(&state.events, &state.executions, event);
         state.events.push(event.clone());
     }
     changed
@@ -70,7 +38,7 @@ pub(crate) fn project_event(state: &mut Snapshot, event: &Event) -> bool {
     // A log-only append can leave the metrics unchanged. Keep the matching
     // context owners for both live accounting and display in that case.
     if changed {
-        state.metric_context_index = None;
+        state.indexes.metric_context_index = None;
     }
     changed
 }
@@ -80,7 +48,7 @@ pub(crate) fn project_event(state: &mut Snapshot, event: &Event) -> bool {
 fn apply_task(state: &mut Snapshot, id: &str, task: &str) {
     if let Some(node) = state.graph.nodes.iter_mut().find(|node| node.id == id) {
         task.clone_into(&mut node.task);
-        state.plan = crate::compiler::compile_for_route(&state.graph, state.plan_type()).ok();
+        state.plan = crate::compiler::compile(&state.graph, true).ok();
     }
 }
 
@@ -129,10 +97,8 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             }
             state.lifecycle.advance(Transition::OpenDirect(*origin));
             state.original_goal.clone_from(goal);
-            state.config = Some(config.into());
+            state.direct = Some(super::DirectState { config: config.clone() });
             state.isolated_workspaces = Some(false);
-            state.graph = super::direct_graph(goal);
-            state.plan = crate::compiler::compile_for_route(&state.graph, state.plan_type()).ok();
             state.nodes = [("task".into(), NodeState {
                 instruction_images: images.clone(),
                 ..Default::default()
@@ -216,7 +182,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             state.planning = planning.clone();
             // The committed topology replaces the provisional draft.
             state.preview_graph = None;
-            state.plan = crate::compiler::compile_for_route(graph, Some("graph")).ok();
+            state.plan = crate::compiler::compile(graph, true).ok();
             state.nodes = graph
                 .nodes
                 .iter()
@@ -444,7 +410,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             }
             // Refilling a private batch does not end the active Planner draft.
             // The committed graph remains authoritative for dispatch.
-            if state.planning.as_ref().and_then(|turn| turn.status.as_deref()) != Some("running") {
+            if dag && state.planning.as_ref().and_then(|turn| turn.status.as_deref()) != Some("running") {
                 state.preview_graph = None;
             }
             node.edit_execution_id = None;
@@ -479,7 +445,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             // A revision may have added consumers while a standalone turn
             // was failed. Release scheduler blocks, never a descendant's own
             // failure or workspace conflict, when that turn restarts.
-            for name in crate::compiler::downstream(&state.graph, &execution.node) {
+            for name in state.affected_nodes(&execution.node) {
                 if name == execution.node {
                     continue;
                 }
@@ -581,15 +547,15 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             }
         }
         EventKind::ResultPublished { descriptor } => {
-            state.published_result = Some(descriptor.clone())
+            state.published.result = Some(descriptor.clone())
         }
         EventKind::ResultExecutionStarted { input, args } => {
             if !state
-                .result_execution
+                .published.execution
                 .as_ref()
                 .is_some_and(|e| e.status == "running")
             {
-                state.result_execution = Some(ResultExecution {
+                state.published.execution = Some(ResultExecution {
                     input: input.clone(),
                     args: args.clone(),
                     result: None,
@@ -601,7 +567,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
         }
         EventKind::ResultExecutionPrepared { input } => {
             if let Some(execution) = state
-                .result_execution
+                .published.execution
                 .as_mut()
                 .filter(|e| e.status == "running" && e.input.generation == input.generation)
             {
@@ -610,7 +576,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
         }
         EventKind::ResultExecutionFailed { generation, error } => {
             if let Some(execution) = state
-                .result_execution
+                .published.execution
                 .as_mut()
                 .filter(|e| e.input.generation == *generation && e.status == "running")
             {
@@ -620,10 +586,10 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             }
         }
         EventKind::ResultExecutionFinished { descriptor } => {
-            if state.result_execution.as_ref().is_some_and(|e| {
+            if state.published.execution.as_ref().is_some_and(|e| {
                 e.input.generation == descriptor.result.generation && e.status == "running"
             }) {
-                if let Some(execution) = &mut state.result_execution {
+                if let Some(execution) = &mut state.published.execution {
                     execution.status = "completed".into();
                     execution.result = Some(descriptor.result.clone());
                 }
@@ -637,7 +603,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                     node.head = Some(descriptor.result.code_ref.clone());
                     node.result = Some(descriptor.result.clone());
                 }
-                state.published_result = Some(descriptor.clone());
+                state.published.result = Some(descriptor.clone());
                 state.publication = None;
                 state.lifecycle.advance(Transition::ResultFinished);
             }
@@ -727,7 +693,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                             node.head = None;
                             node.result = None;
                             node.baseline_head = None;
-                            node.invalidate_turn(&name, &state.executions, &mut state.feedback_counts);
+                            node.invalidate_turn(&name, &state.executions, &mut state.feedback.counts);
                             if !unstarted {
                                 node.revision += 1;
                             }
@@ -946,7 +912,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                     node.head = None;
                     node.baseline_head = None;
                     node.result = None;
-                    node.invalidate_turn(name, &state.executions, &mut state.feedback_counts);
+                    node.invalidate_turn(name, &state.executions, &mut state.feedback.counts);
                     node.feedback_was_completed = dag && !*human && workspace.is_some() && completed;
                 }
                 if *human && !unstarted {
@@ -1058,15 +1024,16 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             if *first_turn {
                 if state.is_direct() {
                     state.original_goal = instruction.clone();
+                } else {
+                    apply_task(state, target, instruction);
                 }
-                apply_task(state, target, instruction);
             }
             for name in nodes {
                 let node = state.nodes.get_mut(name).expect("validated edit scope");
                 node.status = "dirty".into();
                 node.error = None;
                 node.revision += 1;
-                node.invalidate_turn(name, &state.executions, &mut state.feedback_counts);
+                node.invalidate_turn(name, &state.executions, &mut state.feedback.counts);
                 node.source_direct_recovery = source_direct && name == target;
                 node.pending_messages.clear();
                 if name == target {
@@ -1089,7 +1056,9 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             // Editing a reviewer's own conversation retires its verdict
             // just like a Planner edit. Its repair target is upstream and
             // therefore outside the edited node's invalidation scope.
-            state.reconcile_feedback_inputs();
+            if state.planner_workspaces() {
+                state.reconcile_feedback_inputs();
+            }
             let standalone = source_direct && (!state.planner_workspaces() || state.only_standalone_work());
             state.lifecycle.advance(Transition::Schedule { standalone });
         }
@@ -1103,28 +1072,9 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 state.original_goal = instruction.clone();
             }
         }
-        EventKind::FeedbackQueued { feedback } => {
-            if !state
-                .pending_feedback
-                .iter()
-                .any(|item| item.execution_id == feedback.execution_id)
-            {
-                state.pending_feedback.push(feedback.clone());
-            }
-        }
-        EventKind::FeedbackResolved { execution_id, .. } => {
-            state
-                .pending_feedback
-                .retain(|item| item.execution_id != *execution_id);
-        }
-        EventKind::Feedback { from, to, accepted } => {
-            if !accepted {
-                *state
-                    .feedback_counts
-                    .entry(feedback_key(from, to))
-                    .or_default() += 1;
-            }
-        }
+        EventKind::FeedbackQueued { feedback } => state.feedback.queue(feedback),
+        EventKind::FeedbackResolved { execution_id, .. } => state.feedback.resolve(execution_id),
+        EventKind::Feedback { from, to, accepted } => state.feedback.verdict(from, to, *accepted),
         // Exhaustion is a warning, not acceptance, failure, or invalidation.
         EventKind::FeedbackExhausted { .. } => {}
         EventKind::PublicationStarted { repository, heads } => {
@@ -1140,25 +1090,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             state.lifecycle.advance(Transition::Publish);
         }
         EventKind::PublicationCompleted { head } => {
-            state.published_head = Some(head.clone());
-            // Accumulate instead of replacing: a post-review publication must
-            // not re-request earlier heads whose objects were reclaimed.
-            for delivered in state
-                .publication
-                .as_ref()
-                .map(|publication| publication.heads.clone())
-                .unwrap_or_default()
-            {
-                if !state.published_heads.contains(&delivered) {
-                    state.published_heads.push(delivered);
-                }
-            }
-            if let Some(publication) = &mut state.publication {
-                publication.status = "completed".into();
-                publication.head = Some(head.clone());
-                publication.completed_at = Some(event.timestamp);
-                publication.error = None;
-            }
+            state.published.complete(head, state.publication.as_mut(), event.timestamp);
             // Publication owns its phase and cannot be paused in place. A Run
             // Stop during write-back must still hold the next dispatch/review.
             let handoff = state.batch_handoff.take().is_some();

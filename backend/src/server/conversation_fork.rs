@@ -47,20 +47,14 @@ fn import_admitted(
     let planner = mode == "graph";
     let state = &runtime.state;
     let root = &runtime.root;
-    let mut config = state
-        .effective_config()
+    let config = state
+        .effective_execution_config()
         .ok_or("Missing conversation configuration")?;
     let gate = runtime.app.binding_gate(&config.repository)?;
     let _binding = gate
         .try_read()
         .map_err(|_| "Project removal in progress; retry the operation")?;
     let cwd = crate::runtime::resolve_repository(root, &config)?;
-    // Only a Compile destination reads Planner and scheduling preferences.
-    if planner {
-        config = runtime.store.settings()?.map(|saved| saved.config)
-            .unwrap_or_default().with_direct_selection(&config);
-    }
-    config.environment = None;
     let mut goal = state.original_goal.clone();
     let binding = session_export::main_session(root, state)?
         .ok_or("There is no completed reply to branch from yet")?;
@@ -155,6 +149,10 @@ fn import_admitted(
         let bytes = history.output.len();
         let writer = runtime.app.writer()?;
         let mut events = if planner {
+            // Only a Compile destination reads Planner and scheduling preferences.
+            let mut config = runtime.store.settings()?.map(|saved| saved.config)
+                .unwrap_or_default().with_direct_selection(&config);
+            config.environment = None;
             crate::attachment_inputs::adopt_for_run(root, &writer, &fork.run_id, &[&goal])?;
             let mut events = vec![
                 EventKind::Created {

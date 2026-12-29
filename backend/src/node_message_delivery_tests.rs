@@ -733,7 +733,7 @@ for line in sys.stdin:
         sys.stdin.read()
         os._exit(0)
 "#).unwrap();
-        let config = serde_json::from_value(json!({
+        let config: crate::model::Config = serde_json::from_value(json!({
             "repository":root, "model":"mock/model", "piArgs":["-u",script],
             "piCommand":if cfg!(windows) { "python" } else { "python3" },
         })).unwrap();

@@ -31,6 +31,20 @@ impl<'a> RunCommand<'a> {
         owner: Option<&str>,
         ready: impl Fn(&Service) -> ApiResult<()>,
     ) -> ApiResult<MutexGuard<'a, Runtime>> {
+        let runtime = self.acquire_owner(owner, ready)?;
+        if runtime.replayed_interruption() {
+            return Err(ApiError::conflict("Select or resume the interrupted Run before making changes"));
+        }
+        Ok(runtime)
+    }
+
+    /// Recovery and receipt lookups may inspect a cold owner. Neither the
+    /// lookup nor a rejected decision can signal or settle a historical PID.
+    pub(super) fn acquire_owner(
+        &self,
+        owner: Option<&str>,
+        ready: impl Fn(&Service) -> ApiResult<()>,
+    ) -> ApiResult<MutexGuard<'a, Runtime>> {
         ready(self.service)?;
         let runtime = self.service.runtime.lock()?;
         if owner.is_some_and(|id| id != runtime.state.run_id) {
@@ -147,7 +161,7 @@ impl<'a> RunCommand<'a> {
         run: &str,
         prepare: impl FnOnce(&Runtime) -> ApiResult<Option<EventKind>>,
     ) -> ApiResult<serde_json::Value> {
-        let mut runtime = self.acquire(Some(run), |_| Ok(()))?;
+        let mut runtime = self.acquire_owner(Some(run), |_| Ok(()))?;
         if let Some(event) = prepare(&runtime)? {
             self.commit(&mut runtime, vec![event])?;
         }

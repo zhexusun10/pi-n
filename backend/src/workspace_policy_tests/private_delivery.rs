@@ -19,7 +19,7 @@ fn planner_keeps_published_parent_visible_after_private_handoff_and_removal() {
     let parent = runtime.state.latest_attempt("a").unwrap();
     let first_head = parent.after.clone().unwrap();
     let slot = parent.worktree.clone();
-    assert!(runtime.state.published_heads.contains(&first_head));
+    assert!(runtime.state.published.heads.contains(&first_head));
     let expanded = private_graph(
         &["a", "b", "c", "d", "aa", "bb", "cc", "dd"],
         &[("a", "aa"), ("b", "bb"), ("c", "cc"), ("d", "dd")],
@@ -36,7 +36,7 @@ fn planner_keeps_published_parent_visible_after_private_handoff_and_removal() {
     let child_head = runtime.state.latest_attempt("aa").unwrap().after.clone().unwrap();
     assert_ne!(child_head, first_head);
     assert_eq!(workspace::git(Path::new(&slot), &["rev-parse", "HEAD"]).unwrap(), child_head);
-    assert!(!runtime.state.published_heads.contains(&child_head));
+    assert!(!runtime.state.published.heads.contains(&child_head));
     assert_eq!(runtime.state.nodes["a"].head.as_ref(), Some(&first_head));
     let statuses = runtime.planner_node_statuses(&runtime.state.graph);
     assert_eq!(statuses["a"], "completed");
@@ -61,7 +61,7 @@ fn planner_keeps_published_parent_visible_after_private_handoff_and_removal() {
     assert_eq!(reopened.state.phase, "completed");
     assert_eq!(reopened.planner_node_statuses(&reopened.state.graph)["a"], "completed");
     assert_eq!(reopened.state.nodes["a"].head, Some(first_head));
-    assert!(!reopened.state.published_heads.contains(&child_head));
+    assert!(!reopened.state.published.heads.contains(&child_head));
     assert_eq!(fs::read_to_string(source.join("a.txt")).unwrap(), "a attempt 1");
     assert!(!source.join("aa.txt").exists());
 }
@@ -283,6 +283,7 @@ fn private_topology_batch_refills_slots_and_delivers_all_peers_together_across_r
             let root = runtime.root.clone();
             drop(runtime);
             runtime = Runtime::open(&root).unwrap();
+            runtime.recover_on_startup().unwrap();
             assert_eq!(runtime.state.plan.as_ref().unwrap().execution_batches[0], members);
             runtime.resume_scheduling().unwrap();
         }
@@ -490,6 +491,7 @@ fn resolved_private_inputs_wait_for_task_success_before_batch_delivery_across_re
         let root = runtime.root.clone();
         drop(runtime);
         let mut runtime = Runtime::open(&root).unwrap();
+        runtime.recover_on_startup().unwrap();
         let previous = runtime
             .state
             .executions
@@ -511,6 +513,7 @@ fn resolved_private_inputs_wait_for_task_success_before_batch_delivery_across_re
         let resolved_head = runtime.state.nodes["a"].head.clone().unwrap();
         drop(runtime);
         let mut runtime = Runtime::open(&root).unwrap();
+        runtime.recover_on_startup().unwrap();
         runtime.resume_scheduling().unwrap();
         let mut retry = runtime.jobs().unwrap().remove(0);
         assert!(runtime.state.publication.is_none() && runtime.state.batch_handoff.is_none());
@@ -858,6 +861,7 @@ fn resumed_batch_retains_source_baseline_and_new_batches_refresh_it() {
     let root = runtime.root.clone();
     drop(runtime);
     runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     assert_eq!(runtime.latest_source_head(), head);
     assert_eq!(runtime.state.isolated_workspaces, Some(true));
     assert!(runtime.state.paused, "restart retains the scheduling pause");
@@ -983,7 +987,7 @@ fn private_feedback_drains_affected_writers_but_not_unrelated_failed_peers() {
     let mut rest = runtime.jobs().unwrap();
     assert_eq!(rest.len(), 2, "unrelated work must still fill private slots");
     assert_eq!(runtime.state.nodes["affected"].status, "running");
-    assert_eq!(runtime.state.pending_feedback.len(), 1);
+    assert_eq!(runtime.state.feedback.pending.len(), 1);
     for (job, id) in rest.iter_mut().zip(["b", "last"]) {
         assert_eq!(job.execution.node, id);
         prepare_private(&mut runtime, job);
@@ -1005,13 +1009,14 @@ fn private_feedback_drains_affected_writers_but_not_unrelated_failed_peers() {
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     runtime.resume_scheduling().unwrap();
     runtime.resume_node("peer").unwrap();
     let mut jobs = runtime.jobs().unwrap();
     assert_eq!(jobs.len(), 2);
     let repair = jobs.remove(jobs.iter().position(|job| job.execution.node == "owner").unwrap());
     assert!(repair.in_source() && repair.task.contains("read review.txt"));
-    assert_eq!(runtime.state.feedback_counts["review->owner"], 1);
+    assert_eq!(runtime.state.feedback.counts["review->owner"], 1);
     let retry = &mut jobs[0];
     assert_eq!(retry.execution.node, "peer");
     assert_eq!(retry.execution.worktree, batch[1].execution.worktree);
@@ -1085,7 +1090,7 @@ fn private_feedback_is_delivered_before_the_single_source_repair() {
     for name in ["r2", "r3", "r4"] {
         assert!(!source.join(format!("{name}.txt")).exists(), "stale acceptance {name}");
     }
-    assert_eq!(runtime.state.feedback_counts["r1->owner"], 1);
+    assert_eq!(runtime.state.feedback.counts["r1->owner"], 1);
     fs::write(source.join("repair.txt"), "fresh feedback input").unwrap();
     finish_shared(&mut runtime, &repair, "repaired");
     let rechecks = runtime.jobs().unwrap();

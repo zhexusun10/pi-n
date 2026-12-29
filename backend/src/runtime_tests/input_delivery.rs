@@ -10,8 +10,7 @@ const AUTH: &str = "No API key found for openai-codex.";
 #[test]
 fn lost_workbench_input_cannot_restart_as_text_before_started() {
     for kind in [WorkbenchInput::Prepared, WorkbenchInput::Prompt] {
-        let graph = single();
-        let (_tmp, _, mut rt, config) = runtime_fixture(true, &graph);
+        let (_tmp, _, mut rt, config) = runtime_project(true);
         let origin = match kind {
             WorkbenchInput::Prompt => DirectOrigin::HomePrompt,
             WorkbenchInput::Prepared => DirectOrigin::HomePrepared,
@@ -38,10 +37,9 @@ fn lost_workbench_input_cannot_restart_as_text_before_started() {
 }
 
 fn direct() -> (TempDir, Runtime, PathBuf) {
-    let graph = single();
-    let (tmp, _source, mut rt, mut config) = runtime_fixture(true, &graph);
+    let (tmp, _source, mut rt, mut config) = runtime_project(true);
     config.model = OLD.into();
-    rt.open_direct_fixture(graph.nodes[0].task.clone(), config, None).unwrap();
+    rt.open_direct_fixture(OPENING_TEXT.into(), config, None).unwrap();
     let first = rt.jobs().unwrap().remove(0);
     finish_retained_turn(&mut rt, &first);
     rt.jobs().unwrap();
@@ -400,7 +398,7 @@ fn late_receipt_before_admission_leaves_only_the_queued_suffix_to_dispatch() {
         EventKind::NodeInputBound { execution_id, replay_of: None, .. }
             if execution_id == &next.execution.id)).unwrap();
     assert!(delivered < bound);
-    assert_eq!(committed.node_turns.delivery(&prior.execution.id), Some(&InputDelivery::Delivered));
+    assert_eq!(committed.indexes.node_turns.delivery(&prior.execution.id), Some(&InputDelivery::Delivered));
     assert!(committed.nodes["task"].pending_messages.is_empty());
 }
 
@@ -409,8 +407,8 @@ fn continuation_without_a_payload_cannot_take_a_waiting_message() {
     let (_tmp, mut rt, _) = direct();
     rt.intervene("task", "belongs to a new turn").unwrap();
     let before = rt.state.event_cursor();
-    let node = &rt.state.graph.nodes[0];
-    let result = rt.bind_node_input(node, plan::InputPlan::Continue);
+    let node = rt.state.direct_node().unwrap();
+    let result = rt.bind_node_input(&node, plan::InputPlan::Continue);
     assert!(matches!(result, Err(reason) if reason.contains("queued messages")));
     assert_eq!(rt.state.event_cursor(), before);
     let next = rt.jobs().unwrap().remove(0);
@@ -454,6 +452,10 @@ fn restart_after_pi_append_reconciles_the_turn_without_a_worker_terminal() {
     let root = rt.root.clone();
     drop(rt);
     let mut rt = Runtime::open(&root).unwrap();
+    assert_eq!(rt.state.executions.last().unwrap().status, "running");
+    assert!(!rt.state.events.iter().any(|event| matches!(&event.kind,
+        EventKind::NodeInputDelivered { execution_id } if execution_id == &job.execution.id)));
+    rt.recover_on_startup().unwrap();
     assert!(rt.state.events.iter().any(|event| matches!(&event.kind,
         EventKind::NodeInputDelivered { execution_id } if execution_id == &job.execution.id)));
     rt.pause(false).unwrap();
@@ -489,7 +491,7 @@ fn turn_projection_survives_every_checkpoint_and_payload_is_written_once() {
             assert_eq!(input.text, original.task);
         }
         assert!(state.turn_input(&continued.execution.id).is_none());
-        assert_eq!(state.node_turns.delivery(&last.execution.id), Some(&InputDelivery::Completed));
+        assert_eq!(state.indexes.node_turns.delivery(&last.execution.id), Some(&InputDelivery::Completed));
     });
 }
 
@@ -506,7 +508,7 @@ fn a_queued_steer_can_follow_the_only_opening_on_the_active_path() {
     fs::write(&file, format!("{prior}{receipt}\n{steer}\n")).unwrap();
     let retry = resume(&mut rt);
     assert!(retry.is_continuation());
-    assert_eq!(rt.state.node_turns.delivery(&job.execution.id), Some(&InputDelivery::Delivered));
+    assert_eq!(rt.state.indexes.node_turns.delivery(&job.execution.id), Some(&InputDelivery::Delivered));
 }
 
 #[test]
@@ -563,7 +565,7 @@ fn invalid_retry_cannot_rebind_a_different_turn_or_steal_its_payload() {
     let start = EventKind::Started {
         execution: stolen, message_sequences: Some(vec![]), fresh_restart: false,
     };
-    assert!(rt.state.node_turns.validate_commit(&[start], &rt.state.executions).is_err());
+    assert!(rt.state.indexes.node_turns.validate_commit(&[start], &rt.state.executions).is_err());
     assert!(rt.emit(retry_events(id, "task").remove(0)).is_err());
     assert!(rt.emit_outputs(retry_events(Uuid::new_v4(), "task")).is_err());
     assert!(rt.emit_outputs(retry_events(id, "other")).is_err());
@@ -618,7 +620,7 @@ fn provider_switch_replays_unread_input_and_edits_the_original_claim() {
     assert_eq!(retry.config.node_agent_settings().model, OLD);
     assert_eq!(retry.task, text);
     assert!(!retry.is_continuation());
-    let mut config = rt.state.config.clone().unwrap();
+    let mut config = model_settings_request(&rt.state);
     config.model = NEW.into();
     rt.update_node_models(&config).unwrap();
     fail(
@@ -685,9 +687,7 @@ fn editing_an_unread_rejection_keeps_the_exact_previous_tip() {
 
 #[test]
 fn an_unread_opening_can_be_edited_with_only_a_pi_header() {
-    let graph = single();
-    let (_tmp, _source, mut rt, config) = runtime_fixture(true, &graph);
-    rt.open_direct_fixture(graph.nodes[0].task.clone(), config, None).unwrap();
+    let (_tmp, _source, mut rt) = setup_direct(true);
     let job = rt.jobs().unwrap().remove(0);
     let e = &job.execution;
     let dir = rt.node_session_directory(e).unwrap();

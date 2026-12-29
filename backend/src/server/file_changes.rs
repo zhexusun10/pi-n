@@ -144,6 +144,8 @@ mod bench;
 fn summary_state(state: &Snapshot) -> Snapshot {
     Snapshot {
         run_id: state.run_id.clone(),
+        lifecycle: state.lifecycle,
+        direct: state.direct.clone(),
         config: state.config.clone(),
         base: state.base.clone(),
         latest_source_base: state.latest_source_base.clone(),

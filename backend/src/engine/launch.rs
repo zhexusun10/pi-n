@@ -179,7 +179,7 @@ pub(super) fn run_pi_inner(
     #[cfg(not(feature = "fixture"))]
     let config = request.config;
     #[cfg(not(feature = "fixture"))]
-    crate::workspace::validate_binding(Path::new(&config.repository))?;
+    crate::workspace::validate_binding(Path::new(config.repository()))?;
     let writer_session = if request.role == PiRole::NodeAgent {
         request.session_id
     } else {
@@ -287,7 +287,7 @@ pub(super) fn run_pi_inner(
         && request.tools.is_none()
         && request.system_prompt.is_none()
         && request.session_id.is_some()
-        && request.thinking.is_none_or(|level| Config::THINKING_LEVELS.contains(&level)))
+        && request.thinking.is_none_or(|level| crate::model::Config::THINKING_LEVELS.contains(&level)))
     .then(|| {
         claim_warm_node(
             config,
@@ -308,7 +308,7 @@ pub(super) fn run_pi_inner(
     let source_role = !managed
         && request.role != PiRole::Merger
         && request.cwd.canonicalize().ok().is_some_and(|cwd| {
-            Path::new(&config.repository)
+            Path::new(config.repository())
                 .canonicalize()
                 .ok()
                 .is_some_and(|repository| crate::path_identity::same_path(&cwd, &repository))
@@ -619,8 +619,8 @@ fn run_resumed(
         LaunchBinding::Home(first) => (*first.host, first.checkout),
         LaunchBinding::Saved(writer) => writer.enqueued(),
     };
-    let managed = request.role == PiRole::NodeAgent && request.config.environment.is_some();
-    let source = if !managed && crate::path_identity::same_path(request.cwd, Path::new(&request.config.repository)) {
+    let managed = request.role == PiRole::NodeAgent && request.config.environment().is_some();
+    let source = if !managed && crate::path_identity::same_path(request.cwd, Path::new(request.config.repository())) {
         Some(resident::SourceTurn::resume(host.tree(), checkout))
     } else { None };
     // Neither the old checkout nor the active interrupt can be missing

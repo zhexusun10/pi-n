@@ -33,7 +33,7 @@ fn dag_review_does_not_hold_ready_work_until_a_rejection() {
     assert_eq!(rt.state.nodes["slow"].status, "running");
     finish_shared(&mut rt, &review, "needs work\n<FEEDBACK>");
     assert!(rt.jobs().unwrap().is_empty());
-    assert_eq!(rt.state.pending_feedback.len(), 1);
+    assert_eq!(rt.state.feedback.pending.len(), 1);
     rt.finish(&peers[0].execution, Err("stopped for feedback".into()))
         .unwrap();
     let repair = rt.jobs().unwrap().remove(0);
@@ -201,7 +201,7 @@ fn dag_review_waits_for_publication_of_its_own_target() {
 
     finish_private(&mut rt, &review, "notes.txt", "repair\n<FEEDBACK>");
     assert!(rt.jobs().unwrap().is_empty());
-    assert_eq!(rt.state.pending_feedback.len(), 1);
+    assert_eq!(rt.state.feedback.pending.len(), 1);
     assert_eq!(rt.state.nodes["owner"].status, "completed");
     deliver_batch(&mut rt);
     assert!(!source.join("notes.txt").exists());

@@ -33,8 +33,8 @@ fn reviewer_callback_and_driver_drain_race_user_controls() {
             ]
             .concat();
             let state = run(review_graph(), &trace);
-            assert_eq!(state.feedback_counts["review->owner"], 1);
-            assert!(state.pending_feedback.is_empty());
+            assert_eq!(state.feedback.counts["review->owner"], 1);
+            assert!(state.feedback.pending.is_empty());
             assert_eq!(state.nodes["owner"].instruction, "Feedback:\nrepair");
         }
     }
@@ -53,7 +53,7 @@ fn identical_recheck_after_repair_exhausts_only_the_second_verdict() {
         ]
         .concat();
         let state = run(review_graph(), &trace);
-        assert_eq!(state.feedback_counts["review->owner"], 1);
+        assert_eq!(state.feedback.counts["review->owner"], 1);
         assert_eq!(state.nodes["owner"].status, "completed");
         assert!(state.nodes["owner"].feedback_inputs.is_empty());
         let resolutions = state
@@ -82,8 +82,8 @@ fn revision_withdraws_unstarted_repair_even_across_restart() {
     for race in shuffles(&[Revision], &[Drain, Restart, Resume]) {
         let trace = [&[Dispatch, Finish, Dispatch, Finish][..], &race, &[Drain]].concat();
         let state = run(review_graph(), &trace);
-        assert!(state.feedback_counts.is_empty());
-        assert!(state.pending_feedback.is_empty());
+        assert!(state.feedback.counts.is_empty());
+        assert!(state.feedback.pending.is_empty());
         assert!(state.nodes["owner"].feedback_inputs.is_empty());
     }
 }

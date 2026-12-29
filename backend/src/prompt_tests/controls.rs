@@ -35,7 +35,9 @@ fn reopening_a_paused_run_does_not_append_pause_events() {
     let count = run.state.events.len();
     drop(run);
     for _ in 0..3 {
-        let reopened = primary.open_run(&id).unwrap();
+        let mut reopened = primary.open_run(&id).unwrap();
+        assert_eq!(reopened.state.events.len(), count);
+        reopened.recover_on_startup().unwrap();
         assert_eq!(reopened.state.events.len(), count);
     }
 }
@@ -611,8 +613,11 @@ fn planner_conversation_stop_does_not_pause_running_nodes_and_restart_offers_con
     // Restart interrupts the still-running node attempts. The Run remains a
     // recoverable paused conversation, so Continue is offered rather than
     // being stranded without a failed or paused recovery root.
-    let reopened = Runtime::open(&root).unwrap();
+    let mut reopened = Runtime::open(&root).unwrap();
     assert_eq!(reopened.state.run_id, run_id);
+    assert!(reopened.state.nodes.values().all(|node| node.status == "running"));
+    assert!(!reopened.state.paused);
+    reopened.recover_on_startup().unwrap();
     assert!(reopened.state.paused);
     assert!(
         reopened.state.can_resume(),

@@ -1,4 +1,5 @@
-use crate::environment_contract::{CompositeResult, EnvironmentConfig, ResultDescriptor};
+pub use crate::environment_contract::EnvironmentConfig;
+use crate::environment_contract::{CompositeResult, ResultDescriptor};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,6 +26,8 @@ pub(crate) use review::{ContinuationError, PlannerContinuation, PlannerProjectio
 pub use review::ReviewDelivery;
 mod decisions;
 mod lifecycle;
+mod direct;
+pub use direct::DirectState;
 pub use lifecycle::{RunPhase, RunState, RunView};
 use lifecycle::Transition;
 mod outcome;
@@ -32,6 +35,9 @@ pub(crate) use outcome::{TurnOutcome, TurnStatus};
 mod delivery;
 mod failure;
 mod feedback;
+pub use feedback::FeedbackState;
+mod published;
+pub use published::PublishedState;
 pub(crate) use feedback::FeedbackPreview;
 mod metrics;
 mod planner_history;
@@ -50,6 +56,8 @@ mod recovery_hints;
 pub(crate) use decisions::{RunDecision, RecoveryAction};
 mod reducer;
 mod turn;
+mod indexes;
+pub use indexes::JournalIndexes;
 mod node_turns;
 pub use node_turns::{NodeChannel, NodeTurns};
 pub(crate) use node_turns::{DispatchInput, InputDelivery, OpeningClaim};
@@ -347,6 +355,25 @@ impl Default for RunModelConfig {
 }
 
 impl RunModelConfig {
+    pub(crate) fn validate_direct_roles(&self) -> Result<(), String> {
+        if self.role_models.keys().any(|role| role != "nodeAgent") {
+            return Err("Unsupported model role in Direct conversation".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn from_execution(config: &ExecutionConfig) -> Self {
+        Self {
+            model: config.model.clone(),
+            thinking_level: config.thinking_level.clone(),
+            role_models: config.role_models.clone(),
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        validate_selection(&self.model, &self.thinking_level, &self.role_models)
+    }
+
     pub fn from_config(config: &Config) -> Self {
         Self {
             model: config.model.clone(),
@@ -362,7 +389,8 @@ impl RunModelConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Config {
+#[ts(rename = "Config")]
+pub struct CompileConfig {
     pub repository: String,
     // Test-only actuator injection; production rejects these fields.
     #[cfg(feature = "fixture")]
@@ -442,7 +470,13 @@ pub struct DirectConfig {
 }
 
 impl From<Config> for DirectConfig {
-    fn from(mut config: Config) -> Self {
+    fn from(config: Config) -> Self {
+        Self::from(&config)
+    }
+}
+
+impl From<ExecutionConfig> for DirectConfig {
+    fn from(mut config: ExecutionConfig) -> Self {
         let node_agent = config.role_models.remove("nodeAgent");
         Self {
             repository: config.repository,
@@ -461,19 +495,46 @@ impl From<Config> for DirectConfig {
 
 impl From<&Config> for DirectConfig {
     fn from(config: &Config) -> Self {
-        config.clone().into()
+        ExecutionConfig::from(config).into()
     }
 }
 
 impl Default for DirectConfig {
     fn default() -> Self {
-        Config::default().into()
+        Self {
+            repository: String::new(),
+            model: String::new(),
+            thinking_level: default_thinking_level(),
+            role_models: Some(DirectRoles { node_agent: Some(default_node_role()) }),
+            #[cfg(feature = "fixture")]
+            engine: test_engine(),
+            #[cfg(feature = "fixture")]
+            pi_command: test_command(),
+            #[cfg(feature = "fixture")]
+            pi_args: test_args(),
+        }
     }
 }
 
-/// Adapt the source-only, single-worker conversation to shared execution
-/// code. No saved preferences or Planner role participate in this conversion.
-impl From<&DirectConfig> for Config {
+/// The worker receives only execution data. Private checkout policy is
+/// resolved by the DAG before a job is created. A source job has no
+/// environment and a Direct conversation has no graph settings.
+#[derive(Clone, Debug, Default)]
+pub struct ExecutionConfig {
+    pub repository: String,
+    pub model: String,
+    pub thinking_level: String,
+    pub role_models: BTreeMap<String, RoleModelConfig>,
+    pub environment: Option<EnvironmentConfig>,
+    #[cfg(feature = "fixture")]
+    pub engine: String,
+    #[cfg(feature = "fixture")]
+    pub pi_command: String,
+    #[cfg(feature = "fixture")]
+    pub pi_args: Vec<String>,
+}
+
+impl From<&DirectConfig> for ExecutionConfig {
     fn from(config: &DirectConfig) -> Self {
         Self {
             repository: config.repository.clone(),
@@ -481,12 +542,6 @@ impl From<&DirectConfig> for Config {
             thinking_level: config.thinking_level.clone(),
             role_models: config.role_models.as_ref().and_then(|roles| roles.node_agent.clone())
                 .map(|node| ("nodeAgent".to_owned(), node)).into_iter().collect(),
-            max_parallel: 1,
-            max_feedback: 0,
-            feedback_enabled: false,
-            auto_approve: false,
-            post_task_review: false,
-            isolated_workspaces_enabled: false,
             environment: None,
             #[cfg(feature = "fixture")]
             engine: config.engine.clone(),
@@ -498,7 +553,51 @@ impl From<&DirectConfig> for Config {
     }
 }
 
-impl Default for Config {
+impl From<&CompileConfig> for ExecutionConfig {
+    fn from(config: &CompileConfig) -> Self {
+        Self {
+            repository: config.repository.clone(),
+            model: config.model.clone(),
+            thinking_level: config.thinking_level.clone(),
+            role_models: config.role_models.get("nodeAgent").cloned()
+                .map(|node| ("nodeAgent".to_owned(), node)).into_iter().collect(),
+            environment: config.environment.clone(),
+            #[cfg(feature = "fixture")]
+            engine: config.engine.clone(),
+            #[cfg(feature = "fixture")]
+            pi_command: config.pi_command.clone(),
+            #[cfg(feature = "fixture")]
+            pi_args: config.pi_args.clone(),
+        }
+    }
+}
+
+impl ExecutionConfig {
+    pub fn node_agent_settings(&self) -> RoleModelConfig {
+        node_agent_settings(&self.model, &self.thinking_level, &self.role_models)
+    }
+
+    pub(crate) fn validate_model_selection(&self) -> Result<(), String> {
+        if self.role_models.keys().any(|role| role != "nodeAgent") {
+            return Err("Unexpected model role in worker configuration".into());
+        }
+        validate_selection(&self.model, &self.thinking_level, &self.role_models)
+    }
+
+    fn apply_selection(&mut self, selection: &RunModelConfig) {
+        self.model.clone_from(&selection.model);
+        self.thinking_level.clone_from(&selection.thinking_level);
+        self.role_models.clear();
+        if let Some(settings) = selection.role_models.get("nodeAgent") {
+            self.role_models.insert("nodeAgent".into(), settings.clone());
+        }
+    }
+}
+
+// Global preferences and the Compile request have the same V1 shape.
+pub use CompileConfig as Config;
+
+impl Default for CompileConfig {
     fn default() -> Self {
         Self {
             repository: String::new(),
@@ -546,7 +645,7 @@ pub(crate) fn node_agent_settings(
 impl Config {
     /// Keep the destination's own graph and Planner defaults when copying
     /// a Direct conversation's user-selected project and execution model.
-    pub(crate) fn with_direct_selection(mut self, source: &Config) -> Self {
+    pub(crate) fn with_direct_selection(mut self, source: &ExecutionConfig) -> Self {
         self.repository.clone_from(&source.repository);
         self.model.clone_from(&source.model);
         self.thinking_level.clone_from(&source.thinking_level);
@@ -595,32 +694,39 @@ impl Config {
     }
 
     pub(crate) fn validate_model_selection(&self) -> Result<(), String> {
-        if !Self::qualified(&self.model)
-            || self
-                .role_models
-                .values()
-                .any(|settings| !Self::qualified(&settings.model))
-        {
-            return Err("Model selection must include provider/model".into());
-        }
-        if !Self::THINKING_LEVELS.contains(&self.thinking_level.as_str()) {
-            return Err(format!(
-                "Invalid default thinking level: {}",
-                self.thinking_level
-            ));
-        }
-        for (role, settings) in &self.role_models {
-            if !ModelRole::accepts(role) {
-                return Err(format!("Unknown model role: {role}"));
-            }
-            if let Some(level) = &settings.thinking_level {
-                if !Self::THINKING_LEVELS.contains(&level.as_str()) {
-                    return Err(format!("Invalid {role} thinking level: {level}"));
-                }
-            }
-        }
-        Ok(())
+        validate_selection(&self.model, &self.thinking_level, &self.role_models)
     }
+}
+
+fn validate_selection(
+    model: &str,
+    thinking: &str,
+    roles: &BTreeMap<String, RoleModelConfig>,
+) -> Result<(), String> {
+    if !Config::qualified(model)
+        || roles
+            .values()
+            .any(|settings| !Config::qualified(&settings.model))
+    {
+        return Err("Model selection must include provider/model".into());
+    }
+    if !Config::THINKING_LEVELS.contains(&thinking) {
+        return Err(format!(
+            "Invalid default thinking level: {}",
+            thinking
+        ));
+    }
+    for (role, settings) in roles {
+        if !ModelRole::accepts(role) {
+            return Err(format!("Unknown model role: {role}"));
+        }
+        if let Some(level) = &settings.thinking_level {
+            if !Config::THINKING_LEVELS.contains(&level.as_str()) {
+                return Err(format!("Invalid {role} thinking level: {level}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn required_feedback_execution<'de, D: serde::Deserializer<'de>>(
@@ -670,15 +776,14 @@ pub(crate) fn default_thinking_level() -> String {
     "max".into()
 }
 
+fn default_node_role() -> RoleModelConfig {
+    RoleModelConfig { model: String::new(), thinking_level: Some("high".into()) }
+}
+
 // Keep the Planner's budget independent when Node changes the shared settings.
 fn default_role_models() -> BTreeMap<String, RoleModelConfig> {
-    [("planner", default_thinking_level()), ("nodeAgent", "high".into())]
-        .into_iter()
-        .map(|(role, level)| (role.into(), RoleModelConfig {
-            model: String::new(),
-            thinking_level: Some(level),
-        }))
-        .collect()
+    let planner = RoleModelConfig { model: String::new(), thinking_level: Some(default_thinking_level()) };
+    [("planner".into(), planner), ("nodeAgent".into(), default_node_role())].into()
 }
 
 fn default_auto_approve() -> bool {
@@ -1154,606 +1259,9 @@ fn require_planner_metadata<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bo
     Ok(true)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum EventKind {
-    /// Complete opening input. The host requirement is durable, its live
-    /// reservation and the private payload of a prepared call never are.
-    DirectOpened {
-        goal: String,
-        config: DirectConfig,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        images: Option<Vec<ImageAttachment>>,
-        literal_slash: bool,
-        origin: DirectOrigin,
-    },
-    /// A conversation exists before its graph has been compiled.
-    PlanningStarted {
-        goal: String,
-        config: Config,
-        planning: PlanningSummary,
-        plan_type: Option<String>,
-    },
-    PlanningFailed {
-        planning: PlanningSummary,
-    },
-    /// A Planner steer has been accepted by Pi^n, but not necessarily by Pi.
-    PlannerSteerSubmitted {
-        identity: InputIdentity,
-        #[serde(deserialize_with = "require_planner_metadata")]
-        receipt_in_metadata: bool,
-        #[serde(deserialize_with = "delivery_identity")]
-        planning_id: String,
-        #[serde(deserialize_with = "delivery_identity")]
-        request_id: String,
-        instruction: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        images: Option<Vec<ImageAttachment>>,
-    },
-    /// RPC acknowledgement and consumption are separate, append-only evidence.
-    PlannerSteerStatus {
-        #[serde(deserialize_with = "delivery_identity")]
-        planning_id: String,
-        #[serde(deserialize_with = "delivery_identity")]
-        request_id: String,
-        status: DeliveryStatus,
-        /// Original byte position of the confirmed message_start in planner.jsonl.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        user_turn_offset: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
-    /// Per-turn cwd evidence; does not replace the committed graph/planning ID.
-    PlannerWorkspaceSelected {
-        planning: PlanningSummary,
-    },
-    /// A source-published phase may append one background Planner turn.
-    PlannerReviewStarted {
-        #[serde(deserialize_with = "current_review")]
-        planning: PlanningSummary,
-    },
-    /// Display-only candidate; execution keeps using the committed graph.
-    PlannerReviewProgress {
-        graph: Graph,
-    },
-    /// An accepted foreground Planner graph edit before the turn commits.
-    /// Display-only like a review candidate, but owned by the foreground turn:
-    /// a reload replays it so the draft topology keeps growing card by card.
-    PlannerPreviewProgress {
-        graph: Graph,
-    },
-    /// Live counter update for an in-flight Planner turn. History/display only:
-    /// the committed summary replaces it when the turn settles, so a resumed
-    /// turn's totals stay authoritative.
-    PlannerTurnProgress {
-        planning: PlanningSummary,
-    },
-    PlannerReviewFinished {
-        #[serde(deserialize_with = "current_review")]
-        planning: PlanningSummary,
-        approval_required: bool,
-    },
-    /// One-shot marker for the rework explanation. The first Planner follow-up
-    /// consumes it; the explanation itself is included only when that follow-up
-    /// also carries transport context. Workspace and node-status context remains
-    /// dynamic.
-    PlannerReworkNoteInjected,
-    /// A revision Planner turn (follow-up or stopped/interrupted attempt) ended
-    /// without committing a graph. History only: the durable planner.jsonl stays
-    /// part of the Run conversation, but the compiled graph and phase are kept.
-    PlannerTurnAborted {
-        planning: PlanningSummary,
-    },
-    Created {
-        goal: String,
-        graph: Graph,
-        config: Config,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        planning_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        planning: Option<PlanningSummary>,
-    },
-    /// Persist routing independently of graph shape.
-    Routed {
-        plan_type: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        images: Option<Vec<ImageAttachment>>,
-    },
-    Approved {
-        base: String,
-    },
-    /// Every graph Run records its initial workspace policy.
-    WorkspaceIsolationSelected {
-        isolated: bool,
-    },
-    /// Records a slot-capped ready group, including shared-source replenishment.
-    /// This is a dispatch receipt only. Each Started event
-    /// binds the actual workspace; there is no batch delivery barrier.
-    ExecutionBatchStarted {
-        nodes: Vec<String>,
-        isolated: bool,
-        /// Reuse an already sealed source baseline.
-        resumed: bool,
-    },
-    /// Pin the readers with the publication inputs. An empty list means settlement.
-    BatchHandoffRequested {
-        #[serde(deserialize_with = "current_handoff_recoveries")]
-        recovery_execution_ids: Vec<String>,
-        consumers: Vec<String>,
-    },
-    SharedWorkspaceReviewRequested {
-        execution_id: String,
-    },
-    /// The first private Git input fixes the checkout for all of this Run's
-    /// publications, including retries. A detached checkout uses its commit.
-    SourceBranchBound {
-        branch: String,
-    },
-    /// Native Planner writes survive a failed/cancelled revision too.
-    SourceSnapshotted {
-        head: String,
-    },
-    /// New Runs request admission before initializing native environments.
-    EnvironmentPolicyRequested,
-    EnvironmentPolicyResolved {
-        environment: Option<EnvironmentConfig>,
-        reason: String,
-    },
-    EnvironmentInitialized {
-        result: CompositeResult,
-    },
-    ExecutionInputRecorded {
-        execution_id: String,
-        input: CompositeResult,
-    },
-    ExecutionResultRecorded {
-        execution_id: String,
-        result: CompositeResult,
-    },
-    ResultPublished {
-        descriptor: ResultDescriptor,
-    },
-    ResultExecutionStarted {
-        input: CompositeResult,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        args: Vec<String>,
-    },
-    ResultExecutionPrepared {
-        input: CompositeResult,
-    },
-    ResultExecutionFinished {
-        descriptor: ResultDescriptor,
-    },
-    ResultExecutionFailed {
-        generation: String,
-        error: String,
-    },
-    GraphRevised {
-        /// Omitted when a review or follow-up Planner turn leaves the compiled
-        /// graph unchanged, avoiding repeated multi-kilobyte graph copies in
-        /// `events.sqlite`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        graph: Option<Graph>,
-        planning_id: String,
-        planning: PlanningSummary,
-        invalidated: Vec<String>,
-        /// Captured source head, only for Git projects.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        source_head: Option<String>,
-    },
-    /// A user-added node in an approved graph, without a synthetic Planner turn.
-    ManualGraphRevised {
-        graph: Graph,
-        invalidated: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        source_head: Option<String>,
-    },
-    /// Replace an unstarted node's task without changing execution state.
-    NodeTaskUpdated {
-        node: String,
-        task: String,
-    },
-    /// A manual edit of an unapproved draft. Keep its Run and Planner history.
-    DraftEdited {
-        graph: Graph,
-        config: Config,
-        #[serde(deserialize_with = "draft_invalidations")]
-        invalidated: Option<Vec<String>>,
-    },
-    /// Imported Direct history, not a new agent run.
-    ConversationBranched {
-        execution_id: String,
-        /// Compile keeps this immutable log without a task execution or Finished event.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        planner_history_bytes: Option<usize>,
-        lineage: Vec<BranchPoint>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        opening_timestamp: Option<u64>,
-        base_title: String,
-    },
-    /// User-assigned display title for the sidebar conversation card.
-    ConversationRenamed {
-        title: String,
-    },
-    Paused {
-        paused: bool,
-    },
-    /// Dispatch halted before a node could own the error. Resume retries
-    /// admission without discarding the pending turn.
-    DispatchPaused {
-        error: String,
-    },
-    /// No worker was started for the deferred copy. Continue re-probes both
-    /// destinations instead of replaying a stale space measurement.
-    WorkspaceDiskPaused {
-        path: String,
-        required_bytes: u64,
-        available_bytes: Option<u64>,
-    },
-    NodeModelOverrideUpdated {
-        node: String,
-        settings: RoleModelConfig,
-    },
-    /// Conversation-scoped settings save. `nodes` receive Node Agent overrides;
-    /// the full selection governs nodes this conversation creates later.
-    ConversationModelsUpdated {
-        settings: RunModelConfig,
-        nodes: Vec<String>,
-    },
-    /// Marks failed/blocked work eligible for explicit recovery as ready
-    /// for a new Execution Instance. This is deliberately separate from a
-    /// human invalidation: it keeps the recovery decision in the Runtime and
-    /// makes restart recovery append-only and replayable.
-    RecoveryQueued {
-        nodes: Vec<String>,
-        #[serde(default)]
-        continuation_nodes: Vec<String>,
-        /// Explicitly records which failed attempts may continue.
-        resume_failed: bool,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        source_direct_nodes: Vec<String>,
-    },
-    StopRequested,
-    /// Explicit user interruption, pinned to attempts rather than a whole Run.
-    ExecutionStopRequested {
-        execution_ids: Vec<String>,
-    },
-    Rejected,
-    Started {
-        execution: Execution,
-        /// Atomically claim exactly these queued turns for this execution.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        message_sequences: Option<Vec<i64>>,
-        /// This execution starts the node's conversation from zero (no session
-        /// fork or resume), so prior attempts are superseded dead history.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        fresh_restart: bool,
-    },
-    Prepared {
-        execution_id: String,
-        head: String,
-    },
-    /// One immutable batch. The first worker and the turn have distinct IDs.
-    NodeInputBound {
-        node: String,
-        turn_id: uuid::Uuid,
-        channel: NodeChannel,
-        execution_id: String,
-        /// Previous dispatch whose unread input this attempt reuses. Started
-        /// claims only the new queue suffix; this edge preserves the owner
-        /// of the original message without claiming it a second time.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        replay_of: Option<String>,
-        /// Body cursor excluding the header rewritten on fork/rebind.
-        /// An absent writer is explicit null. Read errors abort admission.
-        #[serde(deserialize_with = "Option::deserialize")]
-        session_bytes: Option<u64>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        literal_slash: bool,
-        instruction: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        images: Option<Vec<ImageAttachment>>,
-    },
-    /// A retry references the original payload. No second copy of the
-    /// instruction or attachments and no new claim on the queue.
-    NodeInputRetried {
-        node: String,
-        turn_id: uuid::Uuid,
-        execution_id: String,
-        replay_of: String,
-        #[serde(deserialize_with = "Option::deserialize")]
-        session_bytes: Option<u64>,
-    },
-    /// The first sign that Pi may have acted. Never a consumption receipt.
-    NodeInputObserved {
-        execution_id: String,
-    },
-    Steered {
-        identity: InputIdentity,
-        #[serde(deserialize_with = "delivery_identity")]
-        execution_id: String,
-        node: String,
-        instruction: String,
-        /// Every Piⁿ admission owns an ID, even when Pi rewrites its input.
-        #[serde(deserialize_with = "delivery_identity")]
-        request_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        images: Option<Vec<ImageAttachment>>,
-    },
-    NodeSteerStatus {
-        #[serde(deserialize_with = "delivery_identity")]
-        execution_id: String,
-        #[serde(deserialize_with = "delivery_identity")]
-        request_id: String,
-        status: DeliveryStatus,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
-    /// Audit references for a batch of NodeSteerStatus::Withdrawn receipts.
-    /// References alone cannot change delivery state.
-    SteersWithdrawn {
-        execution_id: String,
-        message_sequences: Vec<i64>,
-    },
-    /// Retryable acknowledgement: removal and the returned draft commit together.
-    QueueWithdrawalRecorded {
-        request_id: String,
-        node: Option<String>,
-        scope: WithdrawalScope,
-        messages: Vec<RecalledMessage>,
-    },
-    /// An intervention queued for the next normal dispatch.
-    NodeMessaged {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        identity: Option<InputIdentity>,
-        node: String,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        literal_slash: bool,
-        instruction: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        images: Option<Vec<ImageAttachment>>,
-        #[serde(deserialize_with = "require_queued_input")]
-        queued: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        request_id: Option<String>,
-    },
-    Output {
-        execution_id: String,
-        #[cfg_attr(
-            feature = "acceptance",
-            serde(deserialize_with = "count_log_deserialization")
-        )]
-        text: String,
-    },
-    Finished {
-        execution_id: String,
-        head: String,
-        #[serde(default)]
-        #[cfg_attr(
-            feature = "acceptance",
-            serde(deserialize_with = "count_log_deserialization")
-        )]
-        output: String,
-        #[serde(default)]
-        output_bytes: usize,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        metrics: Option<ExecutionMetrics>,
-    },
-    Failed {
-        node: String,
-        execution_id: Option<String>,
-        #[serde(flatten)]
-        error: ExecutionFailure,
-        #[serde(default)]
-        output_bytes: usize,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        metrics: Option<ExecutionMetrics>,
-    },
-    Blocked {
-        node: String,
-        #[serde(flatten)]
-        error: ExecutionFailure,
-    },
-    /// Human committed a conflicted Git preparation.
-    WorkspaceResolved {
-        execution_id: String,
-        head: String,
-        nodes: Vec<String>,
-    },
-    /// Committed with a failed attempt, independently of its diagnosis.
-    /// No seal means the input needs reconciliation, not permission to edit.
-    NodeInputDeferred {
-        execution_id: String,
-        writer_seal: Option<[u8; 20]>,
-    },
-    /// A delivered turn no longer owns pending claims. Late receipts can
-    /// supersede a deferred decision before the next admission.
-    NodeInputDelivered {
-        execution_id: String,
-    },
-    FeedbackContinuationQueued {
-        node: String,
-        continuation: FeedbackContinuation,
-    },
-    Invalidated {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        identity: Option<InputIdentity>,
-        nodes: Vec<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        literal_slash: bool,
-        target: String,
-        instruction: String,
-        human: bool,
-        /// A replacement of the sole unclaimed follow-up. No Pi leaf moves.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        replaces_sequence: Option<i64>,
-        /// A saved Pi invocation is not a replayable prompt. Its request_id
-        /// identifies the call; this identifies the only eligible writer.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        prepared_session: Option<String>,
-        /// Idempotency receipt for an accepted human follow-up, before dispatch.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        request_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        images: Option<Vec<ImageAttachment>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        workspace: Option<FeedbackWorkspace>,
-        /// Standalone post-publication turn. A DAG still uses the node's
-        /// planned workspace, but never reruns its dependency descendants.
-        #[serde(default)]
-        source_direct: bool,
-    },
-    /// Move Pi's active leaf before an earlier user turn. Old executions stay
-    /// durable; only their prefix before the selected log cursor belongs to
-    /// this branch, and retained prefixes are not runnable executions.
-    ConversationEdited {
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        literal_slash: bool,
-        nodes: Vec<String>,
-        target: String,
-        instruction: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        images: Option<Vec<ImageAttachment>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        writer_execution_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_cut: Option<NodeSessionCut>,
-        /// Historical log and input claim to cut, even for an inherited turn.
-        from_execution_id: String,
-        from_event_sequence: i64,
-        /// Exclusive execution-log cursor of the retained transcript prefix.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        from_output_offset: Option<usize>,
-        /// Authoritative ordered receipts for the retained transcript, including an empty cut.
-        retained_steer_sequences: Vec<i64>,
-        old_instruction: String,
-        first_turn: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        selected_version: Option<usize>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        source_direct: bool,
-    },
-    /// The Planner shares a Pi session across revisions. Preserve the old
-    /// branch while replaying a replacement turn in the same Run.
-    PlannerConversationEdited {
-        // Return explicit false too: the replacement is sent in a second request.
-        #[serde(default)]
-        literal_slash: bool,
-        old_instruction: String,
-        instruction: String,
-        first_turn: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        selected_version: Option<usize>,
-        /// Pi message timestamp of the abandoned user turn. The replayed
-        /// transcript row carries the same value, so it identifies the turn
-        /// even when its text repeats.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        from_message_timestamp: Option<u64>,
-        /// Chronological position of the abandoned turn among equal-text user
-        /// turns of the whole session tree; a fallback when no timestamp exists.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        from_occurrence: Option<usize>,
-        /// A log reader must never reconstruct a cut from display text or clocks.
-        planner_cut: ReservedPlannerCut,
-    },
-    FeedbackQueued {
-        feedback: PendingFeedback,
-    },
-    FeedbackResolved {
-        execution_id: String,
-        disposition: String,
-    },
-    Feedback {
-        from: String,
-        to: String,
-        accepted: bool,
-    },
-    /// Warning metadata only: no rework, failure, or downstream text injection.
-    FeedbackExhausted {
-        from: String,
-        to: String,
-        execution_id: String,
-        count: usize,
-        limit: usize,
-    },
-    PublicationStarted {
-        repository: String,
-        heads: Vec<String>,
-    },
-    PublicationCompleted {
-        head: String,
-    },
-    PublicationFailed {
-        error: String,
-    },
-    MergerStarted {
-        execution: Execution,
-    },
-    /// Each validation repair is a distinct input on the same execution.
-    MergerInputBound {
-        execution_id: String,
-        turn_id: uuid::Uuid,
-        session_bytes: u64,
-    },
-    /// An opening on a new execution, committed alongside MergerStarted.
-    /// The request is replayable but never enters a live Steer queue.
-    MergerContinued {
-        identity: InputIdentity,
-        execution_id: String,
-        previous_execution_id: String,
-        node: String,
-        request_id: String,
-        instruction: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        images: Option<Vec<ImageAttachment>>,
-    },
-    MergerFinished {
-        execution_id: String,
-        head: String,
-        #[serde(default)]
-        output_bytes: usize,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        metrics: Option<ExecutionMetrics>,
-    },
-    MergerFailed {
-        execution_id: String,
-        #[serde(flatten)]
-        error: ExecutionFailure,
-        #[serde(default)]
-        output_bytes: usize,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        metrics: Option<ExecutionMetrics>,
-    },
-    Settled,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Event {
-    pub sequence: i64,
-    pub timestamp: u64,
-    #[serde(flatten)]
-    pub kind: EventKind,
-}
-
-impl Event {
-    pub(crate) fn planning_summary(&self) -> Option<&PlanningSummary> {
-        match &self.kind {
-            EventKind::PlanningStarted { planning, .. }
-            | EventKind::PlannerWorkspaceSelected { planning }
-            | EventKind::PlannerTurnProgress { planning }
-            | EventKind::PlannerReviewStarted { planning }
-            | EventKind::PlannerReviewFinished { planning, .. }
-            | EventKind::PlannerTurnAborted { planning }
-            | EventKind::PlanningFailed { planning }
-            | EventKind::GraphRevised { planning, .. } => Some(planning),
-            EventKind::Created {
-                planning: Some(planning),
-                ..
-            } => Some(planning),
-            _ => None,
-        }
-    }
-}
+mod events;
+pub(crate) use events::EntryCheck;
+pub use events::{Event, EventKind};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1776,75 +1284,6 @@ fn current_handoff_recoveries<'de, D: serde::Deserializer<'de>>(
         ));
     }
     Ok(ids)
-}
-
-impl EventKind {
-    /// The only durable transitions that can establish or change a Run's project.
-    pub(crate) fn repository_binding(&self) -> Option<&str> {
-        match self {
-            Self::DirectOpened { config, .. } => Some(&config.repository),
-            Self::Created { config, .. }
-            | Self::PlanningStarted { config, .. }
-            | Self::DraftEdited { config, .. } => Some(&config.repository),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn validate_current_format(&self) -> Result<(), String> {
-        match self {
-            Self::DirectOpened { goal, images, literal_slash, origin, .. }
-                if (*origin != DirectOrigin::Imported && !has_message_content(goal, images.as_deref()))
-                    || (*literal_slash && !goal.starts_with('/')) =>
-            {
-                return Err("Invalid Direct opening input".into());
-            }
-            Self::Routed { plan_type, .. } if plan_type != "graph" => {
-                return Err("Unsupported graph routing event".into());
-            }
-            Self::PlanningStarted { plan_type, .. } if plan_type.as_deref().is_some_and(|mode| mode != "graph") => {
-                return Err("Unsupported Planner route".into());
-            }
-            Self::PlanningStarted { planning, .. } | Self::Created { planning: Some(planning), .. }
-                if planning.plan_type.as_deref().is_some_and(|mode| mode != "graph") =>
-            {
-                return Err("Unsupported Planner summary route".into());
-            }
-            Self::Started { execution, .. } | Self::MergerStarted { execution } => {
-                require_revision(execution.revision)?;
-                if !execution.output.is_empty() {
-                    return Err("Executions must start without inline output".into());
-                }
-            }
-            Self::NodeMessaged { queued: false, .. } => {
-                return Err("Unsupported non-queued node message".into());
-            }
-            Self::Invalidated { request_id, identity, .. }
-            | Self::NodeMessaged { request_id, identity, .. }
-                if identity.is_some() != request_id.is_some() =>
-            {
-                return Err("Incomplete node input request identity".into());
-            }
-            Self::Invalidated { prepared_session: Some(session), request_id, human, .. }
-                if !human || session.is_empty() || request_id.as_deref().is_none_or(str::is_empty) =>
-            {
-                return Err("Invalid prepared node input owner".into());
-            }
-            Self::FeedbackQueued { feedback } => {
-                require_revision(feedback.target_revision)?;
-            }
-            Self::Finished { output, .. } if !output.is_empty() => {
-                return Err("Inline execution transcripts are unsupported; append output first".into());
-            }
-            Self::DraftEdited { invalidated: None, .. } => {
-                return Err("Unsupported draft edit: missing invalidated nodes".into());
-            }
-            Self::BatchHandoffRequested { recovery_execution_ids, .. } if !recovery_execution_ids.is_empty() => {
-                return Err("Unsupported batch recovery handoff format".into());
-            }
-            _ => {}
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1911,16 +1350,14 @@ pub struct Snapshot {
     pub planning_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planning: Option<PlanningSummary>,
-    /// Every Planning turn that produced a summary, keyed by planning ID.
-    /// `planning` only retains the latest turn for display; Run metrics must
-    /// keep earlier turns (notably the background review that follows the
-    /// initial Planner turn). Rebuilt from `events` when loading a checkpoint.
-    #[serde(skip)]
-    pub planning_turns: BTreeMap<String, PlanningSummary>,
     /// The opening user message belongs to the Run, independent of graph revisions.
     pub original_goal: String,
+    /// Compile-only topology. Direct owns a single source slot and never
+    /// constructs a dependency graph or a compiled plan during execution.
     pub graph: Graph,
-    pub config: Option<Config>,
+    pub config: Option<CompileConfig>,
+    #[serde(skip)]
+    pub direct: Option<DirectState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolated_workspaces: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1943,13 +1380,9 @@ pub struct Snapshot {
     #[serde(default)]
     pub publication: Option<Publication>,
     pub events: Vec<Event>,
-    /// Rebuilt from the journal, including the prefix before a checkpoint.
-    #[doc(hidden)]
+    /// Reconstructed from event evidence at every full or checkpoint replay.
     #[serde(skip)]
-    pub node_turns: NodeTurns,
-    #[doc(hidden)]
-    #[serde(skip)]
-    pub review_history: ReviewHistory,
+    pub indexes: JournalIndexes,
     #[serde(flatten)]
     pub lifecycle: RunState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1959,43 +1392,19 @@ pub struct Snapshot {
     pub latest_source_base: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_branch: Option<String>,
-    /// Last delivered internal Git result, not the user's source HEAD. Files-only
-    /// publication leaves the user's branch/index unchanged.
-    #[serde(default)]
-    pub published_head: Option<String>,
-    /// Every terminal head a completed publication already merged into the
-    /// source, accumulated across this Run's publications. Later publications
-    /// and retries deliver only heads that are not listed here: an already
-    /// delivered result is part of the source snapshot, while its internal Git
-    /// objects may already be reclaimed (a plain folder drops its snapshot
-    /// database at completion).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub published_heads: Vec<String>,
-    /// Private result head -> reviewer executions incorporated into its files.
-    /// Successful repairs release live input pins but retain delivery evidence.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub feedback_dependencies: BTreeMap<String, BTreeSet<String>>,
-    pub feedback_counts: BTreeMap<String, usize>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending_feedback: Vec<PendingFeedback>,
+    #[serde(flatten)]
+    pub published: PublishedState,
+    #[serde(flatten)]
+    pub feedback: FeedbackState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment_baseline: Option<CompositeResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub published_result: Option<ResultDescriptor>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result_execution: Option<ResultExecution>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_metrics: Option<RunMetrics>,
     /// A separate ledger survives checkpoint replacement and never enters a fork.
     #[serde(skip)]
     pub warm_usage: BTreeMap<String, TokenUsage>,
-    /// Derived alongside Run metrics. Missing after deserialization until
-    /// replay rebuilds the per-session context owners.
-    #[doc(hidden)]
-    #[serde(skip)]
-    pub metric_context_index: Option<MetricContextIndex>,
 }
 
 impl Snapshot {
@@ -2005,19 +1414,13 @@ impl Snapshot {
         !self.is_direct()
     }
 
-    /// Shared results have no commit. A sealed commit remains private until
-    /// a completed publication names it, regardless of the Run's current phase.
-    pub(crate) fn needs_writeback(&self, head: &str) -> bool {
-        !head.is_empty() && !self.published_heads.iter().any(|published| published == head)
-    }
-
     /// A handoff can finish while unrelated workers still owe results.
     /// Only the heads on its frozen receipt can count towards final delivery.
     pub(crate) fn results_covered_by(&self, receipt: &[String]) -> bool {
-        self.pending_feedback.is_empty() && self.nodes.values().all(|node| {
+        self.feedback.pending.is_empty() && self.nodes.values().all(|node| {
             node.status == "completed"
                 && node.head.as_ref().is_none_or(|head| {
-                    !self.needs_writeback(head) || receipt.contains(head)
+                    !self.published.needs_writeback(head) || receipt.contains(head)
                 })
         })
     }
@@ -2127,10 +1530,10 @@ impl Snapshot {
             for node in &graph.nodes {
                 self.nodes.entry(node.id.clone()).or_default();
             }
-            if !self.feedback_counts.is_empty() {
+            if !self.feedback.counts.is_empty() {
                 let keys: BTreeSet<_> = graph.edges.iter().filter(|e| e.feedback)
                     .map(|e| feedback_key(&e.from, &e.to)).collect();
-                self.feedback_counts.retain(|key, _| keys.contains(key));
+                self.feedback.counts.retain(|key, _| keys.contains(key));
             }
         }
         for name in invalidated {
@@ -2147,7 +1550,7 @@ impl Snapshot {
             node.head = None;
             node.result = None;
             node.error = None;
-            node.invalidate_turn(name, &self.executions, &mut self.feedback_counts);
+            node.invalidate_turn(name, &self.executions, &mut self.feedback.counts);
             node.baseline_head = None;
             if node.status == "dirty" || was_failed_or_blocked { node.revision += 1; }
         }
@@ -2222,7 +1625,7 @@ impl Snapshot {
                 continue;
             }
             let Some(head) = execution.after.as_ref().filter(|head| {
-                self.needs_writeback(head)
+                self.published.needs_writeback(head)
             }) else { continue };
             if !repository.is_some_and(|repo| {
                 crate::path_identity::same_path(std::path::Path::new(&execution.worktree), repo)
@@ -2233,49 +1636,21 @@ impl Snapshot {
         heads
     }
 
-    fn record_planning_turn(&mut self, planning: &PlanningSummary) {
-        if !planning.planning_id.is_empty() {
-            self.planning_turns
-                .insert(planning.planning_id.clone(), planning.clone());
-        }
-    }
-
-    /// Rebuild the per-turn Planning history after replaying persisted events.
-    /// Checkpoints skip derived state, so events are the source of truth.
-    pub(crate) fn rebuild_planning_turns(&mut self) {
-        self.review_history.rebuild(&self.events);
-        self.planning_turns.clear();
-        // The last event for each turn wins. Clone only those summaries, not
-        // every intermediate progress update. The displayed turn is a fallback.
-        let newest_first = self.events.iter().rev().filter_map(Event::planning_summary);
-        for planning in newest_first.chain(&self.planning) {
-            if !planning.planning_id.is_empty() {
-                self.planning_turns
-                    .entry(planning.planning_id.clone())
-                    .or_insert_with(|| planning.clone());
-            }
-        }
-    }
-
-    /// Only used when the app has no saved defaults. Internal execution
-    /// limits for a Direct slot must never become preferences for future Runs.
     pub(crate) fn settings_seed(&self) -> Option<Config> {
-        let config = self.config.as_ref()?;
-        Some(if self.is_direct() {
-            Config::default().with_direct_selection(config)
-        } else {
-            config.clone()
-        })
+        if self.is_direct() {
+            return self.execution_config().map(|config| Config::default().with_direct_selection(&config));
+        }
+        self.config.clone()
     }
 
-    /// Creation config overlaid with this conversation's saved model selection.
-    /// Non-model settings and repository stay with the original configuration.
-    pub fn effective_config(&self) -> Option<Config> {
+    /// Compile and Planner callers alone can request graph settings.
+    pub fn effective_config(&self) -> Option<CompileConfig> {
+        if self.is_direct() { return None; }
         let mut config = self.config.clone()?;
         if let Some(models) = &self.model_config {
-            config.model = models.model.clone();
-            config.thinking_level = models.thinking_level.clone();
-            config.role_models = models.role_models.clone();
+            config.model.clone_from(&models.model);
+            config.thinking_level.clone_from(&models.thinking_level);
+            config.role_models.clone_from(&models.role_models);
         }
         Some(config)
     }
@@ -2325,7 +1700,7 @@ impl Snapshot {
         self.is_direct()
             && self.paused
             && self.phase == RunPhase::Paused
-            && self.graph.nodes.len() == 1
+            && self.nodes.len() == 1
             && self.nodes.get("task").is_some_and(|node| {
                 matches!(node.status.as_str(), "waiting" | "dirty")
             })
@@ -2343,7 +1718,7 @@ impl Snapshot {
             execution_running: self.executions.iter().rev().any(|e| e.status == "running"),
             node_running: self.nodes.values().any(|n| n.status == "running"),
             merger_running: self.mergers.iter().rev().any(|m| m.status == "running"),
-            result_running: self.result_execution.as_ref().is_some_and(|e| e.status == "running"),
+            result_running: self.published.execution.as_ref().is_some_and(|e| e.status == "running"),
             publishing: self.phase.publishing(),
         }
     }

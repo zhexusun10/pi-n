@@ -74,7 +74,7 @@ try {
     ["modals/ApprovalModal", "ApprovalModal", { isOpen: true, state, config, onClose: noop, onAdjustPlan: noop, onApprove: noop }],
     ["modals/EditorModal", "EditorModal", { isOpen: true, initialGraph: example, onClose: noop, onSave: noop, onError: noop }],
     ["modals/ConfirmModal", "ConfirmModal", { config: { title: t("删除历史"), message: t("确定清空当前工作区的所有历史运行记录吗？"), confirmText: t("清空全部"), onConfirm: noop }, onClose: noop }],
-    ["views/LandingView", "LandingView", { goal: "", setGoal: noop, onPlanGoal: noop }],
+    ["views/LandingView", "LandingView", { goal: "", setGoal: noop, onOpenConversation: noop }],
     ["ThinkingCard", "ThinkingCard", { content: "", isStreaming: true }],
     ["ThinkingCard", "ThinkingCard", { content: "Inspect:\n\n```sh\necho hello\n```", isStreaming: false }],
     ["views/NodeTaskCard", "NodeTaskCard", { taskText: "Inspect:\n\n```sh\necho hello\n```", editing: false, draft: "", onDraftChange: noop, onEdit: noop, onCancel: noop, onSave: noop }],

@@ -82,7 +82,7 @@ fn feedback_waits_for_and_stops_running_doomed_node_merger() {
     assert!(runtime.feedback_source_busy("review"));
     // drain_feedback must stop the doomed merge:sibling and defer invalidation until it settles.
     runtime.drain_feedback().unwrap();
-    assert_eq!(runtime.state.pending_feedback.len(), 1);
+    assert_eq!(runtime.state.feedback.pending.len(), 1);
     assert_eq!(runtime.state.nodes["owner"].status, "completed");
     assert!(
         crate::process_control::with_owner(&merger_owner, || {
@@ -102,7 +102,7 @@ fn feedback_waits_for_and_stops_running_doomed_node_merger() {
         .unwrap();
     assert!(!runtime.feedback_source_busy("review"));
     runtime.drain_feedback().unwrap();
-    assert!(runtime.state.pending_feedback.is_empty());
+    assert!(runtime.state.feedback.pending.is_empty());
     assert_eq!(runtime.state.nodes["owner"].status, "dirty");
     assert_eq!(runtime.state.nodes["sibling"].status, "dirty");
 }
@@ -118,12 +118,13 @@ fn feedback_batch_survives_restart_before_and_after_atomic_application() {
         execute(&mut runtime, review);
     }
     let root = runtime.root.clone();
-    assert_eq!(runtime.state.pending_feedback.len(), 2);
+    assert_eq!(runtime.state.feedback.pending.len(), 2);
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     runtime.pause(false).unwrap();
     runtime.drain_feedback().unwrap();
-    assert!(runtime.state.pending_feedback.is_empty());
+    assert!(runtime.state.feedback.pending.is_empty());
     assert_eq!(runtime.state.nodes["owner"].status, "dirty");
     assert!(runtime.state.nodes["owner"]
         .instruction
@@ -137,9 +138,10 @@ fn feedback_batch_survives_restart_before_and_after_atomic_application() {
             .count(),
         1
     );
-    let counts = runtime.state.feedback_counts.clone();
+    let counts = runtime.state.feedback.counts.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     runtime.pause(false).unwrap();
     runtime.drain_feedback().unwrap();
     for review in &reviews {
@@ -150,7 +152,7 @@ fn feedback_batch_survives_restart_before_and_after_atomic_application() {
             )
             .unwrap();
     }
-    assert_eq!(runtime.state.feedback_counts, counts);
+    assert_eq!(runtime.state.feedback.counts, counts);
     assert!(
         runtime.0.jobs().unwrap().is_empty(),
         "private review results must be delivered before repair"
@@ -177,16 +179,16 @@ fn feedback_batch_commit_failure_keeps_all_requests_and_budgets_unchanged() {
     let db = rusqlite::Connection::open(runtime.root.join("events.sqlite")).unwrap();
     db.execute_batch("CREATE TRIGGER reject_batch BEFORE INSERT ON events WHEN NEW.kind='invalidated' BEGIN SELECT RAISE(ABORT, 'test batch failure'); END;").unwrap();
     assert!(runtime.drain_feedback().is_err());
-    assert_eq!(runtime.state.pending_feedback.len(), 2);
-    assert!(runtime.state.feedback_counts.is_empty());
+    assert_eq!(runtime.state.feedback.pending.len(), 2);
+    assert!(runtime.state.feedback.counts.is_empty());
     assert!(runtime.state.nodes["owner"].feedback_workspace.is_none());
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
-    assert_eq!(replay.pending_feedback.len(), 2);
-    assert!(replay.feedback_counts.is_empty());
+    assert_eq!(replay.feedback.pending.len(), 2);
+    assert!(replay.feedback.counts.is_empty());
     assert_eq!(replay.nodes["owner"].status, "completed");
     db.execute_batch("DROP TRIGGER reject_batch;").unwrap();
     runtime.drain_feedback().unwrap();
-    assert_eq!(runtime.state.feedback_counts.len(), 2);
+    assert_eq!(runtime.state.feedback.counts.len(), 2);
     assert_eq!(runtime.state.nodes["owner"].status, "dirty");
     assert_eq!(
         runtime
@@ -220,7 +222,7 @@ fn exhausted_sender_does_not_forward_instructions_or_consume_another_budget() {
     assert!(repair.in_source());
     assert_eq!(repair.task.matches("Feedback:").count(), 1);
     assert!(repair.task.contains("Feedback:\nRead reports/audit.json."));
-    assert_eq!(runtime.state.feedback_counts["review_two->owner"], 1);
+    assert_eq!(runtime.state.feedback.counts["review_two->owner"], 1);
     execute(&mut runtime, &repair);
     let path = Path::new(&repair.execution.worktree);
     assert!(path.join("reports/review_one.txt").exists());
@@ -249,8 +251,8 @@ fn changed_target_generation_supersedes_old_parallel_feedback() {
         )
         .unwrap();
     runtime.drain_feedback().unwrap();
-    assert!(runtime.state.pending_feedback.is_empty());
-    assert!(runtime.state.feedback_counts.is_empty());
+    assert!(runtime.state.feedback.pending.is_empty());
+    assert!(runtime.state.feedback.counts.is_empty());
     assert!(runtime.state.nodes["owner"].feedback_workspace.is_none());
     assert_eq!(
         runtime
@@ -297,8 +299,8 @@ fn parallel_acceptances_do_not_start_repair_or_consume_feedback_budget() {
         execute(&mut runtime, &review);
     }
     assert!(runtime.jobs().unwrap().is_empty());
-    assert!(runtime.state.pending_feedback.is_empty());
-    assert!(runtime.state.feedback_counts.is_empty());
+    assert!(runtime.state.feedback.pending.is_empty());
+    assert!(runtime.state.feedback.counts.is_empty());
     assert!(runtime.state.nodes["owner"].feedback_workspace.is_none());
     assert_eq!(runtime.state.publication.as_ref().unwrap().heads.len(), 2);
 }
@@ -404,20 +406,20 @@ fn feedback_without_reviewed_execution_is_superseded_without_invalidating_the_ta
     execute(&mut runtime, &owner);
     let review = runtime.jobs().unwrap().remove(0);
     execute(&mut runtime, &review);
-    let mut json = serde_json::to_value(&runtime.state.pending_feedback[0]).unwrap();
+    let mut json = serde_json::to_value(&runtime.state.feedback.pending[0]).unwrap();
     json.as_object_mut().unwrap().remove("targetExecutionId");
     assert!(serde_json::from_value::<PendingFeedback>(json).is_err());
-    let mut missing = runtime.state.pending_feedback[0].clone();
+    let mut missing = runtime.state.feedback.pending[0].clone();
     missing.target_execution_id = None;
     assert!(!runtime.feedback_request_is_current(&missing));
-    runtime.state.pending_feedback[0] = missing;
+    runtime.state.feedback.pending[0] = missing;
     let before = serde_json::to_value(&runtime.state.nodes["owner"]).unwrap();
     runtime.drain_feedback().unwrap();
     assert_eq!(
         serde_json::to_value(&runtime.state.nodes["owner"]).unwrap(),
         before
     );
-    assert!(runtime.state.pending_feedback.is_empty());
+    assert!(runtime.state.feedback.pending.is_empty());
 }
 
 #[test]

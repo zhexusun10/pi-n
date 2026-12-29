@@ -35,9 +35,18 @@ RunSnapshotStore ← validated full or delta ← snapshot read ← poll or SSE h
 
 A command can return the updated projection directly. A runtime SSE hint
 only asks the client to read again; it does not acknowledge a write.
-Reading settled history starts no scheduler. Only a live ownership change
-runs `runtime/recovery.rs` to record interrupted work. Recovery does not
-signal a stored PID or infer a user stop from a missing terminal event.
+Constructing a Runtime or reading history only replays recorded work.
+A query and a rejected command leave the journal and its cursor intact.
+The owner calls `recover_on_startup` explicitly after taking over the
+selected Run. A successful `load_run` also requests recovery. Neither path
+signals a stored PID or infers a user stop from a missing terminal event.
+
+For a cold worker the workbench can preview recovery from a private copy.
+The preview keeps the durable cursor. A valid `resume` or `resume_node`
+rechecks the Run, observed version, writer, delivery evidence and target.
+The interruption events, resume intent and command receipt commit together.
+A failed insert leaves the previous execution and cursor intact. Resolving
+a publication or installation still requires explicit takeover.
 
 | Boundary | Responsibility |
 | --- | --- |
@@ -64,6 +73,22 @@ A Compile entry needs approval even when its only node is named `task`.
 Background review keeps the active graph's authority until a review
 decision changes it.
 
+[The event catalog](../../backend/src/model/events.rs) assigns each event
+a lifecycle family and one name for both JSON and the SQLite index.
+[Journal indexes](../../backend/src/model/indexes.rs) hold derived input
+positions, review history, turn summaries and metric ownership. Feedback
+claims and published results have separate state. The V1 checkpoint keeps
+its existing field names and reconstructs indexes from the retained journal.
+
+[Strategy selection](../../backend/src/scheduler.rs) checks execution
+eligibility before choosing a scheduler. Direct owns one source task
+and reads its instruction from the opening and committed edits. The
+workbench and checkpoint serializers project the `task` card and single
+batch. A Direct Runtime has no compiled plan or populated DAG. Only the
+Compile strategy builds dependency indexes, ranks workers, reconciles
+feedback and requests publication. Both strategies share the writer,
+session binding and atomic input admission.
+
 [Direct admission](../../backend/src/server/direct.rs) reserves the Home
 identity or a single standalone destination. The first transaction stores
 the complete opening, images, attachment ownership, applicable Hook outbox,
@@ -77,7 +102,9 @@ Direct saves only the project and the Node Agent model selection in
 settings affect Direct admission. When a user explicitly branches into
 Compile, the destination acquires its own current graph settings and
 Planner model. The selected source project and worker profile stay with
-the branch.
+the branch. Each worker receives an `ExecutionConfig` limited to launch
+inputs. A graph job carries its workspace decision separately. The Direct
+worker has no isolation decision, feedback flag or Planner selection.
 
 A second transaction binds the logical input and records `Started` only
 after the scheduler rechecks pause, Stop, capacity and dependencies.
@@ -105,6 +132,15 @@ Replay describes what was recorded. Running locally requires additional checks:
   session failure. Detect a blank-session fallback from the CLI warning
   for the bound ID. Failed resume cleanup touches only new, complete,
   empty session files.
+
+### Workbench ownership
+
+[The conversation workbench](../../src/features/conversation/useConversationWorkbench.ts)
+owns the selected session, Home mode, opening claims and provisional route.
+A durable observation takes precedence over that hint. Conversation actions
+control Stop and node recovery. The Planner owns planning attempts, graph
+revision and approval. A Direct resume rechecks the current action even
+when the journal cursor has stayed the same since the last render.
 
 ### Run commands
 

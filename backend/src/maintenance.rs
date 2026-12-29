@@ -45,7 +45,7 @@ fn run_is_stale_reclaimable(state: &Snapshot) -> bool {
             .chain(&state.mergers)
             .any(|execution| execution.status == "running")
         || state
-            .result_execution
+            .published.execution
             .as_ref()
             .is_some_and(|execution| execution.status == "running")
         || state

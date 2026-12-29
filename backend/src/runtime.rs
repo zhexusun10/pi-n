@@ -40,6 +40,7 @@ mod feedback;
 mod input;
 mod messaging;
 mod merger;
+mod models;
 mod planning;
 pub(crate) use planning::{
     PlannerIntent, PlannerTargetError, PlannerTurnKind, RevisionGate, RevisionPlan, RevisionPolicy,
@@ -95,7 +96,8 @@ pub struct Job {
     pub parent_heads: Vec<String>,
     /// Same-batch inputs are not in source, including on preparation retries.
     pub require_parent_heads: bool,
-    pub config: Config,
+    pub config: ExecutionConfig,
+    pub isolated_workspaces_enabled: Option<bool>,
     pub task: String,
     pub literal_slash: bool,
     pub images: Option<Vec<ImageAttachment>>,
@@ -142,15 +144,15 @@ thread_local! {
     static REPOSITORY_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-pub(crate) fn resolve_repository(root: &Path, config: &Config) -> Result<PathBuf, String> {
+pub(crate) fn resolve_repository(root: &Path, config: &dyn engine::PiConfig) -> Result<PathBuf, String> {
     #[cfg(test)]
     REPOSITORY_RESOLUTIONS.with(|count| count.set(count.get() + 1));
     #[cfg(feature = "fixture")]
-    if config.engine == crate::fixture::ENGINE {
+    if config.engine() == crate::fixture::ENGINE {
         return crate::fixture::repository(root);
     }
     let _ = root;
-    let repository = PathBuf::from(&config.repository);
+    let repository = PathBuf::from(config.repository());
     workspace::validate_binding(&repository)?;
     Ok(repository)
 }
@@ -213,6 +215,9 @@ pub struct Runtime {
     #[cfg(not(feature = "fixture"))]
     launches: BTreeMap<String, engine::LaunchBinding>,
     projection: RuntimeProjection,
+    // A replayed writer is historical until an explicit takeover. Fresh
+    // dispatches never acquire this marker, even during driver handoff.
+    replay_cursor: Option<i64>,
     run_binding: Option<Box<dyn RunBinding>>,
     deferred_sidecar: Option<crate::file_changes::DeferredSidecar>,
     // Not durable: after restart no copy is in flight. Recovery probes again.
@@ -289,19 +294,27 @@ impl Runtime {
         Self::from_projection(Arc::new(app), store, state)
     }
 
+    #[cfg(feature = "fixture")]
+    fn select_fixture_engine(state: &mut Snapshot) {
+        let engine = match state.direct.as_mut() {
+            Some(direct) => Some(&mut direct.config.engine),
+            None => state.config.as_mut().map(|config| &mut config.engine),
+        };
+        if let Some(engine) = engine.filter(|engine| !known_engine(engine)) {
+            *engine = "pi".into();
+        }
+    }
+
     fn from_projection(app: Arc<AppContext>, store: Store, state: Snapshot) -> Result<Self, String> {
         #[cfg(feature = "fixture")]
         let mut state = state;
         #[cfg(feature = "fixture")]
-        if let Some(config) = state.config.as_mut() {
-            if !known_engine(&config.engine) {
-                config.engine = "pi".into();
-            }
-        }
-        let mut runtime = Self {
+        Self::select_fixture_engine(&mut state);
+        Ok(Self {
             store,
             #[cfg(not(feature = "fixture"))]
             launches: BTreeMap::new(),
+            replay_cursor: (!state.events.is_empty()).then(|| state.event_cursor()),
             projection: RuntimeProjection { state },
             epoch: Uuid::new_v4(),
             cache: Default::default(),
@@ -315,12 +328,7 @@ impl Runtime {
             review_output: None,
             root: app.root.clone(),
             app,
-        };
-        // The durable file-change sidecar is large on build-heavy Runs and is
-        // only read on demand (`get_file_changes`); `persist_run` re-reads and
-        // merges it, so opening a Run does not need to parse it up front.
-        runtime.recover_interrupted_run()?;
-        Ok(runtime)
+        })
     }
 
     /// A run-scoped runtime has its own projection and scheduler but shares the
@@ -340,6 +348,7 @@ impl Runtime {
     }
 
     fn install_projection(&mut self, next: Snapshot) {
+        self.replay_cursor = None;
         if next.run_id != self.state.run_id {
             #[cfg(not(feature = "fixture"))]
             self.retire_launches();
@@ -651,8 +660,8 @@ impl Runtime {
     }
 
     fn bound_to(&self, repository: &str) -> bool {
-        !self.state.events.is_empty() && self.state.config.as_ref().is_some_and(|current| {
-            crate::path_identity::same_repository_binding(&current.repository, repository)
+        !self.state.events.is_empty() && self.state.repository().is_some_and(|current| {
+            crate::path_identity::same_repository_binding(current, repository)
         })
     }
 
@@ -882,7 +891,7 @@ impl Runtime {
             })
             .unwrap_or_else(|| {
                 self.state
-                    .published_head
+                    .published.head
                     .as_deref()
                     .unwrap_or(&self.state.base)
             })
@@ -913,7 +922,7 @@ impl Runtime {
             )
             .chain(
                 self.state
-                    .published_result
+                    .published.result
                     .as_ref()
                     .map(|descriptor| &descriptor.result),
             );

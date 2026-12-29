@@ -60,7 +60,7 @@ impl Inputs {
             }
         }
         for heads in nodes.values_mut() {
-            heads.retain(|head| state.needs_writeback(head));
+            heads.retain(|head| state.published.needs_writeback(head));
         }
         let alternatives = alternatives
             .iter()

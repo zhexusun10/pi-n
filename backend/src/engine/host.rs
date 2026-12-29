@@ -401,6 +401,7 @@ impl TurnState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Config;
 
     fn request<'a>(config: &'a Config, execution: &str) -> PiRequest<'a> {
         PiRequest {

@@ -1,12 +1,13 @@
 //! Runtime execution operations.
 use super::plan::{EnvironmentPlan, InputPlan, SessionPlan, WorkspacePlan};
 use super::*;
-use crate::compiler::DependencyIndex;
 use crate::scheduler::batch::{self, DispatchTarget, Placement};
-use crate::scheduler::{self, DispatchMode};
+use crate::scheduler::{DirectStep, DispatchMode, ExecutionStrategy};
 
 mod admission;
 mod dag;
+mod dag_workspace;
+mod direct;
 mod recovery;
 mod retry;
 use admission::{Admission, Location, Request, Workspace, WorkspaceInput};
@@ -88,7 +89,9 @@ impl Runtime {
     /// need Runtime; never wait here for that edit to finish.
     pub(crate) fn driver_pass(&mut self, planning: bool, preflight: &mut BatchPreflight) -> DispatchPass {
         let mut pass = DispatchPass::default();
-        let gate = self.planner_batch_gate.upgrade();
+        // Only Compile can own a Planner scheduling hold.
+        let planning = planning && !self.state.is_direct();
+        let gate = planning.then(|| self.planner_batch_gate.upgrade()).flatten();
         let mode = if planning { DispatchMode::PublicationOnly } else { DispatchMode::Normal };
         let _read = if planning {
             let Some(guard) = gate.as_ref().and_then(|gate| gate.try_read().ok()) else {
@@ -123,42 +126,6 @@ impl Runtime {
             .map(|_| ())
     }
 
-    fn scheduling_decision(
-        &mut self,
-        pending_sources: &[&str],
-    ) -> Result<scheduler::Decision, String> {
-        let decision_start = std::time::Instant::now();
-        let mut decision = scheduler::decide_pending(
-            &self.state,
-            pending_sources,
-            self.state
-                .config
-                .as_ref()
-                .ok_or("Missing config")?
-                .max_parallel,
-            self.is_serial(),
-        );
-        if trace_enabled() {
-            eprintln!(
-                "[Pi^n] [Scheduler] decision_us={} ready={} slots={available}",
-                decision_start.elapsed().as_micros(),
-                decision.ready.len(),
-                available = decision.slots
-            );
-        }
-        self.emit_outputs(
-            decision
-                .blocked
-                .drain(..)
-                .map(|node| EventKind::Blocked {
-                    node,
-                    error: ExecutionFailure::upstream_blocked(),
-                })
-                .collect(),
-        )?;
-        Ok(decision)
-    }
-
     /// True asks the driver to rerank after launching jobs or a new capture
     /// with independent, already sealed peers.
     pub(crate) fn collect_dispatch(
@@ -169,38 +136,22 @@ impl Runtime {
         baselines: Option<&mut crate::file_changes::DeferredBaselines>,
         preflight: Option<&mut BatchPreflight>,
     ) -> Result<bool, String> {
-        if let Some(reason) = self.publication_verification() {
-            return Err(reason.to_owned());
+        if !self.state.is_direct() {
+            if let Some(reason) = self.publication_verification() {
+                return Err(reason.to_owned());
+            }
         }
-        let path = batch::route(&self.state, mode, self.result_writer_active());
-        if path == batch::Path::Wait {
-            return Ok(false);
+        match ExecutionStrategy::select(&self.state, mode) {
+            ExecutionStrategy::Wait => Ok(false),
+            ExecutionStrategy::Direct(step) => {
+                self.dispatch_direct(step, jobs, baselines)?;
+                Ok(false)
+            }
+            ExecutionStrategy::Dag => {
+                self.drain_feedback()?;
+                self.dispatch_dag(mode, pending_sources, jobs, baselines, preflight)
+            }
         }
-        self.drain_feedback()?;
-        if path == batch::Path::Dag {
-            return self.dispatch_dag(mode, pending_sources, jobs, baselines, preflight);
-        }
-        let config = self.state.config.as_ref().ok_or("Missing config")?;
-        let resolved_repository = resolve_repository(&self.root, config)?;
-        let mut decision = self.scheduling_decision(pending_sources)?;
-        decision.ready.truncate(decision.slots);
-        self.prepare_feedback_continuations(&decision.ready)?;
-        let config = self.state.effective_config().ok_or("Missing config")?;
-        let batch = DispatchBatch {
-            ready: decision.ready,
-            slots: decision.slots,
-            dependencies: decision.parents,
-            resolved_repository,
-            placement: Placement::Serial,
-            budget: None,
-        };
-        self.bind_dispatch_batch(batch, &config, jobs, baselines, false)?;
-        if batch::serial_settled(
-            &self.state, mode, self.active(), !pending_sources.is_empty(), !jobs.is_empty(),
-        ) {
-            self.emit(EventKind::Settled)?;
-        }
-        Ok(false)
     }
 
     /// Returns whether admission durably blocked a candidate. Busy workspaces
@@ -208,7 +159,7 @@ impl Runtime {
     fn bind_dispatch_batch(
         &mut self,
         batch: DispatchBatch,
-        config: &Config,
+        config: &ExecutionConfig,
         jobs: &mut Vec<Job>,
         mut baselines: Option<&mut crate::file_changes::DeferredBaselines>,
         other_preflight: bool,
@@ -238,6 +189,7 @@ impl Runtime {
                 node: &node,
                 pipelined,
                 config: if private { config } else { &source_config },
+                isolated_workspaces_enabled: placement.isolated_workspaces_enabled(),
                 target,
                 budget: budget.as_ref().filter(|_| private),
                 repository: &resolved_repository,
@@ -296,341 +248,12 @@ impl Runtime {
         Ok(blocked)
     }
 
-    /// A preparation-only retry can fail before emitting Prepared. Look back
-    /// through this session's unfinished attempts in the same physical slot,
-    /// never across a completed result, edit, or feedback rebase.
-    fn retained_input(
-        &self,
-        request: &Request<'_>,
-        recovery: &Recovery<'_>,
-    ) -> Option<Execution> {
-        let previous = recovery.workspace_resume()?;
-        let node = &self.state.nodes[&request.node.id];
-        if request.target != DispatchTarget::Private
-            || !matches!(previous.status.as_str(), "failed" | "resolved")
-            || node.edit_execution_id.is_some()
-            || node
-                .feedback_workspace
-                .as_ref()
-                .is_some_and(|input| input.additional_sources.is_empty())
-            || Self::same_workspace_path(Path::new(&previous.worktree), request.repository)
-        {
-            return None;
-        }
-        // Index the evidence once, not once per interrupted attempt. A manual
-        // resolution supplies the input head, not a publishable node result.
-        let mut prepared = BTreeMap::new();
-        for event in self.state.events.iter().rev() {
-            match &event.kind {
-                EventKind::WorkspaceResolved {
-                    execution_id, head, ..
-                } => {
-                    prepared
-                        .entry(execution_id)
-                        .or_insert(None)
-                        .get_or_insert(head);
-                }
-                EventKind::Prepared { execution_id, .. } => {
-                    prepared.entry(execution_id).or_insert(None);
-                }
-                EventKind::Started { execution, .. }
-                    if execution.id == previous.id
-                        && prepared.contains_key(&previous.id)
-                        && !self.state.superseded_execution_ids.contains(&previous.id) =>
-                {
-                    break
-                }
-                _ => {}
-            }
-        }
-        let attempts = self.state.executions.iter().rev().filter(|e| {
-            e.node == previous.node
-                && e.session_id == previous.session_id
-                && !self.state.superseded_execution_ids.contains(&e.id)
-                && Self::same_workspace_path(Path::new(&e.worktree), Path::new(&previous.worktree))
-        });
-        for attempt in attempts.take_while(|e| matches!(e.status.as_str(), "failed" | "resolved")) {
-            if let Some(resolved) = prepared.get(&attempt.id) {
-                let mut retained = attempt.clone_without_output();
-                if let Some(head) = resolved {
-                    retained.before.clone_from(head);
-                }
-                return Some(retained);
-            }
-        }
-        None
-    }
-
-    fn unstarted_slot(&self, previous: &Execution) -> bool {
-        let path = Path::new(&previous.worktree);
-        let missing = |path: &Path| {
-            fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        };
-        self.state.execution_is_preparation_only(previous)
-            && missing(path)
-            && crate::workspace_state::root(path).is_ok_and(|state| missing(&state))
-            && crate::workspace::private_git_dir(path).is_none()
-    }
-
-    fn assign_workspace<'a>(
-        &'a self,
-        request: &Request<'_>,
-        recovery: &Recovery<'a>,
-    ) -> Result<Option<(Location, Workspace<'a>)>, String> {
-        let node = request.node;
-        let state = &self.state.nodes[&node.id];
-        let target = request.target;
-        let resolved_repository = request.repository;
-        let parent_names = &request.parents;
-        let batch_workspaces = target != DispatchTarget::Serial;
-        let repaired_merger = recovery.repaired_merger;
-        let previous = recovery.workspace_resume().filter(|previous| {
-            // An edit before both Prepared and Pi creation changes the bound
-            // opening, not a historical checkout. Compose normal sealed inputs
-            // while keeping the failed attempt's session identity.
-            target == DispatchTarget::Private
-                && !(state.edit_execution_id.is_some()
-                    && matches!(recovery.input, InputPlan::RecoverInitial(_))
-                    && previous.input.is_none()
-                    && self.unstarted_slot(previous))
-        });
-        let retained = previous.is_some() && self.retained_private_continuation(&node.id).is_some();
-        let feedback_workspace = if batch_workspaces {
-            None // Graph jobs use sealed input heads, never the sender's live directory.
-        } else {
-            state.feedback_workspace.clone()
-        };
-        let fresh_path = || self.fresh_workspace_path(&node.id);
-        let idle_or_fresh = || {
-            let idle = match request.budget {
-                Some(budget) => budget.idle_for(self, &node.id),
-                None => self.idle_workspace_path(),
-            };
-            idle.map(|path| path.to_string_lossy().into())
-                .unwrap_or_else(fresh_path)
-        };
-        let busy = |path: &Path| self.allocation_workspace_reserved(path, Some(&node.id));
-        // A recorded owner can outlive the actual checkout. A missing
-        // directory (even with external Git/state metadata) is no handoff.
-        let live_slot = |execution: &Execution| {
-            fs::symlink_metadata(&execution.worktree)
-                .is_ok_and(|meta| meta.is_dir() && !crate::workspace_symlinks::is_link(&meta))
-                && self
-                    .state
-                    .workspace_owner(execution)
-                    .is_some_and(|owner| owner.id == execution.id)
-        };
-        // Resume in place only with live ownership. An unfinished writer
-        // must instead prove its original path in perform(), even if missing.
-        let previous_slot = previous.filter(|execution| {
-            retained || (live_slot(execution) && !busy(Path::new(&execution.worktree)))
-        });
-        let input = if target != DispatchTarget::Private {
-            WorkspaceInput::CurrentSource
-        } else if let Some(previous) = previous {
-            // A standalone edit branches the conversation, not the delivered
-            // filesystem. Do not rewind even a not-yet-reclaimed checkout.
-            let fresh_turn = state.pending_intent() == TurnIntent::Standalone
-                && (state.edit_execution_id.is_some() || previous_slot.is_none())
-                && state
-                    .head
-                    .as_ref()
-                    .is_none_or(|head| !self.state.needs_writeback(head));
-            let from_source =
-                Self::same_workspace_path(Path::new(&previous.worktree), resolved_repository);
-            if !retained && (from_source || fresh_turn) {
-                WorkspaceInput::CurrentSource
-            } else {
-                WorkspaceInput::Previous(previous)
-            }
-        } else {
-            WorkspaceInput::Dependencies
-        };
-        let mut source_head = if target == DispatchTarget::Private {
-            self.latest_source_head().to_owned()
-        } else {
-            String::new()
-        };
-        let mut before = match input {
-            WorkspaceInput::CurrentSource => source_head.clone(),
-            _ => self.private_input_head(state).unwrap_or(&source_head).to_owned(),
-        };
-        let preserved_workspace = self.retained_input(request, recovery);
-        if let Some(previous) = &preserved_workspace {
-            before = previous.before.clone();
-            if retained {
-                // A sibling handoff may advance the baseline. This writer
-                // still owns its prepared inputs across retries.
-                source_head = before.clone();
-            }
-        } else if let Some(merger) = &repaired_merger {
-            if let Some(resolved_head) = merger.after.as_deref().filter(|head| !head.is_empty()) {
-                before = resolved_head.to_string();
-                if source_head.is_empty() {
-                    source_head = self.state.publication_base().to_owned();
-                }
-            }
-        }
-        let mut inherit_workspace = false;
-        let mut workspace_lineage = BTreeSet::new();
-        let worktree = if let Some(input) = &feedback_workspace {
-            for source in input.sources() {
-                if let Some(execution) = self
-                    .state
-                    .executions
-                    .iter()
-                    .find(|execution| execution.id == source.source_execution_id)
-                {
-                    workspace_lineage.extend(execution.workspace_lineage.iter().cloned());
-                }
-            }
-            if input.additional_sources.is_empty() {
-                input.worktree.clone()
-            } else {
-                // Compose into a target-owned slot: sending evidence stays
-                // immutable even if a Merger or repair fails halfway through.
-                // A failed prepared attempt continues in its own partial tree.
-                let prepared_failure = preserved_workspace.as_ref().filter(|previous| {
-                    previous.status == "failed" && Path::new(&previous.worktree).is_dir()
-                });
-                prepared_failure
-                    .map(|previous| previous.worktree.clone())
-                    .unwrap_or_else(fresh_path)
-            }
-        } else if target != DispatchTarget::Private {
-            resolved_repository.to_string_lossy().into_owned()
-        } else if let Some(merger) = &repaired_merger {
-            if parent_names.len() > 1 {
-                workspace_lineage.extend(self.dependency_ancestors(&node.id));
-            } else if let Some(previous) = self.state.latest_attempt(&node.id) {
-                workspace_lineage.extend(previous.workspace_lineage.iter().cloned());
-            }
-            merger.worktree.clone()
-        } else if let WorkspaceInput::CurrentSource = input {
-            fresh_path()
-        } else if let WorkspaceInput::Previous(previous) = input {
-            let path = Path::new(&previous.worktree);
-            workspace_lineage.extend(previous.workspace_lineage.iter().cloned());
-            if previous_slot.is_some() {
-                inherit_workspace = self.workspace_has_head(path, &before);
-                previous.worktree.clone()
-            } else {
-                fresh_path()
-            }
-        } else if request.pipelined
-            && (parent_names.len() != 1 || !self.private_pipeline_candidate(&node.id, parent_names))
-        {
-            // Fresh single-input tasks can use the exclusive parent handoff
-            // below. Other pipeline tasks compose their parents' sealed commits.
-            idle_or_fresh()
-        } else {
-            let parent_executions: Vec<_> = parent_names
-                .iter()
-                .filter_map(|parent| self.latest_node_execution(parent))
-                .filter(|execution| {
-                    !Self::same_workspace_path(Path::new(&execution.worktree), &resolved_repository)
-                })
-                .collect();
-            // Sealed dependency lineage survives cleanup; only the current
-            // live owner of a single-consumer slot may hand it to the child.
-            if parent_executions.len() > 1 {
-                workspace_lineage.extend(self.dependency_ancestors(&node.id));
-            } else if let Some(parent) = parent_executions.first() {
-                if self.has_single_consumer(&parent.node) {
-                    workspace_lineage.extend(parent.workspace_lineage.iter().cloned());
-                    workspace_lineage.insert(parent.node.clone());
-                }
-            }
-            if let Some(parent) = parent_executions.iter().find(|execution| {
-                self.has_single_consumer(&execution.node)
-                    && live_slot(execution)
-                    && !self.workspace_reserved(Path::new(&execution.worktree), Some(&node.id))
-            }) {
-                let parent_head = self.state.nodes[&parent.node]
-                    .head
-                    .as_ref()
-                    .or(parent.after.as_ref())
-                    .unwrap_or(&source_head);
-                inherit_workspace = parent_names.len() == 1
-                    && self.workspace_has_head(Path::new(&parent.worktree), parent_head);
-                parent.worktree.clone()
-            } else {
-                idle_or_fresh()
-            }
-        };
-        // Even after a merge repair or rework, finishing a pipelined join
-        // must never advance a parent's head for its other consumers.
-        if request.pipelined || self.state.planner_workspaces() {
-            workspace_lineage.clear();
-        }
-        workspace_lineage.insert(node.id.clone());
-        if target != DispatchTarget::SharedSource
-            && self.state.executions.iter().any(|execution| {
-                execution.status == "running"
-                    && Self::same_workspace_path(
-                        Path::new(&execution.worktree),
-                        Path::new(&worktree),
-                    )
-            })
-        {
-            return Ok(None);
-        }
-        // Validate ownership before recording environment selections or Started.
-        // Workers recheck against the physical path in case aliases changed.
-        let plan = WorkspacePlan::resolve(
-            Path::new(&worktree),
-            resolved_repository,
-            target,
-            preserved_workspace,
-            inherit_workspace && state.edit_execution_id.is_none(),
-        )?;
-        let copy_from_workspace = if matches!(plan, WorkspacePlan::Compose)
-            && !Path::new(&worktree).is_dir()
-        {
-            if request.pipelined || feedback_workspace.is_some() {
-                None
-            } else if parent_names.is_empty() || matches!(input, WorkspaceInput::CurrentSource) {
-                Some(resolved_repository.to_string_lossy().into_owned())
-            } else {
-                parent_names
-                    .iter()
-                    .filter_map(|parent| self.latest_node_execution(parent))
-                    .find(|execution| {
-                        let path = Path::new(&execution.worktree);
-                        (Self::same_workspace_path(path, resolved_repository)
-                            || live_slot(execution))
-                            && (!busy(path)
-                                || parent_names.len() == 1
-                                    && !self.has_single_consumer(&execution.node))
-                    })
-                    .map(|execution| execution.worktree.clone())
-            }
-        } else {
-            None
-        };
-        Ok(Some((
-            Location {
-                worktree,
-                before,
-                lineage: workspace_lineage.into_iter().collect(),
-            },
-            Workspace {
-                input,
-                feedback: feedback_workspace,
-                plan,
-                copy_from: copy_from_workspace,
-                source_head,
-            },
-        )))
-    }
-
     fn bind_execution(
         &self,
         request: &Request<'_>,
         recovery: &Recovery<'_>,
         location: Location,
-        workspace: &Workspace<'_>,
-    ) -> (Execution, SessionPlan, Config) {
+    ) -> (Execution, SessionPlan, ExecutionConfig) {
         let node = request.node;
         let Location {
             worktree,
@@ -640,7 +263,7 @@ impl Runtime {
         // Borrow the reserved identities during scheduling. The host stays
         // with the Run through worker creation, Stop and preparation.
         #[cfg(not(feature = "fixture"))]
-        let home = if request.target == DispatchTarget::Serial && self.state.executions.is_empty() {
+        let home = if request.target == DispatchTarget::Direct && self.state.executions.is_empty() {
             self.direct_opening().and_then(|first| first.first_execution()).map(str::to_owned)
         } else {
             None
@@ -648,7 +271,7 @@ impl Runtime {
         #[cfg(feature = "fixture")]
         let home: Option<String> = None;
         let (session, session_id) = recovery.bind_session(
-            &self.state, Path::new(&worktree), workspace, home.as_ref().map(|_| self.state.run_id.as_str()),
+            &self.state, Path::new(&worktree), home.as_ref().map(|_| self.state.run_id.as_str()),
         );
         let mut execution = Execution {
             id: home.unwrap_or_else(|| Uuid::new_v4().to_string()),
@@ -685,296 +308,25 @@ impl Runtime {
         // Explicit per-node selections survive conversation profile saves.
         // Dispatched jobs keep immutable config and metrics.
         let node_state = &self.state.nodes[&node.id];
-        let node_settings = node_state
-            .model_config
-            .as_ref()
+        let settings = node_state.model_config.as_ref()
             .filter(|_| node_state.model_override)
             .cloned()
-            .or_else(|| {
-                self.state
-                    .model_config
-                    .as_ref()
-                    .map(RunModelConfig::node_agent_settings)
-            })
-            .or_else(|| self.state.config.as_ref().map(Config::node_agent_settings));
-        if let Some(settings) = &node_settings {
-            execution.metrics = Some(ExecutionMetrics {
-                model: Some(settings.model.clone()),
-                thinking_level: settings.thinking_level.clone(),
-                ..Default::default()
-            });
-        }
+            .unwrap_or_else(|| request.config.node_agent_settings());
+        execution.metrics = Some(ExecutionMetrics {
+            model: Some(settings.model.clone()),
+            thinking_level: settings.thinking_level.clone(),
+            ..Default::default()
+        });
         let mut node_config = request.config.clone();
-        if let Some(settings) = node_settings {
-            node_config.role_models.insert("nodeAgent".into(), settings);
-        }
+        node_config.role_models.insert("nodeAgent".into(), settings);
         (execution, session, node_config)
-    }
-
-    fn select_environment(
-        &self,
-        request: &Request<'_>,
-        execution: &Execution,
-        workspace: &Workspace<'_>,
-        node_environment: Option<crate::environment::Environments>,
-    ) -> Result<EnvironmentPlan, ExecutionFailure> {
-        let node = request.node;
-        let config = request.config;
-        let state = &self.state.nodes[&node.id];
-        let parent_names = &request.parents;
-        let workspace_resume = match workspace.input {
-            WorkspaceInput::Previous(previous) => Some(previous),
-            _ => None,
-        };
-        let feedback_workspace = &workspace.feedback;
-        let resolved_repository = request.repository;
-        // Editing the transcript is not permission to restore an old native
-        // layout. Only a private history input can request that preflight.
-        let restore_history = workspace_resume.is_some() && state.edit_execution_id.is_some();
-        // No environment binding can consume historical layout evidence in
-        // source mode. Do not walk/re-resolve private E/L history there.
-        let environment_previous = config.environment.as_ref().and_then(|_| {
-            self.state
-                .executions
-                .iter()
-                .rev()
-                .filter(|previous| previous.status == "completed")
-                .find(|previous| {
-                    previous.result.as_ref().is_some_and(|result| {
-                        result.layout.as_deref().is_some_and(|layout| {
-                            Self::same_workspace_path(
-                                Path::new(layout),
-                                Path::new(&execution.worktree),
-                            )
-                        })
-                    })
-                })
-                .and_then(|previous| {
-                    self.state
-                        .nodes
-                        .get(&previous.node)
-                        .and_then(|node| node.result.as_ref())
-                        .filter(|result| {
-                            result.layout.as_deref().is_some_and(|layout| {
-                                Self::same_workspace_path(
-                                    Path::new(layout),
-                                    Path::new(&execution.worktree),
-                                )
-                            })
-                        })
-                        .or(previous.result.as_ref())
-                })
-                .cloned()
-        });
-        let mut environment_input = None;
-        let mut environment_sources = Vec::new();
-        let preserve_failed_environment = !restore_history
-            && workspace_resume.is_some_and(|previous| {
-                previous.status == "failed"
-                    && Self::same_workspace_path(
-                        Path::new(&previous.worktree),
-                        Path::new(&execution.worktree),
-                    )
-                    && Path::new(&execution.worktree).is_dir()
-            });
-        if let Some(store) = node_environment {
-            if !restore_history
-                && feedback_workspace.is_none()
-                && workspace_resume.is_some_and(|previous| {
-                    let path = Path::new(&previous.worktree);
-                    previous.status == "failed"
-                        && !Self::same_workspace_path(path, &resolved_repository)
-                        && (!Self::same_workspace_path(path, Path::new(&execution.worktree))
-                            || (!path.is_dir() && !self.unstarted_slot(previous)))
-                })
-            {
-                return Err("Failed partial environment view is missing or cannot be reused; refusing to silently restore old input".into());
-            }
-            let selected = if let Some(input) = &feedback_workspace {
-                store.load_record_metadata(&input.source_execution_id, "after")?
-            } else if let WorkspaceInput::CurrentSource = workspace.input {
-                self.state
-                    .environment_baseline
-                    .clone()
-                    .ok_or("Environment baseline is missing")?
-            } else if let Some(previous) = workspace_resume {
-                if restore_history {
-                    // The reducer keeps an inherited writer's sealed after
-                    // head. Pair it with that result, not the old input.
-                    let inherited = matches!(self.state.pending_node_edit(&node.id),
-                        Some(EventKind::ConversationEdited { writer_execution_id: Some(_), .. }));
-                    if inherited && previous.after.is_some() {
-                        previous.result.clone().ok_or("Edited writer's environment result is unavailable")?
-                    } else {
-                        previous.input.clone().ok_or("Historical environment input is unavailable")?
-                    }
-                } else if preserve_failed_environment {
-                    previous
-                        .input
-                        .clone()
-                        .map(Ok)
-                        .unwrap_or_else(|| store.load_record_metadata(&previous.id, "selected"))?
-                } else {
-                    state
-                        .result
-                        .clone()
-                        .or_else(|| previous.result.clone())
-                        .or_else(|| previous.input.clone())
-                        .map(Ok)
-                        .unwrap_or_else(|| store.load_record_metadata(&previous.id, "selected"))?
-                }
-            } else if !parent_names.is_empty() {
-                let inputs = parent_names
-                    .iter()
-                    // Shared-source parents are already in the new
-                    // source baseline; they have no private E/L record.
-                    .filter(|name| {
-                        self.state.nodes[*name]
-                            .head
-                            .as_ref()
-                            .is_some_and(|head| !head.is_empty())
-                    })
-                    .map(|name| {
-                        Ok((
-                            name.clone(),
-                            self.state.nodes[name]
-                                .result
-                                .clone()
-                                .ok_or("Parent composite result is missing")?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, String>>()?;
-                environment_sources.extend(inputs.iter().map(|(_, input)| input.clone()));
-                let baseline = self
-                    .state
-                    .environment_baseline
-                    .as_ref()
-                    .ok_or("Environment baseline is missing")?;
-                store.select_for_workspace(
-                    &node.id,
-                    &inputs,
-                    &execution.worktree,
-                    baseline,
-                    environment_previous.as_ref(),
-                )?
-            } else {
-                self.state
-                    .environment_baseline
-                    .clone()
-                    .ok_or("Environment was not explicitly initialized at approval")?
-            };
-            if self
-                .state
-                .environment_baseline
-                .as_ref()
-                .is_none_or(|baseline| baseline.domain != selected.domain)
-            {
-                return Err(
-                    "Selected composite input differs from the frozen native domain".into(),
-                );
-            }
-            let mut selected = selected;
-            store.validate_result_metadata(&selected)?;
-            if config
-                .environment
-                .as_ref()
-                .is_some_and(|policy| policy.best_effort)
-                && !preserve_failed_environment
-                && !restore_history
-                && feedback_workspace
-                    .as_ref()
-                    .is_none_or(|input| !input.additional_sources.is_empty())
-                && store.requires_fixed_layout(&selected.launch_ref)?
-                && selected.layout.as_ref().is_some_and(|path| {
-                    !Self::same_workspace_path(Path::new(path), Path::new(&execution.worktree))
-                })
-            {
-                environment_sources.push(selected.clone());
-                selected = store.select_for_workspace(
-                    &node.id,
-                    &[(node.id.clone(), selected)],
-                    &execution.worktree,
-                    self.state
-                        .environment_baseline
-                        .as_ref()
-                        .ok_or("Environment baseline is missing")?,
-                    environment_previous.as_ref(),
-                )?;
-            }
-            if store.requires_fixed_layout(&selected.launch_ref)?
-                && selected.layout.as_ref().is_some_and(|path| {
-                    !Self::same_workspace_path(Path::new(path), Path::new(&execution.worktree))
-                })
-            {
-                return Err(ExecutionFailure::new(
-                    FailureKind::WorkspaceConflict,
-                    "Workspace composition blocked: fixed environment cannot move to another physical slot; no silent path repair/serialization",
-                ));
-            }
-            store.record_selected(&execution.id, &execution.before, &selected)?;
-            environment_input = Some(selected);
-        }
-        if config
-            .environment
-            .as_ref()
-            .is_some_and(|policy| policy.best_effort)
-        {
-            // An idle slot may retain a custom managed prefix from an older
-            // owner. Keep its exclusion/ownership evidence when resetting it.
-            environment_sources.extend(
-                self.state
-                    .nodes
-                    .values()
-                    .filter_map(|state| state.result.as_ref())
-                    .filter(|result| {
-                        result.layout.as_deref().is_some_and(|layout| {
-                            Self::same_workspace_path(
-                                Path::new(layout),
-                                Path::new(&execution.worktree),
-                            )
-                        })
-                    })
-                    .cloned(),
-            );
-        }
-        if config
-            .environment
-            .as_ref()
-            .is_some_and(|policy| policy.best_effort)
-        {
-            environment_sources.extend(environment_previous.iter().cloned());
-        }
-        let mut seen_environments = BTreeSet::new();
-        environment_sources.retain(|source| {
-            seen_environments.insert((source.environment_ref.clone(), source.launch_ref.clone()))
-        });
-        let previous_environment_launch = if restore_history {
-            state
-                .result
-                .as_ref()
-                .filter(|result| {
-                    result.layout.as_deref().is_some_and(|layout| {
-                        Self::same_workspace_path(Path::new(layout), Path::new(&execution.worktree))
-                    })
-                })
-                .map(|result| result.launch_ref.clone())
-        } else {
-            None
-        };
-        Ok(EnvironmentPlan {
-            selected: environment_input,
-            sources: environment_sources,
-            previous: environment_previous,
-            previous_launch: previous_environment_launch,
-            preserve_failed: preserve_failed_environment,
-        })
     }
 
     #[cfg(not(feature = "fixture"))]
     pub fn warm_completed_serial_node(&self) {
         #[cfg(not(test))]
         {
-            if !self.is_serial()
+            if !self.state.is_direct()
                 || self.state.paused
                 || self.state.stop_requested
                 || self
@@ -992,7 +344,7 @@ impl Runtime {
             let Ok(directory) = self.node_session_directory(execution) else {
                 return;
             };
-            if let Some(config) = self.state.effective_config() {
+            if let Some(config) = self.state.effective_execution_config() {
                 engine::warm_node(
                     config,
                     PathBuf::from(&execution.worktree),
@@ -1010,24 +362,6 @@ impl Runtime {
                 && execution.completed_at.is_some()
                 && !self.state.superseded_execution_ids.contains(&execution.id)
         })
-    }
-
-    pub(super) fn dependency_ancestors(&self, node: &str) -> BTreeSet<String> {
-        Self::dependency_ancestors_in(&self.state.graph, node)
-    }
-
-    pub(super) fn dependency_ancestors_in(graph: &Graph, node: &str) -> BTreeSet<String> {
-        DependencyIndex::parents(graph).reachable([node])
-    }
-
-    fn has_single_consumer(&self, node: &str) -> bool {
-        self.state
-            .graph
-            .edges
-            .iter()
-            .filter(|edge| !edge.feedback && edge.from == node)
-            .count()
-            == 1
     }
 
     pub fn finish(
@@ -1094,7 +428,8 @@ impl Runtime {
         match result {
             Ok((head, output)) => {
                 let mut composite = None;
-                let node_environment = if stale || self.state.execution_in_source(execution) {
+                let direct = self.state.is_direct();
+                let node_environment = if direct || stale || self.state.execution_in_source(execution) {
                     None
                 } else {
                     self.environments()?
@@ -1127,15 +462,13 @@ impl Runtime {
                         }
                     }
                 }
-                let feedback_edge = self
-                    .state
-                    .graph
-                    .edges
-                    .iter()
-                    .find(|edge| !stale && edge.feedback && edge.from == execution.node)
-                    // The worker and completion must agree even across a pause
-                    // or another node starting while this conversation runs.
-                    .filter(|_| !self.state.is_standalone(execution));
+                // An earlier DAG turn can finish after a pause or revision.
+                // Only its own committed intent can authorize a verdict.
+                let feedback_edge = if direct || stale || self.state.is_standalone(execution) {
+                    None
+                } else {
+                    self.dag_feedback_edge(&execution.node)
+                };
                 let verdict = match feedback_edge {
                     Some(edge) => match engine::feedback(&output) {
                         Ok(rejected) => Some((edge, !rejected)),
@@ -1146,7 +479,7 @@ impl Runtime {
                     None => None,
                 };
                 let feedback_source = verdict.is_some();
-                let mut terminal = if stale {
+                let mut terminal = if direct || stale {
                     Vec::new()
                 } else {
                     match self.followup_receipts(&execution.node, &head) {
@@ -1223,12 +556,13 @@ impl Runtime {
                 // commit or all roll back, including their projection/cursors.
                 self.emit_outputs(terminal)?;
                 let execution = &self.state.executions[index];
-                let reclaim = match self.plan_reclaim_workspace_slots(execution) {
-                    Ok(plan) => plan,
-                    Err(error) => {
+                let reclaim = if direct {
+                    None
+                } else {
+                    self.plan_reclaim_workspace_slots(execution).unwrap_or_else(|error| {
                         eprintln!("Cannot reclaim retired node workspaces: {error}");
                         None
-                    }
+                    })
                 };
                 #[cfg(not(feature = "fixture"))]
                 self.warm_completed_serial_node();

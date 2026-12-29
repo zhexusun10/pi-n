@@ -17,6 +17,7 @@ import { emptySnapshot, type HostPreflight } from "../../types";
 import type { RunForeground } from "../../hooks/useRunForeground";
 import type { RunContext } from "../conversation/application/runPublication";
 import type { PlannerSession } from "../planner/usePlannerSession";
+import type { ConversationWorkbench } from "../conversation/useConversationWorkbench";
 import type { Settings } from "../settings/useSettings";
 import type { WorkspaceStore } from "./workspaceStore";
 
@@ -24,13 +25,15 @@ function bootstrapError(error: unknown): string {
   return error instanceof DesktopBackendError ? error.message : String(error);
 }
 
-type BootstrapInputs = Pick<RunContext, "snapshots" | "index"> & Pick<RunForeground, "retire" | "setError">;
+type BootstrapInputs = Pick<RunContext, "snapshots" | "index"> & Pick<RunForeground, "retire" | "setError"> & {
+  workbench: Pick<ConversationWorkbench, "setRouteType" | "setGoal" | "setSelected">;
+};
 
 export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Settings, inputs: BootstrapInputs,
-  planner: PlannerSession, resetSessionMessages: () => void, setIsInitialViewReady: (ready: boolean) => void) {
+  planningRecovery: PlannerSession["planningRecovery"], resetSessionMessages: () => void, setIsInitialViewReady: (ready: boolean) => void) {
   const { snapshots, index, setError, retire } = inputs;
   const { acceptedSettingsRef, isBootstrapReady, setConfig, snapshotModelConfig } = settings;
-  const { planningRecovery, setRouteType, setGoal, setSelected } = planner;
+  const { setRouteType, setGoal, setSelected } = inputs.workbench;
   const setState = snapshots.updateView;
   const [hostPreflight, setHostPreflight] = useState<HostPreflight | null>(null);
   const [recheckingHostPreflight, setRecheckingHostPreflight] = useState(false);

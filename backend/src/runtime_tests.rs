@@ -73,8 +73,11 @@ mod recovery_workspace;
 #[path = "serial_workspace_tests.rs"]
 mod serial_workspace;
 
-/// Prepare the project and prompts before choosing a Run's workspace policy.
-fn runtime_fixture(git: bool, graph: &Graph) -> (TempDir, PathBuf, Runtime, Config) {
+const OPENING_TEXT: &str = "self-contained task";
+
+/// A source and user settings are sufficient for Direct. No task graph,
+/// Planner input directory or feedback prompt is installed here.
+fn runtime_project(git: bool) -> (TempDir, PathBuf, Runtime, Config) {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source");
     fs::create_dir(&source).unwrap();
@@ -87,11 +90,17 @@ fn runtime_fixture(git: bool, graph: &Graph) -> (TempDir, PathBuf, Runtime, Conf
     }
     let config: Config = serde_json::from_value(serde_json::json!({
         "repository": source, "model": "test/model", "maxParallel": 2, "maxFeedback": 1,
-        "feedbackEnabled": graph.edges.iter().any(|edge| edge.feedback),
         "isolatedWorkspacesEnabled": true
     }))
     .unwrap();
     let runtime = Runtime::open(&temp.path().join("runtime")).unwrap();
+    (temp, source, runtime, config)
+}
+
+/// Compile fixtures also supply the prompts for feedback edges.
+fn runtime_fixture(git: bool, graph: &Graph) -> (TempDir, PathBuf, Runtime, Config) {
+    let (temp, source, runtime, mut config) = runtime_project(git);
+    config.feedback_enabled = graph.edges.iter().any(|edge| edge.feedback);
     fs::create_dir_all(runtime.root.join("prompts")).unwrap();
     fs::write(
         runtime.root.join("prompts/feedback-returned.md"),
@@ -121,10 +130,55 @@ fn register_workspace_cleanup(temp: &TempDir, runtime: &Runtime) {
         .unwrap();
 }
 
+// Settings commands still take a full user preferences document. Only
+// model fields and the project come from a Direct conversation.
+fn model_settings_request(state: &Snapshot) -> Config {
+    if !state.is_direct() {
+        return state.config.clone().unwrap();
+    }
+    assert!(state.config.is_none());
+    let profile = state.execution_config().unwrap();
+    assert!(profile.environment.is_none());
+    assert!(profile.role_models.keys().all(|name| name == "nodeAgent"));
+    Config {
+        repository: profile.repository,
+        model: profile.model,
+        thinking_level: profile.thinking_level,
+        role_models: profile.role_models,
+        ..Config::default()
+    }
+}
+
+fn assert_direct_slot(state: &Snapshot, text: &str) {
+    assert!(state.is_direct() && state.execution_admitted());
+    assert_eq!(state.original_goal, text);
+    assert_eq!(state.graph, Graph::default());
+    assert!(state.plan.is_none() && state.config.is_none());
+    assert!(state.direct_config().is_some());
+    assert_eq!(state.nodes.len(), 1);
+    assert!(state.nodes.contains_key("task"));
+    let graph = state.projected_graph();
+    assert_eq!(graph.nodes.len(), 1);
+    assert_eq!(graph.nodes[0].id, "task");
+    assert_eq!(graph.nodes[0].task, text);
+    assert!(graph.nodes[0].isolated_workspace.is_none() && graph.edges.is_empty());
+    let plan = state.projected_plan();
+    let slot = Option::as_ref(plan.as_ref()).unwrap();
+    assert_eq!(slot.root_nodes, ["task"]);
+    assert_eq!(slot.terminals, ["task"]);
+    assert_eq!(slot.execution_batches, vec![vec!["task".to_owned()]]);
+    for metadata in [false, true] {
+        let view = crate::snapshot_view::snapshot_wire(state, metadata).unwrap();
+        assert_eq!(view["graph"], serde_json::to_value(graph.as_ref()).unwrap());
+        assert_eq!(view["plan"], serde_json::to_value(slot).unwrap());
+        assert_eq!(view["config"], serde_json::to_value(state.direct_config().unwrap()).unwrap());
+        assert!(view.get("approved").is_none() && view.get("approvalSequence").is_none());
+    }
+}
+
 fn setup_direct(git: bool) -> (TempDir, PathBuf, Runtime) {
-    let graph = single();
-    let (temp, source, mut runtime, config) = runtime_fixture(git, &graph);
-    runtime.open_direct_fixture(graph.nodes[0].task.clone(), config, None).unwrap();
+    let (temp, source, mut runtime, config) = runtime_project(git);
+    runtime.open_direct_fixture(OPENING_TEXT.into(), config, None).unwrap();
     register_workspace_cleanup(&temp, &runtime);
     (temp, source, runtime)
 }
@@ -163,7 +217,7 @@ fn single() -> Graph {
         nodes: vec![Node {
             isolated_workspace: None,
             id: "task".into(),
-            task: "self-contained task".into(),
+            task: OPENING_TEXT.into(),
         }],
         edges: vec![],
     }

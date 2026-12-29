@@ -107,6 +107,18 @@ impl RecoveryAction<'_> {
                 "Recovery target changed; reload and review before continuing",
             ));
         }
+        self.prepare_observed(runtime, service, seen, before_resolution)
+    }
+
+    /// Validate the original cursor against the journal before evaluating
+    /// actions on a tentative interrupted-worker projection.
+    fn prepare_observed(
+        self,
+        runtime: &mut Runtime,
+        service: &Service,
+        seen: i64,
+        before_resolution: impl FnOnce(&Runtime) -> ApiResult<()>,
+    ) -> ApiResult<Vec<EventKind>> {
         Transition::Recover(self, seen).check_busy(service)?;
         if runtime.state.is_direct() && runtime.state.can_resume_node("task")
             && matches!(self, Self::Run | Self::AfterIntervention | Self::ResumeNode("task"))
@@ -158,7 +170,28 @@ impl RecoveryAction<'_> {
 impl RunCommand<'_> {
     pub(super) fn transition(mut self, request: &ControlRequest) -> ApiResult<CapturedSnapshot> {
         let (owner, action) = Transition::decode(request)?;
-        let mut runtime = self.acquire(Some(owner), |service| action.check_busy(service))?;
+        let mut runtime = self.acquire_owner(Some(owner), |service| action.check_busy(service))?;
+        if runtime.replayed_interruption() {
+            let Transition::Recover(recovery @ (RecoveryAction::Run | RecoveryAction::ResumeNode(_)), seen) = action
+            else { return Err(ApiError::conflict("Select or resume the interrupted Run before making changes")) };
+            if self.service.driving.load(Ordering::SeqCst) || self.service.planning.load(Ordering::SeqCst)
+                || !runtime.observed_interruption(owner, seen)
+                || !RunDecision::Recovery(recovery).is_current(&runtime.state, seen)
+                || matches!(recovery, RecoveryAction::ResumeNode(node) if !runtime.state.nodes.contains_key(node))
+            {
+                return Err(ApiError::conflict("The interrupted Run or recovery target changed"));
+            }
+            let Some((mut draft, mut events)) = runtime.worker_recovery_plan().map_err(ApiError::internal)?
+            else { return Err(ApiError::conflict("Select this Run to verify its interrupted workspace")) };
+            let resume = recovery.prepare_observed(&mut draft, self.service, seen, |_| {
+                Err(ApiError::conflict("Unexpected workspace change during recovery"))
+            })?;
+            runtime.seal_recovery_terminals(&mut events).map_err(ApiError::internal)?;
+            events.extend(resume);
+            // Recovery evidence, the authorized release and HTTP receipt form
+            // one batch. Even a failed final insert leaves the old Run intact.
+            return self.publish(runtime, events, AfterCommit::Drive);
+        }
         match action {
             Transition::Approve(seen) => {
                 // Approval releases the Run while waiting for the source lock.

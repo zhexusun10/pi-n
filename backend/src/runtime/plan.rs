@@ -99,7 +99,7 @@ impl WorkspacePlan {
             (DispatchTarget::Private, None) if inherit => Self::Inherit,
             (DispatchTarget::Private, None) => Self::Compose,
             (_, Some(_)) => return Err("Cannot reassign a preserved private workspace to source".into()),
-            (DispatchTarget::Serial, None) => Self::Source(engine::AgentKind::Serial),
+            (DispatchTarget::Direct, None) => Self::Source(engine::AgentKind::Serial),
             (DispatchTarget::SharedSource, None) => Self::Source(engine::AgentKind::Node),
         };
         plan.validate_path(path, repository)?;

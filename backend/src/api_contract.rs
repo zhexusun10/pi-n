@@ -470,14 +470,34 @@ pub(crate) struct WorkbenchTurn {
 // The workbench can hold global defaults. Project the request before any
 // validation, Home reservation or creation step can consult Compile settings.
 fn direct_input_config<'de, D: serde::Deserializer<'de>>(d: D) -> Result<crate::model::DirectConfig, D::Error> {
-    let config = crate::model::Config::deserialize(d)?;
-    if config.environment.is_some() {
+    use crate::model::{DirectConfig, DirectRoles, ModelRole, RoleModelConfig};
+    // Strip only the known, well-typed global preferences. The remaining
+    // fields go through the same strict DirectConfig decoder as the journal.
+    let mut fields = serde_json::Map::<String, Value>::deserialize(d)?;
+    if fields.remove("environment").is_some_and(|value| !value.is_null()) {
         return Err(serde::de::Error::custom("Managed environments require Compile mode"));
     }
-    if config.role_models.keys().any(|role| !crate::model::ModelRole::accepts(role)) {
-        return Err(serde::de::Error::custom("Unknown model role"));
+    for key in ["maxParallel", "maxFeedback"] {
+        if let Some(value) = fields.remove(key) {
+            usize::deserialize(value).map_err(serde::de::Error::custom)?;
+        }
     }
-    Ok(config.into())
+    for key in ["feedbackEnabled", "autoApprove", "postTaskReview", "isolatedWorkspacesEnabled"] {
+        if let Some(value) = fields.remove(key) {
+            bool::deserialize(value).map_err(serde::de::Error::custom)?;
+        }
+    }
+    let roles = fields.remove("roleModels")
+        .map(BTreeMap::<String, RoleModelConfig>::deserialize)
+        .transpose().map_err(serde::de::Error::custom)?;
+    let mut config = DirectConfig::deserialize(Value::Object(fields)).map_err(serde::de::Error::custom)?;
+    if let Some(mut roles) = roles {
+        if roles.keys().any(|role| !ModelRole::accepts(role)) {
+            return Err(serde::de::Error::custom("Unknown model role"));
+        }
+        config.role_models = roles.remove("nodeAgent").map(|node| DirectRoles { node_agent: Some(node) });
+    }
+    Ok(config)
 }
 
 /// A Direct opening never carries a Planner selector. A Home ticket belongs

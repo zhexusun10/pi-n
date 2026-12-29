@@ -4,7 +4,8 @@ import { runCapabilities } from '../lib/runCapabilities';
 import { validDecisionId, validSequence } from '../../engine/contracts/run-decision';
 import type { ControlFields, ControlInput } from './apiPayloads';
 
-export type GraphAction = Extract<ControlAction, 'approve' | 'pause' | 'resume' | 'resume_node' | 'reject' | 'retry_publication' | 'resolve'>;
+export type GraphAction = Extract<ControlAction, 'approve' | 'pause' | 'resume' | 'reject' | 'retry_publication' | 'resolve'>;
+export type WorkbenchAction = GraphAction | Extract<ControlAction, 'resume_node'>;
 type Fields = Omit<ControlRequest, 'action'>;
 
 /** Capture both coordinates from the clicked view. A pause and resume

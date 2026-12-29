@@ -29,7 +29,11 @@ import { TerminalDockBoundary } from "./components/terminal/TerminalDockBoundary
 import { WorkspaceTerminalContext } from "./hooks/useWorkspaceTerminals";
 import { useAppUpdater } from "./hooks/useAppUpdater";
 import { useSnapshotState } from "./hooks/useSnapshotState";
-import { createRunStarts } from "./features/conversation/application/runStarts";
+import { useConversationWorkbench } from "./features/conversation/useConversationWorkbench";
+import { useDirectStart } from "./features/direct/useDirectStart";
+import { usePlannerLifecycle } from "./hooks/usePlannerLifecycle";
+import { useConversationControls } from "./features/conversation/useConversationControls";
+import type { WorkbenchAction } from "./services/runControls";
 import { useRunInterrupt } from "./features/conversation/useRunInterrupt";
 import { useConversationOpening } from "./hooks/useConversationOpening";
 import { useStableCallback } from "./hooks/useStableCallback";
@@ -112,18 +116,26 @@ export default function App() {
   const closeDialogs = () => { setModal(null); setConfirmModal(null); };
 
   const [isInitialViewReady, setIsInitialViewReady] = useState(false);
-  const [starts] = useState(createRunStarts);
+  const workbench = useConversationWorkbench(state);
+  const { starts, routeType, planMode, backendPlanning, active, directStarting } = workbench;
   const planner = usePlannerSession(state, {
-    ...runs, starts, plannerQueries: runQueries, busy, setError,
+    ...runs, workbench, plannerQueries: runQueries, busy, setError,
   }, isInitialViewReady);
-  const { isPlanning, backendPlanning, recoveredPlanning, failedPlanning, routeType, isAgentWorking } = planner;
-  const interruptRun = useRunInterrupt(state, starts, snapshots, conversationApi, foreground, planner);
+  const { isPlanning, recoveredPlanning, failedPlanning } = planner;
+  const isAgentWorking = active || directStarting || isPlanning || backendPlanning;
+  const interruptRun = useRunInterrupt(state, workbench, snapshots, conversationApi, foreground,
+    routeType === "serial" ? undefined : planner);
   const receipts = useRunReceipts(runs, foreground, conversationApi, starts.hasAttachedRequest);
   const { retryResume, publishRunReceipt } = receipts;
-  const session = useConversationSession(state, { ...runs, foreground, closeDialogs }, planner, dataPath);
+  const session = useConversationSession(state, {
+    ...runs, foreground, closeDialogs, workbench,
+    fallbackRunId: planner.plannerRunId || recoveredPlanning?.runId || failedPlanning?.runId || state.planning?.runId,
+    fallbackGoal: state.planning?.goal || recoveredPlanning?.goal,
+    onDetach: planner.detach, onSelect: planner.select,
+  }, dataPath);
   const { isSidebarReady, supportsAmbientHooks, desktopBackend, retryDesktopBackend, hostPreflight,
     recheckingHostPreflight, gitBootstrap, handleRetryGitBootstrap, recheckHostPreflight } = useWorkspaceBootstrap(
-    workspaceStore, settings, { snapshots, index, setError, retire }, planner, session.resetSessionMessages, setIsInitialViewReady,
+    workspaceStore, settings, { snapshots, index, setError, retire, workbench }, planner.planningRecovery, session.resetSessionMessages, setIsInitialViewReady,
   );
   const workspace = useWorkspaceActions(workspaceStore, settings, {
     snapshots, index, foreground, repositoryStatus, setConfirmModal,
@@ -151,18 +163,24 @@ export default function App() {
   // The picker already knows the restriction before the first status poll.
   const directOnly = repositoryStatus?.directOnly ?? workspaceStore.findProject(config.repository)?.directOnly;
   const compileError = directOnly ? t("系统桌面仅支持 Direct 模式。要使用 Compile，请选择具体的项目文件夹。") : undefined;
-  const home = useWorkbenchSession(session.workbenchRefs, config, envOverrides, planner.planMode,
+  const home = useWorkbenchSession(session.workbenchRefs, config, envOverrides, planMode,
     isLandingView && isBootstrapReady && !repositoryBlocked);
-  const { startPlanGoal, startDirect, openConversation, continuePlanner, opening, cancelSelection } = useConversationOpening({
-    home, starts, conversation: conversationApi, onHomeSelection: preloadWorkbench,
-    ...runs, state, foreground, planner, session, isBootstrapReady, envOverrides, repositoryStatus,
-    compileError, setModal, publishRunReceipt, snapshotForRun: runQueries.snapshotForRun,
-    planning: plannerApi, getCatalog: providerAuth.getCachedCatalog,
+  const { preflight, openConversation, opening, cancelSelection } = useConversationOpening({
+    home, runId: state.runId, workbench, config, foreground, onHomeSelection: preloadWorkbench,
+    envOverrides, repositoryStatus, compileError, setModal, getCatalog: providerAuth.getCachedCatalog,
   });
-  const workbench = useWorkbenchLoading(isLandingView && !opening, navigationPending);
-  const { Workbench, workbenchLoadFailed, waitingForConversation, showLandingView, showWorkbenchLoadStatus } = workbench;
+  const launch = { ...runs, session, foreground, preflight, isBootstrapReady, publishRunReceipt };
+  const startDirect = useDirectStart({
+    ...launch, starts, conversation: conversationApi,
+    setGoal: workbench.setGoal, setSelected: workbench.setSelected, setRouteType: workbench.setRouteType,
+  });
+  const { startPlanGoal, continuePlanner } = usePlannerLifecycle({
+    ...launch, state, planner, planning: plannerApi, snapshotForRun: runQueries.snapshotForRun,
+  });
+  const loading = useWorkbenchLoading(isLandingView && !opening, navigationPending);
+  const { Workbench, workbenchLoadFailed, waitingForConversation, showLandingView, showWorkbenchLoadStatus } = loading;
   const conversation = useConversationActions({
-    state, snapshots, index, foreground, session, planner, settings, workspace, workbench,
+    state, snapshots, index, foreground, session, activePreview: isPlanning || !!recoveredPlanning, settings, workspace, workbench: loading,
     setConfirmModal, setModal, publishRunReceipt,
   });
   const inherited = useMemo(() => state.events.find(event => event.type === "conversation_branched"), [state.events]);
@@ -171,17 +189,26 @@ export default function App() {
     ? { runId: state.runId, inherited, branch: conversation.branchRun, allowCompile: !hideCompileMode }
     : inherited ? { runId: state.runId, inherited } : null,
     [state.planType, state.runId, inherited, conversation.branchRun, hideCompileMode]);
-  const graph = useGraphActions(state, planner, session.composerDrafts, {
-    config, snapshots, index, foreground, repository, receipts, setModal, commands: graphApi, conversation: conversationApi, interruptRun,
+  const controls = useConversationControls(state, workbench, session.composerDrafts, {
+    config, snapshots, foreground, repository, publishRunReceipt, conversation: conversationApi, interruptRun,
+  });
+  const graph = useGraphActions(state, workbench, {
+    ...runs, setError, setModal, commands: graphApi, ports: controls.ports,
     dialog: modal === "editor" || modal === "approval" ? modal : null,
   });
+  const control = (action: WorkbenchAction, extra?: { node?: string }) =>
+    action === "resume_node" ? controls.resumeNode(extra?.node) : graph.control(action, extra);
   const messages = useMessageActions(state, {
     ...runs, foreground, repository, receipts, conversation: conversationApi,
   }, planner, session, startPlanGoal, startDirect, isBootstrapReady);
   const { retryPlannerReplacement } = messages;
   const authorHook = useAmbientHookAuthor(state, setError, routeType, startDirect, messages.send);
-  const plan = useStableCallback(async (val: string, options?: Parameters<typeof openConversation>[1]) =>
-    (await openConversation(val, options)) !== false);
+  const sendOpening = useStableCallback((val: string, options?: Parameters<typeof openConversation>[1]) =>
+    openConversation(val, options, {
+      serial: startDirect,
+      graph: ({ workbench, ...input }, preview) =>
+        startPlanGoal({ ...input, target: { kind: "new", mode: "graph", workbench } }, preview),
+    }));
   const openEditor = useStableCallback(() => setModal("editor"));
   const { openApproval } = graph;
   const openFile = useStableCallback(async (request: OpenWorkspaceFileRequest | LocalFileRequest) => {
@@ -441,10 +468,10 @@ export default function App() {
                   leaving={!!opening || isPlanning}
                   goal={session.landingGoal}
                   setGoal={session.handleLandingGoalChange}
-                  onPlanGoal={plan}
+                  onOpenConversation={sendOpening}
                   isBusy={waitingForConversation || busy || isPlanning || backendPlanning || repositoryBlocked}
-                  planMode={planner.planMode}
-                  onPlanModeChange={planner.setPlanMode}
+                  planMode={planMode}
+                  onPlanModeChange={workbench.setPlanMode}
                   isWorking={!waitingForConversation && isAgentWorking}
                   onInterrupt={interruptRun}
                   repository={config?.repository}
@@ -466,14 +493,14 @@ export default function App() {
                     generation={foregroundGeneration.current}
                     plannerBase={isPlanning ? snapshots.latest(state.runId) : undefined}
                     state={opening?.state ?? state}
-                    transcriptRunId={opening?.state.runId ?? planner.transcriptRunId}
+                    transcriptRunId={opening?.state.runId ?? session.transcriptRunId}
                     composerDrafts={opening ? undefined : session.composerDrafts}
                     snapshots={snapshots}
                     routeType={opening?.state.planType ?? routeType}
-                    selected={planner.selected}
-                    setSelected={planner.setSelected}
-                    selectedMergerId={planner.selectedMergerId}
-                    setSelectedMergerId={planner.setSelectedMergerId}
+                    selected={workbench.selected}
+                    setSelected={workbench.setSelected}
+                    selectedMergerId={workbench.selectedMergerId}
+                    setSelectedMergerId={workbench.setSelectedMergerId}
                     failedPlanning={failedPlanning || (state.planning?.status === "failed" ? state.planning : null)}
                     effectiveMessages={opening?.messages ?? session.effectiveMessages}
                     onEditMessage={opening ? undefined : session.handleStartEditMessage}
@@ -483,9 +510,9 @@ export default function App() {
                     onCancelEditMessage={session.handleCancelEditMessage}
                     onEditMessageSubmit={messages.edit}
                     onSwitchMessageVersion={messages.switchVersion}
-                    revertedPlannerSteerIds={session.revertedPlannerSteers}
+                    revertedPlannerSteerIds={planner.revertedPlannerSteers}
                     onWithdrawMessages={messages.withdrawMessages}
-                    onInterrupt={opening ? cancelSelection : graph.interrupt}
+                    onInterrupt={opening ? cancelSelection : controls.interrupt}
                     isPlanning={opening ? opening.state.planType === "graph" : routeType !== "serial" && planner.plannerRunning}
                     streamingPlanner={isPlanning}
                     stream={planner.stream}
@@ -494,7 +521,7 @@ export default function App() {
                     onContinuePlanner={continuePlanner}
                     onNewDirect={conversation.restartDirect}
                     onRequestConfirmation={setConfirmModal}
-                    onControl={graph.control}
+                    onControl={control}
                     onUpdateUnstartedNodeTask={graph.updateUnstartedNodeTask}
                     onAddManualNode={graph.addManualNode}
                     onOpenEditor={openEditor}

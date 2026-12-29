@@ -32,7 +32,7 @@ fn model_event(
     }
     let mut config = runtime
         .state
-        .effective_config()
+        .effective_models()
         .ok_or("Conversation configuration is not ready")?;
     let mut settings = if let Some(node) = &node {
         if role != "nodeAgent" {
@@ -67,12 +67,12 @@ fn model_event(
     }
     config.role_models.insert(role, settings.clone());
     if let Some(node) = node {
-        crate::runtime::validate_run_settings(&config)?;
+        config.validate()?;
         let current = &runtime.state.nodes[&node];
         return Ok((!current.model_override || current.model_config.as_ref() != Some(&settings))
             .then_some(EventKind::NodeModelOverrideUpdated { node, settings }));
     }
-    runtime.model_update_event(&config).map_err(ApiError::invalid)
+    runtime.model_selection_event(config).map_err(ApiError::invalid)
 }
 
 pub(super) fn rename(body: &Value, service: &Arc<Service>) -> ApiResult<Value> {
@@ -232,7 +232,7 @@ fn withdrawal_reply(
     let snapshot = if body["detail"] == "metadata" {
         run_queries::versioned_metadata(runtime)?
     } else {
-        serde_json::to_value(&runtime.state).map_err(|e| e.to_string())?
+        runtime.browser_wire()?
     };
     let mut reply = json!({"messages":messages});
     reply["snapshot"] = snapshot;
@@ -1148,6 +1148,65 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn direct_withdrawal_without_metadata_returns_the_full_public_snapshot() {
+        let (_temp, service, execution, _) = recovery_fixture("task", true);
+        let mut rt = service.runtime.lock().unwrap();
+        let (message, _) = admit(&mut rt, &execution, "withdrawn", "queued");
+        let request = Uuid::new_v4().to_string();
+        let body = json!({
+            "runId":rt.state.run_id, "operation":"withdraw", "requestId":request,
+            "node":execution.node, "executionId":execution.id, "queuedMessageId":message,
+        });
+        let through = rt.state.event_cursor();
+        let scope = WithdrawalScope::Withdraw {
+            owner_id: execution.id.clone(), queued_message_id: Some(message.clone()),
+        };
+        record_live_removal(
+            &mut rt,
+            DeliveryTarget::Execution(&execution.id),
+            through,
+            vec![RemovedInput::Request(message)],
+            (request, Some(execution.node.clone()), scope),
+        ).unwrap();
+        let config = json!(rt.state.direct_config().unwrap());
+        let cursor = rt.state.event_cursor();
+        let expected = rt.browser_wire().unwrap();
+        let metadata = run_queries::versioned_metadata(&rt).unwrap();
+        drop(rt);
+
+        let reply = command(&body, &service).unwrap();
+        assert_eq!(reply["executionId"], execution.id);
+        assert_eq!(reply["messages"][0]["images"][0]["data"], "withdrawn");
+        let wire = &reply["snapshot"];
+        assert_eq!(wire, &expected);
+        assert_eq!(wire["eventCursor"], cursor);
+        assert_eq!(wire["planType"], "serial");
+        assert_eq!(wire["config"], config);
+        assert_eq!(wire["config"]["model"], "test");
+        assert_eq!(wire["graph"], json!({"nodes":[{"id":"task","task":"test"}],"edges":[]}));
+        assert_eq!(wire["plan"]["executionBatches"], json!([["task"]]));
+        assert_eq!(wire["plan"]["rootNodes"], json!(["task"]));
+        assert_eq!(wire["plan"]["terminals"], json!(["task"]));
+        assert_eq!(wire["workbench"]["directRecovery"]["recoverySequence"], cursor);
+        assert!(wire["executions"][0]["output"].as_str().unwrap().contains("queued"));
+        for key in ["entry", "direct", "approved", "approvalSequence", "isolatedWorkspaces",
+            "planningId", "planning", "plannerHistory"] {
+            assert!(wire.get(key).is_none(), "unexpected {key}");
+        }
+        let events = wire["events"].as_array().unwrap();
+        assert_eq!(events[0]["type"], "direct_opened");
+        assert!(events.iter().any(|event| event["type"] == "steered"));
+        assert!(events.iter().all(|event| event.get("identity").is_none()));
+
+        // The browser registry always requests metadata, even without a
+        // detail field. Both paths replay the same business receipt.
+        let browser = queue_http(&service, &body, false).unwrap();
+        assert_eq!(browser["messages"], reply["messages"]);
+        assert_eq!(browser["snapshot"], metadata);
+        assert_eq!(service.runtime.lock().unwrap().state.event_cursor(), cursor);
+    }
+
+    #[test]
     fn recover_stopped_waits_for_the_final_drain_and_replays_only_proven_direct_drafts() {
         let (_temp, service, e, body) = recovery_fixture("task", true);
         let mut rt = service.runtime.lock().unwrap();
@@ -1590,6 +1649,47 @@ pub(super) mod tests {
         models(&node, &service).unwrap();
         assert_eq!(count, service.runtime.lock().unwrap().state.events.len());
         assert_eq!(service.runtime.lock().unwrap().store.settings_payload().unwrap(), defaults);
+    }
+
+    #[test]
+    fn direct_composer_saves_only_the_worker_selection_and_rejects_planner_updates() {
+        let (_temp, service, _, body) = recovery_fixture("task", true);
+        let run = body["runId"].as_str().unwrap();
+        let (cursor, defaults) = {
+            let runtime = service.runtime.lock().unwrap();
+            assert_eq!(runtime.state.direct_config().unwrap().model, "test");
+            assert!(runtime.store.settings_payload().is_none());
+            runtime.save_default_config(&Config {
+                repository: runtime.state.repository().unwrap().to_owned(),
+                model: "global/default".into(),
+                auto_approve: true,
+                ..Config::default()
+            }).unwrap();
+            (runtime.state.event_cursor(), runtime.store.settings_payload().unwrap())
+        };
+        let mut request = json!({
+            "runId":run, "role":"planner", "settings":{"model":"new/model","thinkingLevel":"high"}
+        });
+        assert_eq!(models(&request, &service).unwrap_err().code, ErrorCode::Conflict);
+        assert_eq!(service.runtime.lock().unwrap().state.event_cursor(), cursor);
+        request["role"] = json!("nodeAgent");
+        let saved = models(&request, &service).unwrap();
+        assert_eq!(saved["modelConfig"]["roleModels"]["nodeAgent"]["model"], "new/model");
+        assert!(saved["modelConfig"]["roleModels"].get("planner").is_none());
+        models(&request, &service).unwrap();
+        let runtime = service.runtime.lock().unwrap();
+        for state in [&runtime.state, &runtime.store.load(run).unwrap()] {
+            assert_eq!(state.event_cursor(), cursor + 1);
+            assert_eq!(state.direct_config().unwrap().model, "test");
+            assert!(state.config.is_none() && state.plan.is_none() && state.graph.nodes.is_empty());
+            let selection = state.effective_execution_config().unwrap();
+            assert_eq!(selection.model, "new/model");
+            assert_eq!(selection.node_agent_settings().thinking_level.as_deref(), Some("high"));
+            assert_eq!(selection.role_models.len(), 1);
+            assert!(selection.role_models.contains_key("nodeAgent"));
+            assert!(!state.events.iter().any(|e| e.kind.compile_only()));
+        }
+        assert_eq!(runtime.store.settings_payload().unwrap(), defaults);
     }
 
     #[test]

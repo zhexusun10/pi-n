@@ -269,7 +269,7 @@ fn post_publication_revision_with_completed_parent_ignores_stale_commit() {
     assert_eq!(job.execution.node, "late");
     assert!(job.in_source() || !job.expected_source_head.is_empty());
     assert!(job.parent_heads.is_empty());
-    assert!(runtime.state.published_heads.contains(&child_head));
+    assert!(runtime.state.published.heads.contains(&child_head));
     assert_admitted_source(&mut runtime, &mut job);
     let fresh = job.expected_source_head.clone();
     assert!(!fresh.is_empty());

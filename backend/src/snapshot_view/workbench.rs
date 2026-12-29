@@ -113,11 +113,7 @@ impl WorkbenchView {
             has_other_failures,
             publication,
             source_followup: phase == RunPhase::Followup
-                && !state
-                    .graph
-                    .nodes
-                    .iter()
-                    .any(|n| n.isolated_workspace.is_some()),
+                && (state.is_direct() || !state.graph.nodes.iter().any(|n| n.isolated_workspace.is_some())),
             blocks_edits: phase.owns_publication(),
         }
     }
@@ -195,7 +191,7 @@ pub(super) struct NodeCues<'a> {
 
 impl<'a> NodeCues<'a> {
     pub(super) fn new(state: &'a Snapshot) -> Self {
-        let unready = if !state.paused && state.nodes.values().any(|n| n.status == "dirty") {
+        let unready = if !state.is_direct() && !state.paused && state.nodes.values().any(|n| n.status == "dirty") {
             state.unready_graph_inputs(&DependencyIndex::children(&state.graph))
         } else {
             Default::default()

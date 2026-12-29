@@ -6,7 +6,8 @@ use super::super::{first_turn::LaunchDenied, plan::ExecutionPlan};
 
 pub(super) struct Request<'a> {
     pub node: &'a Node,
-    pub config: &'a Config,
+    pub config: &'a ExecutionConfig,
+    pub isolated_workspaces_enabled: Option<bool>,
     pub target: DispatchTarget,
     pub budget: Option<&'a disk::Budget>,
     pub repository: &'a Path,
@@ -40,7 +41,6 @@ pub(super) enum WorkspaceInput<'a> {
 
 pub(super) struct Workspace<'a> {
     pub input: WorkspaceInput<'a>,
-    pub feedback: Option<FeedbackWorkspace>,
     pub plan: WorkspacePlan,
     pub copy_from: Option<String>,
     pub source_head: String,
@@ -58,11 +58,17 @@ impl Runtime {
             Err(LaunchDenied::Run(error)) => return Err(error.into()),
             Err(LaunchDenied::Node(error)) => return Ok(Admission::Blocked(error.into())),
         };
-        let Some((location, workspace)) = self.assign_workspace(&request, &recovery)? else {
-            return Ok(Admission::Busy);
+        let (location, workspace) = match request.target {
+            DispatchTarget::Direct => self.direct_workspace(&request)?,
+            DispatchTarget::SharedSource | DispatchTarget::Private => {
+                let Some(assigned) = self.assign_dag_workspace(&request, &recovery)? else {
+                    return Ok(Admission::Busy);
+                };
+                assigned
+            }
         };
         let (execution, session, config) =
-            self.bind_execution(&request, &recovery, location, &workspace);
+            self.bind_execution(&request, &recovery, location);
         let input = self.bind_node_input(node, recovery.input)?;
         #[cfg(not(feature = "fixture"))]
         if launch == super::super::plan::LaunchRequirement::Saved {
@@ -71,14 +77,20 @@ impl Runtime {
             }
         }
         let source_direct = matches!(workspace.plan, WorkspacePlan::Source(_));
-        let store = if source_direct {
-            None
+        let environment = if source_direct {
+            EnvironmentPlan {
+                selected: None,
+                sources: Vec::new(),
+                previous: None,
+                previous_launch: None,
+                preserve_failed: false,
+            }
         } else {
-            self.environments()?
-        };
-        let environment = match self.select_environment(&request, &execution, &workspace, store) {
-            Ok(choice) => choice,
-            Err(error) => return Ok(Admission::Blocked(error)),
+            let store = self.environments()?;
+            match self.select_environment(&request, &execution, &workspace, store) {
+                Ok(choice) => choice,
+                Err(error) => return Ok(Admission::Blocked(error)),
+            }
         };
         let (mut events, dispatch) = input.start_events(self, &execution, &session)?;
         if let Some(owner) = recovery.late_receipt {
@@ -95,33 +107,22 @@ impl Runtime {
             require_parent_heads: !source_direct
                 && (!state.feedback_inputs.is_empty() || self.has_private_input(&request.parents)),
             config,
+            isolated_workspaces_enabled: request.isolated_workspaces_enabled,
             task: input.task,
             literal_slash: input.literal_slash,
             images: input.images,
-            feedback_repair_retry: workspace.feedback.as_ref().is_some_and(|input| {
-                input.additional_sources.is_empty()
-                    && self.state.executions.iter().any(|previous| {
-                        previous.node == node.id
-                            && previous.status == "failed"
-                            && Self::same_workspace_path(
-                                Path::new(&previous.worktree),
-                                Path::new(&input.worktree),
-                            )
-                    })
-            }),
-            feedback_workspace: workspace.feedback,
+            // DAG feedback travels as sealed parent heads. A source job
+            // never inherits a reviewer's mutable checkout.
+            feedback_repair_retry: false,
+            feedback_workspace: None,
             copy_from_workspace: workspace.copy_from,
             // A preflight-only replacement still needs its dependency heads.
             history_edit: state.edit_execution_id.is_some()
                 && !matches!(workspace.input, WorkspaceInput::Dependencies),
             writer_seal: recovery.writer_seal,
-            feedback_source: state.pending_intent() == TurnIntent::Graph
-                && self
-                    .state
-                    .graph
-                    .edges
-                    .iter()
-                    .any(|edge| edge.feedback && edge.from == node.id),
+            feedback_source: request.target != DispatchTarget::Direct
+                && state.pending_intent() == TurnIntent::Scheduled
+                && self.dag_feedback_edge(&node.id).is_some(),
             expected_source_head: workspace.source_head,
         };
         Ok(Admission::Ready {

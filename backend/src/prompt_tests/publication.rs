@@ -89,7 +89,7 @@ fn completed_graph_is_published_by_driver() {
         match service.runtime.try_lock() {
             Ok(runtime) => {
                 let state = &runtime.state;
-                let next_stage = if state.published_head.is_some() {
+                let next_stage = if state.published.head.is_some() {
                     2
                 } else if state.nodes.values().all(|node| node.status == "completed") {
                     1

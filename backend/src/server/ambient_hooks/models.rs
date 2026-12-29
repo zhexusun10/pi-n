@@ -66,6 +66,31 @@ impl Definition {
         mode: Mode,
         catalog: &Value,
     ) -> Result<(), String> {
+        self.select_models(config, mode, catalog, |profile| &mut profile.role_models)?;
+        match mode {
+            Mode::Compile => crate::runtime::validate_run_settings(config),
+            // Only the execution profile survives a Direct opening. An
+            // unrelated Planner configuration cannot invalidate the wake.
+            Mode::Direct => ExecutionConfig::from(&*config).validate_model_selection(),
+        }
+    }
+
+    pub(super) fn apply_execution_models(
+        &self,
+        config: &mut ExecutionConfig,
+        catalog: &Value,
+    ) -> Result<(), String> {
+        self.select_models(config, Mode::Direct, catalog, |profile| &mut profile.role_models)?;
+        config.validate_model_selection()
+    }
+
+    fn select_models<C: crate::engine::PiConfig>(
+        &self,
+        config: &mut C,
+        mode: Mode,
+        catalog: &Value,
+        roles: fn(&mut C) -> &mut std::collections::BTreeMap<String, RoleModelConfig>,
+    ) -> Result<(), String> {
         let models = catalog["models"]
             .as_array()
             .ok_or("Model catalog is unavailable")?;
@@ -78,7 +103,7 @@ impl Definition {
                 _ => "nodeAgent",
             };
             // Keep the shared fallback intact so changing one role cannot change the other.
-            let settings = config.role_models.entry(key.into()).or_default();
+            let settings = roles(config).entry(key.into()).or_default();
             if let Some(model) = model {
                 settings.model = model.into();
             }
@@ -116,7 +141,7 @@ impl Definition {
                 }
             }
         }
-        crate::runtime::validate_run_settings(config)
+        Ok(())
     }
 }
 

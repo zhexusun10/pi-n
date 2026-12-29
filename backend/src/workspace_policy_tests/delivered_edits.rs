@@ -152,6 +152,7 @@ fn check_cleaned_edit(git: bool, cleanup: Cleanup) {
         let root = rt.root.clone();
         drop(rt);
         rt = Runtime::open(&root).unwrap();
+        rt.recover_on_startup().unwrap();
     }
 
     let edit = edit_and_run(&mut rt, &source, &original);

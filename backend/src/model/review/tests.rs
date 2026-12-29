@@ -622,8 +622,8 @@ fn review_index_live_checkpoint_tail_and_full_replay_share_the_same_ownership() 
         assert_eq!(history::REPLAYED_EVENTS.get(), state.events.len());
         assert_eq!(loaded.lifecycle, state.lifecycle);
         assert_eq!(
-            loaded.review_history.read(&loaded.events),
-            state.review_history.read(&state.events)
+            loaded.indexes.review_history.read(&loaded.events),
+            state.indexes.review_history.read(&state.events)
         );
         for _ in 0..32 {
             check(&loaded);

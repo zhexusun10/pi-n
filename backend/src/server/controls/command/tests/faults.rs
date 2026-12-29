@@ -228,7 +228,8 @@ fn normal_exit_after_stop_is_not_an_observed_kill() {
     let (root, service, run) = direct();
     let (e, mut config) = {
         let mut rt = service.runtime.lock().unwrap();
-        (rt.jobs().unwrap().remove(0).execution, rt.state.config.clone().unwrap())
+        let job = rt.jobs().unwrap().remove(0);
+        (job.execution, job.config)
     };
     let script = root.path().join("normal.cjs");
     fs::write(&script, r#"process.stdin.resume();

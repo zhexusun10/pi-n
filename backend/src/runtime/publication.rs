@@ -32,7 +32,7 @@ impl Runtime {
         }
         if let Some(execution) = self
             .state
-            .result_execution
+            .published.execution
             .as_ref()
             .filter(|e| e.status == "running")
         {
@@ -143,10 +143,10 @@ impl Runtime {
         // Heads a completed publication already merged stay out of the retry:
         // the source snapshot carries their files and the published snapshot's
         // Git objects may be reclaimed, so re-merging them would fail forever.
-        let heads = match self.state.published_head.clone() {
+        let heads = match self.state.published.head.clone() {
             Some(published_head) => {
                 let heads =
-                    Self::undelivered_heads(&self.state.published_heads, &publication.heads);
+                    Self::undelivered_heads(&self.state.published.heads, &publication.heads);
                 if heads.is_empty() {
                     // Nothing new to deliver: restore the completed phase and mark
                     // the record successful without touching reclaimed Git state.
@@ -252,7 +252,7 @@ impl Runtime {
             store,
             inputs,
             independent,
-            previous_code_ref: self.state.published_head.clone(),
+            previous_code_ref: self.state.published.head.clone(),
         }))
     }
 

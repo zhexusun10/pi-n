@@ -51,7 +51,8 @@ export function useWorkspaceActions(workspace: WorkspaceStore, settings: Setting
           return;
         }
         const path = normalizeWorkspacePath(info.path);
-        const scope = detachForeground(path);
+        detachForeground(path);
+        const scope = planningRecovery.capture(path);
         workspace.open(info);
         selectRepository(path, { ...info, path });
         setOpenedProjectSeq(seq => seq + 1);

@@ -518,6 +518,7 @@ fn check_compile_turn(restart: bool, enabled: bool, verified: bool) {
         drop(service);
         let mut rt = Runtime::open(&root).unwrap();
         rt.store.producer = Some(Box::new(Turns(root.clone())));
+        rt.recover_on_startup().unwrap();
         Arc::new(Service {
             runtime: Mutex::new(rt),
             driving: AtomicBool::new(false),

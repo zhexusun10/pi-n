@@ -161,6 +161,7 @@ fn interrupted_resume_preserves_dirty_files_index_and_agent_commits_after_restar
             let root = runtime.root.clone();
             drop(runtime); // Simulate backend loss while the prepared node is running.
             runtime = Runtime::open(&root).unwrap();
+            runtime.recover_on_startup().unwrap();
             assert!(runtime.state.can_resume_interrupted());
             runtime.pause(false).unwrap();
             let mut retry = runtime.jobs().unwrap().remove(0);
@@ -254,6 +255,7 @@ fn check_unknown_failure_in_source_direct_followup(standard_git: bool) {
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     assert!(runtime.state.nodes["task"].source_direct_recovery);
     runtime.pause(false).unwrap();
     let publications = runtime
@@ -320,6 +322,7 @@ fn unknown_failure_continue_preserves_and_commits_partial_workspace_after_restar
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     assert!(runtime.state.can_resume());
     runtime.pause(false).unwrap();
     let mut retry = runtime.jobs().unwrap().remove(0);
@@ -381,6 +384,7 @@ fn retry_after_failed_snapshot_fetch_restores_readiness_before_launch() {
     drop(runtime);
 
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     runtime.pause(false).unwrap();
     let mut retry = runtime.jobs().unwrap().remove(0);
     assert_eq!(retry.execution.session_id, job.execution.session_id);
@@ -771,6 +775,7 @@ fn interrupted_fan_in_merger_handoff_continues_and_resolves_after_restart() {
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     assert_eq!(runtime.state.nodes["join"].status, "blocked");
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
     for state in [&runtime.state, &replay] {
@@ -892,6 +897,7 @@ fn interrupted_mid_view_handoff_before_prepared_recovers_on_continue_after_resta
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     assert!(runtime.state.can_resume_interrupted());
     runtime.pause(false).unwrap();
 
@@ -1035,6 +1041,7 @@ fn interrupted_followup_before_session_fork_recovers_after_restart() {
     drop(runtime);
 
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     assert!(runtime.state.can_resume_interrupted());
     runtime.pause(false).unwrap();
     let mut retry = runtime.jobs().unwrap().remove(0);

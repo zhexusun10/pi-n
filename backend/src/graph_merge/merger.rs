@@ -4,7 +4,7 @@ use super::validation::{output_failure, persist_output, run_validated_merger};
 use super::{process_control, workspace};
 use crate::{
     engine::{ExecutionInput, PiModelConfig, PiRequest, PiRole},
-    model::{now, Config, EventKind, Execution, ExecutionFailure, FailureKind, ImageAttachment},
+    model::{now, Config, EventKind, Execution, ExecutionConfig, ExecutionFailure, FailureKind, ImageAttachment},
     process_control::OperationControl,
 };
 use std::{
@@ -43,7 +43,7 @@ pub(crate) struct MergerRequest<'a> {
     pub target: MergerTarget<'a>,
     pub repository: &'a Path,
     pub query: &'a str,
-    pub config: &'a Config,
+    pub config: &'a ExecutionConfig,
     pub root: &'a Path,
     pub attempt: usize,
     pub exclusions: &'a [String],
@@ -90,7 +90,7 @@ pub fn resolve_with_merger(
         target: MergerTarget::Publication,
         repository,
         query,
-        config,
+        config: &ExecutionConfig::from(config),
         root,
         attempt,
         exclusions: &config
@@ -112,7 +112,7 @@ impl MergerRequest<'_> {
             &process_control::current_owner().unwrap_or_default(),
             &id,
         )?;
-        let checkout = Checkout::initial(self.repository, self.config, self.exclusions)?;
+        let checkout = Checkout::initial(self.repository, Path::new(&self.config.repository), self.exclusions)?;
         let (node, revision) = match self.target {
             MergerTarget::Publication => ("merger".to_owned(), 1),
             MergerTarget::Node { id, revision } => (format!("merge:{id}"), revision),
@@ -196,7 +196,7 @@ pub(crate) struct MergerContinuation<'a> {
     pub execution: &'a Execution,
     pub instruction: ExecutionInput<'a>,
     pub images: Option<&'a [ImageAttachment]>,
-    pub config: &'a Config,
+    pub config: &'a ExecutionConfig,
     pub session_dir: &'a Path,
     pub run_id: Option<&'a str>,
     pub exclusions: &'a [String],
@@ -219,7 +219,7 @@ impl MergerContinuation<'_> {
             return Err("Merger continuation changed its execution or session binding".into());
         }
         let checkout =
-            Checkout::continuation(execution, self.config, self.run_id, self.exclusions)?;
+            Checkout::continuation(execution, Path::new(&self.config.repository), self.run_id, self.exclusions)?;
         if !crate::path_identity::same_path(Path::new(&previous.worktree), &checkout.path) {
             crate::session_branch::rebind_session_cwd_by_header(
                 self.session_dir,
@@ -257,7 +257,7 @@ pub fn continue_merger_for_node(
         execution,
         instruction: instruction.into(),
         images,
-        config,
+        config: &ExecutionConfig::from(config),
         session_dir,
         run_id: None,
         exclusions: &config
@@ -272,7 +272,7 @@ pub fn continue_merger_for_node(
 
 struct Turn<'a> {
     execution: &'a Execution,
-    config: &'a Config,
+    config: &'a ExecutionConfig,
     session_dir: &'a Path,
     task: ExecutionInput<'a>,
     images: Option<&'a [ImageAttachment]>,

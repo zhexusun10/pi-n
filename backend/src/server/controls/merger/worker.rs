@@ -10,7 +10,7 @@ pub(super) struct MergerWorker {
     pub previous: Execution,
     pub execution: Execution,
     pub input: Input,
-    pub config: Config,
+    pub config: ExecutionConfig,
     pub session_dir: PathBuf,
     pub exclusions: Vec<String>,
 }

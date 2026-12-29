@@ -140,13 +140,13 @@ pub(super) fn recover_plannings(service: &Arc<Service>) -> Result<(), String> {
             // The journal owns the binding even if shutdown interrupted
             // the sidecar projection immediately after the dispatch commit.
             let state = primary.store.load(&run_id)?;
-            summary.dispatch = state.planning_turns.get(&summary.planning_id)
+            summary.dispatch = state.indexes.planning_turns.get(&summary.planning_id)
                 .and_then(|attempt| attempt.dispatch)
                 .or_else(|| {
                     // A continuation can crash while its request is still
                     // provisional, before PlannerWorkspaceSelected.
                     let previous = summary.continued_from.as_ref()?;
-                    state.planning_turns.get(previous)?.dispatch
+                    state.indexes.planning_turns.get(previous)?.dispatch
                 });
             summary.fail(if request["backgroundReview"].as_bool() == Some(true) {
                 BACKEND_STOPPED_REVIEW_ERROR
@@ -177,6 +177,9 @@ pub(super) fn recover_plannings(service: &Arc<Service>) -> Result<(), String> {
         if !request["revisionRunId"].is_null() && request["continuationInitial"] != true {
             if unrecorded {
                 let mut recovered = primary.open_run(&run_id)?;
+                if !recovered.state.is_direct() && recovered.state.review_graph.is_some() {
+                    recovered.recover_on_startup()?;
+                }
                 recovered.emit(EventKind::PlannerTurnAborted { planning: summary })?;
                 if primary.state.run_id == run_id {
                     primary.replace_state(recovered.into_snapshot())?;
@@ -186,6 +189,16 @@ pub(super) fn recover_plannings(service: &Arc<Service>) -> Result<(), String> {
             continue;
         }
         let mut recovered = primary.open_run(&run_id)?;
+        if recovered.state.planning_id.as_ref() == Some(&summary.planning_id)
+            && recovered.state.review_graph.is_some()
+        {
+            recovered.recover_on_startup()?;
+            if primary.state.run_id == run_id {
+                primary.replace_state(recovered.into_snapshot())?;
+                primary.touch();
+            }
+            continue;
+        }
         if recovered.state.planning_id.as_ref() == Some(&summary.planning_id)
             && matches!(
                 recovered.state.phase,

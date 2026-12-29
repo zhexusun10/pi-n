@@ -17,15 +17,12 @@ pub(super) fn main_session<'a>(
     Uuid::parse_str(&state.run_id).map_err(|_| "Invalid Run ID")?;
     // Export launches from the installation, not the caller's working directory.
     let root = root.canonicalize().map_err(|e| e.to_string())?;
-    if state.plan_type() != Some("serial") {
+    let Some(task) = state.direct_node() else {
         return Ok(Some(MainSession {
             directory: root.join("planner-sessions").join(&state.run_id),
             id: &state.run_id,
             writer: None,
         }));
-    }
-    let Some(task) = state.graph.nodes.first() else {
-        return Ok(None);
     };
     // Pending edits retain exactly one writer, even when all its attempts
     // were superseded. The first attempt still owns the physical file.
@@ -226,12 +223,11 @@ mod tests {
             main_session_file(&root, &state).unwrap().unwrap().0,
             planner
         );
-        state.entry = crate::model::RunEntry::Direct { origin: crate::model::DirectOrigin::Standalone };
-        state.graph.nodes.push(Node {
-            isolated_workspace: None,
-            id: "task".into(),
-            task: "go".into(),
-        });
+        state.lifecycle = crate::model::RunState::direct_fixture("completed");
+        state.direct = Some(crate::model::DirectState { config: Default::default() });
+        state.original_goal = "go".into();
+        assert!(state.graph.nodes.is_empty() && state.config.is_none());
+        assert!(main_session_file(&root, &state).unwrap().is_none());
         let session = uuid();
         let execution = |session: &str| {
             serde_json::from_value::<Execution>(serde_json::json!({

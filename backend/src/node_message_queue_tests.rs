@@ -39,20 +39,20 @@ fn reopen_input_runtime(runtime: Runtime) -> Runtime {
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     runtime.resume_scheduling().unwrap();
     runtime
 }
 
 fn existing_input_runtime(mode: &str) -> (TempDir, PathBuf, Runtime) {
+    if mode == "serial" {
+        return setup_direct(true);
+    }
     let mut graph = single();
     graph.nodes[0].isolated_workspace = Some(mode == "private");
     let (temp, source, mut runtime, config) = runtime_fixture(true, &graph);
-    if mode == "serial" {
-        runtime.open_direct_fixture(graph.nodes[0].task.clone(), config, None).unwrap();
-    } else {
-        runtime.create(graph, config).unwrap();
-        runtime.approve().unwrap();
-    }
+    runtime.create(graph, config).unwrap();
+    runtime.approve().unwrap();
     (temp, source, runtime)
 }
 
@@ -120,6 +120,7 @@ fn node_message_queue_unstarted_waits_for_dependencies_and_survives_restart() {
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     assert_eq!(runtime.state.nodes["child"].pending_messages.len(), 3);
     runtime.pause(false).unwrap();
     let parent = runtime.jobs().unwrap().remove(0);
@@ -708,7 +709,7 @@ fn node_message_queue_blocked_input_does_not_retry_failed_dependencies() {
 
 #[test]
 fn literal_slash_follows_the_exact_direct_input_across_restart_and_retry() {
-    let (_temp, _source, mut runtime, config) = runtime_fixture(true, &single());
+    let (_temp, _source, mut runtime, config) = runtime_project(true);
     let text = "/goal explain this";
     runtime.state.run_id = Uuid::new_v4().to_string();
     let opening = runtime.prepare_direct(
@@ -756,13 +757,15 @@ fn graph_opening_edit_cannot_replace_a_task_with_only_images() {
             assert!(edit.is_err(), "Graph tasks must remain compilable");
             assert_eq!(runtime.state.event_cursor(), before);
             assert_eq!(runtime.state.graph.nodes[0].task, first.task);
+            assert!(runtime.state.plan.is_some());
         } else {
             edit.unwrap();
+            assert_direct_slot(&runtime.state, "");
             let job = runtime.jobs().unwrap().remove(0);
             assert!(job.task.is_empty());
             assert_eq!(job.images, Some(images));
+            assert_direct_slot(&runtime.state, "");
         }
-        assert!(runtime.state.plan.is_some());
     }
 }
 
@@ -791,13 +794,46 @@ fn image_only_direct_opening_does_not_require_a_graph_task_description() {
     let mut graph = single();
     graph.nodes[0].task.clear();
     assert!(compile(&graph, true).is_err());
-    let (_temp, _source, mut runtime, config) = runtime_fixture(true, &graph);
+    let (_temp, _source, mut runtime, config) = runtime_project(true);
     let images = vec![image("opening")];
     runtime.open_direct_fixture(String::new(), config, Some(images.clone())).unwrap();
-    assert!(runtime.state.plan.is_some());
+    assert_direct_slot(&runtime.state, "");
     let job = runtime.jobs().unwrap().remove(0);
     assert_eq!(job.task, "");
     assert_eq!(job.images, Some(images));
+}
+
+#[test]
+fn direct_image_edit_replays_one_source_slot_without_a_compile_draft() {
+    let (_temp, source, mut runtime) = setup_direct(true);
+    let first = runtime.jobs().unwrap().remove(0);
+    prepare_edit_job(&mut runtime, &first);
+    finish_retained_turn(&mut runtime, &first);
+    let images = vec![image("replacement-a"), image("replacement-b")];
+    let text = "edited caption";
+    runtime.edit_node_message_at(
+        "task", &first.execution.id, &first.task, text, Some(images.clone()), None, None,
+    ).unwrap();
+    let cursor = runtime.state.event_cursor();
+    let check = |state: &Snapshot| {
+        assert_direct_slot(state, text);
+        assert_eq!(state.event_cursor(), cursor);
+        assert_eq!(state.repository(), source.to_str());
+        assert_eq!(state.nodes["task"].instruction_images.as_ref(), Some(&images));
+        assert!(state.events.iter().all(|event| !event.kind.compile_only()));
+        let view = crate::snapshot_view::snapshot_metadata(state).unwrap();
+        let edited = view["events"].as_array().unwrap().iter()
+            .find(|row| row["type"] == "conversation_edited").unwrap();
+        assert_eq!(edited["images"], serde_json::to_value(&images).unwrap());
+    };
+    check(&runtime.state);
+    runtime.store.check_replay_cuts(&runtime.state, |_, state| check(state));
+    let job = runtime.jobs().unwrap().remove(0);
+    assert!(job.in_source() && job.config.environment.is_none());
+    assert_eq!(job.task, text);
+    assert_eq!(job.images, Some(images));
+    assert_eq!(job.execution.session_id, first.execution.session_id);
+    assert_direct_slot(&runtime.state, text);
 }
 
 #[test]
@@ -955,6 +991,7 @@ fn node_message_queue_survives_checkpoint_restart_and_claims_exactly_once() {
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     assert!(runtime.state.paused);
     assert_eq!(runtime.state.nodes["task"].pending_messages.len(), 2);
     runtime.pause(false).unwrap();
@@ -1072,6 +1109,7 @@ fn node_message_queue_post_publication_keeps_source_direct_mode_across_restart()
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     runtime.pause(false).unwrap();
     let job = runtime.jobs().unwrap().remove(0);
     assert!(job.in_source());

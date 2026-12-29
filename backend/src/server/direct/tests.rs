@@ -78,15 +78,18 @@ fn direct_keeps_only_the_chosen_profile_regardless_of_compile_preferences() {
         assert_eq!(rt.browser_wire().unwrap()["config"], expected);
         assert_eq!(rt.browser_metadata().unwrap()["config"], expected);
         let verify = |state: &Snapshot| {
-            let config = state.config.as_ref().unwrap();
+            assert!(state.config.is_none() && state.effective_config().is_none());
+            assert_eq!(json!(state.direct_config().unwrap()), expected);
+            let config = state.effective_execution_config().unwrap();
             assert_eq!(config.model, "mock/model");
             assert_eq!(config.repository, repo.as_str().unwrap());
             assert_eq!(config.thinking_level, "low");
             assert_eq!(json!(config.node_agent_settings()), profile);
             assert_eq!(json!(config.role_models), expected["roleModels"]);
-            assert_eq!((config.max_parallel, config.max_feedback), (1, 0));
-            assert!(!config.auto_approve && !config.post_task_review);
-            assert!(!config.feedback_enabled && !config.isolated_workspaces_enabled);
+            use crate::engine::PiConfig;
+            assert_eq!(config.graph_isolation(), None);
+            assert_eq!(config.planner_feedback(), None);
+            assert!(state.plan.is_none() && state.graph.nodes.is_empty() && state.graph.edges.is_empty());
             assert!(config.environment.is_none());
             assert_eq!(state.isolated_workspaces, Some(false));
             assert!(state.execution_admitted() && !state.approved());
@@ -103,6 +106,27 @@ fn direct_keeps_only_the_chosen_profile_regardless_of_compile_preferences() {
             "SELECT payload FROM checkpoints WHERE run_id=?1", [&run], |row| row.get(0),
         ).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&checkpoint).unwrap()["config"], expected);
+    }
+}
+
+#[test]
+fn direct_rejects_malformed_preferences_and_unknown_execution_fields() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut body = request(temp.path());
+    let config = json!({"repository": temp.path(), "model": "mock/model"});
+    body["config"] = config.clone();
+    let request = commands::decode_request::<DirectRequest>(&body).unwrap();
+    assert!(request.config.role_models.is_none());
+    for (field, invalid) in [
+        ("unknownSetting", json!(false)),
+        ("autoApprove", json!("false")),
+        ("maxParallel", json!(-1)),
+        ("roleModels", json!({"other": {"model":"mock/model"}})),
+        ("roleModels", json!({"nodeAgent": {"thinkingLevel": 42}})),
+    ] {
+        body["config"] = config.clone();
+        body["config"][field] = invalid;
+        assert!(commands::decode_request::<DirectRequest>(&body).is_err(), "{field}");
     }
 }
 
@@ -191,7 +215,8 @@ fn direct_opening_cannot_replace_a_run_or_race_workspace_removal() {
     {
         let mut runtime = child.runtime.lock().unwrap();
         assert!(runtime.state.events.is_empty());
-        runtime.create(direct_graph("Compile"), Config::from(&input().config)).unwrap();
+        let compile = serde_json::from_value(body["config"].clone()).unwrap();
+        runtime.create(direct_graph("Compile"), compile).unwrap();
     }
     let (compile, old) = {
         let runtime = child.runtime.lock().unwrap();
@@ -320,10 +345,20 @@ fn direct_unknown_commit_is_never_reported_as_a_rollback_or_admitted_twice() {
             assert_eq!(observed["outcome"]["status"], 200);
             let loaded = service_for_run(&service, &run, false).unwrap();
             assert_eq!(Arc::ptr_eq(&loaded, &child), immediate);
-            let runtime = loaded.runtime.lock().unwrap();
+            let mut runtime = loaded.runtime.lock().unwrap();
             assert_eq!(runtime.state.run_id, run);
             assert_eq!(runtime.state.original_goal, "/private");
+            assert_eq!(runtime.state.phase, "running");
+            assert_eq!(runtime.state.events.len(), 1);
+            assert_eq!(runtime.store.load(&run).unwrap().events.len(), 1);
+            assert!(!loaded.driving.load(Ordering::Acquire));
+            if !immediate {
+                // A read only replays the opening. A later explicit takeover
+                // must preserve the input and pause without starting a worker.
+                runtime.load_run(&run).unwrap();
+            }
             assert_eq!(runtime.state.phase, if immediate { "running" } else { "paused" });
+            assert!(!loaded.driving.load(Ordering::Acquire));
             assert!(runtime.state.executions.is_empty());
             assert_eq!(runtime.state.events.iter().filter(|event|
                 matches!(event.kind, EventKind::DirectOpened { .. })).count(), 1);
@@ -348,8 +383,11 @@ fn direct_planner_revision_cannot_recover_a_cold_run_or_claim_a_live_slot() {
     let input: DirectRequest = commands::decode_request(&body).unwrap();
     let (run, cursor) = {
         let mut rt = service.runtime.lock().unwrap();
-        rt.open_direct_fixture(input.goal, Config::from(&input.config), None).unwrap();
-        let run = rt.state.run_id.clone();
+        let run = Uuid::new_v4().to_string();
+        rt.replace_state(Snapshot { run_id: run.clone(), ..Default::default() }).unwrap();
+        let plan = rt.prepare_direct(&run, input.goal, input.config, None, true,
+            DirectOrigin::Standalone).unwrap();
+        plan.commit(&mut rt, None, Box::new(|| {})).unwrap();
         let cursor = rt.state.event_cursor();
         assert!(rt.update_draft_graph(direct_graph("revised"), "plan".into(), Default::default()).is_err());
         assert!(rt.approve().is_err());
@@ -361,8 +399,8 @@ fn direct_planner_revision_cannot_recover_a_cold_run_or_claim_a_live_slot() {
         Err(ApiError { code: ErrorCode::Conflict, .. })
     ));
     assert!(!service.planning.load(Ordering::Acquire));
-    // A cold load of this unstarted Run would append a pause. Refuse even
-    // before provider preflight, with no projection or file side effects.
+    // Reject the wrong route before provider preflight. Looking up this
+    // cold Run must never claim its scheduler or create Planner files.
     drop(service);
     let primary = primary(root);
     body["revisionRunId"] = json!(run);

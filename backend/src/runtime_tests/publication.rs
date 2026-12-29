@@ -83,7 +83,7 @@ fn installed_publication_rollback_blocks_redispatch_until_cold_verification() {
     assert!(matches!(result, PublicationCommit::Pending(error) if error.contains("lost publication acknowledgement")));
     db.execute_batch("DROP TRIGGER refuse_delivery").unwrap();
     let before = runtime.store.load(&run).unwrap();
-    assert!(before.published_result.is_none());
+    assert!(before.published.result.is_none());
     assert_eq!(before.event_cursor(), cursor);
     // Replacing the projection with the same outstanding receipt cannot
     // manufacture permission. A delayed error must not replace it either.
@@ -92,14 +92,18 @@ fn installed_publication_rollback_blocks_redispatch_until_cold_verification() {
     assert!(runtime.jobs().err().unwrap().contains("Restart to verify"));
     assert_eq!(runtime.state.event_cursor(), cursor);
     fs::write(source.join("task.txt"), "later user edit").unwrap();
-    let recovered = runtime.open_run(&run).unwrap();
+    let mut recovered = runtime.open_run(&run).unwrap();
+    assert_eq!(recovered.state.event_cursor(), cursor);
+    assert_eq!(recovered.state.phase, "publishing");
+    assert_eq!(runtime.store.load(&run).unwrap().event_cursor(), cursor);
+    recovered.recover_on_startup().unwrap();
     assert_eq!(fs::read_to_string(source.join("task.txt")).unwrap(), "later user edit");
     assert!(recovered.publication_verification().is_none());
-    assert!(recovered.state.published_result.is_none(), "Git alone cannot reconstruct a launch descriptor");
+    assert!(recovered.state.published.result.is_none(), "Git alone cannot reconstruct a launch descriptor");
     if managed {
         assert_eq!(recovered.state.phase, crate::model::RunPhase::PublicationFailed);
     } else {
-        assert_eq!(recovered.state.published_head.as_deref(), Some(head.as_str()));
+        assert_eq!(recovered.state.published.head.as_deref(), Some(head.as_str()));
     }
     assert_eq!(recovered.state.events.iter().filter(|event|
         matches!(event.kind, EventKind::PublicationStarted { .. })).count(), 1);
@@ -126,7 +130,7 @@ fn stop_during_batch_publication_holds_downstream_until_resume() {
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
     assert!(replay.paused && replay.stop_requested);
     assert_eq!(replay.phase, "paused");
-    assert_eq!(replay.published_heads, vec![head]);
+    assert_eq!(replay.published.heads, vec![head]);
     assert_eq!(replay.executions.len(), 1);
     runtime.pause(false).unwrap();
     let next = runtime.jobs().unwrap();
@@ -148,7 +152,7 @@ fn check_stopped_review_after_delivery(git: bool) {
     runtime.cleanup_worktrees().unwrap();
     runtime.reclaim_shadow(&source).unwrap();
     let retained = workspace::shadow_repo_if_exists(&source).unwrap().is_some();
-    assert_eq!(retained, runtime.state.published_result.is_some());
+    assert_eq!(retained, runtime.state.published.result.is_some());
     if !git || cfg!(feature = "fixture") {
         assert!(!retained);
     }
@@ -186,7 +190,7 @@ fn check_stopped_review_after_delivery(git: bool) {
     assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.phase, "completed");
     assert!(runtime.pending_review().is_none());
-    assert_eq!(runtime.state.published_heads, vec![task_head]);
+    assert_eq!(runtime.state.published.heads, vec![task_head]);
     assert_eq!(
         runtime
             .state
@@ -257,7 +261,7 @@ fn plain_directory_post_review_publication_delivers_only_undelivered_heads() {
     assert_eq!(fs::read_to_string(source.join("more.txt")).unwrap(), "v2");
     assert_eq!(fs::read_to_string(source.join("task.txt")).unwrap(), "v1");
     // Delivered heads accumulate so a later revision keeps skipping them.
-    assert_eq!(runtime.state.published_heads, vec![delivered, head]);
+    assert_eq!(runtime.state.published.heads, vec![delivered, head]);
 }
 
 #[test]
@@ -286,7 +290,7 @@ fn retry_publication_settles_a_redundant_attempt_over_published_heads() {
     assert_eq!(publication.status, "completed");
     assert_eq!(
         publication.head.as_deref(),
-        runtime.state.published_head.as_deref()
+        runtime.state.published.head.as_deref()
     );
     assert!(publication.error.is_none());
 }

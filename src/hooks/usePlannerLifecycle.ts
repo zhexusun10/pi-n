@@ -1,4 +1,3 @@
-import type { RunStarts } from "../features/conversation/application/runStarts";
 import { beginOpening, type OpeningView } from "../features/conversation/application/openingLifecycle";
 import { planningFailureDisposition } from "../services/planningErrors";
 import { t } from "../i18n";
@@ -25,7 +24,6 @@ import { plannerRequest, type PlannerLaunch } from "../features/planner/applicat
 
 export interface PlannerLifecycleOptions extends RunContext {
   state: Snapshot;
-  starts: RunStarts;
   preflight: (mode: PlanMode) => boolean;
   foreground: Pick<RunForeground, "run" | "setError" | "foregroundGeneration" | "runNavigation">;
   publishRunReceipt: RunReceipts["publishRunReceipt"];
@@ -39,14 +37,12 @@ export interface PlannerLifecycleOptions extends RunContext {
 // This hook owns request lifetime and foreground effects. A detached turn can
 // still confirm its identity and publish a durable snapshot, never a preview.
 export function usePlannerLifecycle({
-  state, foreground, session, starts, planner, planning, preflight, isBootstrapReady,
+  state, foreground, session, planner, planning, preflight, isBootstrapReady,
   config, snapshots, index, publishRunReceipt, snapshotForRun,
 }: PlannerLifecycleOptions) {
   const { foregroundGeneration, setError, run, runNavigation } = foreground;
-  const {
-    goal, isPlanning, active, planningRecovery,
-    liveWorkRef, setPlannerStream, queuePlannerStream, setIsPlanning, setGoal, setRouteType, setSelected,
-  } = planner;
+  const { goal, active, starts, setGoal, setRouteType, setSelected } = session.workbench;
+  const { isPlanning, planningRecovery, liveWorkRef, setPlannerStream, queuePlannerStream, setIsPlanning } = planner;
   const {
     effectiveMessages, sessionEntries, messagesByRunRef, setSessionEntries, removeProvisionalRunId,
   } = session;
@@ -149,6 +145,9 @@ export function usePlannerLifecycle({
           confirm(runId, repository) {
             confirmedRun = runId;
             opening.promote(runId, repository);
+            if (provisionalId && snapshots.getView().runId === runId && planner.stream.getSnapshot().runId === provisionalId) {
+              setPlannerStream(previous => ({ ...previous, runId }));
+            }
             bindTiming(runId);
             if (!continuePlanningId && (!isContinuing || !editedMessage)) noteRunMessage(runId, targetRepo, isContinuing);
           },
@@ -227,7 +226,12 @@ export function usePlannerLifecycle({
       } finally {
         opening.finish();
         if (provisionalId && !confirmedRun) {
-          removeProvisionalRunId(provisionalId, failureSummary);
+          const visible = snapshots.getView().runId === provisionalId;
+          const summary = failureSummary;
+          removeProvisionalRunId(provisionalId, summary ? previous => ({
+            ...previous, runId: "", planningId: "", planType: "graph", planning: summary, phase: "planning_failed",
+          }) : undefined);
+          if (visible && planner.stream.getSnapshot().runId === provisionalId) setPlannerStream(initialPlannerStream);
           if (current()) setGoal(targetGoal);
         }
         if (current()) setIsPlanning(false);

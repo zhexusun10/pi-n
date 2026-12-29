@@ -102,7 +102,7 @@ impl Snapshot {
     ) -> TurnOutcome<'_> {
         use RunPhase as P;
         use TurnStatus::*;
-        let history = self.review_history.read(&self.events);
+        let history = self.indexes.review_history.read(&self.events);
         let turn = &history.turn;
         let evidence = turn.evidence(self);
         let event = evidence.map(|e| &e.kind);

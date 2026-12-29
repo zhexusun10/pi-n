@@ -251,7 +251,7 @@ fn assert_current_delivered_heads_replayed() {
     db.execute("DELETE FROM checkpoints", []).unwrap();
     drop(db);
     let replayed = pi_n::runtime::Runtime::open(temp.path()).unwrap();
-    assert_eq!(replayed.state.published_heads, vec![delivered]);
+    assert_eq!(replayed.state.published.heads, vec![delivered]);
     let connection = Connection::open(temp.path().join("events.sqlite")).unwrap();
     let reopened_events: Vec<(i64, String)> = connection
         .prepare("SELECT sequence,payload FROM events ORDER BY sequence")

@@ -11,7 +11,7 @@ pub(crate) fn budget_available(state: &Snapshot, edge: &Edge) -> bool {
         .map(|config| config.max_feedback.min(MAX_FEEDBACK))
         .unwrap_or(0);
     state
-        .feedback_counts
+        .feedback.counts
         .get(&crate::model::feedback_key(&edge.from, &edge.to))
         .copied()
         .unwrap_or(0)
@@ -43,7 +43,7 @@ pub(super) fn held_nodes(
     children: &crate::compiler::DependencyIndex<'_>,
     pending_sources: &[&str],
 ) -> BTreeSet<String> {
-    let queued = state.pending_feedback.iter().map(|item| item.from.as_str());
+    let queued = state.feedback.pending.iter().map(|item| item.from.as_str());
     let pending: BTreeSet<_> = pending_sources.iter().copied().chain(queued).collect();
     // Consumers of a pending review must not start on a stale verdict,
     // even if the target has no remaining feedback budget.
@@ -53,7 +53,7 @@ pub(super) fn held_nodes(
     // A possible future rejection is not a dependency. Only hold the
     // affected subgraph once a verdict can actually invalidate it.
     let rejected = state
-        .pending_feedback
+        .feedback.pending
         .iter()
         .filter(|item| !item.accepted)
         .map(|item| item.from.as_str())

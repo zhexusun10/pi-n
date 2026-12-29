@@ -287,14 +287,20 @@ fn historical_queries_navigation_prefetch_and_transcripts_leave_no_live_service(
     assert_eq!(changes["runId"], "history");
     assert!(indexed(temp.path(), "history").unwrap().is_none());
     assert_eq!(history("history".into(), &service).unwrap().events.len(), before.events.len());
-    // A real poll must still send interrupted writers through recovery, and
-    // must not replace the delta/version path of a live owner.
+    // Polling acquires a versioned owner, never a recovery write. Only
+    // the subsequent explicit selection may retire an orphaned writer.
     let body = json!({"runId":"history", "detail":"metadata"});
     assert!(run_queries::cold_snapshot(&service, true, &body).unwrap().is_none());
     let owner = api_service(&service, "snapshot_if_changed", &body).unwrap();
-    assert_eq!(snapshot(&owner).unwrap().executions[0].status, "failed");
+    let reply = dispatch(&owner, "snapshot_if_changed", body.clone()).unwrap();
+    assert_eq!(reply["snapshot"]["eventCursor"], before.event_cursor());
+    assert_eq!(snapshot(&owner).unwrap().executions[0].status, "running");
+    assert_eq!(history("history".into(), &service).unwrap().event_cursor(), before.event_cursor());
     assert!(run_queries::cold_snapshot(&service, true, &body).unwrap().is_none());
     assert!(Arc::ptr_eq(&owner, &api_service(&service, "snapshot", &body).unwrap()));
+    let recovered = load_run("history".into(), &owner).unwrap();
+    assert_eq!(recovered.executions[0].status, "failed");
+    assert!(recovered.event_cursor() > before.event_cursor());
     invalidate_service_cache(temp.path(), None);
 }
 
@@ -327,13 +333,21 @@ fn cold_dag_followup_recovers_between_workers_without_replaying_finished_turns()
         // Simulate a shutdown before Started or between Finished and Settled.
         assert!(!rt.active() && rt.state.phase == "followup");
         let body = json!({"runId":rt.state.run_id, "detail":"metadata", "withVersion":true});
+        let seen = rt.state.event_cursor();
         drop(rt);
         let read = run_queries::cold_snapshot(&service, false, &body).unwrap().unwrap();
-        assert_eq!(read["phase"], "followup");
-        assert!(read["version"].is_null(), "navigation must leave recovery to the poll");
+        assert!(read["version"].is_string());
+        assert_eq!(read["snapshot"]["eventCursor"], seen);
+        assert_eq!(read["snapshot"]["phase"], "paused", "the workbench can offer recovery without a write");
+        let run = body["runId"].as_str().unwrap();
+        let history = history(run.into(), &service).unwrap();
+        assert_eq!(history.phase, "followup");
+        assert_eq!(history.event_cursor(), seen);
         assert!(run_queries::cold_snapshot(&service, true, &body).unwrap().is_none());
         let owner = api_service(&service, "snapshot_if_changed", &body).unwrap();
         let mut recovered = owner.runtime.lock().unwrap();
+        assert_eq!(recovered.state.phase, "followup");
+        recovered.load_run(run).unwrap();
         assert!(recovered.state.paused);
         recovered.pause(false).unwrap();
         let jobs = recovered.jobs().unwrap();

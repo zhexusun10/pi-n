@@ -33,7 +33,7 @@ impl Runtime {
     /// A missing file can only prove failed preflight if *no* attempt in
     /// this session reached Pi, including superseded delivery attempts.
     pub(in crate::runtime) fn node_session_has_activity(&self, previous: &Execution) -> bool {
-        self.state.node_turns.session_used(&previous.session_id)
+        self.state.indexes.node_turns.session_used(&previous.session_id)
     }
 
     fn input_session(&self, execution: &Execution) -> Result<Option<session_branch::Session>, String> {
@@ -49,7 +49,7 @@ impl Runtime {
         let Some((_, mut reader, _)) = self.input_session(execution)? else {
             // The in-process fixture actuator has no Pi writer at all.
             #[cfg(feature = "fixture")]
-            if self.state.config.as_ref().is_some_and(|c| c.engine == crate::fixture::ENGINE) {
+            if self.state.execution_config().is_some_and(|c| c.engine == crate::fixture::ENGINE) {
                 return Ok(None);
             }
             return Err("Cannot admit a node turn without its retained Pi writer".into());
@@ -68,7 +68,7 @@ impl Runtime {
         }.map_err(|error| format!("Cannot verify Pi input delivery for {}: {error}", execution.node))?;
         // A lost append can leave exactly the old byte count. Worker
         // activity may veto a replay, but can never prove delivery.
-        if !delivered && self.state.node_turns.observed(&execution.id) {
+        if !delivered && self.state.indexes.node_turns.observed(&execution.id) {
             return Err("Pi execution has activity without a matching turn receipt; refusing to resend".into());
         }
         Ok(!delivered)
@@ -106,7 +106,7 @@ impl Runtime {
         for (index, event) in events.iter().enumerate() {
             match event {
                 EventKind::Output { execution_id, text }
-                    if self.state.node_turns.awaiting_progress(execution_id)
+                    if self.state.indexes.node_turns.awaiting_progress(execution_id)
                         && !observed.contains(execution_id.as_str())
                         && engine::mailbox::turn_progress(text) =>
                 {
@@ -118,7 +118,7 @@ impl Runtime {
                         decisions.push((index, decision));
                     }
                 }
-                _ => {
+                _ if !self.state.is_direct() => {
                     // A late Pi append must win before an invalidation can
                     // restore the same user message into a different batch.
                     for writer in self.state.restoring_claims(event) {
@@ -129,6 +129,7 @@ impl Runtime {
                         }
                     }
                 }
+                _ => {}
             }
         }
         for (index, decision) in decisions.into_iter().rev() {
@@ -196,7 +197,7 @@ impl Runtime {
     }
 
     pub(in crate::runtime) fn input_deferred(&self, execution: &Execution) -> bool {
-        matches!(self.state.node_turns.delivery(&execution.id), Some(InputDelivery::Deferred { .. }))
+        matches!(self.state.indexes.node_turns.delivery(&execution.id), Some(InputDelivery::Deferred { .. }))
     }
 
     /// The projected owner survives empty continuations. Only the original
@@ -205,7 +206,7 @@ impl Runtime {
         let Some(owner) = self.state.active_input(previous)? else {
             return Ok(Reconciliation::None);
         };
-        let delivery = self.state.node_turns.delivery(&owner.id)
+        let delivery = self.state.indexes.node_turns.delivery(&owner.id)
             .ok_or("Missing active turn delivery state")?;
         let seal = match delivery {
             InputDelivery::Completed => return Ok(Reconciliation::None),

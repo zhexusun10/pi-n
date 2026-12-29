@@ -27,7 +27,7 @@ impl Runtime {
         }
         // Only the caller's Direct profile is frozen. No preferences row
         // or graph policy participates in the admission transaction.
-        resolve_repository(&self.root, &Config::from(&config))?;
+        resolve_repository(&self.root, &config)?;
         let event = EventKind::DirectOpened {
             literal_slash: literal_slash && goal.starts_with('/'),
             goal,

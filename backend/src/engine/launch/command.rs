@@ -67,7 +67,7 @@ fn executable(request: &PiRequest<'_>) -> Result<Command, ExecutionFailure> {
     let read_only_data = {
         let needs_sandbox = !is_source_native_agent(request)
             && request.role != PiRole::Planner
-            && !crate::path_identity::actual_path(Path::new(&config.repository))
+            && !crate::path_identity::actual_path(Path::new(config.repository()))
                 .ok()
                 .zip(crate::path_identity::actual_path(request.cwd).ok())
                 .is_some_and(|(source, current)| {
@@ -89,7 +89,7 @@ fn executable(request: &PiRequest<'_>) -> Result<Command, ExecutionFailure> {
             dirs.extend(crate::hook_resources::run_script_directories(
                 &data_root,
                 run_id,
-                &config.repository,
+                config.repository(),
             )?);
             dirs
         } else {
@@ -104,7 +104,7 @@ fn executable(request: &PiRequest<'_>) -> Result<Command, ExecutionFailure> {
     #[cfg(not(feature = "fixture"))]
     let command = crate::native::execution_command_scoped(
         request.role,
-        Path::new(&config.repository),
+        Path::new(config.repository()),
         request.cwd,
         &data_root,
         request.session_dir,
@@ -114,7 +114,7 @@ fn executable(request: &PiRequest<'_>) -> Result<Command, ExecutionFailure> {
     #[cfg(feature = "fixture")]
     let command = {
         #[cfg(windows)]
-        let executable = if config.pi_command == "/bin/sh" {
+        let executable = if config.pi_command() == "/bin/sh" {
             // Fixture shell scripts need Git for Windows' sh.exe. The POSIX
             // /bin/sh path is not a Windows executable path, even in Git Bash.
             let output = Command::new(crate::native::trusted_git()?)
@@ -137,12 +137,12 @@ fn executable(request: &PiRequest<'_>) -> Result<Command, ExecutionFailure> {
             }
             shell
         } else {
-            PathBuf::from(&config.pi_command)
+            PathBuf::from(config.pi_command())
         };
         #[cfg(not(windows))]
-        let executable = &config.pi_command;
+        let executable = config.pi_command();
         let mut command = Command::new(executable);
-        command.args(&config.pi_args);
+        command.args(config.pi_args());
         command
     };
     Ok(command)
@@ -159,7 +159,7 @@ fn arguments(command: &mut Command, request: &PiRequest<'_>, file: Option<&Path>
         .any(|(key, value)| *key == "PI_N_TEST_NODE_RPC" && value == "1");
     // End-to-end tests enter through HTTP, not a hand-built PiRequest.
     #[cfg(all(test, feature = "fixture"))]
-    let rpc_agent = rpc_agent || config.pi_args.iter().any(|arg| arg == "--pi-n-test-rpc");
+    let rpc_agent = rpc_agent || config.pi_args().iter().any(|arg| arg == "--pi-n-test-rpc");
     command.args([
         "--mode",
         if rpc_agent { "rpc" } else { "json" },
@@ -211,8 +211,8 @@ fn arguments(command: &mut Command, request: &PiRequest<'_>, file: Option<&Path>
             .ok_or("Invalid Planner extension path")?;
         command.args(["--extension", extension, "--no-context-files"]);
     }
-    if !config.model.trim().is_empty() {
-        command.args(["--model", config.model.as_str()]);
+    if !config.model().trim().is_empty() {
+        command.args(["--model", config.model()]);
     }
     if let Some(file) = file {
         command.arg("--session").arg(crate::native::host_path(file));
@@ -299,7 +299,7 @@ fn bind_paths(command: &mut Command, request: &PiRequest<'_>) -> Result<(), Exec
     // context policy. The actual continuation still requires a typed input.
     command.env("PI_N_CONTINUE_INTERRUPTED", matches!(request.task, super::ExecutionInput::Continue).to_string());
     #[cfg(not(feature = "fixture"))]
-    if !crate::path_identity::same_path(request.cwd, Path::new(&config.repository)) {
+    if !crate::path_identity::same_path(request.cwd, Path::new(config.repository())) {
         // Git environment cleanup above must not erase the external project
         // configuration binding or let a caller restore in-project runtime HOME.
         crate::native::bind_workspace_state(command, request.cwd)?;
@@ -318,22 +318,24 @@ fn bind_paths(command: &mut Command, request: &PiRequest<'_>) -> Result<(), Exec
             PiRole::Merger => "merger",
         },
     );
-    if request.role == PiRole::Planner
-        || (request.role == PiRole::NodeAgent && request.binding.agent_kind == Some(AgentKind::Node))
-    {
-        command.env(
-            "PI_N_ISOLATED_WORKSPACES_ENABLED",
-            config.isolated_workspaces_enabled.to_string(),
-        );
-    }
+    // A Direct launch carries no graph settings, including on a restored
+    // or promoted host. A graph worker owns the decision frozen on its Job.
     if request.role == PiRole::Planner {
-        command.env("PI_N_FEEDBACK_ENABLED", config.feedback_enabled.to_string());
+        let isolation = config.graph_isolation().ok_or("Missing Planner workspace policy")?;
+        let feedback = config.planner_feedback().ok_or("Missing Planner feedback policy")?;
+        command.env("PI_N_ISOLATED_WORKSPACES_ENABLED", isolation.to_string());
+        command.env("PI_N_FEEDBACK_ENABLED", feedback.to_string());
+    } else if request.role == PiRole::NodeAgent && request.binding.agent_kind == Some(AgentKind::Node) {
+        let isolation = request.binding.isolated_workspaces_enabled
+            .or_else(|| config.graph_isolation())
+            .ok_or("Missing graph worker workspace policy")?;
+        command.env("PI_N_ISOLATED_WORKSPACES_ENABLED", isolation.to_string());
     }
     #[cfg(not(feature = "fixture"))]
     {
         let graph = !crate::path_identity::same_path(
             &request.cwd.canonicalize().map_err(|e| e.to_string())?,
-            &Path::new(&config.repository)
+            &Path::new(config.repository())
                 .canonicalize()
                 .map_err(|e| e.to_string())?,
         );
@@ -341,7 +343,7 @@ fn bind_paths(command: &mut Command, request: &PiRequest<'_>) -> Result<(), Exec
             "PI_N_EXECUTION_KIND",
             if graph { "graph" } else { "source" },
         );
-        command.env("PI_N_SOURCE_ALIAS", &config.repository);
+        command.env("PI_N_SOURCE_ALIAS", config.repository());
     }
     command.env(
         "PI_N_WORKSPACE_ROOT",
@@ -352,10 +354,10 @@ fn bind_paths(command: &mut Command, request: &PiRequest<'_>) -> Result<(), Exec
                 .map_err(|error| error.to_string())
         })?,
     );
-    let original_path = Path::new(if config.repository.trim().is_empty() {
+    let original_path = Path::new(if config.repository().trim().is_empty() {
         request.cwd.as_os_str()
     } else {
-        config.repository.as_ref()
+        config.repository().as_ref()
     });
     let original_root = crate::path_identity::actual_path(original_path).or_else(|_| {
         original_path
@@ -387,7 +389,7 @@ fn bind_managed_environment(
     // Node Agents and publication/Git Mergers use the same validated native
     // launch boundary when a managed environment is available.
     let (Some(environment), Some(data), Some(execution)) = (
-        config.environment.as_ref(), request.binding.data_root.as_deref(),
+        config.environment(), request.binding.data_root.as_deref(),
         request.binding.execution_id.as_deref(),
     ) else { return Ok(false) };
     if request.role == PiRole::Planner { return Ok(false); }
@@ -491,8 +493,65 @@ mod tests {
     }
 
     #[test]
+    fn direct_worker_does_not_inherit_graph_switches_and_compile_keeps_its_policy() {
+        use crate::model::{Config, DirectConfig, ExecutionConfig};
+
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            repository: root.path().to_string_lossy().into_owned(),
+            feedback_enabled: true,
+            isolated_workspaces_enabled: true,
+            ..Default::default()
+        };
+        let direct = DirectConfig::from(&config);
+        let worker = ExecutionConfig::from(&direct);
+        let graph = ExecutionConfig::from(&config);
+        let mut request = PiRequest {
+            role: PiRole::NodeAgent,
+            config: &worker,
+            cwd: root.path(),
+            task: "work".into(),
+            session_dir: root.path(),
+            session_id: None, extension: None, tools: None, thinking: None,
+            binding: ExecutionBinding { agent_kind: Some(AgentKind::Serial), ..Default::default() },
+            system_prompt: None, images: None,
+        };
+        let inspect = |request: &PiRequest<'_>| {
+            request.binding.validate(request.role).unwrap();
+            let mut child = Command::new("unused");
+            child.env("PI_N_FEEDBACK_ENABLED", "parent");
+            child.env("PI_N_ISOLATED_WORKSPACES_ENABLED", "parent");
+            bind_paths(&mut child, request).unwrap();
+            child.get_envs().filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let env = inspect(&request);
+        assert_eq!(env["PI_N_AGENT_KIND"], "serial");
+        assert!(!env.contains_key("PI_N_FEEDBACK_ENABLED"));
+        assert!(!env.contains_key("PI_N_ISOLATED_WORKSPACES_ENABLED"));
+        request.binding.isolated_workspaces_enabled = Some(false);
+        assert!(request.binding.validate(request.role).is_err());
+
+        request.config = &graph;
+        request.binding.agent_kind = Some(AgentKind::Node);
+        for isolation in [false, true] {
+            request.binding.isolated_workspaces_enabled = Some(isolation);
+            let env = inspect(&request);
+            assert_eq!(env["PI_N_ISOLATED_WORKSPACES_ENABLED"], isolation.to_string());
+            assert!(!env.contains_key("PI_N_FEEDBACK_ENABLED"));
+        }
+
+        request.config = &config;
+        request.role = PiRole::Planner;
+        request.binding = Default::default();
+        let env = inspect(&request);
+        assert_eq!(env["PI_N_ISOLATED_WORKSPACES_ENABLED"], "true");
+        assert_eq!(env["PI_N_FEEDBACK_ENABLED"], "true");
+    }
+
+    #[test]
     fn typed_launch_binding_owns_worker_identity_and_options() {
-        let config = serde_json::from_value(serde_json::json!({
+        let config: crate::model::Config = serde_json::from_value(serde_json::json!({
             "repository":".", "model":"p/m"
         })).unwrap();
         let mut request = PiRequest {

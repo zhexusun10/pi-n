@@ -1,6 +1,36 @@
 //! Reconcile applied DAG verdicts with the execution identities kept by a revision.
 use super::*;
 
+/// Only DAG verdicts spend feedback budget or pin a reviewer's private input.
+/// Keep the flattened V1 field names stable for checkpoints.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FeedbackState {
+    #[serde(rename = "feedbackDependencies", default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dependencies: BTreeMap<String, BTreeSet<String>>,
+    #[serde(rename = "feedbackCounts")]
+    pub counts: BTreeMap<String, usize>,
+    #[serde(rename = "pendingFeedback", default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<PendingFeedback>,
+}
+
+impl FeedbackState {
+    pub(super) fn queue(&mut self, feedback: &PendingFeedback) {
+        if !self.pending.iter().any(|item| item.execution_id == feedback.execution_id) {
+            self.pending.push(feedback.clone());
+        }
+    }
+
+    pub(super) fn resolve(&mut self, execution_id: &str) {
+        self.pending.retain(|item| item.execution_id != execution_id);
+    }
+
+    pub(super) fn verdict(&mut self, from: &str, to: &str, accepted: bool) {
+        if !accepted {
+            *self.counts.entry(feedback_key(from, to)).or_default() += 1;
+        }
+    }
+}
+
 /// Positions refer to the immutable execution list for this one projection.
 /// A Planner preview need not clone the Run, transcript or queued images.
 #[derive(Default)]
@@ -222,22 +252,22 @@ impl Snapshot {
         let Some(state) = self.nodes.get(node) else {
             return;
         };
-        if state.feedback_inputs.is_empty() && self.feedback_dependencies.is_empty() {
+        if state.feedback_inputs.is_empty() && self.feedback.dependencies.is_empty() {
             return;
         }
         let mut senders = BTreeSet::new();
         for (id, input) in &state.feedback_inputs {
-            if !input.is_empty() && !self.published_heads.contains(input) {
+            if !input.is_empty() && !self.published.heads.contains(input) {
                 senders.insert(id.clone());
             }
         }
         for input in state.head.iter().chain(state.feedback_inputs.values()) {
-            if let Some(inherited) = self.feedback_dependencies.get(input) {
+            if let Some(inherited) = self.feedback.dependencies.get(input) {
                 senders.extend(inherited.iter().cloned());
             }
         }
         if !senders.is_empty() {
-            self.feedback_dependencies
+            self.feedback.dependencies
                 .entry(head.to_owned())
                 .or_default()
                 .extend(senders);
@@ -277,7 +307,7 @@ impl Snapshot {
             let node = self.nodes.get_mut(&name).unwrap();
             let partial = matches!(change.next, AfterWithdrawal::Repair(_));
             node.refund_unstarted_feedback(
-                &name, &self.executions, &mut self.feedback_counts,
+                &name, &self.executions, &mut self.feedback.counts,
                 |id| !partial || retired.contains(id),
             );
             if partial {

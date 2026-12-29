@@ -369,6 +369,7 @@ fn retried_ancestor_followup_rechecks_private_descendants_after_restart() {
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     runtime.resume_node("a").unwrap();
     let retry = prepare_only(&mut runtime, "a");
     assert_eq!(runtime.state.nodes["child"].status, "completed");
@@ -420,7 +421,7 @@ fn obsolete_worker_cannot_restore_a_result_or_send_feedback() {
         assert!(!source.join("a.txt").exists());
         let replay = runtime.store.load(&runtime.state.run_id).unwrap();
         for state in [&runtime.state, &replay] {
-            assert!(state.pending_feedback.is_empty());
+            assert!(state.feedback.pending.is_empty());
             assert!(state
                 .superseded_execution_ids
                 .contains(&review.execution.id));
@@ -442,7 +443,7 @@ fn obsolete_worker_cannot_restore_a_result_or_send_feedback() {
         runtime.finish(&review.execution, Ok(("obsolete".into(), "fix it\n<FEEDBACK>".into()))).unwrap();
         assert_eq!(runtime.state.events.len(), count);
         let replay = runtime.store.load(&runtime.state.run_id).unwrap();
-        assert!(replay.pending_feedback.is_empty());
+        assert!(replay.feedback.pending.is_empty());
         assert!(replay.nodes["review"].head.is_none());
     }
 }
@@ -482,8 +483,8 @@ fn unrelated_edit_does_not_bypass_feedback_barrier() {
     runtime.state = runtime.store.load(&runtime.state.run_id).unwrap();
     for state in [&restored, &runtime.state] {
         assert_eq!(state.graph, runtime.state.graph);
-        assert_eq!(state.pending_feedback.len(), 1);
-        assert_eq!(state.pending_feedback[0].execution_id, review.execution.id);
+        assert_eq!(state.feedback.pending.len(), 1);
+        assert_eq!(state.feedback.pending[0].execution_id, review.execution.id);
         assert_eq!(state.nodes["child"].status, "running");
         assert_eq!(state.nodes["a"].status, "completed");
     }

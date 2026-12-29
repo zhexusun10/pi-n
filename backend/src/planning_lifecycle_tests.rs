@@ -89,7 +89,7 @@ fn planner_tool_snapshots_use_current_run_state_at_each_tool_start() {
         "rerun": "waiting",
         "blocked": "waiting",
     }));
-    primary.runtime.lock().unwrap().state.published_heads.push("private".into());
+    primary.runtime.lock().unwrap().state.published.heads.push("private".into());
     let read = write_planner_read_snapshot(&primary, owner, &graph_path, "after-delivery").unwrap();
     let data: serde_json::Value = serde_json::from_slice(&fs::read(read).unwrap()).unwrap();
     assert_eq!(data["nodeStatuses"]["running"], "completed");

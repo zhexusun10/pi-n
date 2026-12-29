@@ -1,19 +1,25 @@
 import { useState } from "react";
 import { t } from "../i18n";
-import type { PlanMode } from "../types";
+import type { Config, PlanMode } from "../types";
+import type { WorkbenchSessionRef } from "../services/apiContract.generated";
+import type { RunForeground } from "./useRunForeground";
+import type { ConversationWorkbench } from "../features/conversation/useConversationWorkbench";
 import type { WorkbenchSession } from "./useWorkbenchSession";
 import type { RepositoryAccess } from "./useRepositoryStatus";
 import type { ProviderCatalog } from "../services/providerAuth";
-import type { ConversationPort } from "../services/conversationCommands";
-import { usePlannerLifecycle, type PlannerLifecycleOptions } from "./usePlannerLifecycle";
-import { useDirectStart } from "../features/direct/useDirectStart";
 import { ownsOpening } from "../features/conversation/application/workbenchRefs";
 import { openingPreflight } from "../features/conversation/application/openingPreflight";
-import { openingView, userMessage, type OpeningOptions, type OpeningView } from "../features/conversation/application/openingLifecycle";
+import { openingView, userMessage, type OpeningOptions, type OpeningView, type StartResult } from "../features/conversation/application/openingLifecycle";
 
-interface Options extends Omit<PlannerLifecycleOptions, "preflight"> {
+type StartOpening = (launch: { goal: string; options: OpeningOptions; workbench: WorkbenchSessionRef },
+  preview?: OpeningView) => StartResult;
+
+interface Options {
+  config: Config;
+  runId: string;
+  workbench: Pick<ConversationWorkbench, "planMode" | "starts">;
+  foreground: Pick<RunForeground, "foregroundGeneration" | "setError">;
   home: WorkbenchSession;
-  conversation: Pick<ConversationPort, "startDirect">;
   onHomeSelection: () => void;
   repositoryStatus: RepositoryAccess["repositoryStatus"];
   compileError?: string;
@@ -23,9 +29,9 @@ interface Options extends Omit<PlannerLifecycleOptions, "preflight"> {
 }
 
 export function useConversationOpening(inputs: Options) {
-  const { home, state, planner, foreground, onHomeSelection, config, repositoryStatus,
+  const { home, runId, workbench, foreground, onHomeSelection, config, repositoryStatus,
     compileError, envOverrides, getCatalog, setModal } = inputs;
-  const { planMode } = planner;
+  const { planMode, starts } = workbench;
   const { foregroundGeneration, setError } = foreground;
   const visit = foregroundGeneration.current;
   const [preview, setPreview] = useState<{
@@ -34,7 +40,7 @@ export function useConversationOpening(inputs: Options) {
   // The snapshot store can publish the provisional identity one render before
   // React commits its messages. Keep the same opening row across that boundary.
   const opening = preview && preview.visit === visit &&
-    (preview.scope === home?.scope || preview.view.state.runId === state.runId) ? preview.view : undefined;
+    (preview.scope === home?.scope || preview.view.state.runId === runId) ? preview.view : undefined;
 
   const preflight = (mode: PlanMode) => {
     const problem = mode === "graph" && compileError ? { error: compileError }
@@ -45,14 +51,8 @@ export function useConversationOpening(inputs: Options) {
     return false;
   };
 
-  const { startPlanGoal, continuePlanner } = usePlannerLifecycle({ ...inputs, preflight });
-  const { session, starts, snapshots, index, conversation, publishRunReceipt, isBootstrapReady } = inputs;
-  const { setGoal, setSelected, setRouteType } = planner;
-  const startDirect = useDirectStart({
-    config, foreground, session, starts, snapshots, index, conversation, publishRunReceipt,
-    isBootstrapReady, preflight, setGoal, setSelected, setRouteType,
-  });
-  const openConversation = async (input: string, options?: OpeningOptions) => {
+  const openConversation = async (input: string, options: OpeningOptions | undefined,
+    launchers: Record<PlanMode, StartOpening>) => {
     const scope = home?.scope;
     if (!scope || scope.repository !== config.repository || scope.mode !== planMode) {
       setError(t("正在加载后端设置，请稍后重试；若加载失败，请在侧边栏重试。"));
@@ -89,13 +89,10 @@ export function useConversationOpening(inputs: Options) {
         if (!ownsOpening(ref, held)) return false;
         scope.hold(ref, held);
       }
-      const launch = { goal: input, options: { ...options, fromHome: true } };
-      return planMode === "serial"
-        ? startDirect({ ...launch, workbench: ref }, view).completion
-        : startPlanGoal({ ...launch, target: { kind: "new", mode: "graph", workbench: ref } }, view).completion;
+      return launchers[planMode]({ goal: input, options: { ...options, fromHome: true }, workbench: ref }, view).completion;
     } finally {
       if (view) setPreview(current => current?.view === view ? undefined : current);
     }
   };
-  return { startDirect, startPlanGoal, openConversation, continuePlanner, opening, cancelSelection: preview?.cancel };
+  return { preflight, openConversation, opening, cancelSelection: preview?.cancel };
 }

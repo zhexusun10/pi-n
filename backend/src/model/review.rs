@@ -122,7 +122,7 @@ impl Snapshot {
     pub(crate) fn result_writer_active(&self) -> bool {
         self.phase == RunPhase::LaunchingResult
             || self
-                .result_execution
+                .published.execution
                 .as_ref()
                 .is_some_and(|e| e.status == "running")
     }
@@ -179,7 +179,8 @@ impl Snapshot {
     /// record cannot turn a closed attempt back into a live Planner or
     /// replace its verdict (even when it reuses the same ID).
     pub(crate) fn current_planning(&self) -> Option<&PlanningSummary> {
-        let positions = self.review_history.read(&self.events);
+        if self.is_direct() { return None; }
+        let positions = self.indexes.review_history.read(&self.events);
         if positions.turn.late_planner {
             return positions.turn.planner.and_then(|i| self.events[i].planning_summary());
         }
@@ -187,7 +188,8 @@ impl Snapshot {
     }
 
     pub(crate) fn current_planning_id(&self) -> Option<&str> {
-        if self.review_history.read(&self.events).turn.late_planner {
+        if self.is_direct() { return None; }
+        if self.indexes.review_history.read(&self.events).turn.late_planner {
             return self.current_planning().map(|p| p.planning_id.as_str());
         }
         self.planning_id.as_deref()
@@ -236,7 +238,7 @@ impl Snapshot {
             || self.paused
             || self.stop_requested
             || self.activity_facts().has_active_executions()
-            || !self.pending_feedback.is_empty()
+            || !self.feedback.pending.is_empty()
             || !self.all_nodes_completed()
             || self.pending_planner_edit().is_some()
         {
@@ -251,7 +253,7 @@ impl Snapshot {
                     && !self.is_standalone(execution)
                     && !self.superseded_execution_ids.contains(&execution.id)
             })?;
-        let history = self.review_history.read(&self.events);
+        let history = self.indexes.review_history.read(&self.events);
         // Removing a later dispatch must not re-charge a retained predecessor.
         let claimed = history.admitted_claim.is_some_and(|position| {
             matches!(&self.events[position].kind, EventKind::SharedWorkspaceReviewRequested { execution_id }
@@ -271,7 +273,7 @@ impl Snapshot {
         {
             return None;
         }
-        let index = match self.review_history.read(&self.events).owner {
+        let index = match self.indexes.review_history.read(&self.events).owner {
             Owner::Started(index) => index,
             Owner::Finished(index) => index,
             _ => return None,
@@ -294,7 +296,7 @@ impl Snapshot {
         if !self.has_version() {
             return Err(NoVersion);
         }
-        if self.review_history.read(&self.events).turn.late_planner {
+        if self.indexes.review_history.read(&self.events).turn.late_planner {
             return Err(Replaced);
         }
         if !PlanningSummary::valid_id(&summary.planning_id)
@@ -308,7 +310,7 @@ impl Snapshot {
             return Err(Ineligible);
         }
         let failure = self
-            .review_history
+            .indexes.review_history
             .read(&self.events)
             .failure
             .and_then(|index| self.events.get(index))
@@ -321,7 +323,7 @@ impl Snapshot {
             })
             .ok_or(MissingFailure)?;
         if self.pending_planner_edit().is_some()
-            || self.review_history.read(&self.events).turn.retired.contains(&summary.planning_id)
+            || self.indexes.review_history.read(&self.events).turn.retired.contains(&summary.planning_id)
             || !RunDecision::PlannerContinuation.is_current(self, failure.sequence)
         {
             return Err(Replaced);

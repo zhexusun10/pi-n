@@ -543,7 +543,7 @@ impl SourceTurn {
         let session = request.session_id?;
         if request.role != PiRole::Planner && request.binding.agent_kind.is_none() { return None; }
         let run = request.binding.run_id.clone().or_else(process_control::current_run_id)?;
-        let key = lingering::SessionKey::new(Path::new(&request.config.repository), session).ok()?;
+        let key = lingering::SessionKey::new(Path::new(request.config.repository()), session).ok()?;
         let checkout = lingering_pool().begin(key, run);
         Some(Self::resume(tree, checkout))
     }
@@ -599,13 +599,13 @@ pub(super) fn serial_linger_key(request: &PiRequest<'_>) -> Option<lingering::Se
     // Agents can also run from the bound source and must not claim parked shells.
     if request.role != PiRole::NodeAgent
         || request.binding.agent_kind != Some(super::AgentKind::Serial)
-        || request.config.environment.is_some()
+        || request.config.environment().is_some()
     {
         return None;
     }
     let session_id = request.session_id?;
     let cwd = crate::path_identity::actual_path(request.cwd).ok()?;
-    let key = lingering::SessionKey::new(Path::new(&request.config.repository), session_id).ok()?;
+    let key = lingering::SessionKey::new(Path::new(request.config.repository()), session_id).ok()?;
     crate::path_identity::same_path(&cwd, &key.repository).then_some(key)
 }
 
@@ -613,7 +613,7 @@ pub(super) fn serial_linger_key(request: &PiRequest<'_>) -> Option<lingering::Se
 // finalization fails. Do not resume it with stale model settings on retry.
 #[cfg(not(feature = "fixture"))]
 pub(super) fn serial_selection(request: &PiRequest<'_>) -> (String, Option<String>) {
-    (request.config.model.clone(), request.thinking.map(str::to_owned))
+    (request.config.model().to_owned(), request.thinking.map(str::to_owned))
 }
 
 #[cfg(not(feature = "fixture"))]

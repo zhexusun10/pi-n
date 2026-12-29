@@ -97,16 +97,8 @@ impl Runtime {
         let source = self.edit_source(&request, saved.as_ref())?;
         let writer = self.state.node_edit_writer(request.node).ok_or(NOT_RETAINED)?;
         self.pending_edit_seal(writer)?;
-        // Private batch admission validates its own environment at dispatch.
-        // Editing a conversation must not load a dormant private environment.
-        if intent != TurnIntent::Standalone && !self.batch_workspaces() {
-            if let Some(store) = self.environments()? {
-                let input =
-                    source.anchor.input.as_ref().ok_or("Historical environment input is unavailable")?;
-                store.validate_result_metadata(input)?;
-            }
-        }
-
+        // Private environments are checked at DAG dispatch. Direct edits
+        // only need the bound source and exact session writer.
         let (cut, branch) = if let Some(cut) = saved {
             let branch = session_branch::prepare_execution_user_branch(
                 &self.root,
@@ -129,8 +121,8 @@ impl Runtime {
             let cut = evidence.cut(&self.state, &source, row, branch.as_ref())?;
             (cut, branch)
         };
-        if cut.first_turn {
-            self.state.graph.validate_task(node, instruction, self.state.plan_type())?;
+        if cut.first_turn && !self.state.is_direct() {
+            self.state.graph.validate_task(node, instruction)?;
         }
         Ok(EditPlan {
             request,
@@ -161,7 +153,7 @@ impl Runtime {
         // Task-only cuts record the delivering Started, including when
         // earlier attempts claimed the queued prefix. The graph task may
         // have changed since then, so use that dispatch's bound prompt.
-        if let Some(cut) = saved.filter(|cut| cut.first_turn && !self.is_serial()) {
+        if let Some(cut) = saved.filter(|cut| cut.first_turn && !self.state.is_direct()) {
             let event = self.state.events.iter().find(|e| e.sequence == cut.from_event_sequence);
             if let Some(EventKind::Started { execution, message_sequences, .. }) = event.map(|e| &e.kind) {
                 if execution.id != selected.id
@@ -181,14 +173,10 @@ impl Runtime {
                     return Ok(Source { anchor: selected, delivery, lookup_text, task_only: true });
                 }
             }
-        } else if !self.is_serial() && request.offset.is_none() && request.selected_version.is_none() {
-            let opening = self
-                .state
-                .graph
-                .nodes
-                .iter()
-                .find(|n| n.id == request.node && n.task.trim() == request.old_text.trim())
-                .and_then(|n| self.opening_attempts(selected, &n.task));
+        } else if !self.state.is_direct() && request.offset.is_none() && request.selected_version.is_none() {
+            let opening = self.state.task_text(request.node)
+                .filter(|task| task.trim() == request.old_text.trim())
+                .and_then(|task| self.opening_attempts(selected, task));
             if let Some(opening) = opening {
                 return Ok(opening);
             }
@@ -779,8 +767,8 @@ impl<'a> EditPlan<'a> {
         let run = runtime.state.run_id.clone();
         #[cfg(not(feature = "fixture"))]
         let (repository, kind) = (
-            PathBuf::from(&runtime.state.config.as_ref().ok_or("Missing config")?.repository),
-            if runtime.is_serial() { engine::AgentKind::Serial } else { engine::AgentKind::Node },
+            PathBuf::from(runtime.state.repository().ok_or("Missing config")?),
+            if runtime.state.is_direct() { engine::AgentKind::Serial } else { engine::AgentKind::Node },
         );
         let owners = runtime
             .request_stop_where(|e| e.node == node && e.session_id == self.session_id)?

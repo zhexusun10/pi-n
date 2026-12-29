@@ -176,15 +176,94 @@ fn direct_branch_allows_same_branch_appends_and_ignores_irrelevant_slash_flags()
     assert!(!service.driving.load(Ordering::SeqCst));
 }
 
-fn paused_opening(root: &std::path::Path, origin: DirectOrigin) -> Runtime {
+fn admitted_opening(root: &std::path::Path, origin: DirectOrigin) -> Runtime {
     let mut rt = Runtime::open(&root.join("data")).unwrap();
     rt.state.run_id = Uuid::new_v4().to_string();
     rt.emit(EventKind::DirectOpened {
         goal: "title".into(), images: None, literal_slash: false, origin,
         config: serde_json::from_value(json!({"repository":root, "model":"test/model"})).unwrap(),
     }).unwrap();
+    rt
+}
+
+fn paused_opening(root: &std::path::Path, origin: DirectOrigin) -> Runtime {
+    let mut rt = admitted_opening(root, origin);
     rt.pause(true).unwrap();
     rt
+}
+
+#[test]
+fn direct_cold_resume_refuses_unclaimed_home_input_without_writing_a_pause() {
+    let temp = tempfile::tempdir().unwrap();
+    let (run, cursor) = {
+        let rt = admitted_opening(temp.path(), DirectOrigin::HomePrepared);
+        (rt.state.run_id.clone(), rt.state.event_cursor())
+    };
+    let root = primary(&temp.path().join("data"));
+    let service = service_for_run(&root, &run, false).unwrap();
+    {
+        let rt = service.runtime.lock().unwrap();
+        let (view, recovery) = rt.recovery_preview().unwrap().unwrap();
+        let hint = recovery.unwrap();
+        assert!(view.paused);
+        assert_eq!(hint.action, DirectRecoveryAction::Reinvoke);
+        assert_eq!(hint.recovery_sequence, cursor);
+        assert!(!rt.state.paused);
+    }
+    for body in [
+        json!({"runId":run,"action":"resume","recoverySequence":cursor}),
+        json!({"runId":run,"action":"resume_node","node":"task","recoverySequence":cursor}),
+    ] {
+        let denied = send(&service, &body).unwrap_err();
+        assert_eq!(denied.code, ErrorCode::Conflict, "{body}: {denied}");
+    }
+    let rt = service.runtime.lock().unwrap();
+    let replay = rt.store.load(&run).unwrap();
+    assert_eq!(rt.state.event_cursor(), cursor);
+    assert_eq!(replay.event_cursor(), cursor);
+    assert!(!replay.paused && replay.executions.is_empty());
+    assert!(!service.driving.load(Ordering::Acquire));
+}
+
+#[test]
+fn direct_cold_finished_requires_a_valid_followup_to_settle_the_previous_reply() {
+    let (temp, first, run) = direct();
+    let cursor = {
+        let mut rt = first.runtime.lock().unwrap();
+        let job = rt.jobs().unwrap().remove(0);
+        rt.finish(&job.execution, Ok((String::new(), "done".into()))).unwrap();
+        assert_eq!(rt.state.phase, RunPhase::Running);
+        rt.state.event_cursor()
+    };
+    drop(first);
+    let root = primary(temp.path());
+    let service = service_for_run(&root, &run, false).unwrap();
+    let body = follow_up(&run, cursor);
+    assert_eq!(send(&service, &follow_up(&run, cursor + 1)).unwrap_err().code, ErrorCode::Conflict);
+    let db = rusqlite::Connection::open(temp.path().join("events.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_followup BEFORE INSERT ON events
+        WHEN NEW.kind='invalidated' BEGIN SELECT RAISE(ABORT,'reject followup'); END;").unwrap();
+    let failed = send(&service, &body).unwrap_err();
+    assert!(failed.message.contains("reject followup"), "{failed}");
+    {
+        let rt = service.runtime.lock().unwrap();
+        assert_eq!(rt.state.event_cursor(), cursor);
+        assert_eq!(rt.store.load(&run).unwrap().event_cursor(), cursor);
+        assert!(rt.direct_input_can_settle());
+    }
+    db.execute_batch("DROP TRIGGER reject_followup").unwrap();
+    service.driving.store(true, Ordering::Release);
+    send(&service, &body).unwrap();
+    send(&service, &body).unwrap();
+    let rt = service.runtime.lock().unwrap();
+    let stored = rt.store.load(&run).unwrap();
+    for view in [&rt.state, &stored] {
+        let events: Vec<_> = view.events.iter().filter(|e| e.sequence > cursor).map(|e| &e.kind).collect();
+        assert!(matches!(events.as_slice(), [EventKind::Settled, EventKind::Invalidated { .. }]));
+        assert_eq!(view.executions.len(), 1);
+        assert_eq!(view.nodes["task"].pending_messages.len(), 1);
+    }
+    assert!(!rt.replayed_interruption());
 }
 
 #[test]
@@ -258,4 +337,66 @@ fn direct_pending_edit_during_saved_session_ipc_rejects_the_old_message() {
     let pending = &rt.state.nodes["task"].pending_messages;
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].instruction, "new context");
+}
+
+#[cfg(feature = "fixture")]
+#[test]
+fn direct_cold_resume_checks_the_target_and_commits_recovery_with_its_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = crate::fixture::repository(temp.path()).unwrap();
+    let (run, cursor, worker) = {
+        let mut runtime = Runtime::open_lazy(temp.path()).unwrap();
+        let config = serde_json::from_value(json!({
+            "repository": repository, "model":"test/model", "engine":crate::fixture::ENGINE,
+        })).unwrap();
+        runtime.open_direct_fixture("replay this turn".into(), config, None).unwrap();
+        let job = runtime.jobs().unwrap().remove(0);
+        (runtime.state.run_id.clone(), runtime.state.event_cursor(), job.execution.id)
+    };
+
+    let primary = primary(temp.path());
+    let service = service_for_run(&primary, &run, false).unwrap();
+    let before = || {
+        let runtime = service.runtime.lock().unwrap();
+        assert_eq!(runtime.state.event_cursor(), cursor);
+        let replay = runtime.store.load(&run).unwrap();
+        assert_eq!(replay.event_cursor(), cursor);
+        assert_eq!(replay.executions[0].status, "running");
+        assert!(!replay.paused);
+        assert!(!service.driving.load(Ordering::SeqCst));
+    };
+    before();
+    let body = json!({"runId":run,"action":"resume_node","node":"task","recoverySequence":cursor});
+    let db = rusqlite::Connection::open(temp.path().join("events.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_cold_resume BEFORE INSERT ON operation_receipts
+        WHEN NEW.sealed=1 BEGIN SELECT RAISE(ABORT,'rollback cold resume'); END;").unwrap();
+    let failed = send(&service, &body).unwrap_err();
+    assert!(failed.message.contains("rollback cold resume"), "{failed}");
+    before();
+    db.execute_batch("DROP TRIGGER reject_cold_resume").unwrap();
+    // A rename does not change the observed worker or grant a live driver.
+    {
+        let mut rt = service.runtime.lock().unwrap();
+        rt.emit(EventKind::ConversationRenamed { title: "renamed".into() }).unwrap();
+        assert!(rt.replayed_interruption() && rt.observed_interruption(&run, cursor));
+        assert_eq!(rt.state.executions[0].status, "running");
+    }
+    let (token, mut guard) = admit(&service, "control", &body);
+    let result = dispatch(&service, "control", body.clone(), &mut guard).unwrap();
+    drop(guard);
+    assert_eq!(result["runId"], run);
+    assert_eq!(receipt_owner(&service).unwrap().status(&token)["outcome"]["runId"], run);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while service.driving.load(Ordering::Acquire) {
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(send(&service, &body).unwrap_err().code, ErrorCode::Conflict);
+    let state = service.runtime.lock().unwrap().store.load(&run).unwrap();
+    assert_eq!(state.executions.len(), 2);
+    assert_eq!(state.executions[1].status, "completed");
+    assert_eq!(state.events.iter().filter(|e| matches!(&e.kind, EventKind::Failed {
+        execution_id: Some(id), error, ..
+    } if id == &worker && error.kind() == FailureKind::HostInterrupted)).count(), 1);
+    assert_eq!(state.events.iter().filter(|e| matches!(e.kind, EventKind::Paused { paused: false })).count(), 1);
 }

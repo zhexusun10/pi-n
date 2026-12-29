@@ -730,7 +730,7 @@ mod tests {
     fn tool_output_projection_snapshots_read_images_once_per_run() {
         let root = tempfile::tempdir().unwrap();
         let run = uuid::Uuid::new_v4().to_string();
-        let config =
+        let config: crate::model::Config =
             serde_json::from_value(json!({"repository":root.path(), "model":"test"})).unwrap();
         let mut projection = ToolOutputProjection::for_request(&crate::engine::PiRequest {
             role: crate::engine::PiRole::Planner,

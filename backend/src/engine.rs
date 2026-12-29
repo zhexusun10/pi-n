@@ -1,5 +1,5 @@
 use crate::{
-    model::{Config, Execution, ExecutionFailure, FailureKind},
+    model::{Execution, ExecutionConfig, ExecutionFailure, FailureKind},
     process_control,
 };
 use serde_json::Value;
@@ -75,7 +75,7 @@ use resident::{
 #[cfg(not(feature = "fixture"))]
 use host::ParkedHost;
 mod request;
-pub use request::{AgentKind, ExecutionBinding, PiModelConfig, PiRequest, PiRole, PlannerBinding};
+pub use request::{AgentKind, ExecutionBinding, PiConfig, PiModelConfig, PiRequest, PiRole, PlannerBinding};
 mod launch;
 pub use launch::run_pi;
 pub(crate) use launch::{run_pi_scoped, run_planner_turn};
@@ -681,15 +681,15 @@ pub(crate) const FEEDBACK_REPAIR_ATTEMPTS: usize = 2;
 
 fn source_native_agent(
     role: PiRole,
-    config: &Config,
+    config: &dyn PiConfig,
     cwd: &Path,
     agent_kind: Option<AgentKind>,
 ) -> bool {
     role == PiRole::NodeAgent
-        && config.environment.is_none()
+        && config.environment().is_none()
         && agent_kind.is_some()
         && cwd.canonicalize().ok().is_some_and(|cwd| {
-            Path::new(&config.repository)
+            Path::new(config.repository())
                 .canonicalize()
                 .ok()
                 .is_some_and(|repository| crate::path_identity::same_path(&cwd, &repository))
@@ -710,7 +710,7 @@ fn is_source_native_agent(request: &PiRequest<'_>) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub fn execute(
     run_id: &str,
-    config: &Config,
+    config: &impl PiConfig,
     execution: &Execution,
     task: ExecutionInput<'_>,
     feedback_source: bool,
@@ -722,7 +722,7 @@ pub fn execute(
     on_output: impl FnMut(String),
 ) -> Result<String, ExecutionFailure> {
     execute_bound(
-        run_id, config, execution, task, feedback_source, agent_kind, resume_execution_id,
+        run_id, config, execution, task, feedback_source, agent_kind, None, resume_execution_id,
         initial_recovery, images, root, on_output,
         #[cfg(not(feature = "fixture"))] None,
     )
@@ -731,11 +731,12 @@ pub fn execute(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_bound(
     run_id: &str,
-    config: &Config,
+    config: &impl PiConfig,
     execution: &Execution,
     task: ExecutionInput<'_>,
     feedback_source: bool,
     agent_kind: AgentKind,
+    isolated_workspaces_enabled: Option<bool>,
     resume_execution_id: Option<&str>,
     initial_recovery: bool,
     images: Option<&[crate::model::ImageAttachment]>,
@@ -744,7 +745,7 @@ pub(crate) fn execute_bound(
     #[cfg(not(feature = "fixture"))] launch: Option<LaunchBinding>,
 ) -> Result<String, ExecutionFailure> {
     #[cfg(feature = "fixture")]
-    if config.engine == crate::fixture::ENGINE {
+    if config.engine() == crate::fixture::ENGINE {
         let text = match task {
             ExecutionInput::PlannerTurn { .. } | ExecutionInput::PlannerReview { .. } | ExecutionInput::MergerTurn { .. } =>
                 return Err("Unexpected Planner input for a node".into()),
@@ -811,6 +812,7 @@ pub(crate) fn execute_bound(
                 execution_id: Some(execution.id.clone()),
                 agent_kind: Some(agent_kind),
                 feedback_source,
+                isolated_workspaces_enabled,
                 data_root: Some(root.to_owned()),
                 ..Default::default()
             },
@@ -861,9 +863,10 @@ fn validate_feedback_verdict(output: &str) -> Result<(), String> {
 
 pub fn repair_feedback_verdict(
     run_id: &str,
-    config: &Config,
+    config: &ExecutionConfig,
     execution: &Execution,
     agent_kind: AgentKind,
+    isolated_workspaces_enabled: Option<bool>,
     output: String,
     resume_execution_id: Option<&str>,
     root: &Path,
@@ -889,18 +892,20 @@ pub fn repair_feedback_verdict(
             );
             FEEDBACK_REPAIR_PROMPT
         };
-        output = execute(
+        output = execute_bound(
             run_id,
             config,
             execution,
             prompt.into(),
             true,
             agent_kind,
+            isolated_workspaces_enabled,
             resume_execution_id,
             false,
             None,
             root,
             &mut *on_output,
+            #[cfg(not(feature = "fixture"))] None,
         )?;
     }
     validate_feedback_verdict(&output)

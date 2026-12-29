@@ -427,11 +427,7 @@ pub fn verify_snapshot_changes(summary: FileChangeSummary, state: &Snapshot) -> 
     if !summary.files.iter().any(is_unverified) {
         return summary;
     }
-    let repository = state
-        .config
-        .as_ref()
-        .map(|config| PathBuf::from(&config.repository))
-        .unwrap_or_default();
+    let repository = state.repository().map(PathBuf::from).unwrap_or_default();
     let targets: Vec<VerifyTarget> = state
         .executions
         .iter()

@@ -448,8 +448,8 @@ pub(crate) fn manifest(
             protected_sources.insert(resolved);
         }
     };
-    if let Some(config) = &state.config {
-        protect(&config.repository);
+    if let Some(repository) = state.repository() {
+        protect(repository);
     }
     for repository in state.events.iter().filter_map(|event| event.kind.repository_binding()) {
         protect(repository);
@@ -504,7 +504,7 @@ struct RunRetention {
 
 impl RunRetention {
     fn from_snapshot(state: &Snapshot, mut protected: BTreeSet<String>) -> Self {
-        let repository = state.config.as_ref().map(|c| PathBuf::from(&c.repository)).unwrap_or_default();
+        let repository = state.repository().map(PathBuf::from).unwrap_or_default();
         let keep_all_views = state.phase != RunPhase::Completed || has_undelivered_private_results(state);
         // Checkpoint-covered heads follow the same lifetime policy as the
         // suffix. In particular, a completed Run still protects its commits.
@@ -518,10 +518,10 @@ impl RunRetention {
             }
         };
         add(&state.base);
-        if let Some(head) = &state.published_head {
+        if let Some(head) = &state.published.head {
             add(head);
         }
-        for head in &state.published_heads {
+        for head in &state.published.heads {
             add(head);
         }
         for node in state.nodes.values() {
@@ -558,7 +558,7 @@ impl RunRetention {
                 _ => {}
             }
         }
-        if let Some(descriptor) = &state.published_result {
+        if let Some(descriptor) = &state.published.result {
             if !descriptor.result.code_ref.is_empty() {
                 protected.insert(descriptor.result.code_ref.clone());
                 retained_views.insert(descriptor.result.code_ref.clone());
@@ -570,7 +570,7 @@ impl RunRetention {
                 }
             }
         }
-        if let Some(exec) = &state.result_execution {
+        if let Some(exec) = &state.published.execution {
             if !exec.input.code_ref.is_empty() {
                 protected.insert(exec.input.code_ref.clone());
                 retained_views.insert(exec.input.code_ref.clone());
@@ -615,13 +615,13 @@ pub(crate) fn retains_managed_environment_workspaces(root: &Path, state: &Snapsh
         return true;
     }
     if state
-        .result_execution
+        .published.execution
         .as_ref()
         .is_some_and(|execution| matches!(execution.status.as_str(), "running" | "failed"))
     {
         return true;
     }
-    let Some(descriptor) = state.published_result.as_ref() else {
+    let Some(descriptor) = state.published.result.as_ref() else {
         return false;
     };
     if !latest_batch_result_is_current(state) {
@@ -637,12 +637,12 @@ pub(crate) fn retains_managed_environment_workspaces(root: &Path, state: &Snapsh
 
 pub(crate) fn has_undelivered_private_results(state: &Snapshot) -> bool {
     !state.undelivered_private_heads(None, None).is_empty()
-        || state.result_execution.as_ref().is_some_and(|execution| {
+        || state.published.execution.as_ref().is_some_and(|execution| {
             execution.status == "completed"
                 && execution.result.as_ref().is_some_and(|result| {
                     !result.code_ref.is_empty()
-                        && state.published_head.as_ref() != Some(&result.code_ref)
-                        && !state.published_heads.contains(&result.code_ref)
+                        && state.published.head.as_ref() != Some(&result.code_ref)
+                        && !state.published.heads.contains(&result.code_ref)
                 })
         })
 }
@@ -656,7 +656,7 @@ pub(crate) fn retains_workspaces(root: &Path, state: &Snapshot) -> bool {
     }
     let serial = state.is_direct();
     !serial
-        && (!state.pending_feedback.is_empty()
+        && (!state.feedback.pending.is_empty()
             || state.nodes.values().any(|node| node.status != "completed")
             || has_undelivered_private_results(state))
 }
@@ -700,7 +700,7 @@ fn execute_inner(root: &Path, store: &Store, task: &Task, detach: bool) -> Resul
                     .chain(&state.mergers)
                     .any(|execution| execution.status == "running")
                 || state
-                    .result_execution
+                    .published.execution
                     .as_ref()
                     .is_some_and(|execution| execution.status == "running")
             {

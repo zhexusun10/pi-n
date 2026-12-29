@@ -14,7 +14,7 @@ interface LandingViewProps {
   goal: string;
   leaving?: boolean;
   setGoal: (val: string) => void;
-  onPlanGoal: SubmitMessage;
+  onOpenConversation: SubmitMessage;
   isBusy: boolean;
   planMode?: PlanMode;
   onPlanModeChange?: (mode: PlanMode) => void;
@@ -55,7 +55,7 @@ export const LandingView: React.FC<LandingViewProps> = React.memo(({
   goal,
   leaving,
   setGoal,
-  onPlanGoal,
+  onOpenConversation,
   isBusy,
   planMode,
   onPlanModeChange,
@@ -201,7 +201,7 @@ export const LandingView: React.FC<LandingViewProps> = React.memo(({
             draftKey={draftKey}
             value={goal}
             onChange={(e) => setGoal(e.target.value)}
-            onSubmit={(val, options) => onPlanGoal(val, options)}
+            onSubmit={(val, options) => onOpenConversation(val, options)}
             isBusy={isBusy}
             isWorking={isWorking}
             onInterrupt={onInterrupt}

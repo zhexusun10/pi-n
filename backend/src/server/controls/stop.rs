@@ -12,12 +12,6 @@ enum Target<'a> {
     Startup { index: usize, seen: i64 },
 }
 
-impl ControlRequest {
-    pub(in crate::server) fn stop_requires_direct(&self) -> ApiResult<bool> {
-        Target::decode(self).map(|(_, target)| target.requires_direct())
-    }
-}
-
 impl<'a> Target<'a> {
     fn requires_direct(&self) -> bool {
         matches!(self, Self::Direct(_) | Self::Startup { .. })
@@ -62,7 +56,7 @@ impl<'a> Target<'a> {
             Self::Planner(id) => {
                 // A revision may be published before its first summary. It
                 // can also have committed while its lifecycle is retiring.
-                if published != Some(id) || state.planning_turns.get(id)
+                if published != Some(id) || state.indexes.planning_turns.get(id)
                     .is_some_and(|summary| summary.status.as_deref() != Some("running"))
                 {
                     return Err(stale());

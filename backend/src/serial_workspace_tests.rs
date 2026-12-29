@@ -224,6 +224,7 @@ fn serial_runs_do_not_keep_published_graph_snapshots_alive() {
                     let id = serial.state.run_id.clone();
                     drop(serial);
                     serial = graph.open_run(&id).unwrap();
+                    serial.recover_on_startup().unwrap();
                 }
                 _ => {}
             }
@@ -349,6 +350,7 @@ fn serial_failed_execution_retries_after_restart_without_git_snapshots() {
         let root = runtime.root.clone();
         drop(runtime);
         let mut runtime = Runtime::open(&root).unwrap();
+        runtime.recover_on_startup().unwrap();
         runtime
             .intervene("task", "retry without changing Git")
             .unwrap();
@@ -377,6 +379,7 @@ fn serial_interrupted_execution_resumes_in_the_source_without_git_snapshots() {
         let root = runtime.root.clone();
         drop(runtime);
         let mut runtime = Runtime::open(&root).unwrap();
+        runtime.recover_on_startup().unwrap();
         assert!(runtime.state.can_resume_interrupted());
         runtime.pause(false).unwrap();
         let retry = run_agent(&mut runtime, &temp, false);

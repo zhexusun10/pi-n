@@ -35,7 +35,9 @@ pub(super) fn poll_snapshot(Request { service, body, .. }: Request<'_>) -> ApiRe
     };
     let acquired = std::time::Instant::now();
     runtime.refresh_direct_recovery();
-    let version = runtime.snapshot_version();
+    let preview = (metadata && runtime.replayed_interruption())
+        .then(|| run_queries::workbench_metadata(&runtime)).transpose().map_err(ApiError::internal)?;
+    let version = preview.as_ref().map_or_else(|| runtime.snapshot_version(), |(_, version)| version.clone());
     if poll.version.as_deref() == Some(version.as_str()) {
         return value(SnapshotPollResponse {
             version,
@@ -57,7 +59,9 @@ pub(super) fn poll_snapshot(Request { service, body, .. }: Request<'_>) -> ApiRe
     let base = (poll.delta && metadata)
         .then(|| runtime.browser_delta_base(requested))
         .flatten();
-    let captured = if metadata {
+    let captured = if let Some((view, _)) = preview {
+        view
+    } else if metadata {
         runtime.browser_metadata().map_err(ApiError::internal)?
     } else {
         Arc::new(runtime.browser_wire().map_err(ApiError::internal)?)
@@ -115,8 +119,8 @@ pub(super) fn read_snapshot(r: Request<'_>) -> ApiResult<Value> {
                 return durable_snapshot_metadata(id, service);
             }
             runtime.refresh_direct_recovery();
-            (runtime.browser_metadata().map_err(ApiError::internal)?,
-                versioned.then(|| runtime.snapshot_version()))
+            let (metadata, version) = run_queries::workbench_metadata(&runtime).map_err(ApiError::internal)?;
+            (metadata, versioned.then_some(version))
         }
         Err(std::sync::TryLockError::WouldBlock) => {
             if let Some(id) = run_id {
@@ -124,7 +128,7 @@ pub(super) fn read_snapshot(r: Request<'_>) -> ApiResult<Value> {
             }
             let mut runtime = service.runtime.lock()?;
             runtime.refresh_direct_recovery();
-            (runtime.browser_metadata().map_err(ApiError::internal)?, None)
+            (run_queries::workbench_metadata(&runtime).map_err(ApiError::internal)?.0, None)
         }
         Err(error) => return Err(ApiError::internal(error)),
     };

@@ -134,7 +134,7 @@ fn dag_only_current_feedback_request_can_demand_private_results() {
     }
     finish_private(&mut rt, &reviews[0], "accepted-stale.txt", "<ACCEPT>");
     assert!(rt.jobs().unwrap().is_empty());
-    assert!(rt.state.pending_feedback.is_empty());
+    assert!(rt.state.feedback.pending.is_empty());
     finish_private(&mut rt, &reviews[1], "repair.txt", "fix this\n<FEEDBACK>");
     assert!(rt.jobs().unwrap().is_empty());
     assert_eq!(rt.state.nodes["r1"].status, "dirty");
@@ -249,6 +249,7 @@ fn dag_private_feedback_must_not_publish_a_rejected_branch() {
     let root = rt.root.clone();
     drop(rt);
     let mut rt = Runtime::open(&root).unwrap();
+    rt.recover_on_startup().unwrap();
     rt.pause(false).unwrap();
     let mut repair = rt.jobs().unwrap().remove(0);
     assert!(repair.require_parent_heads);
@@ -405,6 +406,7 @@ fn dag_interrupted_publication_retries_only_the_original_inputs() {
     let root = rt.root.clone();
     drop(rt);
     let mut rt = Runtime::open(&root).unwrap();
+    rt.recover_on_startup().unwrap();
     assert_eq!(rt.state.phase, "publication_failed");
     rt.retry_publication().unwrap();
     assert_eq!(rt.state.publication.as_ref().unwrap().heads, pinned);
@@ -625,6 +627,7 @@ fn dag_failed_sibling_does_not_hold_a_private_terminal_or_its_shared_consumer() 
     let root = rt.root.clone();
     drop(rt);
     let mut rt = Runtime::open(&root).unwrap();
+    rt.recover_on_startup().unwrap();
     rt.resume_node("b").unwrap();
     let mut retry = rt.jobs().unwrap().remove(0);
     assert_eq!(retry.execution.worktree, b.execution.worktree);
@@ -819,6 +822,7 @@ fn planner_workspaces_recovery_keeps_private_edits_and_detects_source_conflicts(
     let root = rt.root.clone();
     drop(rt);
     let mut rt = Runtime::open(&root).unwrap();
+    rt.recover_on_startup().unwrap();
     rt.resume_node("private").unwrap();
     let mut retry = rt.jobs().unwrap().remove(0);
     assert!(!retry.in_source());

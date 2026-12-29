@@ -267,7 +267,7 @@ impl Runtime {
         if !self.batch_workspaces()
             || self.state.phase != RunPhase::Completed
             || self.active()
-            || !self.state.pending_feedback.is_empty()
+            || !self.state.feedback.pending.is_empty()
             || self
                 .state
                 .nodes
@@ -275,7 +275,7 @@ impl Runtime {
                 .any(|node| node.status != "completed")
             || self
                 .state
-                .result_execution
+                .published.execution
                 .as_ref()
                 .is_some_and(|execution| matches!(execution.status.as_str(), "running" | "failed"))
         {
@@ -305,11 +305,11 @@ impl Runtime {
                 .values()
                 .filter_map(|node| node.result.as_ref()),
         );
-        if let Some(execution) = &self.state.result_execution {
+        if let Some(execution) = &self.state.published.execution {
             results.push(&execution.input);
             results.extend(execution.result.iter());
         }
-        if let Some(descriptor) = &self.state.published_result {
+        if let Some(descriptor) = &self.state.published.result {
             results.push(&descriptor.result);
             results.extend(descriptor.entries.iter().map(|entry| &entry.result));
         }
@@ -396,7 +396,7 @@ impl Runtime {
         let mut retained = BTreeSet::new();
         if let Some(execution) = self
             .state
-            .result_execution
+            .published.execution
             .as_ref()
             .filter(|e| matches!(e.status.as_str(), "running" | "failed"))
         {
@@ -423,7 +423,7 @@ impl Runtime {
                 .requires_fixed_layout(&result.launch_ref)
                 .unwrap_or(true)
         };
-        if let Some(descriptor) = self.state.published_result.as_ref() {
+        if let Some(descriptor) = self.state.published.result.as_ref() {
             if self.require_current_batch_result().is_ok() {
                 for result in std::iter::once(&descriptor.result)
                     .chain(descriptor.entries.iter().map(|entry| &entry.result))
@@ -482,7 +482,7 @@ impl Runtime {
     pub(crate) fn shadow_reclaimable(&self, repository: &Path) -> Result<bool, String> {
         if self.is_serial()
             || self.state.phase != RunPhase::Completed
-            || self.state.published_head.is_none()
+            || self.state.published.head.is_none()
         {
             return Ok(false);
         }

@@ -155,7 +155,7 @@ fn feedback_continuation_keeps_memory_but_rebuilds_inputs_in_dependency_order() 
                 assert_eq!(job.parent_heads,
                     runtime.state.nodes["owner"].head.iter()
                         .filter(|head| !job.in_source() && !head.is_empty()
-                            && !runtime.state.published_heads.contains(head))
+                            && !runtime.state.published.heads.contains(head))
                         .cloned().collect::<Vec<_>>(),
                     "shared or already-delivered inputs are carried by source, never an empty Git ref");
                 assert!(!runtime
@@ -188,6 +188,7 @@ fn feedback_continuation_pending_and_bound_message_survive_restart_and_retry() {
         let root = runtime.root.clone();
         drop(runtime);
         let mut runtime = Runtime::open(&root).unwrap();
+        runtime.recover_on_startup().unwrap();
         assert!(runtime.state.paused);
         runtime.pause(false).unwrap();
         let repair = runtime.jobs().unwrap().remove(0);
@@ -213,6 +214,7 @@ fn feedback_continuation_pending_and_bound_message_survive_restart_and_retry() {
         fs::write(root.join("prompts/feedback-updated.md"), "changed template").unwrap();
         drop(runtime);
         let mut runtime = Runtime::open(&root).unwrap();
+        runtime.recover_on_startup().unwrap();
         runtime.pause(false).unwrap();
         let retries = runtime.jobs().unwrap();
         let retry = retries
@@ -334,6 +336,7 @@ fn feedback_continuation_queued_input_does_not_wake_or_reconfigure_dirty_nodes()
         let root = runtime.root.clone();
         drop(runtime);
         let mut runtime = Runtime::open(&root).unwrap();
+        runtime.recover_on_startup().unwrap();
         runtime.pause(false).unwrap();
         let repair = runtime.jobs().unwrap().remove(0);
         assert_eq!(repair.execution.node, "owner");
@@ -404,6 +407,7 @@ fn node_input_recovery_feedback_target_retains_queued_turn_across_restart() {
             let root = runtime.root.clone();
             drop(runtime);
             runtime = Runtime::open(&root).unwrap();
+            runtime.recover_on_startup().unwrap();
             runtime.resume_scheduling().unwrap();
             runtime.resume_node("owner").unwrap();
             let retry = runtime.jobs().unwrap().remove(0);
@@ -510,7 +514,7 @@ fn feedback_continuation_second_round_skips_only_an_unwritten_session_fork() {
                 .anchor_execution_id,
             review.execution.id
         );
-        assert_eq!(runtime.state.feedback_counts["review->owner"], 2);
+        assert_eq!(runtime.state.feedback.counts["review->owner"], 2);
     }
 }
 
@@ -540,8 +544,8 @@ fn feedback_continuation_queue_is_atomic_with_invalidation_and_budget() {
         &runtime.state,
         &runtime.store.load(&runtime.state.run_id).unwrap(),
     ] {
-        assert!(snapshot.feedback_counts.is_empty());
-        assert_eq!(snapshot.pending_feedback.len(), 1);
+        assert!(snapshot.feedback.counts.is_empty());
+        assert_eq!(snapshot.feedback.pending.len(), 1);
         assert_eq!(snapshot.nodes["owner"].status, "completed");
         assert!(snapshot.nodes["review"].feedback_continuation.is_none());
     }

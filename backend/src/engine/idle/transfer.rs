@@ -343,7 +343,7 @@ impl SavedLaunch {
         let key = &writer.checkout.key;
         if !writer.checkout.current() || request.session_id != Some(key.session_id.as_str())
             || request.binding.run_id.as_deref() != Some(&host.run_id)
-            || !crate::path_identity::same_path(&key.repository, Path::new(&request.config.repository))
+            || !crate::path_identity::same_path(&key.repository, Path::new(request.config.repository()))
             || host.resource_generation != current_resource_generation() || !host.alive()
         {
             return Err(EXPIRED.into());
@@ -393,8 +393,8 @@ pub(in crate::engine) fn retire_quiet_writer(request: &PiRequest<'_>) -> Result<
         return Ok(());
     }
     let (Some(run), Some(session)) = (&request.binding.run_id, request.session_id) else { return Ok(()) };
-    if request.config.repository.is_empty() { return Ok(()); }
-    retire_for_replacement(run, Path::new(&request.config.repository), session, request.binding.agent_kind)
+    if request.config.repository().is_empty() { return Ok(()); }
+    retire_for_replacement(run, Path::new(request.config.repository()), session, request.binding.agent_kind)
 }
 
 /// Caller holds the session setup gate, never the Run lock. Edits and

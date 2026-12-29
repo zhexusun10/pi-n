@@ -735,7 +735,7 @@ fn load_run_search_data(
     };
 
     let mut first_prompt_ts: Option<u64> = None;
-    let mut entry = crate::store::EntryCheck::default();
+    let mut entry = crate::model::EntryCheck::default();
     let mut deliveries = DeliveryIndex::default();
     let mut branch = ConversationBranch::default();
     let mut imports = Vec::new();

@@ -1,6 +1,69 @@
 //! Role policy, model selection and borrowed turn input. A request holds no worker or lease.
-use crate::model::Config;
+use crate::model::{Config, DirectConfig, EnvironmentConfig, ExecutionConfig, RoleModelConfig};
 use std::path::{Path, PathBuf};
+
+mod sealed {
+    pub trait Profile {}
+}
+
+/// A borrowed host input, with no conversion back to global preferences.
+/// Planner retains its own settings. A dispatched graph node gets its frozen
+/// workspace decision on ExecutionBinding, outside the execution profile.
+pub trait PiConfig: sealed::Profile + Sync {
+    fn repository(&self) -> &str;
+    fn model(&self) -> &str;
+    fn thinking_level(&self) -> &str;
+    fn role_model(&self, key: &str) -> Option<&RoleModelConfig>;
+    fn with_model(&self, model: String) -> Self where Self: Sized;
+
+    fn environment(&self) -> Option<&EnvironmentConfig> { None }
+    fn graph_isolation(&self) -> Option<bool> { None }
+    fn planner_feedback(&self) -> Option<bool> { None }
+
+    #[cfg(feature = "fixture")]
+    fn engine(&self) -> &str;
+    #[cfg(feature = "fixture")]
+    fn pi_command(&self) -> &str;
+    #[cfg(feature = "fixture")]
+    fn pi_args(&self) -> &[String];
+}
+
+macro_rules! pi_profile {
+    ($profile:ty $(, $extra:item)*) => {
+        impl sealed::Profile for $profile {}
+        impl PiConfig for $profile {
+            fn repository(&self) -> &str { &self.repository }
+            fn model(&self) -> &str { &self.model }
+            fn thinking_level(&self) -> &str { &self.thinking_level }
+            fn with_model(&self, model: String) -> Self { Self { model, ..self.clone() } }
+
+            #[cfg(feature = "fixture")]
+            fn engine(&self) -> &str { &self.engine }
+            #[cfg(feature = "fixture")]
+            fn pi_command(&self) -> &str { &self.pi_command }
+            #[cfg(feature = "fixture")]
+            fn pi_args(&self) -> &[String] { &self.pi_args }
+            $($extra)*
+        }
+    };
+}
+
+pi_profile!(DirectConfig,
+    fn role_model(&self, key: &str) -> Option<&RoleModelConfig> {
+        if key != "nodeAgent" { return None; }
+        self.role_models.as_ref()?.node_agent.as_ref()
+    }
+);
+pi_profile!(ExecutionConfig,
+    fn role_model(&self, key: &str) -> Option<&RoleModelConfig> { self.role_models.get(key) },
+    fn environment(&self) -> Option<&EnvironmentConfig> { self.environment.as_ref() }
+);
+pi_profile!(Config,
+    fn role_model(&self, key: &str) -> Option<&RoleModelConfig> { self.role_models.get(key) },
+    fn environment(&self) -> Option<&EnvironmentConfig> { self.environment.as_ref() },
+    fn graph_isolation(&self) -> Option<bool> { Some(self.isolated_workspaces_enabled) },
+    fn planner_feedback(&self) -> Option<bool> { Some(self.feedback_enabled) }
+);
 
 /// Runtime agent identity, separate from Pi's model/settings role.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -77,14 +140,14 @@ pub struct PiModelConfig {
 }
 
 impl PiModelConfig {
-    pub fn resolve(role: PiRole, base_config: &Config) -> Self {
+    pub fn resolve(role: PiRole, base_config: &dyn PiConfig) -> Self {
         let key = match role {
             PiRole::Planner => "planner",
             // Merger follows the effective Node Agent profile, including its
             // environment overrides, unless MERGER_MODEL / MERGER_THINKING win.
             PiRole::NodeAgent | PiRole::Merger => "nodeAgent",
         };
-        let settings = base_config.role_models.get(key);
+        let settings = base_config.role_model(key);
         let env_value = |key| {
             std::env::var(key)
                 .ok()
@@ -103,7 +166,7 @@ impl PiModelConfig {
                     .map(|value| value.model.clone())
                     .filter(|value| !value.trim().is_empty())
             })
-            .unwrap_or_else(|| base_config.model.clone());
+            .unwrap_or_else(|| base_config.model().to_owned());
         let thinking = env_value(role.thinking_env_var())
             .or_else(|| {
                 if role == PiRole::Merger {
@@ -113,17 +176,15 @@ impl PiModelConfig {
                 }
             })
             .or_else(|| settings.and_then(|value| value.thinking_level.clone()))
-            .unwrap_or_else(|| base_config.thinking_level.clone());
+            .unwrap_or_else(|| base_config.thinking_level().to_owned());
         Self {
             model: model.trim().into(),
             thinking: Some(thinking),
         }
     }
 
-    pub fn effective_config(&self, base_config: &Config) -> Config {
-        let mut cfg = base_config.clone();
-        cfg.model = self.model.clone();
-        cfg
+    pub fn effective_config<C: PiConfig>(&self, base_config: &C) -> C {
+        base_config.with_model(self.model.clone())
     }
 }
 
@@ -137,6 +198,8 @@ pub struct ExecutionBinding {
     pub execution_id: Option<String>,
     pub agent_kind: Option<AgentKind>,
     pub feedback_source: bool,
+    /// Frozen Compile workspace policy. Direct never receives this option.
+    pub isolated_workspaces_enabled: Option<bool>,
     pub data_root: Option<PathBuf>,
     pub git_dir: Option<PathBuf>,
     pub planner: Option<PlannerBinding>,
@@ -163,6 +226,7 @@ impl ExecutionBinding {
         if (role != PiRole::Planner && self.planner.is_some())
             || (role == PiRole::Planner && self.execution_id.is_some())
             || (role != PiRole::NodeAgent && (self.agent_kind.is_some() || self.feedback_source))
+            || (self.isolated_workspaces_enabled.is_some() && self.agent_kind != Some(AgentKind::Node))
             || (role != PiRole::Merger && self.git_dir.is_some())
         {
             return Err("Execution binding does not match its role");
@@ -174,7 +238,7 @@ impl ExecutionBinding {
 #[derive(Clone)]
 pub struct PiRequest<'request> {
     pub role: PiRole,
-    pub config: &'request Config,
+    pub config: &'request dyn PiConfig,
     pub cwd: &'request Path,
     pub task: ExecutionInput<'request>,
     pub session_dir: &'request Path,

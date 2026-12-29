@@ -412,15 +412,34 @@ fn cross_mode_commands_cannot_recover_a_cold_interrupted_direct_or_compile_write
             }).unwrap();
             state.event_cursor()
         };
-        // Reject the removed action at the wire boundary, before a cold
-        // service can recover the interrupted writer in either mode.
+        // A malformed request is refused by the wire contract in both modes.
         let removed = json!({"runId":run,"action":"message_node","node":"task","instruction":"old"});
         assert!(commands::lookup("control").unwrap().validate_request(&removed, |_| Ok(())).is_err());
         let err = api_service(&primary, "control", &removed).and_then(|target|
             dispatch(&target, "control", removed)).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidRequest);
         assert_eq!(primary.runtime.lock().unwrap().store.load(&run).unwrap().event_cursor(), seen);
-        let requests = if direct {
+        // All read shapes, including an initial cold poll and later owner
+        // resolution, must leave the journal and the active selection alone.
+        let selected = primary.runtime.lock().unwrap().store.selected_run().unwrap();
+        for (command, body) in [
+            ("snapshot", json!({"runId":run,"detail":"metadata","withVersion":true})),
+            ("snapshot", json!({"runId":run})),
+            ("snapshot_if_changed", json!({"runId":run,"detail":"metadata","delta":true})),
+            ("history", json!({"runId":run})),
+        ] {
+            let endpoint = commands::lookup(command).unwrap();
+            let reply = endpoint.cold_read(&primary, &body).unwrap().map(Ok).unwrap_or_else(||
+                endpoint.service(&primary, &body).and_then(|owner| dispatch(&owner, command, body))).unwrap();
+            let view = reply.get("snapshot").unwrap_or(&reply);
+            assert_eq!(view["runId"], run);
+            assert!(!view["events"].as_array().unwrap().iter().any(|event|
+                matches!(event["type"].as_str(), Some("failed" | "paused" | "recovery_queued"))));
+            let runtime = primary.runtime.lock().unwrap();
+            assert_eq!(runtime.store.selected_run().unwrap(), selected);
+            assert_eq!(runtime.store.load(&run).unwrap().event_cursor(), seen);
+        }
+        let mut requests = if direct {
             vec![
                 ("control", json!({"runId":run,"action":"approve","draftSequence":seen})),
                 ("control", json!({"runId":run,"action":"reject","draftSequence":seen})),
@@ -432,6 +451,15 @@ fn cross_mode_commands_cannot_recover_a_cold_interrupted_direct_or_compile_write
         } else {
             vec![("control", json!({"runId":run,"action":"stop","executionId":writer}))]
         };
+        requests.extend([
+            ("control", json!({"runId":run, "action":"resume_node","node":"unknown","recoverySequence":seen})),
+            ("control", json!({"runId":run, "action":"resume_node","node":"task","recoverySequence":seen+100})),
+            ("control", json!({"runId":run, "action":"resume","recoverySequence":seen+100})),
+            ("control", json!({"runId":run, "action":"steer","node":"task","executionId":"retired",
+                "requestId":Uuid::new_v4(),"instruction":"stale"})),
+            ("control", json!({"runId":run, "action":"intervene","node":"task","branchSequence":seen+100,
+                "requestId":Uuid::new_v4(),"instruction":"stale"})),
+        ]);
         for (command, body) in requests {
             commands::lookup(command).unwrap().validate_request(&body, |_| Ok(())).unwrap();
             let result = api_service(&primary, command, &body)
@@ -442,8 +470,10 @@ fn cross_mode_commands_cannot_recover_a_cold_interrupted_direct_or_compile_write
             assert_eq!(replay.executions[0].status, "running");
             assert!(!replay.paused && !replay.stop_requested);
         }
-        // Control: constructing the real owner *would* recover the lost writer.
         let owner = service_for_run(&primary, &run, false).unwrap();
+        assert_eq!(owner.runtime.lock().unwrap().state.event_cursor(), seen);
+        let selected = load_run(run.clone(), &owner).unwrap();
+        assert_eq!(selected.run_id, run);
         let runtime = owner.runtime.lock().unwrap();
         assert!(runtime.state.event_cursor() > seen);
         assert_eq!(runtime.state.executions[0].status, "failed");
@@ -797,7 +827,7 @@ fn browser_poll_sparse_output_coalesces_rows_and_keeps_general_base_exact() {
             execution_id: "live".into(),
             text: "{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}\n".into(),
         }).unwrap();
-        assert!(!runtime.state.node_turns.awaiting_progress("live"));
+        assert!(!runtime.state.indexes.node_turns.awaiting_progress("live"));
     }
     let poll = |version: &serde_json::Value| dispatch(&service, "snapshot_if_changed",
         json!({"detail":"metadata", "delta":true, "version":version})).unwrap();

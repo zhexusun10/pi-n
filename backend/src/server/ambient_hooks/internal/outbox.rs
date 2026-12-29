@@ -67,7 +67,7 @@ impl Producer for Turns {
                 .iter()
                 .rev()
                 .find_map(EventKind::repository_binding)
-                .or_else(|| state.config.as_ref().map(|c| c.repository.as_str()))
+                .or_else(|| state.repository())
                 .unwrap_or_default();
             let (subscriptions, needs_log) = changes::subscriptions(&self.0, repo);
             // An empty audience still ends the lineage of a previous input.
@@ -187,11 +187,11 @@ fn seal_candidate(
     // authorize log access based on an unreadable subscription payload.
     let candidate = serde_json::from_slice::<Candidate>(payload).ok();
     let outcome = terminal(state);
-    let encoded = match (outcome, &state.config) {
-        (Some((id, status)), Some(config)) if seq == id => {
+    let encoded = match (outcome, state.repository()) {
+        (Some((id, status)), Some(repository)) if seq == id => {
             let mut seal = Seal::capture(
                 root,
-                &config.repository,
+                repository,
                 state,
                 status,
                 candidate.as_ref().is_some_and(|c| c.needs_log),

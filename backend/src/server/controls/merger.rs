@@ -243,7 +243,7 @@ impl MergerTarget {
                 "Merger target changed while preparing the continuation",
             ));
         }
-        let config = runtime.state.effective_config().ok_or("Missing config")?;
+        let config = runtime.state.effective_execution_config().ok_or("Missing config")?;
         let exclusions = runtime.exclusions()?;
         let session_dir = self.directory;
         let (owner, reservation) = reserve_merger_continuation(&input.run_id, &execution.id)?;

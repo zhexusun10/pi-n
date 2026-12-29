@@ -8,6 +8,16 @@ fn opening(route: &str) -> (TempDir, PathBuf, Runtime) {
     }
 }
 
+fn original_config(state: &Snapshot) -> serde_json::Value {
+    if state.is_direct() {
+        assert!(state.config.is_none());
+        serde_json::to_value(state.direct_config().unwrap()).unwrap()
+    } else {
+        assert!(state.direct_config().is_none());
+        serde_json::to_value(state.config.as_ref().unwrap()).unwrap()
+    }
+}
+
 fn replacement(config: &Config) -> Config {
     let mut config = config.clone();
     config.model = "legacy/unused".into();
@@ -61,8 +71,8 @@ fn failed_node_model_change_is_durable_and_continue_keeps_the_session_and_worksp
             if paused {
                 runtime.pause(true).unwrap();
             }
-            let original = serde_json::to_value(&runtime.state.config).unwrap();
-            let config = replacement(runtime.state.config.as_ref().unwrap());
+            let original = original_config(&runtime.state);
+            let config = replacement(&model_settings_request(&runtime.state));
             let error = runtime.state.nodes["task"].error.clone();
             runtime.update_node_models(&config).unwrap();
             assert_eq!(runtime.state.nodes["task"].status, "failed");
@@ -78,7 +88,7 @@ fn failed_node_model_change_is_durable_and_continue_keeps_the_session_and_worksp
                 true
             );
             assert_eq!(
-                serde_json::to_value(&runtime.state.config).unwrap(),
+                original_config(&runtime.state),
                 original
             );
             let version = runtime.snapshot_version();
@@ -92,6 +102,7 @@ fn failed_node_model_change_is_durable_and_continue_keeps_the_session_and_worksp
             let root = runtime.root.clone();
             drop(runtime);
             let mut runtime = Runtime::open(&root).unwrap();
+            runtime.recover_on_startup().unwrap();
             assert!(
                 runtime.state.can_resume(),
                 "the override survives a backend restart"
@@ -150,7 +161,7 @@ fn model_saved_during_execution_is_applied_after_failure_or_pause() {
                         })
                         .unwrap();
                 }
-                let settings = replacement(runtime.state.config.as_ref().unwrap());
+                let settings = replacement(&model_settings_request(&runtime.state));
                 let original = job.config.node_agent_settings();
                 runtime.update_node_models(&settings).unwrap();
                 assert!(
@@ -172,6 +183,7 @@ fn model_saved_during_execution_is_applied_after_failure_or_pause() {
                 let root = runtime.root.clone();
                 drop(runtime);
                 let mut runtime = Runtime::open(&root).unwrap();
+                runtime.recover_on_startup().unwrap();
                 assert_eq!(
                     runtime.state.nodes["task"].model_config,
                     Some(settings.node_agent_settings())
@@ -257,11 +269,11 @@ fn successful_node_followups_use_the_latest_selection_without_rewriting_history(
         ] {
             let (_temp, _source, mut runtime) = opening(route);
             let previous = if prior_override {
-                let config = replacement(runtime.state.config.as_ref().unwrap());
+                let config = replacement(&model_settings_request(&runtime.state));
                 runtime.update_node_models(&config).unwrap();
                 config
             } else {
-                runtime.state.config.clone().unwrap()
+                model_settings_request(&runtime.state)
             };
             if route == "graph" { runtime.approve().unwrap(); }
             let mut first = runtime.jobs().unwrap().remove(0);
@@ -291,6 +303,7 @@ fn successful_node_followups_use_the_latest_selection_without_rewriting_history(
                 let root = runtime.root.clone();
                 drop(runtime);
                 runtime = Runtime::open(&root).unwrap();
+                runtime.recover_on_startup().unwrap();
                 runtime.pause(false).unwrap();
             }
             runtime
@@ -340,7 +353,7 @@ fn failure_committed_before_model_reconciliation_preserves_the_saved_selection()
         let (_temp, _source, mut runtime) = setup_direct(true);
         let job = runtime.jobs().unwrap().remove(0);
         record_session(&runtime, &job.execution);
-        let settings = replacement(runtime.state.config.as_ref().unwrap());
+        let settings = replacement(&model_settings_request(&runtime.state));
         runtime.update_node_models(&settings).unwrap();
         // Simulate interruption between committing failure and reconciling the model.
         runtime
@@ -356,6 +369,7 @@ fn failure_committed_before_model_reconciliation_preserves_the_saved_selection()
         let root = runtime.root.clone();
         drop(runtime);
         let mut runtime = Runtime::open(&root).unwrap();
+        runtime.recover_on_startup().unwrap();
         match recovery {
             "followup" => {
                 runtime.intervene("task", "continue").unwrap();
@@ -390,7 +404,7 @@ fn restart_reconciles_stale_retry_selection_without_rewriting_attempts() {
         let (_temp, _source, mut runtime) = setup_direct(true);
         let first = runtime.jobs().unwrap().remove(0);
         record_session(&runtime, &first.execution);
-        let previous = replacement(runtime.state.config.as_ref().unwrap());
+        let previous = replacement(&model_settings_request(&runtime.state));
         runtime.update_node_models(&previous).unwrap();
         runtime
             .finish(&first.execution, Err("Provider failed".into()))
@@ -410,12 +424,18 @@ fn restart_reconciles_stale_retry_selection_without_rewriting_attempts() {
         );
         let root = runtime.root.clone();
         let run_id = runtime.state.run_id.clone();
+        let cursor = runtime.state.event_cursor();
         let mut recovered = if open_run {
             runtime.open_run(&run_id).unwrap()
         } else {
             drop(runtime);
             Runtime::open(&root).unwrap()
         };
+        assert_eq!(recovered.state.event_cursor(), cursor);
+        assert_eq!(recovered.store.load(&run_id).unwrap().event_cursor(), cursor);
+        assert_eq!(recovered.state.nodes["task"].status, "running");
+        assert_eq!(recovered.state.nodes["task"].model_config, Some(previous.node_agent_settings()));
+        recovered.recover_on_startup().unwrap();
         assert_eq!(recovered.state.nodes["task"].status, "failed");
         assert!(
             recovered.state.paused,
@@ -454,7 +474,7 @@ fn serial_followup_after_a_failure_uses_the_updated_model() {
         .finish(&failed.execution, Err("Provider failed".into()))
         .unwrap();
     runtime.jobs().unwrap();
-    let settings = replacement(runtime.state.config.as_ref().unwrap());
+    let settings = replacement(&model_settings_request(&runtime.state));
     runtime.update_node_models(&settings).unwrap();
     runtime.intervene("task", "continue the task").unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
@@ -530,6 +550,7 @@ fn blocked_composition_failure_uses_the_new_model_after_restart() {
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     assert!(runtime.state.can_resume());
     assert_eq!(
         runtime.state.nodes["first"].model_config,
@@ -842,8 +863,9 @@ fn unstarted_node_models_follow_settings_in_drafts_and_before_dispatch() {
             // Saving model settings must neither create nor remove that option.
             let paused_direct = pause_before_dispatch && route == "serial";
             assert_eq!(runtime.state.can_resume(), paused_direct);
-            let original = runtime.state.config.clone().unwrap();
+            let original = model_settings_request(&runtime.state);
             let before = serde_json::to_value(&runtime.state).unwrap();
+            let admitted = original_config(&runtime.state);
             let mut config = replacement(&original);
             runtime.update_node_models(&config).unwrap();
             assert_eq!(
@@ -878,13 +900,14 @@ fn unstarted_node_models_follow_settings_in_drafts_and_before_dispatch() {
                 .thinking_level = Some("low".into());
             runtime.update_node_models(&config).unwrap();
             assert_eq!(
-                serde_json::to_value(&runtime.state.config).unwrap(),
-                before["config"]
+                original_config(&runtime.state),
+                admitted
             );
 
             let root = runtime.root.clone();
             drop(runtime);
             let mut runtime = Runtime::open(&root).unwrap();
+            runtime.recover_on_startup().unwrap();
             assert_eq!(
                 runtime.state.nodes["task"].model_config,
                 Some(config.node_agent_settings())
@@ -923,6 +946,7 @@ fn prestart_model_settings_are_retained_when_a_later_failure_is_retried() {
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     assert!(
         runtime.state.can_resume(),
         "failure recovery survives restart"

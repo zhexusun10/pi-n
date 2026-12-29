@@ -7,7 +7,7 @@ use std::path::Path;
 
 pub(in crate::server) struct PublicationTask {
     attempt: PublicationAttempt,
-    config: Config,
+    config: ExecutionConfig,
     query: String,
     source: Option<crate::workspace::SourceBinding>,
     base: String,
@@ -46,7 +46,7 @@ impl PublicationTask {
             base,
             latest,
             source: runtime.source_binding(),
-            config: state.effective_config().ok_or("Missing config")?,
+            config: state.effective_execution_config().ok_or("Missing config")?,
             query: merger_query(state),
         })
     }

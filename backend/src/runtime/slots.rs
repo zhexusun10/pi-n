@@ -36,7 +36,7 @@ impl Runtime {
         }
         if self.state.phase != RunPhase::Completed || writer.status != "completed"
             || self.allocation_workspace_reserved(&path, Some(&writer.node))
-            || writer.after.as_ref().is_none_or(|head| head.is_empty() || self.state.needs_writeback(head))
+            || writer.after.as_ref().is_none_or(|head| head.is_empty() || self.state.published.needs_writeback(head))
         {
             return Err("The private workspace is unavailable for this Pi session".into());
         }
@@ -94,7 +94,7 @@ impl Runtime {
             )
             .chain(
                 self.state
-                    .result_execution
+                    .published.execution
                     .as_ref()
                     .and_then(|execution| execution.input.layout.as_deref())
                     .and_then(&slot_name_under_root),
@@ -171,7 +171,7 @@ impl Runtime {
         }
         // Feedback evidence is reserved even without a managed environment.
         // Unrelated jobs must not recycle an input before batch composition.
-        if self.state.pending_feedback.iter().any(|pending| {
+        if self.state.feedback.pending.iter().any(|pending| {
             self.state.executions.iter().any(|execution| {
                 execution.id == pending.execution_id
                     && crate::path_identity::same_path(Path::new(&execution.worktree), path)
@@ -284,7 +284,7 @@ impl Runtime {
                 keep.insert(crate::path_identity::path_key(&path));
             }
         }
-        for pending in &self.state.pending_feedback {
+        for pending in &self.state.feedback.pending {
             if let Some(execution) = self
                 .state
                 .executions

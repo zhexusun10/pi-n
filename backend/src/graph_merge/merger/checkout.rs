@@ -1,6 +1,6 @@
 //! Pin repair evidence before Pi runs. Later validation turns may see a
 //! changed index or no MERGE_HEAD, but must still satisfy the original merge.
-use super::{workspace, Config, Execution, Path, Uuid};
+use super::{workspace, Execution, Path, Uuid};
 use crate::graph_merge::{
     finish_merge_checked_paths, git, pending, unmerged_paths,
     validate_bound_post_commit_resolution, ResolutionError, ResolutionIndex,
@@ -34,21 +34,21 @@ pub(super) struct Checkout<'a> {
 impl<'a> Checkout<'a> {
     pub(super) fn initial(
         path: &Path,
-        config: &'a Config,
+        source: &'a Path,
         exclusions: &'a [String],
     ) -> Result<Self, String> {
-        Self::open(path, config, exclusions, None)
+        Self::open(path, source, exclusions, None)
     }
 
     pub(super) fn continuation(
         execution: &'a Execution,
-        config: &'a Config,
+        source: &'a Path,
         run: Option<&str>,
         exclusions: &'a [String],
     ) -> Result<Self, String> {
         Self::open(
             Path::new(&execution.worktree),
-            config,
+            source,
             exclusions,
             Some((execution, run)),
         )
@@ -56,11 +56,10 @@ impl<'a> Checkout<'a> {
 
     fn open(
         path: &Path,
-        config: &'a Config,
+        source: &'a Path,
         exclusions: &'a [String],
         continuation: Option<(&'a Execution, Option<&str>)>,
     ) -> Result<Self, String> {
-        let source = Path::new(&config.repository);
         let direct = continuation.is_some_and(|(execution, _)| execution.before.is_empty());
         // A delivered publication can return through another spelling of
         // the source. Never canonicalize away a link in a managed slot or
@@ -204,28 +203,25 @@ mod tests {
         fs::create_dir(&source).unwrap();
         let alias = temp.path().join("source-link");
         crate::path_safety::directory_link(&source, &alias);
-        let config: Config = serde_json::from_value(serde_json::json!({
-            "repository": source, "model": "test/model"
-        })).unwrap();
         let mut execution: Execution = serde_json::from_value(serde_json::json!({
             "id":"followup", "node":"merger", "attempt":2, "revision":1,
             "sessionId":"session", "worktree":alias, "before":"", "status":"running", "startedAt":1
         })).unwrap();
-        let checkout = Checkout::continuation(&execution, &config, None, &[]).unwrap();
+        let checkout = Checkout::continuation(&execution, &source, None, &[]).unwrap();
         assert_eq!(checkout.path, source.canonicalize().unwrap());
         assert!(checkout.view.is_none());
         assert_eq!(checkout.head().unwrap(), "");
         drop(checkout);
 
         execution.node = "merge:join".into();
-        assert!(Checkout::continuation(&execution, &config, None, &[]).is_err());
+        assert!(Checkout::continuation(&execution, &source, None, &[]).is_err());
         execution.node = "merger".into();
         let other = temp.path().join("unrelated");
         fs::create_dir(&other).unwrap();
         let foreign = temp.path().join("other-link");
         crate::path_safety::directory_link(&other, &foreign);
         execution.worktree = foreign.to_string_lossy().into_owned();
-        assert!(Checkout::continuation(&execution, &config, None, &[]).is_err());
+        assert!(Checkout::continuation(&execution, &source, None, &[]).is_err());
 
         // An alias cannot turn a private checkout into a source launch.
         let slot = temp.path().join(".pi-n-worktrees")
@@ -235,7 +231,7 @@ mod tests {
         execution.worktree = slot.to_string_lossy().into_owned();
         for before in ["", "pinned"] {
             execution.before = before.into();
-            let error = Checkout::continuation(&execution, &config, None, &[]).err().unwrap();
+            let error = Checkout::continuation(&execution, &source, None, &[]).err().unwrap();
             assert!(error.contains("redirected private workspace"), "{error}");
         }
     }

@@ -35,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Opening history and rejecting a stale command leave interrupted work untouched. Continue checks the current writer and saves recovery together with the command receipt.
+- Direct runs one source task without compiling a graph. The workbench keeps the same task card, editing, Stop and Continue controls. Compile still requires an approved plan, including for a single task.
 - The `edit_graph` tool icon now uses a softer rose red to match the other tool icons.
 - Rich-text replies now appear slightly faster while streaming. Thinking cards keep their previous pace.
 - Direct, graph nodes, Planner and Merger now verify the exact input ID and session boundary before resuming work. Planner reviews and Merger repairs have distinct receipts. A prior message or a missing parent cannot authorize continuation.

@@ -4,10 +4,9 @@ use super::*;
 impl Runtime {
     /// Resolved source binding of the current Run, when it has one.
     pub(crate) fn source_repository(&self) -> Result<Option<PathBuf>, String> {
-        match self.state.effective_config() {
-            Some(config) => Ok(Some(resolve_repository(&self.root, &config)?)),
-            None => Ok(None),
-        }
+        self.state.execution_config()
+            .map(|config| resolve_repository(&self.root, &config))
+            .transpose()
     }
 
     pub(crate) fn source_binding(&self) -> Option<workspace::SourceBinding> {

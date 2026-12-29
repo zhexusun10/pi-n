@@ -88,7 +88,7 @@ fn unrelated_metadata_does_not_steal_a_publication_repair() {
     rt.finish_merger(&worker.execution.id, Ok("resolved".into()))
         .unwrap();
     assert_eq!(rt.state.phase, RunPhase::PublicationFailed);
-    assert!(rt.state.published_head.is_none());
+    assert!(rt.state.published.head.is_none());
 }
 
 #[test]

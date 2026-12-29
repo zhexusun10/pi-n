@@ -14,6 +14,8 @@ import { runFixture } from './fixtures/run-snapshot.ts';
 import { runCapabilitiesFixture } from './fixtures/run-capabilities.ts';
 import { RUN_PHASES, isRunPhase } from '../src/lib/runPhases.generated.ts';
 import { conversationCursor } from '../src/features/conversation/domain/composerTarget.ts';
+import { captureNodeRecovery, createNodeExecutor, type NodeRecovery } from '../src/features/conversation/application/nodeCommands.ts';
+import type { RunCommandPorts } from '../src/features/conversation/application/runCommands.ts';
 import { captureGraphCommands, createGraphExecutor, type GraphCommand } from '../src/features/planner/application/graphCommands.ts';
 import { createRunPublication } from '../src/features/conversation/application/runPublication.ts';
 import { RunSnapshotStore } from '../src/services/runSnapshotStore.ts';
@@ -1212,7 +1214,8 @@ test('Run capabilities bind an explicit decision version across approval, recove
   const all = { ...capabilities, approve: allow, reject: allow, pause: allow, resume: allow, retryPublication: allow };
   const enabled = { ...denied, capabilities: all, nodes: base.nodes };
   for (const action of ['approve', 'reject', 'resume', 'resume_node', 'retry_publication', 'pause'] as const) {
-    const select = (state: typeof denied) => action === 'approve' ? capture(state).review : capture(state).prepare(action);
+    const select = (state: typeof denied) => action === 'approve' ? capture(state).review
+      : action === 'resume_node' ? captureNodeRecovery(state, 'worker', 1, '/bound') : capture(state).prepare(action);
     assert.equal(select(denied), undefined, action);
     const command = select(enabled);
     assert.ok(command, action);
@@ -1273,7 +1276,8 @@ test('Graph controls bind the reviewed proposal or clicked recovery target befor
       view.approvalSequence = 6;
     }
     const displayed = captureGraphCommands(view, 'graph', '', 1, '/displayed');
-    const command = action === 'approve' ? reviewed : displayed.prepare(action, node);
+    const command = action === 'approve' ? reviewed : action === 'resume_node'
+      ? captureNodeRecovery(view, node, 1, '/displayed') : displayed.prepare(action, node);
     // Even an outgoing control's delayed callback cannot silently upgrade its decision.
     view.events[0]!.sequence = 10;
     view.runId = 'changed';
@@ -1294,7 +1298,7 @@ test('Graph controls cannot substitute a different Run, a missing review or an u
   assert.equal(display.review, undefined);
   assert.equal(captureGraphCommands(view, 'graph', '', 1, '/').review, undefined);
   assert.equal(display.prepare('resolve'), undefined);
-  assert.equal(display.prepare('resume_node', ''), undefined);
+  assert.equal(captureNodeRecovery(view, '', 1, '/direct'), undefined);
   assert.equal(captureGraphCommands({ ...view, runId: '' }, 'graph', '', 1, '/').prepare('resume'), undefined);
   assert.equal('direct' in display, false);
   assert.equal(display.prepare('reject'), undefined);
@@ -1325,14 +1329,17 @@ function commandFixture(action = '') {
   };
   const publishRunReceipt = createRunPublication({ snapshots, repository: '/bound', recordRunToWorkspace() {} },
     foregroundGeneration, () => false, runNavigation);
-  const { execute } = createGraphExecutor({
+  const ports: RunCommandPorts & { recoverStopped(snapshot: WireSnapshot): void } = {
     foregroundGeneration, runNavigation, snapshots, publishRunReceipt,
     async run(work) { events.push('run'); return work(); },
     async requireRepository(repository) { events.push(repository); state.preflight(); },
     control: createRunControl(async body => { bodies.push(body); return wireSnapshot(state.response, 10); }),
     recoverStopped() { events.push('recover'); },
-  });
-  const executor = { execute: async (command: GraphCommand) => (await execute(command)).status };
+  };
+  const graph = createGraphExecutor(ports);
+  const node = createNodeExecutor(ports);
+  const executor = { execute: async (command: GraphCommand | NodeRecovery) =>
+    (await (command.action === 'resume_node' ? node.execute(command) : graph.execute(command))).status };
   return { executor, decisions, foregroundGeneration, runNavigation, view, state, events, bodies, tokens };
 }
 
@@ -1351,7 +1358,8 @@ test('Graph dispatch rejects stale and revoked views at capture and before a pen
     assert.equal(click.review, undefined);
     assert.equal(captureGraphCommands({ ...directSnapshot('owner', 9), capabilities: stale.capabilities }, 'serial', '', 1, '/bound').review, undefined);
     for (const action of ['reject', 'pause', 'resume', 'resume_node', 'retry_publication', 'resolve'] as const) {
-      assert.equal(click.prepare(action), undefined);
+      assert.equal(action === 'resume_node' ? captureNodeRecovery(stale, 'worker', 1, '/bound')
+        : click.prepare(action), undefined);
     }
     for (const action of ['save_graph', 'create_graph', 'add_manual_node', 'update_unstarted_node_task'] as const) {
       assert.equal(await fx.executor.execute({ action, owner: click.owner, send: async () => assert.fail() }), 'skipped');
@@ -1386,7 +1394,8 @@ test('Graph dispatch blocks publication retries on a new denial when a writer st
 test('Graph dispatch never uses a permission revoked while checking the repository', async () => {
   for (const action of ['approve', 'resume', 'retry_publication', 'resume_node'] as const) {
     const fx = commandFixture(action);
-    const command = action === 'approve' ? fx.decisions.review! : fx.decisions.prepare(action)!;
+    const command = action === 'approve' ? fx.decisions.review! : action === 'resume_node'
+      ? captureNodeRecovery(fx.view, 'node', 1, '/bound')! : fx.decisions.prepare(action)!;
     fx.state.preflight = () => { fx.view.capabilities = runCapabilitiesFixture('owner', 12); };
     assert.equal(await fx.executor.execute(command), 'skipped', action);
     assert.deepEqual(fx.bodies, []);
@@ -1411,7 +1420,8 @@ test('Graph dispatch rechecks the original owner before and after preflight acro
     for (const change of ['pending', 'reopened', 'removed', 'different'] as const) {
       for (const when of ['before', 'during'] as const) {
         const fx = commandFixture(action);
-        const command = action === 'approve' ? fx.decisions.review : fx.decisions.prepare(action);
+        const command = action === 'approve' ? fx.decisions.review : action === 'resume_node'
+          ? captureNodeRecovery(fx.view, 'node', 1, '/bound') : fx.decisions.prepare(action);
         assert.ok(command);
         const retire = () => {
           if (change === 'pending') fx.runNavigation.pendingId = 'other';
@@ -1448,7 +1458,7 @@ test('Graph dispatch preserves the clicked cursor and only publishes matching wr
   const fx = commandFixture();
   fx.state.preflight = () => { fx.view.events[0]!.sequence++; };
   fx.view.approvalSequence = 6;
-  assert.equal(await fx.executor.execute(fx.decisions.prepare('resume_node')!), 'accepted');
+  assert.equal(await fx.executor.execute(captureNodeRecovery(fx.view, 'node', 1, '/bound')!), 'accepted');
   assert.deepEqual(fx.bodies, [{ action: 'resume_node', node: 'node', runId: 'owner', recoverySequence: 9 }]);
   assert.deepEqual(fx.events, ['run', '/bound', 'apply:owner:1']);
   assert.equal(fx.tokens.size, 0);

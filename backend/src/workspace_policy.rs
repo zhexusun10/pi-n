@@ -12,7 +12,7 @@ impl Runtime {
     /// can explicitly pin an older input in place of that delivered result.
     pub(super) fn private_input_head<'a>(&self, node: &'a NodeState) -> Option<&'a str> {
         node.head.as_deref().filter(|head| {
-            self.state.needs_writeback(head)
+            self.state.published.needs_writeback(head)
                 || (node.edit_execution_id.is_some() && !head.is_empty())
         })
     }
@@ -22,10 +22,7 @@ impl Runtime {
         id: &str,
         update: NodeUpdate,
     ) -> Result<(), String> {
-        let repository = resolve_repository(
-            &self.root,
-            self.state.config.as_ref().ok_or("Missing config")?,
-        )?;
+        let repository = self.source_repository()?.ok_or("Missing config")?;
         let node = &self.state.nodes[id];
         // A reopened graph can have new work but no longer own the previous
         // publication's shadow. Dispatch will capture source for this turn.
@@ -36,7 +33,7 @@ impl Runtime {
         {
             return Ok(());
         }
-        let private = self.batch_workspaces() && self.state.graph.nodes.iter()
+        let private = self.state.graph.nodes.iter()
             .find(|n| n.id == id).is_some_and(|n| self.dag_private_workspace(n));
         if private && !workspace::is_standard_git(&repository) {
             workspace::check_shadow_base(&repository, self.latest_source_head())?;
@@ -54,7 +51,7 @@ impl Runtime {
             || self.state.nodes[&node.id]
                 .head
                 .as_ref()
-                .is_some_and(|head| self.state.needs_writeback(head))
+                .is_some_and(|head| self.state.published.needs_writeback(head))
             || self.retained_private_continuation(&node.id).is_some()
     }
 
@@ -105,7 +102,7 @@ impl Runtime {
                 let unpublished_active = is_latest_completed
                     && execution.after.as_ref().is_some_and(|head| {
                         !head.is_empty()
-                            && !self.state.published_heads.contains(head)
+                            && !self.state.published.heads.contains(head)
                             && (self.state.nodes.get(&execution.node).is_some_and(|node| {
                                 node.status == "completed"
                                     || node.head.as_deref() == Some(head.as_str())
@@ -151,7 +148,7 @@ impl Runtime {
         if previous.status != "failed" {
             return None;
         }
-        let repository = resolve_repository(&self.root, self.state.config.as_ref()?).ok()?;
+        let repository = self.source_repository().ok()??;
         if Self::same_workspace_path(Path::new(&previous.worktree), &repository) {
             return None;
         }
@@ -239,14 +236,14 @@ impl Runtime {
                     _ => None,
                 })
                 .is_some_and(|head| {
-                    state.head.as_ref() == Some(head) && !self.state.published_heads.contains(head)
+                    state.head.as_ref() == Some(head) && !self.state.published.heads.contains(head)
                 });
         // Ordinary completed/running source nodes have no private recovery to
         // validate. Reject them before touching the source binding or paths.
         if state.edit_execution_id.is_some() || !(failed || resolved) {
             return None;
         }
-        let repository = resolve_repository(&self.root, self.state.config.as_ref()?).ok()?;
+        let repository = self.source_repository().ok()??;
         (!Self::same_workspace_path(Path::new(&previous.worktree), &repository)).then_some(previous)
     }
 
@@ -278,7 +275,7 @@ impl Runtime {
 
     pub(super) fn has_private_input(&self, parents: &[String]) -> bool {
         parents.iter().any(|parent| {
-            self.state.nodes[parent].head.as_ref().is_some_and(|head| self.state.needs_writeback(head))
+            self.state.nodes[parent].head.as_ref().is_some_and(|head| self.state.published.needs_writeback(head))
         })
     }
 
@@ -317,15 +314,15 @@ impl Runtime {
         // current code without rewriting any node execution's historical `after`.
         if let Some(result) = self
             .state
-            .result_execution
+            .published.execution
             .as_ref()
             .filter(|execution| execution.status == "completed")
             .and_then(|execution| execution.result.as_ref())
         {
             let head = &result.code_ref;
             if !head.is_empty()
-                && self.state.published_head.as_ref() != Some(head)
-                && !self.state.published_heads.contains(head)
+                && self.state.published.head.as_ref() != Some(head)
+                && !self.state.published.heads.contains(head)
             {
                 heads.insert(head.clone());
             }

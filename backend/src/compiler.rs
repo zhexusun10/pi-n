@@ -58,6 +58,15 @@ impl Advisory<'_> {
     }
 }
 
+/// Preserve the V1 single-card warning without constructing a graph.
+pub(crate) fn single_task_warnings(node: &str, task: &str) -> Vec<String> {
+    if !task.contains("<FEEDBACK>") {
+        return Vec::new();
+    }
+    let warning = Advisory::MissingFeedback { node };
+    vec![format!("{}: {}", warning.code(), warning.message(false))]
+}
+
 fn advisories(graph: &Graph) -> Vec<Advisory<'_>> {
     // Compare literal task text, not inferred intent or overlapping file paths.
     let mut task_nodes: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
@@ -702,19 +711,11 @@ pub fn compile_with_context(
     }
 }
 
-pub fn compile(graph: &Graph, _final_check: bool) -> Result<Plan, Vec<Diagnostic>> {
-    compile_for_route(graph, None)
-}
-
 impl Graph {
     /// A task-only edit cannot change topology. Check the same task invariant
     /// as a full compile before stopping a writer or cutting its conversation.
-    pub(crate) fn validate_task(&self, id: &str, task: &str, plan_type: Option<&str>) -> Result<(), String> {
-        // Direct validates text or images at admission. Its images need not
-        // be present in the graph, including when editing the opening turn.
-        if !task.trim().is_empty() || (plan_type == Some("serial")
-            && matches!(self.nodes.as_slice(), [node] if node.id == "task" && node.id == id))
-        {
+    pub(crate) fn validate_task(&self, id: &str, task: &str) -> Result<(), String> {
+        if !task.trim().is_empty() {
             return Ok(());
         }
         Err(format!(
@@ -723,10 +724,7 @@ impl Graph {
     }
 }
 
-pub(crate) fn compile_for_route(
-    graph: &Graph,
-    plan_type: Option<&str>,
-) -> Result<Plan, Vec<Diagnostic>> {
+pub fn compile(graph: &Graph, _final_check: bool) -> Result<Plan, Vec<Diagnostic>> {
     let mut errors = Vec::new();
     let mut add = |code: &str, message: String| {
         errors.push(Diagnostic {
@@ -750,7 +748,7 @@ pub(crate) fn compile_for_route(
                 node.id
             ));
         }
-        if let Err(message) = graph.validate_task(&node.id, &node.task, plan_type) {
+        if let Err(message) = graph.validate_task(&node.id, &node.task) {
             add("E203", message);
         }
     }

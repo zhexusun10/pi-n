@@ -4,7 +4,7 @@
 //! actually needs them. Publication is a separate, source-exclusive writer.
 use super::*;
 use crate::scheduler::dag::{self as plan, Action, Delivery, ProbeResult, Selection, Terminals};
-use crate::scheduler::{self, batch, DispatchMode};
+use crate::scheduler::{batch, DispatchMode};
 
 enum DagPass {
     Wait,
@@ -14,6 +14,49 @@ enum DagPass {
 }
 
 impl Runtime {
+    pub(in crate::runtime) fn dependency_ancestors_in(graph: &Graph, node: &str) -> BTreeSet<String> {
+        crate::compiler::DependencyIndex::parents(graph).reachable([node])
+    }
+
+    pub(super) fn dag_feedback_edge(&self, node: &str) -> Option<&Edge> {
+        self.state.graph.edges.iter().find(|edge| edge.feedback && edge.from == node)
+    }
+
+    fn scheduling_decision(
+        &mut self,
+        pending_sources: &[&str],
+    ) -> Result<plan::Decision, String> {
+        let decision_start = std::time::Instant::now();
+        let mut decision = plan::decide_pending(
+            &self.state,
+            pending_sources,
+            self.state
+                .config
+                .as_ref()
+                .ok_or("Missing config")?
+                .max_parallel,
+        );
+        if trace_enabled() {
+            eprintln!(
+                "[Pi^n] [Scheduler] decision_us={} ready={} slots={available}",
+                decision_start.elapsed().as_micros(),
+                decision.ready.len(),
+                available = decision.slots
+            );
+        }
+        self.emit_outputs(
+            decision
+                .blocked
+                .drain(..)
+                .map(|node| EventKind::Blocked {
+                    node,
+                    error: ExecutionFailure::upstream_blocked(),
+                })
+                .collect(),
+        )?;
+        Ok(decision)
+    }
+
     fn preview_affected(&self, mode: DispatchMode) -> BTreeSet<String> {
         self.state
             .preview_graph
@@ -140,7 +183,7 @@ impl Runtime {
                 }
                 DagPass::Ready(batch) => batch,
             };
-            let config = self.state.effective_config().ok_or("Missing config")?;
+            let config = self.state.effective_execution_config().ok_or("Missing execution config")?;
             let repository = batch.resolved_repository.clone();
             let blocked = self.bind_dispatch_batch(
                 batch,
@@ -166,7 +209,7 @@ impl Runtime {
 
     fn prepare_dag_batch(
         &mut self,
-        decision: scheduler::Decision,
+        decision: plan::Decision,
         mode: DispatchMode,
         slot: &mut BatchPreflight,
         retry_sealed: bool,
@@ -287,8 +330,44 @@ impl Runtime {
             slots: batch.window.slots,
             dependencies: batch.window.parents,
             resolved_repository: repository,
-            placement: Placement::Dag(batch.private),
+            placement: Placement::Dag {
+                private: batch.private,
+                isolated_workspaces_enabled: self.state.config.as_ref().ok_or("Missing graph config")?
+                    .isolated_workspaces_enabled,
+            },
             budget,
         }))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn single_source_task_keeps_compile_approval_and_isolation_policy() {
+    for enabled in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let mut runtime = Runtime::open(&temp.path().join("data")).unwrap();
+        let config = serde_json::from_value(serde_json::json!({
+            "repository": source, "model": "test/default", "isolatedWorkspacesEnabled": enabled,
+            "roleModels": { "nodeAgent": { "model": "test/node" }, "planner": { "model": "test/planner" } }
+        })).unwrap();
+        let graph = Graph {
+            nodes: vec![Node {
+                id: "task".into(), task: "one task".into(), isolated_workspace: Some(false),
+            }],
+            edges: Vec::new(),
+        };
+        runtime.create(graph, config).unwrap();
+        let proposal = runtime.state.event_cursor();
+        assert!(runtime.jobs().unwrap().is_empty());
+        assert_eq!(runtime.state.event_cursor(), proposal);
+        runtime.approve().unwrap();
+        let job = runtime.jobs().unwrap().remove(0);
+        assert!(job.in_source() && job.config.environment.is_none());
+        assert_eq!(job.isolated_workspaces_enabled, Some(enabled));
+        assert_eq!(job.config.node_agent_settings().model, "test/node");
+        assert!(!job.config.role_models.contains_key("planner"));
+        assert!(runtime.state.approved() && runtime.state.plan.is_some());
     }
 }

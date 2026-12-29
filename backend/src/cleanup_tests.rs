@@ -270,7 +270,7 @@ fn execution(runtime: &Runtime, id: &str) -> Execution {
         revision: 1,
         attempt: 1,
         session_id: id.into(),
-        worktree: runtime.state.config.as_ref().unwrap().repository.clone(),
+        worktree: runtime.state.repository().unwrap().to_owned(),
         before: "base".into(),
         workspace_lineage: vec![],
         after: None,
@@ -426,7 +426,7 @@ fn published_command_checkout_reopens_only_a_released_slot_for_its_last_writer()
     runtime.state.executions.push(writer.clone());
     runtime.state.phase = RunPhase::Completed;
     assert!(runtime.command_checkout(&writer, &source).is_err());
-    runtime.state.published_heads.push(head);
+    runtime.state.published.heads.push(head);
     let reopen = runtime.command_checkout(&writer, &source).unwrap().unwrap();
     fs::write(source.join("user.txt"), "changed since publication").unwrap();
     reopen().unwrap();
@@ -2137,7 +2137,7 @@ fn completed_run_prunes_stale_environment_snapshots_while_keeping_published_resu
         .unwrap();
     assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.phase, "completed");
-    let mut newer_descriptor = runtime.state.published_result.clone().unwrap();
+    let mut newer_descriptor = runtime.state.published.result.clone().unwrap();
     let input = runtime
         .state
         .executions

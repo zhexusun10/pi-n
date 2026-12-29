@@ -188,7 +188,7 @@ fn feedback_workspace_round_trip_preserves_evidence_cache_and_owner_history() {
         .unwrap();
     execute(&mut runtime, review);
     history(&runtime, review, "REVIEW PRIVATE HISTORY");
-    assert_eq!(runtime.state.pending_feedback.len(), 1);
+    assert_eq!(runtime.state.feedback.pending.len(), 1);
     assert!(
         runtime.jobs().unwrap().is_empty(),
         "running related branch must drain"
@@ -257,7 +257,7 @@ fn feedback_workspace_round_trip_preserves_evidence_cache_and_owner_history() {
     }
     assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.phase, "completed");
-    assert!(runtime.state.published_head.is_some());
+    assert!(runtime.state.published.head.is_some());
     assert_eq!(
         fs::read_to_string(source.join(".cache/source"))
             .unwrap()
@@ -278,7 +278,7 @@ fn feedback_workspace_round_trip_preserves_evidence_cache_and_owner_history() {
     assert!(!workspace::git(&source, &["ls-files"])
         .unwrap()
         .contains(".cache/review"));
-    assert_eq!(runtime.state.feedback_counts["review->owner"], 1);
+    assert_eq!(runtime.state.feedback.counts["review->owner"], 1);
 }
 
 #[test]
@@ -326,7 +326,7 @@ fn feedback_redispatch_uses_the_latest_conversation_model() {
                 );
             }
             execute(&mut runtime, &review);
-            assert_eq!(runtime.state.pending_feedback.len(), 1);
+            assert_eq!(runtime.state.feedback.pending.len(), 1);
             if !save_before_feedback {
                 runtime.drain_feedback().unwrap();
                 assert_eq!(runtime.state.nodes["owner"].status, "dirty");
@@ -338,6 +338,7 @@ fn feedback_redispatch_uses_the_latest_conversation_model() {
                 let root = runtime.root.clone();
                 drop(runtime);
                 runtime = Runtime::open(&root).unwrap();
+                runtime.recover_on_startup().unwrap();
                 runtime.pause(false).unwrap();
             }
 
@@ -488,13 +489,14 @@ fn pending_feedback_survives_restart_and_replays_its_exact_output_range() {
         .unwrap();
     execute(&mut runtime, &review);
     let root = runtime.root.clone();
-    assert_eq!(runtime.state.pending_feedback.len(), 1);
+    assert_eq!(runtime.state.feedback.pending.len(), 1);
     drop(runtime);
     let mut recovered = Runtime::open(&root).unwrap();
+    recovered.recover_on_startup().unwrap();
     assert!(recovered.state.paused);
     recovered.apply_graph_settings(&mut settings).unwrap();
     assert!(!settings.feedback_enabled);
-    assert_eq!(recovered.state.pending_feedback.len(), 1);
+    assert_eq!(recovered.state.feedback.pending.len(), 1);
     assert_eq!(recovered.state.config.as_ref().unwrap().max_feedback, 1);
     recovered.pause(false).unwrap();
     let repair = recovered.jobs().unwrap().remove(0);
@@ -506,13 +508,13 @@ fn pending_feedback_survives_restart_and_replays_its_exact_output_range() {
     assert_eq!(repair.task, "Feedback:\nRead reports/audit.json.");
     assert!(!repair.task.contains("streamed 中文"));
     assert!(!repair.task.contains("<FEEDBACK>"));
-    assert!(recovered.state.pending_feedback.is_empty());
-    let counts = recovered.state.feedback_counts.clone();
+    assert!(recovered.state.feedback.pending.is_empty());
+    let counts = recovered.state.feedback.counts.clone();
     recovered
         .apply_feedback("review", "Read reports/audit.json.\n<FEEDBACK>")
         .unwrap();
     assert_eq!(
-        recovered.state.feedback_counts, counts,
+        recovered.state.feedback.counts, counts,
         "delivery must be idempotent"
     );
 }
@@ -553,8 +555,8 @@ fn parallel_feedback_delivers_batch_code_and_resumes_only_owner_history() {
             .count(),
         2
     );
-    assert_eq!(runtime.state.feedback_counts.len(), 2);
-    assert!(runtime.state.pending_feedback.is_empty());
+    assert_eq!(runtime.state.feedback.counts.len(), 2);
+    assert!(runtime.state.feedback.pending.is_empty());
     assert_eq!(
         runtime
             .state
@@ -580,7 +582,7 @@ fn parallel_feedback_delivers_batch_code_and_resumes_only_owner_history() {
             .after
             .as_ref()
             .unwrap();
-        assert_eq!(runtime.state.published_heads.contains(head), review.execution.node != "review_accept");
+        assert_eq!(runtime.state.published.heads.contains(head), review.execution.node != "review_accept");
         assert!(
             workspace::git(path, &["cat-file", "-e", head]).is_err(),
             "private ancestry stays outside source Git"
@@ -604,7 +606,7 @@ fn exhausted_feedback_does_not_transfer_a_workspace() {
     assert_eq!(runtime.state.nodes["owner"].head.as_deref(), Some(""));
     assert!(!runtime.state.nodes["review"].head.as_deref().unwrap().is_empty());
     assert!(runtime.state.nodes["owner"].feedback_workspace.is_none());
-    assert!(runtime.state.feedback_counts.is_empty());
+    assert!(runtime.state.feedback.counts.is_empty());
     assert!(runtime
         .state
         .events
@@ -735,7 +737,7 @@ fn post_publication_direct_edit_runs_in_source_and_failed_retry_uses_graph_workt
     execute(&mut runtime, &related);
     assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.phase, "completed");
-    assert!(runtime.state.published_head.is_some());
+    assert!(runtime.state.published.head.is_some());
     runtime.cleanup_worktrees().unwrap();
     // A completed conversation edits the source directory directly.
     runtime
@@ -1038,6 +1040,7 @@ fn edit_after_feedback(private_owner: bool, private_review: bool, target: &str) 
     fs::write(source.join("new.txt"), "later").unwrap();
     fs::remove_file(source.join("deleted.txt")).unwrap();
     let mut rt = Runtime::open(&root).unwrap();
+    rt.recover_on_startup().unwrap();
     assert!(matches!(rt.state.pending_node_edit(target),
         Some(EventKind::ConversationEdited { from_execution_id, writer_execution_id, first_turn: true, .. })
             if from_execution_id == &selected.id && writer_execution_id.as_ref() == transferred.then_some(&writer.id)));
@@ -1259,10 +1262,10 @@ fn feedback_completion_and_queue_rollback_together_on_database_failure() {
     db.execute_batch("CREATE TRIGGER reject_feedback BEFORE INSERT ON events WHEN NEW.kind='feedback_queued' BEGIN SELECT RAISE(ABORT, 'test failure'); END;").unwrap();
     assert!(runtime.finish(&review.execution, Ok(result)).is_err());
     assert_eq!(runtime.state.nodes["review"].status, "running");
-    assert!(runtime.state.pending_feedback.is_empty());
+    assert!(runtime.state.feedback.pending.is_empty());
     let replayed = runtime.store.load(&runtime.state.run_id).unwrap();
     assert_eq!(replayed.nodes["review"].status, "running");
-    assert!(replayed.pending_feedback.is_empty());
+    assert!(replayed.feedback.pending.is_empty());
 }
 
 #[cfg(feature = "fixture")]
@@ -1402,6 +1405,7 @@ fn continue_recovers_feedback_that_failed_before_its_session_resume() {
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     assert!(runtime.state.can_resume());
     runtime.pause(false).unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
@@ -1509,7 +1513,7 @@ fn feedback_descendant_keeps_its_previous_attempts() {
     execute(&mut runtime, &owner);
     let review = runtime.jobs().unwrap().remove(0);
     execute(&mut runtime, &review);
-    assert_eq!(runtime.state.pending_feedback.len(), 1);
+    assert_eq!(runtime.state.feedback.pending.len(), 1);
     let repair = runtime.jobs().unwrap().remove(0);
     execute(&mut runtime, &repair);
     let recomputed = runtime.jobs().unwrap().remove(0);
@@ -1568,6 +1572,7 @@ fn feedback_recheck_retry_retains_prepared_files_when_its_session_fork_failed() 
     .unwrap();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
+    runtime.recover_on_startup().unwrap();
     runtime.pause(false).unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
     assert!(!retry.in_source());
@@ -1783,7 +1788,7 @@ fi
     assert!(streamed.contains("Review notes"));
     assert!(streamed.contains("Restated verdict"));
     // The repaired verdict entered the feedback pipeline instead of a failure.
-    assert_eq!(runtime.state.pending_feedback.len(), 1);
+    assert_eq!(runtime.state.feedback.pending.len(), 1);
     let repair = runtime.jobs().unwrap().remove(0);
     assert_eq!(repair.execution.node, "owner");
     assert_eq!(repair.task, "Feedback:\nRestated verdict");
@@ -1835,7 +1840,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         3,
         "original plus two repair attempts: {launches}"
     );
-    assert!(runtime.state.pending_feedback.is_empty());
+    assert!(runtime.state.feedback.pending.is_empty());
 }
 
 #[test]
@@ -1866,7 +1871,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         .clone();
     assert!(!related.feedback_source);
     execute(&mut runtime, &review);
-    assert_eq!(runtime.state.pending_feedback.len(), 1);
+    assert_eq!(runtime.state.feedback.pending.len(), 1);
     let root_dir = runtime.root.clone();
     let result = perform(
         &related,
@@ -1900,11 +1905,11 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         "the unresolved verdict dispatches nothing into its scope"
     );
     assert_eq!(
-        runtime.state.pending_feedback.len(),
+        runtime.state.feedback.pending.len(),
         1,
         "the verdict stays queued while the stopped work settles"
     );
-    assert_eq!(runtime.state.feedback_counts.get("review->owner"), None);
+    assert_eq!(runtime.state.feedback.counts.get("review->owner"), None);
     let stopped = runtime
         .state
         .executions
@@ -1925,12 +1930,12 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     let repair = runtime.jobs().unwrap().remove(0);
     assert_eq!(repair.execution.node, "owner");
     assert_eq!(repair.task, "Feedback:\nReview notes");
-    assert_eq!(runtime.state.feedback_counts.get("review->owner"), Some(&1));
+    assert_eq!(runtime.state.feedback.counts.get("review->owner"), Some(&1));
     assert_eq!(
         runtime.state.nodes["related"].status, "dirty",
         "the stopped sibling waits for fresh files, retaining only its conversation"
     );
-    assert!(runtime.state.pending_feedback.is_empty());
+    assert!(runtime.state.feedback.pending.is_empty());
     assert_eq!(
         runtime
             .state
